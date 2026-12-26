@@ -551,6 +551,27 @@ pub enum PolicyEventDetail {
     },
 }
 
+/// How a step in the person's Chrome ended. The optional members go into the
+/// entry's free `detail`, which every reader of this format accepts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UserBrowserEnding<'a> {
+    pub outcome: &'a str,
+    /// The refusal's code. Never a text.
+    pub reason: Option<&'a str>,
+    /// The code of what counted as the person's input. Never a text.
+    pub cause: Option<&'a str>,
+}
+
+impl<'a> From<&'a str> for UserBrowserEnding<'a> {
+    fn from(outcome: &'a str) -> Self {
+        Self {
+            outcome,
+            reason: None,
+            cause: None,
+        }
+    }
+}
+
 /// The closed `ck-browser-journal/v7` entry.
 ///
 /// No additional fields are permitted (`deny_unknown_fields`). For a policy

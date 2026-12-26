@@ -1,9 +1,18 @@
 import { bounded, Refusal } from "./errors.mjs";
-import { CONFIRM_TAB_FOCUS, HAS_FOCUS, LINE_BREAK_FOCUS, RANGE_DOWN_FOCUS } from "./runtime-functions.mjs";
+import { CONFIRM_KEY, CONFIRM_TAB_FOCUS, HAS_FOCUS, LINE_BREAK_FOCUS, RANGE_DOWN_FOCUS, WATCH_KEY } from "./runtime-functions.mjs";
 import typeClearState from "./type-clear.mjs";
 
 export async function frameHasFocus(frames, scope, command, backendNodeId) {
   return (await readFrameFocus(frames, scope, command, backendNodeId, HAS_FOCUS)) === true;
+}
+
+// Like frameHasFocus, right before a key: also notes where the key arrives.
+export async function frameWatchesKey(frames, scope, command, backendNodeId) {
+  return (await readFrameFocus(frames, scope, command, backendNodeId, WATCH_KEY)) === true;
+}
+
+export async function frameConfirmsKey(frames, scope, command, backendNodeId) {
+  return (await readFrameFocus(frames, scope, command, backendNodeId, CONFIRM_KEY)) === true;
 }
 
 export async function frameConfirmsTabFocus(frames, scope, command, backendNodeId) {
@@ -54,8 +63,9 @@ const textEvents = (anchor, inputTypes) => [
   { kind: "beforeinput", target: "focus", anchor, inputTypes },
   { kind: "input", target: "focus", anchor, inputTypes, requiresBeforeInput: true },
 ];
+// In a group of radio buttons an arrow key clicks the next button.
+const arrows = ["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"];
 const keyboardClick = (anchor, target) => ({ kind: "click", target, anchor, detail: 0 });
-const spaceEvents = anchor => [keyboardClick(anchor, "space"), { kind: "input", target: "toggle", anchor, inputTypes: [null] }];
 const placement = ["insertText"];
 const lineBreak = ["insertParagraph", "insertLineBreak"];
 const deletion = direction => ["Content", "Word", "SoftLine", "HardLine"].map(unit => `delete${unit}${direction}`);
@@ -78,7 +88,7 @@ export function expectedInput(command, point, rangeCanStepDown = false) {
       ...textEvents("keypress", params.text === "\r" || params.text === "\n" ? lineBreak : placement)] };
     if (typeof code !== "string" || !code) return { expectations: [] };
     if (type === "keyUp") return code === "Space"
-      ? { expectations: [{ kind: "keyup", code }, ...spaceEvents("keyup")] }
+      ? { expectations: [{ kind: "keyup", code }, keyboardClick("keyup", "space")] }
       : { expectations: [{ kind: "keyup", code }] };
     if (type !== "keyDown" && type !== "rawKeyDown") return { expectations: [] };
     const expectations = [{ kind: "keydown", code }];
@@ -89,6 +99,7 @@ export function expectedInput(command, point, rangeCanStepDown = false) {
     else if (code === "Enter") expectations.push(...textEvents(anchor, lineBreak));
     else if (text) expectations.push(...textEvents(anchor, placement));
     if (code === "Enter") expectations.push(keyboardClick(anchor, "enter"));
+    if (arrows.includes(code)) expectations.push({ kind: "click", detail: 0, echo: true });
     if (rangeCanStepDown && isRangeDownKey(command)) expectations.push({ kind: "input", target: "range", anchor: "keydown", inputTypes: [null] });
     return { expectations };
   }
@@ -105,8 +116,10 @@ export function expectedInput(command, point, rangeCanStepDown = false) {
     if (button === 0 && (clickCount === 1 || clickCount === 2)) kinds.push("click");
   }
   const expectations = kinds.map(kind => ({ kind, button, ...position }));
+  // A click on a label also clicks its control, with the same time and point.
+  if (type === "mouseReleased" && button === 0 && clickCount === 1) expectations.push({ kind: "click", button, ...position, echo: true });
   if (type === "mouseReleased" && button === 0 && clickCount === 2) expectations.push({ kind: "dblclick", button, ...position, anchor: "click", target: "anchor" });
-  return { expectations };
+  return { expectations, ...(expectations.length && { pageEdits: true }) };
 }
 
 // Chrome applies browser zoom to the command as it enters the widget and

@@ -82,6 +82,9 @@
 // frame in, through about:blank. A tab that Chrome makes only after its open_tab
 // was stopped leaves the Fonso group, and a restarted worker still knows which
 // group a Fonso used last. The group record of revisions up to 38 isn't read.
+// It no longer takes for the person's what a page answers to the agent's own
+// click or key, also on a slow computer, confirms a key by where it arrived, and
+// names in the refusal what counted.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 43;

@@ -7,6 +7,26 @@ export const RUNTIME_FUNCTION_SHA256 = Object.freeze([
 
 // The extension supplies these functions itself, only on isolated-world nodes.
 export const HAS_FOCUS = "function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }";
+// A page may answer a key by moving the focus, for example from a menu's button
+// into the menu. So whether the key reached its element is seen when it arrives:
+// this checks the focus and then notes where the next trusted keydown lands. It
+// runs in the isolated world of the focus checks, which the page can't reach.
+export const WATCH_KEY = `function() {
+  if (!this.ownerDocument.hasFocus() || this.getRootNode().activeElement !== this) return false;
+  const watch = globalThis.__ckKeyWatch = { target: this, received: false };
+  const listener = event => {
+    if (!event.isTrusted) return;
+    removeEventListener("keydown", listener, true);
+    watch.received = event.composedPath()[0] === this;
+  };
+  addEventListener("keydown", listener, { capture: true, passive: true });
+  return true;
+}`;
+export const CONFIRM_KEY = `function() {
+  const watch = globalThis.__ckKeyWatch;
+  return watch?.target === this && watch.received
+    || this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this;
+}`;
 export const LINE_BREAK_FOCUS = `function() {
   if (!this.ownerDocument.hasFocus() || this.getRootNode().activeElement !== this) return false;
   if (this instanceof HTMLInputElement) return "single_line";

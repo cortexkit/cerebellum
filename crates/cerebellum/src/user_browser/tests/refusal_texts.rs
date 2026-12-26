@@ -79,6 +79,101 @@ fn a_named_cause_reaches_the_agent_as_words_and_other_text_never_does() {
     );
 }
 
+/// Most of these checks run in the extension. The agent must hear what was seen
+/// there, or it can't tell a person at work from a fault of ours.
+#[test]
+fn a_click_that_the_extension_refused_for_the_persons_input_says_what_it_saw() {
+    for (code, told_as) in [
+        ("input.click.main", "there was a click on the page"),
+        ("input.wheel.main", "there was a turn of the mouse wheel"),
+        (
+            "input.keydown.subframe",
+            "there was a key press in an embedded page",
+        ),
+        ("navigation.main", "another page was opened in the tab"),
+    ] {
+        let reply = refused(
+            json!({"reason":"interaction_epoch_changed","interaction_cause":code}),
+            true,
+        );
+        assert_eq!(
+            reply["detail"],
+            json!({"check":"interaction_epoch","cause":code})
+        );
+        let text = told(&reply);
+        assert!(text.contains(told_as), "{code}: {text}");
+        assert!(text.contains("Don't repeat it."), "{code}: {text}");
+    }
+    // An extension before revision 43 names no cause.
+    let reply = refused(json!({"reason":"interaction_epoch_changed"}), true);
+    assert_eq!(reply["outcome"], "outcome_unknown");
+    assert!(reply.get("detail").is_none(), "{reply}");
+    // Only our own codes pass, and only for this reason.
+    let reply = refused(
+        json!({"reason":"interaction_epoch_changed","interaction_cause":"https://private.example/"}),
+        true,
+    );
+    assert_eq!(reply["detail"]["cause"], "unrecognized");
+    assert!(!reply.to_string().contains("private"), "{reply}");
+    let reply = refused(
+        json!({"reason":"frame_stale","interaction_cause":"input.click.main"}),
+        true,
+    );
+    assert!(reply.get("detail").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn the_journal_keeps_why_a_click_ended_as_codes_only() {
+    for (cause, kept) in [
+        (Some("input.click.main"), Some("input.click.main")),
+        (Some("https://private.example/typed"), Some("unrecognized")),
+        (None, None),
+    ] {
+        let fixture = Fixture::new();
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+        let mut refusal = json!({"reason":"interaction_epoch_changed","remedy":"private words"});
+        if let Some(cause) = cause {
+            refusal["interaction_cause"] = json!(cause);
+        }
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .refusals
+            .insert("Input.dispatchMouseEvent", refusal);
+        let args = click(&tab, &snapshot, &reference(&snapshot, "Go"));
+        let (reply, _) = fixture.call(1, args, "allow_30m").await;
+        assert_eq!(reply["reason"], "interaction_epoch_changed", "{reply}");
+        let journal = fixture.planes.browser.journal_export_for_test().await;
+        let closing: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+        assert_eq!(closing["format_version"], "ck-browser-journal/v7");
+        let detail = &closing["detail"];
+        assert_eq!(detail["action"], "click", "{detail}");
+        assert_eq!(detail["outcome"], reply["outcome"], "{detail}");
+        assert_eq!(detail["reason"], "interaction_epoch_changed", "{detail}");
+        assert_eq!(detail["cause"].as_str(), kept, "{detail}");
+        assert!(!journal.contains("private"), "{journal}");
+    }
+}
+
+/// A call that worked keeps the row it always had.
+#[tokio::test]
+async fn the_journal_names_no_reason_for_a_click_that_worked() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let args = click(&tab, &snapshot, &reference(&snapshot, "Go"));
+    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    let journal = fixture.planes.browser.journal_export_for_test().await;
+    let closing: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        closing["detail"],
+        json!({"browser":"user","action":"click","origin":null,"outcome":"ok","input_dispatched":true})
+    );
+}
+
 #[test]
 fn a_command_the_extension_sent_itself_is_named_with_a_next_step() {
     let error = json!({"method":"Target.setAutoAttach","code":-32000,"message":"Not allowed"});

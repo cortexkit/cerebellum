@@ -395,7 +395,7 @@ async function tabReadback(t, afterRelease) {
       samples.push(released ? "after release" : "before input");
       if (released && observe.reply) return observe.reply;
       try {
-        const read = runInNewContext(`(${params.functionDeclaration})`, { document, Element, ShadowRoot });
+        const read = runInNewContext(`(${params.functionDeclaration})`, { document, Element, ShadowRoot, addEventListener: () => {} });
         return { result: { value: read.call(field) } };
       } catch {
         return { exceptionDetails: { text: "Uncaught" } };

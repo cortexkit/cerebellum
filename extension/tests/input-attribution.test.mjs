@@ -284,7 +284,7 @@ async function typing(commands, observed, { field = { localName: "textarea" }, b
     }
     if (bound && method === "Runtime.callFunctionOn") {
       assert.equal(params.objectId, "bound-field");
-      const sample = runInNewContext(`(${params.functionDeclaration})`, { HTMLInputElement, getComputedStyle: () => field.style });
+      const sample = runInNewContext(`(${params.functionDeclaration})`, { HTMLInputElement, getComputedStyle: () => field.style, addEventListener: () => {} });
       return { result: { value: sample.call(field, ...(params.arguments ?? []).map(argument => argument.value)) } };
     }
     const result = await send(target, method, params);
@@ -362,7 +362,7 @@ test("editing defaults on the element focused at keydown match only the reviewed
     assert.equal((await run()).interaction_epoch, epoch, code);
   }
   for (const code of ["Backspace", "ArrowDown", "KeyA", "Escape", "Tab"]) {
-    const field = code === "ArrowDown" ? { localName: "input", type: "radio" } : { localName: "textarea" };
+    const field = code === "ArrowDown" ? { localName: "input", type: "color" } : { localName: "textarea" };
     const { f, epoch, run } = await typing([key("keyDown", code), key("keyUp", code)], (type, event) => {
       if (type === "keyDown") event("input", code === "Backspace" || code === "ArrowDown" ? { target: { ...field } } : {});
     }, { field });
@@ -514,11 +514,6 @@ test("Space matches activation on its focused button, not other elements", async
     if (matches) assert.equal((await run()).interaction_epoch, epoch);
     else await assert.rejects(run(), { reason: "interaction_epoch_changed" });
   }
-  const { f, epoch, run } = await typing([key("keyDown", "Space"), key("keyUp", "Space")], (type, event) => {
-    if (type === "keyDown") event("input");
-  }, { field: checkbox });
-  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
-  assert.equal(await f.epochs.sample(2), epoch + 1);
 });
 
 test("stamped keyboard clicks still derive from Enter and Space anchors", async () => {
@@ -700,7 +695,7 @@ test("the person's Tab between Space keydown and keyup changes the epoch", async
 const mark = (s, id, expectations, timestamp) => s.send("mark", { mark: id, documentId: "document-one", expectations, timestamp });
 const earlier = () => (Date.now() - 30000) / 1000;
 
-test("a lost close expires after one second and a new mark replaces the old one", t => {
+test("a lost close expires after thirty seconds and a new mark replaces the old one", t => {
   // The fixture adds host time to advance(). A pause between calls would
   // otherwise spend the last 10 ms before the pre-expiry event arrives.
   t.mock.method(Date, "now", () => 1_800_000_000_000);
@@ -710,7 +705,7 @@ test("a lost close expires after one second and a new mark replaces the old one"
   const expected = kind => [{ kind, x: 10, y: 20, button: 0 }];
   mark(s, "old-mark", expected("pointerdown"), timestamp);
   mark(s, "new-mark", [...expected("mousedown"), ...expected("mouseup")], timestamp + 0.01);
-  s.advance(990);
+  s.advance(29_990);
   event("pointerdown", timestamp);
   event("mousedown", timestamp + 0.01);
   s.advance(10);
