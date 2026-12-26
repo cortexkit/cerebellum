@@ -220,7 +220,19 @@ impl ConsentDrain {
                 answerable.push(card.clone());
                 continue;
             }
-            let record = session.get(&card.elicitation_id).await?;
+            let record = match session.get(&card.elicitation_id).await {
+                Ok(record) => record,
+                // Cingulate drops a settled card a day after its answer. No
+                // answer to it can be read any more, and keeping it here would
+                // end this pass before the feed at every later call, so that
+                // no other late answer of the conversation would ever count.
+                Err(Ending::NoAnswer) => {
+                    desk.forget(std::slice::from_ref(&card.elicitation_id));
+                    settle_forgotten(&card.elicitation_id);
+                    continue;
+                }
+                Err(ending) => return Err(ending),
+            };
             if !record.is_settled() {
                 // If withdrawal races an answer, keep the settled card for the
                 // answer feed to acknowledge without minting a permission.
@@ -793,6 +805,41 @@ mod tests {
                 .iter()
                 .all(|card| card.applied && card.lifecycle.acked));
             assert_eq!(effects.applied.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_that_cingulate_no_longer_knows_does_not_hold_back_the_others() {
+        for gone in ["elicitation_not_found", "elicitation_not_owner"] {
+            let cingulate = ScriptedCingulate::new();
+            cingulate
+                .then(wire::CONSENT_GET, Reply::Refused(gone))
+                .then(
+                    wire::CONSENT_ANSWERS,
+                    Reply::Result(json!({"records":[
+                        {"elicitation_id":"el_2", "state":"answered", "answered_choice_id":"allow"}
+                    ], "cursor":1})),
+                )
+                .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+            let later = RaisedCard {
+                elicitation_id: "el_2".into(),
+                ..card(CardKind::WebsiteAccessInCall)
+            };
+            let (planes, _dir, store) = planes(
+                &[card(CardKind::AppControl), later],
+                Arc::new(cingulate.clone()),
+            );
+            let later_effects = Effects::new(true);
+            planes
+                .consent_drain
+                .register(CardKind::AppControl, Effects::new(false));
+            planes
+                .consent_drain
+                .register(CardKind::WebsiteAccessInCall, later_effects.clone());
+            ordinary_reply(&invoke(&planes, 1).await);
+            assert_eq!(later_effects.applied.load(Ordering::SeqCst), 1, "{gone}");
+            let kept = store.load().unwrap();
+            assert!(kept.iter().all(|card| card.elicitation_id == "el_2"));
         }
     }
 
