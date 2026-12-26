@@ -766,6 +766,52 @@ mod tests {
         assert_eq!(seen.len(), 9, "all nine published cases are exercised once");
     }
 
+    /// Replies recorded from the vault, before it tagged them, for a login that
+    /// a person allowed once, for a day, until removed, and before cards spoke
+    /// of signing in.
+    #[test]
+    fn recorded_releases_cover_signing_in_only_where_the_person_allowed_it() {
+        const SAMPLES: &[u8] =
+            include_bytes!("../../tests/vectors/secret-use-v1/sign-in/samples.json");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(SAMPLES)),
+            "4c4b014ddcdc9fba1fa35d9673a08a7fab0b7c0d1b76c412465dbb30b3537e87"
+        );
+
+        let cases: serde_json::Value = serde_json::from_slice(SAMPLES).unwrap();
+        let mut releases = Vec::new();
+        for case in cases.as_array().unwrap() {
+            let name = case["case"].as_str().unwrap();
+            for step in case["steps"].as_array().unwrap() {
+                // `listed` holds rows of the vault's lists, which we don't read.
+                let Some(response) = step.get("response") else {
+                    continue;
+                };
+                let step = step["step"].as_str().unwrap();
+                let frame = Zeroizing::new(serde_json::to_vec(response).unwrap());
+                match SecretUseAnswer::from_wire(frame) {
+                    SecretUseAnswer::Released(material) => {
+                        releases.push((name, step, material.sign_in));
+                    }
+                    SecretUseAnswer::VaultAsksPerson(Some(_)) => {}
+                    other => panic!("{name} {step}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            releases,
+            [
+                ("signs_in_once", "released", true),
+                ("signs_in_for_a_day", "released", true),
+                ("signs_in_for_a_day", "next_use", true),
+                ("signs_in_until_removed", "released", true),
+                ("signs_in_until_removed", "next_use", true),
+                ("older_permission_for_the_use_alone", "released", false),
+                ("older_permission_for_the_use_alone", "next_use", false),
+            ]
+        );
+    }
+
     #[test]
     fn refusal_reason_is_an_optional_third_member_and_unknown_words_mean_no_reason() {
         for (word, expected) in [
