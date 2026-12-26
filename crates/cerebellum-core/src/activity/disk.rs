@@ -53,7 +53,8 @@ impl Disk for FileDisk {
                 // A failed rotation must not let this segment grow forever.
                 writeln!(
                     private_fs::create_file(&path)?,
-                    "{{\"do\":\"lost\",\"bytes\":{bytes}}}"
+                    "{{\"t\":{},\"do\":\"lost\",\"bytes\":{bytes}}}",
+                    super::now_ms()
                 )?;
                 return Err(error);
             }

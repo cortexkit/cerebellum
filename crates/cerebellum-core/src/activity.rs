@@ -139,6 +139,11 @@ impl State {
     }
 }
 
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |time| time.as_millis() as u64)
+}
+
 struct Writer {
     send: mpsc::SyncSender<Message>,
     state: Arc<State>,
@@ -149,9 +154,7 @@ struct Writer {
 }
 impl Writer {
     fn line(&self, line: Line) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let t = now.map_or(0, |time| time.as_millis() as u64);
-        if self.send.try_send(Message::Line(t, line)).is_err() {
+        if self.send.try_send(Message::Line(now_ms(), line)).is_err() {
             self.state.lost.fetch_add(1, Relaxed);
         }
     }

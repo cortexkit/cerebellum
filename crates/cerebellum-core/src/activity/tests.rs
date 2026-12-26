@@ -57,7 +57,13 @@ fn begin(log: &ActivityLog) -> Begun {
 fn rows(text: &str) -> Vec<serde_json::Value> {
     text.lines()
         .map(|line| serde_json::from_str(line).unwrap())
+        .inspect(|row: &serde_json::Value| assert!(row["t"].is_u64(), "{row}"))
         .collect()
+}
+
+fn lost(row: &serde_json::Value, of: &str) -> u64 {
+    assert_eq!(row["do"], "lost");
+    row[of].as_u64().unwrap()
 }
 
 struct Hang {
@@ -117,7 +123,7 @@ fn hanging_disk_never_holds_producers_and_full_queue_counts_loss() {
     assert!(log.flush(WAIT));
     let lines = rows(&log.lines());
     assert_eq!(lines[0]["how"], "first");
-    assert_eq!(lines[1], serde_json::json!({"do":"lost", "count":3}));
+    assert_eq!(lost(&lines[1], "count"), 3);
     assert_eq!(lines[2]["do"], "begin");
     assert_eq!(lines[3]["how"], "completed");
     assert_eq!(lines[4]["how"], "after_loss");
@@ -161,10 +167,7 @@ fn full_disk_degrades_on_second_failure_and_clears_after_recovery() {
     note(&log, "recovered");
     assert!(log.flush(WAIT));
     assert_eq!(log.trouble(), None);
-    assert_eq!(
-        rows(&log.lines())[0],
-        serde_json::json!({"do":"lost", "count":2})
-    );
+    assert_eq!(lost(&rows(&log.lines())[0], "count"), 2);
     assert_eq!(rows(&log.lines())[1]["how"], "recovered");
 }
 
@@ -382,15 +385,14 @@ fn failed_rotation_truncates_the_active_segment_and_explains_the_loss() {
     fs::create_dir(data.file("activity.1.jsonl")).unwrap();
     note(&log, "cannot_rotate");
     assert!(log.flush(WAIT));
-    assert_eq!(
-        rows(&fs::read_to_string(&path).unwrap()),
-        [serde_json::json!({"do":"lost", "bytes":original})]
-    );
+    let left = rows(&fs::read_to_string(&path).unwrap());
+    assert_eq!(left.len(), 1);
+    assert_eq!(lost(&left[0], "bytes"), original);
     fs::remove_dir(data.file("activity.1.jsonl")).unwrap();
     note(&log, "recovered");
     assert!(log.flush(WAIT));
     let lines = rows(&fs::read_to_string(path).unwrap());
-    assert_eq!(lines[1], serde_json::json!({"do":"lost", "count":1}));
+    assert_eq!(lost(&lines[1], "count"), 1);
     assert_eq!(lines[2]["how"], "recovered");
 }
 

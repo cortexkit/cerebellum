@@ -19,7 +19,8 @@ pub(super) fn run(
         let (mut count, mut answer) = (0, None);
         let lost = state.lost.swap(0, Relaxed);
         if lost != 0 {
-            let _ = writeln!(text, "{{\"do\":\"lost\",\"count\":{lost}}}");
+            let t = super::now_ms();
+            let _ = writeln!(text, "{{\"t\":{t},\"do\":\"lost\",\"count\":{lost}}}");
         }
         let pending = std::iter::once(first).chain(queue.try_iter());
         for item in pending.take(capacity) {
