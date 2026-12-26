@@ -65,7 +65,11 @@ impl Drop for Task {
 #[cfg(not(test))]
 pub(crate) fn start(grants: std::sync::Arc<AgentGrants>) -> Task {
     Task(tokio::spawn(async move {
-        tokio::join!(grants.run_fleet_outbox(), grants.run_key_book_watch());
+        tokio::join!(
+            grants.run_fleet_outbox(),
+            grants.run_key_book_watch(),
+            grants.run_mark_folder_proof(),
+        );
     }))
 }
 

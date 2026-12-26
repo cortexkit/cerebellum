@@ -298,29 +298,133 @@ async fn a_mark_is_written_only_into_a_folder_that_no_backup_holds() {
 async fn the_folder_of_the_mark_is_proven_once_for_each_start() {
     let mut desk = Desk::new();
     let asked = |desk: &Desk| desk.time_machine.asked.load(Ordering::SeqCst);
-    // The first two marks fail their proof, so each of them asks before and
-    // after it tried to leave the folder out.
-    desk.time_machine.leaves_out.store(false, Ordering::SeqCst);
-    desk.deliver(&permission(1)).await.unwrap();
     desk.deliver(&removal(20, 1)).await.unwrap();
-    assert_eq!(asked(&desk), 4);
-    assert!(!desk.mark().exists());
-
-    desk.time_machine.leaves_out.store(true, Ordering::SeqCst);
-    desk.deliver(&removal(21, 2)).await.unwrap();
     let first = std::fs::read(desk.mark()).unwrap();
-    desk.deliver(&removal(22, 3)).await.unwrap();
+    desk.deliver(&removal(21, 2)).await.unwrap();
     assert_ne!(std::fs::read(desk.mark()).unwrap(), first, "two marks");
-    assert_eq!(asked(&desk), 5, "one question for both");
+    assert_eq!(asked(&desk), 1, "one question for both");
 
     // A folder that is made anew has lost the property.
     std::fs::remove_dir_all(desk.mark().parent().unwrap()).unwrap();
-    desk.deliver(&removal(23, 4)).await.unwrap();
+    desk.deliver(&removal(22, 3)).await.unwrap();
+    assert!(!desk.mark().exists(), "not before the new proof");
+    assert_eq!(asked(&desk), 1);
+    desk.grants.prove_mark_folder().await;
     assert!(desk.mark().exists());
-    assert_eq!(asked(&desk), 6);
+    assert_eq!(asked(&desk), 2);
     desk.restart();
+    desk.deliver(&removal(23, 4)).await.unwrap();
+    assert_eq!(asked(&desk), 3);
+
+    // Without a proof it's asked before and after it tried to leave the folder out, and the
+    // next mark that is missing leads to the same again.
+    desk.time_machine.leaves_out.store(false, Ordering::SeqCst);
+    desk.restart();
+    assert_eq!(asked(&desk), 5);
     desk.deliver(&removal(24, 5)).await.unwrap();
+    desk.grants.prove_mark_folder().await;
     assert_eq!(asked(&desk), 7);
+    assert!(!desk.mark().exists());
+    desk.time_machine.leaves_out.store(true, Ordering::SeqCst);
+    desk.grants.prove_mark_folder().await;
+    assert!(desk.mark().exists());
+}
+
+/// Another program can make the folder anew between two marks. It has the same name then,
+/// and no longer the property.
+#[tokio::test]
+async fn a_folder_that_was_replaced_gets_no_mark_before_its_own_proof() {
+    let desk = Desk::ready().await;
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    let folder = desk.mark().parent().unwrap().to_owned();
+    // The first one stays there under another name, so that its number isn't given again.
+    std::fs::rename(&folder, folder.with_extension("aside")).unwrap();
+    cerebellum_core::private_fs::create_dir_all(&folder).unwrap();
+    desk.deliver(&removal(21, 2)).await.unwrap();
+    assert!(!desk.mark().exists());
+    desk.grants.prove_mark_folder().await;
+    assert!(desk.mark().exists());
+}
+
+/// The program that proves it can take half a minute. An email and a website have to pass
+/// their check meanwhile, and no mark may be there yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_proof_holds_up_no_email_and_no_website_and_no_mark_comes_before_it() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let time_machine = Arc::clone(&desk.time_machine);
+    time_machine.proven_at_start.store(false, Ordering::SeqCst);
+    desk.restart();
+    let asked = time_machine.asked.load(Ordering::SeqCst);
+    let old = std::fs::read(desk.mark()).unwrap();
+
+    // Also after a failed check, or a blocked step would keep this test from ending.
+    struct Busy(Arc<TimeMachine>);
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            self.0.busy.store(false, Ordering::SeqCst);
+        }
+    }
+    let busy = Busy(Arc::clone(&time_machine));
+    time_machine.busy.store(true, Ordering::SeqCst);
+    let grants = Arc::clone(&desk.grants);
+    let proof = tokio::spawn(async move { grants.run_mark_folder_proof().await });
+    let limit = std::time::Duration::from_secs(20);
+    let until = async |what: &dyn Fn() -> bool| {
+        let waiting = async {
+            while !what() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(limit, waiting).await.unwrap();
+    };
+    until(&|| time_machine.asked.load(Ordering::SeqCst) > asked).await;
+
+    // A change needs a new mark. On a task of its own, so that one that waits for the proof
+    // ends this test instead of holding it up.
+    let grants = Arc::clone(&desk.grants);
+    let changes = tokio::spawn(async move {
+        grants.take_key_book(book().to_string().as_bytes()).await;
+        let container = URL_SAFE_NO_PAD.encode(removal(20, 1));
+        grants.deliver_shared(&container).await.unwrap();
+    });
+    let changed = tokio::time::timeout(limit, changes).await;
+    changed.expect("the removal waited for the proof").unwrap();
+    let email = super::mail::email_to(&desk, CEDAR, &["ada@acme.com"]);
+    let checked = tokio::time::timeout(limit, email).await;
+    let checked = checked.expect("the email waited for the proof");
+    assert_eq!(checked, super::mail::Verdict::Asks);
+    assert!(!desk.allows(SITE, COMPOSE), "the removal counts at once");
+    assert!(!desk.mark().exists(), "neither the old mark nor a new one");
+
+    drop(busy);
+    until(&|| desk.mark().exists()).await;
+    assert_ne!(std::fs::read(desk.mark()).unwrap(), old);
+    assert_eq!(time_machine.asked.load(Ordering::SeqCst), asked + 1);
+    proof.abort();
+
+    // The next start has the mark, so nothing pauses.
+    desk.deliver(&permission(2)).await.unwrap();
+    desk.restart();
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+/// The module ended before the proof was done.
+#[tokio::test]
+async fn a_start_after_one_without_a_proof_pauses() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.time_machine
+        .proven_at_start
+        .store(false, Ordering::SeqCst);
+    desk.restart();
+    assert!(desk.allows(SITE, COMPOSE), "the old mark still fits");
+    desk.deliver(&removal(20, 5)).await.unwrap();
+    assert!(!desk.mark().exists());
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.caught_up().await;
+    assert!(desk.allows(SITE, COMPOSE));
 }
 
 #[tokio::test]

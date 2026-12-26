@@ -380,6 +380,11 @@ impl Approvals for Settings {
 pub(super) struct TimeMachine {
     pub(super) leaves_out: AtomicBool,
     pub(super) asked: AtomicUsize,
+    /// Whether a start has its proof at once. If not, the test lets the task run that proves
+    /// it in the background.
+    pub(super) proven_at_start: AtomicBool,
+    /// While this is set, no question gets an answer.
+    pub(super) busy: AtomicBool,
 }
 
 struct Tool(Arc<TimeMachine>);
@@ -393,6 +398,9 @@ impl BackupExclusion for Tool {
     }
     fn is_excluded(&self, _: &Path) -> Result<bool, ToolError> {
         self.0.asked.fetch_add(1, Ordering::SeqCst);
+        while self.0.busy.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         Ok(self.0.leaves_out.load(Ordering::SeqCst))
     }
 }
@@ -415,6 +423,15 @@ use crate::deleted_fonso::EndedAgents;
 impl Desk {
     /// A computer that is in a group but holds no record yet.
     pub(super) fn new() -> Self {
+        Self::with_time_machine(TimeMachine {
+            leaves_out: AtomicBool::new(true),
+            asked: AtomicUsize::new(0),
+            proven_at_start: AtomicBool::new(true),
+            busy: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn with_time_machine(time_machine: TimeMachine) -> Self {
         let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-shared");
         let module = scratch.path().join("cortexkit").join("cerebellum");
         cerebellum_core::private_fs::create_dir_all(&module.join("journal")).unwrap();
@@ -422,10 +439,7 @@ impl Desk {
         let uptime = TestWebsiteClock::new();
         let devices = Arc::new(Devices::new());
         let ended = EndedAgents::default();
-        let time_machine = Arc::new(TimeMachine {
-            leaves_out: AtomicBool::new(true),
-            asked: AtomicUsize::new(0),
-        });
+        let time_machine = Arc::new(time_machine);
         let (grants, rules) = start(
             &module,
             (&clock, &uptime),
@@ -603,6 +617,10 @@ fn start(
         .with_ended_agents(ended.clone())
         .with_fleet(fleet, &rules);
     grants.fleet.set_carrier(Arc::new(Line(devices.clone())));
+    let folder = grants.fleet.mark_folder.as_ref().unwrap();
+    if time_machine.proven_at_start.load(Ordering::SeqCst) && folder.prove().is_ok() {
+        grants.mark_folder_is_proven();
+    }
     (Arc::new(grants), Arc::new(rules))
 }
 

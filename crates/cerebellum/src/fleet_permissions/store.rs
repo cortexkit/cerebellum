@@ -20,10 +20,11 @@
 //! out of every backup, so after a restore the two don't match, and the shared
 //! permissions pause until every removal was delivered again.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use cerebellum_core::format_floor::DurableFormat;
 use cortexkit_fleet_guard::cortexkit_fleet_records::{Cancel, Computers, Record};
@@ -345,22 +346,25 @@ pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
 pub(super) struct Place {
     file: PathBuf,
     mark: PathBuf,
-    /// Keeps a folder out of the backups that the operating system makes.
-    /// `None` where it makes none.
-    exclusion: Option<Box<dyn BackupExclusion>>,
-    /// Whether the operating system said since this start that it leaves the
-    /// mark's folder out.
-    known_left_out: Cell<bool>,
+    mark_folder: Arc<MarkFolder>,
 }
 
 impl Place {
     pub(super) fn new(module: &Path, exclusion: Option<Box<dyn BackupExclusion>>) -> Self {
+        let folder = module.join(MARK_FOLDER);
         Self {
             file: module.join("journal").join(FILE),
-            mark: module.join(MARK_FOLDER).join(MARK_FILE),
-            exclusion,
-            known_left_out: Cell::new(false),
+            mark: folder.join(MARK_FILE),
+            mark_folder: Arc::new(MarkFolder {
+                folder,
+                exclusion,
+                proven: Mutex::default(),
+            }),
         }
+    }
+
+    pub(super) fn mark_folder(&self) -> Arc<MarkFolder> {
+        Arc::clone(&self.mark_folder)
     }
 
     pub(super) fn load(&self) -> Result<Option<Saved>, Unusable> {
@@ -386,38 +390,98 @@ impl Place {
     /// backups. Without a mark the next start pauses until the removals were
     /// delivered again. That is the safe side: a mark that came back together
     /// with an old journal would hide the removals that are missing.
+    ///
+    /// The records are locked meanwhile, so this never asks the operating system about
+    /// the folder. It fails until [`MarkFolder::prove`] has done that.
     pub(super) fn save_mark(&self, mark: &Mark) -> io::Result<()> {
-        let saved = self
-            .leave_folder_out_of_backups()
-            .and_then(|()| save_private_atomic(&self.mark, mark.as_str().as_bytes()));
+        let folder = &self.mark_folder;
+        let saved = folder.is_left_out().and_then(|()| {
+            save_private_atomic(&self.mark, mark.as_str().as_bytes())?;
+            // Saving makes the folder anew if it has just disappeared.
+            folder.is_left_out()
+        });
         if saved.is_err() {
             // The old one belongs to a state that is gone.
             let _ = std::fs::remove_file(&self.mark);
         }
         saved
     }
+}
 
-    /// The proof starts a program up to three times and can take half a minute, and
-    /// the records are locked meanwhile. So it's done once for each start. That is
-    /// enough, because the exclusion is a property of the folder and survives when
-    /// the file in it is written again. A folder that has disappeared is made anew
-    /// without that property, so it needs a new proof. A proof that failed isn't
-    /// remembered, and the next mark tries again.
-    fn leave_folder_out_of_backups(&self) -> io::Result<()> {
-        let folder = self.mark.parent().unwrap_or(Path::new("."));
-        if self.known_left_out.get() && folder.is_dir() {
+/// The folder of the mark, and whether it's known to stay out of backups.
+///
+/// The proof starts a program up to three times and can take half a minute. An email or a
+/// website would wait that long for the locks of the records, so it's done without them, by
+/// [`super::AgentGrants::run_mark_folder_proof`].
+pub(super) struct MarkFolder {
+    folder: PathBuf,
+    /// Keeps a folder out of the backups that the operating system makes.
+    /// `None` where it makes none.
+    exclusion: Option<Box<dyn BackupExclusion>>,
+    /// The folder that the operating system said since this start that it leaves out. The
+    /// exclusion is a property of the folder itself, so one proof is enough for each
+    /// start, and one that was made anew under the same name needs its own.
+    proven: Mutex<Option<FolderId>>,
+}
+
+/// Tells a folder from another one that has its name later.
+type FolderId = (u64, u64, Option<SystemTime>);
+
+fn folder_id(folder: &Path) -> io::Result<FolderId> {
+    let metadata = std::fs::symlink_metadata(folder)?;
+    if !metadata.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    #[cfg(unix)]
+    let (device, number) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    // Nothing has to be proven there, see `Fleet::production`.
+    #[cfg(not(unix))]
+    let (device, number) = (0, 0);
+    Ok((device, number, metadata.created().ok()))
+}
+
+impl MarkFolder {
+    fn proven(&self) -> MutexGuard<'_, Option<FolderId>> {
+        self.proven.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether no mark can be written before [`Self::prove`] has worked.
+    pub(super) fn needs_proof(&self) -> bool {
+        self.is_left_out().is_err()
+    }
+
+    /// Never waits for the operating system's program.
+    fn is_left_out(&self) -> io::Result<()> {
+        if self.exclusion.is_none() {
             return Ok(());
         }
-        self.known_left_out.set(false);
-        cerebellum_core::private_fs::create_dir_all_durable(folder)?;
+        let proven = *self.proven();
+        if proven.is_some() && proven == folder_id(&self.folder).ok() {
+            return Ok(());
+        }
+        Err(io::Error::other("nobody has proven that no backup has it"))
+    }
+
+    /// Make sure that the folder stays out of backups, and prove it. It can take half a
+    /// minute, so hold none of the locks. A proof that failed isn't remembered.
+    pub(super) fn prove(&self) -> io::Result<()> {
         let Some(exclusion) = &self.exclusion else {
             return Ok(());
         };
-        let excluded = || matches!(exclusion.is_excluded(folder), Ok(true));
-        if excluded() || (exclusion.add_exclusion(folder).is_ok() && excluded()) {
-            self.known_left_out.set(true);
-            return Ok(());
+        cerebellum_core::private_fs::create_dir_all_durable(&self.folder)?;
+        let before = folder_id(&self.folder)?;
+        let excluded = || matches!(exclusion.is_excluded(&self.folder), Ok(true));
+        if !excluded() && !(exclusion.add_exclusion(&self.folder).is_ok() && excluded()) {
+            return Err(io::Error::other("the folder would be backed up"));
         }
-        Err(io::Error::other("the folder would be backed up"))
+        // The answer is about the folder that was there all the time.
+        if folder_id(&self.folder)? != before {
+            return Err(io::Error::other("the folder was replaced meanwhile"));
+        }
+        *self.proven() = Some(before);
+        Ok(())
     }
 }

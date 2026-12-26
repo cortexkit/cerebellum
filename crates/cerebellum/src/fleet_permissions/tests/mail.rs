@@ -43,7 +43,7 @@ fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> SendScope<'a>
 
 /// What becomes of an email before anything is made in Mail.
 #[derive(Debug, PartialEq, Eq)]
-enum Verdict {
+pub(super) enum Verdict {
     Goes,
     Asks,
     Refused,
@@ -73,7 +73,7 @@ async fn verdict(desk: &Desk, scope: SendScope<'_>, allows_count: bool) -> Verdi
 }
 
 /// A new email from Ada's account.
-async fn email_to(desk: &Desk, agent: &str, to: &[&str]) -> Verdict {
+pub(super) async fn email_to(desk: &Desk, agent: &str, to: &[&str]) -> Verdict {
     verdict(desk, scope(agent, ADA, &strings(to)), true).await
 }
 
@@ -978,8 +978,12 @@ async fn after_a_restore_every_email_asks_until_a_forgotten_no_was_delivered_aga
 /// the email rules says that there was a "Don't allow".
 #[tokio::test]
 async fn a_lost_file_without_a_mark_doesnt_forget_that_the_person_forbade_something() {
-    let mut desk = Desk::new();
-    desk.time_machine.leaves_out.store(false, Ordering::SeqCst);
+    let mut desk = Desk::with_time_machine(TimeMachine {
+        leaves_out: AtomicBool::new(false),
+        asked: AtomicUsize::new(0),
+        proven_at_start: AtomicBool::new(true),
+        busy: AtomicBool::new(false),
+    });
     desk.caught_up().await;
     local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
     let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();

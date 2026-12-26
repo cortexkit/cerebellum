@@ -65,7 +65,9 @@
 //! 3. The locks of `AgentGrants`, for the moment in which the rows are replaced.
 //!
 //! Nobody may wait for an earlier one while holding a later one. A step is therefore
-//! async up to the first lock and never waits for anything but the disk afterwards.
+//! async up to the first lock and never waits for anything but the disk afterwards. The
+//! proof that the mark's folder stays out of backups starts other programs, so it's done
+//! without any of them.
 //! An email that was being handed to Mail is waited for only once all of them are
 //! released.
 
@@ -121,7 +123,7 @@ use approvals::Approvals;
 use carrier::Carrier;
 use health::Trouble;
 use rules::Known;
-use store::{Computer, Place, RequestedRemoval, Saved, WishedRemoval};
+use store::{Computer, MarkFolder, Place, RequestedRemoval, Saved, WishedRemoval};
 
 /// The signed records of this computer. The default keeps them in memory only,
 /// for tests and probes that must not touch the person's data.
@@ -136,6 +138,11 @@ pub(crate) struct Fleet {
     approvals: OnceLock<Arc<dyn Approvals>>,
     /// Wakes the task that talks to Connected Devices.
     work: tokio::sync::Notify,
+    /// The folder of the mark. `None` for records in memory.
+    mark_folder: Option<Arc<MarkFolder>>,
+    /// Wakes the task that proves that the folder stays out of backups, because a mark
+    /// couldn't be written without that.
+    mark_waits: tokio::sync::Notify,
     /// Wakes the reader of removals when it has one to confirm that was carried out later
     /// than it was asked for.
     carried_out: tokio::sync::Notify,
@@ -351,8 +358,10 @@ impl Fleet {
             }
             Err(unusable) => records.unusable = Some(unusable),
         }
+        let mark_folder = Some(place.mark_folder());
         records.place = Some(place);
         Self {
+            mark_folder,
             health: AtomicU16::new(Trouble::all_of(&records)),
             records: Mutex::new(records),
             ..Self::default()
@@ -871,14 +880,59 @@ impl AgentGrants {
     }
 
     /// The mark follows the state. A failure isn't one of the step: it only makes
-    /// the next start pause, and the next change tries again.
+    /// the next start pause. The proof that the folder needs is then done again without
+    /// the locks, and writes the mark.
     fn save_mark(&self, records: &mut Records) {
         let mark = records.saved.as_ref().and_then(|saved| saved.state.mark());
         if let (Some(place), Some(next)) = (&records.place, &mark) {
             if records.mark.as_ref() != Some(next) {
                 records.mark = place.save_mark(next).is_ok().then(|| next.clone());
+                // A full disk isn't a reason: then the proof would be good and the mark
+                // would fail again at once.
+                if records.mark.is_none() && place.mark_folder().needs_proof() {
+                    self.fleet.mark_waits.notify_one();
+                }
             }
         }
+    }
+
+    /// Prove once in each start that the folder of the mark stays out of backups, and again
+    /// whenever a mark couldn't be written without it.
+    async fn run_mark_folder_proof(&self) {
+        loop {
+            self.prove_mark_folder().await;
+            self.fleet.mark_waits.notified().await;
+        }
+    }
+
+    async fn prove_mark_folder(&self) {
+        let folder = self.fleet.mark_folder.clone();
+        let Some(folder) = folder.filter(|folder| folder.needs_proof()) else {
+            return;
+        };
+        // The email rules and the records stay free while this blocks. It has a thread of
+        // its own because the module's end waits for the runtime's threads, and must not
+        // wait half a minute for this.
+        let (done, proof) = tokio::sync::oneshot::channel();
+        let thread = std::thread::Builder::new().name("mark-folder-proof".into());
+        let started = thread.spawn(crate::thread_entry::protect(move || {
+            let _ = done.send(folder.prove().is_ok());
+        }));
+        if started.is_ok() && proof.await.unwrap_or(false) {
+            self.mark_folder_is_proven();
+        }
+    }
+
+    /// Write the mark that waited for the proof.
+    fn mark_folder_is_proven(&self) {
+        crate::journal::off_worker(|| {
+            let mut records = self.fleet.records();
+            // Before the first look at the records, the missing mark is what says that a
+            // removal may be missing, too.
+            if records.opened {
+                self.save_mark(&mut records);
+            }
+        });
     }
 
     /// The website rows that wait for the person's confirmation on this computer. They
