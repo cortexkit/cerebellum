@@ -20,7 +20,7 @@ async fn a_crowded_future_second_changes_neither_the_floor_nor_todays_count() {
     let future = START + 24 * HOUR;
     let mut messages = mails(1_001, future, 0);
     messages.push(message(1, START + 1));
-    let floor = START + 1 - 48 * HOUR;
+    let floor = START - 48 * HOUR;
 
     checks.mail.replace(messages.clone());
     assert_eq!(checks.check(START + 2).await, (1, false));
@@ -85,7 +85,11 @@ async fn a_short_rollback_from_an_unfinished_or_finished_pass_keeps_what_was_see
             assert_eq!(pass.newest_second, Some(last_seen));
         }
 
-        let floor = if finished { last_seen } else { START } - 48 * HOUR;
+        let floor = if finished {
+            START - 2
+        } else {
+            START - 24 * HOUR
+        } - 48 * HOUR;
         messages.push(uncounted);
         checks.mail.replace(messages.clone());
         let asked = checks.mail.questions().len();
@@ -150,7 +154,7 @@ async fn the_1001st_match_counts_but_the_rest_of_its_crowded_second_does_not() {
             let memory = checks.memory();
             if matches == 1_000 {
                 assert_eq!(memory.seen.len(), 1_000);
-                assert_eq!(memory.floor, received - 48 * HOUR);
+                assert_eq!(memory.floor, START - 48 * HOUR);
             } else {
                 assert!(memory.seen.is_empty());
                 assert_eq!(memory.floor, received + 1);

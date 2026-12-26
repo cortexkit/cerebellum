@@ -203,10 +203,12 @@ async fn one_hundred_and_twenty_come_in_three_checks() {
         let mut checks = Checks::begun(page, 1_000).await;
         checks.mail.replace(messages.clone());
         assert_eq!(checks.pass(now).await, [50, 50, 20], "pages of {page}");
+        assert_eq!(checks.memory().floor, START - 48 * HOUR);
+        assert_eq!(checks.memory().seen.len(), 120);
+        assert_eq!(checks.pass(now).await, [0]);
         let memory = checks.memory();
         assert_eq!(memory.floor, START + (72 - 48) * HOUR);
         assert_eq!(memory.seen.len(), 49, "older mail is forgotten");
-        assert_eq!(checks.pass(now).await, [0]);
     }
 }
 
@@ -298,6 +300,8 @@ async fn the_floor_follows_the_newest_mail_of_any_kind_and_never_goes_back() {
     let mine = message(1, START + HOUR);
     let mut unreadable = message(2, START + 60 * HOUR);
     unreadable.readable = false;
+    // Let a pass finish at this time before driving the floor with newer mail.
+    assert_eq!(checks.check(now).await, (0, false));
     for (newest, floor) in [
         (other(3, START + 50 * HOUR), START + 2 * HOUR),
         (unreadable.clone(), START + 12 * HOUR),
@@ -320,6 +324,22 @@ async fn the_floor_follows_the_newest_mail_of_any_kind_and_never_goes_back() {
         checks.pass(now).await;
         assert_eq!(checks.memory().floor, START + 13 * HOUR);
     }
+}
+
+#[tokio::test]
+async fn a_gap_between_passes_does_not_close_the_window_for_late_mail() {
+    let mut checks = Checks::begun(1, 1).await;
+    let new = START + 70 * HOUR;
+    let late = Message::new("account-b", 2, START + HOUR, ADDRESS);
+    let first = message(1, new);
+    checks.mail.replace(vec![first.clone(), other(1, new + 1)]);
+    assert_eq!(checks.check(new + 2).await, (1, true));
+    // The continuation happens much later, but it doesn't start a new pass.
+    assert_eq!(checks.check(new + 3 * HOUR).await, (0, false));
+    assert_eq!(checks.memory().previous_start, Some(new + 2));
+    checks.mail.replace(vec![first, late]);
+    assert_eq!(checks.pass(new + 3 * HOUR).await.iter().sum::<u32>(), 1);
+    assert_eq!(checks.pass(new + 3 * HOUR).await.iter().sum::<u32>(), 0);
 }
 
 #[tokio::test]
@@ -417,6 +437,7 @@ async fn copies_of_a_mail_in_two_accounts_count_once() {
         messages.push(other(1, between + 48 * HOUR));
         checks.mail.replace(messages);
         let now = START + 60 * HOUR;
+        assert_eq!(checks.check(now).await, (0, false));
         assert_eq!(checks.check(now).await, (0, false));
         assert_eq!(checks.memory().floor, between);
         assert_eq!(checks.check(now).await, (0, false));
@@ -611,6 +632,7 @@ async fn a_cursor_that_is_not_for_this_permission_starts_over() {
 fn cursor_for(grant: GrantDigest) -> String {
     let memory = Memory {
         floor: START - 48 * HOUR,
+        previous_start: None,
         seen: Default::default(),
         pass: None,
     };
@@ -624,11 +646,13 @@ fn the_longest_cursor_fits_and_keeps_every_member() {
     let position = Position::new(message(1, START).key());
     let memory = Memory {
         floor: START - 48 * HOUR,
+        previous_start: Some(START - 10),
         seen: (0..MAX_SEEN as u64)
             .map(|number| (hash(number), START - number as i64))
             .collect(),
         pass: Some(Pass {
             first: true,
+            started: START + 1,
             bound: START,
             position: Some(position),
             newest_second: Some(START - 1),
@@ -639,14 +663,42 @@ fn the_longest_cursor_fits_and_keeps_every_member() {
     assert!(cursor.len() <= 16 * 1024, "{}", cursor.len());
     // Twelve bytes for a mail, and little else.
     let bytes = URL_SAFE_NO_PAD.decode(&cursor).unwrap();
-    assert_eq!(bytes.len(), 12 * MAX_SEEN + 1 + 43 + 8 + 1 + 8 + 40 + 8);
+    assert_eq!(
+        bytes.len(),
+        12 * MAX_SEEN + 1 + 43 + 8 + 8 + 1 + 8 + 8 + 40 + 8
+    );
+    assert_eq!(bytes[0], 2, "version 1 readers reject any other version");
 
     let read = Memory::decode(&grant(), &cursor).unwrap();
     assert_eq!(read.floor, memory.floor);
+    assert_eq!(read.previous_start, memory.previous_start);
     assert!(read.seen == memory.seen);
     let pass = read.pass.unwrap();
     assert!(pass.first);
     assert_eq!(pass.bound, START);
+    assert_eq!(pass.started, START + 1);
     assert_eq!(pass.position, Some(position));
     assert_eq!(pass.newest_second, Some(START - 1));
+}
+
+#[tokio::test]
+async fn a_version_one_cursor_keeps_its_floor_and_counts_from_there() {
+    let checks = Checks::begun(25, 1_000).await;
+    let received = START + 1;
+    checks.mail.replace(vec![message(1, received)]);
+    // Version 1 ended a finished cursor immediately after the flags and seen entries.
+    let mut old = vec![1];
+    old.extend(grant().bytes());
+    old.extend((START - 48 * HOUR).to_be_bytes());
+    old.push(0);
+    let old = URL_SAFE_NO_PAD.encode(old);
+    let upgraded = checks.ask(Some(&old), received + 1).await.unwrap();
+    assert!(!upgraded.reset);
+    assert_eq!(upgraded.count, 1);
+    let again = checks
+        .ask(Some(&upgraded.cursor), received + 1)
+        .await
+        .unwrap();
+    assert!(!again.reset);
+    assert_eq!(again.count, 0);
 }

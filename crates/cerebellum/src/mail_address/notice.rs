@@ -10,8 +10,7 @@ use super::{
     SourceError,
 };
 
-/// How long before the newest mail of a pass a mail can arrive late and still be
-/// reported as new.
+/// How far back a pass must leave room for late mail.
 const WINDOW_SECONDS: i64 = 48 * 60 * 60;
 /// The most new mail one check counts.
 const MAX_COUNT: u32 = 50;
@@ -67,6 +66,7 @@ pub(super) async fn check(
     let reset = cursor.is_some() && known.is_none();
     let mut memory = known.unwrap_or_else(|| Memory {
         floor: call_second.saturating_sub(WINDOW_SECONDS),
+        previous_start: None,
         seen: Default::default(),
         pass: Some(Pass::begin(true, call_second)),
     });
@@ -84,6 +84,7 @@ pub(super) async fn check(
     let mut count = 0;
     let mut looked_at = 0;
     let mut skipped = 0;
+    let mut without_date = 0;
     let more = loop {
         // After a clock correction, the position may already be past the
         // shortened range. Seen entries beyond the bound still remember mail.
@@ -105,6 +106,8 @@ pub(super) async fn check(
             Err(error) if pass.position == start => return Err(error),
             Err(_) => break true,
         };
+        // The same unplaced mails are visible on every page, regardless of position.
+        without_date = without_date.max(page.without_date());
         let mut processed = 0;
         for entry in page.entries() {
             // The floor can advance while there are still entries on this page.
@@ -157,15 +160,21 @@ pub(super) async fn check(
     };
     if more {
         memory.pass = Some(pass);
-    } else if let Some(newest) = pass.newest_second {
-        memory.advance_floor(newest.saturating_sub(WINDOW_SECONDS));
+    } else {
+        // Time between passes shouldn't close the window for mail that hasn't
+        // arrived yet. The size limit above can still move the floor farther:
+        // it counts a match before forgetting the oldest second.
+        if let (Some(newest), Some(previous)) = (pass.newest_second, memory.previous_start) {
+            memory.advance_floor(newest.min(previous).saturating_sub(WINDOW_SECONDS));
+        }
+        memory.previous_start = Some(pass.started);
     }
     Ok(NewMail {
         address: reader.address.to_owned(),
         cursor: memory.encode(&reader.grant),
         count,
         more,
-        skipped,
+        skipped: skipped + without_date,
         reset,
     })
 }

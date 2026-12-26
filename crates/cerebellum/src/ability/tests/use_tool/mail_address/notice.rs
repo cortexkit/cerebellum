@@ -256,9 +256,10 @@ async fn the_catalog_row_is_for_automations_only_and_needs_no_fonso() {
 
 #[tokio::test]
 async fn the_first_check_gives_the_address_a_cursor_and_a_count_of_zero() {
-    let Some(rig) = automation().await else {
+    let Some(mut rig) = automation().await else {
         return;
     };
+    rig.set_mail_notice_clock(TEN_AM_MS);
     let reply = rig.ask(json!({}), None).await;
     let cursor = reply["cursor"].as_str().unwrap();
     assert!(!cursor.is_empty() && cursor.len() <= 16 * 1024);

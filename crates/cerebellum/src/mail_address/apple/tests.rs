@@ -32,6 +32,18 @@ const ADDRESS: &str = "billing@example.com";
 /// So much later than asked for a wait can end on a Mac.
 const LATE: Duration = Duration::from_millis(100);
 
+#[test]
+fn a_mail_without_a_date_is_reported_without_giving_it_a_position() {
+    let mut undated = letter("account-a", 1, 10);
+    undated.date = None;
+    let mut rig = rig(vec![undated, letter("account-a", 2, 20)]);
+    let page = rig.newest(50).unwrap();
+    assert_eq!(page.without_date(), 1);
+    assert_eq!(page.entries().len(), 1);
+    assert_eq!(page.entries()[0].position().unwrap().received_second, 20);
+    assert_eq!(rig.newest(50).unwrap().without_date(), 1);
+}
+
 #[derive(Clone)]
 struct Letter {
     account: &'static str,
