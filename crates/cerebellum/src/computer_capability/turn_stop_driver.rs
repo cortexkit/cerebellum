@@ -56,13 +56,14 @@ impl PlatformDriver for Driver {
 
     fn dispatch_fronted(
         &mut self,
+        leave: cerebellum_computer::dispatch::MayAct,
         request: FrontedDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<cerebellum_computer::dispatch::BracketReport, DriverError> {
         self.fronted
             .as_mut()
             .expect("a fronted wire fixture")
-            .dispatch_fronted(request, cancelled)
+            .dispatch_fronted(leave, request, cancelled)
     }
     fn capability_declarations(
         &self,
@@ -81,15 +82,19 @@ impl PlatformDriver for Driver {
         ) -> Result<ElementResolutionResult, DriverError>
     );
     reject!(
-        dispatch_semantic(request: SemanticDispatchRequest) -> Result<DispatchResult, DriverError>
+        dispatch_semantic(
+            leave: cerebellum_computer::dispatch::MayAct,
+            request: SemanticDispatchRequest,
+        ) -> Result<DispatchResult, DriverError>
     );
     fn dispatch_per_pid(
         &mut self,
+        leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
         if let Some(driver) = &mut self.fronted {
-            return driver.dispatch_per_pid(request, cancelled);
+            return driver.dispatch_per_pid(leave, request, cancelled);
         }
         let sequence = &self.sequence;
         use process_event::{post_guarded_event_sequence, SyntheticStep, SyntheticStepRole};
@@ -133,6 +138,7 @@ impl PlatformDriver for Driver {
     }
     reject!(
         dispatch_global(
+            leave: cerebellum_computer::dispatch::MayAct,
             request: GlobalDispatchRequest,
             cancelled: &dyn Fn() -> bool,
         ) -> Result<DispatchResult, DriverError>

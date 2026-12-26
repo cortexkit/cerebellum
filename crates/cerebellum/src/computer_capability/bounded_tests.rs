@@ -585,6 +585,7 @@ impl cerebellum_computer::platform::PlatformDriver for UnreachableDriver {
     }
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _: cerebellum_computer::platform::SemanticDispatchRequest,
     ) -> Result<
         cerebellum_computer::platform::DispatchResult,
@@ -594,6 +595,7 @@ impl cerebellum_computer::platform::PlatformDriver for UnreachableDriver {
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _: cerebellum_computer::platform::SyntheticDispatchRequest,
         _: &dyn Fn() -> bool,
     ) -> Result<
@@ -604,6 +606,7 @@ impl cerebellum_computer::platform::PlatformDriver for UnreachableDriver {
     }
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _: cerebellum_computer::platform::GlobalDispatchRequest,
         _: &dyn Fn() -> bool,
     ) -> Result<

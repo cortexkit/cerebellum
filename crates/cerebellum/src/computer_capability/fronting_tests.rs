@@ -1119,12 +1119,14 @@ impl PlatformDriver for FakeDriver {
     }
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         Err(DriverError::Unsupported("the fake dispatches nothing"))
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -1151,6 +1153,7 @@ impl PlatformDriver for FakeDriver {
     }
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -1218,6 +1221,7 @@ impl PlatformDriver for FakeDriver {
     }
     fn dispatch_fronted(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: FrontedDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<cerebellum_computer::dispatch::BracketReport, DriverError> {

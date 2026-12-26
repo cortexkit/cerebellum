@@ -1253,8 +1253,8 @@ impl CellHooks {
         ))
     }
 
-    /// What the hooks hold now, without releasing an unregistered lock as
-    /// [`CellHooks::end`] does: for a row finalized while the call still runs.
+    /// Read the bracket's current result without releasing an unregistered lock.
+    #[cfg(any(test, windows, target_os = "macos"))]
     pub(crate) fn peek(&self) -> HookedEnd {
         let state = self.state();
         HookedEnd {
@@ -2251,24 +2251,6 @@ pub(crate) fn chord_fronting(mode: AppUse, end: &HookedEnd) -> Fronting {
         );
     }
     hooked_fronting(mode, Purpose::NeedsFront, end)
-}
-
-/// The `fronting` a chord's journal row records when the dispatcher
-/// finalizes it, which is before any deferred restore runs. A bracket whose
-/// post may have left a key held defers its restore until the release is
-/// confirmed; at the moment the row is written the target is still in front
-/// and nothing has been decided, so the row records it left in front rather
-/// than guessing whether the restore will fail. Every other end is recorded
-/// as the reply reports it.
-pub(crate) fn keystroke_row_fronting(mode: AppUse, end: &HookedEnd) -> Fronting {
-    let deferred = end.finished.is_some_and(|(deferred, _)| deferred.is_some());
-    if end.cell.is_some() && end.decided.is_none() && deferred {
-        return Fronting {
-            restore: Restore::LeftInFront,
-            ..chord_fronting(mode, end)
-        };
-    }
-    chord_fronting(mode, end)
 }
 
 #[cfg(test)]

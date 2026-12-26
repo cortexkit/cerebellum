@@ -2226,20 +2226,8 @@ where
                 Err(_) => return unposted(synthetic_dispatch_refusal(&DispatchError::Platform)),
             }
         }
-        let token = audit_thread::token(
-            self.audit.clone(),
-            badge_gate.clone(),
-            work.dispatch_deadline(),
-        );
-        // The keystrokes' own row, reserved next, records any front.
         fronting::action_row_started();
-        let Some((mut token, request)) =
-            audit_thread::reserve_actuation(token, identity.clone(), request, work.clone()).await
-        else {
-            return unposted(synthetic_dispatch_refusal(
-                &DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
-            ));
-        };
+        let dispatch_admission = admission.clone();
         let ticket = self.track_held_input(held_press, &work);
         // Whether a cancelled dispatch may say in the call's stop reply how
         // many posts returned. Only input posted to the application's own
@@ -2276,30 +2264,30 @@ where
         let input_source = self.app_state_source.clone();
         let dispatch_work = work.clone();
         let driver_hooks = chord_hooks.clone();
-        let record_hooks = chord_hooks.clone();
-        let record_mode = fronting_admission.mode;
-        let record_foreground = foreground.map(|front| front.fronting);
         let effect_grant = grant.clone();
         #[cfg(target_os = "linux")]
         let native_readback = (self.linux_session.is_some() && typed_text.is_some())
             .then(|| Arc::new(std::sync::Mutex::new(None)));
         #[cfg(target_os = "linux")]
         let driver_readback = native_readback.clone();
+        let dispatch_gate = badge_gate.clone();
         let dispatch = move || {
             let _ax = dispatch_work.bound_ax();
-            // The dispatcher finalizes the keystrokes' row; this says how the
-            // action used the front at that moment, once the bracket's own
-            // restore decision, if it made one, is known.
-            let _fronting_record =
-                cerebellum_computer::audit::FrontingRecordScope::new(move || {
-                    let fronting = match &record_hooks {
-                        Some(hooks) => fronting::keystroke_row_fronting(record_mode, &hooks.peek()),
-                        None => record_foreground
-                            .unwrap_or_else(|| fronting::Fronting::untouched(record_mode)),
-                    };
-                    fronting.row_record()
-                });
             let cancelled = || cancel.is_cancelled();
+            let the_gate_asks = dispatch_work.terminal.is_some();
+            let check_permission = || {
+                std::time::Instant::now() < dispatch_work.dispatch_deadline()
+                    && (the_gate_asks || dispatch_admission.commit())
+            };
+            let begin = || dispatch_work.begin_effect();
+            let returned = |effect| dispatch_work.effect_returned(Some(effect));
+            let dispatch_effects = cerebellum_computer::dispatch::DispatchEffects::new(
+                dispatch_gate.as_ref(),
+                &identity.witness,
+                &check_permission,
+                &begin,
+                &returned,
+            );
             let mut driver = make_driver();
             if let Some(hooks) = &driver_hooks {
                 // A platform that cannot run the hooked bracket refuses the
@@ -2322,7 +2310,7 @@ where
             let dispatched = {
                 let (dispatched, focused) =
                     linux::with_keyboard_readback(driver_readback.is_some(), || {
-                        dispatcher.dispatch(&mut token, identity, request)
+                        dispatcher.dispatch(&dispatch_effects, request)
                     });
                 if let Some(readback) = driver_readback {
                     *readback.lock().expect("keyboard readback lock") = focused;
@@ -2330,7 +2318,7 @@ where
                 dispatched
             };
             #[cfg(not(target_os = "linux"))]
-            let dispatched = dispatcher.dispatch(&mut token, identity, request);
+            let dispatched = dispatcher.dispatch(&dispatch_effects, request);
             own_input.end_posting(posting);
             // The time of a call can end while the focus is looked for, which then
             // reads as a focus that can't be read.
@@ -2375,11 +2363,17 @@ where
                 .and_then(|readback| readback.lock().expect("keyboard readback lock").take())
         });
         let mut keys_sent = None;
+        let dispatched = dispatched.and_then(|report| {
+            let rung = report
+                .containment
+                .rung()
+                .ok_or(DispatchError::DispatchOutcomeUnknown {
+                    posts_returned: report.platform_result.delivery_posts_returned,
+                })?;
+            Ok((rung, report))
+        });
         let mut reply = match dispatched {
-            Ok(report) => {
-                let Some(containment_rung) = report.containment.rung() else {
-                    return synthetic_dispatch_refusal(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
-                };
+            Ok((containment_rung, report)) => {
                 // The rung alone cannot be acted on. Nine typed conditions
                 // reduce to global_none -- coordinate addressing, a
                 // non-structural delivery primitive, five identity states and
@@ -3488,6 +3482,14 @@ fn synthetic_dispatch_refusal(refusal: &DispatchError) -> Value {
         other => other.reason_code(),
     };
     let mut reply = json!({"outcome": outcome});
+    if let DispatchError::DispatchOutcomeUnknown { posts_returned } = refusal {
+        reply["effect_status"] = json!("effect_indeterminate");
+        reply["detail"] =
+            json!({"dispatched": true, "step": "dispatch", "held_state": "none_held"});
+        reply["posts_returned"] = json!(posts_returned);
+        reply["remedy"] =
+            json!("Input may have reached the app. Read its state before acting again.");
+    }
     if let DispatchError::SyntheticSequenceFailed {
         refusal:
             cerebellum_computer::platform::process_event::ProcessEventRefusal::PostCallFailed(failure),
@@ -4384,6 +4386,22 @@ mod cancel_wire_tests {
                     },
                 );
             }
+        }
+    }
+
+    #[test]
+    fn uncertain_delivery_after_a_post_keeps_the_count_in_synthetic_replies() {
+        let reply = synthetic_wire_envelope(synthetic_dispatch_refusal(
+            &DispatchError::DispatchOutcomeUnknown { posts_returned: 2 },
+        ));
+        assert_eq!(reply["outcome"], "dispatch_outcome_unknown");
+        assert_eq!(reply["posts_returned"], 2);
+        for capability in [ComputerCapability::Type, ComputerCapability::Keys] {
+            cerebellum_computer::platform::vocabulary::validate_capability_result(
+                capability.capability_id(),
+                &reply,
+            )
+            .unwrap();
         }
     }
 

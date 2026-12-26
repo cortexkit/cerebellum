@@ -53,30 +53,6 @@ where
     AuditToken::with_deadline(audit, gate, deadline)
 }
 
-pub(super) async fn reserve_actuation<R, T, S>(
-    mut token: AuditToken<R, T, S>,
-    identity: JournalIdentity,
-    request: DispatchRequest,
-    work: quarantine::CallWork,
-) -> Option<(AuditToken<R, T, S>, DispatchRequest)>
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
-    if request.row.action_kind != cerebellum_computer::platform::ActionKind::Observe {
-        let descriptor = cerebellum_computer::dispatch::actuation_descriptor(&request).ok()?;
-        let claim = wait(
-            work.dispatch_deadline(),
-            token.request_reserve_ahead(identity, descriptor.clone()),
-        )
-        .await
-        .ok()?;
-        token.accept_reserved_ahead(claim, descriptor);
-    }
-    Some((token, request))
-}
-
 /// Bracket a one-way focus request on the platform worker. Its row is
 /// independent of the later read or element action, which may never run.
 pub(super) fn foreground_dispatch<R, T, S, X>(

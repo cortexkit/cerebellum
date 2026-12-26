@@ -2924,14 +2924,16 @@ impl PlatformDriver for LinuxDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
-        self.dispatch_per_pid_paced(request, Duration::ZERO, cancelled)
+        self.dispatch_per_pid_paced(leave, request, Duration::ZERO, cancelled)
     }
 
     fn dispatch_per_pid_paced(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         interval: Duration,
         cancelled: &dyn Fn() -> bool,
@@ -2946,6 +2948,7 @@ impl PlatformDriver for LinuxDriver {
 
     fn dispatch_fronted(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: FrontedDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<cerebellum_computer::dispatch::BracketReport, DriverError> {
@@ -2998,6 +3001,7 @@ impl PlatformDriver for LinuxDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         let (resolved, handle) = self
@@ -3087,6 +3091,7 @@ impl PlatformDriver for LinuxDriver {
 
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {

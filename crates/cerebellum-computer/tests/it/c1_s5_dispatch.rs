@@ -1,85 +1,20 @@
-use cerebellum_computer::audit::{ActuationAudit, ComputerAudit};
-use cerebellum_computer::capture_custody::{
-    CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-};
 use cerebellum_computer::dispatch::post_condition::PostCondition;
 use cerebellum_computer::dispatch::{
     authorize_escalation, retry_decision, AbortDecision, AbortReason, AttemptDisposition,
-    AttendanceContext, AttendanceLease, BracketReport, ConsentDecision, DispatchError,
-    DispatchPhase, DispatchRequest, Dispatcher, ExpectedPostCondition, FocusCheckPlan,
-    FrozenDispatchRow, ReconciliationResult, RestoreStatus, RetryDecision, SeizeWatcher,
-    SourcedInputKind,
+    AttendanceContext, AttendanceLease, BracketReport, ConsentDecision, DispatchEffects,
+    DispatchError, DispatchPhase, DispatchRequest, Dispatcher, ExpectedPostCondition,
+    FocusCheckPlan, FrozenDispatchRow, OpenGate, ReconciliationResult, RestoreStatus,
+    RetryDecision, SeizeWatcher, SourcedInputKind,
 };
 use cerebellum_computer::platform::containment::IdentityAtomicBinding;
 use cerebellum_computer::platform::*;
+use cerebellum_core::activity::{ActivityLog, CallLog, Code, Place, Who};
+use cerebellum_core::dispatch_witness::DispatchWitness;
 use cerebellum_core::identity::SessionKind;
-use cerebellum_core::journal::storage::JournalStorage;
-use cerebellum_core::journal::{
-    DurableState, EffectClass, InMemoryJournalStorage, IsolationClass, JournalConfig,
-    JournalIdentity, LifecycleState, ObservabilityClass, RecoveryClassification, Redactor,
-    SeverityInputs, SeverityRecord, StorageError, ValidatedSeverityTaxonomy,
-};
+use cerebellum_core::journal::JournalIdentity;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-
-struct TestRedactor;
-
-impl Redactor for TestRedactor {
-    fn available(&self) -> bool {
-        true
-    }
-
-    fn redact(
-        &self,
-        input: &str,
-        _max_bytes: usize,
-    ) -> Result<String, cerebellum_core::journal::RedactionUnavailable> {
-        Ok(input.to_string())
-    }
-}
-
-fn taxonomy() -> ValidatedSeverityTaxonomy {
-    ValidatedSeverityTaxonomy::new(
-        "dispatch-test-v1",
-        [
-            EffectClass::Read,
-            EffectClass::Mutate,
-            EffectClass::Authorize,
-        ]
-        .into_iter()
-        .flat_map(|effect| {
-            [
-                IsolationClass::ResourceScoped,
-                IsolationClass::OwnerScoped,
-                IsolationClass::Uncontained,
-            ]
-            .into_iter()
-            .flat_map(move |isolation| {
-                [
-                    ObservabilityClass::HumanObserved,
-                    ObservabilityClass::HumanUnobserved,
-                ]
-                .into_iter()
-                .map(move |observation| {
-                    (
-                        SeverityInputs {
-                            effect_class: effect,
-                            isolation_class: isolation,
-                            observability_class: observation,
-                        },
-                        SeverityRecord {
-                            tier: 2,
-                            credential: false,
-                            financial: false,
-                        },
-                    )
-                })
-            })
-        }),
-    )
-    .unwrap()
-}
+use std::sync::Arc;
 
 fn audit_identity() -> JournalIdentity {
     JournalIdentity {
@@ -91,38 +26,6 @@ fn audit_identity() -> JournalIdentity {
         origin: Default::default(),
         computer_order: None,
     }
-}
-
-fn audit_with_storage<S: JournalStorage>(
-    storage: S,
-) -> ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, S> {
-    let custody = CaptureCustody::new(
-        CustodyBounds {
-            maximum_verification_duration_ms: 100,
-            maximum_pin_lifetime_ms: 50,
-            maximum_concurrently_pinned_artifacts: 4,
-            maximum_total_pinned_artifact_bytes: 10_000,
-            maximum_custody_attachment_bytes: 2_000,
-        },
-        InMemoryGrantAuthority::default(),
-        InMemoryCustodyStorage::new(),
-    )
-    .unwrap();
-    ComputerAudit::new(
-        TestRedactor,
-        taxonomy(),
-        JournalConfig {
-            journal_retention_bytes: 20_000,
-            journal_max_entry_bytes: 4_000,
-        },
-        storage,
-        custody,
-    )
-    .unwrap()
-}
-
-fn audit() -> ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, InMemoryJournalStorage> {
-    audit_with_storage(InMemoryJournalStorage::new())
 }
 
 fn target() -> ProcessGrant {
@@ -145,66 +48,6 @@ fn fronting(at: u64) -> FrontingSnapshot {
         }],
         completeness: true,
     }
-}
-
-#[derive(Debug, Default)]
-struct DispatchProbe {
-    latest_state: Option<Value>,
-    intent_was_durable_at_dispatch: bool,
-}
-
-#[derive(Clone, Debug)]
-struct RecordingJournalStorage {
-    inner: InMemoryJournalStorage,
-    probe: Arc<Mutex<DispatchProbe>>,
-}
-
-impl RecordingJournalStorage {
-    fn new(probe: Arc<Mutex<DispatchProbe>>) -> Self {
-        Self {
-            inner: InMemoryJournalStorage::new(),
-            probe,
-        }
-    }
-}
-
-impl JournalStorage for RecordingJournalStorage {
-    fn load(&self) -> Result<DurableState, StorageError> {
-        self.inner.load()
-    }
-
-    fn save(&self, state: &DurableState) -> Result<(), StorageError> {
-        self.inner.save(state)?;
-        self.probe.lock().unwrap().latest_state = Some(serde_json::to_value(state).unwrap());
-        Ok(())
-    }
-
-    fn raise_format(
-        &self,
-        format: cerebellum_core::format_floor::DurableFormat,
-    ) -> Result<(), StorageError> {
-        self.inner.raise_format(format)
-    }
-}
-
-fn has_durable_intent(state: &Value) -> bool {
-    state["reservations"]
-        .as_object()
-        .is_some_and(|reservations| {
-            reservations
-                .values()
-                .any(|reservation| reservation["state"] == json!("dispatched"))
-        })
-}
-
-fn decode_embedded_json(value: &Value) -> Value {
-    let bytes = value
-        .as_array()
-        .expect("journal material is a byte array")
-        .iter()
-        .map(|byte| byte.as_u64().expect("journal byte is numeric") as u8)
-        .collect::<Vec<_>>();
-    serde_json::from_slice(&bytes).expect("journal material is JSON")
 }
 
 #[derive(Debug)]
@@ -230,7 +73,6 @@ struct RecordingDriver {
     /// the wrong application returns an answer of exactly the same shape as one
     /// that ran against the right one.
     effect_targets: Vec<ProcessGrant>,
-    dispatch_probe: Option<Arc<Mutex<DispatchProbe>>>,
     panic_during_semantic_dispatch: bool,
     /// An exact stop decision for the global path to return, when a test needs
     /// to name the numbers rather than accept the ones this driver derives.
@@ -287,7 +129,6 @@ impl Default for RecordingDriver {
             per_pid_calls: 0,
             global_calls: 0,
             effect_calls: 0,
-            dispatch_probe: None,
             panic_during_semantic_dispatch: false,
             global_abort: None,
             cancellation_posts: None,
@@ -317,22 +158,19 @@ impl PlatformDriver for RecordingDriver {
     }
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SemanticDispatchRequest,
     ) -> Result<cerebellum_computer::platform::DispatchResult, DriverError> {
         self.semantic_calls += 1;
         self.semantic_actions.push(request.action);
-        if let Some(probe) = &self.dispatch_probe {
-            let mut probe = probe.lock().unwrap();
-            probe.intent_was_durable_at_dispatch =
-                probe.latest_state.as_ref().is_some_and(has_durable_intent);
-        }
         if self.panic_during_semantic_dispatch {
-            panic!("simulated process crash after durable intent");
+            panic!("simulated panic during platform dispatch");
         }
         self.semantic_result.clone()
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<cerebellum_computer::platform::DispatchResult, DriverError> {
@@ -371,6 +209,7 @@ impl PlatformDriver for RecordingDriver {
     }
     fn dispatch_fronted(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: FrontedDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<BracketReport, DriverError> {
@@ -384,6 +223,7 @@ impl PlatformDriver for RecordingDriver {
 
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<cerebellum_computer::platform::DispatchResult, DriverError> {
@@ -589,7 +429,7 @@ fn addressed_attendance_refusals<D: PlatformDriver>(
             );
             assert_eq!(
                 dispatcher
-                    .dispatch(&mut audit(), audit_identity(), request)
+                    .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
                     .unwrap_err(),
                 DispatchError::AttendanceUnavailable,
                 "{action}: {conversation}/{expires_at}",
@@ -651,8 +491,7 @@ fn semantic_dispatch_is_first_and_effect_is_observed_even_when_no_effect_occurs(
     );
     let report = dispatcher
         .dispatch(
-            &mut audit(),
-            audit_identity(),
+            &DispatchEffects::direct(&DispatchWitness::armed()),
             semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap()),
         )
         .unwrap();
@@ -684,7 +523,7 @@ fn semantic_dispatch_is_first_and_effect_is_observed_even_when_no_effect_occurs(
 }
 
 #[test]
-fn press_and_cancel_reach_the_same_audited_semantic_platform_path() {
+fn press_and_cancel_reach_the_same_semantic_platform_path() {
     for action in [SEMANTIC_PRESS_ACTION, SEMANTIC_CANCEL_ACTION] {
         let request = semantic_request_for_action(
             FrozenDispatchRow::for_capability("computer.type").unwrap(),
@@ -694,10 +533,8 @@ fn press_and_cancel_reach_the_same_audited_semantic_platform_path() {
             RecordingDriver::default(),
             &cerebellum_computer::platform::process_event::never_cancelled,
         );
-        let mut audit = audit();
-
         let report = dispatcher
-            .dispatch(&mut audit, audit_identity(), request)
+            .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
             .expect("both click actions use semantic dispatch");
 
         assert_eq!(dispatcher.driver().semantic_actions, [action]);
@@ -709,30 +546,16 @@ fn press_and_cancel_reach_the_same_audited_semantic_platform_path() {
             report.containment.rung(),
             Some(cerebellum_computer::platform::containment::ContainmentRung::SemanticElement)
         );
-        let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-            &audit.journal().export_bytes(),
-        )
-        .unwrap();
-        assert_eq!(entry["phase"], json!("finalized"));
-        assert_eq!(
-            decode_embedded_json(&entry["dispatch_material"])["action"],
-            json!(action)
-        );
-        assert_eq!(
-            decode_embedded_json(&entry["completed_result"])["outcome"],
-            json!("handler_returned")
-        );
     }
 }
 
 #[test]
-fn a_stop_while_the_semantic_intent_is_committing_prevents_the_post() {
+fn a_stop_while_semantic_dispatch_is_admitted_prevents_the_post() {
     use std::sync::atomic::{AtomicBool, Ordering};
     struct StopAfterAdmission(AtomicBool);
     impl cerebellum_computer::dispatch::MutationGate for StopAfterAdmission {
         fn begin_mutation(&self) -> bool {
-            // The admission won, then the call stopped before the journal
-            // returned the commitment to the dispatcher.
+            // The call stops as the dispatcher is preparing to use the permit.
             self.0.store(true, Ordering::Release);
             true
         }
@@ -741,35 +564,19 @@ fn a_stop_while_the_semantic_intent_is_committing_prevents_the_post() {
             self.0.load(Ordering::Acquire)
         }
     }
-    let shared = cerebellum_computer::audit::AuditWriter::start(audit());
-    let mut audit = cerebellum_computer::audit::AuditToken::new(
-        shared.clone(),
-        Arc::new(StopAfterAdmission(AtomicBool::new(false))),
-    );
+    let gate = StopAfterAdmission(AtomicBool::new(false));
+    let witness = DispatchWitness::armed();
+    let effects = DispatchEffects::new(&gate, &witness, &|| true, &|| None, &drop);
     let mut dispatcher = Dispatcher::new(
         RecordingDriver::default(),
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     let request = semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap());
     assert_eq!(
-        dispatcher
-            .dispatch(&mut audit, audit_identity(), request)
-            .unwrap_err(),
+        dispatcher.dispatch(&effects, request).unwrap_err(),
         DispatchError::DispatchStopped
     );
     assert_eq!(dispatcher.driver().semantic_calls, 0);
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &shared
-            .request(|audit| Ok(audit.journal().export_bytes()))
-            .wait(None)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(entry["phase"], json!("finalized"));
-    assert_eq!(
-        decode_embedded_json(&entry["completed_result"])["outcome"],
-        json!("no_action")
-    );
 }
 
 #[test]
@@ -780,7 +587,7 @@ fn semantic_delivery_cannot_report_a_non_semantic_rung() {
         RecordingDriver::default(),
         &cerebellum_computer::platform::process_event::never_cancelled,
     )
-    .dispatch(&mut audit(), audit_identity(), request)
+    .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
     .expect("semantic delivery has element-scoped containment without structural evidence");
 
     assert_eq!(
@@ -791,48 +598,6 @@ fn semantic_delivery_cannot_report_a_non_semantic_rung() {
         report.containment.rung(),
         Some(cerebellum_computer::platform::containment::ContainmentRung::SemanticElement),
         "semantic accessibility delivery reported a weaker containment rung"
-    );
-}
-
-#[test]
-fn semantic_reply_and_journal_use_the_same_containment_rung() {
-    let mut request = semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap());
-    request.identity = None;
-    let mut audit = audit();
-    let report = Dispatcher::new(
-        RecordingDriver::default(),
-        &cerebellum_computer::platform::process_event::never_cancelled,
-    )
-    .dispatch(&mut audit, audit_identity(), request)
-    .expect("semantic delivery is recorded before returning its report");
-
-    assert_eq!(
-        report.delivery_primitive,
-        cerebellum_computer::platform::containment::DeliveryPrimitive::SemanticAccessibility
-    );
-    let reply_rung = serde_json::to_value(
-        report
-            .containment
-            .rung()
-            .expect("an input delivery reports one containment rung"),
-    )
-    .unwrap();
-    let journal_rung = serde_json::to_value(
-        audit
-            .read_computer_audit_record(1)
-            .unwrap()
-            .descriptor
-            .containment_rung,
-    )
-    .unwrap();
-    assert_eq!(
-        reply_rung,
-        json!("semantic_element"),
-        "semantic accessibility delivery reported a non-semantic rung"
-    );
-    assert_eq!(
-        reply_rung, journal_rung,
-        "the reply and durable journal recorded different containment rungs"
     );
 }
 
@@ -862,7 +627,7 @@ fn mode_and_delivery_primitive_are_not_substituted() {
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     assert_eq!(
-        dispatcher.dispatch(&mut audit(), audit_identity(), request),
+        dispatcher.dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request),
         Err(DispatchError::EnvelopeUnrecognized)
     );
     assert_eq!(dispatcher.driver().per_pid_calls, 0);
@@ -893,7 +658,7 @@ fn mode_and_delivery_primitive_are_not_substituted() {
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     assert_eq!(
-        dispatcher.dispatch(&mut audit(), audit_identity(), request),
+        dispatcher.dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request),
         Err(DispatchError::AttendanceUnavailable)
     );
     assert_eq!(dispatcher.driver().per_pid_calls, 0);
@@ -934,9 +699,11 @@ fn seized_input_aborts_sequence_and_cancels_every_queued_post() {
         driver,
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
-    let mut audit = audit();
     let sequence = dispatcher
-        .dispatch_sequence(&mut audit, &audit_identity(), [request])
+        .dispatch_sequence(
+            &DispatchEffects::direct(&DispatchWitness::armed()),
+            [request],
+        )
         .unwrap();
     assert_eq!(sequence.completed.len(), 0);
     assert_eq!(
@@ -944,33 +711,15 @@ fn seized_input_aborts_sequence_and_cancels_every_queued_post() {
         AbortReason::UserSeizedControl
     );
     assert_eq!(dispatcher.driver().global_calls, 0);
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &audit.journal().export_bytes(),
-    )
-    .unwrap();
-    assert_eq!(entry["phase"], json!("finalized"));
-    assert_eq!(
-        decode_embedded_json(&entry["completed_result"]),
-        json!({
-            "outcome": "refused",
-            "routes": {"skylight": 0, "public": 0},
-            "release_routes": {"skylight": 0, "public": 0},
-            "auth": "not_applicable",
-            "refusal": {
-                "reason": "user_seized_control",
-                "sourced_input_kind": {"source": "other_process", "pid": 36_680},
-            },
-            "abort": {
-                "reason": "user_seized_control",
-                "stopped_action_index": 0,
-                "detection_latency_ms": 1,
-                "sourced_input_kind": {"source": "other_process", "pid": 36_680},
-                "maximum_detection_latency_ms": 50,
-                "queued_posts_cancelled": 1,
-            },
-        }),
-        "the journal must retain which process seized global input"
-    );
+    let abort = sequence.abort.unwrap();
+    assert_eq!(abort.stopped_action_index, 0);
+    assert_eq!(abort.detection_latency_ms, Some(1));
+    assert_eq!(abort.maximum_detection_latency_ms, 50);
+    assert_eq!(abort.queued_posts_cancelled, 1);
+    assert!(matches!(
+        abort.sourced_input_kind,
+        Some(SourcedInputKind::OtherProcess { pid: 36_680 })
+    ));
 
     let mut watcher = SeizeWatcher::new(50);
     assert!(watcher.queue_post());
@@ -1013,27 +762,16 @@ fn observed_takeover_never_posts_without_a_matching_once_token() {
         }
         let mut dispatcher = Dispatcher::new(RecordingDriver::default(), &|| false);
         assert_eq!(
-            dispatcher.dispatch(&mut audit(), audit_identity(), request),
+            dispatcher.dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request),
             Err(DispatchError::AttendanceUnavailable)
         );
         assert_eq!(dispatcher.driver().global_calls, 0);
     }
 }
 
-/// An observed abort leaves its numbers in the journal, and only there.
-///
-/// The refusal the caller receives is fixed: a reason and which source seized.
-/// How long detection took, which action in the sequence stopped, and how many
-/// queued posts were thrown away have no declared place in that reply, so the
-/// audit record is the only place anyone can read them afterwards. Both halves
-/// are asserted, because a change that widened the reply instead would satisfy
-/// the journal half alone.
-///
-/// The three numbers are asserted as literals rather than as presence: a record
-/// that carried the right shape with the wrong values -- a default, a zero, the
-/// latency bound in place of the measurement -- would read as a pass.
+/// A seize refusal gives the reason and source, not internal queue timings.
 #[test]
-fn an_observed_abort_journals_its_numbers_while_the_wire_reply_carries_none() {
+fn an_observed_abort_reaches_the_wire_without_its_internal_numbers() {
     let driver = RecordingDriver {
         global_abort: Some(AbortDecision {
             reason: AbortReason::UserSeizedControl,
@@ -1071,9 +809,8 @@ fn an_observed_abort_journals_its_numbers_while_the_wire_reply_carries_none() {
         driver,
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
-    let mut audit = audit();
     let refusal = dispatcher
-        .dispatch(&mut audit, audit_identity(), request)
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
         .expect_err("the driver aborted this dispatch");
     assert_eq!(
         refusal,
@@ -1088,25 +825,6 @@ fn an_observed_abort_journals_its_numbers_while_the_wire_reply_carries_none() {
     assert!(
         wire.get("abort").is_none(),
         "the stop decision reached the caller's reply: {wire}"
-    );
-
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &audit.journal().export_bytes(),
-    )
-    .unwrap();
-    assert_eq!(entry["phase"], json!("finalized"));
-    let outcome = decode_embedded_json(&entry["completed_result"]);
-    assert_eq!(
-        outcome["abort"],
-        json!({
-            "reason": "user_seized_control",
-            "stopped_action_index": 2,
-            "detection_latency_ms": 23,
-            "sourced_input_kind": {"source": "hardware"},
-            "maximum_detection_latency_ms": 50,
-            "queued_posts_cancelled": 3,
-        }),
-        "the journal must carry the whole stop decision: {outcome}"
     );
 }
 
@@ -1140,7 +858,7 @@ fn coordinate_per_pid_delivery_succeeds_only_with_the_global_none_rung() {
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     let report = dispatcher
-        .dispatch(&mut audit(), audit_identity(), request)
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
         .unwrap();
     assert_eq!(
         report.delivery_primitive,
@@ -1156,14 +874,6 @@ fn coordinate_per_pid_delivery_succeeds_only_with_the_global_none_rung() {
     );
 }
 
-/// A per-pid synthetic dispatch earns the structural containment rung, not
-/// the semantic one.
-///
-/// Semantic actuation asks an application to invoke its own control; a
-/// synthetic post types into whatever has focus inside the process. Awarding
-/// the semantic containment rung to it would under-report severity in the
-/// audit journal, so the rung is awarded from the delivery primitive, and the
-/// reply and the durable journal must agree on it.
 #[test]
 fn a_delivery_that_posted_nothing_cannot_earn_an_atomic_binding() {
     // The ratio test is arithmetic: zero checks for zero posts satisfies it,
@@ -1221,13 +931,12 @@ fn per_pid_synthetic_delivery_reports_the_structural_rung_not_the_semantic_one()
         0,
     )
     .with_synthetic(SyntheticAction::type_text("x"));
-    let mut audit = audit();
     let mut dispatcher = Dispatcher::new(
         RecordingDriver::default(),
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     let report = dispatcher
-        .dispatch(&mut audit, audit_identity(), request)
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
         .expect("per-pid delivery succeeds against the recording driver");
 
     assert_eq!(dispatcher.driver().per_pid_calls, 1);
@@ -1256,22 +965,10 @@ fn per_pid_synthetic_delivery_reports_the_structural_rung_not_the_semantic_one()
             .expect("an input delivery reports one containment rung"),
     )
     .unwrap();
-    let journal_rung = serde_json::to_value(
-        audit
-            .read_computer_audit_record(1)
-            .unwrap()
-            .descriptor
-            .containment_rung,
-    )
-    .unwrap();
     assert_eq!(
         reply_rung,
         json!("pid_structural"),
         "per-pid synthetic delivery reported a rung it did not earn"
-    );
-    assert_eq!(
-        reply_rung, journal_rung,
-        "the reply and durable journal recorded different containment rungs"
     );
 }
 
@@ -1314,13 +1011,12 @@ fn a_fronted_dispatch_compares_against_its_plan_and_other_dispatches_keep_the_ro
             }),
             ..RecordingDriver::default()
         };
-        let mut audit = audit();
         let mut dispatcher = Dispatcher::new(
             driver,
             &cerebellum_computer::platform::process_event::never_cancelled,
         );
         let report = dispatcher
-            .dispatch(&mut audit, audit_identity(), request)
+            .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
             .expect("the scripted delivery succeeds");
         assert_eq!(report.containment.fronting_stable, stable, "{report:?}");
         let comparison = report.fronting.expect("input compares fronting");
@@ -1370,7 +1066,7 @@ fn a_hoisted_generation_check_cannot_earn_atomic_per_pid_binding() {
         driver,
         &cerebellum_computer::platform::process_event::never_cancelled,
     )
-    .dispatch(&mut audit(), audit_identity(), request)
+    .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
     .expect("global-none authorization records a non-atomic delivery honestly");
     let delivery_identity = report
         .containment
@@ -1437,7 +1133,10 @@ fn background_lease_is_renewable_but_expiry_before_post_stops_delivery() {
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     assert!(dispatcher
-        .dispatch(&mut audit(), audit_identity(), valid_request)
+        .dispatch(
+            &DispatchEffects::direct(&DispatchWitness::armed()),
+            valid_request
+        )
         .is_ok());
     assert_eq!(dispatcher.driver().per_pid_calls, 1);
 
@@ -1467,7 +1166,10 @@ fn background_lease_is_renewable_but_expiry_before_post_stops_delivery() {
     )
     .with_synthetic(SyntheticAction::type_text("x"));
     assert_eq!(
-        dispatcher.dispatch(&mut audit(), audit_identity(), expired_request),
+        dispatcher.dispatch(
+            &DispatchEffects::direct(&DispatchWitness::armed()),
+            expired_request
+        ),
         Err(DispatchError::AttendanceUnavailable)
     );
     assert_eq!(dispatcher.driver().per_pid_calls, 1);
@@ -1673,7 +1375,10 @@ fn seize_latency_must_fit_between_observed_posts() {
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     let result = dispatcher
-        .dispatch_sequence(&mut audit(), &audit_identity(), [first, second])
+        .dispatch_sequence(
+            &DispatchEffects::direct(&DispatchWitness::armed()),
+            [first, second],
+        )
         .unwrap();
     assert_eq!(result.completed.len(), 1);
     assert_eq!(
@@ -1695,10 +1400,9 @@ fn unsupported_semantic_path_reaches_the_caller_without_a_synthetic_retry() {
         driver,
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
-    let mut audit = audit();
 
     let refusal = dispatcher
-        .dispatch(&mut audit, audit_identity(), request)
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
         .expect_err("an unsupported semantic attempt is not retried through another primitive");
 
     assert_eq!(refusal, DispatchError::SemanticPathUnavailable);
@@ -1709,21 +1413,6 @@ fn unsupported_semantic_path_reaches_the_caller_without_a_synthetic_retry() {
     assert_eq!(dispatcher.driver().semantic_calls, 1);
     assert_eq!(dispatcher.driver().per_pid_calls, 0);
     assert_eq!(dispatcher.driver().global_calls, 0);
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &audit.journal().export_bytes(),
-    )
-    .unwrap();
-    assert_eq!(entry["phase"], json!("finalized"));
-    assert_eq!(
-        decode_embedded_json(&entry["completed_result"]),
-        json!({
-            "outcome": "refused",
-            "routes": {"skylight": 0, "public": 0},
-            "release_routes": {"skylight": 0, "public": 0},
-            "auth": "not_applicable",
-            "refusal": {"reason": "semantic_path_unavailable"},
-        })
-    );
 }
 
 #[test]
@@ -1759,7 +1448,7 @@ fn observed_focus_mismatch_prevents_the_global_post() {
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     assert_eq!(
-        dispatcher.dispatch(&mut audit(), audit_identity(), request),
+        dispatcher.dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request),
         Err(DispatchError::TargetFocusMismatch)
     );
     assert_eq!(dispatcher.driver().global_calls, 0);
@@ -1777,8 +1466,7 @@ fn unavailable_effect_observer_is_one_indeterminate_status() {
     );
     let report = dispatcher
         .dispatch(
-            &mut audit(),
-            audit_identity(),
+            &DispatchEffects::direct(&DispatchWitness::armed()),
             semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap()),
         )
         .unwrap();
@@ -1801,7 +1489,7 @@ fn fronting_downgrade_does_not_forfeit_semantic_delivery_containment() {
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     let report = dispatcher
-        .dispatch(&mut audit(), audit_identity(), request)
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
         .unwrap();
     assert_eq!(
         report.containment.containment_rung,
@@ -1819,7 +1507,7 @@ fn fronting_downgrade_does_not_forfeit_semantic_delivery_containment() {
 /// The containment boundary itself. A grant names one process, and an element
 /// resolved from a different one is outside what the user permitted -- so
 /// dispatching it semantically would deliver an action to an application nobody
-/// authorised, while the journal recorded the authorised target.
+/// authorised.
 ///
 /// Falling through to synthetic is correct rather than a workaround: synthetic
 /// delivery is addressed to the grant's own process, so the action stays inside
@@ -1850,7 +1538,7 @@ fn an_element_owned_by_another_process_does_not_take_the_semantic_path() {
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
     let report = dispatcher
-        .dispatch(&mut audit(), audit_identity(), request)
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
         .unwrap();
 
     assert_eq!(
@@ -1869,7 +1557,7 @@ fn an_element_owned_by_another_process_does_not_take_the_semantic_path() {
     );
 }
 
-/// A gate refusal is a finalized audit event even though no handler ran.
+/// An action the control does not advertise must never reach its handler.
 #[test]
 fn an_unadvertised_cancel_is_refused_by_name_and_lists_advertised_actions() {
     let request = semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap())
@@ -1888,10 +1576,9 @@ fn an_unadvertised_cancel_is_refused_by_name_and_lists_advertised_actions() {
         RecordingDriver::default(),
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
-    let mut audit = audit();
 
     let refusal = dispatcher
-        .dispatch(&mut audit, audit_identity(), request)
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
         .expect_err("an unadvertised action is refused before dispatch");
 
     assert_eq!(
@@ -1904,25 +1591,6 @@ fn an_unadvertised_cancel_is_refused_by_name_and_lists_advertised_actions() {
     );
     assert_eq!(dispatcher.driver().semantic_calls, 0);
     assert_eq!(dispatcher.driver().per_pid_calls, 0);
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &audit.journal().export_bytes(),
-    )
-    .unwrap();
-    assert_eq!(entry["phase"], json!("rejected"));
-    assert_eq!(
-        decode_embedded_json(&entry["rejection_material"]),
-        json!({
-            "outcome": "no_action",
-            "routes": {"skylight": 0, "public": 0},
-            "release_routes": {"skylight": 0, "public": 0},
-            "auth": "not_applicable",
-            "refusal": {
-                "reason": "action_not_advertised",
-                "action": "cancel",
-                "advertised": ["press"],
-            },
-        })
-    );
 }
 
 /// The effect is checked in the application the action was authorised against.
@@ -1944,8 +1612,7 @@ fn the_effect_is_observed_in_the_authorised_application() {
     );
     dispatcher
         .dispatch(
-            &mut audit(),
-            audit_identity(),
+            &DispatchEffects::direct(&DispatchWitness::armed()),
             semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap()),
         )
         .unwrap();
@@ -2096,11 +1763,9 @@ fn every_semantic_refusal_reaches_the_caller_with_its_remedy_payload() {
             driver,
             &cerebellum_computer::platform::process_event::never_cancelled,
         );
-        let mut audit = audit();
         let refusal = dispatcher
             .dispatch(
-                &mut audit,
-                audit_identity(),
+                &DispatchEffects::direct(&DispatchWitness::armed()),
                 semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap()),
             )
             .expect_err("the semantic driver refusal reaches its caller");
@@ -2116,80 +1781,7 @@ fn every_semantic_refusal_reaches_the_caller_with_its_remedy_payload() {
 }
 
 #[test]
-fn intent_is_durable_before_dispatch_and_outcome_is_visible_before_return() {
-    let probe = Arc::new(Mutex::new(DispatchProbe::default()));
-    let storage = RecordingJournalStorage::new(probe.clone());
-    let driver = RecordingDriver {
-        dispatch_probe: Some(probe.clone()),
-        ..RecordingDriver::default()
-    };
-    let request = semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap())
-        .with_semantic(
-            ElementResolutionResult {
-                element_name: AccessibilityElementName::Identifier("element-1".into()),
-                alternate_name: Some(AccessibilityElementName::RoleAndTitle {
-                    role: "AXButton".into(),
-                    title: "Save".into(),
-                }),
-                owning_process: target(),
-                semantic_actions: vec![SEMANTIC_PRESS_ACTION.into()],
-                unreadable_subtrees: 0,
-            },
-            SEMANTIC_PRESS_ACTION,
-        );
-    let mut dispatcher = Dispatcher::new(
-        driver,
-        &cerebellum_computer::platform::process_event::never_cancelled,
-    );
-    let mut audit = audit_with_storage(storage);
-
-    dispatcher
-        .dispatch(&mut audit, audit_identity(), request)
-        .expect("the handler-returned outcome is durable before success returns");
-
-    assert!(
-        probe.lock().unwrap().intent_was_durable_at_dispatch,
-        "the platform driver ran before the intent reached durable storage"
-    );
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &audit.journal().export_bytes(),
-    )
-    .unwrap();
-    assert_eq!(entry["phase"], json!("finalized"));
-    assert_eq!(
-        decode_embedded_json(&entry["dispatch_material"]),
-        json!({
-            "element": {
-                "matched_by": {"Identifier": "element-1"},
-                "alternate_name": {
-                    "RoleAndTitle": {"role": "AXButton", "title": "Save"},
-                },
-            },
-            "action": "press",
-            "grant_identity": {
-                "pid": 42,
-                "bundle_identity": "com.example.target",
-                "process_generation_evidence": "generation-1",
-            },
-        })
-    );
-    assert_eq!(
-        decode_embedded_json(&entry["completed_result"]),
-        json!({"outcome": "handler_returned", "unreadable_subtrees": 0, "routes": {"skylight": 0, "public": 0}, "release_routes": {"skylight": 0, "public": 0}, "auth": "not_applicable"})
-    );
-    let record = audit.read_computer_audit_record(1).unwrap();
-    assert_eq!(
-        record.descriptor.capability,
-        cerebellum_computer::audit::ComputerCapability::Type
-    );
-    assert_eq!(
-        record.terminal_kind,
-        Some(cerebellum_computer::audit::ComputerTerminalKind::FinalizedCommitted)
-    );
-}
-
-#[test]
-fn partial_action_tree_disclosure_reaches_caller_and_decoded_audit_entry() {
+fn partial_action_tree_disclosure_reaches_the_caller() {
     let driver = RecordingDriver {
         semantic_result: Ok(cerebellum_computer::platform::DispatchResult {
             accepted_by_platform: true,
@@ -2204,33 +1796,20 @@ fn partial_action_tree_disclosure_reaches_caller_and_decoded_audit_entry() {
         driver,
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
-    let mut audit = audit();
 
     let report = dispatcher
         .dispatch(
-            &mut audit,
-            audit_identity(),
+            &DispatchEffects::direct(&DispatchWitness::armed()),
             semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap()),
         )
         .expect("a unique match in the readable tree reaches its handler");
 
     assert_eq!(report.platform_result.unreadable_subtrees, 2);
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &audit.journal().export_bytes(),
-    )
-    .unwrap();
-    assert_eq!(
-        decode_embedded_json(&entry["completed_result"]),
-        json!({"outcome": "handler_returned", "unreadable_subtrees": 2, "routes": {"skylight": 0, "public": 0}, "release_routes": {"skylight": 0, "public": 0}, "auth": "not_applicable"})
-    );
 }
 
 #[test]
-fn a_crash_between_intent_and_outcome_remains_indeterminate_and_is_not_retried() {
-    let probe = Arc::new(Mutex::new(DispatchProbe::default()));
-    let storage = RecordingJournalStorage::new(probe.clone());
+fn a_platform_panic_keeps_the_dispatch_witness_and_ends_the_activity() {
     let driver = RecordingDriver {
-        dispatch_probe: Some(probe),
         panic_during_semantic_dispatch: true,
         ..RecordingDriver::default()
     };
@@ -2238,40 +1817,31 @@ fn a_crash_between_intent_and_outcome_remains_indeterminate_and_is_not_retried()
         driver,
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
-    let mut audit = audit_with_storage(storage);
+    let log = ActivityLog::in_memory();
+    let call = dispatch_log(&log);
+    let witness = DispatchWitness::armed();
+    let begin = || Some(call.begin());
+    let effects = DispatchEffects::new(&OpenGate, &witness, &|| true, &begin, &drop);
 
     let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = dispatcher.dispatch(
-            &mut audit,
-            audit_identity(),
+            &effects,
             semantic_request(FrozenDispatchRow::for_capability("computer.type").unwrap()),
         );
     }));
     assert!(crash.is_err(), "the fixture did not interrupt dispatch");
-    assert_eq!(
-        audit.read_obligation_audit(1).unwrap().lifecycle,
-        LifecycleState::Dispatched
-    );
+    assert!(witness.committed());
     assert_eq!(dispatcher.driver().semantic_calls, 1);
-
-    let recovery = audit.recover_active();
-    assert_eq!(recovery.len(), 1);
-    assert_eq!(
-        recovery[0].classification,
-        RecoveryClassification::ProvisionalDispatched
-    );
-    assert_eq!(dispatcher.driver().semantic_calls, 1);
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &audit.journal().export_bytes(),
-    )
-    .unwrap();
-    assert_eq!(entry["phase"], json!("recovery_terminal"));
-    assert_eq!(entry["classification"], json!("indeterminate"));
-    assert!(entry.get("completed_result").is_none());
+    let lines = activity_lines(&log);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["do"], "begin");
+    assert_eq!(lines[1]["do"], "end");
+    assert_eq!(lines[0]["id"], lines[1]["id"]);
+    assert_eq!(lines[1]["how"], "not_finished");
 }
 
 #[test]
-fn a_cancelled_dispatch_is_finalized_as_cancelled() {
+fn a_cancelled_dispatch_reports_the_posts_that_returned() {
     let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let driver = RecordingDriver {
         cancellation_posts: Some(posts.clone()),
@@ -2292,29 +1862,13 @@ fn a_cancelled_dispatch_is_finalized_as_cancelled() {
         0,
     )
     .with_synthetic(SyntheticAction::type_text("abcde"));
-    let mut audit = audit();
     let cancelled = || posts.load(std::sync::atomic::Ordering::SeqCst) >= 2;
     let refusal = Dispatcher::new(driver, &cancelled)
-        .dispatch(&mut audit, audit_identity(), request)
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
         .unwrap_err();
     assert_eq!(
         refusal,
         DispatchError::Cancelled {
-            posts_returned: 2,
-            held_state: HeldStateDisposition::NoneHeld
-        }
-    );
-    assert_eq!(audit.journal().unfinalized_dispatch_count(), 0);
-    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &audit.journal().export_bytes(),
-    )
-    .unwrap();
-    assert_eq!(entry["phase"], "finalized");
-    let outcome: cerebellum_computer::audit::ActuationOutcome =
-        serde_json::from_value(decode_embedded_json(&entry["completed_result"])).unwrap();
-    assert_eq!(
-        outcome,
-        cerebellum_computer::audit::ActuationOutcome::Cancelled {
             posts_returned: 2,
             held_state: HeldStateDisposition::NoneHeld
         }
@@ -2357,28 +1911,24 @@ fn typing_request(text: &str) -> DispatchRequest {
 }
 
 #[test]
-fn a_stopped_gate_commits_no_intent_and_reaches_no_platform_post() {
+fn a_stopped_gate_neither_marks_the_witness_nor_posts() {
     let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let driver = RecordingDriver {
         cancellation_posts: Some(posts.clone()),
         ..RecordingDriver::default()
     };
-    let shared = cerebellum_computer::audit::AuditWriter::start(audit());
-    let gate = Arc::new(TestGate {
+    let gate = TestGate {
         posts: posts.clone(),
         after: 0,
-    });
-    let mut token = cerebellum_computer::audit::AuditToken::new(shared.clone(), gate);
+    };
+    let witness = DispatchWitness::armed();
+    let effects = DispatchEffects::new(&gate, &witness, &|| true, &|| None, &drop);
     let request = typing_request("abcde");
-    cerebellum_computer::dispatch::reserve_actuation_ahead(&mut token, audit_identity(), &request)
-        .unwrap();
     let mut dispatcher = Dispatcher::new(
         driver,
         &cerebellum_computer::platform::process_event::never_cancelled,
     );
-    let refusal = dispatcher
-        .dispatch(&mut token, audit_identity(), request)
-        .unwrap_err();
+    let refusal = dispatcher.dispatch(&effects, request).unwrap_err();
     assert_eq!(refusal, DispatchError::DispatchStopped);
     assert_eq!(
         dispatcher.driver().per_pid_calls,
@@ -2386,26 +1936,7 @@ fn a_stopped_gate_commits_no_intent_and_reaches_no_platform_post() {
         "no platform call after stop"
     );
     assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let (next, lifecycle, remaining) = shared
-        .request(|audit| {
-            Ok((
-                audit.journal().next_sequence(),
-                audit.read_obligation_audit(1)?.lifecycle,
-                audit.journal().unfinalized_dispatch_count(),
-            ))
-        })
-        .wait(None)
-        .unwrap();
-    assert_eq!(
-        next, 2,
-        "the reservation made ahead was the dispatch's own, not a second entry"
-    );
-    assert_eq!(
-        lifecycle,
-        LifecycleState::Rejected,
-        "the entry reserved ahead is closed as an action that never ran"
-    );
-    assert_eq!(remaining, 0);
+    assert!(!witness.committed());
 }
 
 #[test]
@@ -2415,17 +1946,17 @@ fn a_stop_between_posts_lets_no_later_post_run() {
         cancellation_posts: Some(posts.clone()),
         ..RecordingDriver::default()
     };
-    let shared = cerebellum_computer::audit::AuditWriter::start(audit());
-    let gate = Arc::new(TestGate {
+    let gate = TestGate {
         posts: posts.clone(),
         after: 1,
-    });
-    let mut token = cerebellum_computer::audit::AuditToken::new(shared.clone(), gate);
+    };
+    let witness = DispatchWitness::armed();
+    let effects = DispatchEffects::new(&gate, &witness, &|| true, &|| None, &drop);
     let refusal = Dispatcher::new(
         driver,
         &cerebellum_computer::platform::process_event::never_cancelled,
     )
-    .dispatch(&mut token, audit_identity(), typing_request("abcde"))
+    .dispatch(&effects, typing_request("abcde"))
     .unwrap_err();
     assert!(
         matches!(
@@ -2442,194 +1973,111 @@ fn a_stop_between_posts_lets_no_later_post_run() {
         1,
         "the post in flight at the stop returned; no ordinary post followed it"
     );
-    assert_eq!(
-        shared
-            .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
-            .wait(None)
-            .unwrap(),
-        0
-    );
+    assert!(witness.committed());
 }
 
 #[test]
-fn the_audit_writer_can_serve_another_application_during_a_platform_post() {
-    let shared = cerebellum_computer::audit::AuditWriter::start(audit());
-    let probe = shared.clone();
-    let lock_free_during_post = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    struct LockProbe {
-        inner: RecordingDriver,
-        audit: cerebellum_computer::audit::SharedAudit<
-            TestRedactor,
-            ValidatedSeverityTaxonomy,
-            InMemoryJournalStorage,
-        >,
-        seen_free: Arc<std::sync::atomic::AtomicBool>,
-    }
-    impl PlatformDriver for LockProbe {
-        fn capability_declarations(
-            &self,
-            context: &CapabilityAdvertisementContext,
-        ) -> Vec<CapabilityDeclaration> {
-            self.inner.capability_declarations(context)
-        }
-        fn read_accessibility_tree(
-            &mut self,
-            request: AccessibilityTreeRequest,
-        ) -> Result<AccessibilityTreeResult, DriverError> {
-            self.inner.read_accessibility_tree(request)
-        }
-        fn resolve_element(
-            &mut self,
-            request: ElementResolutionRequest,
-        ) -> Result<ElementResolutionResult, DriverError> {
-            self.inner.resolve_element(request)
-        }
-        fn dispatch_semantic(
-            &mut self,
-            request: SemanticDispatchRequest,
-        ) -> Result<cerebellum_computer::platform::DispatchResult, DriverError> {
-            self.inner.dispatch_semantic(request)
-        }
-        fn dispatch_per_pid(
-            &mut self,
-            request: SyntheticDispatchRequest,
-            cancelled: &dyn Fn() -> bool,
-        ) -> Result<cerebellum_computer::platform::DispatchResult, DriverError> {
-            // Another application's journaling must be able to proceed while
-            // this post is in flight.
-            self.seen_free.store(
-                self.audit
-                    .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
-                    .wait(Some(
-                        std::time::Instant::now() + std::time::Duration::from_secs(2),
-                    ))
-                    == Ok(1),
-                std::sync::atomic::Ordering::SeqCst,
-            );
-            self.inner.dispatch_per_pid(request, cancelled)
-        }
-        fn dispatch_global(
-            &mut self,
-            request: GlobalDispatchRequest,
-            cancelled: &dyn Fn() -> bool,
-        ) -> Result<cerebellum_computer::platform::DispatchResult, DriverError> {
-            self.inner.dispatch_global(request, cancelled)
-        }
-        fn query_focus(
-            &mut self,
-            request: FocusQueryRequest,
-        ) -> Result<FocusQueryResult, DriverError> {
-            self.inner.query_focus(request)
-        }
-        fn fronting_snapshot(
-            &mut self,
-            target: &ProcessGrant,
-        ) -> Result<FrontingSnapshot, DriverError> {
-            self.inner.fronting_snapshot(target)
-        }
-        fn input_observer_liveness(&self) -> InputObserverLiveness {
-            self.inner.input_observer_liveness()
-        }
-        fn observe_input(
-            &mut self,
-            request: InputObservationRequest,
-        ) -> Result<InputObservationResult, DriverError> {
-            self.inner.observe_input(request)
-        }
-        fn observe_effect(
-            &mut self,
-            request: EffectObservationRequest,
-        ) -> Result<EffectObservationResult, DriverError> {
-            self.inner.observe_effect(request)
-        }
-        fn verify_attendance(
-            &mut self,
-            request: AttendancePreconditionRequest,
-        ) -> Result<AttendancePreconditionResult, DriverError> {
-            self.inner.verify_attendance(request)
-        }
-    }
-    let driver = LockProbe {
-        inner: RecordingDriver {
-            cancellation_posts: None,
-            ..RecordingDriver::default()
-        },
-        audit: probe,
-        seen_free: lock_free_during_post.clone(),
-    };
-    let mut token = cerebellum_computer::audit::AuditToken::new(
-        shared.clone(),
-        Arc::new(cerebellum_computer::dispatch::OpenGate),
-    );
-    Dispatcher::new(
-        driver,
-        &cerebellum_computer::platform::process_event::never_cancelled,
-    )
-    .dispatch(&mut token, audit_identity(), typing_request("ab"))
-    .expect("the open gate admits the post");
-    assert!(
-        lock_free_during_post.load(std::sync::atomic::Ordering::SeqCst),
-        "the audit writer could not read the committed row during the platform post"
-    );
+fn permission_taken_back_before_delivery_leaves_no_dispatch_witness() {
+    let allowed = std::cell::Cell::new(true);
+    let witness = DispatchWitness::armed();
+    let permitted = || allowed.get();
+    let begin = || panic!("a refused dispatch cannot start an activity");
+    let effects = DispatchEffects::new(&OpenGate, &witness, &permitted, &begin, &drop);
+    let mut dispatcher = Dispatcher::new(RecordingDriver::default(), &|| false);
+    let request = typing_request("not sent");
+    allowed.set(false);
+
     assert_eq!(
-        shared
-            .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
-            .wait(None)
-            .unwrap(),
-        0
+        dispatcher.dispatch(&effects, request).unwrap_err(),
+        DispatchError::DispatchStopped
     );
+    assert_eq!(dispatcher.driver().per_pid_calls, 0);
+    assert!(!witness.committed());
 }
 
-/// An audit whose journal takes the intent and then no outcome.
-struct UnrecordedOutcomes(
-    ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, InMemoryJournalStorage>,
-);
-
-impl ActuationAudit for UnrecordedOutcomes {
-    fn reserve_actuation(
-        &mut self,
-        identity: JournalIdentity,
-        descriptor: cerebellum_computer::audit::ComputerPlaneDescriptor,
-    ) -> Result<
-        cerebellum_core::journal::ReservationHandle,
-        cerebellum_computer::audit::ComputerAuditError,
-    > {
-        self.0.reserve_actuation(identity, descriptor)
-    }
-    fn begin_mutation(&self) -> bool {
-        true
-    }
-    fn mutation_stopped(&self) -> bool {
-        false
-    }
-    fn commit_intent(
-        &mut self,
-        handle: cerebellum_core::journal::ReservationHandle,
-        descriptor: &cerebellum_computer::audit::ComputerPlaneDescriptor,
-        intent: &cerebellum_computer::audit::ActuationIntent,
-    ) -> Result<
-        cerebellum_core::journal::DispatchCommitmentToken,
-        cerebellum_computer::audit::ComputerAuditError,
-    > {
-        self.0.commit_intent(handle, descriptor, intent)
-    }
-    fn finalize_outcome(
-        &mut self,
-        _: cerebellum_core::journal::DispatchCommitmentToken,
-        _: &cerebellum_computer::audit::ActuationOutcome,
-        _: &cerebellum_computer::platform::input_route::InputRouteEvidence,
-    ) -> Result<(), cerebellum_computer::audit::ComputerAuditError> {
-        Err(cerebellum_computer::audit::ComputerAuditError::BindingUnavailable)
-    }
-    fn finalize_no_action(
-        &mut self,
-        _: cerebellum_core::journal::ReservationHandle,
-        _: &DispatchError,
-    ) -> Result<(), cerebellum_computer::audit::ComputerAuditError> {
-        Err(cerebellum_computer::audit::ComputerAuditError::BindingUnavailable)
-    }
+fn dispatch_log(log: &ActivityLog) -> CallLog {
+    CallLog::new(
+        log,
+        Who::new(&audit_identity(), None),
+        Code::new("computer.type"),
+    )
 }
 
+fn activity_lines(log: &ActivityLog) -> Vec<Value> {
+    assert!(log.flush(std::time::Duration::from_secs(1)));
+    log.lines()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_stalled_or_full_activity_writer_does_not_change_dispatch() {
+    use std::{io, sync::mpsc, time::Duration};
+
+    struct Sink {
+        writing: Option<mpsc::Sender<()>>,
+        unblock: mpsc::Receiver<()>,
+        full: bool,
+    }
+
+    impl io::Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if let Some(writing) = self.writing.take() {
+                let _ = writing.send(());
+            }
+            if self.full {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                let _ = self.unblock.recv();
+                Ok(data.len())
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for full in [false, true] {
+        let (writing, entered) = mpsc::channel();
+        let (release, unblock) = mpsc::channel();
+        let log = ActivityLog::with_test_writer(Sink {
+            writing: Some(writing),
+            unblock,
+            full,
+        });
+        log.note(
+            Who::new(&audit_identity(), None),
+            Code::new("computer.wait"),
+            Place::unknown(),
+            Code::new("completed"),
+        );
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (return_reply, reply) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let witness = DispatchWitness::armed();
+            let call = dispatch_log(&log);
+            let begin = || Some(call.begin());
+            let returned =
+                |begun: cerebellum_core::activity::Begun| begun.end(Code::new("completed"));
+            let effects = DispatchEffects::new(&OpenGate, &witness, &|| true, &begin, &returned);
+            let mut dispatcher = Dispatcher::new(RecordingDriver::default(), &|| false);
+            let result = dispatcher.dispatch(&effects, typing_request("not part of the log"));
+            let _ = return_reply.send((
+                result,
+                dispatcher.driver().per_pid_calls,
+                witness.committed(),
+            ));
+        });
+        let received = reply.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        worker.join().unwrap();
+        let (report, calls, witnessed) = received.expect("dispatch waited for the activity writer");
+        assert!(report.unwrap().platform_result.accepted_by_platform);
+        assert_eq!(calls, 1);
+        assert!(witnessed);
+    }
+}
 fn observed_move_request() -> DispatchRequest {
     DispatchRequest::new(
         FrozenDispatchRow::for_capability("computer.takeover_move").unwrap(),
@@ -2654,7 +2102,7 @@ fn observed_move_request() -> DispatchRequest {
 }
 
 #[test]
-fn a_journal_failure_after_sending_keeps_what_every_sending_path_left_held() {
+fn every_sending_path_reports_what_its_posts_left_held() {
     use cerebellum_computer::platform::process_event::{ProcessEventRefusal, SequencePostFailure};
 
     let bracket = |stop| BracketReport {
@@ -2678,8 +2126,8 @@ fn a_journal_failure_after_sending_keeps_what_every_sending_path_left_held() {
             driver,
             &cerebellum_computer::platform::process_event::never_cancelled,
         )
-        .dispatch(&mut UnrecordedOutcomes(audit()), audit_identity(), request)
-        .expect_err("the outcome was not recorded")
+        .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
+        .expect_err("the platform refused part of the sequence")
     };
     let abort = AbortDecision {
         reason: AbortReason::UserSeizedControl,
@@ -2752,10 +2200,19 @@ fn a_journal_failure_after_sending_keeps_what_every_sending_path_left_held() {
                 ),
             ));
             for (path, error) in paths {
-                assert_eq!(
-                    error,
-                    DispatchError::AuditUnavailable { held_state },
-                    "{path}"
+                assert_eq!(error.held_state(), held_state, "{path}");
+                assert!(
+                    matches!(
+                        error,
+                        DispatchError::Cancelled {
+                            posts_returned: 1,
+                            ..
+                        } | DispatchError::SyntheticSequenceFailed {
+                            posts_returned: 1,
+                            ..
+                        }
+                    ),
+                    "{path}: {error:?}"
                 );
             }
         }
@@ -2773,17 +2230,9 @@ fn a_journal_failure_after_sending_keeps_what_every_sending_path_left_held() {
             typing_request("x").with_fronting_bracket(200),
         ),
     ] {
-        assert_eq!(
-            error_with(driver, request),
-            DispatchError::AUDIT_UNAVAILABLE_NONE_HELD
-        );
+        let report = Dispatcher::new(driver, &|| false)
+            .dispatch(&DispatchEffects::direct(&DispatchWitness::armed()), request)
+            .unwrap();
+        assert!(report.platform_result.accepted_by_platform);
     }
-    // The state stays in memory: the serialized error is the one it always was.
-    assert_eq!(
-        serde_json::to_value(DispatchError::AuditUnavailable {
-            held_state: HeldStateDisposition::Unknown,
-        })
-        .unwrap(),
-        json!({"reason": "audit_unavailable"})
-    );
 }
