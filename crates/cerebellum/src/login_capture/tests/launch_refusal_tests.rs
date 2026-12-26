@@ -66,7 +66,7 @@ async fn a_refused_launch_keeps_its_reason_and_says_what_to_do() {
             "startup_recovery",
             None,
             "The previous browser couldn't be cleaned up, so no new one was started.",
-            "Capturing again won't help. Tell the person to restart Browser and Computer Use.",
+            "Capturing again won't help. Tell the person to restart Browser and Computer Use with `ck module restart cerebellum`.",
         ),
     ] {
         let outcome = refused(refusal).await;

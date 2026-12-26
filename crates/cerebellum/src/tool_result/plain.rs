@@ -1190,7 +1190,7 @@ mod tests {
 
     #[test]
     fn launch_refusals_explain_off_absence_and_verification_once() {
-        let off = "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use.";
+        let off = "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use with `ck module restart cerebellum`.";
         let absent = "The stable version of Google Chrome wasn’t found on this computer. Install it, then try again.";
         let unverified = "Couldn’t verify Google Chrome on this computer. Check the Chrome installation before trying again.";
         for (outcome, reason, remedy, expected) in [

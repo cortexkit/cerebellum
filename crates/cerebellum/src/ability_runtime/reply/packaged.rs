@@ -69,7 +69,7 @@ impl Ending {
         }
         let remedy = refusal["remedy"].as_str().unwrap_or(match outcome {
             "executable_missing" if refusal["reason"] == crate::browser_choice::launch::OFF_MESSAGE =>
-                "Turn on Fonso browser in Settings, then restart Browser and Computer Use.",
+                "Turn on Fonso browser in Settings, then restart Browser and Computer Use with `ck module restart cerebellum`.",
             "executable_missing" => "Check that the configured browser is installed.",
             "browser_launch_unsupported" => "Use a build of Browser and Computer Use that supports starting a browser on this computer.",
             "identity_unverifiable" | "executable_identity_mismatch" => "Check the browser installation before trying again.",

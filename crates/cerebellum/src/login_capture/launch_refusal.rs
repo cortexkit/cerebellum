@@ -46,7 +46,7 @@ impl CaptureLaunchRefusal {
         let (message, remedy) = if refusal["reason"] == OFF_MESSAGE {
             (
                 "The Fonso browser is off, so no browser was started.",
-                "Ask the person to set Fonso browser to Automatic in Settings and to restart Browser and Computer Use. Capture again only after that.",
+                "Ask the person to set Fonso browser to Automatic in Settings and to restart Browser and Computer Use with `ck module restart cerebellum`. Capture again only after that.",
             )
         } else {
             words(
@@ -187,7 +187,7 @@ fn words(outcome: &str, reason: &str, stage: &str) -> (&'static str, &'static st
         _ => match stage {
             "startup_recovery" => (
                 "The previous browser couldn't be cleaned up, so no new one was started.",
-                "Capturing again won't help. Tell the person to restart Browser and Computer Use.",
+                "Capturing again won't help. Tell the person to restart Browser and Computer Use with `ck module restart cerebellum`.",
             ),
             "capture_profile_path" => (
                 "The temporary browser profile for this sign-in couldn't be used, so no browser was started.",

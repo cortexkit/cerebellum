@@ -255,7 +255,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("scope_revoked", SESSION_ENDED),
     ("module_shutdown", SESSION_ENDED),
     ("startup_indeterminate", SESSION_ENDED),
-    ("browser_launch_recovery_failed", "The previous browser couldn't be cleaned up, so no new one was started. Repeating the call won't help. Tell the person to restart Browser and Computer Use."),
+    ("browser_launch_recovery_failed", "The previous browser couldn't be cleaned up, so no new one was started. Repeating the call won't help. Tell the person to restart Browser and Computer Use with `ck module restart cerebellum`."),
 
     // Desktop apps.
     ("launch_failed", "The app wasn't started. Call list_apps to see whether it's running. If it isn't, ask the person to open it."),

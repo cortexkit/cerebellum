@@ -476,7 +476,7 @@ impl BrowserError {
                 "This tool hit an internal error, so it isn't certain what was done. Take a snapshot before you act again. If the same call fails again, stop and tell the person, with the code below."
             }
             Self::SessionStateUnavailable => {
-                "The state of the browser can't be read until Browser and Computer Use restarts. Repeating the call won't help. Tell the person to restart it."
+                "The state of the browser can't be read until Browser and Computer Use restarts. Repeating the call won't help. Tell the person to restart it with `ck module restart cerebellum`."
             }
             Self::FillRefused(refusal) => refusal.remedy(),
         }.into()

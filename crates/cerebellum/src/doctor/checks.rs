@@ -81,7 +81,7 @@ const WORDING: &[Wording] = &[
     },
     Wording {
         id: PERMISSIONS_UNTRUSTED,
-        summary: "Saved permissions are unavailable. Make sure only your account can change this folder and its files, then restart Browser and Computer Use.",
+        summary: "Saved permissions are unavailable. Make sure only your account can change this folder and its files, then restart Browser and Computer Use with `ck module restart cerebellum`.",
         step: None,
     },
     Wording {
