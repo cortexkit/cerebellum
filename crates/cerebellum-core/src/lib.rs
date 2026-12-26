@@ -26,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod clock;
 pub mod config;
 pub mod consent;
