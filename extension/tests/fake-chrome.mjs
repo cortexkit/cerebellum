@@ -122,6 +122,34 @@ export function fakeChrome({ documentAgeMs } = {}) {
       Object.assign(tab, { url, documentId: `committed-${++nextDocument}` });
       chrome.webNavigation.onCommitted.emit({ tabId: id, frameId: 0, url, documentId: tab.documentId, transitionType: "link", timeStamp: Date.now() });
     },
+    // A tab's embedded frame with a loaded page.
+    embed(tabId, frameId, url) {
+      const tab = tabData.get(tabId);
+      (tab.children ??= new Map()).set(frameId, { frameId, parentFrameId: 0, url, documentId: `embedded-${++nextDocument}`, errorOccurred: false });
+    },
+    // A client stopped a frame's request: one of our rules, Fetch or another
+    // extension. Chrome reports the request and, some 10 to 80 ms later, the
+    // navigation. It then shows its error page in the frame, which can't have an
+    // observer, and there is no commit event. In an embedded frame that a
+    // redirect took to the address, Chrome 156 gives only the origin in the
+    // navigation error and the frame list. Without `method`, no request is
+    // reported. The error page can be there some ms (`reportedAfter`) before
+    // the navigation's report arrives.
+    stopLoad(tabId, frameId, url, { method = "GET", redirected = false, at = Date.now(), navigationAt = at + 20, reportedAfter = 0, requestUrl = url, error = "net::ERR_BLOCKED_BY_CLIENT" } = {}) {
+      // The extension listens only for the requests of embedded frames.
+      if (method && frameId !== 0) chrome.webRequest.onErrorOccurred.emit({ tabId, frameId, url: requestUrl, method, type: "sub_frame", timeStamp: at, error });
+      setTimeout(() => {
+        const tab = tabData.get(tabId);
+        const shown = redirected && frameId !== 0 ? `${new URL(url).origin}/` : url;
+        const documentId = `error-${++nextDocument}`;
+        for (const known of [observations, sentinels]) known.delete(`${tabId}:${frameId}`);
+        if (frameId === 0) Object.assign(tab, { url: shown, documentId, errorOccurred: true });
+        else (tab.children ??= new Map()).set(frameId, { frameId, parentFrameId: 0, url: shown, documentId, errorOccurred: true });
+        const report = () => chrome.webNavigation.onErrorOccurred.emit({ tabId, frameId, url: shown, documentId, timeStamp: navigationAt, error });
+        if (reportedAfter) setTimeout(report, reportedAfter);
+        else report();
+      }, 10);
+    },
     // Every tab closed or left: Chrome removes an empty group.
     removeGroup(id) {
       const group = groups.get(id);
@@ -238,7 +266,10 @@ export function fakeChrome({ documentAgeMs } = {}) {
     },
     scripting: { async executeScript(options) {
       calls.push(["inject", options]);
-      const frameId = options.target.frameIds?.[0] ?? 0;
+      const frames = await chrome.webNavigation.getAllFrames({ tabId: options.target.tabId });
+      const named = options.target.documentIds?.[0];
+      const frameId = options.target.frameIds?.[0] ?? frames.find(frame => frame.documentId === named)?.frameId ?? 0;
+      if (frames.find(frame => frame.frameId === frameId)?.errorOccurred) throw new Error(`Frame with ID ${frameId} is showing error page`);
       const key = `${options.target.tabId}:${frameId}`;
       const existing = sentinels.get(key)?.send("sample");
       if (existing?.enabled) { observations.set(key, existing); return []; }
@@ -250,7 +281,12 @@ export function fakeChrome({ documentAgeMs } = {}) {
       observations.set(key, observer.send("sample"));
       return [];
     } },
-    webNavigation: { onCreatedNavigationTarget: new Event(), onTabReplaced: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), onHistoryStateUpdated: new Event(), onReferenceFragmentUpdated: new Event(), async getAllFrames({ tabId }) { return tabData.get(tabId)?.frameless ? [] : [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
+    webNavigation: { onCreatedNavigationTarget: new Event(), onTabReplaced: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), onHistoryStateUpdated: new Event(), onReferenceFragmentUpdated: new Event(), async getAllFrames({ tabId }) {
+      const tab = tabData.get(tabId);
+      if (tab?.frameless) return [];
+      return [{ tabId, frameId: 0, parentFrameId: -1, url: tab?.url ?? "https://example.com/", documentId: tab?.documentId ?? `document-${tabId}`, errorOccurred: !!tab?.errorOccurred },
+        ...[...tab?.children?.values() ?? []].map(frame => ({ tabId, ...frame }))];
+    } },
     webRequest: { onBeforeRequest: new Event(), onResponseStarted: new Event(), onCompleted: new Event(), onErrorOccurred: new Event() },
     debugger: {
       onEvent: new Event(), onDetach: new Event(),

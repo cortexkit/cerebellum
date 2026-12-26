@@ -138,6 +138,35 @@ export class InteractionEpochs {
     this.countNavigation(record);
   }
 
+  // The navigation guard stopped a page load in an embedded frame, and Chrome
+  // shows its error page there. That page never has an observer, but it replaced
+  // the one the person could use, whose observer reported their input as it
+  // happened. So samples can skip it, and what was read of the rest of the tab
+  // stays valid. A new page in the frame has another document and needs an
+  // observer again. If Chrome didn't name a new document, nothing was replaced.
+  embeddedLoadStopped(tabId, frameId, documentId) {
+    const record = this.records.get(tabId);
+    if (!record || frameId === 0 || !documentId || record.confirmedDocuments.get(frameId) === documentId) return;
+    record.errorDocuments.set(frameId, documentId);
+  }
+
+  // Whether the frame's page didn't answer because a stopped load replaced it
+  // after the frames were listed. Then `frame` gets the error page's document.
+  // The old page can stop answering a few milliseconds before Chrome's
+  // navigation error arrives, which embeddedLoadStopped needs.
+  async stoppedMeanwhile(tabId, frame, record) {
+    for (const end = performance.now() + 250; performance.now() < end; await new Promise(resolve => setTimeout(resolve, 10))) {
+      const frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId }), "dispatch").catch(() => null);
+      const current = frames?.find(({ frameId }) => frameId === frame.frameId);
+      if (!current?.documentId || current.documentId !== frame.documentId && !current.errorOccurred) return false;
+      if (record.errorDocuments.get(frame.frameId) === current.documentId) {
+        frame.documentId = current.documentId;
+        return true;
+      }
+    }
+    return false;
+  }
+
   beginAction(tabId) {
     const record = this.record(tabId);
     const action = { record, marks: new Map() };
@@ -369,7 +398,7 @@ export class InteractionEpochs {
       requireMember();
       const request = timeout => bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
       const errorDocument = () => !!frame.documentId && record.errorDocuments.get(frame.frameId) === frame.documentId;
-      if (errorDocument()) continue;
+      if (errorDocument()) { record.documents.delete(frame.frameId); continue; }
       const saved = record.documents.get(frame.frameId);
       let observation;
       try { observation = await request(); }
@@ -392,6 +421,10 @@ export class InteractionEpochs {
             markUnavailable(record, "history_gap");
             throw observerUnavailable(record.observerProblem);
           }
+        }
+        if (!observation && transient && !recover && await this.stoppedMeanwhile(tabId, frame, record)) {
+          record.documents.delete(frame.frameId);
+          continue;
         }
         if (!observation) {
           markUnavailable(record, problemForMessage(reason));
