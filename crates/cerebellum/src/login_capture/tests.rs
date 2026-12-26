@@ -1200,7 +1200,11 @@ async fn created_and_replaced_each_reply_captured_with_the_vault_fields() {
 #[tokio::test]
 async fn each_vault_refusal_is_capture_not_stored_with_its_reason_and_remedy() {
     for (class, code, remedy) in [
-        ("permanent", "not_found", "deposit grant"),
+        (
+            "permanent",
+            "not_found",
+            "the vault doesn't know yet that Browser and Computer Use may save logins",
+        ),
         (
             "permanent",
             "not_permitted",
@@ -1283,7 +1287,11 @@ async fn every_fixture_reply_gives_the_capture_reply_it_should() {
     for (code, remedy, calls) in [
         ("invalid_id", "internal fault", None),
         ("invalid_payload", "internal fault", None),
-        ("not_found", "deposit grant", None),
+        (
+            "not_found",
+            "the vault doesn't know yet that Browser and Computer Use may save logins",
+            None,
+        ),
         (
             "not_permitted",
             "operator-managed vault record already holds cookie:example.com:ada",
