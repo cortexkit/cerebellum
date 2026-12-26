@@ -2338,12 +2338,12 @@ fn prepare_module(
         config.module_id.clone(),
     )));
     prepare(&mut planes);
-    // Test entry points never bind the operator's runtime socket. Failure to
-    // bind the extension listener leaves the Chrome extension disconnected;
+    // Test entry points never bind the operator's runtime socket. While the
+    // extension listener retries, the Chrome extension stays disconnected;
     // the daemon-owned browser and browser_use advertisement are unaffected.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let user_browser_listener = if real_module {
-        user_browser_bridge::BridgeListener::bind(planes.user_browser.clone()).ok()
+        user_browser_bridge::ListenerTask::start(planes.user_browser.clone())
     } else {
         None
     };

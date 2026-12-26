@@ -2928,7 +2928,7 @@ async fn serve_inner(
             ));
         }
         let mut reply = refusal("not_connected");
-        reply["remedy"] = json!(crate::user_browser_bridge::NOT_CONNECTED_REMEDY);
+        reply["remedy"] = json!(bridge.not_connected_remedy());
         return Err(static_refusal(reply));
     };
     target.synchronize(connection);
