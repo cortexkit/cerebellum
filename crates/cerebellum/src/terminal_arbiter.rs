@@ -2882,7 +2882,6 @@ fn rebuild_body(frame: Frame, update: impl FnOnce(&mut Value)) -> Frame {
     };
     let mut body = original.clone();
     update(&mut body);
-    let mut body = body;
     crate::computer_capability::fronting::normalize_fronting_reply(&mut body);
     if body == original {
         return frame;

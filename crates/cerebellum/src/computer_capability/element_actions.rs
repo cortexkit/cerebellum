@@ -252,6 +252,10 @@ impl MutationGate for BadgeGate {
     }
 
     fn stopped(&self) -> bool {
+        if self.watch.as_ref().is_some_and(BadgeWatch::ended) {
+            self.ended.store(true, Ordering::SeqCst);
+            return true;
+        }
         self.call.stopped()
     }
 }
@@ -984,10 +988,14 @@ impl ElementEffects {
     }
 
     pub(super) fn permit(&self) -> Option<MayAct> {
-        if Instant::now() >= self.work.dispatch_deadline() {
+        if self.work.dispatch_expired() {
             return None;
         }
-        may_act(&*self.gate, &*self.permitted, &self.witness).ok()
+        let leave = may_act(&*self.gate, &*self.permitted, &self.witness).ok()?;
+        if self.work.dispatch_expired() || self.gate.stopped() {
+            return None;
+        }
+        Some(leave)
     }
 
     pub(super) fn run<T>(
@@ -1001,7 +1009,7 @@ impl ElementEffects {
         Ok(self.run_permitted(leave, detail, effect))
     }
 
-    pub(super) fn run_permitted<T>(
+    fn run_permitted<T>(
         &self,
         leave: MayAct,
         detail: Detail,
