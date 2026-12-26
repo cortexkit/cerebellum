@@ -3571,18 +3571,8 @@ impl BrowserPlane {
             }
             let screenshot = context
                 .snapshots
-                .pin(snapshot_id, SnapshotKind::Screenshot, context.epoch.value())
+                .pin_screenshot(snapshot_id, context.epoch.value())
                 .map_err(map_snapshot_error)?;
-            // `pin` refuses a kind mismatch, so a non-screenshot should not reach
-            // here. Return the typed refusal anyway rather than panicking, and
-            // balance the pin if that invariant ever changes.
-            let screenshot = match screenshot {
-                snapshot_store::StoredSnapshot::Screenshot(snapshot) => snapshot,
-                snapshot_store::StoredSnapshot::Text(_) => {
-                    context.snapshots.unpin(snapshot_id);
-                    return Err(map_snapshot_error(SnapshotError::WrongKind));
-                }
-            };
             // Checked before the coordinate is mapped and before anything is
             // dispatched. A coordinate from a differently-sized copy lands
             // inside the bounds of the retained image, so the mapping below
@@ -3617,10 +3607,10 @@ impl BrowserPlane {
             };
             (
                 crate::browser_session::BrowserClickPosition { x_css, y_css },
-                screenshot.source_origin,
-                screenshot.source_document,
+                screenshot.source_origin.clone(),
+                screenshot.source_document.clone(),
                 screenshot.document_epoch,
-                screenshot.frame_documents,
+                screenshot.frame_documents.clone(),
             )
         };
 
