@@ -2378,10 +2378,13 @@ where
                             .map(|reason| reason.as_str()),
                     ),
                 };
-                if capability == ComputerCapability::Keys
-                    && report.platform_result.delivery_posts_returned > 0
-                {
-                    crate::tool_result::record_keys_posted();
+                if report.platform_result.delivery_posts_returned > 0 {
+                    use crate::tool_result::{record_input_posted, Posted};
+                    match capability {
+                        ComputerCapability::Keys => record_input_posted(Posted::Keys),
+                        ComputerCapability::Type => record_input_posted(Posted::Text),
+                        _ => {}
+                    }
                 }
                 synthetic_success_reply(
                     DispatchContainmentRung::as_str(containment_rung),
@@ -2579,6 +2582,9 @@ where
                     action_effects::ActionEffects::default(),
                 )
             });
+        }
+        if capability == ComputerCapability::Type && reply["outcome"] == "delivery_unconfirmed" {
+            keystrokes::say_text_unconfirmed(&mut reply);
         }
         if let Some(fronting) = fronting {
             fronting.apply(&mut reply);

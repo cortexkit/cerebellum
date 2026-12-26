@@ -660,15 +660,17 @@ pub(super) fn facts(
     object: &Map<String, Value>,
     login_notice: Option<String>,
     settlement_note: bool,
-    keys_sent_unconfirmed: bool,
+    sent_unconfirmed: Option<super::Posted>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     let outcome = text(object, "outcome");
-    let failed = !keys_sent_unconfirmed && outcome.is_some_and(|code| !super::is_success(code));
+    let failed = sent_unconfirmed.is_none() && outcome.is_some_and(|code| !super::is_success(code));
     let login_notice_absent = login_notice.is_none();
-    if keys_sent_unconfirmed {
+    if sent_unconfirmed == Some(super::Posted::Keys) {
         lines.push("Keys were sent to the app, but their effect couldn't be confirmed.".into());
         lines.push("Call read_state to see the result before you send them again.".into());
+    } else if sent_unconfirmed == Some(super::Posted::Text) {
+        // The remedy says how much of the text was confirmed and what to do.
     } else if let Some(notice) = login_notice {
         lines.push(notice);
     } else if let Some(line) = outcome.and_then(|code| outcome_line(code, object)) {
@@ -707,7 +709,7 @@ pub(super) fn facts(
         _ => {}
     }
     if let Some(line) = text(object, "effect_status")
-        .filter(|status| !keys_sent_unconfirmed || *status != "effect_indeterminate")
+        .filter(|status| sent_unconfirmed.is_none() || *status != "effect_indeterminate")
         .and_then(|status| effect_line(status, object))
     {
         lines.push(line);
@@ -1157,7 +1159,7 @@ mod tests {
     use serde_json::json;
 
     fn fact_lines(reply: Value) -> Vec<String> {
-        facts(reply.as_object().unwrap(), None, true, false)
+        facts(reply.as_object().unwrap(), None, true, None)
     }
 
     #[test]

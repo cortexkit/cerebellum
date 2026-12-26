@@ -5,7 +5,7 @@ use crate::{Frame, ModuleError, Planes};
 use cortexkit_role_tool_provider::result::{self, ContentPart, ImageContent, ToolResult};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -52,18 +52,25 @@ tokio::task_local! {
     /// were returned, but too large for `image.resolve` to send back in one
     /// frame. The structured reply says the same through its own rule.
     pub(crate) static IMAGE_HANDLE_NOTE: RefCell<Option<String>>;
-    /// Set after a `keys` post returns, not when Select All changes the
-    /// selection directly through accessibility without posting a key.
-    pub(crate) static KEYS_POSTED: KeysPosted;
+    /// Set after a `keys` or `type` post returns, not when Select All changes
+    /// the selection directly through accessibility without posting a key.
+    pub(crate) static INPUT_POSTED: InputPosted;
+}
+
+/// What a call sent to an app with the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Posted {
+    Keys,
+    Text,
 }
 
 /// Shared with the call's observation: the reply is recorded outside the task
-/// that posts the keys, and a repeat of the call is answered from that record
+/// that posts the input, and a repeat of the call is answered from that record
 /// in a task that posts nothing.
-pub(crate) type KeysPosted = Arc<AtomicBool>;
+pub(crate) type InputPosted = Arc<std::sync::OnceLock<Posted>>;
 
-pub(crate) fn record_keys_posted() {
-    let _ = KEYS_POSTED.try_with(|posted| posted.store(true, Ordering::Release));
+pub(crate) fn record_input_posted(what: Posted) {
+    let _ = INPUT_POSTED.try_with(|posted| posted.set(what));
 }
 
 pub(crate) fn app_use_note(note: String) {
@@ -403,11 +410,13 @@ fn project(reply: Value) -> ToolResult {
         return ToolResult::new(vec![ContentPart::text(text)]);
     };
     let code = object.get("outcome").and_then(Value::as_str);
-    let keys_sent_unconfirmed = code == Some("delivery_unconfirmed")
-        && KEYS_POSTED
-            .try_with(|posted| posted.load(Ordering::Acquire))
-            .unwrap_or(false);
-    let error = code.filter(|code| !is_success(code) && !keys_sent_unconfirmed);
+    // Input that went out but wasn't seen to arrive is no failure: an agent that
+    // takes it for one sends it a second time.
+    let sent_unconfirmed = (code == Some("delivery_unconfirmed"))
+        .then(|| INPUT_POSTED.try_with(|posted| posted.get().copied()).ok())
+        .flatten()
+        .flatten();
+    let error = code.filter(|code| !is_success(code) && sent_unconfirmed.is_none());
     // The text parts are the whole model view: a reader shows only them, and
     // keeps structuredContent for programs. They are written as sentences and
     // short lines, never as JSON (see `plain`).
@@ -420,7 +429,7 @@ fn project(reply: Value) -> ToolResult {
         object,
         login_notice(object),
         settlement_note(object),
-        keys_sent_unconfirmed,
+        sent_unconfirmed,
     );
     if RETURNED_BROWSER_TAB.try_with(|()| ()).is_ok() {
         facts.insert(0, "The tab was returned and left open in Chrome.".into());
@@ -1047,7 +1056,7 @@ mod tests {
             "target_fronted": false,
         });
         let result =
-            KEYS_POSTED.sync_scope(Arc::new(AtomicBool::new(true)), || decoded(reply.clone()));
+            INPUT_POSTED.sync_scope(Arc::new(Posted::Keys.into()), || decoded(reply.clone()));
         assert!(result.get("isError").is_none(), "{result}");
         assert!(result.get("errorCode").is_none(), "{result}");
         assert_eq!(result["structuredContent"], reply);
@@ -1058,13 +1067,46 @@ mod tests {
     }
 
     #[test]
+    fn posted_unconfirmed_text_is_not_an_error_and_says_how_much_was_confirmed() {
+        let remedy = "2 of 3 parts of the text were confirmed. The others were sent, but not seen in the app. Call read_state before you type again.";
+        let reply = json!({
+            "outcome": "delivery_unconfirmed",
+            "effect_status": "effect_indeterminate",
+            "containment_rung": "pid_structural",
+            "target_fronted": false,
+            "remedy": remedy,
+        });
+        let result =
+            INPUT_POSTED.sync_scope(Arc::new(Posted::Text.into()), || decoded(reply.clone()));
+        assert!(result.get("isError").is_none(), "{result}");
+        assert!(result.get("errorCode").is_none(), "{result}");
+        assert_eq!(result["structuredContent"], reply);
+        assert_eq!(texts(&result), [remedy]);
+    }
+
+    #[test]
+    fn not_sent_text_remains_an_error() {
+        let reply = json!({
+            "outcome": "dispatch_failed",
+            "effect_status": "not_dispatched",
+            "posts_returned": 0,
+        });
+        // Whatever the call sent before, only the unconfirmed outcome is excused.
+        for posted in [InputPosted::default(), Arc::new(Posted::Text.into())] {
+            let result = INPUT_POSTED.sync_scope(posted, || decoded(reply.clone()));
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["errorCode"], "dispatch_failed");
+        }
+    }
+
+    #[test]
     fn not_sent_keys_remain_an_error() {
         let reply = json!({
             "outcome": "dispatch_failed",
             "effect_status": "not_dispatched",
             "posts_returned": 0,
         });
-        let result = KEYS_POSTED.sync_scope(KeysPosted::default(), || decoded(reply.clone()));
+        let result = INPUT_POSTED.sync_scope(InputPosted::default(), || decoded(reply.clone()));
         assert_eq!(result["isError"], true);
         assert_eq!(result["errorCode"], "dispatch_failed");
         assert_eq!(result["structuredContent"], reply);
@@ -1075,10 +1117,10 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_reply_without_a_keys_post_keeps_its_error_and_words() {
+    fn unconfirmed_reply_without_a_post_keeps_its_error_and_words() {
         let reply =
             json!({"outcome": "delivery_unconfirmed", "effect_status": "effect_indeterminate"});
-        let result = KEYS_POSTED.sync_scope(KeysPosted::default(), || decoded(reply.clone()));
+        let result = INPUT_POSTED.sync_scope(InputPosted::default(), || decoded(reply.clone()));
         assert_eq!(result["isError"], true);
         assert_eq!(result["errorCode"], "delivery_unconfirmed");
         assert_eq!(result["structuredContent"], reply);
