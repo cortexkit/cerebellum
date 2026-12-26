@@ -1961,9 +1961,7 @@ impl ComputerGrants {
             .ok_or_else(|| no_card(NoCard::NoAgentSession))?;
         // Read before the session opens, so that a slow answer can't outlast it.
         let agent_name = match (&context.agent_names, &caller.holder) {
-            (Some(names), Some(holder)) if need.is_terminal() => {
-                Box::pin(names.name(holder.agent_id())).await
-            }
+            (Some(names), Some(holder)) => Box::pin(names.name(holder.agent_id())).await,
             _ => None,
         };
         let live = carrier
@@ -3190,6 +3188,7 @@ fn question_body_for_scope(
     let grants = cards::render_options(
         need,
         offered,
+        agent_name,
         #[cfg(takeover_timed_approval_reviewed)]
         timed_takeover.map(timed_takeover::Question::app),
     );
@@ -3367,7 +3366,7 @@ mod consent_card_tests {
                 r#"{"label":"Covers","value":"Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."},"#,
                 r#"{"label":"To stop","value":"Touch your mouse or keyboard."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
                 r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
-                r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
+                r#"{"detail":"Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
                 r#"{"detail":"Covers every app except terminals, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
                 r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Allow control of your mouse and keyboard?","scope":{"takeover":"machine"},"#,
                 r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,

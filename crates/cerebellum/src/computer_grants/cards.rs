@@ -117,6 +117,7 @@ impl ComputerGrants {
 pub(super) fn render_options(
     need: &GrantNeed,
     offered: &[&str],
+    agent_name: Option<&str>,
     #[cfg(takeover_timed_approval_reviewed)] timed_app: Option<&str>,
 ) -> Vec<ConsentOption> {
     let app = match need {
@@ -165,7 +166,7 @@ pub(super) fn render_options(
                     ConsentOption::grant(*id, label)
                 }
                 COMPUTER_30M => ConsentOption::grant(*id, "Use the whole computer for 30 minutes")
-                    .with_detail("Covers every app, including taking over your mouse and keyboard.")
+                    .with_detail(whole_computer_detail(need, agent_name))
                     .danger(),
                 COMPUTER_ALWAYS => ConsentOption::grant(*id, "Always allow the whole computer")
                     .with_detail("Covers every app except terminals, including taking over your mouse and keyboard.")
@@ -174,6 +175,17 @@ pub(super) fn render_options(
             })
         })
         .collect()
+}
+
+/// What the 30 minutes for the whole computer open. They cover terminals, which
+/// nothing else on the card of another app says. A terminal's own card already
+/// says it as a fact.
+fn whole_computer_detail(need: &GrantNeed, agent_name: Option<&str>) -> String {
+    let covers = "Covers every app, including taking over your mouse and keyboard.";
+    if need.is_terminal() {
+        return covers.into();
+    }
+    format!("{covers} {}", super::terminal_apps::warning(agent_name))
 }
 
 pub(super) fn subject(

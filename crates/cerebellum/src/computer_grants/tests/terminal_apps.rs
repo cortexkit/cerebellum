@@ -432,6 +432,20 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
             .map(|fact| fact["value"].as_str().unwrap())
             .collect();
         assert_eq!(commands, Vec::from_iter(said), "{app}");
+        // The whole computer includes the terminals, so its choice says it where
+        // the card doesn't.
+        let options = params["options"].as_array().unwrap();
+        let whole = options
+            .iter()
+            .find(|option| option["id"] == COMPUTER_30M)
+            .unwrap();
+        let covers = "Covers every app, including taking over your mouse and keyboard.";
+        let expected = if said.is_none() {
+            format!("{covers} In a terminal, Cedar can run any command as you.")
+        } else {
+            covers.to_owned()
+        };
+        assert_eq!(whole["detail"], expected, "{app}");
     }
 }
 
