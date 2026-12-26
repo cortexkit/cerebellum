@@ -617,6 +617,31 @@ impl BrowserPlane {
     }
 }
 
+pub(super) fn intercepted_remedy(detail: Option<&Value>) -> String {
+    let intro = if detail.is_some_and(|detail| !detail["hit_role"].is_null()) {
+        "Something else lies over the element: detail.hit_role says what kind."
+    } else {
+        "Something else on the page lies over the element, for example a dialog, a banner or a menu. Take a snapshot to see what it is."
+    };
+    let next = if detail.is_some_and(|detail| detail["target_opens_with_enter"] == true) {
+        format!(
+            "{} Or close what covers it",
+            navigation::CLICK_ENTER_ALTERNATIVE
+        )
+    } else {
+        " Close it".into()
+    };
+    format!("{intro}{next} with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot.")
+}
+
+pub(super) fn intercepted_detail(detail: &Value) -> Value {
+    let mut detail = detail.clone();
+    if let Some(object) = detail.as_object_mut() {
+        object.remove("target_opens_with_enter");
+    }
+    detail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -779,6 +779,7 @@ mod tests {
                     HashMap::new()
                 },
                 assigned_slot_backend_node_id: None,
+                has_closed_shadow_root: false,
             })
             .collect()
     }
