@@ -231,6 +231,8 @@ pub(super) struct Devices {
     pub(super) resync: Mutex<Value>,
     /// Whether it says that it gives the name of that question back with the answer.
     pub(super) names_resync: AtomicBool,
+    /// Whether nobody answers when it's asked whether it gives names back.
+    pub(super) names_unknown: AtomicBool,
     /// Whether it takes a second to answer.
     pub(super) slow: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
@@ -246,6 +248,7 @@ impl Devices {
             takes: AtomicBool::new(true),
             resync: Mutex::new(json!({})),
             names_resync: AtomicBool::new(false),
+            names_unknown: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             calls: Mutex::default(),
             computers: Mutex::new(Some(json!({
@@ -318,8 +321,11 @@ impl Carrier for Line {
         })
     }
 
-    fn names_resync(&self) -> Later<'_, bool> {
-        Box::pin(async { self.0.names_resync.load(Ordering::SeqCst) })
+    fn names_resync(&self) -> Later<'_, Option<bool>> {
+        Box::pin(async {
+            let answers = !self.0.names_unknown.load(Ordering::SeqCst);
+            answers.then(|| self.0.names_resync.load(Ordering::SeqCst))
+        })
     }
 
     fn watch_key_book(&self) -> Later<'_, Result<Box<dyn KeyBookWatch>, NoAnswer>> {

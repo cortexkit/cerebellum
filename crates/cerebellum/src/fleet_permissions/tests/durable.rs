@@ -767,7 +767,13 @@ async fn a_catch_up_that_this_start_didnt_ask_for_ends_no_pause() {
     says_caught_up(&desk).await;
     assert!(!desk.allows(SITE, COMPOSE), "nobody could read the keys");
 
+    // Connected Devices was away, so the question from before counts no more.
     desk.devices.say(|_| {});
+    says_caught_up(&desk).await;
+    assert!(!desk.allows(SITE, COMPOSE), "it can be from before that");
+    tokio::time::advance(minute).await;
+    desk.outbox(false).await;
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 3);
     says_caught_up(&desk).await;
     assert!(desk.allows(SITE, COMPOSE));
 }
@@ -910,7 +916,7 @@ async fn a_removal_that_waits_for_the_keys_counts_in_the_step_that_ends_the_paus
     assert_eq!(desk.grants.shared_rows().len(), 1, "nobody has checked it");
 
     desk.devices.say(|_| {});
-    says_caught_up(&desk).await;
+    desk.caught_up().await;
     assert!(!desk.grants.fleet.records().paused);
     assert!(desk.grants.shared_rows().is_empty());
     assert!(!desk.allows(SITE, COMPOSE));
