@@ -318,6 +318,32 @@ async fn outlook_source_contact_folders_are_accounts_and_mailbox_uses_store_disp
 }
 
 #[tokio::test]
+async fn outlook_source_counts_items_with_an_unreadable_parent() {
+    let (planes, _) = outlook_fixture(FakeFactory {
+        folders: vec![folder(Token::Calendar, "bound")],
+        items: vec![
+            raw(Token::Calendar, "readable", "bound"),
+            raw(Token::Calendar, "missing-parent-id", ""),
+            raw(Token::Calendar, "outside", "unbound"),
+        ],
+        ..Default::default()
+    });
+    let result = body(
+        &reserved(
+            &planes,
+            outlook_call(
+                Token::Calendar,
+                "events.list",
+                list_args(Token::Calendar, 10),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    assert_eq!(result["omitted"], 1);
+}
+
+#[tokio::test]
 async fn outlook_source_moved_occurrences_keep_original_identity_across_page_cut_and_get() {
     let mut items = vec![];
     for original in [10, 20] {
