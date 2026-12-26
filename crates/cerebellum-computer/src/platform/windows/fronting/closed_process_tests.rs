@@ -2,28 +2,18 @@ use super::*;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 
-const CLOSED_CHILD: &str = "CEREBELLUM_TEST_CLOSED_CHILD";
+const ROLE: &str = "CEREBELLUM_TEST_CLOSED_PROCESS_ROLE";
 
-struct Stopped(Child);
+struct Running(Child);
 
-impl Drop for Stopped {
+impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-/// Alfonso's desktop app closes its process to the other programs of the same
-/// person in exactly this way. It must still be known when it is in front.
-#[test]
-fn windows_a_program_closed_to_others_can_be_the_window_in_front() {
-    if std::env::var_os(CLOSED_CHILD).is_some() {
-        subc_os::windows_acl::restrict_current_process().unwrap();
-        println!("\nclosed");
-        // Ends when the parent closes the pipe.
-        let _ = std::io::stdin().read_to_end(&mut Vec::new());
-        return;
-    }
+fn start(role: &str) -> Child {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -37,22 +27,53 @@ fn windows_a_program_closed_to_others_can_be_the_window_in_front() {
             .1,
             "--nocapture",
         ])
-        .env(CLOSED_CHILD, "1")
+        .env(ROLE, role)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let mut child = Stopped(cerebellum_windows::spawn::spawn_command(&mut command).unwrap());
-    let output = BufReader::new(child.0.stdout.take().unwrap());
-    assert!(
-        output
-            .lines()
-            .map_while(Result::ok)
-            .any(|line| line == "closed"),
-        "the child ended before it closed its process"
-    );
-    let pid = child.0.id();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cerebellum_windows::spawn::spawn_command(&mut command).unwrap()
+}
+
+/// Alfonso's desktop app closes its process to the other programs of the same
+/// person in exactly this way. It must still be known when it is in front.
+///
+/// The test starts itself twice: as the closed program, and as a program without
+/// the debug privilege that an administrator's test run has.
+#[test]
+fn windows_a_program_closed_to_others_can_be_the_window_in_front() {
+    match std::env::var(ROLE).as_deref() {
+        Ok("closed") => {
+            subc_os::windows_acl::restrict_current_process().unwrap();
+            println!("\nclosed");
+            // Ends when the test closes the pipe.
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        }
+        Ok(pid) => read_closed_process(pid.parse().unwrap()),
+        Err(_) => {
+            let mut closed = Running(start("closed"));
+            let ready = BufReader::new(closed.0.stdout.take().unwrap())
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line == "closed");
+            assert!(ready, "the program ended before it closed itself");
+            let reader = start(&closed.0.id().to_string())
+                .wait_with_output()
+                .unwrap();
+            assert!(
+                reader.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&reader.stdout),
+                String::from_utf8_lossy(&reader.stderr)
+            );
+        }
+    }
+}
+
+fn read_closed_process(pid: u32) {
+    cerebellum_windows::process_rights_fixture::give_up_debug_privilege().unwrap();
     assert!(
         cerebellum_windows::retain_image_process(pid).is_err(),
-        "the child isn't closed, so this test shows nothing"
+        "the program isn't closed, so this test shows nothing"
     );
     let process = window_process(pid).expect("the few rights that stay open");
     assert_eq!(process.pid(), pid);

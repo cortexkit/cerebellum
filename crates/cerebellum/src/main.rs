@@ -73,6 +73,10 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         cerebellum::ModuleError::Message(format!("restrict current process: {error}"))
     })?;
     #[cfg(windows)]
+    cerebellum_windows::let_own_programs_verify_this_process().map_err(|error| {
+        cerebellum::ModuleError::Message(format!("let own programs verify this process: {error}"))
+    })?;
+    #[cfg(windows)]
     subc_os::protect_current_thread().map_err(|error| {
         cerebellum::ModuleError::Message(format!("protect current thread: {error}"))
     })?;
@@ -145,6 +149,10 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
     let _ = subc_os::supervised();
     #[cfg(windows)]
     cerebellum_windows::set_process_per_monitor_v2();
+    #[cfg(windows)]
+    cerebellum_windows::keep_component_system_open().map_err(|error| {
+        cerebellum::ModuleError::Message(format!("keep the component system open: {error}"))
+    })?;
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     #[cfg(windows)]
     runtime.on_thread_start(|| {

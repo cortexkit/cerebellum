@@ -24,6 +24,8 @@ mod browser_session_facts;
 #[cfg(windows)]
 mod capture_facts;
 #[cfg(windows)]
+mod component_system;
+#[cfg(windows)]
 mod daemon_app_facts;
 #[cfg(windows)]
 pub use daemon_app_facts::{
@@ -124,6 +126,8 @@ pub mod process;
 #[cfg(windows)]
 mod process_readings;
 #[cfg(windows)]
+mod process_rights;
+#[cfg(windows)]
 mod registration;
 #[cfg(windows)]
 pub use registration::{
@@ -212,6 +216,8 @@ pub use capture_facts::{
     window_capture_properties, FrameReadError, WindowCaptureProperties, WindowFrameMetadata,
 };
 #[cfg(windows)]
+pub use component_system::keep_component_system_open;
+#[cfg(windows)]
 pub use devtools_pipe::{
     DevToolsMailboxWake, DevToolsPipeReader, DevToolsReadiness, PreparedDevToolsPipe,
 };
@@ -284,6 +290,10 @@ pub use pointer_facts::{
 };
 #[cfg(windows)]
 pub use process_readings::system_time_100ns;
+#[cfg(all(windows, feature = "spawn-test-fixtures"))]
+pub use process_rights::fixture as process_rights_fixture;
+#[cfg(windows)]
+pub use process_rights::let_own_programs_verify_this_process;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub use program_names::open_session_folder;
