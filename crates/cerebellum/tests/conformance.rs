@@ -897,7 +897,11 @@ async fn accepted_effective_scope_is_not_widened_by_request_body() {
 /// registration, route binding, and the flat capability response survive the
 /// actual daemon splice without opening a browser.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows_agent_browser_reviewed
+))]
 async fn live_daemon_declares_browser_controls_without_an_executable() {
     let Some(home) = managed_settings::fenced_home(
         "live_daemon_declares_browser_controls_without_an_executable",
@@ -1031,11 +1035,8 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     }) else {
         panic!("cerebellum must register as a tool provider");
     };
-    // A build with no review keys bound admits no computer row: every tree
-    // read waits for the app_state review, and typing for the input review.
-    // So there is no computer tool, and no flat computer_use tool either,
-    // because that tool is derived from the admitted computer rows. The browser
-    // tools are declared by the build whether or not an executable is configured.
+    // The test build has no release signing attestation, so it admits no computer tool.
+    // The browser tools are declared whether or not an executable is configured.
     let names: std::collections::BTreeSet<_> =
         tools.iter().map(|tool| tool.name.as_str()).collect();
     let others: Vec<_> = names
@@ -1379,7 +1380,11 @@ fn module_output_report(path: &Path, wait: Duration) -> String {
 /// accepting one. A tool the daemon declined would be absent here while every
 /// local manifest test stayed green.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows_agent_browser_reviewed
+))]
 async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured() {
     let Some(home) = managed_settings::fenced_home(
         "live_daemon_registers_the_browser_surface_when_a_browser_is_configured",
@@ -1429,11 +1434,10 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
             "the daemon's catalogue is missing {expected}: {registered:?}"
         );
     }
-    // This build binds no review keys, so it admits no computer row and has
-    // no flat computer_use tool to offer.
+    // The test build has no release signing attestation, so it admits no computer tool.
     assert!(
         registered.iter().all(|name| !name.starts_with("computer")),
-        "a build with no reviews bound offered a computer tool: {registered:?}"
+        "a build with no release signing attestation offered a computer tool: {registered:?}"
     );
 
     // Typing ordinary form values is a production browser capability.
@@ -1977,7 +1981,11 @@ async fn live_route_waits_for_managed_settings_after_registration() {
     assert_eq!(route, (23, 42));
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows_agent_browser_reviewed
+))]
 async fn send_live_tool_request(
     stream: &mut TcpStream,
     (channel, epoch): (u16, u32),
