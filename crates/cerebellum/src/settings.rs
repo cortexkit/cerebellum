@@ -274,7 +274,7 @@ fn schema_declaration() -> Value {
         "Website access per approval",
         "Choose how much access to offer when a Fonso asks to use a website.",
         json!([full_site.0, by_level.0]),
-        json!(by_level.0),
+        json!(full_site.0),
         safety_presets([full_site, full_site, by_level, by_level]),
     );
     // Titled constants replace the enum without changing the saved values or their order.
@@ -569,7 +569,7 @@ impl ApprovalSettings {
                 }
             },
             website_access: match effective.pointer(WEBSITE_ACCESS) {
-                None => WebsiteAccessMode::default(),
+                None => WebsiteAccessMode::FullSite,
                 Some(value) => match value.as_str() {
                     Some("by_level") => WebsiteAccessMode::ByLevel,
                     Some("full_site") => WebsiteAccessMode::FullSite,

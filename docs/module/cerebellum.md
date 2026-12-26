@@ -351,7 +351,7 @@ Withdrawing an approval stops every action that hasn't started yet. An action th
 
 ### `/approvals/website_access`
 
-**Website access per approval.** **Ask by level** (`by_level`, the default) offers Browse, Edit or Full site access as needed. **Full site access** (`full_site`) offers one approval for all three levels on named sites. Changing this setting doesn't grant access or change open cards or existing approvals. The safety level you choose in Settings can change this value, too.
+**Website access per approval.** **Full site access** (`full_site`, the default) offers one approval for all three levels on named sites. **Ask by level** (`by_level`) offers Browse, Edit or Full site access as needed. Until version 0.2.0, Ask by level was the default. With Settings protection on, a computer that had CortexKit before keeps that until you change it. Changing this setting doesn't grant access or change open cards or existing approvals. The safety level you choose in Settings can change this value, too.
 
 ### `/approvals/device_check`
 
