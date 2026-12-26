@@ -302,7 +302,7 @@ Whoever opens encrypted connections on your network can read what the Fonso's br
 **Reading on macOS** has two limits:
 
 - If you moved one date of a repeating event far away from its usual place, a Fonso may not be able to open that single date.
-- If mailboxes in two Mail accounts have the same name, the approval card tells them apart only by a long internal number, not by the account's name.
+- On a Mac, each mailbox is shown with its account name first. The names come from macOS's list of accounts on this Mac.
 
 ## Settings
 

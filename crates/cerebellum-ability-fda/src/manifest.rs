@@ -494,17 +494,13 @@ fn mailbox_url(url: &str) -> Option<MailboxUrl<'_>> {
     })
 }
 
-/// The mailbox's own name, and what tells two of that name apart. Mail's index
-/// names an account only by its identifier. The name that the person gave it is in
-/// macOS's own accounts database, which this helper doesn't open.
-pub(crate) fn mailbox_label(url: &str) -> Option<(String, String)> {
+/// The mailbox path and the lookup key for its account. Local mailboxes have
+/// no account in macOS's accounts database. The key is not a display label.
+pub(crate) fn mailbox_label_parts(url: &str) -> Option<(String, Option<String>)> {
     let url = mailbox_url(url)?;
-    let account = if url.authority.is_empty() {
-        url.scheme
-    } else {
-        url.authority
-    };
-    Some((percent_decode(url.path)?, account.to_owned()))
+    let account =
+        (!url.scheme.eq_ignore_ascii_case("local")).then(|| url.authority.to_ascii_lowercase());
+    Some((percent_decode(url.path)?, account))
 }
 
 /// A route from one Envelope Index row, relative to the selected V<n> root.

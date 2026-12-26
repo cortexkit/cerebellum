@@ -38,8 +38,8 @@ pub struct ScopeChoice {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<GroupKind>,
-    /// A second line under the label, such as the phone number or email
-    /// address of a chat participant whose label is a name.
+    /// A second line under the label, such as a chat participant's address.
+    /// For Mail this is an address used inline to tell same-named accounts apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
