@@ -2,6 +2,7 @@ use super::*;
 use crate::browser_choice::{
     BrowserChoice, BrowserSettings, BrowserTiming, PlaneInputs, SessionInputs,
 };
+use cerebellum_core::activity::ActivityLog;
 
 impl Planes {
     /// Share the clock used by existing leases without replacing its epoch.
@@ -373,8 +374,16 @@ impl Planes {
                 .into_iter()
                 .collect(),
         );
+        let activity = match journal {
+            JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
+                .map_or_else(ActivityLog::off, |home| {
+                    ActivityLog::open(&cerebellum_core::format_floor::module_directory(&home))
+                }),
+            JournalPersistence::Isolated => ActivityLog::in_memory(),
+        };
         let planes = Self {
             health,
+            activity,
             catalog: None,
             deleted_fonsos,
             permission_setup: Arc::new(permission_setup::Signals::for_planes(journal.is_durable())),

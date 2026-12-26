@@ -2117,6 +2117,7 @@ struct ShutdownTeardownState {
     sessions: browser_session::BrowserSessions,
     browser: Option<BrowserConfig>,
     agent_grants: Arc<agent_grants::AgentGrants>,
+    activity: cerebellum_core::activity::ActivityLog,
     // Its in-use marker is removed last, once nothing more can be delivered.
     private_content: Arc<private_content::PrivateContent>,
     idle_enforcer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -2150,6 +2151,7 @@ impl ShutdownTeardown {
             sessions: planes.sessions.clone(),
             browser,
             agent_grants: Arc::clone(planes.management.agent_grants()),
+            activity: planes.activity.clone(),
             private_content: Arc::clone(&planes.private_content),
             idle_enforcer: std::sync::Mutex::new(idle_enforcer),
             started: std::sync::atomic::AtomicBool::new(false),
@@ -2205,6 +2207,11 @@ impl ShutdownTeardown {
                 let grants = Arc::clone(&finished.0.agent_grants);
                 let _ =
                     tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
+                let activity = finished.0.activity.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    activity.flush(std::time::Duration::from_secs(1))
+                })
+                .await;
                 finished
                     .0
                     .private_content
@@ -3121,6 +3128,9 @@ pub struct Planes {
     #[cfg(all(test, target_os = "macos"))]
     computer_for_test: Option<Arc<computer_capability::ScriptedComputerPlane>>,
     pub health: Arc<HealthState>,
+    /// What the Fonsos did, to find faults. No action waits for it or is refused
+    /// because of it.
+    pub(crate) activity: cerebellum_core::activity::ActivityLog,
     private_content: Arc<private_content::PrivateContent>,
     /// Screenshot bytes a codemode program may hand to the model-call broker by handle.
     image_handles: Arc<image_handles::ImageHandles>,

@@ -278,7 +278,8 @@ mod tests {
                 ("private-content", Class::Portable),
                 ("agent-data", Class::Portable),
                 ("restore-latency", Class::DeviceLocal),
-                ("permission-restart", Class::Excluded)
+                ("permission-restart", Class::Excluded),
+                ("activity", Class::Excluded)
             ]
         );
         // Every tree that keeps a format floor holds durable data the module

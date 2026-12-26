@@ -51,6 +51,13 @@
       "reason": "Names the macOS permissions for which this program asked for a restart, so that it never asks twice. That is only true on the Mac and for the permission settings it was written with. Without the file, the program can ask once more.",
       "mechanism": "filetree",
       "path": "permission-restart"
+    },
+    {
+      "entry_id": "cerebellum/activity",
+      "class": "excluded",
+      "reason": "The log of the last 10 MB of actions helps to find faults on this computer and names the sites and apps that were used. Nothing reads it back.",
+      "mechanism": "filetree",
+      "path": "activity"
     }
   ]
 }
