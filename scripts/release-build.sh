@@ -387,12 +387,14 @@ export CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION="windows-takeover-review/v1@6
 # (minted by SUBC after its source reviews;
 # audits/macos-ability-readers-review-key-eee514ae.md).
 # The readers binding line goes directly below this line.
+export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@63c815bc5
 
 # Private picture text on macOS is compiled out unless the reviewed source
 # matches. After review, insert one unquoted export directly below the anchor,
 # with 7 to 40 lowercase hex digits for the reviewed ancestor's Git SHA:
 #   export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@<sha>
 # macOS picture-text review binding (leave unbound until reviewed).
+export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@63c815bc5
 
 # The Apple Mail commands: making a draft and sending an email in Mail. The
 # key is deliberately UNSET until its review is issued. It covers the same
@@ -413,6 +415,7 @@ export CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION="windows-takeover-review/v1@6
 # another value makes the keys stale (crates/cerebellum/readers_review_binding.rs,
 # app_commands_review.rs).
 # The app commands binding line goes directly below this line.
+export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=macos-app-commands-review/v1@63c815bc5
 
 # Notices about macOS's permission windows: one accessibility observer on
 # Apple's UserNotificationCenter, which the module starts when it isn't there,
@@ -431,6 +434,7 @@ export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@
 # block:
 #   export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-review/v1@<sha>
 # Mail address review binding (leave unbound until reviewed).
+export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-review/v1@63c815bc5
 
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
