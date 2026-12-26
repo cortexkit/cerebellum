@@ -190,6 +190,7 @@ export class BrowserEvents {
       for (const state of this.agent.active) {
         if (state.tabId !== source.tabId || state.plan.action === "release_tab") continue;
         state.attached = false;
+        state.sessionEnded = true;
         if (!state.detaching) {
           // The person can end every debugger session from the bar Chrome shows.
           state.cancelCause ??= reason === "canceled_by_user" ? "debugging_ended_by_person" : "debugger_detached";
