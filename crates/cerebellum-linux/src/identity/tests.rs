@@ -547,6 +547,7 @@ fn verified_basename_blocks_proxy_interpreter_and_operator_images() {
         "/usr/bin/pinentry-gtk",
         "/usr/bin/gnome-shell",
         "/usr/bin/kwin_wayland",
+        "/usr/bin/cinnamon",
         "/usr/bin/alfonso",
         // They ask for the administrator password.
         "/usr/libexec/xfce-polkit",
