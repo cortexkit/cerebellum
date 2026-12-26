@@ -271,7 +271,7 @@ async fn a_summary_with_an_embedded_fleet_name_is_sent() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn unanswered_confirmation_times_out_at_290_seconds_and_withdraws() {
+async fn unanswered_confirmation_times_out_at_295_seconds_and_withdraws() {
     use tokio::time::Instant;
 
     let (writer, mut outgoing) = mpsc::channel(4);
@@ -283,7 +283,7 @@ async fn unanswered_confirmation_times_out_at_290_seconds_and_withdraws() {
     let start = Instant::now();
     let summary = "é".repeat(200);
     assert_eq!(confirm(Some(&call), &summary).await, Err(Cause::Timeout));
-    assert_eq!(start.elapsed(), Duration::from_secs(290));
+    assert_eq!(start.elapsed(), Duration::from_secs(295));
     let request = outgoing.try_recv().unwrap();
     let cancel = outgoing.try_recv().unwrap();
     assert_eq!(request.header.ty, FrameType::Request);

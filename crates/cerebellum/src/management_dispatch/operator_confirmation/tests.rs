@@ -239,7 +239,7 @@ async fn local_refusals_are_audited_and_do_not_send_requests() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn management_timeout_refuses_and_withdraws_at_290_seconds() {
+async fn management_timeout_refuses_and_withdraws_at_295_seconds() {
     let f = Fixture::new();
     let (writer, mut outgoing) = mpsc::channel(8);
     let start = Instant::now();
@@ -247,7 +247,7 @@ async fn management_timeout_refuses_and_withdraws_at_290_seconds() {
         f.confirm(&writer, SUMMARY, Duration::from_secs(300)).await,
         unavailable("timeout")
     );
-    assert_eq!(start.elapsed(), Duration::from_secs(290));
+    assert_eq!(start.elapsed(), Duration::from_secs(295));
     let request = outgoing.try_recv().unwrap();
     let cancel = outgoing.try_recv().unwrap();
     assert_eq!(request.header.ty, FrameType::Request);
