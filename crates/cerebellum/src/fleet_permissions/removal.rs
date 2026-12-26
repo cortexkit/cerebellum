@@ -514,8 +514,9 @@ impl AgentGrants {
     /// later date than the removal. Naming the row doesn't reach it, so such records
     /// are named by their ids as well: these reach a record whatever the clocks say.
     ///
-    /// Returns whether the row was still here, from whichever record, and the removal, if
-    /// there could be one. `(true, None)` says that this computer isn't in the group of the
+    /// Returns whether the row was still here, from whichever record, and the removal that
+    /// tells the other computers. `(false, None)` says that there is none and that none can ever
+    /// be written. `(true, None)` says that this computer isn't in the group of the
     /// permission: it's removed here, and the wish is kept until the computer is back there
     /// and can write the removal for the others. **Don't confirm the request then.** Once
     /// that is done, [`Self::unconfirmed_removal`] returns it.
@@ -561,23 +562,44 @@ impl AgentGrants {
             }
             let there = work.kept(|row| row.row_key == request.row_key);
             let removed = !there.is_empty();
-            if work.wish_everywhere(&request, there)? {
-                return Ok(Ok((true, None)));
-            }
-            let mut later = work.given_from_now_on(request.row_key);
-            later.retain(|id| id != request.grant_id);
-            let later = later.iter().map(|id| cancel(id, request.row_key));
-            fill(&mut what, later);
-            let named = what.clone();
-            let record = work.remove(what, Scope::Fleet)?;
-            let left = |row: &Kept| {
-                row.row_key == request.row_key
-                    && work.is_here(row)
-                    && !named.contains(&row.cancel())
+            // If nothing is left here, an earlier removal may have told the other computers
+            // already. In its group a new one is still written, because that one also reaches
+            // the permissions that were given since. Where none can be written, the earlier one
+            // answers for this request.
+            let earlier = if removed {
+                None
+            } else {
+                store::removal_everywhere(&work.state, request.grant_id, request.row_key)
             };
-            if !work.kept(left).is_empty() {
-                return Ok(Err(Problem::StillCounts));
-            }
+            let of_another_group = earlier
+                .as_ref()
+                .is_some_and(|earlier| work.env.fleet_id != Some(&*earlier.fleet_id));
+            let record = if let (true, Some(earlier)) = (of_another_group, &earlier) {
+                earlier.record.clone()
+            } else {
+                if work.wish_everywhere(&request, there)? {
+                    return Ok(Ok((true, None)));
+                }
+                let mut later = work.given_from_now_on(request.row_key);
+                later.retain(|id| id != request.grant_id);
+                let later = later.iter().map(|id| cancel(id, request.row_key));
+                fill(&mut what, later);
+                let named = what.clone();
+                let record = match (work.remove(what, Scope::Fleet), earlier) {
+                    (Ok(record), _) => record,
+                    (Err(Refusal::StateFull), Some(earlier)) => earlier.record,
+                    (Err(refusal), _) => return Err(refusal),
+                };
+                let left = |row: &Kept| {
+                    row.row_key == request.row_key
+                        && work.is_here(row)
+                        && !named.contains(&row.cancel())
+                };
+                if !work.kept(left).is_empty() {
+                    return Ok(Err(Problem::StillCounts));
+                }
+                record
+            };
             work.requested.push(RequestedRemoval {
                 revoke_id: request.revoke_id.to_owned(),
                 record_id: record.id.clone(),

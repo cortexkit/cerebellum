@@ -26,10 +26,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use cerebellum_core::format_floor::DurableFormat;
+use cortexkit_fleet_guard::cortexkit_fleet_records::{Cancel, Computers, Record};
 use cortexkit_fleet_guard::{Mark, State, MARK_FILE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::removal::RemovalRecord;
 use crate::agent_grants::save_private_atomic;
 use crate::login_capture::BackupExclusion;
 
@@ -273,6 +275,64 @@ pub(super) fn holds(state: &State, id: &str) -> bool {
         let records = records_of(state, kind);
         records.iter().any(|record| record["id"] == id)
     })
+}
+
+/// A removal on all computers that was written earlier.
+pub(super) struct EarlierRemoval {
+    /// Its group, which this computer need not be in now.
+    pub(super) fleet_id: String,
+    pub(super) record: RemovalRecord,
+}
+
+/// The earliest removal on all computers in this state that names this row of this
+/// permission. It was made here, or a device of the person signed it.
+///
+/// The library answers about removals only for the group that the computer is in now, so
+/// this reads its saved form. One whose signature nobody has checked could be anybody's and
+/// is left out.
+pub(super) fn removal_everywhere(
+    state: &State,
+    grant_id: &str,
+    row_key: &str,
+) -> Option<EarlierRemoval> {
+    let state = serde_json::to_value(state).unwrap_or_default();
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let own = list(&state["own_removals"]).into_iter();
+    let own = own.filter_map(|own| Record::decode(own["record"].as_str()?.as_bytes()).ok());
+    let delivered = list(&state["records"]).into_iter();
+    let delivered = delivered
+        .filter(|entry| entry["phase"] == "accepted")
+        .filter_map(|entry| {
+            let container = entry["containers"][0]["container"].as_str()?;
+            let container: Value = serde_json::from_str(container).ok()?;
+            Record::decode(container["record"].to_string().as_bytes()).ok()
+        });
+    let names_it = |cancel: &Cancel| match cancel {
+        Cancel::Grant {
+            grant_id: id,
+            row_key: row,
+            action_id: None,
+        } => id == grant_id && row.as_deref().is_none_or(|row| row == row_key),
+        _ => false,
+    };
+    let removals = own.chain(delivered).filter_map(|record| match &record {
+        Record::Revoke(revoke)
+            if revoke.computers == Computers::Fleet && revoke.cancels.iter().any(names_it) =>
+        {
+            let earlier = EarlierRemoval {
+                fleet_id: revoke.fleet_id.clone(),
+                record: RemovalRecord {
+                    id: revoke.id.clone(),
+                    digest: record.canonical_digest().ok()?,
+                },
+            };
+            Some(((revoke.issued_at_ms, revoke.id.clone()), earlier))
+        }
+        _ => None,
+    });
+    // The same one each time, also when a later one has been delivered since.
+    let earliest = removals.min_by(|(one, _), (other, _)| one.cmp(other));
+    earliest.map(|(_, earlier)| earlier)
 }
 
 /// The groups of computers whose "Don't allow" this state holds.

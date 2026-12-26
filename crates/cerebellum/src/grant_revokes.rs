@@ -225,10 +225,29 @@ struct Confirmation {
     grant_id: String,
     outcome: permissions::RevokeOutcome,
     applied_at_ms: u64,
-    /// The signed removal that goes to the other computers.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fleet_revoke: Option<RemovalRecord>,
+    /// What a removal on all computers means for the others.
+    #[serde(flatten)]
+    for_the_others: Option<ForTheOthers>,
 }
+
+/// Every confirmation that a permission is removed on all computers has one of these two
+/// members. Without either, Approvals takes the answer for one of an older version that
+/// doesn't know such removals.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ForTheOthers {
+    /// The signed removal that goes to the other computers. Approvals looks it up, so it's
+    /// only ever one that was really written.
+    FleetRevoke(RemovalRecord),
+    /// No removal goes to them.
+    FleetError { code: &'static str },
+}
+
+/// No removal names the permission, and none can ever be written here, for example because
+/// this computer is in no group and doesn't have the permission. Approvals uses the same word.
+const NO_REMOVAL_RECORD: ForTheOthers = ForTheOthers::FleetError {
+    code: "no_removal_record",
+};
 
 type BusResult<T> = Result<T, ()>;
 type BusFuture<'a, T> = Pin<Box<dyn Future<Output = BusResult<T>> + Send + 'a>>;
@@ -351,7 +370,7 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
             grant_id: done.row_id,
             outcome: permissions::RevokeOutcome::Revoked,
             applied_at_ms: store.now_ms(),
-            fleet_revoke: Some(done.record),
+            for_the_others: Some(ForTheOthers::FleetRevoke(done.record)),
         }))
         .await?;
         store.removal_confirmed(&done.revoke_id);
@@ -381,7 +400,7 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         // gate: the malformed record could have revoked a remembered grant.
         return bounded(delivery.term()).await;
     };
-    let (outcome, fleet_revoke) = match &event.fleet {
+    let (outcome, for_the_others) = match &event.fleet {
         Some(Everywhere::AllComputers { grant_id, row_key }) => {
             // A repeated event gets the record of the first one.
             let request = EverywhereRequest {
@@ -399,8 +418,15 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                     store.revoke_drain.finished(&event.revoke_id);
                     return bounded(delivery.ack()).await;
                 }
-                Ok((true, record)) => (permissions::RevokeOutcome::Revoked, record),
-                Ok((false, record)) => (permissions::RevokeOutcome::NotFound, record),
+                Ok((true, Some(record))) => (
+                    permissions::RevokeOutcome::Revoked,
+                    Some(ForTheOthers::FleetRevoke(record)),
+                ),
+                Ok((false, record)) => (
+                    permissions::RevokeOutcome::NotFound,
+                    Some(record.map_or(NO_REMOVAL_RECORD, ForTheOthers::FleetRevoke)),
+                ),
+                // Nothing was removed, so there is nothing to say about the others.
                 Err(Problem::LiftRequired) => (permissions::RevokeOutcome::CheckRequired, None),
                 Err(problem) => {
                     let why = match problem {
@@ -446,7 +472,7 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         grant_id: event.grant_id,
         outcome,
         applied_at_ms: store.now_ms(),
-        fleet_revoke,
+        for_the_others,
     };
     bounded(reader.confirm(&confirmation)).await?;
     if event.fleet.is_some() {
