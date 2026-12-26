@@ -407,7 +407,8 @@ impl Reconciler {
         if !older_than_applied
             && !older_than_pending
             && read.is_empty()
-            && !applied.packages.is_empty()
+            && (!applied.packages.is_empty()
+                || self.empty_would_end_first_refresh(&applied, read.revision)?)
         {
             let now = Instant::now();
             if state
@@ -495,6 +496,21 @@ impl Reconciler {
             .await?;
         self.checking_empty.store(false, Release);
         Ok(())
+    }
+
+    fn empty_would_end_first_refresh(
+        &self,
+        applied: &AppliedSnapshot,
+        revision: u64,
+    ) -> Result<bool, Failure> {
+        if !applied.never_refreshed() || revision == 0 {
+            return Ok(false);
+        }
+        // A restored permission may be all that is left of an installation.
+        // Confirm the catalog's first claim of absence before lookups can remove it.
+        self.grants
+            .plan_catalog(|rows| Ok(rows.iter().any(|row| !builtin(&row.ability))))
+            .map_err(|_| Failure::new(None, UNAVAILABLE))
     }
 
     async fn reset(

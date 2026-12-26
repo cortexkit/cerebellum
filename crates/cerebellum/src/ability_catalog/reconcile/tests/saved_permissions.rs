@@ -359,6 +359,59 @@ fn everything_uninstalled(revision: u64) -> Route {
 }
 
 #[tokio::test]
+async fn the_first_empty_catalog_waits_before_calls_can_remove_restored_permissions() {
+    let world = World::new(Known::NeverRefreshed).await;
+    let empty = Route::new(view(1, Value::Null, vec![], &[]), vec![]);
+    run(&world.install, &empty, "empty").await.unwrap();
+    assert!(world.install.never_refreshed());
+
+    let checking = json!({
+        "outcome": "unavailable",
+        "remedy": "The list of installed abilities is being checked. Try again in a minute.",
+    });
+    assert_eq!(world.setting("ability_access.get", GONE).await, checking);
+    assert_eq!(reply(&invoke(&world.planes, GONE, true).await), checking);
+    assert_eq!(saved(&world.install, GONE), [true; 2]);
+    assert_announced(&world.install, GONE, [true; 2]);
+
+    let confirm_at = world.install.empty_retry_at.borrow().unwrap();
+    let early = confirm_at - Duration::from_secs(5);
+    tokio::time::pause();
+    tokio::time::advance(early.saturating_duration_since(Instant::now())).await;
+    tokio::time::resume();
+    run(&world.install, &empty, "early").await.unwrap();
+    assert!(world.install.never_refreshed());
+
+    tokio::time::pause();
+    tokio::time::advance(confirm_at.saturating_duration_since(Instant::now())).await;
+    tokio::time::resume();
+    run(&world.install, &empty, "confirmed").await.unwrap();
+    assert!(!world.install.never_refreshed());
+    assert_eq!(saved(&world.install, GONE), [true; 2]);
+    let answer = reply(&invoke(&world.planes, GONE, true).await);
+    assert_eq!(answer["outcome"], "ability_not_installed", "{answer}");
+    assert_eq!(saved(&world.install, GONE), [false; 2]);
+    assert_announced(&world.install, GONE, [false; 2]);
+}
+
+#[tokio::test]
+async fn the_first_empty_catalog_does_not_wait_without_saved_package_permissions() {
+    for builtin_only in [false, true] {
+        let home = Home::new();
+        let install = home.load();
+        if builtin_only {
+            save_two(&install, CALENDAR);
+        }
+        let empty = Route::new(view(1, Value::Null, vec![], &[]), vec![]);
+        run(&install, &empty, "empty").await.unwrap();
+        assert_eq!(install.applied_snapshot().revision, 1);
+        assert!(install.empty_retry_at.borrow().is_none());
+        assert_eq!(saved(&install, CALENDAR), [builtin_only; 2]);
+        assert!(install.events.drain_queued_access_changes().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn the_first_refresh_after_a_start_removes_the_permissions_of_an_uninstalled_ability() {
     let home = Home::new();
     let before = home.load();
