@@ -564,6 +564,75 @@ pub fn cut_label(text: &str, bytes: usize) -> &str {
     text[..end].trim_end()
 }
 
+pub const ANOTHER_MAIL_ACCOUNT: &str = "Another account";
+
+/// A Mail label must not reorder the account, separator or mailbox around it.
+/// Keep the letters of right-to-left scripts, but remove direction controls.
+pub fn clean_mail_label(text: &str) -> Option<String> {
+    clean_label(&text.replace(
+        |c| matches!(c, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
+        "",
+    ))
+}
+
+/// Show an address only when the caller supplied it to tell accounts apart.
+/// Shorten the account name first so the address stays readable when it fits.
+pub fn mail_account_label(name: &str, address: Option<&str>, bytes: usize) -> String {
+    let minimum = mail_name_reserve(name);
+    if let Some(address) = address.filter(|_| bytes >= minimum + " ()…".len()) {
+        let address = mail_label_prefix(address, bytes - minimum - " ()".len());
+        let name = mail_label_prefix(name, bytes - address.len() - " ()".len());
+        format!("{name} ({address})")
+    } else {
+        mail_label_prefix(name, bytes)
+    }
+}
+
+/// Keep at least 24 bytes of the name before shortening the mailbox. Round
+/// up to the next character boundary and count the cut mark separately.
+fn mail_name_reserve(name: &str) -> usize {
+    let mut end = name.len().min(24);
+    while !name.is_char_boundary(end) {
+        end += 1;
+    }
+    if end == name.len() {
+        end
+    } else {
+        (end + "…".len()).min(name.len())
+    }
+}
+
+fn mail_label_prefix(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        text.to_owned()
+    } else if let Some(room) = bytes.checked_sub("…".len()) {
+        format!("{}…", cut_label(text, room))
+    } else {
+        cut_label(text, bytes).to_owned()
+    }
+}
+
+/// A Mail picker row, reserving room for any suffix that distinguishes two
+/// otherwise identical rows. Prefer to keep the mailbox path intact.
+pub fn mailbox_option_label(
+    name: &str,
+    address: Option<&str>,
+    title: &str,
+    suffix: &str,
+) -> String {
+    let separator = " · ";
+    let room = MAX_LABEL_BYTES - separator.len() - suffix.len();
+    let name_room = mail_name_reserve(name);
+    // Keep a disambiguating address where possible, and leave room for a
+    // readable mailbox when even the address is very long.
+    let address_room = address.map_or(0, |address| {
+        (" ()".len() + address.len()).min(room - name_room - mail_name_reserve(title))
+    });
+    let title = mail_label_prefix(title, room - name_room - address_room);
+    let account = mail_account_label(name, address, room - title.len());
+    format!("{account}{separator}{title}{suffix}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

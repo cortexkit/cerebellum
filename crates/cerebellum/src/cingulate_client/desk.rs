@@ -2013,20 +2013,12 @@ impl DeskSession<'_> {
                 // The original turn-on offer belongs to this registry entry.
                 return Ok(elicitation_id);
             }
+            // For a card that another call raised already, the person sees that call's text.
             #[cfg(target_os = "linux")]
-            if let Some(existing) = registry
-                .get(&elicitation_id)
-                .filter(|_| matches!(card.kind, CardKind::AppControl | CardKind::Takeover))
-            {
-                if !may_apply_from(existing, live)
-                    || existing.kind != card.kind
-                    || existing.subject != subject
-                {
-                    return Err(Ending::DeliveryFailed);
-                }
-                // A receipt for an existing card cannot change what it said.
-                return Ok(elicitation_id);
-            }
+            let enables_linux_accessibility = registry.get(&elicitation_id).map_or_else(
+                || linux_accessibility::disclosed(card.kind, &card.params),
+                |existing| existing.lifecycle.enables_linux_accessibility,
+            );
             registry.insert(
                 elicitation_id.clone(),
                 RaisedCard {
@@ -2044,10 +2036,7 @@ impl DeskSession<'_> {
                             || card.kind == CardKind::UserBrowserSite,
                         raised_at_ms: Some((self.desk.clock)()),
                         #[cfg(target_os = "linux")]
-                        enables_linux_accessibility: linux_accessibility::disclosed(
-                            card.kind,
-                            &card.params,
-                        ),
+                        enables_linux_accessibility,
                         // Set with the card's first save, so a call that
                         // stops before it stored its hold still leaves the
                         // detach owed.

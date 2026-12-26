@@ -542,6 +542,71 @@ async fn passive_row_descendant_does_not_intercept_but_other_controls_do() {
 }
 
 #[tokio::test]
+async fn click_dropdown_accepts_its_outline_and_trigger_but_not_a_nested_button() {
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.top_level_only = true;
+        let mut accessibility = ax();
+        accessibility["nodes"][1]["role"]["value"] = json!("combobox");
+        accessibility["nodes"][1]["name"]["value"] = json!("Select a role");
+        state.ax_override = Some(accessibility);
+        let mut document = dom(false, false, false, false);
+        document["nodes"][2] = json!({"nodeId":3,"parentId":7,"backendNodeId":3,"nodeType":1,"localName":"mat-select","attributes":["role","combobox","tabindex","0"]});
+        for (id, parent, tag, attrs) in [
+            (7, 2, "mat-form-field", json!([])),
+            (8, 7, "div", json!(["class", "outline"])),
+            (9, 3, "div", json!(["class", "trigger"])),
+            (10, 3, "button", json!(["type", "button"])),
+        ] {
+            document["nodes"].as_array_mut().unwrap().push(json!({"nodeId":id,"parentId":parent,"backendNodeId":id,"nodeType":1,"localName":tag,"attributes":attrs}));
+        }
+        state.dom_override = Some(document);
+    }
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let request = click(&tab, &snapshot, &reference(&snapshot, "Select a role"));
+    for backend in [8, 9] {
+        let before = {
+            let mut state = fixture.state.lock().unwrap();
+            state.hit_backend = Some(backend);
+            state.commands.len()
+        };
+        let (clicked, _) = fixture.call(1, request.clone(), "allow_30m").await;
+        assert_eq!(clicked["outcome"], "ok", "hit {backend}: {clicked}");
+        let state = fixture.state.lock().unwrap();
+        let press = state.commands[before..]
+            .iter()
+            .filter_map(|plan| plan["commands"].as_array())
+            .flatten()
+            .find(|cmd| {
+                cmd["method"] == "Input.dispatchMouseEvent"
+                    && cmd["params"]["type"] == "mousePressed"
+            })
+            .expect("a checked hit must reach the press");
+        assert_eq!(
+            press["params"]["clickTarget"],
+            json!({"backendNodeId":backend,"rowAncestors":[]})
+        );
+    }
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.hit_backend = Some(10);
+        state.inputs.clear();
+    }
+    let (blocked, _) = fixture.call(1, request, "").await;
+    assert_eq!(blocked["reason"], "element_intercepted", "{blocked}");
+    assert!(
+        blocked["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("press_key with key enter on the element's ref"),
+        "{blocked}"
+    );
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+}
+
+#[tokio::test]
 async fn point_in_child_checks_top_screenshot_viewport_and_reports_actual_resize() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());

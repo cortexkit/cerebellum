@@ -321,6 +321,31 @@ test("a frame that comes during a read costs no agent the connection", async t =
   }
 });
 
+test("Chrome can say that a session has ended before it has answered our request for it", async t => {
+  const f = await extension(t);
+  f.page.foreign = false;
+  const { attach, detach } = f.chrome.debugger;
+  let ended = false;
+  f.chrome.debugger.attach = async (...args) => {
+    await attach(...args);
+    if (ended) return;
+    f.page.foreign = ended = true;
+    f.chrome.debugger.onDetach.emit({ tabId: 2 }, "target_closed");
+  };
+  f.chrome.debugger.detach = async target => {
+    await detach(target);
+    if (ended) throw new Error(FOREIGN);
+  };
+  const started = performance.now();
+  const { refused, body } = await f.ask(f.cdp([read]));
+  assert.ok(performance.now() - started < 1000, "nothing is left to end");
+  assert.equal(refused.cancel_cause, "debugger_detached");
+  assert.equal(body.detached, true);
+  assert.equal(f.bridge.port, f.port, "still connected");
+  assert.equal(f.agent.active.size, 0);
+  assert.equal((await f.ask(f.cdp([read]))).refused.attach_reason, "extension_frame");
+});
+
 test("a session that Chrome never ends gives up the connection as before", async t => {
   const f = await extension(t);
   f.page.foreign = false;

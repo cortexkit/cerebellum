@@ -412,12 +412,8 @@ impl BrowserError {
             Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "The page changed, and this element isn't on it any more. Take a new snapshot and use a ref from it. The old ref won't work again.",
             Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::NotCaptured) => "It isn't known yet what this element does. Take a new snapshot, then click a ref from it.",
             Self::ClassificationUnavailable(_) => "It couldn't be checked what this element does, so it wasn't used. Take a new snapshot once the page has loaded, and use a ref from it. If it's refused again, tell the person.",
-            Self::Intercepted(detail) if !detail["hit_role"].is_null() => {
-                "Something else lies over the element: detail.hit_role says what kind. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot."
-            }
-            Self::ElementIntercepted | Self::Intercepted(_) => {
-                "Something else on the page lies over the element, for example a dialog, a banner or a menu. Take a snapshot to see what it is. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot."
-            }
+            Self::Intercepted(detail) => return click::intercepted_remedy(Some(detail)),
+            Self::ElementIntercepted => return click::intercepted_remedy(None),
             Self::OutsideViewportAfterScroll { .. } => {
                 "The element couldn't be scrolled into view. Take a new snapshot, open or close what hides it, and use a ref from the page as it is then."
             }
@@ -644,7 +640,7 @@ impl BrowserError {
             Self::ClassificationUnavailable(reason) => {
                 json!({"classification_unavailable":reason.reason_code(), "classification_unavailable_facts":reason.facts()})
             }
-            Self::Intercepted(detail) => detail.clone(),
+            Self::Intercepted(detail) => click::intercepted_detail(detail),
             Self::ElementIntercepted => {
                 json!({"hit_role":null,"hit_name":null,"hit_inside_target":null,"reason_code":"click_position_unavailable"})
             }

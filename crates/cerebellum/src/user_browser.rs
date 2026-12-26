@@ -4900,10 +4900,22 @@ async fn verify_click_position(
         .and_then(|hit| hit.row_ancestors(capture, &identity, expected, &record))
     {
         Ok(json!({"backendNodeId":backend,"rowAncestors":path}))
+    } else if crate::browser::navigation::ClickHit::within_single_control(
+        capture, &identity, expected,
+    ) {
+        Ok(json!({"backendNodeId":backend,"rowAncestors":[]}))
     } else {
         let mut reply = refusal("element_intercepted");
         if let Some(hit) = hit {
-            reply["remedy"] = json!(format!("{} is at the click position, over the element you chose. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot.", hit.description));
+            let next = if hit.target_opens_with_enter {
+                format!(
+                    "{} Or close what covers it",
+                    crate::browser::navigation::CLICK_ENTER_ALTERNATIVE
+                )
+            } else {
+                " Close it".into()
+            };
+            reply["remedy"] = json!(format!("{} is at the click position, over the element you chose.{next} with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot.", hit.description));
         }
         Err(reply)
     }

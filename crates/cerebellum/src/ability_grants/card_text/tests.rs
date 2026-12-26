@@ -133,7 +133,7 @@ fn store_labels_reserve_source_names_and_disambiguate_in_source_order() {
                 detail: None,
             })
             .collect::<Vec<_>>();
-        store_options(Token::Mail, &choices)
+        store_options(Token::Calendar, &choices)
     }
     assert_eq!(
         labels(&[("Work", None), ("Work", Some("")), ("Work · 1", None)]),
@@ -156,6 +156,41 @@ fn store_labels_reserve_source_names_and_disambiguate_in_source_order() {
         ["Work · Home · 1", "Work · Office", "Work · Home · 2"]
     );
     assert_eq!(labels(&[("Work", Some("Home"))]), ["Work"]);
+}
+
+#[test]
+fn mail_option_shortens_the_account_before_the_mailbox() {
+    let name = "é".repeat(150);
+    let title = format!("Inbox/{}", "Invoices/".repeat(12));
+    let choice = |title: &str| ScopeChoice {
+        id: "local:///mailbox".into(),
+        label: title.into(),
+        account: Some(name.clone()),
+        kind: None,
+        detail: None,
+    };
+    let label = &store_options(Token::Mail, &[choice(&title)])[0];
+    let (shown_account, shown_title) = label.split_once(" · ").unwrap();
+    assert_eq!(shown_title, title);
+    assert!(shown_account.ends_with('…'));
+    assert!(cerebellum_ability::label::is_label(label));
+
+    let title = "入".repeat(100);
+    let label = &store_options(Token::Mail, &[choice(&title)])[0];
+    let (shown_account, shown_title) = label.split_once(" · ").unwrap();
+    assert!(shown_account.starts_with(&"é".repeat(12)));
+    assert!(shown_account.ends_with('…'));
+    assert!(shown_title.ends_with('…'));
+    assert!(cerebellum_ability::label::is_label(label));
+
+    let mut shared_name = choice(&title);
+    shared_name.detail = Some("ada@example.com".into());
+    let label = &store_options(Token::Mail, &[shared_name])[0];
+    let (shown_account, shown_title) = label.split_once(" · ").unwrap();
+    assert!(shown_account.starts_with(&"é".repeat(12)));
+    assert!(shown_account.ends_with(" (ada@example.com)"));
+    assert!(shown_title.ends_with('…'));
+    assert!(cerebellum_ability::label::is_label(label));
 }
 
 #[test]

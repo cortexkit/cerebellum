@@ -823,8 +823,9 @@ export class Agent {
 
   // Chrome refuses to end our session while the tab holds a document that we may not
   // touch, for example another extension's frame. It ends the session itself then, and
-  // its notice can come after the refusal. A failure here would cost every agent the
-  // connection, so ask again until the session is over.
+  // its notice can come after the refusal, or even before its answer to our attach. A
+  // failure here would cost every agent the connection, so ask again until the session
+  // is over.
   async letGoOfTab(state) {
     for (let left = DETACH_MS / DETACH_RETRY_MS; ; left--) {
       try { return await this.chrome.debugger.detach({ tabId: state.tabId }); }
@@ -832,6 +833,7 @@ export class Agent {
         const kind = attachFailureKind(error);
         if (!state.attached || kind === "not_attached" || kind === "tab_gone") return;
         if (left <= 0 || kind !== "extension_page" && kind !== "browser_page") throw error;
+        if (state.sessionEnded) return;
       }
       await new Promise(resolve => setTimeout(resolve, DETACH_RETRY_MS));
       if (!state.attached) return;

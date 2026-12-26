@@ -253,7 +253,14 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
         let [option] = section.options.as_slice() else {
             panic!("expected one option")
         };
-        assert_eq!(option.label, "Work");
+        assert_eq!(
+            option.label,
+            if token == Token::Mail {
+                "Account · Work"
+            } else {
+                "Work"
+            }
+        );
         assert_eq!(
             option.id,
             store_option_id(token, Platform::MacOs, &source_id)
@@ -263,6 +270,99 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
             Some(&Target::Store {
                 token,
                 id: source_id
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn mail_card_names_the_account_first_without_exposing_uuid() {
+    use crate::test_support::contains_uuid;
+
+    let rows = [
+        (
+            "imap://83454453-AB44-448A-8C21-F23CCAA8883F/Archive",
+            "Archive",
+            "iCloud",
+            None,
+        ),
+        (
+            "imap://83454453-AB44-448A-8C21-F23CCAA8883F/Inbox",
+            "Inbox",
+            "iCloud",
+            None,
+        ),
+        (
+            "ews://83454453-AB44-448A-8C21-F23CCAA88840/Inbox/Invoices",
+            "Inbox/Invoices",
+            "Work\nEx\u{202e}change",
+            None,
+        ),
+        (
+            "imap://83454453-AB44-448A-8C21-F23CCAA88841/Inbox",
+            "Inbox",
+            "Google",
+            Some("ada@example.com"),
+        ),
+        (
+            "imap://83454453-AB44-448A-8C21-F23CCAA88842/Inbox",
+            "Inbox",
+            "Google",
+            Some("zoe@example.com"),
+        ),
+        (
+            "imap://83454453-AB44-448A-8C21-F23CCAA88843/Junk",
+            "Junk",
+            "83454453-AB44-448A-8C21-F23CCAA88843",
+            None,
+        ),
+        ("local:///Saved", "Saved", "On My Mac", None),
+    ];
+    let listed = rows.map(|(id, title, account, address)| ScopeChoice {
+        id: id.into(),
+        label: title.into(),
+        account: Some(account.into()),
+        kind: None,
+        detail: address.map(str::to_owned),
+    });
+    let offer = build(
+        &Reach {
+            stores: vec![Token::Mail.as_str().into()],
+            ..reach()
+        },
+        Platform::MacOs,
+        Surface::Card,
+        |_| None,
+        |_| ready(Ok(listed.to_vec())),
+    )
+    .await
+    .unwrap();
+    let options = &offer.card_picks.sections[0].options;
+    assert_eq!(
+        options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "iCloud · Archive",
+            "iCloud · Inbox",
+            "Work Exchange · Inbox/Invoices",
+            "Google (ada@example.com) · Inbox",
+            "Google (zoe@example.com) · Inbox",
+            "Another account · Junk",
+            "On My Mac · Saved",
+        ]
+    );
+    assert!(contains_uuid(rows[0].0), "UUID search positive control");
+    let wire = serde_json::to_string(&offer.card_picks).unwrap();
+    assert!(!contains_uuid(&wire), "{wire}");
+    for (option, (id, _, _, _)) in options.iter().zip(rows) {
+        assert_eq!(option.detail, None);
+        assert_eq!(
+            offer.target("mailbox", &option.id),
+            Some(&Target::Store {
+                token: Token::Mail,
+                id: id.into()
             })
         );
     }

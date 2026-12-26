@@ -7,7 +7,10 @@ use std::{
 };
 
 use cerebellum_ability::{
-    label::{clean_app_description, clean_label, cut_label, is_address_label, MAX_LABEL_BYTES},
+    label::{
+        clean_app_description, clean_label, clean_mail_label, cut_label, is_address_label,
+        mailbox_option_label, ANOTHER_MAIL_ACCOUNT, MAX_LABEL_BYTES,
+    },
     page::ScopeChoice,
     tokens::ScopeCheck,
     Token,
@@ -198,6 +201,24 @@ pub fn app_option(identity: AppIdentity<'_>, installed_name: Option<&str>) -> St
 /// would make it look like another address. It is the detail, or the label of
 /// a choice without a detail or with an empty one.
 pub(super) fn presentable(token: Token, mut choice: ScopeChoice) -> Option<ScopeChoice> {
+    if token == Token::Mail {
+        // An older Mail helper can send the URL authority as the account. It
+        // is not a name, and a missing title must not fall back to the URL.
+        let url = choice.id.split_once("://");
+        let authority = url.map(|(_, tail)| tail.split(['/', '?', '#']).next().unwrap_or(""));
+        choice.account = if url.is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("local")) {
+            Some("On My Mac".into())
+        } else {
+            choice
+                .account
+                .as_deref()
+                .and_then(clean_mail_label)
+                .filter(|name| !authority.is_some_and(|key| name.eq_ignore_ascii_case(key)))
+        };
+        choice.detail = choice.detail.as_deref().and_then(clean_mail_label);
+        choice.label = clean_mail_label(&choice.label).unwrap_or_else(|| "Mailbox".into());
+        return Some(choice);
+    }
     choice.account = choice.account.as_deref().and_then(clean_label);
     if let ScopeCheck::Covering { all } = token.info().scope_check {
         let address = choice
@@ -219,8 +240,17 @@ pub(super) fn presentable(token: Token, mut choice: ScopeChoice) -> Option<Scope
     Some(choice)
 }
 
-/// The labels of `presentable` choices, told apart where names repeat. A long
-/// name is cut to leave room for what tells it apart.
+fn mail_option(choice: &ScopeChoice, suffix: &str) -> String {
+    mailbox_option_label(
+        choice.account.as_deref().unwrap_or(ANOTHER_MAIL_ACCOUNT),
+        choice.detail.as_deref(),
+        &choice.label,
+        suffix,
+    )
+}
+
+/// The labels of `presentable` choices, told apart where names repeat. Mail
+/// shows the account on every row.
 pub fn store_options(token: Token, choices: &[ScopeChoice]) -> Vec<String> {
     fn counts<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> HashMap<K, usize> {
         let mut counts = HashMap::new();
@@ -251,6 +281,7 @@ pub fn store_options(token: Token, choices: &[ScopeChoice]) -> Vec<String> {
         .iter()
         .zip(&details)
         .map(|(choice, &detail)| match choice.account.as_deref() {
+            _ if token == Token::Mail => mail_option(choice, ""),
             Some(account)
                 if !account.is_empty() && source[&(choice.label.as_str(), detail)] > 1 =>
             {
@@ -282,8 +313,11 @@ pub fn store_options(token: Token, choices: &[ScopeChoice]) -> Vec<String> {
                 let suffix = next_suffix.entry(key).or_insert(1);
                 loop {
                     let end = format!(" · {suffix}");
-                    let candidate =
-                        format!("{}{end}", cut_label(base, MAX_LABEL_BYTES - end.len()));
+                    let candidate = if token == Token::Mail {
+                        mail_option(choice, &end)
+                    } else {
+                        format!("{}{end}", cut_label(base, MAX_LABEL_BYTES - end.len()))
+                    };
                     *suffix += 1;
                     // This suffix is not the choice's own source label: an
                     // uncut base starts with the entire source label, and a

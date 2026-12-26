@@ -5,6 +5,7 @@
 
 #[cfg(feature = "desk-probe")]
 mod desk;
+mod mail_accounts;
 pub mod manifest;
 mod people;
 
@@ -27,6 +28,7 @@ use cerebellum_ability::{
         Address, BodyState, Conversation, Item, MailMessage, MailSummary, Mailbox, Message,
         TextState,
     },
+    label::{mail_account_label, MAX_LABEL_BYTES},
     page::{build_page, covering_page_value, resume_after, ScopeChoice},
     typedstream::{decode_attributed_body, DecodedText},
     validate_args, validate_scope, BoundScope, Token, ValidatedArgs,
@@ -389,22 +391,23 @@ impl Store for FdaStore {
             }
             return Ok(choices);
         }
-        self.read(token, deadline, |_, reader| match token {
-            Token::Mail => mailboxes(reader, None)?
-                .into_iter()
-                .map(|id| {
-                    let (label, account) = manifest::mailbox_label(&id).ok_or(FAILED)?;
-                    Ok(ScopeChoice {
-                        id,
-                        label,
-                        account: Some(account),
-                        kind: None,
-                        detail: None,
-                    })
-                })
-                .collect(),
-            _ => Err(FAILED),
-        })
+        if token != Token::Mail {
+            return Err(FAILED);
+        }
+        let ids = self.read(token, deadline, |_, reader| mailboxes(reader, None))?;
+        Ok(mail_accounts::labels(self.mail_home(), ids, deadline)?
+            .into_iter()
+            .map(|row| {
+                let detail = row.account.disambiguating_address().map(str::to_owned);
+                ScopeChoice {
+                    id: row.id,
+                    label: row.title,
+                    account: Some(row.account.name),
+                    kind: None,
+                    detail,
+                }
+            })
+            .collect())
     }
 
     fn call(
@@ -429,12 +432,29 @@ impl Store for FdaStore {
                 _ => Err(FAILED),
             });
         }
+        if (token, op) == (Token::Mail, "mailboxes.list") {
+            let ids = self.read(token, deadline, |_, reader| {
+                scope
+                    .ids()
+                    .iter()
+                    .map(|id| only_bound(mailboxes(reader, Some(id))?))
+                    .collect::<Result<_>>()
+            })?;
+            return container_page(self.mail_home(), ids, deadline, op, &args, &scope);
+        }
         self.read(token, deadline, |root, reader| match (token, op) {
-            (Token::Mail, "mailboxes.list") => container_page(reader, op, &args, &scope),
             (Token::Mail, "messages.list") => message_page(reader, &args, &scope, None),
             (Token::Mail, "messages.get") => mail_get(root, reader, &args, &scope),
             _ => Err(FAILED),
         })
+    }
+}
+
+impl FdaStore {
+    fn mail_home(&self) -> &StoreDirectory {
+        // A successful Envelope Index read has set the home anchor and closed
+        // its reader. The private SQLite VFS only opens one reader at a time.
+        self.home.as_ref().expect("home anchor initialized")
     }
 }
 
@@ -738,30 +758,28 @@ fn chat_message_page(
 }
 
 fn container_page(
-    reader: &SqliteReader,
+    home: &StoreDirectory,
+    ids: Vec<String>,
+    deadline: Instant,
     op: &str,
     args: &ValidatedArgs,
     scope: &BoundScope,
 ) -> Result<Value> {
-    let token = scope.token();
-    let mut items = Vec::new();
-    for id in scope.ids() {
-        let item = match token {
-            Token::Mail => {
-                let id = only_bound(mailboxes(reader, Some(id))?)?;
-                let (title, account) = manifest::mailbox_label(&id).ok_or(FAILED)?;
-                Item::Mailbox(Mailbox {
-                    id,
-                    title: Some(title),
-                    account: Some(account),
-                    truncated: Vec::new(),
-                })
-            }
-            _ => return Err(FAILED),
-        };
-        items.push(TaggedItem::from_item(item));
-    }
-    let page = build_page(token, op, args, scope, items).map_err(|_| FAILED)?;
+    let items = mail_accounts::labels(home, ids, deadline)?
+        .into_iter()
+        .map(|row| {
+            TaggedItem::from_item(Item::Mailbox(Mailbox {
+                id: row.id,
+                title: Some(row.title),
+                account: Some(mail_account_label(
+                    &row.account.name,
+                    row.account.disambiguating_address(),
+                    MAX_LABEL_BYTES,
+                )),
+                truncated: Vec::new(),
+            }))
+        });
+    let page = build_page(Token::Mail, op, args, scope, items).map_err(|_| FAILED)?;
     serde_json::to_value(page).map_err(|_| FAILED)
 }
 
@@ -1247,6 +1265,8 @@ fn load_mail_body(
 
 #[cfg(test)]
 mod tests {
+    mod mail_account_tests;
+
     use super::*;
     use cerebellum_ability::helper_server::{Server, SystemClock, UnixTransport};
     use cerebellum_macos::ability_store::{SqliteOpenResult, SqliteOpenTest, SqliteVnodeOpen};
@@ -1736,7 +1756,7 @@ mod tests {
         let first = helper.request(request.clone());
         assert_eq!(
             first["value"]["choices"],
-            json!([{"id":"imap://a/INBOX","label":"INBOX","account":"a"}])
+            json!([{"id":"imap://a/INBOX","label":"INBOX","account":"Another account 1"}])
         );
         let cursor = first["value"]["next_cursor"].as_str().unwrap();
         db.execute_batch("ALTER TABLE recipients DROP COLUMN position")
@@ -1924,9 +1944,9 @@ mod tests {
         assert_eq!(
             helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"})),
             json!({"type":"result","value":{"choices":[
-                {"id":"imap://a/INBOX","label":"INBOX","account":"a"},
-                {"id":"imap://b/INBOX","label":"INBOX","account":"b"},
-                {"id":"local:///Saved%20Mail/%E2%9C%93","label":"Saved Mail/✓","account":"local"}
+                {"id":"imap://a/INBOX","label":"INBOX","account":"Another account 1"},
+                {"id":"imap://b/INBOX","label":"INBOX","account":"Another account 2"},
+                {"id":"local:///Saved%20Mail/%E2%9C%93","label":"Saved Mail/✓","account":"On My Mac"}
             ]}})
         );
         assert_eq!(
@@ -1935,8 +1955,8 @@ mod tests {
             "args":{},"scope":{"mailbox":["imap://a/INBOX","imap://b/INBOX"]}})
             ),
             json!({"type":"result","value":{"items":[
-                {"id":"imap://a/INBOX","title":"INBOX","account":"a","truncated":[]},
-                {"id":"imap://b/INBOX","title":"INBOX","account":"b","truncated":[]}
+                {"id":"imap://a/INBOX","title":"INBOX","account":"Another account 1","truncated":[]},
+                {"id":"imap://b/INBOX","title":"INBOX","account":"Another account 2","truncated":[]}
             ]}})
         );
         assert_eq!(

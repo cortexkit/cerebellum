@@ -389,6 +389,32 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
         report, "keys=0&submissions=0&unchanged=true",
         "unexpected single-line report"
     );
+    let mouse = json!({"x":110,"y":200,"button":"left","clickCount":1});
+    let mut press = mouse.clone();
+    press["type"] = json!("mousePressed");
+    // The click service admits the outline, not the covered combobox, as the
+    // exact hit. The extension must verify that node without rejecting its listener.
+    press["clickTarget"] =
+        json!({"backendNodeId":backend_for("dropdown-outline"),"rowAncestors":[]});
+    let mut release = mouse;
+    release["type"] = json!("mouseReleased");
+    let reply = act(vec![
+        focus_emulation,
+        scope("Input.dispatchMouseEvent", press),
+        scope("Input.dispatchMouseEvent", release),
+    ])
+    .await;
+    assert_eq!(
+        reply.terminal,
+        Terminal::Completed,
+        "dropdown outline: {reply:?}"
+    );
+    assert_eq!(
+        reply.input_dispatched,
+        Some(true),
+        "dropdown outline: {reply:?}"
+    );
+    wait_marker(&coord.join("dropdown-opened")).await;
     println!("guarded single-line line break sent no keys, left the field unchanged, and submitted nothing");
     println!("keyboard_defaults passed for Backspace, Enter activation and implicit submit, Space toggle, and ArrowDown");
 }

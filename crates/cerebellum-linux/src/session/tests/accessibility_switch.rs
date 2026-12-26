@@ -95,7 +95,7 @@ async fn a_different_account_or_changed_owner_is_never_set() {
 }
 
 #[tokio::test]
-#[ignore = "needs at-spi2-core, dbus-daemon, gsettings and the GNOME desktop schemas"]
+#[ignore = "ci: needs at-spi2-core, dbus-daemon, gsettings and the GNOME desktop schemas"]
 async fn native_launcher_persists_the_switch_in_gnome_settings() {
     struct Scratch(PathBuf);
     impl Drop for Scratch {
