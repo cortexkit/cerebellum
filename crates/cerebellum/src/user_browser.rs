@@ -20,7 +20,9 @@ use tokio::sync::mpsc;
 
 use crate::authorization::{self, Action, HazardClass, Severity};
 use crate::browser::dom_layout::{self, DomLandmark};
-use crate::browser::navigation::{classify_flattened_document, snapshot_from_capture};
+use crate::browser::navigation::{
+    ax_index::AxRoleNames, classify_flattened_document, snapshot_from_capture,
+};
 use crate::browser::state_text::{self, Filters, RenderInput, Zoom};
 use crate::browser_standing_grants::{always_subject, RevokeTarget, StandingBrowserGrants};
 use crate::cingulate_client::card::CardKind;
@@ -3932,6 +3934,7 @@ async fn capture_attempt(
             refs_truncated = true;
         }
         let mut renamed = BTreeMap::new();
+        let names = AxRoleNames::new(nodes);
         for reference in observation.refs {
             if snapshot.refs.len() >= crate::snapshot_store::MAX_REFS {
                 refs_truncated = true;
@@ -3970,7 +3973,7 @@ async fn capture_attempt(
             snapshot.refs.insert(
                 fresh,
                 ShownRef {
-                    role_name: typing::role_name(nodes, identity.backend_node_id),
+                    role_name: names.get(identity.backend_node_id),
                     identity,
                     frame: frame.clone(),
                     classification: reference.classification.ok().map(|record| *record),

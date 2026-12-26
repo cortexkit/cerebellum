@@ -1,4 +1,5 @@
 mod actuation;
+pub(crate) mod ax_index;
 mod capture;
 #[cfg(test)]
 mod classification_golden;
@@ -3512,12 +3513,9 @@ pub(crate) fn snapshot_from_capture(
     document_url: &str,
     effective_origin: &str,
 ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
-    let nodes = ax_nodes
-        .iter()
-        .map(RawAxNode::from_value)
-        .collect::<Result<Vec<_>, _>>()?;
+    let nodes = ax_index::AxNodes::parse(ax_nodes)?;
     let mut root = nodes
-        .first()
+        .root()
         .cloned()
         .ok_or(NavigationDriveError::CdpFailure)?;
     if root
@@ -3529,15 +3527,7 @@ pub(crate) fn snapshot_from_capture(
     }
     root.frame_id = Some(frame_id.into());
     let mut observation = traverse_ax_tree(root, target, MAX_AX_NODES, MAX_AX_DEPTH, |id, _| {
-        let parent = nodes
-            .iter()
-            .find(|node| node.node_id == id)
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        Ok(parent
-            .child_ids
-            .iter()
-            .filter_map(|id| nodes.iter().find(|node| &node.node_id == id).cloned())
-            .collect())
+        nodes.children(id)
     })?;
     let projected = parse_flattened_dom_nodes(dom);
     // Blank/srcdoc children inherit an origin that cannot be derived from

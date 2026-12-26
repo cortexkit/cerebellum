@@ -3935,6 +3935,7 @@ async fn the_drain_leaves_a_held_site_card_and_withdraws_an_abandoned_one() {
 }
 
 mod agent_enforcement;
+mod ax_lookup;
 mod codemode;
 mod dom_full;
 mod embedded_blocks;
