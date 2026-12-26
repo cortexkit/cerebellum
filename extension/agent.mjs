@@ -1,6 +1,6 @@
 import { commandRefusal, debuggerError } from "./command-errors.mjs";
 import { ServiceContract } from "./contract.mjs";
-import { observerUnavailable } from "./epochs.mjs";
+import { MARK_ACK_MS, observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, DETACH_MS, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
 import { CHOOSE_OPTION } from "./runtime-functions.mjs";
@@ -8,7 +8,7 @@ import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, frameTypeClearState, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
+import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsKey, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, frameTypeClearState, frameWatchesKey, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal, LEAVE_WITH_NAVIGATE } from "./attach-errors.mjs";
 import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
@@ -658,7 +658,7 @@ export class Agent {
     const untouched = () => {
       this.alive(state);
       if (this.tabs.tabs.get(tabId) !== tabRecord || this.claims.get(tabId) !== route) throw notInGroup();
-      if (record.epoch !== plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+      if (record.epoch !== plan.interaction_epoch) throw this.epochs.moved(tabId);
     };
     untouched();
     if (record.continuity !== plan.observer_continuity) throw observerUnavailable();
@@ -899,8 +899,8 @@ export class Agent {
           const frameId = scope?.frame.web_navigation_frame_id ?? 0;
           try {
             if (this.tabs.tabs.has(state.tabId)) {
-              const declaration = await this.inputDeclaration(state, target, scope, { method, params });
-              mark = await this.epochs.markInput(state.tabId, state.inputAction, frameId, declaration, true);
+              const declaration = await this.inputDeclaration(state, target, scope, { method, params }, false, 250);
+              mark = await this.epochs.markInput(state.tabId, state.inputAction, frameId, declaration, true, performance.now() + 250);
               mark.dispatched();
             }
           } catch {
@@ -923,7 +923,9 @@ export class Agent {
     return state.releasing;
   }
 
-  async inputDeclaration(state, target, scope, command, rangeCanStepDown) {
+  // Without `limit` this takes the time that the plan has left. Then it refuses,
+  // because events of input sent without a declaration count as the person's.
+  async inputDeclaration(state, target, scope, command, rangeCanStepDown, limit) {
     let point;
     if (command.method === "Input.dispatchMouseEvent" && command.params.type !== "mouseMoved") {
       try {
@@ -935,8 +937,11 @@ export class Agent {
           const { mappings } = await state.frames.read();
           return new FrameGeometry(state.frames, mappings).observerPoint(scope.frame, command.params);
         };
-        point = await bounded(read(), "dispatch", 250);
-      } catch { /* Without exact geometry, the command has no pointer expectations. */ }
+        point = await bounded(read(), "dispatch", limit ?? Math.max(1, Math.floor(state.replyDeadline - performance.now()) - MARK_ACK_MS));
+      } catch (error) {
+        if (error.reason === "dispatch_deadline" && limit === undefined) throw observerUnavailable("sample_timeout");
+        // Without exact geometry, the command has no pointer expectations.
+      }
     }
     return expectedInput(command, point, rangeCanStepDown);
   }
@@ -1387,7 +1392,7 @@ export class Agent {
           if (this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
         }
         await this.guard(state);
-        if (checkInput && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+        if (checkInput && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw this.epochs.moved(state.tabId);
         if (checkInput && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
         if (kind === "navigate") await this.checkNavigationBaseline(state, target);
         if (state.plan.navigation_guard && !state.navigationGuard && (kind === "input" || kind === "navigate")) {
@@ -1395,7 +1400,7 @@ export class Agent {
           if (scope) await state.frames.resolve(command);
           if (kind === "input") await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
           await this.guard(state);
-          if (kind === "input" && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+          if (kind === "input" && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw this.epochs.moved(state.tabId);
           if (kind === "input" && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
           // Installing the rules can wait for another action's rules to go.
           if (kind === "navigate") await this.checkNavigationBaseline(state, target);
@@ -1409,6 +1414,7 @@ export class Agent {
         const markedInput = isMarkedInput(command.method);
         const stampedInput = FRAME_INPUT_METHODS.has(command.method);
         if (stampedInput) await this.waitForInputStamp(state, frameId);
+        const owedKey = command.method === "Input.dispatchKeyEvent" && !!releaseOwed(command);
         let reviewRangeDown = focusBackendNodeId !== undefined && isRangeDownKey(command);
         let groupChecks = 0;
         let retryingHint = false;
@@ -1464,7 +1470,7 @@ export class Agent {
                 await this.waitForInputStamp(state, frameId);
                 continue;
               }
-            } else if (clearKind === undefined && !await frameHasFocus(state.frames, scope, planned, focusBackendNodeId)) throw new Refusal("type_focus_not_ready");
+            } else if (clearKind === undefined && !await (owedKey ? frameWatchesKey : frameHasFocus)(state.frames, scope, planned, focusBackendNodeId)) throw new Refusal("type_focus_not_ready");
             if (clearKind !== undefined) {
               // The page can refill after the clear operation finishes. Sample both
               // focus and emptiness as the final renderer check before typing.
@@ -1504,7 +1510,7 @@ export class Agent {
             if (this.claims.get(state.tabId) !== state.route) throw new Refusal(clickTarget ? "interaction_epoch_changed" : "tab_not_claimed");
             if (Number.isSafeInteger(state.plan.interaction_epoch)) {
               const record = this.epochs.record(state.tabId);
-              if (record.epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+              if (record.epoch !== state.plan.interaction_epoch) throw this.epochs.moved(state.tabId);
               if (record.continuity !== state.plan.observer_continuity) throw observerUnavailable();
             }
           }
@@ -1599,7 +1605,8 @@ export class Agent {
         if (readbackNode !== undefined) {
           let confirmed = false;
           try {
-            const readFocus = isFocusTraversalPair(state.plan.commands[index - 1], planned) ? frameConfirmsTabFocus : frameHasFocus;
+            const readFocus = isFocusTraversalPair(state.plan.commands[index - 1], planned) ? frameConfirmsTabFocus
+              : pressed ? frameConfirmsKey : frameHasFocus;
             confirmed = await readFocus(state.frames, scope, planned, readbackNode);
           } catch { /* The original frame or node may no longer be reachable. */ }
           if (!confirmed) throw new Refusal("type_focus_not_ready");
@@ -1642,7 +1649,7 @@ export class Agent {
     if (!needsInputBaseline && hasRead && !results.some(entry => entry.error)) {
       if (covered && readObservation) {
         if (readObservation.continuity !== this.epochs.record(state.tabId).continuity) throw observerUnavailable();
-        if (readObservation.epoch !== epoch) throw new Refusal("interaction_epoch_changed");
+        if (readObservation.epoch !== epoch) throw this.epochs.moved(state.tabId);
         this.baselines.set(state.tabId, readObservation);
         probeReadDiagnostic("baseline_set", { tabId: state.tabId, epoch: readObservation.epoch, continuity: readObservation.continuity });
       } else {
@@ -1651,7 +1658,7 @@ export class Agent {
       }
     }
     if (needsInputBaseline && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
-    if (needsInputBaseline && epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+    if (needsInputBaseline && epoch !== state.plan.interaction_epoch) throw this.epochs.moved(state.tabId);
     await this.guard(state);
     state.navigationGuard?.check(state.navigationDispatched);
     const result = { tab: state.plan.tab, results, interaction_epoch: epoch, observer_available: covered, observer_continuity: this.epochs.record(state.tabId).continuity, connection_epoch: state.epoch };

@@ -304,6 +304,10 @@ new page counts only if Chrome reports the address bar or back and forward, not
 for the page's own `pushState` or link to an anchor. The code never carries page
 text, URLs or field values; cerebellum passes on only codes from this
 vocabulary and names them in a `state_changed_by_person` refusal's `detail`.
+From contract 43 the extension's own `interaction_epoch_changed` refusal carries
+the same code as `interaction_cause`, which cerebellum passes on the same way. It
+is missing when the refusal has another ground, such as a tab that changed its
+group just before the input.
 `observer_available:false` never means no interaction occurred; its numeric counter
 cannot authorize input. `observer_continuity` fences snapshots across observer loss
 and replacement independently of the human-input counter. Unknown observation
@@ -552,18 +556,23 @@ different recipient, including when sent as cleanup on the original debugger
 target.
 
 After the insertion or completed key pair, the extension reads focus again
-before reporting success. Insertion and all other keys still require the
-original node to be focused. Only the matching `press_key` Tab and Shift+Tab
+before reporting success. Insertion still requires the original node to be focused.
+A page may answer a key by moving the focus, for example into a list that the key
+opened, so a key-down can also be confirmed by where it arrived: the last focus check
+before it also notes, in the isolated world of these checks, the target of the next
+trusted `keydown`. If that is the intended node, the key is confirmed wherever the
+focus is afterwards. Only the matching `press_key` Tab and Shift+Tab
 pairs can also confirm another connected, local element from a fresh isolated
 sample in the same still-authorized frame and document, while that document
 still has focus. Focus on the original node still counts when the page consumes
 Tab. A negative same-node result by itself does not show traversal. Loss of
 focus, an unreadable or ambiguous candidate, a detached node, a document/body
 fallback or a frame owner that could lead into another document cannot confirm
-traversal. An unconfirmed focus readback refuses with `type_focus_not_ready`
+traversal, even if the key arrived at the original node. An unconfirmed focus readback refuses with `type_focus_not_ready`
 and `input_dispatched:true`; Rust reports `outcome_unknown`: the input was sent
-but may have gone elsewhere. Readback does not establish where either event
-went or detect a focus change that reverses before sampling. Focus inside an
+but may have gone elsewhere. For a key, that means its `keydown` arrived at another
+element. Readback does not establish where a key-up or an insertion went, or detect
+a focus change that reverses before sampling. Focus inside an
 opaque shadow root may still look unchanged if it is reported on the original
 host; a different opaque host does not confirm traversal.
 
@@ -819,12 +828,15 @@ Attachment, field matching alone and notification order do not establish origin.
 
 Before each mouse, key or insertion command, the worker sends the target frame's
 sentinel a unique `mark` and awaits acknowledgement. If it cannot get a valid
-acknowledgement within 250 ms, it refuses `observer_unavailable` and sends no
+acknowledgement within one second, it refuses `observer_unavailable` and sends no
 input for that command. If the plan has not already sent input, the refusal has
 `input_dispatched:false`. The owed cleanup release above is the sole exception.
 As soon as the command returns, the worker sends `close` for that particular
 mark. A new mark replaces an older one, and a sentinel expires unused expectations
-after one second even if the close is lost.
+after 30 seconds, as long as the worker waits for a command, even if the close is
+lost. A page can take seconds between two events of one click, in its own handlers
+or on a busy computer, and a mark that expired there made the rest of the click
+look like the person's. Time doesn't tell the events apart; the stamp does.
 
 For each mouse or key command, the worker overwrites the CDP `timestamp` with
 a backdated stamp, in Unix seconds. The candidate backdate is the smaller of
@@ -884,8 +896,10 @@ frame-local CSS pixels with one pixel of rounding tolerance. Browser zoom and
 the device pixel ratio are not additional multipliers: CDP input and DOM client
 coordinates are both in CSS pixels. A child in the same rendering session needs
 its frame origin subtracted; a cross-origin child in its own session starts with
-local coordinates. If ancestor geometry or the visual viewport prevents an exact
-conversion, the worker declares no pointer expectations, so its own events may
+local coordinates. The worker takes the time that the plan has left to read them.
+If Chrome doesn't answer by then, it refuses `observer_unavailable` before sending
+the command; only an owed cleanup release goes out without a mark, once 250 ms
+passed. If ancestor geometry or the visual viewport prevents an exact conversion, the worker declares no pointer expectations, so its own events may
 stop the plan. Touch, cursor movement, and focus/blur aren't attributed; trusted
 `touchstart` and `touchend` count as input, but cursor movement, focus/blur, tab
 activation and window focus are not observed as input.
@@ -901,6 +915,27 @@ a line break sends neither key to a focused `input`. The pair returns two empty
 command results and does not by itself set `input_dispatched`. Focused textareas
 and contenteditable targets keep the pair. Other U+0000–U+001F controls are refused
 before input. `Input.insertText` carries no stamp and its events count as the person's.
+
+Chrome answers some events with a click of its own on another element: a click on
+a label clicks its control, Enter clicks a focused link, Enter and Space click a
+summary, an arrow key clicks the next radio button. That click is trusted and has
+the `timeStamp` of the event that caused it. So one `click` with the command's
+stamp is the agent's too, if it directly follows an event that was matched to the
+same mark, and has the declared point (mouse) or `detail == 0` (keyboard). A page
+can't set the `timeStamp` of an event, and `label.click()` from a script gives an
+untrusted click.
+
+A plain `input` on a checkbox or radio is never observed. Chrome sends it as
+trusted for every change, also when a script calls `checkbox.click()`, which a page
+may do at any time. A person's change always has a `click` as well, which counts. On
+any other control a plain `input` counts, since it can be the only sign of a choice
+in one of Chrome's own windows, such as a color or an option.
+
+Text edited by a page's `document.execCommand` sends a trusted `input` with an
+`inputType` but no `beforeinput`. It is the agent's only directly after a stamped
+event of its mouse command, in the same task. What a person types, pastes, drops
+or dictates has a `beforeinput` first, which ends that chain. An edit in a later
+task, or in answer to a key, counts, because nothing tells it from a person's.
 
 `dblclick` derives from a matched stamped `click` on the same target. Editing
 events, native control edits and keyboard `click` must follow a matched stamped
@@ -923,7 +958,7 @@ stores event data. `insertLineBreak` still requires a matched, unprevented
 
 A `keypress` anchors text editing. Backspace and Delete can emit editing events
 after `keydown`; Enter can edit or activate the focused button or link, or the
-form's exact default submit button. An implicit submission can have a line-break
+form's exact default submit button, also from a focused checkbox or radio. An implicit submission can have a line-break
 `beforeinput` on the focused field immediately before that click, without an
 `input`. The Enter click ends that derived-event chain. A plain value `input`
 is expected only for an unmodified, guarded
@@ -938,10 +973,9 @@ the minimum or disabling the range. The declared slot for a plain
 value `input` then stays open until the next observed event clears the
 `keydown` anchor. This is the same limit as the page capture listener residual
 described below, after the back-forward cache paragraph.
-Space can emit a `click` on a focused button, checkbox or radio, and `input` on a
-focused checkbox or radio. Only a `keyup` matching the command's stamp can
-anchor these activation events; focus is bound at that key-up, not carried over
-from key-down. Tab, Escape and other non-text keys declare no defaults.
+Space can emit a `click` on a focused button, checkbox or radio. Only a `keyup`
+matching the command's stamp can anchor it; focus is bound at that key-up, not
+carried over from key-down. Tab, Escape and other non-text keys declare no defaults.
 
 The sentinel matches and consumes at event time. Expected fields stay in
 extension memory for the mark's lifetime, and the bound elements and event
@@ -969,7 +1003,9 @@ required before more input.
 
 The stamp residual is a trusted physical event timestamped at the exact
 backdate (within two milliseconds) but delivered only when the command is
-marked. The acknowledgement shows the renderer was responsive at mark time.
+marked. The acknowledgement shows the renderer was responsive at mark time. For
+the page edits above, it is a person's edit without a `beforeinput`, such as
+Chrome's autofill, that lands between the agent's event and the end of its task.
 An earlier page capture listener can still stop a trusted event from reaching
 the sentinel's window listener: isolated worlds share DOM event delivery.
 Detection is not an atomic stop. CDP can race input, and an owed release can
@@ -1025,8 +1061,9 @@ in `crates/cerebellum/src/tool_result/refusal_text.rs`, and a test fails for a r
 without one. `cancelled` names the event that ended the plan as `cancel_cause`, if
 it is known: `tab_closed`, `tab_left_group`, `tab_replaced`,
 `debugging_ended_by_person`, `debugger_detached` or `tabs_released`. An
-`extension_error` from a command that the extension sent on its own carries
-`command_error`, like `cdp_error`.
+`interaction_epoch_changed` refusal names what counted as `interaction_cause`, from
+contract 43 on (see the CDP replies above). An `extension_error` from a command
+that the extension sent on its own carries `command_error`, like `cdp_error`.
 The enclosing terminal frame carries prior-input and detach
 metadata; partial results are never returned on a plan refusal.
 

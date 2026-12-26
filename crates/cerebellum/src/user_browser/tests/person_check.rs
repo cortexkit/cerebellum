@@ -129,7 +129,7 @@ async fn a_stopped_type_prints_the_signal_that_stopped_it() {
     for (reaction, signal) in [
         (
             PageReaction::ExecCommand,
-            "Signal: input.input.main (a trusted input event in the main frame, outside the Fonso's own input).",
+            "After your last read there was a change in a field on the page, not from you (signal: input.input.main).",
         ),
         (
             PageReaction::Reload,
@@ -141,11 +141,11 @@ async fn a_stopped_type_prints_the_signal_that_stopped_it() {
         ),
         (
             PageReaction::PersonKey,
-            "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the Fonso's own input).",
+            "After your last read there was a key press on the page, not from you (signal: input.keydown.main).",
         ),
         (
             PageReaction::ForeignCause,
-            "Signal: unrecognized (the Alfonso extension sent a code outside the known vocabulary).",
+            "The Alfonso extension saw a use of the page, but named it with a word this tool doesn't know (signal: unrecognized).",
         ),
     ] {
         let (reply, _, _) = type_into_reacting_field(reaction).await;

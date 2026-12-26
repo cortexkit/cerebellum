@@ -1,8 +1,10 @@
 //! The setting a person's Linux app consent can change along with a grant.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(test))]
 use std::time::Duration;
 
+#[cfg(not(test))]
 use cerebellum_linux::session;
 use serde_json::{json, Value};
 
@@ -33,19 +35,28 @@ pub(crate) fn switch_failed() -> bool {
 }
 
 pub(super) async fn disclose(body: Value) -> Value {
-    #[cfg(test)]
-    if let Ok(reading) = TEST_SWITCH.try_with(|switch| *switch.state.lock().unwrap()) {
-        return with_disclosure(body, reading);
-    }
+    with_disclosure(body, read_switch().await)
+}
+
+#[cfg(not(test))]
+async fn read_switch() -> Option<bool> {
     let read = async {
         let (desktop, _) = session::resolve_with_logind(false).await.ok()?;
         session::read_accessibility_switch(&desktop.environment).await
     };
-    let state = tokio::time::timeout(Duration::from_millis(500), read)
+    tokio::time::timeout(Duration::from_millis(500), read)
         .await
         .ok()
-        .flatten();
-    with_disclosure(body, state)
+        .flatten()
+}
+
+/// A test never reads or changes the desktop of the computer that it runs on.
+/// Without a stand-in, the setting can't be read.
+#[cfg(test)]
+async fn read_switch() -> Option<bool> {
+    TEST_SWITCH
+        .try_with(|switch| *switch.state.lock().unwrap())
+        .unwrap_or(None)
 }
 
 fn with_disclosure(mut body: Value, state: Option<bool>) -> Value {
@@ -88,27 +99,8 @@ pub(crate) fn approves_switch(card: &RaisedCard, ending: &Ending) -> bool {
 
 /// Called only by the path that marked the answer applied. Session discovery,
 /// the write, and its readback share one deadline, independent of the grant.
+#[cfg(not(test))]
 pub(crate) async fn apply() -> Attempt {
-    #[cfg(test)]
-    if let Ok(result) = TEST_SWITCH.try_with(|switch| {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut state = switch.state.lock().unwrap();
-        match *state {
-            Some(false) => {
-                switch.writes.fetch_add(1, Relaxed);
-                if switch.accepts_write {
-                    *state = Some(true);
-                    Attempt::Enabled
-                } else {
-                    Attempt::Off
-                }
-            }
-            Some(true) => Attempt::AlreadyOn,
-            None => Attempt::Unconfirmed,
-        }
-    }) {
-        return result;
-    }
     let enable = async {
         let (desktop, _) = session::resolve_with_logind(false).await.ok()?;
         session::enable_accessibility_switch(&desktop.environment).await
@@ -117,25 +109,43 @@ pub(crate) async fn apply() -> Attempt {
         .await
         .ok()
         .flatten();
-    match reading {
-        Some((false, true)) => {
-            SWITCHED_ON.store(true, Ordering::Release);
-            SWITCH_FAILED.store(false, Ordering::Release);
-            Attempt::Enabled
-        }
-        Some((_, true)) => {
-            SWITCH_FAILED.store(false, Ordering::Release);
-            Attempt::AlreadyOn
-        }
-        Some((_, false)) => {
-            SWITCH_FAILED.store(true, Ordering::Release);
-            Attempt::Off
-        }
-        None => {
-            SWITCH_FAILED.store(true, Ordering::Release);
-            Attempt::Unconfirmed
-        }
+    let attempt = match reading {
+        Some((false, true)) => Attempt::Enabled,
+        Some((_, true)) => Attempt::AlreadyOn,
+        Some((_, false)) => Attempt::Off,
+        None => Attempt::Unconfirmed,
+    };
+    if attempt == Attempt::Enabled {
+        SWITCHED_ON.store(true, Ordering::Release);
     }
+    SWITCH_FAILED.store(
+        matches!(attempt, Attempt::Off | Attempt::Unconfirmed),
+        Ordering::Release,
+    );
+    attempt
+}
+
+/// Changes the stand-in only; see `read_switch`.
+#[cfg(test)]
+pub(crate) async fn apply() -> Attempt {
+    TEST_SWITCH
+        .try_with(|switch| {
+            let mut state = switch.state.lock().unwrap();
+            match *state {
+                Some(false) => {
+                    switch.writes.fetch_add(1, Ordering::Relaxed);
+                    if switch.accepts_write {
+                        *state = Some(true);
+                        Attempt::Enabled
+                    } else {
+                        Attempt::Off
+                    }
+                }
+                Some(true) => Attempt::AlreadyOn,
+                None => Attempt::Unconfirmed,
+            }
+        })
+        .unwrap_or(Attempt::Unconfirmed)
 }
 
 #[cfg(test)]
@@ -155,6 +165,7 @@ mod tests {
     use super::*;
     use crate::cingulate_client::card::GrantCardRequest;
     use crate::computer_grants::{question_body, GrantNeed, ALLOW_ONCE, COMPUTER_30M, DENY};
+    use std::time::Duration;
 
     #[test]
     fn older_approval_apps_receive_the_same_accessibility_fact() {

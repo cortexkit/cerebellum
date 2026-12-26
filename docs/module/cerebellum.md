@@ -281,6 +281,8 @@ Programs running under your own account are a different matter. They can't be ke
 
 **Password fields in apps on Windows.** A Fonso looks at the field before it types, after every Tab and new line, and at least every 32 characters, and stops at a password field. If an app moves to a password field by itself while ordinary letters are typed, up to 31 characters can still land there. Some programs draw their own fields and tell Windows nothing about them, as many Java programs, Tk programs and games do. In those a Fonso can't type at all.
 
+**Clicks on a page that moves.** A Fonso looks at the page right before it clicks. If the page moves in the milliseconds after that, whatever is then in that place gets the click, and that can also be a page of another site shown inside this one.
+
 **Shortcuts of other programs on Windows.** A shortcut that another program has reserved with Windows isn't covered by the permission for the app: it needs the one for the whole computer. Windows doesn't tell about every such shortcut, so in rare cases a key can reach the other program.
 
 **When your answer counts.** What you allow on a card counts right away, also if no Fonso is working, the conversation is over or Browser and Computer Use has restarted since. A moment later it's on the Permissions page, where you can remove it. 30 minutes always count from your answer. **Allow this call once** does nothing if the Fonso has stopped waiting. After a restart, a Fonso asks again about your mouse and keyboard, and for 30 minutes in your Chrome. With an older version of Approvals, an answer that comes after the Fonso has stopped waiting counts only from its next call in that conversation on.

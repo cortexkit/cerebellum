@@ -159,6 +159,23 @@ export function fakeChrome({ documentAgeMs } = {}) {
     calls, tabData, groups, observations, ports, sentinels,
     now: () => performance.timeOrigin + performance.now(),
     input(tabId, event, frameId = 0) { return sentinels.get(`${tabId}:${frameId}`)?.event({ isTrusted: true, ...event }); },
+    // The page's events for a mouse command on `target`, as Chrome 156 and 159
+    // send them. The click on a label is forwarded to its `control` as a second
+    // trusted click with the time, point and detail of the first. A changed
+    // checkbox or radio then sends a plain `input` with the current time.
+    // `before(kind)` runs before each of them.
+    mouseEvents(tabId, params, { target = { localName: "button" }, control, before } = {}) {
+      const at = { clientX: params.x, clientY: params.y, button: 0 };
+      const send = (type, node, fields) => { before?.(type, node); chrome.inputFromCommand(tabId, params, { type, target: node, ...at, ...fields }); };
+      if (params.type === "mousePressed") {
+        for (const type of ["pointerdown", "mousedown"]) send(type, target);
+        return;
+      }
+      for (const type of ["pointerup", "mouseup"]) send(type, target);
+      send("click", target, { detail: 1 });
+      if (control) send("click", control, { detail: 1 });
+      if (["checkbox", "radio"].includes((control ?? target).type)) chrome.input(tabId, { type: "input", target: control ?? target });
+    },
     inputFromCommand(tabId, params, event, frameId = 0) {
       const observer = sentinels.get(`${tabId}:${frameId}`);
       return observer?.event({ isTrusted: true, timeStamp: observer.eventTimestamp(params.timestamp), ...event });
