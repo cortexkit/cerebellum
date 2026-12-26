@@ -8,7 +8,7 @@
 use cerebellum::journal::late_events::{
     CommitOutcome, DeliveryRoute, LateEventError, LateEventQueue, PolicyEventPayload,
 };
-use cerebellum::journal::recovery::RecoveryClassification;
+use cerebellum::journal::recovery::{RecoveryAction, RecoveryClassification};
 use cerebellum::journal::reservation::{
     CompletedResult, DispatchMaterial, FinalContextAssociation, RejectionMaterial,
 };
@@ -145,11 +145,11 @@ fn sequence_is_never_reused_after_recovery_or_finalization() {
 }
 
 // ---------------------------------------------------------------------------
-// AC1: three-way recovery classification from durable state.
+// Recovery classification from durable state.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn recovery_classifies_orphan_failed_rejection_and_failed_commitment() {
+fn a_failed_rejection_or_dispatch_leaves_a_reservation_that_recovery_cancels() {
     let mut store = store();
 
     // Unmarked orphan: reserved, no transition attempted.
@@ -159,7 +159,7 @@ fn recovery_classifies_orphan_failed_rejection_and_failed_commitment() {
         Some(RecoveryClassification::UnmarkedOrphan)
     );
 
-    // Failed-rejection: marker recorded, rejection commit failed.
+    // A step that failed wrote nothing, so its reservation is as it was.
     let failed_rej = store.reserve(identity(), Capability::Click).unwrap();
     store.faults.arm("commit_rejection", 1);
     store
@@ -167,10 +167,9 @@ fn recovery_classifies_orphan_failed_rejection_and_failed_commitment() {
         .unwrap_err();
     assert_eq!(
         store.classify(failed_rej.sequence()),
-        Some(RecoveryClassification::FailedRejection)
+        Some(RecoveryClassification::UnmarkedOrphan)
     );
 
-    // Failed-commitment: dispatch-commitment marker, commitment failed.
     let failed_commit = store.reserve(identity(), Capability::Type).unwrap();
     store.faults.arm("commit_dispatch", 1);
     store
@@ -178,17 +177,19 @@ fn recovery_classifies_orphan_failed_rejection_and_failed_commitment() {
         .unwrap_err();
     assert_eq!(
         store.classify(failed_commit.sequence()),
-        Some(RecoveryClassification::FailedCommitment)
+        Some(RecoveryClassification::UnmarkedOrphan)
     );
 
-    // Recovery resolves all three: orphan and failed-commitment cancel (gaps);
-    // failed-rejection retries the bounded rejection.
+    // Recovery cancels all three: none of them ever started.
     let outcomes = store.recover_all();
-    assert_eq!(outcomes.len(), 3);
-    let export = store.export();
-    // Exactly one entry exported: the retried rejection.
-    assert_eq!(export.lines().count(), 1);
-    assert!(export.contains("rejected_pre_dispatch"));
+    assert_eq!(
+        outcomes
+            .iter()
+            .map(|outcome| outcome.action)
+            .collect::<Vec<_>>(),
+        [RecoveryAction::Cancelled; 3]
+    );
+    assert!(store.export().is_empty());
     // No active writes remain: every reservation was resolved by recovery.
     assert_eq!(store.active_reserved_bytes(), 0);
 }
@@ -292,6 +293,8 @@ fn policy_event_obligation_recovery_and_abandonment_gap() {
     assert!(!queue.is_audit_failed());
     assert_eq!(store.next_sequence(), seq_before);
     assert_eq!(queue.wait_item_count(), 1);
+    let entry: JournalEntry = serde_json::from_str(store.export().trim()).unwrap();
+    assert_eq!(entry.sequence, 1, "the event itself is on record");
 
     // A second obligation abandoned on teardown leaves a permanent gap.
     let payload = queue

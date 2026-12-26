@@ -48,9 +48,21 @@ impl FaultInjector {
 pub enum BrowserJournalStorage {
     Filesystem(FilesystemJournalStorage),
     Memory(InMemoryJournalStorage),
-    /// In memory, with every save taking this long, as on a slow disk.
+    /// In memory, with every save counted and slow or refused on demand.
     #[cfg(test)]
-    Slow(InMemoryJournalStorage, std::time::Duration),
+    Observed(InMemoryJournalStorage, ObservedSaves),
+}
+
+/// What a test does to the saves of a [`BrowserJournalStorage::Observed`].
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub struct ObservedSaves {
+    /// How long each save takes, as on a slow disk.
+    pub(crate) delay: std::time::Duration,
+    /// Saves that succeeded, the one that creates the journal included.
+    pub(crate) count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, every save fails.
+    pub(crate) fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl JournalStorage for BrowserJournalStorage {
@@ -59,7 +71,7 @@ impl JournalStorage for BrowserJournalStorage {
             Self::Filesystem(storage) => storage.load(),
             Self::Memory(storage) => storage.load(),
             #[cfg(test)]
-            Self::Slow(storage, _) => storage.load(),
+            Self::Observed(storage, _) => storage.load(),
         }
     }
 
@@ -68,8 +80,16 @@ impl JournalStorage for BrowserJournalStorage {
             Self::Filesystem(storage) => storage.save(state),
             Self::Memory(storage) => storage.save(state),
             #[cfg(test)]
-            Self::Slow(storage, delay) => {
-                std::thread::sleep(*delay);
+            Self::Observed(storage, saves) => {
+                std::thread::sleep(saves.delay);
+                if saves.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(StorageError::LockPoisoned {
+                        binding: "injected save failure".into(),
+                    });
+                }
+                saves
+                    .count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 storage.save(state)
             }
         }
@@ -83,7 +103,7 @@ impl JournalStorage for BrowserJournalStorage {
             Self::Filesystem(storage) => storage.raise_format(format),
             Self::Memory(storage) => storage.raise_format(format),
             #[cfg(test)]
-            Self::Slow(storage, _) => storage.raise_format(format),
+            Self::Observed(storage, _) => storage.raise_format(format),
         }
     }
 }
@@ -133,11 +153,11 @@ impl JournalStore {
         )
     }
 
-    /// An in-memory binding whose every save takes `delay`.
+    /// An in-memory binding whose saves go through `saves`.
     #[cfg(test)]
-    pub(crate) fn slow_in_memory_for_test(
+    pub(crate) fn observed_in_memory_for_test(
         config: JournalConfig,
-        delay: std::time::Duration,
+        saves: ObservedSaves,
     ) -> Result<Self, JournalError> {
         let core_config = CoreJournalConfig {
             journal_retention_bytes: config.journal_retention_bytes,
@@ -146,7 +166,7 @@ impl JournalStore {
         Self::open(
             config,
             core_config,
-            BrowserJournalStorage::Slow(InMemoryJournalStorage::new(), delay),
+            BrowserJournalStorage::Observed(InMemoryJournalStorage::new(), saves),
         )
     }
 
@@ -247,6 +267,12 @@ impl JournalStore {
         }
     }
 
+    /// What every browser reservation carries as its descriptor: the largest
+    /// entry it may turn into, which is what the codec accounts for it.
+    pub(crate) fn capacity_descriptor(&self) -> Vec<u8> {
+        self.max_entry_bytes().to_le_bytes().to_vec()
+    }
+
     pub(crate) fn reserve_core(
         &mut self,
         identity: &JournalIdentity,
@@ -300,10 +326,9 @@ impl JournalStore {
         outcome: HandoffJournalOutcome,
         cookie_names_added: Option<u64>,
     ) -> Result<(), JournalError> {
-        let handle = self.reserve_policy_event(&identity)?;
         let entry = JournalEntry {
             format_version: FORMAT_VERSION.to_string(),
-            sequence: handle.sequence(),
+            sequence: 0,
             phase: Phase::Dispatched,
             identity,
             capability: Some(Capability::Present),
@@ -323,7 +348,7 @@ impl JournalStore {
             })),
             detail: None,
         };
-        self.commit_reserved_policy(handle, entry.export_line().into_bytes())
+        self.commit_policy_event(entry)
     }
 
     /// The generic detail field is readable by older journal readers, so this
@@ -335,10 +360,9 @@ impl JournalStore {
         flow_id: &str,
         counts: serde_json::Value,
     ) -> Result<(), JournalError> {
-        let handle = self.reserve_policy_event(&identity)?;
         let entry = JournalEntry {
             format_version: FORMAT_VERSION.to_string(),
-            sequence: handle.sequence(),
+            sequence: 0,
             phase: Phase::Dispatched,
             identity,
             capability: None,
@@ -356,7 +380,7 @@ impl JournalStore {
                 serde_json::json!({"event":"grants.would_ask","caller":{"agent_id":agent_id,"flow_id":flow_id},"counts":counts}),
             ),
         };
-        self.commit_reserved_policy(handle, entry.export_line().into_bytes())
+        self.commit_policy_event(entry)
     }
 
     /// User-target metadata is confined to this origin-only policy event. The
@@ -371,14 +395,13 @@ impl JournalStore {
         input_dispatched: Option<bool>,
         key: Option<crate::browser::keys::Key>,
     ) -> Result<(), JournalError> {
-        let handle = self.reserve_policy_event(&identity)?;
         let mut detail = serde_json::json!({"browser":"user","action":action,"origin":origin,"outcome":outcome,"input_dispatched":input_dispatched});
         if let Some(key) = key {
             detail["key"] = serde_json::json!(key.name());
         }
         let entry = JournalEntry {
             format_version: FORMAT_VERSION.to_string(),
-            sequence: handle.sequence(),
+            sequence: 0,
             phase: Phase::PolicyEvent,
             identity: identity.clone(),
             capability: None,
@@ -394,7 +417,7 @@ impl JournalStore {
             payload: None,
             detail: Some(detail),
         };
-        self.commit_reserved_policy(handle, entry.export_line().into_bytes())?;
+        self.commit_policy_event(entry)?;
         if outcome == "dispatch_committed" {
             identity.witness.mark_committed();
         }
@@ -409,10 +432,9 @@ impl JournalStore {
         browser: Option<String>,
         rows: u64,
     ) -> Result<(), JournalError> {
-        let handle = self.reserve_policy_event(&identity)?;
         let entry = JournalEntry {
             format_version: FORMAT_VERSION.to_string(),
-            sequence: handle.sequence(),
+            sequence: 0,
             phase: Phase::Dispatched,
             identity,
             capability: Some(Capability::ImportLogin),
@@ -433,7 +455,7 @@ impl JournalStore {
             })),
             detail: None,
         };
-        self.commit_reserved_policy(handle, entry.export_line().into_bytes())
+        self.commit_policy_event(entry)
     }
 
     pub fn commit_login_capture(
@@ -441,10 +463,9 @@ impl JournalStore {
         identity: JournalIdentity,
         payload: LoginCapturePayload,
     ) -> Result<(), JournalError> {
-        let handle = self.reserve_policy_event(&identity)?;
         let entry = JournalEntry {
             format_version: FORMAT_VERSION.to_string(),
-            sequence: handle.sequence(),
+            sequence: 0,
             phase: Phase::Dispatched,
             identity,
             capability: Some(Capability::CaptureLogin),
@@ -460,7 +481,7 @@ impl JournalStore {
             payload: Some(JournalPayload::LoginCapture(payload)),
             detail: None,
         };
-        self.commit_reserved_policy(handle, entry.export_line().into_bytes())
+        self.commit_policy_event(entry)
     }
 
     pub fn commit_login_fill(
@@ -468,10 +489,9 @@ impl JournalStore {
         identity: JournalIdentity,
         payload: LoginFillPayload,
     ) -> Result<(), JournalError> {
-        let handle = self.reserve_policy_event(&identity)?;
         let entry = JournalEntry {
             format_version: super::FILL_LOGIN_FORMAT_VERSION.to_string(),
-            sequence: handle.sequence(),
+            sequence: 0,
             phase: Phase::Dispatched,
             identity,
             capability: Some(Capability::FillLogin),
@@ -487,25 +507,49 @@ impl JournalStore {
             payload: Some(JournalPayload::LoginFill(payload)),
             detail: None,
         };
-        self.commit_reserved_policy(handle, entry.export_line().into_bytes())
+        self.commit_policy_event(entry)
     }
 
+    /// Record something that is already over when it is written, in one save.
+    /// The entry's own sequence is replaced by the one it is stored under.
     pub fn commit_policy_event(&mut self, mut entry: JournalEntry) -> Result<(), JournalError> {
-        let identity = entry.identity.clone();
-        let handle = self.reserve_policy_event(&identity)?;
-        entry.sequence = handle.sequence();
-        self.commit_reserved_policy(handle, entry.export_line().into_bytes())
+        self.sync_faults();
+        let identity = Self::browser_identity(&entry.identity);
+        let descriptor = self.capacity_descriptor();
+        self.core
+            .record_finished(identity, descriptor, |sequence| {
+                entry.sequence = sequence;
+                entry.export_line().into_bytes()
+            })
+            .map(drop)
+            .map_err(Self::map_error)
     }
 
+    /// Reserve before something whose record can only be written once it is
+    /// over, but which must not start when nothing can be recorded.
     pub(crate) fn reserve_policy_event(
         &mut self,
         identity: &JournalIdentity,
     ) -> Result<ReservationHandle, JournalError> {
-        self.reserve_core(identity, self.max_entry_bytes().to_le_bytes().to_vec())
+        self.reserve_core(identity, self.capacity_descriptor())
     }
 
-    /// Settle exactly one failed policy commit. Recovery cancels a reservation
-    /// if no entry was stored, or publishes the entry saved before the failure.
+    /// Finish the commit of a reserved policy event that failed before, under
+    /// the sequence number it reserved.
+    pub(crate) fn retry_policy_event(
+        &mut self,
+        sequence: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), JournalError> {
+        let handle = self
+            .core
+            .active_reservation_handle(sequence)
+            .ok_or_else(JournalError::internal_failure)?;
+        self.commit_reserved_policy(ReservationHandle::from_core(handle), bytes)
+    }
+
+    /// Settle exactly one failed policy commit: its reservation is cancelled,
+    /// because no entry was stored for it.
     pub(crate) fn recover_policy_event(&mut self, sequence: u64) -> bool {
         #[cfg(test)]
         if let Some(remaining) = self.faults.failures.get_mut("recover_policy_event") {

@@ -31,11 +31,20 @@ const LEGACY_JOURNAL_SCHEMA_VERSION: u64 = 1;
 const PREVIOUS_JOURNAL_SCHEMA_VERSION: u64 = 2;
 static TEMPORARY_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredJournal {
-    schema_version: u64,
+    #[serde(rename = "schema_version")]
+    _schema_version: u64,
     state: DurableState,
+}
+
+/// [`StoredJournal`] as a save writes it, over the lifecycle's own state: a
+/// full journal is too large to copy for every step.
+#[derive(Debug, Serialize)]
+struct JournalToStore<'a> {
+    schema_version: u64,
+    state: &'a DurableState,
 }
 
 /// Storage contract used by the lifecycle binding.
@@ -444,15 +453,14 @@ impl JournalStorage for FilesystemJournalStorage {
                 schema_version,
             ))
             .map_err(StorageError::FormatFloor)?;
-        let stored = StoredJournal {
+        let stored = JournalToStore {
             schema_version,
-            state: state.clone(),
+            state,
         };
-        let bytes =
-            serde_json::to_vec_pretty(&stored).map_err(|source| StorageError::Serialization {
-                path: self.path.clone(),
-                source: source.to_string(),
-            })?;
+        let bytes = serde_json::to_vec(&stored).map_err(|source| StorageError::Serialization {
+            path: self.path.clone(),
+            source: source.to_string(),
+        })?;
         let directory = self.directory();
         let temporary = unique_sibling_path(&self.path, "tmp");
         let mut file = private_fs::create_new_file(&temporary).map_err(|source| {
@@ -1180,25 +1188,6 @@ mod tests {
                 .expect("load committed state"),
             state(11)
         );
-    }
-
-    #[test]
-    fn fault_injection_schedule_does_not_survive_restart() {
-        let directory = TemporaryDirectory::new("faults");
-        let path = directory.join("journal.json");
-        let mut with_fault = state(9);
-        with_fault.faults.insert("commit_dispatch".to_string(), 1);
-        FilesystemJournalStorage::new(&path)
-            .save(&with_fault)
-            .expect("save state with process-local fault");
-
-        let reopened = FilesystemJournalStorage::new(&path)
-            .load()
-            .expect("reload without process-local fault");
-
-        assert!(reopened.faults.is_empty());
-        with_fault.faults.clear();
-        assert_eq!(reopened, with_fault);
     }
 
     #[test]

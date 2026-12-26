@@ -185,12 +185,11 @@ fn post_preflight_reservation_failure_blocks_every_later_transition() {
     })
     .unwrap();
 
-    // A post-preflight marker-establishment failure returns
-    // journal_reservation_failed and leaves an UNMARKED orphan. The S7 substrate
-    // alone would still admit a caller retry here (the reservation carries no
-    // marker), so the pin's post-preflight lock is what prohibits every later
-    // invocation-side transition.
-    pin.store_mut().faults.arm("establish_marker", 1);
+    // A commit that fails returns journal_reservation_failed and leaves the
+    // reservation as it was. The journal alone would still admit a retry here,
+    // so the pin's own lock is what prohibits every later transition of this
+    // invocation.
+    pin.store_mut().faults.arm("commit_rejection", 1);
     let err = pin
         .finalize_rejected(inv, handle, &rejection())
         .unwrap_err();
@@ -213,7 +212,7 @@ fn post_preflight_reservation_failure_blocks_every_later_transition() {
 }
 
 #[test]
-fn post_preflight_marked_commit_failure_also_locks_invocation_side() {
+fn post_preflight_dispatch_commit_failure_also_locks_invocation_side() {
     let mut pin = pin();
     let inv = pin.mint_invocation();
     let handle = with_fixture_dispatch_witness(|| {
@@ -221,7 +220,7 @@ fn post_preflight_marked_commit_failure_also_locks_invocation_side() {
     })
     .unwrap();
 
-    // The dispatch-commitment marker is established but the commit fails.
+    // The dispatch commitment can't be saved.
     pin.store_mut().faults.arm("commit_dispatch", 1);
     let err = pin.commit_dispatched(inv, handle, &dispatch()).unwrap_err();
     assert_eq!(err.reason_code, JournalReasonCode::JournalReservationFailed);
