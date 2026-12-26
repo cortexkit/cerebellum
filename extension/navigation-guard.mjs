@@ -138,6 +138,8 @@ const SUBFRAME_REQUESTS = { urls: ["http://*/*", "https://*/*"], types: ["sub_fr
 // that failed with it, whether a session rule or Fetch stopped the request. A
 // request reported longer before belongs to another navigation.
 const SAME_FAILURE_MS = 1000;
+// How long a plan that is done waits for the navigation error of such a request.
+const NAVIGATION_ERROR_WAIT_MS = 500;
 export const withoutFragment = url => String(url).split("#", 1)[0];
 // Chrome 156 names only the origin of an embedded frame's address in the
 // navigation error if a redirect led there; Chrome 159 names all of it.
@@ -300,6 +302,16 @@ export class NavigationGuard {
 
   cancel() { this.cancelled = true; }
 
+  // Chrome's navigation error for a request that failed just before the plan
+  // ended is still to come. Without it, the block would be neither named nor
+  // refused, and the frame's error page would pass for a page nobody observes.
+  async awaitNavigationErrors() {
+    const end = performance.now() + NAVIGATION_ERROR_WAIT_MS;
+    while (this.failedRequests.size && !this.cancelled && performance.now() < end) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+
   async finish() {
     if (this.finishing) return this.finishing;
     this.stopping = true;
@@ -313,6 +325,7 @@ export class NavigationGuard {
         catch (error) { if (this.sessions.has(sessionId)) this.fail(error); }
       }));
       await this.drain();
+      await this.awaitNavigationErrors();
     })();
     return this.finishing;
   }

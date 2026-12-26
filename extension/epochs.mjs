@@ -150,6 +150,23 @@ export class InteractionEpochs {
     record.errorDocuments.set(frameId, documentId);
   }
 
+  // Whether the frame's page didn't answer because a stopped load replaced it
+  // after the frames were listed. Then `frame` gets the error page's document.
+  // The old page can stop answering a few milliseconds before Chrome's
+  // navigation error arrives, which embeddedLoadStopped needs.
+  async stoppedMeanwhile(tabId, frame, record) {
+    for (const end = performance.now() + 250; performance.now() < end; await new Promise(resolve => setTimeout(resolve, 10))) {
+      const frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId }), "dispatch").catch(() => null);
+      const current = frames?.find(({ frameId }) => frameId === frame.frameId);
+      if (!current?.documentId || current.documentId !== frame.documentId && !current.errorOccurred) return false;
+      if (record.errorDocuments.get(frame.frameId) === current.documentId) {
+        frame.documentId = current.documentId;
+        return true;
+      }
+    }
+    return false;
+  }
+
   beginAction(tabId) {
     const record = this.record(tabId);
     const action = { record, marks: new Map() };
@@ -404,6 +421,10 @@ export class InteractionEpochs {
             markUnavailable(record, "history_gap");
             throw observerUnavailable(record.observerProblem);
           }
+        }
+        if (!observation && transient && !recover && await this.stoppedMeanwhile(tabId, frame, record)) {
+          record.documents.delete(frame.frameId);
+          continue;
         }
         if (!observation) {
           markUnavailable(record, problemForMessage(reason));

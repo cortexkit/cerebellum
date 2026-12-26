@@ -132,8 +132,10 @@ export function fakeChrome({ documentAgeMs } = {}) {
     // navigation. It then shows its error page in the frame, which can't have an
     // observer, and there is no commit event. In an embedded frame that a
     // redirect took to the address, Chrome 156 gives only the origin in the
-    // navigation error and the frame list. Without `method`, no request is reported.
-    stopLoad(tabId, frameId, url, { method = "GET", redirected = false, at = Date.now(), navigationAt = at + 20, requestUrl = url, error = "net::ERR_BLOCKED_BY_CLIENT" } = {}) {
+    // navigation error and the frame list. Without `method`, no request is
+    // reported. The error page can be there some ms (`reportedAfter`) before
+    // the navigation's report arrives.
+    stopLoad(tabId, frameId, url, { method = "GET", redirected = false, at = Date.now(), navigationAt = at + 20, reportedAfter = 0, requestUrl = url, error = "net::ERR_BLOCKED_BY_CLIENT" } = {}) {
       // The extension listens only for the requests of embedded frames.
       if (method && frameId !== 0) chrome.webRequest.onErrorOccurred.emit({ tabId, frameId, url: requestUrl, method, type: "sub_frame", timeStamp: at, error });
       setTimeout(() => {
@@ -143,7 +145,9 @@ export function fakeChrome({ documentAgeMs } = {}) {
         for (const known of [observations, sentinels]) known.delete(`${tabId}:${frameId}`);
         if (frameId === 0) Object.assign(tab, { url: shown, documentId, errorOccurred: true });
         else (tab.children ??= new Map()).set(frameId, { frameId, parentFrameId: 0, url: shown, documentId, errorOccurred: true });
-        chrome.webNavigation.onErrorOccurred.emit({ tabId, frameId, url: shown, documentId, timeStamp: navigationAt, error });
+        const report = () => chrome.webNavigation.onErrorOccurred.emit({ tabId, frameId, url: shown, documentId, timeStamp: navigationAt, error });
+        if (reportedAfter) setTimeout(report, reportedAfter);
+        else report();
       }, 10);
     },
     // Every tab closed or left: Chrome removes an empty group.

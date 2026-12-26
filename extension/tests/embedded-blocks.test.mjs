@@ -218,6 +218,42 @@ test("Chrome's error page in the stopped frame leaves the rest of the tab as it 
   }
 });
 
+test("a page load stopped as the plan ends is named, and its error page doesn't end the call", async t => {
+  // `at` is the moment in the plan's last steps when Chrome reports the stop.
+  for (const at of ["as the guard ends", "while the frames are asked", "right after the page is gone"]) {
+    const f = await extension(t);
+    const seen = await f.read();
+    let armed = false;
+    f.during("DOM.focus", () => { armed = true; });
+    if (at === "as the guard ends") f.during("Fetch.disable", () => { if (armed) f.failed(DENIED); armed = false; });
+    else {
+      const { sendMessage } = f.chrome.tabs;
+      f.chrome.tabs.sendMessage = async (tabId, message, target) => {
+        // The main frame is asked first. The embedded page is replaced before its turn.
+        const { documentId } = f.chrome.tabData.get(2).children.get(EMBEDDED);
+        if (armed && target.documentId !== documentId) {
+          armed = false;
+          f.failed(DENIED, { reportedAfter: at === "right after the page is gone" ? 40 : 0 });
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        return sendMessage(tabId, message, target);
+      };
+    }
+    const reply = await f.focus(guardPolicy({ settle: { ms: 0, quiet_ms: 60 } }), seen);
+    assert.equal(armed, false, at);
+    assert.deepEqual(reply.embedded_blocked, [DENIED], at);
+    assert.equal(reply.observer_continuity, seen.observer_continuity, at);
+  }
+});
+
+test("a form stopped as the plan ends is still a refusal", async t => {
+  const f = await extension(t);
+  let sent = false;
+  f.during("DOM.focus", () => { sent = true; });
+  f.during("Fetch.disable", () => { if (sent) f.failed(DENIED, { method: "POST" }); sent = false; });
+  assert.equal((await f.focus(guardPolicy({ settle: { ms: 0, quiet_ms: 60 } }))).refused?.reason, "navigation_blocked");
+});
+
 test("the person's input in a frame counts although its page is stopped right after", async t => {
   const f = await extension(t);
   f.during("DOM.focus", () => { f.chrome.input(2, { type: "keydown" }, EMBEDDED); f.failed(DENIED); });

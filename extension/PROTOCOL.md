@@ -665,7 +665,8 @@ The extension must be certain of both the frame and the method:
   same tab, frame and address at most a second before. Chrome reports that first,
   also for a request that the guard stopped at `Fetch`. After a redirect, Chrome
   156 gives only the origin of the address in the navigation error, so the origin
-  alone matches too.
+  alone matches too. A plan that is done waits up to half a second for the
+  navigation error of an embedded request that has just failed.
 
 Without that certainty the block is a refusal, as it is for every contract
 before 43.
