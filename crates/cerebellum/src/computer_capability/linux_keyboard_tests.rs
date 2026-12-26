@@ -1849,6 +1849,12 @@ impl KeyboardRig {
                 .find_map(|app| app.grant.filter(|grant| grant.pid == std::process::id()))
                 .expect("the fixture application is bound to this process");
             driver.dispatch_per_pid_paced(
+                cerebellum_computer::dispatch::may_act(
+                    &cerebellum_computer::dispatch::OpenGate,
+                    || true,
+                    &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+                )
+                .unwrap(),
                 SyntheticDispatchRequest { target, action },
                 interval,
                 &cancelled,

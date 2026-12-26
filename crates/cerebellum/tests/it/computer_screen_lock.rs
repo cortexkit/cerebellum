@@ -156,6 +156,7 @@ impl PlatformDriver for LockDriver {
     }
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         self.posted.lock().unwrap().push("semantic");
@@ -165,6 +166,7 @@ impl PlatformDriver for LockDriver {
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -180,6 +182,7 @@ impl PlatformDriver for LockDriver {
     }
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -272,6 +275,7 @@ struct Rig {
     desk: Desk,
     plane: Plane,
     management: Arc<ManagementPlane>,
+    activity: cerebellum_core::activity::ActivityLog,
 }
 
 /// The fixture application frontmost with a plain text field focused, no
@@ -286,11 +290,13 @@ fn rig(lock: Option<bool>) -> Rig {
         posted: Arc::clone(&posted),
         sequence: Arc::clone(&sequence),
     };
+    let activity = cerebellum_core::activity::ActivityLog::in_memory();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
         audit(),
         ResultSchemaEnforcement::Withhold,
         move || driver.clone(),
     )
+    .with_activity(activity.clone())
     .with_permission_liveness(super::support::computer::live_permissions())
     .with_app_state_source(desk.source())
     // Admitted so a keystroke into a background target reaches the fronting
@@ -306,6 +312,7 @@ fn rig(lock: Option<bool>) -> Rig {
         desk,
         plane,
         management: Arc::new(ManagementPlane::new(Arc::new(resolver))),
+        activity,
     }
 }
 
@@ -774,6 +781,28 @@ async fn serve_recorded(rig: &Rig, name: &str, arguments: &Value) -> Value {
     reply
 }
 
+fn activity_for(rig: &Rig, capability: &str) -> Vec<Value> {
+    assert!(rig.activity.flush(std::time::Duration::from_secs(1)));
+    let rows: Vec<_> = rig
+        .activity
+        .lines()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    rows.iter()
+        .filter(|line| {
+            line["what"] == capability
+                || line["do"] == "end"
+                    && rows.iter().any(|begin| {
+                        begin["do"] == "begin"
+                            && begin["what"] == capability
+                            && begin["id"] == line["id"]
+                    })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Read the desk's window into the session and return its text field's id.
 fn seen_field(rig: &Rig) -> String {
     let raw = rig
@@ -831,6 +860,12 @@ async fn a_lock_between_posts_stops_the_sequence_and_says_input_was_sent() {
         let reply = serve_recorded(&rig, name, &arguments).await;
 
         assert_screen_locked(name, &reply);
+        let activity = activity_for(&rig, name);
+        assert_eq!(activity.len(), 2, "{activity:?}");
+        assert_eq!(activity[0]["do"], "begin", "{activity:?}");
+        assert_eq!(activity[1]["do"], "end", "{activity:?}");
+        assert_eq!(activity[0]["id"], activity[1]["id"]);
+        assert_eq!(activity[1]["how"], "screen_locked", "{activity:?}");
         {
             let sequence = rig.sequence.lock().unwrap();
             assert_eq!(sequence.posts, lock_after, "{name} posted after the lock");
@@ -853,8 +888,7 @@ async fn a_lock_between_posts_stops_the_sequence_and_says_input_was_sent() {
 }
 
 /// The screen locks after the call was admitted and before its first input,
-/// while the module still reads focus or waits for its journal row. Nothing
-/// is sent, and the reply says so.
+/// while the module is checking where input would go. The reply says nothing was sent.
 #[tokio::test]
 async fn a_lock_before_the_first_input_sends_nothing_and_says_so() {
     for name in [
@@ -877,6 +911,10 @@ async fn a_lock_before_the_first_input_sends_nothing_and_says_so() {
         let reply = serve_recorded(&rig, name, &arguments).await;
 
         assert_screen_locked(name, &reply);
+        let activity = activity_for(&rig, name);
+        assert_eq!(activity.len(), 1, "{activity:?}");
+        assert_eq!(activity[0]["do"], "note", "{activity:?}");
+        assert_eq!(activity[0]["how"], "screen_locked", "{activity:?}");
         assert!(
             reply["remedy"]
                 .as_str()
@@ -966,19 +1004,21 @@ async fn a_state_read_taken_across_a_lock_is_thrown_away() {
         .is_none());
 }
 
-/// A list of applications read across the lock is recorded and withheld.
+/// A list of applications read across the lock is withheld.
 #[tokio::test]
 async fn a_list_of_applications_read_across_a_lock_is_withheld() {
     let rig = rig(Some(false));
     rig.desk.state().running = Some(Vec::new());
-    let journal_before = rig.plane.journal_entry_count().await;
     rig.lock.lock_after(1);
 
     let reply = serve_recorded(&rig, "computer.list_apps", &json!({})).await;
 
     assert_screen_locked("computer.list_apps", &reply);
     assert!(reply.get("apps").is_none(), "{reply}");
-    assert!(rig.plane.journal_entry_count().await > journal_before);
+    let activity = activity_for(&rig, "computer.list_apps");
+    assert_eq!(activity.len(), 1, "{activity:?}");
+    assert_eq!(activity[0]["do"], "note", "{activity:?}");
+    assert_eq!(activity[0]["how"], "screen_locked", "{activity:?}");
 }
 
 /// A batch of presses stops at the step the lock came before, and its reply

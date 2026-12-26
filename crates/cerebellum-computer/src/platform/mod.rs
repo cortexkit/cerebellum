@@ -1832,25 +1832,16 @@ pub trait PlatformDriver {
     ) -> Result<ElementResolutionResult, DriverError>;
     fn dispatch_semantic(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError>;
-    /// Consume only aggregate transport facts; no key identity enters the journal.
-    fn take_input_route_evidence(&mut self) -> input_route::InputRouteEvidence {
-        input_route::InputRouteEvidence::default()
-    }
-    /// Selected transport for the audit intent, not a claim of delivery.
-    fn per_process_transport(
-        &self,
-        _action: &SyntheticAction,
-    ) -> Option<process_event::PerProcessTransport> {
-        None
-    }
     #[cfg(target_os = "linux")]
     fn uses_x11_seat_keyboard(&self) -> bool {
         false
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError>;
@@ -1858,14 +1849,16 @@ pub trait PlatformDriver {
     /// per-event text transport retain their existing dispatch behaviour.
     fn dispatch_per_pid_paced(
         &mut self,
+        leave: crate::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         _character_interval: std::time::Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
-        self.dispatch_per_pid(request, cancelled)
+        self.dispatch_per_pid(leave, request, cancelled)
     }
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError>;
@@ -1903,6 +1896,7 @@ pub trait PlatformDriver {
     /// [`Self::accept_fronted_dispatch_hooks`], or refuse before any OS call.
     fn dispatch_fronted(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: FrontedDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::dispatch::BracketReport, DriverError> {
@@ -2924,6 +2918,7 @@ impl PlatformDriver for UnsupportedPlatformDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         Err(DriverError::Unsupported("semantic dispatch"))
@@ -2931,6 +2926,7 @@ impl PlatformDriver for UnsupportedPlatformDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -2939,6 +2935,7 @@ impl PlatformDriver for UnsupportedPlatformDriver {
 
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -3030,6 +3027,7 @@ impl PlatformDriver for PlatformNeutralTestDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         panic!("test driver must not execute platform operations")
@@ -3037,6 +3035,7 @@ impl PlatformDriver for PlatformNeutralTestDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -3045,6 +3044,7 @@ impl PlatformDriver for PlatformNeutralTestDriver {
 
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {

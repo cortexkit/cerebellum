@@ -70,6 +70,7 @@ impl PlatformDriver for CountingDriver {
     }
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         Err(DriverError::Unsupported(
@@ -78,6 +79,7 @@ impl PlatformDriver for CountingDriver {
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -92,6 +94,7 @@ impl PlatformDriver for CountingDriver {
     }
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: cerebellum_computer::platform::GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {

@@ -28,10 +28,9 @@ use cerebellum_computer::platform::{
     SyntheticKey, SyntheticKeyModifiers, BLOCKED_CHORDS,
 };
 use cerebellum_computer::platform::{FrontedDispatchHooks, FrontingRestoreHost, RestoreHostSource};
+use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{
-    InMemoryJournalStorage, JournalStorage, LifecycleState, ValidatedSeverityTaxonomy,
-};
+use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
     audit, focused_text_desk, grant, granted_management, identity, management, no_relay,
@@ -61,7 +60,6 @@ struct Shared {
     per_pid: Result<DispatchResult, DriverError>,
     global: Result<DispatchResult, DriverError>,
     fronted: FrontedScript,
-    route_evidence: cerebellum_computer::platform::input_route::InputRouteEvidence,
     image_frontmost: Arc<std::sync::atomic::AtomicU32>,
     image_front_requests: Vec<u32>,
     menu_open: bool,
@@ -91,7 +89,6 @@ impl Shared {
                 delivery_generation_verifications: 0,
             }),
             fronted: FrontedScript::default(),
-            route_evidence: Default::default(),
             image_frontmost: Arc::new(std::sync::atomic::AtomicU32::new(OTHER_APPLICATION_PID)),
             image_front_requests: Vec::new(),
             menu_open: false,
@@ -113,11 +110,6 @@ impl PlatformDriver for SyntheticDriver {
     fn accept_fronted_dispatch_hooks(&mut self, hooks: Box<dyn FrontedDispatchHooks>) -> bool {
         self.1 = Some(hooks);
         true
-    }
-    fn take_input_route_evidence(
-        &mut self,
-    ) -> cerebellum_computer::platform::input_route::InputRouteEvidence {
-        std::mem::take(&mut self.0.lock().unwrap().route_evidence)
     }
     fn capability_declarations(
         &self,
@@ -142,6 +134,7 @@ impl PlatformDriver for SyntheticDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         Err(DriverError::Unsupported(
@@ -151,6 +144,7 @@ impl PlatformDriver for SyntheticDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -205,6 +199,7 @@ impl PlatformDriver for SyntheticDriver {
 
     fn dispatch_per_pid_paced(
         &mut self,
+        leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         character_interval: std::time::Duration,
         cancelled: &dyn Fn() -> bool,
@@ -214,11 +209,12 @@ impl PlatformDriver for SyntheticDriver {
             .unwrap()
             .typing_intervals
             .push(character_interval);
-        self.dispatch_per_pid(request, cancelled)
+        self.dispatch_per_pid(leave, request, cancelled)
     }
 
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: cerebellum_computer::platform::GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -231,6 +227,7 @@ impl PlatformDriver for SyntheticDriver {
     /// handling of every way a bracket ends is exercised end to end.
     fn dispatch_fronted(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: cerebellum_computer::platform::FrontedDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<cerebellum_computer::dispatch::BracketReport, DriverError> {
@@ -736,10 +733,10 @@ fn keys_request(keys: &[&str]) -> Value {
 #[tokio::test]
 async fn computer_type_reports_pid_structural_and_unconfirmed_delivery() {
     let shared = Shared::handle();
-    let plane = plane_with(&shared);
+    let activity = ActivityLog::in_memory();
+    let plane = plane_with(&shared).with_activity(activity.clone());
     let clock = FakeClock::new();
     let management = granted_management().await;
-    let before = plane.journal_entry_count().await;
 
     let reply = serve(&plane, "computer.type", type_request(), &management, &clock).await;
 
@@ -762,10 +759,7 @@ async fn computer_type_reports_pid_structural_and_unconfirmed_delivery() {
     };
     assert_eq!(request.target, grant());
     assert_eq!(request.action, SyntheticAction::type_text("hi"));
-    assert!(
-        plane.journal_entry_count().await > before,
-        "a completed type left no audit record"
-    );
+    assert_type_activity(&activity, "delivery_unconfirmed");
     assert!(
         plane.result_schema_findings().is_empty(),
         "{:?}",
@@ -1084,12 +1078,12 @@ async fn withholding_mode_preserves_keys_invalid_request_diagnostics() {
 }
 
 /// Without the application's app grant, no keystroke reaches it. Asserted for
-/// each keystroke row, and by the ABSENCE of a dispatched event and of a
-/// journal entry: a handler that skipped the grant check would post.
+/// both keystroke cases: each leaves one refusal note and no dispatched event.
 #[tokio::test]
 async fn a_keystroke_row_without_its_app_grant_posts_nothing() {
     let shared = Shared::handle();
-    let plane = plane_with(&shared);
+    let activity = ActivityLog::in_memory();
+    let plane = plane_with(&shared).with_activity(activity.clone());
     let clock = FakeClock::new();
     let management = management();
 
@@ -1098,17 +1092,15 @@ async fn a_keystroke_row_without_its_app_grant_posts_nothing() {
         ("computer.keys", keys_request(&["s"])),
     ];
     for (name, request) in cases {
-        let before = plane.journal_entry_count().await;
         let reply = serve(&plane, name, request, &management, &clock).await;
         assert_eq!(
             reply["outcome"], "consent_unavailable",
             "{name} ran without its app grant: {reply}"
         );
-        assert_eq!(
-            plane.journal_entry_count().await,
-            before,
-            "{name} journaled an action it was not authorised for"
-        );
+        let notes = activity_for(&activity, name);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0]["do"], "note", "{notes:?}");
+        assert_eq!(notes[0]["how"], "consent_unavailable", "{notes:?}");
     }
     assert!(
         dispatched_calls(&shared).is_empty(),
@@ -1121,9 +1113,7 @@ async fn a_keystroke_row_without_its_app_grant_posts_nothing() {
     );
 }
 
-/// A Command chord is admitted by the application's app grant like any other
-/// key press: the grant covers everything done inside the application, and
-/// the chord is still recorded as a durable action in the dispatch evidence.
+/// A shortcut using the Command key is admitted by the same app grant as a plain key press.
 #[tokio::test]
 async fn a_command_chord_is_admitted_by_the_app_grant() {
     let shared = Shared::handle();
@@ -1215,13 +1205,9 @@ async fn an_unknown_held_state_reaches_the_caller_unflattened() {
     );
 }
 
-/// Intent is journaled before dispatch and finalised before the caller is
-/// answered, so a failing dispatch still leaves a COMPLETED audit record --
-/// never an open one that a crash would leave indeterminate. Asserted on the
-/// obligation's lifecycle, because a count of entries cannot tell a finalised
-/// record from one left open mid-flight.
+/// A delivery error still ends the activity with the outcome the caller sees.
 #[tokio::test]
-async fn a_failing_dispatch_still_finalises_its_audit_entry() {
+async fn a_failing_dispatch_still_ends_its_activity() {
     let shared = Shared::handle();
     shared.lock().unwrap().per_pid =
         Err(DriverError::SyntheticDispatchFailed(SequencePostFailure {
@@ -1231,62 +1217,61 @@ async fn a_failing_dispatch_still_finalises_its_audit_entry() {
             )),
             held_state: HeldStateDisposition::Unknown,
         }));
-    let plane = plane_with(&shared);
+    let activity = ActivityLog::in_memory();
+    let plane = plane_with(&shared).with_activity(activity.clone());
     let clock = FakeClock::new();
     let management = granted_management().await;
 
-    let before = plane.journal_entry_count().await;
     let reply = serve(&plane, "computer.type", type_request(), &management, &clock).await;
     assert_eq!(reply["outcome"], "held_state_unknown");
-    let after = plane.journal_entry_count().await;
-    assert!(
-        after > before,
-        "a dispatch that failed left no audit record at all"
-    );
-
-    for sequence in before..after {
-        assert_eq!(
-            plane.obligation_lifecycle(sequence).await,
-            Some(LifecycleState::Finalized),
-            "obligation {sequence} was left open when the caller was answered"
-        );
-    }
+    assert_type_activity(&activity, "held_state_unknown");
 }
 
-/// Typed text must not reach the durable journal.
-///
-/// `computer.type` carries whatever a caller sends, which on a login form is a
-/// password. The journal is durable and outlives the session, so text landing
-/// there stays on disk. It is declared device-local in engram-catalog.json and
-/// is not backed up today, but a later reclassification must not be what keeps
-/// a password out of a backup.
-///
-/// Today the actuation descriptor carries capability, containment and
-/// observation and nothing else, so this holds by construction rather than by a
-/// filter. That is exactly why it needs a fence: the property is invisible in
-/// the code that provides it, and adding the action to the record "for
-/// diagnostics" would read as an improvement.
-///
-/// The scan decodes base64 as well as reading the raw JSON, because journal byte
-/// fields ARE base64 since the v2 encoding change. A plain substring search over
-/// the serialized state would silently stop catching leaks the moment a secret
-/// travelled inside a byte field -- passing for the wrong reason, which is worse
-/// than failing.
-#[tokio::test]
-async fn typed_text_never_reaches_the_journal() {
-    const SECRET: &str = "hunter2-Sw0rdf1sh-correct-horse";
+fn activity_for(activity: &ActivityLog, capability: &str) -> Vec<Value> {
+    assert!(activity.flush(std::time::Duration::from_secs(1)));
+    let rows: Vec<_> = activity
+        .lines()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    rows.iter()
+        .filter(|line| {
+            line["what"] == capability
+                || line["do"] == "end"
+                    && rows.iter().any(|begin| {
+                        begin["do"] == "begin"
+                            && begin["what"] == capability
+                            && begin["id"] == line["id"]
+                    })
+        })
+        .cloned()
+        .collect()
+}
 
+fn assert_type_activity(activity: &ActivityLog, outcome: &str) {
+    let lines = activity_for(activity, "computer.type");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["do"], "begin", "{lines:?}");
+    assert_eq!(lines[1]["do"], "end", "{lines:?}");
+    assert_eq!(lines[0]["id"], lines[1]["id"], "{lines:?}");
+    assert_eq!(lines[0]["where"], TARGET_BUNDLE_ID, "{lines:?}");
+    assert_eq!(lines[1]["how"], outcome, "{lines:?}");
+}
+
+#[tokio::test]
+async fn typed_text_never_reaches_the_activity_log() {
+    const SECRET: &str = "fixture-typed-private-text";
+    let activity = ActivityLog::in_memory();
+    activity.note(
+        Who::new(&identity(), None),
+        Code::new("computer.wait"),
+        Place::app(SECRET),
+        Code::new("completed"),
+    );
     let shared = Shared::handle();
-    let storage = InMemoryJournalStorage::new();
-    let plane = ComputerPlane::with_synthetic_driver(
-        support::computer::audit_with_storage(storage.clone()),
-        SyntheticDriver::factory(Arc::clone(&shared)),
-    )
-    .with_permission_liveness(super::support::computer::live_permissions())
-    .with_app_state_source(focused_text_desk().source());
+    let plane = plane_with(&shared).with_activity(activity.clone());
     let clock = FakeClock::new();
     let management = granted_management().await;
-
     let reply = serve(
         &plane,
         "computer.type",
@@ -1296,97 +1281,24 @@ async fn typed_text_never_reaches_the_journal() {
     )
     .await;
     assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    let calls = dispatched_calls(&shared);
+    let [DispatchedCall::PerPid(request)] = &calls[..] else {
+        panic!("expected one per-process dispatch: {calls:?}")
+    };
+    assert_eq!(request.action, SyntheticAction::type_text(SECRET));
+    assert_type_activity(&activity, "delivery_unconfirmed");
+    let planted = activity_for(&activity, "computer.wait");
+    assert_eq!(planted.len(), 1);
     assert!(
-        plane.journal_entry_count().await > 0,
-        "the action must be journaled, or this test proves nothing"
+        planted[0].to_string().contains(SECRET),
+        "the search must find the marker on a line carrying it"
     );
-
-    // Prove the scanner can find a secret before trusting it to report none.
-    // A base64 decoder that silently returns nothing would make every assertion
-    // below pass for the wrong reason -- and it is the failure mode with no
-    // symptom, since a leak and a broken detector look identical from here.
-    let planted = format!("{{\"bytes\":\"{}\"}}", base64_of(SECRET.as_bytes()));
-    assert!(
-        base64_decoded_strings(&planted)
-            .iter()
-            .any(|text| text.contains(SECRET)),
-        "the scanner cannot find a secret it was handed, so it cannot report their absence"
-    );
-
-    let state = storage.load().expect("journal state loads");
-    let serialized = serde_json::to_string(&state).expect("journal state serializes");
-    assert!(
-        !serialized.contains(SECRET),
-        "the typed text is in the journal verbatim"
-    );
-
-    // Every string in the record, decoded as base64 where it decodes. A byte
-    // field holding the secret would not match the raw scan above.
-    let decoded_hits = base64_decoded_strings(&serialized)
-        .into_iter()
-        .filter(|text| text.contains(SECRET))
-        .count();
-    assert_eq!(
-        decoded_hits, 0,
-        "the typed text is in the journal inside an encoded field"
-    );
-}
-
-/// Decode every base64-looking token in the text, keeping what decodes to UTF-8.
-fn base64_decoded_strings(text: &str) -> Vec<String> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    for token in
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='))
-    {
-        if token.len() < 8 {
-            continue;
-        }
-        let mut buffer = Vec::new();
-        let mut accumulator = 0u32;
-        let mut bits = 0u32;
-        let mut usable = true;
-        for byte in token.bytes().take_while(|b| *b != b'=') {
-            let Some(index) = ALPHABET.iter().position(|c| *c == byte) else {
-                usable = false;
-                break;
-            };
-            accumulator = (accumulator << 6) | index as u32;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                buffer.push((accumulator >> bits) as u8);
-            }
-        }
-        if usable {
-            if let Ok(text) = String::from_utf8(buffer) {
-                out.push(text);
-            }
-        }
+    for line in activity_for(&activity, "computer.type") {
+        assert!(
+            !line.to_string().contains(SECRET),
+            "text reached the activity log: {line}"
+        );
     }
-    out
-}
-
-/// Encode bytes as base64, for planting a known positive in the scan self-check.
-fn base64_of(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let triple = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[((triple >> (18 - i * 6)) & 0x3f) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 #[tokio::test]
@@ -1394,7 +1306,8 @@ async fn a_single_thread_runtime_can_interrupt_a_posting_computer_action() {
     let shared = Shared::handle();
     let posted = Arc::new(tokio::sync::Notify::new());
     shared.lock().unwrap().interrupt_after_two = Some(posted.clone());
-    let plane = plane_with(&shared);
+    let activity = ActivityLog::in_memory();
+    let plane = plane_with(&shared).with_activity(activity.clone());
     let clock = FakeClock::new();
     let management = granted_management().await;
     let cancel = cerebellum::CancelHandle::pending();
@@ -1423,10 +1336,7 @@ async fn a_single_thread_runtime_can_interrupt_a_posting_computer_action() {
     let reply = reply.unwrap();
     assert_eq!(reply["outcome"], "cancelled");
     assert_eq!(reply["posts_returned"], 2);
-    assert_eq!(
-        plane.obligation_lifecycle(1).await,
-        Some(LifecycleState::Finalized)
-    );
+    assert_type_activity(&activity, "cancelled");
 }
 
 // ---------------------------------------------------------------------------
@@ -2620,26 +2530,13 @@ async fn keys_are_never_reported_delivered() {
 }
 
 #[tokio::test]
-async fn route_summaries_reach_the_journal_not_the_wire_on_success_and_auth_failure() {
-    use cerebellum_computer::platform::input_route::*;
+async fn private_input_auth_failure_keeps_its_reply_and_activity_outcome() {
+    use cerebellum_computer::platform::input_route::PRIVATE_INPUT_AUTH_FAILED;
     use cerebellum_computer::platform::process_event::*;
     for fail in [false, true] {
         let shared = Shared::handle();
-        let evidence = InputRouteEvidence {
-            routes: RouteCounts {
-                skylight: 1,
-                public: 1,
-            },
-            release_routes: RouteCounts {
-                skylight: u64::from(fail),
-                public: 0,
-            },
-            auth: AuthEvidence::Attached,
-            fallback_reason: Some("skylight_symbol_missing".into()),
-        };
         {
             let mut state = shared.lock().unwrap();
-            state.route_evidence = evidence.clone();
             if fail {
                 state.per_pid = Err(DriverError::SyntheticDispatchFailed(SequencePostFailure {
                     posts_returned: 2,
@@ -2650,13 +2547,8 @@ async fn route_summaries_reach_the_journal_not_the_wire_on_success_and_auth_fail
                 }));
             }
         }
-        let storage = InMemoryJournalStorage::new();
-        let plane = ComputerPlane::with_synthetic_driver(
-            support::computer::audit_with_storage(storage.clone()),
-            SyntheticDriver::factory(Arc::clone(&shared)),
-        )
-        .with_permission_liveness(super::support::computer::live_permissions())
-        .with_app_state_source(focused_text_desk().source());
+        let activity = ActivityLog::in_memory();
+        let plane = plane_with(&shared).with_activity(activity.clone());
         let management = granted_management().await;
         let reply = serve(
             &plane,
@@ -2669,23 +2561,17 @@ async fn route_summaries_reach_the_journal_not_the_wire_on_success_and_auth_fail
         if fail {
             assert_eq!(reply["reason"], "private_input_auth_failed", "{reply}");
             assert_eq!(reply["outcome"], "private_input_auth_failed", "{reply}");
+            assert_type_activity(&activity, "private_input_auth_failed");
+        } else {
+            assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+            assert_type_activity(&activity, "delivery_unconfirmed");
         }
         for name in ["routes", "release_routes", "auth", "fallback_reason"] {
             assert!(
                 reply.get(name).is_none(),
-                "audit material leaked onto the wire: {reply}"
+                "the reply exposed input transport internals: {reply}"
             );
         }
-        let saved = serde_json::to_string(&storage.load().unwrap()).unwrap();
-        let entry = base64_decoded_strings(&saved)
-            .into_iter()
-            .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
-            .find(|entry| entry.get("completed_result").is_some())
-            .expect("finalized journal entry");
-        let bytes: Vec<u8> = serde_json::from_value(entry["completed_result"].clone()).unwrap();
-        let outcome: cerebellum_computer::audit::RecordedActuationOutcome =
-            serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(outcome.routes, evidence);
     }
 }
 
