@@ -36,6 +36,53 @@ fn byte_offset(text: &str, character: i32) -> Option<usize> {
         .nth(offset)
 }
 
+/// What a write at the caret would replace: the selection in character
+/// offsets and, unless it is only the caret, the whole text it is part of.
+#[derive(Debug, PartialEq, Eq)]
+struct Selected {
+    range: (i32, i32),
+    text: Option<String>,
+}
+
+impl Selected {
+    async fn read(bus: &Bus, object: &Object) -> Result<Self, Error> {
+        let range = bus.selection(object).await?;
+        let text = if range.0 == range.1 {
+            None
+        } else {
+            Some(bus.text(object).await?)
+        };
+        Ok(Self { range, text })
+    }
+
+    /// The whole text with `replacement` in the place of the selection.
+    fn replaced_with(self, replacement: &str) -> Option<String> {
+        let mut text = self.text?;
+        let (start, end) = byte_offset(&text, self.range.0)
+            .zip(byte_offset(&text, self.range.1))
+            .filter(|(start, end)| start <= end)?;
+        text.replace_range(start..end, replacement);
+        Some(text)
+    }
+}
+
+/// The length `InsertText` expects for all of `text`. AT-SPI and GTK count
+/// bytes. Qt resizes its UTF-16 string to this number, so a byte count would
+/// add characters after any text that isn't ASCII.
+fn insert_length(text: &str, qt: bool) -> Option<i32> {
+    let length = if qt {
+        text.encode_utf16().count()
+    } else {
+        text.len()
+    };
+    i32::try_from(length).ok()
+}
+
+enum TextEdit {
+    Insert { position: i32, length: i32 },
+    SetWhole(String),
+}
+
 fn press_index(actions: &[String]) -> Option<i32> {
     let mut choices = actions
         .iter()
@@ -824,28 +871,55 @@ impl AppStateSource for Source {
         let (token, open) = self
             .resolve_token(element, deadline)
             .map_err(action_error)?;
-        let text = if attribute == TextAttribute::SelectedText {
-            // Replace the selected characters in one setter. Separate delete
-            // and insert calls could leave the field truncated on refusal.
-            atspi::bounded(deadline, async {
-                let (start, end) = open.live.bus.selection(&token.object).await?;
-                let mut previous = open.live.bus.text(&token.object).await?;
-                let (start, end) = byte_offset(&previous, start)
-                    .zip(byte_offset(&previous, end))
-                    .filter(|(a, b)| a <= b)
-                    .ok_or(Error::Unreadable)?;
-                previous.replace_range(start..end, text);
-                Ok(previous)
+        let (bus, object) = (&open.live.bus, &token.object);
+        let planned = if attribute == TextAttribute::SelectedText {
+            let planned = atspi::bounded(deadline, async {
+                let selected = Selected::read(bus, object).await?;
+                let qt = selected.text.is_none()
+                    && !text.is_ascii()
+                    && bus.toolkit_name(&open.root).await? == "Qt";
+                let length = insert_length(text, qt).ok_or(Error::Unreadable)?;
+                Ok((selected, length))
             })
-            .map_err(|error| action_error(reason(error)))?
+            .map_err(|error| action_error(reason(error)))?;
+            Some(planned)
         } else {
-            text.to_owned()
+            None
         };
         self.action_floor(element, true).map_err(action_error)?;
         self.verify(&token.grant).map_err(action_error)?;
+        let edit = if let Some((planned, length)) = planned {
+            // The checks above take many calls, and the person or the app can
+            // change the field during them. Look again right before writing.
+            let now = atspi::bounded(Instant::now() + QUERY_LIMIT, Selected::read(bus, object))
+                .map_err(|error| action_error(reason(error)))?;
+            if planned.text.is_none() && now.text.is_none() {
+                // Nothing is selected, so only the new text goes to the app.
+                // Whatever was typed meanwhile stays, wherever the caret is.
+                let position = now.range.0;
+                if position < 0 {
+                    return Err(action_error(UNREADABLE));
+                }
+                TextEdit::Insert { position, length }
+            } else if now != planned {
+                // Writing the whole text would undo the change.
+                return Err(action_error(STALE));
+            } else {
+                // Replace the selected characters in one setter. Separate delete
+                // and insert calls could leave the field truncated on refusal.
+                TextEdit::SetWhole(now.replaced_with(text).ok_or(action_error(UNREADABLE))?)
+            }
+        } else {
+            TextEdit::SetWhole(text.to_owned())
+        };
         #[cfg(feature = "test-support")]
         let started = Instant::now();
-        let result = post(open.live.bus.set_text(&token.object, &text));
+        let result = match &edit {
+            TextEdit::Insert { position, length } => {
+                post(bus.insert_text(object, *position, text, *length))
+            }
+            TextEdit::SetWhole(contents) => post(bus.set_text(object, contents)),
+        };
         #[cfg(feature = "test-support")]
         self.0.record_write_setter_ack_for_test(started.elapsed());
         result
@@ -905,5 +979,35 @@ fn focus_bounds() -> ReadBounds {
     ReadBounds {
         timeout: QUERY_LIMIT,
         ..ReadBounds::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_length_counts_what_each_toolkit_reads() {
+        for (text, bytes, utf16) in [("abc", 3, 3), ("\u{e9}", 2, 1), ("a\u{1f980}", 5, 3)] {
+            assert_eq!(insert_length(text, false), Some(bytes), "{text}");
+            assert_eq!(insert_length(text, true), Some(utf16), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_covers_exactly_the_selected_characters() {
+        let selected = |range, text: &str| Selected {
+            range,
+            text: Some(text.into()),
+        };
+        assert_eq!(
+            selected((1, 2), "a\u{1f980}b")
+                .replaced_with("X")
+                .as_deref(),
+            Some("aXb")
+        );
+        for range in [(2, 1), (-1, 1), (0, 4)] {
+            assert_eq!(selected(range, "abc").replaced_with("X"), None, "{range:?}");
+        }
     }
 }

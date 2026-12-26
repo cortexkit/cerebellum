@@ -1239,6 +1239,78 @@ async fn linux_semantic_action_that_was_sent_and_then_failed_may_have_happened()
     }
 }
 
+/// Write `text` over the selection of a field that holds "AB". The person
+/// types "C" while the write checks the field, if `typed` says so.
+async fn insert_into_ab(selection: Option<(i32, i32)>, typed: bool, text: &str) -> (Value, String) {
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let effects = &editor.effects;
+    *effects.text.lock().unwrap() = "AB".into();
+    *effects.selection.lock().unwrap() = selection;
+    let (planes, _) = rig(SessionKind::Wayland, bus.selected.clone(), false);
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    if typed {
+        // The call reads the selection once to know what to expect, and once
+        // more to plan the write. The checks that follow see the field first.
+        *effects.typed_after_selection_reads.lock().unwrap() = Some((
+            effects.selection_reads.load(Ordering::SeqCst) + 2,
+            "C".into(),
+        ));
+    }
+    let written = wire(
+        &planes,
+        "write_text",
+        json!({"element_id":element(&read, "Message"),"text":text,"write_mode":"insert_at_caret"}),
+    )
+    .await;
+    assert!(effects
+        .typed_after_selection_reads
+        .lock()
+        .unwrap()
+        .is_none());
+    let refused = written["outcome"] == "stale_element";
+    assert_eq!(
+        effects.posts.load(Ordering::SeqCst),
+        usize::from(!refused),
+        "{written}"
+    );
+    let text = effects.text.lock().unwrap().clone();
+    (written, text)
+}
+
+#[tokio::test]
+async fn linux_semantic_insert_replaces_only_the_selection() {
+    for (selection, text, expected) in [
+        (None, "X", "ABX"),
+        (None, "\u{e9}", "AB\u{e9}"),
+        (Some((0, 1)), "X", "XB"),
+    ] {
+        let (written, text) = insert_into_ab(selection, false, text).await;
+        assert_eq!(written["outcome"], "completed", "{written}");
+        assert_eq!(text, expected, "{written}");
+    }
+}
+
+/// A key the person types while the write is being checked is never lost, and
+/// a field that somebody else changed is never reported as written as planned.
+#[tokio::test]
+async fn linux_semantic_insert_keeps_what_the_person_types_meanwhile() {
+    let (written, text) = insert_into_ab(None, true, "X").await;
+    assert_eq!(text, "ABCX", "{written}");
+    assert_eq!(written["outcome"], "delivery_unconfirmed", "{written}");
+    assert_eq!(written["reason"], "readback_mismatch", "{written}");
+
+    let (written, text) = insert_into_ab(Some((0, 1)), true, "X").await;
+    assert_eq!(text, "ABC", "{written}");
+    assert_eq!(written["outcome"], "stale_element", "{written}");
+}
+
 #[tokio::test]
 async fn linux_semantic_write_is_indeterminate_when_readback_is_held() {
     let bus = TestAtspiBus::start().await;

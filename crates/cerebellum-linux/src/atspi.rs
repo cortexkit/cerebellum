@@ -741,6 +741,20 @@ impl Bus {
         }
     }
 
+    /// Insert `text` at a character offset and leave the rest of the field to
+    /// the application. The toolkits disagree about what `length` counts, so
+    /// the caller has to know which one this is.
+    pub async fn insert_text(
+        &self,
+        object: &Object,
+        position: i32,
+        text: &str,
+        length: i32,
+    ) -> Result<bool, Error> {
+        self.object(object, EDITABLE, "InsertText", &(position, text, length))
+            .await
+    }
+
     pub async fn set_text(&self, object: &Object, text: &str) -> Result<bool, Error> {
         self.object(object, EDITABLE, "SetTextContents", &(text,))
             .await

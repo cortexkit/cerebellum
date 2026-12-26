@@ -448,6 +448,13 @@ pub struct Effects {
     pub root_name_reads: AtomicUsize,
     pub ready: AtomicBool,
     pub text: Mutex<String>,
+    /// The selected characters of every text field. Without them, only a caret
+    /// stands at the end.
+    pub selection: Mutex<Option<(i32, i32)>>,
+    pub selection_reads: AtomicUsize,
+    /// Append this text as the person would, at the first check of the entry
+    /// after so many reads of its selection.
+    pub typed_after_selection_reads: Mutex<Option<(usize, String)>>,
     pub text_read_gate_after_post: std::sync::OnceLock<tokio::sync::Semaphore>,
     pub text_read_held: tokio::sync::Notify,
     pub entry_payment: AtomicBool,
@@ -515,6 +522,14 @@ impl Effects {
         let pending = self.keyboard_pending_work.lock().unwrap().take();
         if let Some(work) = pending {
             tokio::task::spawn_blocking(work).await.unwrap();
+        }
+    }
+
+    fn type_when_due(&self) {
+        let mut typed = self.typed_after_selection_reads.lock().unwrap();
+        let reads = self.selection_reads.load(Ordering::SeqCst);
+        if let Some((_, text)) = typed.take_if(|(due, _)| *due <= reads) {
+            self.text.lock().unwrap().push_str(&text);
         }
     }
 
@@ -831,6 +846,9 @@ impl Accessible {
     }
 
     async fn get_role(&self) -> u32 {
+        if self.node.path == ENTRY {
+            self.effects.type_when_due();
+        }
         let stall = self.node.path == ENTRY
             && self
                 .effects
@@ -1113,6 +1131,20 @@ impl Editable {
         *self.0.text.lock().unwrap() = contents.into();
         !self.0.answers_failure.load(Ordering::SeqCst)
     }
+
+    /// As in GTK, the position counts characters and the length counts bytes.
+    fn insert_text(&self, position: i32, text: &str, length: i32) -> bool {
+        self.0.posts.fetch_add(1, Ordering::SeqCst);
+        let inserted = &text[..usize::try_from(length).unwrap()];
+        let mut contents = self.0.text.lock().unwrap();
+        let at = contents
+            .char_indices()
+            .map(|(index, _)| index)
+            .nth(usize::try_from(position).unwrap())
+            .unwrap_or(contents.len());
+        contents.insert_str(at, inserted);
+        !self.0.answers_failure.load(Ordering::SeqCst)
+    }
 }
 
 struct Text(Arc<Effects>);
@@ -1128,7 +1160,16 @@ impl Text {
         self.character_count()
     }
     fn get_n_selections(&self) -> i32 {
-        0
+        self.0.selection_reads.fetch_add(1, Ordering::SeqCst);
+        i32::from(self.0.selection.lock().unwrap().is_some())
+    }
+    fn get_selection(&self, number: i32) -> fdo::Result<(i32, i32)> {
+        self.0
+            .selection
+            .lock()
+            .unwrap()
+            .filter(|_| number == 0)
+            .ok_or_else(|| fdo::Error::InvalidArgs("no selection with this number".into()))
     }
     async fn get_text(&self, start: i32, end: i32) -> String {
         if self.0.posts.load(Ordering::SeqCst) != 0 {
