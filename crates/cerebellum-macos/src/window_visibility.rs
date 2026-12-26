@@ -27,6 +27,21 @@ impl Rect {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn frame(self) -> [f64; 4] {
+        [self.x, self.y, self.width, self.height]
+    }
+
+    /// Whether all of a rectangle with an area lies inside this one.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn contains(self, inner: Self) -> bool {
+        inner.valid()
+            && inner.x >= self.x
+            && inner.y >= self.y
+            && inner.x + inner.width <= self.x + self.width
+            && inner.y + inner.height <= self.y + self.height
+    }
+
     fn valid(self) -> bool {
         [
             self.x,
@@ -371,7 +386,35 @@ pub(crate) fn visibility_from_windows(
     windows: &[Window],
     displays: &[Rect],
 ) -> (WindowVisibility, VisibilityRule) {
-    classify_visibility(pid, id, windows, displays, HigherLayerCoverage::Union, None)
+    classify_visibility(
+        pid,
+        id,
+        windows,
+        displays,
+        HigherLayerCoverage::Union,
+        &[],
+        None,
+    )
+}
+
+/// The same rule for a picture, with the windows at the indexes in `clear`
+/// left out: a sample of their pixels showed the target through each of them.
+pub(crate) fn visibility_through(
+    pid: u32,
+    id: u32,
+    windows: &[Window],
+    displays: &[Rect],
+    clear: &[usize],
+) -> (WindowVisibility, VisibilityRule) {
+    classify_visibility(
+        pid,
+        id,
+        windows,
+        displays,
+        HigherLayerCoverage::Union,
+        clear,
+        None,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -380,7 +423,7 @@ pub(crate) enum HigherLayerCoverage {
     AnyOverlap,
 }
 
-#[cfg(any(target_os = "macos", all(test, feature = "desk-probe")))]
+#[cfg(feature = "desk-probe")]
 pub(crate) fn visibility_with_cover(
     pid: u32,
     id: u32,
@@ -394,6 +437,7 @@ pub(crate) fn visibility_with_cover(
         windows,
         displays,
         HigherLayerCoverage::Union,
+        &[],
         Some(cover),
     )
 }
@@ -411,6 +455,7 @@ pub(crate) fn visibility_without_overlap(
         windows,
         displays,
         HigherLayerCoverage::AnyOverlap,
+        &[],
         Some(cover),
     )
 }
@@ -421,6 +466,7 @@ fn classify_visibility(
     windows: &[Window],
     displays: &[Rect],
     higher_layers: HigherLayerCoverage,
+    clear: &[usize],
     cover: Option<&mut Vec<usize>>,
 ) -> (WindowVisibility, VisibilityRule) {
     use VisibilityRule::*;
@@ -455,7 +501,7 @@ fn classify_visibility(
     let mut above_windows = Vec::new();
     let mut candidates = Vec::new();
     for (slot, above) in windows[..index].iter().enumerate() {
-        if above.cursor_picture {
+        if above.cursor_picture || clear.contains(&slot) {
             continue;
         }
         if above.alpha == Some(0.0) {
@@ -964,6 +1010,50 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Looking through one window leaves every other one a cover.
+    #[test]
+    fn a_window_known_to_be_clear_is_left_out_but_no_other_cover_is() {
+        let covered = (
+            WindowVisibility::Covered,
+            VisibilityRule::HigherLayerUnionCoverage,
+        );
+        let visible = (
+            WindowVisibility::FullyVisible,
+            VisibilityRule::NoLayerZeroOverlap,
+        );
+        let windows = |others: Vec<Window>| {
+            let mut windows = vec![layered(2, 20, rect(0.0, 200.0))];
+            windows.extend(others);
+            windows.push(window(1, Some(rect(0.0, 100.0))));
+            windows
+        };
+        let displays = [rect(0.0, 200.0)];
+        for (others, expected) in [
+            (vec![], visible),
+            (vec![layered(3, 3, rect(0.0, 50.0))], visible),
+            (
+                vec![
+                    layered(3, 3, rect(0.0, 50.0)),
+                    layered(4, 3, rect(50.0, 50.0)),
+                ],
+                covered,
+            ),
+            (vec![layered(3, 23, rect(0.0, 200.0))], covered),
+        ] {
+            let windows = windows(others);
+            assert_eq!(visibility_from_windows(7, 1, &windows, &displays), covered);
+            assert_eq!(
+                visibility_through(7, 1, &windows, &displays, &[0]),
+                expected
+            );
+        }
+        let normal = windows(vec![window(3, Some(rect(0.0, 10.0)))]);
+        assert_eq!(
+            visibility_through(7, 1, &normal, &displays, &[0]),
+            (WindowVisibility::Covered, VisibilityRule::OverlappingWindow)
+        );
     }
 
     #[test]

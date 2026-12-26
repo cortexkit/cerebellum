@@ -187,7 +187,10 @@ pub use macos::{
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use preview_schedule::{OverlayFrame, OverlayPreview, OverlayPreviewMotion, PreviewFallback};
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
-pub use window_image::{normal_frontmost_window_for_probe, normal_window_order_for_probe};
+pub use window_image::{
+    floating_windows_for_probe, normal_frontmost_window_for_probe, normal_window_order_for_probe,
+    FloatingWindow,
+};
 #[cfg(target_os = "macos")]
 mod directory_identity;
 #[cfg(target_os = "macos")]
@@ -368,9 +371,9 @@ pub use macos::{
     post_event_at_hid_tap_for_measurement, post_event_globally, post_event_to_pid,
     prepare_window_capture, responsible_process, running_application_name, running_applications,
     screen_capture_is_permitted, screen_is_locked, CaptureError, CaptureSourceRect,
-    CgEventPostCall, DockExemption, FrontedVisibilityPrepareError, FrontedWindowProof,
-    OwnedCgEvent, PreparedFrontedVisibility, PreparedWindowCapture, RawCapture, RawWindow,
-    RunningApplication,
+    CgEventPostCall, FrontedVisibilityPrepareError, FrontedWindowProof, OverlayExemption,
+    OverlayRefusal, OwnedCgEvent, PreparedFrontedVisibility, PreparedWindowCapture, RawCapture,
+    RawWindow, RunningApplication, SystemOverlay,
 };
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};

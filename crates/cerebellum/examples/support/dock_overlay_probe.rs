@@ -10,7 +10,7 @@ use cerebellum::desk_probe::{
     begin_dock_overlay_bracket_probe, take_fronting_timings, take_picture_bracket_probe,
 };
 use cerebellum_computer::dispatch::{BracketStop, RestoreStatus};
-use cerebellum_macos::dock_overlay_probe::{AlphaSample, DockOverlayWitness};
+use cerebellum_macos::dock_overlay_probe::{AlphaSample, OverlayWitness};
 use cerebellum_macos::{
     frontmost_process_id, screen_is_locked, visible_window_frame, SessionEventTap,
 };
@@ -154,7 +154,7 @@ impl Tally {
 }
 
 struct Desk<'a> {
-    witness: DockOverlayWitness,
+    witness: OverlayWitness,
     pid: u32,
     window: u32,
     rect: [f64; 4],
@@ -356,12 +356,13 @@ async fn rounds<F: Future<Output = Value>>(
     }
     let window = cerebellum_macos::frontmost_window_id(pid).ok_or("no scratch window on screen")?;
     let rect = visible_window_frame(pid, window).ok_or("no scratch window frame")?;
-    let witness = DockOverlayWitness::prepare(rect)?;
+    let witness = OverlayWitness::prepare_dock(rect)?;
+    let (dock_pid, dock_window, dock_rect) = witness.identity();
     println!(
         "{}",
         json!({"dock_overlay_setup": {
-            "dock_pid": witness.dock_pid, "dock_window": witness.window_id,
-            "dock_rect": witness.window_rect, "scratch_window": window, "scratch_rect": rect,
+            "dock_pid": dock_pid, "dock_window": dock_window,
+            "dock_rect": dock_rect, "scratch_window": window, "scratch_rect": rect,
         }})
     );
     let desk = Desk {

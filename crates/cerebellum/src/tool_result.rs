@@ -38,7 +38,8 @@ tokio::task_local! {
     /// settlement is never observed there (see `omit_settlement_note`). The
     /// call's dispatcher opens this scope with `false` next to `RESULT_BIND`.
     pub(crate) static SETTLEMENT_NOTE_OMITTED: Cell<bool>;
-    /// A background-mode explanation for this call's text, never structured content.
+    /// Explanations for this call's text, never structured content: why it ran
+    /// in background mode, and what stood in the way of a picture.
     pub(crate) static APP_USE_NOTE: RefCell<Option<String>>;
     pub(crate) static RETURNED_BROWSER_TAB: ();
     /// Optional picture rows for this result only, separate from the internal reply.
@@ -68,6 +69,18 @@ pub(crate) fn record_keys_posted() {
 
 pub(crate) fn app_use_note(note: String) {
     let _ = APP_USE_NOTE.try_with(|slot| *slot.borrow_mut() = Some(note));
+}
+
+/// Say in this call's text what the person can do about a withheld picture.
+/// The call may already carry another explanation, which stays.
+pub(crate) fn withheld_picture_note(note: &str) {
+    let _ = APP_USE_NOTE.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        *slot = Some(match slot.take() {
+            Some(earlier) => format!("{earlier}\n{note}"),
+            None => note.to_owned(),
+        });
+    });
 }
 
 /// A fresh result scope starts with no rows and an empty shared receipt.
@@ -2246,6 +2259,31 @@ mod tests {
         let own =
             json!({"outcome":"ok","interaction_epoch":3,"settled":false,"settlement_reason":never});
         assert_eq!(decoded(own.clone())["structuredContent"], own);
+    }
+
+    /// The structured reply has no field that names the window in the way.
+    #[tokio::test]
+    async fn a_withheld_picture_s_way_out_is_text_only_and_joins_an_earlier_note() {
+        let note = "Close the notifications and try again.";
+        for earlier in [None, Some("This call ran in background mode.")] {
+            let reply = json!({"outcome": "completed", "state_text": "Mail"});
+            let result = APP_USE_NOTE
+                .scope(RefCell::new(None), async {
+                    if let Some(earlier) = earlier {
+                        app_use_note(earlier.to_owned());
+                    }
+                    withheld_picture_note(note);
+                    decoded(reply.clone())
+                })
+                .await;
+            let text = texts(&result).join("\n");
+            assert!(text.contains(note), "{text}");
+            assert!(
+                earlier.is_none_or(|earlier| text.contains(earlier)),
+                "{text}"
+            );
+            assert_eq!(result["structuredContent"], reply);
+        }
     }
 
     #[tokio::test]
