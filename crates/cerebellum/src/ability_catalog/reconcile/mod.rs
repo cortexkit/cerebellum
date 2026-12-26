@@ -342,7 +342,9 @@ impl Reconciler {
         // Only the destructive step (deleting grants and retiring the copy) needs generation evidence.
         let mut marked = (*applied).clone();
         read.mark_revoked(&mut marked);
-        read.mark_unlocked(&mut marked);
+        if read.revision >= applied.revision && !older_than_pending {
+            read.mark_unlocked(&mut marked);
+        }
         let changed = marked != *applied;
         if changed || state.marks_unwritten {
             let _commit = self.lock_commit();
@@ -354,7 +356,8 @@ impl Reconciler {
             state.marks_unwritten = false;
         }
         if older_than_applied || older_than_pending {
-            // A delayed view can narrow use but cannot roll back a generation or resolve its ack.
+            // A delayed pin revocation still counts, but a delayed lock view cannot
+            // roll back one installation or confirm the activation of another.
             return Ok(());
         }
         self.read_report_locks(&read, reset);
@@ -614,7 +617,6 @@ impl Reconciler {
                 .filter(|old| old.incarnation == entry.incarnation)
             {
                 entry.revoked |= old.revoked && old.copy.pin.version == entry.copy.pin.version;
-                entry.unlocked |= old.unlocked;
             }
         }
         read.mark_revoked(next);

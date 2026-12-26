@@ -128,7 +128,7 @@ impl GenerationRead {
     pub(super) fn mark_unlocked(&self, snapshot: &mut AppliedSnapshot) {
         let locked = self.locked_incarnations();
         for (name, entry) in &mut snapshot.packages {
-            entry.unlocked |= locked.get(name) != Some(&entry.incarnation);
+            entry.unlocked = locked.get(name) != Some(&entry.incarnation);
         }
     }
 

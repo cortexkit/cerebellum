@@ -116,6 +116,32 @@ async fn lock_loss_refuses_running_and_new_use_even_when_ready_is_blocked() {
     let restarted = home.load();
     restarted.set_host_reviewed(true);
     assert_changed(&restarted, &identity);
+    run(&restarted, &active(11, "old", pins, vec![]), "restored")
+        .await
+        .unwrap();
+    assert_eq!(selected(&restarted, ROOT), identity);
+    assert!(!home.records().load().unwrap().0.packages[ROOT].unlocked);
+    assert_eq!(guard.check(), Err(GuardRefusal::GrantChanged));
+}
+
+#[tokio::test]
+async fn an_older_lock_list_does_not_stop_use() {
+    let home = Home::new();
+    let install = home.load();
+    install.set_host_reviewed(true);
+    let (bytes, pin) = selectable(ROOT, "1.0.0", "root");
+    let pins = std::slice::from_ref(&pin);
+    run(&install, &active(10, "old", pins, vec![bytes]), "install")
+        .await
+        .unwrap();
+    let identity = selected(&install, ROOT);
+    let stale = Route::new(
+        view(9, generation("old", "active", pins), vec![], &[]),
+        vec![],
+    );
+    run(&install, &stale, "delayed").await.unwrap();
+    assert_eq!(selected(&install, ROOT), identity);
+    assert!(!home.records().load().unwrap().0.packages[ROOT].unlocked);
 }
 
 #[tokio::test]
