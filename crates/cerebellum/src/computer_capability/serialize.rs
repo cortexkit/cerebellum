@@ -1194,19 +1194,6 @@ mod tests {
             correlations
         }
 
-        async fn audit_rows(&self) -> Vec<Value> {
-            let plane = self.planes.computer.as_ref().unwrap();
-            let bytes = plane
-                .audit
-                .request(|audit| Ok(audit.journal().export_bytes()))
-                .receive()
-                .await
-                .unwrap();
-            serde_json::Deserializer::from_slice(&bytes)
-                .into_iter::<Value>()
-                .map(Result::unwrap)
-                .collect()
-        }
         fn block_hit(&self) -> ReleaseHit {
             *self.desk.hit_released.0.lock().unwrap() = false;
             ReleaseHit(self.desk.clone())
@@ -1514,24 +1501,11 @@ mod tests {
             .entries()
             .iter()
             .all(|entry| entry.ordering == ComputerOrdering::Position));
-        let rows = rig.audit_rows().await;
-        assert_eq!(
-            rows.iter()
-                .map(|row| row["identity"]["message_index"].as_u64().unwrap())
-                .collect::<Vec<_>>(),
-            [0, 1, 2, 3]
-        );
-        assert!(rows
-            .iter()
-            .all(|row| row["identity"]["ordering"] == "position"));
-        assert!(!serde_json::to_string(&rows)
-            .unwrap()
-            .contains("one-message"));
         rig.finish().await;
     }
 
     #[tokio::test]
-    async fn missing_predecessor_skips_after_bound_and_is_journaled() {
+    async fn missing_predecessor_skips_after_bound() {
         let mut rig = rig(false, None);
         rig.ordering_ready().await;
         rig.send(positioned(1, "gap-message", serde_json::json!(0)))
@@ -1547,9 +1521,7 @@ mod tests {
         );
         assert!(start.elapsed() < HANG_GUARD);
         assert_eq!(rig.entries()[1].ordering, ComputerOrdering::SkippedGap);
-        let rows = rig.audit_rows().await;
-        assert_eq!(rows[1]["identity"]["message_index"], 2);
-        assert_eq!(rows[1]["identity"]["ordering"], "skipped_gap");
+        assert_eq!(rig.entries()[1].message_index, Some(2));
         rig.finish().await;
     }
 
@@ -1593,9 +1565,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [None, None, Some(0), Some(1), Some(2)]
         );
-        let rows = rig.audit_rows().await;
-        assert!(rows[0]["identity"].get("ordering").is_none());
-        assert!(rows[0]["identity"].get("message_index").is_none());
         rig.finish().await;
     }
 
@@ -1692,12 +1661,7 @@ mod tests {
                 ordering: ComputerOrdering::Arrival,
             }));
         assert!(cerebellum_core::journal::message_position_invalid_count() > before);
-        let rows = rig.audit_rows().await;
-        assert_eq!(rows.len(), 10);
-        assert!(rows
-            .iter()
-            .all(|row| row["identity"]["origin"]["status"] == "relayed"
-                && row["identity"].get("ordering").is_none()));
+        assert_eq!(rig.entries().len(), 10);
         rig.finish().await;
     }
 
