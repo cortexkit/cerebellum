@@ -972,6 +972,9 @@ jobs:
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.verify.result == 'success' && needs.preflight.result == 'success' && needs.build.result == 'success' && github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # A person has to approve this job, as in release-publish.yml: a tag alone
+    # must never put a release online.
+    environment: release
     permissions:
       contents: write
     steps:
