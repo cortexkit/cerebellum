@@ -277,6 +277,9 @@ pub fn wait_until_predicate<P: PredicatePoller>(
                     break;
                 }
                 let remaining = timeout.saturating_sub(poller.elapsed());
+                if cancelled() {
+                    return cancelled_result(predicate, last_readback, attempts);
+                }
                 poller.sleep(remaining.min(Duration::from_millis(WAIT_POLL_INTERVAL_MS)));
                 continue;
             }
@@ -713,6 +716,40 @@ mod tests {
         assert_eq!(result.outcome, WaitOutcome::Cancelled);
         assert_eq!(poller.sleep_count, 1);
         assert_eq!(poller.elapsed, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_cancel_during_a_failed_read_does_not_pay_another_poll_interval() {
+        let mut poller = FakePoller::repeating(Err("read_deadline_exceeded".to_string()));
+        let reads = poller.read_count.clone();
+        let result = wait_until_predicate(
+            &mut poller,
+            focused("AXTextField", "Account"),
+            1_000,
+            &|| reads.get() >= 2,
+        );
+        assert_eq!(result.outcome, WaitOutcome::Cancelled);
+        assert_eq!(result.attempts, 2);
+        assert_eq!(poller.sleep_count, 1);
+        assert_eq!(poller.elapsed, Duration::from_millis(50));
+    }
+
+    /// When the screen locks and the wait is cancelled during the same failed
+    /// read, the wait reports the lock.
+    #[test]
+    fn a_lock_during_a_failed_read_comes_before_its_cancellation() {
+        let mut poller = FakePoller::repeating(Err("read_deadline_exceeded".to_string()));
+        poller.locks = vec![false, true].into();
+        let reads = poller.read_count.clone();
+        let result = wait_until_predicate(
+            &mut poller,
+            focused("AXTextField", "Account"),
+            1_000,
+            &|| reads.get() >= 1,
+        );
+        assert_eq!(result.outcome, WaitOutcome::ScreenLocked);
+        assert_eq!(result.attempts, 1);
+        assert_eq!(poller.sleep_count, 0);
     }
 
     #[test]
