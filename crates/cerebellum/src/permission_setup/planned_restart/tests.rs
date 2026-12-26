@@ -294,15 +294,17 @@ enum Work {
     RestOfACall,
     ChromeTab,
     Card,
+    LoginCapture,
 }
 
 impl Work {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::AgentBrowser,
         Self::RunningCall,
         Self::RestOfACall,
         Self::ChromeTab,
         Self::Card,
+        Self::LoginCapture,
     ];
 
     /// Begin it. The function that is returned ends it.
@@ -346,6 +348,10 @@ impl Work {
                 Box::new(|planes| {
                     planes.consent.mark_applied("waits").unwrap();
                 })
+            }
+            Self::LoginCapture => {
+                let release = planes.capture.hold_slot_for_test();
+                Box::new(move |_| release())
             }
         }
     }
