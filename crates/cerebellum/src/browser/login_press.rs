@@ -115,10 +115,14 @@ impl LoginForm {
             && authorization::target_hazards(Action::Click, Some(record))
                 .is_ok_and(|hazards| hazards == login_only)
             && record.activation_invokes_form_submit
-            && record.form_press == self.press
             && self.press.as_ref().is_some_and(|press| {
                 // A GET would put the password into the address.
-                press.method == FormMethod::Post && press.destination_origin == self.origin
+                press.method == FormMethod::Post
+                    && press.destination_origin == self.origin
+                    && record
+                        .form_press
+                        .as_ref()
+                        .is_some_and(|live| press.matches_after_fill(live))
             })
             && record
                 .activation_destination_origin

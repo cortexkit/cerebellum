@@ -6,6 +6,8 @@
 //! Chrome could understand in another way than this code gives no answer, and
 //! without an answer the person is asked.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::classification::FormPress;
 
@@ -50,8 +52,8 @@ impl DomClassificationContext<'_> {
 
     /// The controls that hold something the form sends. Other buttons are left
     /// out, because a page may add one that shows the password.
-    fn fields(&self, controls: &[usize]) -> Vec<u64> {
-        let mut fields: Vec<_> = controls
+    fn fields(&self, controls: &[usize]) -> BTreeMap<u64, bool> {
+        controls
             .iter()
             .map(|&index| &self.nodes[index])
             .filter(|node| match node.local_name.as_str() {
@@ -63,10 +65,15 @@ impl DomClassificationContext<'_> {
                 }),
                 _ => false,
             })
-            .map(|node| node.backend_node_id)
-            .collect();
-        fields.sort_unstable();
-        fields
+            .map(|node| {
+                let hidden = node.local_name == "input"
+                    && node
+                        .attributes
+                        .get("type")
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"));
+                (node.backend_node_id, hidden)
+            })
+            .collect()
     }
 
     /// The forms that input into an element can reach. `path` is the element
@@ -418,6 +425,21 @@ mod tests {
         let mut other_button = page(FORM, &[], vec![]);
         other_button["nodes"][4]["backendNodeId"] = json!(9);
         assert_ne!(filled, press_of(&other_button, 9));
+    }
+
+    #[test]
+    fn only_new_hidden_inputs_can_be_added_after_the_login_fill() {
+        const FORM: &[&str] = &["method", "post"];
+        let input = |id: u64, attributes: &[&str]| json!({"nodeId":id,"backendNodeId":id,"parentId":2,"nodeType":1,"localName":"input","attributes":attributes});
+        let original = || input(6, &["type", "hidden"]);
+        let filled = press_of(&page(FORM, &[], vec![original()]), 4).unwrap();
+        let after = |more| press(&page(FORM, &[], more)).unwrap();
+
+        assert!(filled.matches_after_fill(&after(vec![original(), input(7, &["type", "HiDdEn"])])));
+        assert!(!filled.matches_after_fill(&after(vec![input(7, &["type", "hidden"])])));
+        assert!(!filled.matches_after_fill(&after(vec![original(), input(7, &[])])));
+        assert!(!filled.matches_after_fill(&after(vec![original(), input(7, &["hidden", ""])])));
+        assert!(!filled.matches_after_fill(&after(vec![input(6, &["type", "text"])])));
     }
 
     #[test]
