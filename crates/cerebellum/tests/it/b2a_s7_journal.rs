@@ -130,15 +130,14 @@ fn dispatched_lifecycle_updates_profile_from_final_context_only() {
 }
 
 #[test]
-fn sequence_is_never_reused_across_recovery_purge_and_eviction() {
+fn sequence_is_never_reused_after_recovery_or_finalization() {
     let mut store = store();
     // seq 1: orphaned, recovered to a gap.
     let orphan = store.reserve(identity(), Capability::Navigate).unwrap();
     store.recover_one(orphan.sequence()).unwrap();
-    // seq 2: finalized then purged.
-    let purged = store.reserve(identity(), Capability::Navigate).unwrap();
-    store.finalize_rejected(purged, &rejection()).unwrap();
-    store.purge();
+    // seq 2: finalized.
+    let finalized = store.reserve(identity(), Capability::Navigate).unwrap();
+    store.finalize_rejected(finalized, &rejection()).unwrap();
     // seq 3: next allocation continues strictly increasing, never reusing 1 or 2.
     assert_eq!(store.next_sequence(), 3);
     let next = store.reserve(identity(), Capability::Navigate).unwrap();
@@ -326,7 +325,7 @@ fn policy_event_queue_saturation_creates_no_sequence_or_gap() {
 }
 
 // ---------------------------------------------------------------------------
-// AC4 / AC8: retention eviction, purge, and status consistency.
+// Retention eviction and status consistency.
 // ---------------------------------------------------------------------------
 
 #[test]

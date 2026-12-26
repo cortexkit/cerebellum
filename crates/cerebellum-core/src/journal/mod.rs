@@ -29,7 +29,6 @@ pub mod reservation {
 pub mod store {
     pub use super::{
         BindingError, DurableState, JournalBinding, JournalConfig, JournalError, JournalStatus,
-        PurgeReport,
     };
     pub type JournalStore<C, R = (), T = (), S = super::InMemoryJournalStorage> =
         super::JournalBinding<C, R, T, S>;
@@ -1228,22 +1227,6 @@ where
         String::from_utf8_lossy(&self.export_bytes()).into_owned()
     }
 
-    pub fn purge(&mut self) -> PurgeReport {
-        let mut candidate = self.state.clone();
-        let report = PurgeReport {
-            purged_entry_count: candidate.entries.len() as u64,
-            purged_bytes: candidate
-                .entries
-                .values()
-                .map(|entry| entry.accounted_size)
-                .sum(),
-        };
-        candidate.entries.clear();
-        candidate.oversize_flag = false;
-        let _ = self.commit_state(candidate);
-        report
-    }
-
     pub fn retention_get(&self) -> JournalConfig {
         self.config
     }
@@ -1810,12 +1793,6 @@ pub struct JournalStatus {
     pub active_reservation_count: usize,
     pub active_reserved_bytes: u64,
     pub oversize_flag: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PurgeReport {
-    pub purged_entry_count: u64,
-    pub purged_bytes: u64,
 }
 
 /// A policy object that is explicitly unavailable rather than a permissive

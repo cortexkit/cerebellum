@@ -2482,10 +2482,6 @@ where
         }
         Ok(())
     }
-
-    pub fn journal_purge(&mut self) -> cerebellum_core::journal::PurgeReport {
-        self.journal.purge()
-    }
 }
 
 fn actuation_outcome_material(

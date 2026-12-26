@@ -268,15 +268,6 @@ impl JournalStore {
         self.core.export_bytes()
     }
 
-    pub fn purge(&mut self) -> PurgeReport {
-        self.sync_faults();
-        let report = self.core.purge();
-        PurgeReport {
-            purged_entry_count: report.purged_entry_count,
-            purged_bytes: report.purged_bytes,
-        }
-    }
-
     pub fn status(&self) -> JournalStatus {
         let status = self.core.status();
         JournalStatus {
@@ -554,12 +545,6 @@ pub struct JournalStatus {
     pub active_reservation_count: u64,
     pub active_reserved_bytes: u64,
     pub oversize_flag: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PurgeReport {
-    pub purged_entry_count: u64,
-    pub purged_bytes: u64,
 }
 
 impl From<&JournalEntry> for Vec<u8> {

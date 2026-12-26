@@ -78,10 +78,6 @@ fn denied_principal_creates_no_snapshot_and_mutates_nothing() {
         AdminError::Denied
     );
     assert_eq!(
-        surface.purge(&unauthorized, &mut store).unwrap_err(),
-        AdminError::Denied
-    );
-    assert_eq!(
         surface
             .retention_set(
                 &unauthorized,
@@ -131,11 +127,10 @@ fn missing_serialization_fit_disables_only_retention_set() {
     let surface = ManagementSurface::new(AdminRegistration::compatible("1", "1"), None);
     let mut store = store();
 
-    // export, purge, retention.get, and status remain available.
+    // export, retention.get, and status remain available.
     assert!(surface.export(&admin(), &store).is_ok());
     assert!(surface.retention_get(&admin(), &store).is_ok());
     assert!(surface.status(&admin(), &store).is_ok());
-    assert!(surface.purge(&admin(), &mut store).is_ok());
 
     // retention.set ALONE is unavailable.
     assert_eq!(
@@ -174,11 +169,10 @@ fn retention_set_rejects_proposed_maximum_below_computed_fit() {
 }
 
 #[test]
-fn authorized_administrator_runs_all_five_operations() {
+fn authorized_administrator_runs_all_four_operations() {
     let surface = registered_surface();
     let mut store = store();
     assert!(surface.export(&admin(), &store).is_ok());
-    assert!(surface.purge(&admin(), &mut store).is_ok());
     assert!(surface.retention_get(&admin(), &store).is_ok());
     assert!(surface
         .retention_set(
