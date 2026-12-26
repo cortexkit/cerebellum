@@ -653,35 +653,17 @@ async fn run(
     let mut connection: Option<Box<dyn Connection>> = None;
     let mut idle_close = None;
     let mut reconciling = None;
+    let mut view_retry_at = None;
     if reconcile_views {
         match open(transport.as_ref(), &gauges, Instant::now() + OPEN_WINDOW).await {
             Ok(opened) => {
-                let bucket = opened.views_bucket();
+                reconciling = Some(reconcile_view_templates(opened.as_ref(), &gauges));
                 connection = Some(opened);
-                // Repair runs beside the notice loop, never in front of it: a
-                // slow snapshot or KV round trip must not hold back a notice
-                // the open connection could publish now. It runs once, within
-                // its window; nothing retries it while idle.
-                let gauges = Arc::clone(&gauges);
-                reconciling = Some(tokio::spawn(async move {
-                    let reconcile = async {
-                        let bucket = bucket?;
-                        views::reconcile(
-                            bucket.as_ref(),
-                            crate::tool_provider::view_replies(),
-                            &gauges,
-                        )
-                        .await;
-                        Ok(())
-                    };
-                    match tokio::time::timeout(views::RECONCILE_WINDOW, reconcile).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(reason)) => gauges.failed(reason),
-                        Err(_) => gauges.failed(Failure::Timeout),
-                    }
-                }));
             }
-            Err(reason) => gauges.failed(reason),
+            Err(reason) => {
+                gauges.failed(reason);
+                view_retry_at = Some(Instant::now() + views::RETRY_DELAY);
+            }
         }
     }
     // Startup recovery may predate transport installation. Its queue budget
@@ -694,14 +676,32 @@ async fn run(
         } else {
             let queued = tokio::select! {
                 event = events.recv() => match event { Some(event) => event, None => break },
-                _ = async { reconciling.as_mut().expect("guarded").await }, if reconciling.is_some() => {
+                repaired = async { reconciling.as_mut().expect("guarded").await }, if reconciling.is_some() => {
                     reconciling = None;
+                    if !matches!(repaired, Ok(true)) {
+                        view_retry_at = Some(Instant::now() + views::RETRY_DELAY);
+                    }
                     // With no notice published meanwhile, close now so the bus
                     // client's credential renewal task and the publisher's idle
                     // timer need not stay alive.
                     if idle_close.is_none() {
                         connection = None;
                     }
+                    continue;
+                }
+                _ = async { tokio::time::sleep_until(view_retry_at.expect("guarded")).await }, if view_retry_at.is_some() => {
+                    view_retry_at = None;
+                    if connection.is_none() {
+                        match open(transport.as_ref(), &gauges, Instant::now() + OPEN_WINDOW).await {
+                            Ok(opened) => connection = Some(opened),
+                            Err(reason) => {
+                                gauges.failed(reason);
+                                view_retry_at = Some(Instant::now() + views::RETRY_DELAY);
+                                continue;
+                            }
+                        }
+                    }
+                    reconciling = connection.as_deref().map(|bus| reconcile_view_templates(bus, &gauges));
                     continue;
                 }
                 _ = async {
@@ -771,6 +771,40 @@ async fn run(
     if let Some(reconciling) = reconciling {
         reconciling.abort();
     }
+}
+
+// A slow snapshot must not hold up notices that the connection can publish now.
+fn reconcile_view_templates(
+    bus: &dyn Connection,
+    gauges: &Arc<Gauges>,
+) -> tokio::task::JoinHandle<bool> {
+    let bucket = bus.views_bucket();
+    let gauges = Arc::clone(gauges);
+    tokio::spawn(async move {
+        let bucket = match bucket {
+            Ok(bucket) => bucket,
+            Err(reason) => {
+                gauges.failed(reason);
+                return false;
+            }
+        };
+        match tokio::time::timeout(
+            views::RECONCILE_WINDOW,
+            views::reconcile(
+                bucket.as_ref(),
+                crate::tool_provider::view_replies(),
+                &gauges,
+            ),
+        )
+        .await
+        {
+            Ok(repaired) => repaired,
+            Err(_) => {
+                gauges.failed(Failure::Timeout);
+                false
+            }
+        }
+    })
 }
 
 async fn open(
