@@ -470,6 +470,8 @@ pub struct Effects {
     pub keyboard_focus: Mutex<Option<FocusReading>>,
     next_label_state: Mutex<Option<LabelStateHold>>,
     pub label_state_gate: std::sync::OnceLock<tokio::sync::Semaphore>,
+    /// What the label was asked, apart from its state and its parent.
+    pub label_questions: AtomicUsize,
     pub label_state_held: tokio::sync::Notify,
     pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     keyboard_main_loop: tokio::sync::Mutex<()>,
@@ -747,10 +749,19 @@ struct Accessible {
     effects: Arc<Effects>,
 }
 
+impl Accessible {
+    fn count_label_question(&self) {
+        if self.node.path == LABEL {
+            self.effects.label_questions.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 #[zbus::interface(name = "org.a11y.atspi.Accessible")]
 impl Accessible {
     #[zbus(property)]
     fn name(&self) -> String {
+        self.count_label_question();
         if self.node.path == ROOT {
             self.effects.root_name_reads.fetch_add(1, Ordering::SeqCst);
         }
@@ -791,6 +802,7 @@ impl Accessible {
     }
 
     async fn get_children(&self, #[zbus(connection)] connection: &Connection) -> Vec<WireObject> {
+        self.count_label_question();
         if self.node.path == ROOT && self.effects.empty_root.load(Ordering::SeqCst) {
             return Vec::new();
         }
@@ -846,6 +858,7 @@ impl Accessible {
     }
 
     async fn get_role(&self) -> u32 {
+        self.count_label_question();
         if self.node.path == ENTRY {
             self.effects.type_when_due();
         }
@@ -896,6 +909,7 @@ impl Accessible {
         }
     }
     fn get_role_name(&self) -> &str {
+        self.count_label_question();
         if self.node.path == WINDOW && self.effects.file_chooser.load(Ordering::SeqCst) {
             return "file chooser";
         }
@@ -910,6 +924,7 @@ impl Accessible {
     }
 
     fn get_attributes(&self) -> fdo::Result<Attributes> {
+        self.count_label_question();
         match self.node.path {
             UNREADABLE => Err(fdo::Error::Failed("attribute fixture refusal".into())),
             PAYMENT => Ok(Attributes::from([(
@@ -1082,6 +1097,7 @@ impl Accessible {
     }
 
     fn get_interfaces(&self) -> Vec<&str> {
+        self.count_label_question();
         match self.node.path {
             BUTTON => vec![ACTION],
             ENTRY if self.effects.keyboard_editor_view.get().is_some() => vec![TEXT],

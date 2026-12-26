@@ -73,6 +73,17 @@ pub struct TreeNodeReading {
     pub children: Vec<Option<Object>>,
 }
 
+/// What one element answered to each question of [`Bus::read_element`]. One
+/// failed answer says nothing about the others.
+pub struct ElementReading {
+    pub state: Result<Vec<u32>, Error>,
+    pub role: Result<(u32, String), Error>,
+    pub attributes: Result<Attributes, Error>,
+    pub name: Result<String, Error>,
+    pub interfaces: Result<Vec<String>, Error>,
+    pub children: Result<Vec<Option<Object>>, Error>,
+}
+
 impl Object {
     fn from_wire((peer, path): WireObject, relative_to: &str) -> Option<Self> {
         if path.as_str() == "/org/a11y/atspi/null" {
@@ -102,6 +113,13 @@ pub enum Error {
     Stale,
     Unreadable,
     Timeout,
+}
+
+fn known_role(raw: u32, name: String) -> Result<(u32, String), Error> {
+    if raw == 0 || name.is_empty() {
+        return Err(Error::Unreadable);
+    }
+    Ok((raw, name))
 }
 
 fn call_destination(destination: &str) -> Result<(), Error> {
@@ -558,20 +576,25 @@ impl Bus {
     }
 
     pub async fn role(&self, object: &Object) -> Result<(u32, String), Error> {
-        let raw = desk_step!(
+        let raw = self.role_number(object).await?;
+        let name = self.role_name(object).await?;
+        known_role(raw, name)
+    }
+
+    async fn role_number(&self, object: &Object) -> Result<u32, Error> {
+        desk_step!(
             "AT-SPI",
             "Accessible.GetRole",
             self.object(object, ACCESSIBLE, "GetRole", &()).await
-        )?;
-        let name: String = desk_step!(
+        )
+    }
+
+    async fn role_name(&self, object: &Object) -> Result<String, Error> {
+        desk_step!(
             "AT-SPI",
             "Accessible.GetRoleName",
             self.object(object, ACCESSIBLE, "GetRoleName", &()).await
-        )?;
-        if raw == 0 || name.is_empty() {
-            return Err(Error::Unreadable);
-        }
-        Ok((raw, name))
+        )
     }
 
     pub async fn attributes(&self, object: &Object) -> Result<Attributes, Error> {
@@ -588,6 +611,30 @@ impl Bus {
             "Accessible.GetState",
             self.object(object, ACCESSIBLE, "GetState", &()).await
         )
+    }
+
+    /// Ask one element everything that doesn't depend on another answer, all at
+    /// once. The field's text isn't among it: that may be asked only after the
+    /// element and its ancestors were found not to hold a secret. The calls
+    /// stay in this future, so the caller's deadline ends all of them.
+    pub async fn read_element(&self, object: &Object) -> ElementReading {
+        let (state, role_number, role_name, attributes, name, interfaces, children) = tokio::join!(
+            self.state(object),
+            self.role_number(object),
+            self.role_name(object),
+            self.attributes(object),
+            self.name(object),
+            self.interfaces(object),
+            self.children(object),
+        );
+        ElementReading {
+            state,
+            role: role_number.and_then(|raw| known_role(raw, role_name?)),
+            attributes,
+            name,
+            interfaces,
+            children,
+        }
     }
 
     /// Return raw state and child references in input order. Keep the calls in
@@ -852,6 +899,52 @@ mod tests {
             );
         };
         assert_eq!(tokio::join!(read, answer).0, Err(Error::Unreadable));
+    }
+
+    #[tokio::test]
+    async fn one_elements_questions_are_all_in_flight_before_the_first_answer() {
+        let (bus, mut fixture) = message_bus().await;
+        let object = Object {
+            peer: ":1.42".into(),
+            path: "/fixture/entry".into(),
+        };
+        let answer = async {
+            // Nothing is answered until every question has arrived.
+            let mut requests = Vec::new();
+            for _ in 0..7 {
+                requests.push(fixture.next_request().await);
+            }
+            fixture.assert_no_request();
+            for request in &requests {
+                let header = request.header();
+                assert_eq!(header.destination().unwrap().as_str(), object.peer);
+                let reply = Message::method_return(&header).sender(":1.42");
+                let reply = match header.member().unwrap().as_str() {
+                    "GetState" => reply.build(&vec![1_u32 << STATE_FOCUSED, 0]),
+                    "GetRole" => reply.build(&79_u32),
+                    "GetRoleName" => reply.build(&"entry"),
+                    // One refusal must not cost the other answers.
+                    "GetAttributes" => Message::error(&header, "org.example.Refused")
+                        .sender(":1.42")
+                        .build(&"no attributes"),
+                    "Get" => reply.build(&zbus::Variant::from("Message")),
+                    "GetInterfaces" => reply.build(&vec![TEXT, EDITABLE]),
+                    "GetChildren" => reply.build(&Vec::<WireObject>::new()),
+                    other => panic!("unexpected question {other}"),
+                };
+                fixture.reply(reply.unwrap());
+            }
+        };
+        let (reading, ()) = tokio::join!(bus.read_element(&object), answer);
+        assert_eq!(reading.state, Ok(vec![1 << STATE_FOCUSED, 0]));
+        assert_eq!(reading.role, Ok((79, "entry".into())));
+        assert_eq!(reading.attributes, Err(Error::Unreadable));
+        assert_eq!(reading.name, Ok("Message".into()));
+        assert_eq!(
+            reading.interfaces,
+            Ok(vec![TEXT.to_owned(), EDITABLE.to_owned()])
+        );
+        assert_eq!(reading.children, Ok(Vec::new()));
     }
 
     #[test]

@@ -719,6 +719,50 @@ async fn text_floor_verdicts_share_ancestors_only_within_one_read() {
     check(read().await.unwrap().unwrap(), false);
 }
 
+/// The label has no text to read, so all its questions are independent. The
+/// other six must arrive while the one about its state is still unanswered.
+#[tokio::test]
+async fn a_tree_read_asks_one_elements_questions_together_and_once_each() {
+    use cerebellum_computer::app_state::source::ReadBounds;
+
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Question Editor").await;
+    let (planes, _) = rig(SessionKind::Wayland, bus.selected.clone(), false);
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    let (grant, _) = session.select("Question Editor").await.unwrap();
+    let before = editor.effects.label_questions.load(Ordering::SeqCst);
+    let questions = || editor.effects.label_questions.load(Ordering::SeqCst) - before;
+
+    let (requested, release) = editor.effects.hold_next_label_state();
+    let source = Source(session.clone());
+    let read =
+        tokio::task::spawn_blocking(move || source.read_tree(&grant, None, ReadBounds::default()));
+    requested.await.unwrap();
+    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        while questions() < 6 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the other questions waited for the state");
+    release.send(()).expect("the state is still awaited");
+
+    let state = read.await.unwrap().unwrap();
+    let label = state.roots[0]
+        .children
+        .iter()
+        .find(|node| node.title.as_deref() == Some("Awaiting"))
+        .expect("the held label is still read");
+    assert_eq!(label.role.as_deref(), Some("label"));
+    assert_eq!(questions(), 6, "each question is asked once");
+}
+
 async fn wire(planes: &crate::Planes, action: &str, args: Value) -> Value {
     wire_observing_consent(planes, action, args, || {
         panic!("unexpected consent for {action}")
