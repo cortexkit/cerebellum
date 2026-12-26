@@ -262,6 +262,7 @@ No approval allows these:
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
 - **Typing into password and payment card fields** in a browser, and into password fields in an app (with limits on macOS and Windows, see [Known limits](#known-limits)). A Fonso asks you to enter those yourself, or hands you the sign-in page.
 - **The Alfonso desktop app** on every platform, iPhone Mirroring on macOS and Phone Link on Windows, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
+- **The system's own windows for permissions and passwords.** On macOS: the question whether a program may, for example, read your Downloads folder, the prompts for a password or Touch ID, and Notification Center. On Windows: the windows for signing in, for passwords and for warnings about a program. This also holds with a permission for the whole computer.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
 ### Known limits

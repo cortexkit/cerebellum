@@ -45,6 +45,11 @@ const DISGUISED_PID: u32 = 7002;
 /// iPhone Mirroring, through which an agent could press the phone app.
 const MIRRORING: &str = "com.apple.ScreenContinuity";
 const MIRRORING_PID: u32 = 7003;
+/// The program that shows macOS's permission windows. `list_apps` doesn't show
+/// it, so the fixture's desk doesn't list it as a running app either: a call can
+/// only reach it by its identifier, its program's name or an element.
+const PERMISSION_WINDOWS: &str = "com.apple.UserNotificationCenter";
+const PERMISSION_WINDOWS_PID: u32 = 7007;
 /// Two applications whose process cannot be identified.
 const UNREADABLE_ALFONSO: &str = "com.example.Mystery";
 const UNREADABLE_ALFONSO_PID: u32 = 7004;
@@ -98,6 +103,7 @@ impl Desktop {
                 process(ALFONSO, ALFONSO_PID),
                 process(DISGUISED, DISGUISED_PID),
                 process(MIRRORING, MIRRORING_PID),
+                process(PERMISSION_WINDOWS, PERMISSION_WINDOWS_PID),
             ],
             unreadable: vec![UNREADABLE_ALFONSO, UNREADABLE_OTHER],
             signed: vec![TARGET_BUNDLE_ID],
@@ -156,6 +162,7 @@ fn executables() -> HashMap<u32, &'static str> {
         (ALFONSO_PID, "alfonso-desktop"),
         (DISGUISED_PID, "alfonso-desktop"),
         (MIRRORING_PID, "iPhone Mirroring"),
+        (PERMISSION_WINDOWS_PID, "UserNotificationCenter"),
     ])
 }
 
@@ -286,6 +293,11 @@ async fn a_target_named_by_app_identity_is_refused_by_every_named_row() {
         "dev.cortexkit.alfonso.review",
         "io.cortexkit.alfonso.desktop",
         MIRRORING,
+        PERMISSION_WINDOWS,
+        "com.apple.usernotificationcenter",
+        "com.apple.SecurityAgent",
+        "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.notificationcenterui",
     ] {
         for (name, arguments) in [
             ("computer.read_state", json!({"target": target})),
@@ -310,7 +322,13 @@ async fn a_target_named_by_app_identity_is_refused_by_every_named_row() {
 #[tokio::test]
 async fn a_target_named_by_its_display_name_is_refused() {
     let rig = fixture();
-    for target in ["Alfonso", "iPhone Mirroring", "iPhone"] {
+    for target in [
+        "Alfonso",
+        "iPhone Mirroring",
+        "iPhone",
+        "UserNotificationCenter",
+        "NotificationCenter",
+    ] {
         assert_refused(&rig, "computer.read_state", json!({"target": target})).await;
         assert_refused(
             &rig,
@@ -342,6 +360,7 @@ async fn an_element_or_image_read_from_an_operator_app_is_refused() {
     for blocked in [
         process(ALFONSO, ALFONSO_PID),
         process(DISGUISED, DISGUISED_PID),
+        process(PERMISSION_WINDOWS, PERMISSION_WINDOWS_PID),
     ] {
         let element = element_of(&rig, &blocked);
         assert_refused(

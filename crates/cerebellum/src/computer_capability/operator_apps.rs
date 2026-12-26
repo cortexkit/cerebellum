@@ -10,6 +10,12 @@
 //! cannot read the app cannot aim at it either. `list_apps` leaves these apps
 //! out instead of refusing the whole list.
 //!
+//! macOS's own windows for permissions, passwords and Touch ID are refused in the
+//! same way, and so is Notification Center. What the person allows there goes
+//! further than any card of ours says. Windows has such a list as well, in
+//! `cerebellum-computer`. The phone notice about an open permission window reads
+//! that window by itself and doesn't ask here.
+//!
 //! The set is compiled in. No config file, setting or grant can widen or
 //! narrow it.
 //!
@@ -165,6 +171,15 @@ struct OperatorApp {
     platform: &'static str,
 }
 
+/// One of macOS's own programs that no agent may use.
+const fn macos_prompt(identity: Identity) -> OperatorApp {
+    OperatorApp {
+        identity,
+        class: Class::Always,
+        platform: "macos",
+    }
+}
+
 /// The applications every `computer_use` action refuses, apart from the
 /// review builds [`REVIEW_COPY_DRIVER`] may use. All comparisons ignore
 /// ASCII case: bundle identifiers are case-insensitive to macOS's
@@ -221,6 +236,60 @@ const OPERATOR_APPS: &[OperatorApp] = &[
         class: Class::Always,
         platform: "linux",
     },
+    // The identifiers and program names were read from the programs of macOS 27.3,
+    // except where a comment says otherwise. Each program is named twice, so that
+    // it's refused also when one of the two can't be read, or when a caller names
+    // the program.
+    //
+    // "Would like to access files in your Downloads folder."
+    macos_prompt(Identity::BundleIdentity("com.apple.UserNotificationCenter")),
+    macos_prompt(Identity::Executable("UserNotificationCenter")),
+    macos_prompt(Identity::BundleIdentity(
+        "com.apple.tcc.AuthorizationPromptService",
+    )),
+    macos_prompt(Identity::Executable("AuthorizationPromptService")),
+    // The question about the location.
+    macos_prompt(Identity::BundleIdentity("com.apple.CoreLocationAgent")),
+    macos_prompt(Identity::Executable("CoreLocationAgent")),
+    // The question about accessibility. The second identifier is the one that is
+    // known from older versions of macOS.
+    macos_prompt(Identity::BundleIdentity(
+        "com.apple.accessibility.universalAccessAuthWarn",
+    )),
+    macos_prompt(Identity::BundleIdentity(
+        "com.apple.universalaccessAuthWarn",
+    )),
+    macos_prompt(Identity::Executable("universalAccessAuthWarn")),
+    // "Downloaded from the internet. Are you sure you want to open it?"
+    macos_prompt(Identity::BundleIdentity("com.apple.coreservices.uiagent")),
+    macos_prompt(Identity::Executable("CoreServicesUIAgent")),
+    // An administrator's password and the keychain.
+    macos_prompt(Identity::BundleIdentity("com.apple.SecurityAgent")),
+    macos_prompt(Identity::Executable("SecurityAgent")),
+    // Touch ID, or the password in its place.
+    macos_prompt(Identity::BundleIdentity(
+        "com.apple.LocalAuthentication.UIAgent",
+    )),
+    macos_prompt(Identity::Executable("coreautha")),
+    macos_prompt(Identity::BundleIdentity(
+        "com.apple.LocalAuthenticationRemoteService",
+    )),
+    macos_prompt(Identity::Executable("LocalAuthenticationRemoteService")),
+    // The password of a file server, of a company account, and the approval of
+    // another device for iCloud Keychain.
+    macos_prompt(Identity::BundleIdentity("com.apple.NetAuthAgent")),
+    macos_prompt(Identity::Executable("NetAuthAgent")),
+    macos_prompt(Identity::BundleIdentity(
+        "com.apple.PlatformSSO.PlatformSSOUIAgent",
+    )),
+    macos_prompt(Identity::Executable("PlatformSSOUIAgent")),
+    macos_prompt(Identity::BundleIdentity(
+        "com.apple.security.Keychain-Circle-Notification",
+    )),
+    macos_prompt(Identity::Executable("Keychain Circle Notification")),
+    // A notification can have buttons, also one of ours.
+    macos_prompt(Identity::BundleIdentity("com.apple.notificationcenterui")),
+    macos_prompt(Identity::Executable("NotificationCenter")),
 ];
 
 /// Which class of [`OPERATOR_APPS`] `identity`, a bundle identity or an
@@ -1479,8 +1548,45 @@ mod tests {
             "ALFONSO.EXE",
             r"C:\Program Files\Alfonso\Alfonso.exe",
             "alfonso",
+            "com.apple.UserNotificationCenter",
+            "com.apple.usernotificationcenter",
+            "/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter",
+            "com.apple.tcc.AuthorizationPromptService",
+            "com.apple.CoreLocationAgent",
+            "com.apple.accessibility.universalAccessAuthWarn",
+            "com.apple.universalaccessAuthWarn",
+            "com.apple.coreservices.uiagent",
+            "COM.APPLE.SECURITYAGENT",
+            "SecurityAgent",
+            "com.apple.LocalAuthentication.UIAgent",
+            "coreautha",
+            "com.apple.LocalAuthenticationRemoteService",
+            "com.apple.NetAuthAgent",
+            "com.apple.PlatformSSO.PlatformSSOUIAgent",
+            "com.apple.security.Keychain-Circle-Notification",
+            "com.apple.notificationcenterui",
+            "NotificationCenter",
         ] {
             assert!(identity_blocked(identity), "{identity}");
+        }
+    }
+
+    /// Not even the agent that develops the desktop app may use them.
+    #[test]
+    fn the_prompts_of_macos_are_refused_to_every_agent() {
+        for prompt in OPERATOR_APPS.iter().filter(|app| {
+            matches!(app.identity, Identity::BundleIdentity(id) if id.starts_with("com.apple."))
+        }) {
+            let Identity::BundleIdentity(identity) = prompt.identity else {
+                unreachable!()
+            };
+            assert_eq!(identity_class(identity), Some(Class::Always), "{identity}");
+            let sighting = Sighting {
+                bundle_identity: Some(identity.to_ascii_uppercase()),
+                executable: None,
+                titles: Vec::new(),
+            };
+            assert_eq!(sighting.verdict(), Verdict::Blocked, "{identity}");
         }
     }
 
@@ -1514,6 +1620,10 @@ mod tests {
             "io.cortexkit.alfonso",
             "com.apple.ScreenContinuityX",
             "com.apple.Safari",
+            "com.apple.UserNotificationCenterX",
+            "com.apple.systempreferences",
+            "com.apple.controlcenter",
+            "com.apple.finder",
             "alfonso-desktop-helper",
             "notepad.exe",
             "",
