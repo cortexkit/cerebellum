@@ -45,11 +45,11 @@ fn shared_writer_020_exact_match_refuses_an_account_before_reading_messages() {
             Ok(())
         })
     };
-    assert_eq!(prior(&mut store, INBOX), Ok(()));
-    assert_eq!(
+    assert!(prior(&mut store, INBOX).is_ok());
+    assert!(matches!(
         prior(&mut store, "account:a1-b2"),
         Err(ErrorCode::AbilityScopeStale)
-    );
+    ));
 }
 
 #[test]
@@ -100,7 +100,9 @@ fn account_picks_follow_current_mailboxes_but_not_junk_or_relocated_messages() {
     }
     db.execute_batch(
         "INSERT INTO mailboxes VALUES (6, 'imap://a1-b2/New');
+        INSERT INTO mailboxes VALUES (7, 'account:a1-b2');
         INSERT INTO messages VALUES (4, 6, 2000, NULL, NULL, 0, 0, 0);
+        INSERT INTO messages VALUES (5, 7, 2000, NULL, NULL, 0, 0, 0);
         UPDATE messages SET mailbox = 2 WHERE ROWID = 1;",
     )
     .unwrap();
@@ -126,6 +128,10 @@ fn account_picks_follow_current_mailboxes_but_not_junk_or_relocated_messages() {
         json!({"type":"error", "code":"ability_item_not_found"})
     );
     assert_eq!(
+        helper.call(Token::Mail, get, json!({"id":"5"}), account.clone()),
+        json!({"type":"error", "code":"ability_item_not_found"})
+    );
+    assert_eq!(
         helper.call(
             Token::Mail,
             get,
@@ -137,5 +143,48 @@ fn account_picks_follow_current_mailboxes_but_not_junk_or_relocated_messages() {
     db.execute_batch("DELETE FROM mailboxes WHERE ROWID IN (1, 2, 3, 6);")
         .unwrap();
     assert_eq!(helper.call(Token::Mail, list, json!({}), account), stale());
+    helper.close();
+}
+
+#[test]
+fn five_hundred_exact_mailboxes_and_a_larger_account_page_without_losing_rows() {
+    let fixture = Fixture::new();
+    let db = fixture.database(MAIL_DB, Token::Mail);
+    db.execute_batch(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<520)
+        INSERT INTO mailboxes SELECT n, printf('imap://large/Box%03d', n) FROM seq;",
+    )
+    .unwrap();
+    let mut helper = fixture.start();
+    for (scope, count) in [
+        (
+            json!({"mailbox":(1..=500).map(|i| format!("imap://large/Box{i:03}")).collect::<Vec<_>>()}),
+            500,
+        ),
+        (json!({"mailbox":["account:large"]}), 520),
+    ] {
+        let mut args = json!({"limit":200});
+        let mut listed = BTreeSet::new();
+        for expected_page in [200, 200, count - 400] {
+            let reply = helper.call(Token::Mail, "mailboxes.list", args.clone(), scope.clone());
+            let next = reply["value"]["next_cursor"].clone();
+            let ids = mailbox_ids(reply);
+            assert_eq!(ids.len(), expected_page);
+            assert!(listed.is_disjoint(&ids));
+            listed.extend(ids);
+            if expected_page == 200 {
+                assert!(next.is_string());
+                args["cursor"] = next;
+            } else {
+                assert!(next.is_null());
+            }
+        }
+        assert_eq!(
+            listed,
+            (1..=count)
+                .map(|i| format!("imap://large/Box{i:03}"))
+                .collect()
+        );
+    }
     helper.close();
 }

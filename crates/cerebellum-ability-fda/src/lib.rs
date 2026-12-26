@@ -396,19 +396,7 @@ impl Store for FdaStore {
             return Err(FAILED);
         }
         let ids = self.read(token, deadline, |_, reader| mailboxes(reader))?;
-        Ok(mail_accounts::labels(self.mail_home(), ids, deadline)?
-            .into_iter()
-            .map(|row| {
-                let detail = row.account.disambiguating_address().map(str::to_owned);
-                ScopeChoice {
-                    id: row.id,
-                    label: row.title,
-                    account: Some(row.account.name),
-                    kind: None,
-                    detail,
-                }
-            })
-            .collect())
+        mail_accounts::choices(self.mail_home(), ids, deadline)
     }
 
     fn call(
@@ -437,7 +425,14 @@ impl Store for FdaStore {
             let ids = self.read(token, deadline, |_, reader| {
                 mail_scope::readable_mailboxes(reader, &scope)
             })?;
-            return container_page(self.mail_home(), ids, deadline, op, &args, &scope);
+            return container_page(
+                self.mail_home(),
+                ids.into_iter().collect(),
+                deadline,
+                op,
+                &args,
+                &scope,
+            );
         }
         self.read(token, deadline, |root, reader| match (token, op) {
             (Token::Mail, "messages.list") => message_page(reader, &args, &scope, None),
@@ -1920,6 +1915,9 @@ mod tests {
         assert_eq!(
             helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"})),
             json!({"type":"result","value":{"choices":[
+                {"id":"account:a","label":"Another account 1"},
+                {"id":"account:b","label":"Another account 2"},
+                {"id":"account:local","label":"On My Mac"},
                 {"id":"imap://a/INBOX","label":"INBOX","account":"Another account 1"},
                 {"id":"imap://b/INBOX","label":"INBOX","account":"Another account 2"},
                 {"id":"local:///Saved%20Mail/%E2%9C%93","label":"Saved Mail/✓","account":"On My Mac"}
