@@ -119,6 +119,9 @@ fn a_terminals_card_offers_no_lasting_choice() {
 #[test]
 fn a_runtime_that_many_apps_share_gets_no_lasting_choice_of_its_own() {
     let grants = grants();
+    grants
+        .agent_grants()
+        .apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
     let caller = GrantCaller::new("conversation".into(), FONSO.into(), true);
     for runtime in [
         "com.apple.python3",
@@ -297,6 +300,9 @@ fn only_a_whole_computer_yes_that_ends_covers_a_terminal() {
 #[tokio::test]
 async fn the_signed_apps_setting_lets_no_terminal_through() {
     let (grants, file) = saved(vec![]);
+    grants
+        .agent_grants()
+        .apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
     let service = CardService::new();
     let mut consent = context(TestCarrier::new(&service));
     consent.approvals.signed_apps = true;
@@ -664,6 +670,13 @@ impl Clocks {
 
     /// The grants as a newly started module reads them from this file.
     fn over(file: Arc<InMemoryAgentGrantStorage>) -> Self {
+        Self::with(file, |store| store)
+    }
+
+    fn with(
+        file: Arc<InMemoryAgentGrantStorage>,
+        change: impl FnOnce(AgentGrants) -> AgentGrants,
+    ) -> Self {
         let uptime = TestWebsiteClock::new();
         uptime.set_ms(1000 * MINUTE);
         let wall = Arc::new(ManualWallClock::at(START));
@@ -676,6 +689,7 @@ impl Clocks {
         )
         .with_clock(wall.clone())
         .with_lease_clock(uptime.clone());
+        let store = change(store);
         let service = CardService::new();
         Self {
             grants: Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store))),
@@ -1000,10 +1014,10 @@ async fn a_removal_holds_back_older_answers_that_would_give_any_of_it_back() {
     }
 }
 
-/// The cards are saved and what was removed isn't, so nobody knows after a restart
-/// whether the permission of such an answer was removed in between.
+/// What was removed can't be read, so nobody knows after a restart whether the
+/// permission of such an answer was removed in between.
 #[tokio::test]
-async fn an_answer_from_before_the_start_gives_no_app_permission() {
+async fn without_the_saved_removals_an_answer_from_before_the_start_gives_no_app_permission() {
     use AnswerTime::{Answered, RaisedNoEarlierThan, Unknown};
     const UPTIME: u64 = 1000 * MINUTE;
     for (time, uptime_ms, counts) in [
@@ -1017,7 +1031,7 @@ async fn an_answer_from_before_the_start_gives_no_app_permission() {
         (RaisedNoEarlierThan(START - 1), None, false),
         (Unknown, None, true),
     ] {
-        let clocks = Clocks::new();
+        let clocks = Clocks::with(Arc::default(), AgentGrants::with_unreadable_removals);
         let ask_id = clocks.ask("first", &need(EDITOR)).await;
         clocks.pass(MINUTE);
         clocks.apply(&ask_id, ALLOW_ALWAYS, time, uptime_ms);
@@ -1330,6 +1344,7 @@ async fn an_ended_yes_does_not_keep_the_signed_apps_setting_from_working() {
     ended.expires_at_ms = Some(START + 30 * MINUTE);
     let store = clocks.grants.agent_grants();
     store.seed_grant(ended, START).unwrap();
+    store.apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
     let caller = &clocks.consent.caller;
     clocks.uptime.advance_ms(30 * MINUTE);
     let used = clocks.grants.grant_signed_app(caller, &need(EDITOR));

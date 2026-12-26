@@ -26,20 +26,27 @@ struct State {
 pub(super) struct AppApprovalExceptions {
     path: Option<PathBuf>,
     state: Result<State, AgentGrantStoreError>,
+    /// The file lacks what `state` has, because it couldn't be written.
+    unsaved: bool,
 }
 
 impl AppApprovalExceptions {
-    fn empty() -> State {
+    fn holding(exceptions: Vec<Exception>) -> State {
         State {
             version: APP_APPROVAL_EXCEPTIONS_FORMAT.version,
-            exceptions: Vec::new(),
+            exceptions,
         }
+    }
+
+    fn empty() -> State {
+        Self::holding(Vec::new())
     }
 
     pub(super) fn in_memory() -> Self {
         Self {
             path: None,
             state: Ok(Self::empty()),
+            unsaved: false,
         }
     }
 
@@ -75,6 +82,7 @@ impl AppApprovalExceptions {
         Self {
             path: Some(path),
             state,
+            unsaved: false,
         }
     }
 
@@ -87,6 +95,8 @@ impl AppApprovalExceptions {
         })
     }
 
+    /// Ask for this app from now on. If the file can't be written, this run of the
+    /// module still asks, and [`Self::flush`] tries again.
     pub(super) fn withdraw(
         &mut self,
         agent_id: &str,
@@ -105,7 +115,18 @@ impl AppApprovalExceptions {
             app: app.into(),
             withdrawn_at_ms: now_ms,
         });
-        self.save(next)
+        self.save(next.clone()).inspect_err(|_| {
+            self.state = Ok(Self::holding(next));
+            self.unsaved = true;
+        })
+    }
+
+    pub(super) fn flush(&mut self) -> Result<(), AgentGrantStoreError> {
+        let unsaved = match &self.state {
+            Ok(state) if self.unsaved => state.exceptions.clone(),
+            _ => return Ok(()),
+        };
+        self.save(unsaved)
     }
 
     pub(super) fn clear(&mut self, agent_id: &str, app: &str) {
@@ -147,10 +168,7 @@ impl AppApprovalExceptions {
     }
 
     fn save(&mut self, exceptions: Vec<Exception>) -> Result<(), AgentGrantStoreError> {
-        let next = State {
-            version: APP_APPROVAL_EXCEPTIONS_FORMAT.version,
-            exceptions,
-        };
+        let next = Self::holding(exceptions);
         if let Some(path) = self.path.as_deref() {
             let failed = |error: &dyn std::fmt::Display| AgentGrantStoreError::WriteFailed {
                 detail: format!("app approval exceptions: {error}"),
@@ -159,6 +177,7 @@ impl AppApprovalExceptions {
             save_private_atomic(path, &bytes).map_err(|error| failed(&error))?;
         }
         self.state = Ok(next);
+        self.unsaved = false;
         Ok(())
     }
 }

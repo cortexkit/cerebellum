@@ -3,11 +3,11 @@
 //! lowercase hex fingerprint, and `peer_build: "production"` only for a phone
 //! whose production build the daemon attested. Every id here is synthetic.
 
-use super::grant::{allow, assert_no_effect, check_reply, confirmation, recv};
+use super::grant::{
+    allow, assert_no_effect, check_reply, confirmation, recv, FIRST_CALENDAR as SUMMARY,
+};
 use super::*;
 use crate::test_support::HANG_GUARD;
-
-const SUMMARY: &str = "Turn on Calendar for this Fonso";
 
 fn production() -> RouteBindPeer {
     RouteBindPeer::new().with_peer_build(Some("production".into()))

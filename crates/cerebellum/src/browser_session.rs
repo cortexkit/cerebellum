@@ -184,8 +184,6 @@ impl HandoffOutcome {
 struct Handoff {
     generation: u64,
     origin: String,
-    profile: String,
-    profile_name: String,
     opened_at: MonoInstant,
     expires_at: MonoInstant,
     opening_cookie_names: BTreeSet<String>,
@@ -222,9 +220,15 @@ pub struct PresentedHandoff {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresentRefusal {
     NoSession,
-    OriginMismatch { current_origin: String },
+    OriginMismatch {
+        current_origin: String,
+    },
     HandoffOpen,
-    PresentFailed { error_text: String },
+    /// The possible sign-in couldn't be saved, so the window wasn't shown.
+    LoginNotRecorded,
+    PresentFailed {
+        error_text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2447,19 +2451,6 @@ impl BrowserSessions {
         self.legacy_ownership.store(!enabled, Ordering::Release);
         self
     }
-    /// A handoff that ends without an observed login (it expired, or the
-    /// caller closed it) may still have ended signed in: the person can finish
-    /// signing in between checks, or on a page the checks do not recognize.
-    /// Its site therefore counts as possibly signed in, so the profile's page
-    /// content counts as private. Best effort: an unrecorded login only makes
-    /// the record incomplete, and a failed write already makes the whole login
-    /// store count as signed in.
-    fn note_possible_login(&self, handoff: &Handoff) {
-        let _ = self
-            .signed_in
-            .record(&handoff.profile, &handoff.profile_name, &handoff.origin);
-    }
-
     pub fn with_signed_in_domains(
         mut self,
         signed_in: Arc<crate::browser_signed_in::SignedInDomains>,
@@ -2879,6 +2870,8 @@ impl BrowserSessions {
 
         let job_route = route_key.to_owned();
         let job_origin = origin.to_owned();
+        let signed_in = Arc::clone(&self.signed_in);
+        let (job_profile, job_profile_name) = (profile.to_owned(), profile_name.to_owned());
         let (opening_cookie_names, saw_credential_field) = cell
             .handoff_job(admission.terminal.clone(), move |process| {
                 let route_key = job_route.as_str();
@@ -2893,6 +2886,14 @@ impl BrowserSessions {
                 if current_origin != origin {
                     return Err(PresentRefusal::OriginMismatch { current_origin });
                 }
+                // While the person has the window, they can sign in here or
+                // anywhere else, and nothing reliably sees it: the browser can
+                // quit first, or the page checks don't recognize the login.
+                // Saved before the window shows, the record holds however the
+                // handoff ends.
+                signed_in
+                    .record_handoff(&job_profile, &job_profile_name, origin)
+                    .map_err(|_| PresentRefusal::LoginNotRecorded)?;
                 process.present(route_key, deadline_ms).map_err(|error| {
                     PresentRefusal::PresentFailed {
                         error_text: navigation_drive_error_text(error),
@@ -2928,8 +2929,6 @@ impl BrowserSessions {
         meta.handoff = Some(HandoffState::Open(Handoff {
             generation,
             origin: origin.to_string(),
-            profile: profile.to_string(),
-            profile_name: profile_name.to_string(),
             opened_at,
             expires_at,
             opening_cookie_names,
@@ -2970,20 +2969,17 @@ impl BrowserSessions {
         let mut meta = cell.meta().map_err(|_| ResumeRefusal::NoHandoff)?;
         let handoff = meta.handoff.take().ok_or(ResumeRefusal::NoHandoff)?;
         let (closed, should_journal) = match handoff {
-            HandoffState::Open(handoff) => {
-                self.note_possible_login(&handoff);
-                (
-                    ClosedHandoff {
-                        outcome: if clock.now() >= handoff.expires_at {
-                            HandoffOutcome::Expired
-                        } else {
-                            HandoffOutcome::ClosedByCaller
-                        },
-                        handoff,
+            HandoffState::Open(handoff) => (
+                ClosedHandoff {
+                    outcome: if clock.now() >= handoff.expires_at {
+                        HandoffOutcome::Expired
+                    } else {
+                        HandoffOutcome::ClosedByCaller
                     },
-                    true,
-                )
-            }
+                    handoff,
+                },
+                true,
+            ),
             HandoffState::Closed(closed) => (closed, false),
         };
         Ok(handoff_close(&closed, should_journal))
@@ -3044,7 +3040,6 @@ impl BrowserSessions {
                 return HandoffPollResult::Gone;
             }
             if clock.now() >= handoff.expires_at {
-                self.note_possible_login(handoff);
                 return close_open_handoff(&mut meta.handoff, HandoffOutcome::Expired)
                     .map_or(HandoffPollResult::Gone, HandoffPollResult::Closed);
             }
@@ -3106,9 +3101,6 @@ impl BrowserSessions {
         }
         if matches!(meta.handoff.as_ref(), Some(HandoffState::Open(handoff)) if clock.now() >= handoff.expires_at)
         {
-            if let Some(HandoffState::Open(handoff)) = meta.handoff.as_ref() {
-                self.note_possible_login(handoff);
-            }
             return close_open_handoff(&mut meta.handoff, HandoffOutcome::Expired)
                 .map_or(HandoffPollResult::Gone, HandoffPollResult::Closed);
         }
@@ -3132,17 +3124,6 @@ impl BrowserSessions {
             handoff.cookie_names_added = cookie_names_added;
         }
         let result = if observed {
-            // Record the login before releasing human control, so a racing type
-            // cannot slip through the signed-out baseline after login completes.
-            if let Some(HandoffState::Open(handoff)) = meta.handoff.as_ref() {
-                if self
-                    .signed_in
-                    .record(&handoff.profile, &handoff.profile_name, &origin)
-                    .is_err()
-                {
-                    return HandoffPollResult::Open;
-                }
-            }
             close_open_handoff(&mut meta.handoff, HandoffOutcome::LoginObserved)
                 .map_or(HandoffPollResult::Gone, HandoffPollResult::Closed)
         } else {
@@ -4456,6 +4437,7 @@ mod tests {
     use crate::test_support::HANG_GUARD;
     use cerebellum_core::clock::FakeClock;
 
+    mod handoff_login_record;
     mod shutdown_cut;
 
     fn config() -> BrowserConfig {
@@ -6013,49 +5995,6 @@ mod tests {
         assert_eq!(blocked.expires_in_ms, 0);
         let resumed = sessions.resume("route", &clock).unwrap();
         assert_eq!(resumed.outcome, HandoffOutcome::Expired);
-    }
-
-    /// A handoff that ends unobserved, whether the caller closes it or it
-    /// expires, leaves its site recorded as possibly signed in.
-    #[test]
-    fn an_unobserved_handoff_ending_counts_as_a_possible_login() {
-        for expire in [false, true] {
-            let sessions = BrowserSessions::default();
-            let mut clock = FakeClock::new();
-            let _ = handoff_session(&sessions, &clock);
-            sessions
-                .signed_in
-                .initialize_profile("route", "default", "fresh", true)
-                .unwrap();
-            assert!(!sessions.signed_in.has_login_evidence("route", "default"));
-            let presented = sessions
-                .present("route", "https://login.example", 10, &clock)
-                .unwrap();
-            let outcome = if expire {
-                clock.advance(Duration::from_millis(HANDOFF_DURATION_MS));
-                match sessions.poll_handoff("route", presented.generation, 10, &clock) {
-                    HandoffPollResult::Closed(closed) => closed.outcome,
-                    other => panic!("expected a closed handoff, got {other:?}"),
-                }
-            } else {
-                sessions.resume("route", &clock).unwrap().outcome
-            };
-            assert_eq!(
-                outcome,
-                if expire {
-                    HandoffOutcome::Expired
-                } else {
-                    HandoffOutcome::ClosedByCaller
-                }
-            );
-            assert!(
-                sessions.signed_in.has_login_evidence("route", "default"),
-                "{outcome:?}"
-            );
-            assert!(sessions
-                .signed_in
-                .is_signed_in("route", "default", "https://login.example"));
-        }
     }
 
     #[test]

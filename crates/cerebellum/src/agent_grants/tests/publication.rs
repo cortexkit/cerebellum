@@ -130,6 +130,7 @@ fn saved_failed_and_recovered_changes_all_exclude_a_launch() {
 #[test]
 fn a_write_with_nothing_to_change_refuses_no_launch() {
     let (_, store) = probed();
+    store.apply_app_approval(AppApproval::SignedApps);
     let mut setting = row();
     setting.card_ref = Some(SETTING_APP_APPROVAL.into());
     assert_publishes(&store, || {

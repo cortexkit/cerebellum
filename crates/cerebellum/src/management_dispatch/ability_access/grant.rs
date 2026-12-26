@@ -1,6 +1,8 @@
 use super::{
-    catalog_refusal, desktop_operator, invalid, mail_address, pick_refusal, refusal, resolve_named,
-    GrantItem, GrantParams, RequestedPicks,
+    catalog_refusal,
+    chosen::{self, Chosen},
+    desktop_operator, invalid, mail_address, pick_refusal, refusal, resolve_named, GrantItem,
+    GrantParams, RequestedPicks,
 };
 use crate::ability_catalog::{
     lookup::{self, ResolvedPackage},
@@ -38,6 +40,8 @@ struct Checked {
     picks: Picks,
     /// The grant this one replaces, if any. Its addresses stay offered.
     saved: Option<GrantRow>,
+    /// The picked calendars, mailboxes and the like, for the confirmation.
+    chosen: Vec<Chosen>,
 }
 
 /// One `items` entry that passed its checks, held until the confirmation.
@@ -93,6 +97,7 @@ impl Call<'_> {
                     version,
                     picks,
                     saved,
+                    chosen: Vec::new(),
                 });
             }
         };
@@ -113,6 +118,7 @@ impl Call<'_> {
                 version,
                 picks,
                 saved,
+                chosen: chosen::of(&offer, selections),
             }),
             Err(error) => Err(Some(invalid(
                 "picks",
@@ -124,11 +130,12 @@ impl Call<'_> {
     /// Ask the operator once to turn on every ability of `subject`, naming each
     /// by its title. A batch whose titles don't all fit is refused before
     /// anyone is asked. `Err(None)` means the request stopped during the
-    /// confirmation.
+    /// confirmation. `chosen` is what was picked for a single ability.
     async fn confirm(
         &self,
         subject: Subject<'_>,
         titles: &[Named<'_>],
+        chosen: &[Chosen],
     ) -> Result<(), Option<Value>> {
         let name = match self.planes.management.ability_fleet_identity() {
             Some(fleet) => fleet.name(subject.agent_id).await,
@@ -151,7 +158,12 @@ impl Call<'_> {
             }] => {
                 mail_address::confirmation(title, name.as_deref(), address, CONFIRM_SUMMARY_LIMIT)
             }
-            _ => summary(titles, name.as_deref()),
+            _ => chosen::line(
+                |name| summary(titles, name),
+                name.as_deref(),
+                chosen,
+                CONFIRM_SUMMARY_LIMIT,
+            ),
         };
         match operator_confirmation::confirm(
             self.frame,
@@ -179,6 +191,7 @@ impl Call<'_> {
             version,
             picks,
             saved,
+            ..
         }: &Checked,
         requested: &RequestedPicks<'_>,
     ) -> Result<AbilityVersion, Option<Value>> {
@@ -343,7 +356,7 @@ impl Call<'_> {
             abilities: &[&ability],
         };
         let named = Named::new(title(package), &checked.picks);
-        if let Err(reply) = self.confirm(subject, &[named]).await {
+        if let Err(reply) = self.confirm(subject, &[named], &checked.chosen).await {
             return Ok(reply);
         }
         let result = self
@@ -403,7 +416,7 @@ impl Call<'_> {
             agent_id,
             abilities: &abilities,
         };
-        if let Err(reply) = self.confirm(subject, &titles).await {
+        if let Err(reply) = self.confirm(subject, &titles, &[]).await {
             return Ok(reply);
         }
         let result = self.commit_items(store, agent_id, checked).await;

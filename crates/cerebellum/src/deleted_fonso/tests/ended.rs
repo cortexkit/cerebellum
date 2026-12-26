@@ -21,6 +21,7 @@ fn setting_saves_an_app(planes: &Planes, agent: &str) -> bool {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let app = format!("com.example.app{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let grants = planes.management.agent_grants();
+    grants.apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
     let mut row: AgentGrant = serde_json::from_value(app_row(agent)).unwrap();
     row.subject = crate::agent_grants::GrantSubject::App(app);
     row.card_ref = Some(crate::agent_grants::SETTING_APP_APPROVAL.into());

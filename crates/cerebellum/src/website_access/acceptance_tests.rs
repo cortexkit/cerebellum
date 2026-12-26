@@ -30,6 +30,8 @@ use subc_client_rs::config::{
 };
 use subc_config::{Layer, LayerValue, Schema, ValidationContext};
 
+mod removed;
+
 const ORIGIN: &str = "https://app.example.com:8443";
 const PUBLIC: &str = "https://app.example.com";
 const SIBLING: &str = "https://shop.example.com";

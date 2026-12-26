@@ -330,11 +330,14 @@ impl Session {
         }
     }
 
+    /// `unreadable` is called when the settings may have changed and nobody can say
+    /// what they are now. The next ones that can be read are applied as usual.
     pub(crate) async fn live(
         &self,
         writer: &mpsc::Sender<Frame>,
         mut pending_report: Option<ApplyReport>,
         apply: impl Fn(LiveSettings),
+        unreadable: impl Fn(),
     ) {
         // Set while a refresh is owed: the hint that asked for it was consumed
         // by a GET that timed out or failed, so the next attempt must not wait
@@ -357,17 +360,23 @@ impl Session {
                 // No usable reply (timed out, lost, or malformed): retry. A
                 // refusal is an answer; the daemon hints when that changes.
                 Err(code) => {
+                    unreadable();
                     retry = code.is_none().then(|| next_retry(retry));
                     continue;
                 }
             };
             retry = None;
             let Some(view) = reply.pending.or(reply.active) else {
+                unreadable();
                 continue;
             };
             let result = config_apply(&view).map(&apply);
             if result.is_ok() {
                 self.mark_applied();
+            } else if view.status != ConfigStatus::Pending {
+                // The daemon doesn't put a pending view in force that is refused
+                // here, so the earlier settings still stand then.
+                unreadable();
             }
             pending_report = report(&view, result, received_at);
         }

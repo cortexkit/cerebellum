@@ -33,6 +33,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::computer_grants::GRANT_STORE_FORMAT,
         crate::agent_grants::AGENT_GRANT_STORE_FORMAT,
         crate::agent_grants::APP_APPROVAL_EXCEPTIONS_FORMAT,
+        // It raises no floor: an older build can do without the file.
+        crate::agent_grants::REMOVALS_FORMAT,
         crate::ability_grants::ABILITY_GRANTS_FORMAT,
         crate::email_rules::FORMAT,
         // These two raise no floor: an older build can do without the files. What it

@@ -219,7 +219,7 @@ impl AgentGrants {
         // Without one of them there is nothing to write.
         let some = self.live_rows(Some(&choice.agent_id), self.now_ms());
         if some.is_ok_and(|rows| rows.iter().any(|row| !row.is_shared() && replaced(row))) {
-            let _ = crate::journal::off_worker(|| self.revoke_matching(self.now_ms(), replaced));
+            let _ = crate::journal::off_worker(|| self.drop_replaced(replaced));
         }
     }
 

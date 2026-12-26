@@ -8,7 +8,8 @@
 //! of this program reads that file, and it would keep such a permission after the
 //! person has removed it everywhere.
 
-use super::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+use super::removals::{overlap, Removed};
+use super::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantState, GrantSubject};
 use crate::authorization::{HazardClass, Severity};
 use crate::fleet_permissions::SignedRow;
 
@@ -134,6 +135,36 @@ impl AgentGrants {
         self.state.lock().websites.stand_ins()
     }
 
+    /// Which permissions go when these rows and stand-ins are put in force: an answer
+    /// that is older than this doesn't bring them back. That the computer left its group
+    /// counts as well. A row whose place another one takes wasn't taken away, and the
+    /// answer that brought the other one is older than this moment and has to count.
+    fn taken_away(
+        &self,
+        state: &GrantState,
+        rows: Option<&[SharedRow]>,
+        stand_ins: &[String],
+    ) -> Vec<Removed> {
+        let ended = state.websites.stand_ins().into_iter().map(|(row, _)| row);
+        let mut taken: Vec<AgentGrant> = ended.filter(|row| stand_ins.contains(&row.id)).collect();
+        let is_in = |rows: &[SharedRow], id: &str| rows.iter().any(|row| row.id() == id);
+        if let Some(rows) = rows {
+            let old = state.shared().iter().filter_map(SharedRow::counting);
+            taken.extend(old.filter(|old| !is_in(rows, &old.id)).cloned());
+        }
+        let rows = rows.unwrap_or_default();
+        taken.retain(|gone| {
+            let mut new = rows.iter().filter(|row| !is_in(state.shared(), row.id()));
+            !self.has_ended(gone.holder.agent_id())
+                && !new.any(|new| {
+                    new.terms().holder == gone.holder
+                        && overlap(&new.terms().subject, &gone.subject)
+                })
+        });
+        let subject = |row: AgentGrant| (row.holder, row.browser_target, row.subject);
+        taken.into_iter().map(subject).collect()
+    }
+
     /// Put these rows in force in place of the ones before (`None` leaves them as they
     /// are), end the stand-ins with these ids, and wake every action whose row is gone.
     /// Returns the ids that are gone but were in use.
@@ -148,6 +179,11 @@ impl AgentGrants {
         // uses, so that none is registered under a row that is going.
         let active = super::lock(&self.active);
         let mut state = self.state.write();
+        let taken = self.taken_away(&state, rows.as_deref(), stand_ins);
+        if !taken.is_empty() {
+            let at = self.moment();
+            state.removals.record(taken, at);
+        }
         let mut gone = state.end_stand_ins(stand_ins);
         let mut changed = !gone.is_empty();
         if let Some(rows) = rows {

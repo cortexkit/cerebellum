@@ -24,6 +24,7 @@ impl AgentGrants {
                 );
             }
             agents.extend(state.shared().iter().map(|row| row.agent_id().to_owned()));
+            agents.extend(state.removals.agents());
         }
         agents.extend(self.fleet.agents_waiting());
         agents.extend(lock(&self.app_approval_exceptions).agents());
@@ -70,6 +71,8 @@ impl AgentGrants {
         // The exceptions go last. Without them a setting could grant an app.
         let removed = lock(&self.app_approval_exceptions).remove_agent(agent)?;
         counts.add("app_approval_exceptions", removed);
+        let removed = state.removals.remove_agent(agent)?;
+        counts.add("permission_removals", removed);
         match &self.legacy {
             Some(legacy) => legacy.remove_agent(agent, counts),
             None => Ok(()),

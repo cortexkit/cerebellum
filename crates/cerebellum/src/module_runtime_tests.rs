@@ -299,9 +299,14 @@ async fn settings_view_from_an_unknown_layer_is_neither_applied_nor_reviewed() {
     let (writer, mut sent) = mpsc::channel(8);
     let session = Session::new(PROTOCOL_VERSION);
     let (installed, mut updates) = tokio::sync::watch::channel(None);
-    let driver = session.live(&writer, None, move |settings| {
-        installed.send_replace(Some(settings.app_use));
-    });
+    let driver = session.live(
+        &writer,
+        None,
+        move |settings| {
+            installed.send_replace(Some(settings.app_use));
+        },
+        || {},
+    );
     let daemon = async {
         session
             .review(
@@ -772,9 +777,14 @@ async fn settings_live_hint_fetches_and_applies_a_new_view_without_restart() {
     let (writer, mut sent) = mpsc::channel(8);
     let session = Session::new(PROTOCOL_VERSION);
     let (installed, mut updates) = tokio::sync::watch::channel(LiveSettings::default());
-    let driver = session.live(&writer, None, move |settings| {
-        installed.send_replace(settings);
-    });
+    let driver = session.live(
+        &writer,
+        None,
+        move |settings| {
+            installed.send_replace(settings);
+        },
+        || {},
+    );
     let daemon = async {
         assert!(session.take(&frame(
             FrameType::Push,
@@ -822,9 +832,14 @@ async fn settings_live_retries_a_refresh_whose_reply_never_came() {
     let session = Session::new(PROTOCOL_VERSION);
     session.mark_applied();
     let (installed, mut updates) = tokio::sync::watch::channel(LiveSettings::default());
-    let driver = session.live(&writer, None, move |settings| {
-        installed.send_replace(settings);
-    });
+    let driver = session.live(
+        &writer,
+        None,
+        move |settings| {
+            installed.send_replace(settings);
+        },
+        || {},
+    );
     let daemon = async {
         assert!(session.take(&frame(
             FrameType::Push,
@@ -866,9 +881,14 @@ async fn settings_live_refreshes_before_resending_an_unanswered_apply_report() {
     let (writer, mut sent) = mpsc::channel(8);
     let session = Session::new(PROTOCOL_VERSION);
     let (installed, mut updates) = tokio::sync::watch::channel(LiveSettings::default());
-    let driver = session.live(&writer, None, move |settings| {
-        installed.send_replace(settings);
-    });
+    let driver = session.live(
+        &writer,
+        None,
+        move |settings| {
+            installed.send_replace(settings);
+        },
+        || {},
+    );
     let daemon = async {
         offer_settings_attempt(&session, &mut sent, 34).await;
         updates.changed().await.unwrap();
@@ -959,9 +979,14 @@ async fn settings_live_does_not_resend_when_the_unanswered_ack_had_landed() {
     let (writer, mut sent) = mpsc::channel(8);
     let session = Session::new(PROTOCOL_VERSION);
     let (installed, mut updates) = tokio::sync::watch::channel(LiveSettings::default());
-    let driver = session.live(&writer, None, move |settings| {
-        installed.send_replace(settings);
-    });
+    let driver = session.live(
+        &writer,
+        None,
+        move |settings| {
+            installed.send_replace(settings);
+        },
+        || {},
+    );
     let daemon = async {
         offer_settings_attempt(&session, &mut sent, 34).await;
         updates.changed().await.unwrap();
@@ -986,7 +1011,7 @@ async fn settings_live_does_not_resend_when_the_unanswered_ack_had_landed() {
 async fn settings_live_stops_resending_after_the_delivery_window() {
     let (writer, mut sent) = mpsc::channel(8);
     let session = Session::new(PROTOCOL_VERSION);
-    let driver = session.live(&writer, None, |_| {});
+    let driver = session.live(&writer, None, |_| {}, || {});
     let daemon = async {
         offer_settings_attempt(&session, &mut sent, 34).await;
         let first = next_settings_request(&mut sent, "config.applied").await;
@@ -1019,7 +1044,7 @@ async fn settings_live_drops_an_unanswered_report_on_reconnect() {
     for (attempt, disconnect) in [(34, true), (35, false)] {
         let (writer, mut sent) = mpsc::channel(8);
         let session = Session::new(PROTOCOL_VERSION);
-        let driver = session.live(&writer, None, |_| {});
+        let driver = session.live(&writer, None, |_| {}, || {});
         let daemon = async {
             offer_settings_attempt(&session, &mut sent, attempt).await;
             let report = next_settings_request(&mut sent, "config.applied").await;

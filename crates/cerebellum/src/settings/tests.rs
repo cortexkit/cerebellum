@@ -366,9 +366,14 @@ async fn live_website_access_rejects_an_unknown_value_without_replacing_live_set
     let (writer, mut sent) = mpsc::channel::<Frame>(8);
     let session = Session::new(PROTOCOL_VERSION);
     let (installed, mut updates) = watch::channel(LiveSettings::default());
-    let driver = session.live(&writer, None, move |settings| {
-        installed.send_replace(settings);
-    });
+    let driver = session.live(
+        &writer,
+        None,
+        move |settings| {
+            installed.send_replace(settings);
+        },
+        || panic!("a refused pending view leaves the settings in force"),
+    );
     let daemon = async {
         for (generation, value, mode) in [
             (1, "full_site", Some(WebsiteAccessMode::FullSite)),

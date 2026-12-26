@@ -2484,7 +2484,7 @@ async fn baseline_login_record_survives_plane_restart() {
     let state: Value = serde_json::from_str(&bytes).unwrap();
     assert_eq!(
         state,
-        json!({"version":1,"profiles":{AGENT:{"default":{"domains":["example.com"],"signed_in_coverage":"complete","profile_uuid":"fixture-pj-standing-agent-default"}}}})
+        json!({"version":1,"profiles":{AGENT:{"default":{"domains":["example.com"],"signed_in_coverage":"incomplete","profile_uuid":"fixture-pj-standing-agent-default"}}}})
     );
     assert!(!bytes.contains("https://"));
     assert!(!bytes.contains("session"));

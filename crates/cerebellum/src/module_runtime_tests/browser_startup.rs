@@ -314,7 +314,7 @@ async fn stage_browser_edit(planes: &Planes, mode: &str, result: &str) {
     let (writer, mut outgoing) = mpsc::channel(8);
     let session = Session::new(PROTOCOL_VERSION);
     session.mark_applied();
-    let server = session.live(&writer, None, |live| apply_live(planes, live));
+    let server = session.live(&writer, None, |live| apply_live(planes, live), || {});
     let daemon = async {
         assert!(session.take(&frame(
             FrameType::Push,
@@ -398,4 +398,102 @@ async fn detect_and_launch_keep_the_applied_browser_choice_until_restart() {
     time::timeout(WAIT, ResolutionWorkers::shared().wait_until_idle())
         .await
         .unwrap();
+}
+
+/// Settings as they arrive decide whether an app that was used without a card may
+/// still be used, also when the newest ones can't be read.
+#[tokio::test]
+async fn delivered_settings_decide_whether_an_app_counts_without_a_card() {
+    use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject, SETTING_APP_APPROVAL};
+
+    let mut planes = planes(Default::default());
+    let store = Arc::new(crate::agent_grants::AgentGrants::in_memory(Some(
+        "machine".into(),
+    )));
+    planes.management = Arc::new(
+        crate::management::ManagementPlane::new(Arc::new(
+            crate::management::PlatformResolver::new(),
+        ))
+        .with_agent_grants(store.clone()),
+    );
+    let row = AgentGrant {
+        id: String::new(),
+        holder: GrantHolder::Head {
+            agent_id: "agent".into(),
+        },
+        subject: GrantSubject::App("com.example.editor".into()),
+        browser_target: None,
+        machine_uuid: "machine".into(),
+        granted_at_ms: store.now_ms(),
+        expires_at_ms: None,
+        card_ref: Some(SETTING_APP_APPROVAL.into()),
+        max_level: 4,
+        hazards: vec![],
+        team_id: None,
+        designated_requirement: Some("requirement".into()),
+    };
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let session = Session::new(PROTOCOL_VERSION);
+    session.mark_applied();
+    let done = tokio::sync::Notify::new();
+    let server = session.live(
+        &writer,
+        None,
+        |live| {
+            apply_live(&planes, live);
+            done.notify_one();
+        },
+        || {
+            settings_unreadable(&planes);
+            done.notify_one();
+        },
+    );
+    let daemon = async {
+        for (setting, counts) in [
+            ("signed_apps", true),
+            ("neither", false),
+            ("signed_apps", true),
+            ("each_app", false),
+        ] {
+            assert!(session.take(&frame(
+                FrameType::Push,
+                0,
+                0,
+                0,
+                json!({"op":"config.changed", "generation":1, "fields":["/computer_use/app_approval"]})
+            )));
+            let get = next_settings_request(&mut outgoing, "config.get").await;
+            let mut view = view(None, ConfigStatus::Active);
+            view.effective["computer_use"]["app_approval"] = json!(setting);
+            answer_settings(&session, &get, get_reply(view));
+            done.notified().await;
+            let _ = store.issue_from_app_setting(row.clone(), store.now_ms());
+            let rows = store.live_rows(None, store.now_ms()).unwrap();
+            assert_eq!(rows.len(), usize::from(counts), "{setting}");
+        }
+        // No answer that can be used: a switch back could be hidden behind it.
+        store.apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
+        assert!(session.take(&frame(
+            FrameType::Push,
+            0,
+            0,
+            0,
+            json!({"op":"config.changed", "generation":2, "fields":["/computer_use/app_approval"]})
+        )));
+        let get = next_settings_request(&mut outgoing, "config.get").await;
+        answer_settings(
+            &session,
+            &get,
+            json!({"op":"config.get", "active":"unknown"}),
+        );
+        done.notified().await;
+        assert!(!store
+            .issue_from_app_setting(row.clone(), store.now_ms())
+            .unwrap());
+    };
+    time::timeout(WAIT, async {
+        tokio::select! { () = server => panic!("settings watcher exited"), () = daemon => {} }
+    })
+    .await
+    .unwrap();
 }

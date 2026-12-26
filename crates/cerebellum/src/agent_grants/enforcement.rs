@@ -20,6 +20,7 @@ use super::publication::HeldPublications;
 use super::{
     lock, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, BrowserTarget,
     GrantCell, GrantHolder, GrantState, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
+    Why,
 };
 
 pub(super) mod classification;
@@ -512,7 +513,7 @@ impl AgentGrants {
         // setback. It cannot prove a grant was accepted after the revoke.
         let result = self.revoke_matching_inner(
             now_ms,
-            true,
+            Why::Removed { exact: true },
             |row| {
                 if row.id != id {
                     return false;

@@ -25,6 +25,7 @@
   "mail-restart": 1,
   "mail-temporary-signature": 1,
   "open-app-launch-history": 1,
+  "permission-removals": 1,
   "permission-restart": 1,
   "private-content-marks": 4,
   "profile-custody-lock": 2,

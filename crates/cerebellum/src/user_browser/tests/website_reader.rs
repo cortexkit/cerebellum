@@ -2342,7 +2342,7 @@ async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no
 #[tokio::test]
 async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_registered() {
     for selected in [ALWAYS, PUBLIC_ALWAYS] {
-        let (store, clock) = store_at(T - 1);
+        let (store, clock, uptime) = timed_store_at(T - 1);
         let prior = super::agent_enforcement::seed_level(
             &store,
             BrowserTarget::UserBrowser,
@@ -2366,14 +2366,14 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
         let intent = registered[0].lifecycle.user_browser_grant.as_ref().unwrap();
         assert_eq!(intent.first_insert_choices, [PUBLIC_ALWAYS]);
         assert!(store.revoke(&prior, store.now_ms()).unwrap());
-        clock.advance_ms(29 * MINUTE + 1);
+        // An answer counts only if both clocks say that it came after the removal.
+        clock.advance_ms(1);
+        uptime.advance_ms(1);
+        let answer = answer_accepted(&store, "el_writer", selected, Some(T));
+        clock.advance_ms(29 * MINUTE);
         let fixture = recovered(&store, &registered);
         fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
-        drain(
-            &fixture,
-            vec![answer_accepted(&store, "el_writer", selected, Some(T))],
-        )
-        .await;
+        drain(&fixture, vec![answer]).await;
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
         if selected == ALWAYS {
