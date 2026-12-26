@@ -5,13 +5,12 @@ card kinds, one file per kind, built by the production card builders and
 mapped by `crates/cerebellum/src/cingulate_client/card.rs`. `SHA256SUMS`
 pins each file.
 
-`every_card_kind_matches_its_golden` (in
-`crates/cerebellum/src/cingulate_client/tests.rs`) re-renders every card and
-compares it with its file and the sums. Beside it,
-`every_card_kind_shows_the_phone_what_it_showed_before` proves each card's
-phone-visible fields are byte-identical to the card the reverse elicitation
-lane sent, and `no_card_carries_a_next_step` that the agent's next step stays
-off the card.
+`every_legacy_card_kind_matches_its_golden` (in
+`crates/cerebellum/src/cingulate_client/tests.rs`) renders every card anew and
+compares it with its file and the sums. Beside it, `no_card_carries_a_next_step`
+proves that the agent's next step stays off the card. The module `every_card_kind` in
+`crates/cerebellum/src/consent_card.rs` checks each kind's request, urgency and
+scope in a test of its own, so the test that fails names the kind that changed.
 
 After a deliberate change to a card, run the golden test with
 `CEREBELLUM_WRITE_CINGULATE_CARD_GOLDENS=1` to rewrite the files and the sums,
