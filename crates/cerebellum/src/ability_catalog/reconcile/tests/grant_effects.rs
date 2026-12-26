@@ -219,6 +219,137 @@ async fn an_update_asks_again_only_for_a_new_or_changed_acting_operation() {
     }
 }
 
+fn acting_fixture(adds_operation: bool) -> Fixture {
+    let mut fixture = calendar_fixture();
+    fixture.ability["operations"][0]["acts"] = json!(true);
+    let acts = if adds_operation {
+        let mut operation = fixture.ability["operations"][0].clone();
+        operation["name"] = json!("sample.delete");
+        fixture.ability["operations"]
+            .as_array_mut()
+            .unwrap()
+            .push(operation);
+        2
+    } else {
+        1
+    };
+    fixture.ck["body"]["ability"]["actions"] = json!({"reads": 0, "acts": acts});
+    fixture
+}
+
+#[tokio::test]
+async fn an_install_without_its_old_record_asks_again_before_it_can_act() {
+    for missing_directory in [true, false] {
+        let home = Home::new();
+        let before = home.load();
+        let (old, pin) = publish_fixture(acting_fixture(false), ROOT, "1.0.0", "inc", true);
+        run(&before, &active(1, "old", &[pin], vec![old]), "1")
+            .await
+            .unwrap();
+        for agent in ["agent", "other"] {
+            seed(&before, row(&before, agent).0);
+        }
+        let mut builtin = row(&before, "agent").0;
+        let builtin_name = "@cortexkit/ability-calendar";
+        builtin.ability = builtin_name.into();
+        seed(&before, builtin);
+        let builtin_saved = before.grants.snapshot("agent", builtin_name).unwrap().row;
+        drop(before);
+
+        if missing_directory {
+            fs::remove_dir_all(home.file("")).unwrap();
+        } else {
+            fs::write(home.file(APPLIED_FILE), b"broken").unwrap();
+            assert!(home.try_load().is_err());
+            fs::remove_file(home.file(APPLIED_FILE)).unwrap();
+        }
+        let install = home.load();
+        assert!(install.never_refreshed());
+        let (new, pin) = publish_fixture(acting_fixture(true), ROOT, "2.0.0", "inc", true);
+        run(&install, &next(2, &[pin], vec![new]), "2")
+            .await
+            .unwrap();
+        for agent in ["agent", "other"] {
+            assert!(install.grants.snapshot(agent, ROOT).unwrap().row.is_none());
+            assert!(install.withdrawn(agent, ROOT).unwrap());
+        }
+        assert_eq!(
+            install.events.drain_queued_access_changes(),
+            ["agent", "other"].map(|agent| json!({"agent_id":agent,"ability":ROOT,"state":"none"}))
+        );
+        assert_eq!(install.reports.queued().len(), 2);
+        assert_eq!(
+            install.grants.snapshot("agent", builtin_name).unwrap().row,
+            builtin_saved
+        );
+        install.set_host_reviewed(true);
+        let planes = lookup::planes(&home, &install);
+        let answer =
+            reply(&invoke_with_args(&planes, ROOT, "sample.delete", json!({}), true).await);
+        assert_eq!(answer["outcome"], "ability_off");
+        assert_eq!(answer["message"], "This ability is off for this Fonso.");
+        assert_eq!(
+            answer["remedy"],
+            "Turn on this ability in this Fonso's settings."
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_install_without_its_old_record_narrows_a_read_only_permission() {
+    let home = Home::new();
+    let before = home.load();
+    let (old, pin) = publish_fixture(added_site(), ROOT, "1.0.0", "inc", true);
+    run(&before, &active(1, "old", &[pin], vec![old]), "1")
+        .await
+        .unwrap();
+    let old_row = row(&before, "agent").0;
+    assert!(!old_row.acts_allowed);
+    assert_eq!(old_row.picks.sites, ["https://example.com"]);
+    seed(&before, old_row.clone());
+    drop(before);
+    fs::remove_dir_all(home.file("")).unwrap();
+
+    let install = home.load();
+    let (new, pin) = publish_fixture(calendar_fixture(), ROOT, "2.0.0", "inc", true);
+    run(&install, &next(2, &[pin], vec![new]), "2")
+        .await
+        .unwrap();
+    let kept = install.grants.snapshot("agent", ROOT).unwrap().row.unwrap();
+    assert!(kept.reach.sites.is_empty() && kept.picks.sites.is_empty());
+    assert_eq!(kept.picks.stores, old_row.picks.stores);
+    assert!(!kept.acts_allowed);
+    assert!(!install.withdrawn("agent", ROOT).unwrap());
+    assert!(install.events.drain_queued_access_changes().is_empty());
+}
+
+#[tokio::test]
+async fn the_first_refresh_with_an_intact_installation_record_keeps_acting_permission() {
+    let home = Home::new();
+    let before = home.load();
+    let (old, pin) = publish_fixture(acting_fixture(false), ROOT, "1.0.0", "inc", true);
+    let pins = std::slice::from_ref(&pin);
+    run(&before, &active(1, "old", pins, vec![old]), "1")
+        .await
+        .unwrap();
+    seed(&before, row(&before, "agent").0);
+    let saved = before.grants.snapshot("agent", ROOT).unwrap().row;
+    drop(before);
+
+    let install = home.load();
+    assert!(install.installed(ROOT));
+    let stamp = install.grants.snapshot("agent", ROOT).unwrap().stamp;
+    run(&install, &active(2, "new-generation", pins, vec![]), "2")
+        .await
+        .unwrap();
+    assert_eq!(install.applied_snapshot().revision, 2);
+    let after = install.grants.snapshot("agent", ROOT).unwrap();
+    assert_eq!(after.row, saved);
+    assert_eq!(after.stamp, stamp);
+    assert!(!install.withdrawn("agent", ROOT).unwrap());
+    assert!(install.events.drain_queued_access_changes().is_empty());
+}
+
 #[tokio::test]
 async fn commit_uses_rows_held_after_ack_including_a_new_checked_grant() {
     let home = Home::new();
@@ -332,6 +463,22 @@ async fn removal_withdraws_all_rows_retires_the_last_held_copy_and_does_not_repo
     assert!(home.copy(&pin).is_dir());
     drop(second_hold);
     assert!(!home.copy(&pin).exists());
+
+    let (reinstalled, pin) =
+        publish_fixture(calendar_fixture(), ROOT, "2.0.0", "reinstalled", true);
+    run(
+        &install,
+        &active(3, "reinstalled", &[pin], vec![reinstalled]),
+        "3",
+    )
+    .await
+    .unwrap();
+    assert!(install.installed(ROOT));
+    for agent in ["first", "second", "withdrawn"] {
+        assert!(install.grants.snapshot(agent, ROOT).unwrap().row.is_none());
+        assert!(!install.withdrawn(agent, ROOT).unwrap());
+    }
+    assert!(install.events.drain_queued_access_changes().is_empty());
 }
 
 async fn replay_after_interruption(point: commit::ReplayStop) {

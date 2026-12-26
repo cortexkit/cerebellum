@@ -188,7 +188,15 @@ impl Reconciler {
         let previous = self.applied.get();
         self.grants.plan_catalog(|rows| {
             let removed = &pending.effects.remove;
-            let updates = &pending.effects.update;
+            let mut updates: BTreeSet<_> =
+                pending.effects.update.iter().map(String::as_str).collect();
+            // A backup can restore permissions without restoring the installation record.
+            // A saved permission on a newly seen package needs the same check as an update.
+            updates.extend(rows.iter().map(|row| row.ability.as_str()).filter(|name| {
+                !builtin(name)
+                    && !previous.packages.contains_key(*name)
+                    && pending.target.packages.contains_key(*name)
+            }));
             let mut versions = BTreeMap::new();
             let mut acts_more = BTreeSet::new();
             for name in updates {
@@ -202,9 +210,8 @@ impl Reconciler {
                 })?;
                 let acting = acting_operations(&copy.package);
                 if !acting.is_empty() {
-                    // The replaced copy is retired only after this commit. If it
-                    // can't be read, nothing shows that the person allowed these
-                    // operations, so they are asked.
+                    // The replaced copy is retired only after this commit. If it is
+                    // missing or unreadable, nothing shows which operations the person allowed.
                     let replaced = previous
                         .packages
                         .get(name)
@@ -214,10 +221,10 @@ impl Reconciler {
                         .map(|replaced| acting_operations(&replaced.package))
                         .unwrap_or_default();
                     if acting.iter().any(|operation| !allowed.contains(operation)) {
-                        acts_more.insert(name.as_str());
+                        acts_more.insert(name);
                     }
                 }
-                versions.insert(name.as_str(), AbilityVersion::from_package(&copy.package));
+                versions.insert(name, AbilityVersion::from_package(&copy.package));
             }
             let mut nonce = [0; 16];
             getrandom::getrandom(&mut nonce).map_err(|_| {
