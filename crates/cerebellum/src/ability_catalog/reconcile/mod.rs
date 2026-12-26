@@ -25,6 +25,7 @@ use std::{
         },
         Arc, Mutex, MutexGuard,
     },
+    time::Duration,
 };
 
 use serde_json::{json, Map, Value};
@@ -56,6 +57,7 @@ const BLOCKED: &str = "activation_blocked";
 const UNAVAILABLE: &str = "unavailable";
 const DEADLINE: &str = "action_deadline_exceeded";
 const COPY_WORKER_BUSY: &str = "ability_install_copy_worker_busy";
+const EMPTY_CONFIRMATION_DELAY: Duration = Duration::from_secs(60);
 static MALFORMED_COUNT: AtomicU64 = AtomicU64::new(0);
 static FAILED_COUNT: AtomicU64 = AtomicU64::new(0);
 static COMMIT_REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -139,6 +141,13 @@ struct State {
     last_revision: u64,
     marks_unwritten: bool,
     legacy_omissions: LegacyOmissions,
+    empty_answer: Option<EmptyAnswer>,
+    confirming_route: Option<Box<dyn CatalogReadRoute>>,
+}
+
+struct EmptyAnswer {
+    reply: Value,
+    confirm_at: Instant,
 }
 
 struct Blocked {
@@ -158,6 +167,7 @@ pub(crate) struct Reconciler {
     copies: Arc<CopyStore>,
     copy_worker_slot: Arc<Semaphore>,
     copy_retry_at: watch::Sender<Option<Instant>>,
+    empty_retry_at: watch::Sender<Option<Instant>>,
     removal_grace_until: Instant,
     records: Records,
     reconcile_lock: AsyncMutex<State>,
@@ -166,6 +176,7 @@ pub(crate) struct Reconciler {
     // Serving cannot wait for the reconcile lock while an ack is in flight.
     staged_effects: Mutex<Option<Effects>>,
     committing: AtomicBool,
+    checking_empty: AtomicBool,
     grants: Arc<AbilityGrants>,
     events: Arc<Publisher>,
     reports: Intents,
@@ -214,6 +225,7 @@ impl Reconciler {
             copies,
             copy_worker_slot: Arc::new(Semaphore::new(1)),
             copy_retry_at: watch::Sender::new(None),
+            empty_retry_at: watch::Sender::new(None),
             removal_grace_until,
             records,
             reconcile_lock: AsyncMutex::new(State {
@@ -225,6 +237,7 @@ impl Reconciler {
             applied: PublishedSnapshot::new(applied),
             staged_effects: Mutex::new(staged_effects),
             committing: AtomicBool::new(committing),
+            checking_empty: AtomicBool::new(false),
             grants,
             events,
             reports: Intents::default(),
@@ -281,13 +294,24 @@ impl Reconciler {
     ) -> Result<(), Failure> {
         let mut state = timeout_at(deadline, self.reconcile_lock.lock())
             .await
-            .map_err(|_| Failure::new(None, DEADLINE).record())?;
+            .map_err(|_| {
+                self.defer_expired_empty_retry();
+                Failure::new(None, DEADLINE).record()
+            })?;
         if self.committing.load(Acquire) {
+            self.defer_expired_empty_retry();
             return Err(Failure::new(None, UNAVAILABLE));
         }
-        let mut route = open_route(Some(opener), deadline)
-            .await
-            .map_err(|error| Failure::new(None, error.code).record())?;
+        let mut route = match state.confirming_route.take() {
+            Some(route) => route,
+            None => match open_route(Some(opener), deadline).await {
+                Ok(route) => route,
+                Err(error) => {
+                    self.schedule_empty_retry(&state);
+                    return Err(Failure::new(None, error.code).record());
+                }
+            },
+        };
         // A stale ack can race with the next plan. Read again once within the
         // original deadline rather than waiting for another marker or spinning.
         let result = self
@@ -299,7 +323,51 @@ impl Reconciler {
         } else {
             result
         };
+        if result.is_ok() && state.empty_answer.is_some() {
+            state.confirming_route = Some(route);
+        } else {
+            state.empty_answer = None;
+        }
+        self.schedule_empty_retry(&state);
         result.map_err(Failure::record)
+    }
+
+    fn schedule_empty_retry(&self, state: &State) {
+        let retry_at = self.checking_empty.load(Acquire).then(|| {
+            state.empty_answer.as_ref().map_or_else(
+                || Instant::now() + EMPTY_CONFIRMATION_DELAY,
+                |answer| answer.confirm_at,
+            )
+        });
+        self.empty_retry_at.send_replace(retry_at);
+    }
+
+    fn defer_expired_empty_retry(&self) {
+        let now = Instant::now();
+        self.empty_retry_at.send_if_modified(|at| {
+            if at.is_some_and(|at| at <= now) {
+                *at = Some(now + EMPTY_CONFIRMATION_DELAY);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(in crate::ability_catalog) async fn wait_for_empty_retry(&self) {
+        let mut requested = self.empty_retry_at.subscribe();
+        loop {
+            let at = requested
+                .wait_for(Option::is_some)
+                .await
+                .expect("the reconciler owns the retry sender")
+                .expect("waited for a confirmation time");
+            tokio::select! {
+                biased;
+                changed = requested.changed() => changed.expect("the reconciler owns the retry sender"),
+                () = tokio::time::sleep_until(at) => return,
+            }
+        }
     }
 
     async fn reconcile_once(
@@ -318,7 +386,8 @@ impl Reconciler {
         .await
         .map_err(|_| Failure::new(None, DEADLINE))?
         .map_err(|error| Failure::new(None, call_code(error)))?;
-        let read = GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED))?;
+        let read =
+            GenerationRead::parse(reply.clone()).ok_or_else(|| Failure::new(None, MALFORMED))?;
         // A failed read leaves the retry pending. If staging finds the copy
         // slot occupied after a successful read, it requests another refresh.
         self.copy_retry_at
@@ -329,15 +398,46 @@ impl Reconciler {
                 .generation_id
                 .as_deref()
                 .is_some_and(|id| read.contains_generation(id));
-        if !reset {
-            state.last_revision = state.last_revision.max(read.revision);
-        }
         let older_than_applied = !reset && read.revision < applied.revision;
         let older_than_pending = !reset
             && state
                 .pending
                 .as_ref()
                 .is_some_and(|pending| read.revision < pending.target.revision);
+        if !older_than_applied
+            && !older_than_pending
+            && read.is_empty()
+            && !applied.packages.is_empty()
+        {
+            let now = Instant::now();
+            if state
+                .empty_answer
+                .as_ref()
+                .is_none_or(|first| first.reply != reply)
+            {
+                state.empty_answer = Some(EmptyAnswer {
+                    reply,
+                    confirm_at: now + EMPTY_CONFIRMATION_DELAY,
+                });
+            }
+            if state
+                .empty_answer
+                .as_ref()
+                .is_some_and(|first| now < first.confirm_at)
+            {
+                let _commit = self.lock_commit();
+                if !self.checking_empty.swap(true, Release) {
+                    self.grants.invalidate_catalog(|name| {
+                        applied.packages.contains_key(name) && !selection::builtin(name)
+                    });
+                }
+                return Ok(());
+            }
+        }
+        state.empty_answer = None;
+        if !reset {
+            state.last_revision = state.last_revision.max(read.revision);
+        }
         // Pin revocation and loss of a committed lock stop use immediately.
         // Only the destructive step (deleting grants and retiring the copy) needs generation evidence.
         let mut marked = (*applied).clone();
@@ -384,7 +484,9 @@ impl Reconciler {
             state.blocked = None;
         }
         self.apply_read(state, route, read, applied, &deferred, deadline)
-            .await
+            .await?;
+        self.checking_empty.store(false, Release);
+        Ok(())
     }
 
     async fn reset(
@@ -655,7 +757,8 @@ impl Reconciler {
                 .get(name)
                 .zip(snapshot.packages.get(name))
                 .is_some_and(|(old, new)| {
-                    (!old.revoked && new.revoked) || (!old.unlocked && new.unlocked)
+                    ((!old.revoked && new.revoked) || (!old.unlocked && new.unlocked))
+                        && !selection::builtin(name)
                 })
         });
         let snapshot = Arc::new(snapshot);

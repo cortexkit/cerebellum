@@ -827,7 +827,7 @@ async fn revoked_mark_survives_blocked_replacement_and_locked_only_restart() {
 }
 
 #[tokio::test]
-async fn locked_only_retains_exact_incarnations_records_pending_error_and_can_remove_everything() {
+async fn locked_only_retains_exact_incarnations_and_records_pending_error() {
     let home = Home::new();
     let install = home.load();
     let (root, old_root) = packages(ROOT, "1.0.0", "a", true);
@@ -863,10 +863,6 @@ async fn locked_only_retains_exact_incarnations_records_pending_error_and_can_re
         install.applied.get().packages.keys().collect::<Vec<_>>(),
         &[DEP]
     );
-    let empty = Route::new(view(3, Value::Null, vec![], &[]), vec![]);
-    run(&install, &empty, "3").await.unwrap();
-    assert_eq!(empty.methods(), [INSTALL]);
-    assert!(install.applied.get().packages.is_empty());
     assert_no_pending(&home);
 }
 

@@ -337,6 +337,7 @@ async fn after_local_triggers(consumer: &Consumer) {
                 false
             }
             () = copy_retry_ready(consumer) => true,
+            () = empty_retry_ready(consumer) => false,
         };
         if refresh(consumer).await.is_err() && deferred {
             consumer
@@ -350,6 +351,13 @@ async fn after_local_triggers(consumer: &Consumer) {
 async fn copy_retry_ready(consumer: &Consumer) {
     match consumer.installations() {
         Some(installations) => installations.wait_for_copy_retry().await,
+        None => pending().await,
+    }
+}
+
+async fn empty_retry_ready(consumer: &Consumer) {
+    match consumer.installations() {
+        Some(installations) => installations.wait_for_empty_retry().await,
         None => pending().await,
     }
 }
