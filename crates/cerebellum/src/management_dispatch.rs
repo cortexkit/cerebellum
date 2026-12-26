@@ -1581,6 +1581,13 @@ pub(super) async fn present_browser_handoff(
         Err(browser_session::PresentRefusal::HandoffOpen) => {
             return json!({"outcome":"handoff_open","remedy":"The person already has the browser after an earlier present. Wait until they are done, then call resume."})
         }
+        Err(browser_session::PresentRefusal::LoginNotRecorded) => {
+            return json!({
+                "outcome":"present_failed",
+                "error_text":"The browser window wasn't shown, because Browser and Computer Use couldn't save that the person may sign in there.",
+                "remedy":"Tell the person that this computer may have no free disk space. Once there is some, they can restart Browser and Computer Use, and you can call present again.",
+            })
+        }
         Err(browser_session::PresentRefusal::PresentFailed { error_text }) => {
             return json!({
                 "outcome":"present_failed",

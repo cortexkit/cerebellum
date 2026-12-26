@@ -35,7 +35,7 @@ Other modules it works with:
 2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the Alfonso apps.
 3. Choose how long the approval lasts, or decline.
 
-In its own browser, a Fonso can read public pages, click ordinary buttons and follow links without asking. When signed out, it can also type and edit ordinary fields on public sites. This access is independent of any site permission. It does not apply to tabs in your Chrome.
+In its own browser, a Fonso can read public pages, click ordinary buttons and follow links without asking. When signed out, it can also type and edit ordinary fields on public sites. Once it has handed its window to you, that browser counts as signed in everywhere, and typing asks. A sign-in that you make in a Fonso's window by yourself, without having been asked to, isn't noticed. This access is independent of any site permission. It does not apply to tabs in your Chrome.
 
 Actions the browser recognizes as lasting changes, sign-in or payment submissions, and access to private sites need approval. A site can save changes automatically after a click or edit.
 

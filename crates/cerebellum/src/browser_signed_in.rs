@@ -1,7 +1,8 @@
 //! Login facts for the agent's browser profiles, not cookie or page inspection.
 //!
 //! A profile is keyed by its agent project and durable/disposable profile name.
-//! Records are monotonic: signing out does not erase a previously observed login.
+//! Records are monotonic: signing out does not erase a previously observed login,
+//! and a profile whose login history is incomplete never becomes complete again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -231,12 +232,13 @@ impl SignedInDomains {
             SignedInCoverage::Incomplete
         };
         match profiles.get_mut(profile) {
+            // Only another, new and empty profile starts over. The same profile
+            // keeps its cookies, so it keeps what is recorded about it.
             Some(facts)
-                if !fresh
-                    && facts
-                        .profile_uuid
-                        .as_deref()
-                        .is_none_or(|known| known == uuid) =>
+                if facts
+                    .profile_uuid
+                    .as_deref()
+                    .map_or(!fresh, |known| known == uuid) =>
             {
                 facts.profile_uuid = Some(uuid.to_string());
             }
@@ -364,6 +366,28 @@ impl SignedInDomains {
     /// Record a person signing in, a copied browser login, or vault credentials
     /// about to be inserted into a page, whether or not they are submitted.
     pub fn record(&self, agent: &str, profile: &str, origin: &str) -> Result<(), String> {
+        self.record_login(agent, profile, origin, false)
+    }
+
+    /// Record that the person is about to get this browser's window. They may
+    /// sign in to the site it shows, or to any other site from there, so the
+    /// profile's login history is incomplete from then on.
+    pub(crate) fn record_handoff(
+        &self,
+        agent: &str,
+        profile: &str,
+        origin: &str,
+    ) -> Result<(), String> {
+        self.record_login(agent, profile, origin, true)
+    }
+
+    fn record_login(
+        &self,
+        agent: &str,
+        profile: &str,
+        origin: &str,
+        maybe_elsewhere: bool,
+    ) -> Result<(), String> {
         let domain = Self::domain(origin);
         let mut locked = self
             .state
@@ -381,16 +405,16 @@ impl SignedInDomains {
                 signed_in_coverage: SignedInCoverage::Incomplete,
                 profile_uuid: None,
             });
-        let changed = match domain {
-            Some(domain) => facts.domains.insert(domain),
-            None => {
-                // IP addresses and origins without a registrable domain still
-                // cannot prove the profile clean after credentials reach it.
-                let was_complete = facts.signed_in_coverage == SignedInCoverage::Complete;
-                facts.signed_in_coverage = SignedInCoverage::Incomplete;
-                was_complete
-            }
-        };
+        let mut changed = false;
+        // IP addresses and origins without a registrable domain still cannot
+        // prove the profile clean after credentials reach it.
+        if maybe_elsewhere || domain.is_none() {
+            changed = facts.signed_in_coverage == SignedInCoverage::Complete;
+            facts.signed_in_coverage = SignedInCoverage::Incomplete;
+        }
+        if let Some(domain) = domain {
+            changed |= facts.domains.insert(domain);
+        }
         if !changed {
             return Ok(());
         }
