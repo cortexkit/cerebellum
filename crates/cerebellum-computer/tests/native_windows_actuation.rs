@@ -10,7 +10,7 @@ use cerebellum_windows::{
 // Run explicitly with the Windows actuation nextest profile and `--run-ignored
 // only`. Ordinary Windows unit-test jobs need not own the interactive console.
 #[test]
-#[ignore = "requires the dedicated native Windows actuation runner"]
+#[ignore = "attended: requires the dedicated native Windows actuation runner"]
 fn runner_has_interactive_console_and_split_token_medium_integrity() {
     let session = current_session_provenance();
     assert!(

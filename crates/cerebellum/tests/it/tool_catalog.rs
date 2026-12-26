@@ -1444,7 +1444,7 @@ async fn keyed_replays_use_the_current_routes_result_reader() {
 /// carries `generation` (equal to `catalog_digest`); preset refusals are ERROR
 /// bodies with no generation.
 #[tokio::test]
-#[ignore = "explicit phone-reader sample generator"]
+#[ignore = "generator: explicit phone-reader sample generator"]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))]
 async fn export_phone_reader_provider_catalog() {
     use std::path::PathBuf;

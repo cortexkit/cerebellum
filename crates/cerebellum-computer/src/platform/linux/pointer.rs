@@ -884,31 +884,31 @@ mod tests {
     use cerebellum_linux::x11::fixture::button;
 
     #[test]
-    #[ignore = "requires a private Xvfb display"]
+    #[ignore = "ci: x11"]
     fn native_x11_ambiguous_up_proved_up_does_not_retry() {
         check_spent_release(true, true, false, false);
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display"]
+    #[ignore = "ci: x11"]
     fn native_x11_ambiguous_up_proved_down_gets_only_an_uncontained_up() {
         check_spent_release(false, true, false, false);
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display"]
+    #[ignore = "ci: x11"]
     fn native_x11_ambiguous_up_unreadable_does_not_retry() {
         check_spent_release(false, false, false, false);
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display with XI2"]
+    #[ignore = "ci: x11"]
     fn native_x11_ambiguous_up_ignores_button_on_another_master() {
         check_spent_release(true, true, true, false);
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display with XI2"]
+    #[ignore = "ci: x11"]
     fn native_x11_first_up_never_releases_through_a_changed_client_pointer() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display with XI2"]
+    #[ignore = "ci: x11"]
     fn native_x11_ambiguous_up_never_retries_through_a_changed_client_pointer() {
         check_spent_release(false, true, true, true);
     }
@@ -1158,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display"]
+    #[ignore = "ci: x11"]
     fn native_x11_expired_catcher_setup_still_sends_up_on_the_live_wire() {
         let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").unwrap();
@@ -1215,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display"]
+    #[ignore = "ci: x11"]
     fn native_x11_posting_cutoff_during_release_grab_still_sends_up() {
         let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").unwrap();
@@ -1292,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the hosted GTK 4 fixture and private Xvfb/Openbox"]
+    #[ignore = "ci: requires the hosted GTK 4 fixture and private Xvfb/Openbox"]
     fn native_x11_gtk4_release_receipt() {
         // GTK 4.14's accessibility API reports a zero screen origin. Measure
         // delivery without changing the production check that rejects it.
@@ -1482,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the GTK 4 fixture and private Xvfb/Openbox holding its replay past the wait bound"]
+    #[ignore = "ci: requires the GTK 4 fixture and private Xvfb/Openbox holding its replay past the wait bound"]
     fn native_x11_gtk4_release_past_the_wait_bound() {
         // Openbox is made to hold its first replay longer than the release
         // wait and the late drain together. The release then goes out at

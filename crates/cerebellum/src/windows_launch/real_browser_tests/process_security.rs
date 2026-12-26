@@ -106,7 +106,7 @@ struct ProbeReadings {
 type ProbeReply = Result<ProbeReadings, String>;
 
 #[tokio::test]
-#[ignore = "requires native installed Chrome; runs in the Windows CI real-browser phase"]
+#[ignore = "ci: requires native installed Chrome; runs in the Windows CI real-browser phase"]
 async fn windows_browser_real_restricts_same_user_process_access_and_sandboxes_renderers() {
     assert!(!crate::test_browser::windows_headful_ci());
     let page = FixturePage::new();
@@ -273,7 +273,7 @@ fn check_job_children(
 }
 
 #[test]
-#[ignore = "requires the native production binary built by Windows CI"]
+#[ignore = "ci: requires the native production binary built by Windows CI"]
 fn windows_browser_real_production_entry_restricts_dup_handle() {
     let exe = std::env::var_os("CK_WINDOWS_CEREBELLUM_FIXTURE")
         .expect("CI must supply the built production ck-cerebellum");
@@ -476,7 +476,7 @@ fn helper_args() -> Vec<OsString> {
 }
 
 #[test]
-#[ignore = "private child of the Windows process access proof"]
+#[ignore = "helper: private child of the Windows process access proof"]
 fn process_access_helper() {
     let home = std::env::current_dir().unwrap();
     let Ok(bytes) = fs::read(home.join(REQUEST)) else {

@@ -91,7 +91,7 @@ fn installed_launcher_readings(launcher: &Path, image: &Path) {
 }
 
 #[test]
-#[ignore = "launches installed browsers with disposable profiles on hosted CI"]
+#[ignore = "ci: launches installed browsers with disposable profiles on hosted CI"]
 fn installed_browser_launchers_report_loader_names_tracer_and_threads() {
     report(
         "Cargo test process (not the browser baseline)",

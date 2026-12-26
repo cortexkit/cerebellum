@@ -4166,7 +4166,7 @@ mod orphan_recovery_tests {
         /// Only sleeps when started by `chromium_named_process`; an ordinary
         /// run of ignored tests returns at once.
         #[test]
-        #[ignore = "started by chromium_named_process as a stand-in browser"]
+        #[ignore = "helper: started by chromium_named_process as a stand-in browser"]
         fn chromium_named_sleeper() {
             if std::env::var_os(SLEEPER).is_some() {
                 std::thread::sleep(Duration::from_secs(30));

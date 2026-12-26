@@ -532,7 +532,7 @@ async fn wait_for(condition: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires GitHub-hosted Ubuntu and the workflow's private mount namespace"]
+#[ignore = "ci: requires GitHub-hosted Ubuntu and the workflow's private mount namespace"]
 async fn native_open_app_checks_package_grant_scope_lock_and_release() {
     let _fixture = fixture();
     let command = format!("{PROGRAM} check %U %%");

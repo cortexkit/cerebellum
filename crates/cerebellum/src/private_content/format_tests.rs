@@ -733,7 +733,7 @@ async fn failed_first_exact_rename_keeps_the_raised_floor_and_recovers_on_import
 }
 
 #[tokio::test]
-#[ignore = "export synthetic first-save bytes for both earlier readers"]
+#[ignore = "generator: export synthetic first-save bytes for both earlier readers"]
 async fn export_first_save_handoff() {
     let cases = json!({
         "committed": first_exact_save(false, false).await,

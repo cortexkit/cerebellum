@@ -338,7 +338,7 @@ async fn reproduces_v3_goldens() {
 }
 
 #[tokio::test]
-#[ignore = "rewrites the writer-generated v3 fixture pairs"]
+#[ignore = "generator: rewrites the writer-generated v3 fixture pairs"]
 async fn write_v3_goldens() {
     let directory = fixture_replay::fixtures().join("v3");
     fs::create_dir_all(&directory).unwrap();

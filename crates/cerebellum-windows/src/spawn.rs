@@ -1186,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "subprocess entry point for the std command with configured stdio"]
+    #[ignore = "helper: subprocess entry point for the std command with configured stdio"]
     fn windows_spawn_wrapped_child_fixture() {
         thread::sleep(Duration::from_secs(60));
     }

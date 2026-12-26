@@ -1241,7 +1241,7 @@ fn native_read_and_dispatch_require_the_observer_and_consume_hooks_once() {
 }
 
 #[test]
-#[ignore = "requires two owned signed fixture windows on the split-token Windows desktop and WGC"]
+#[ignore = "attended: requires two owned signed fixture windows on the split-token Windows desktop and WGC"]
 fn native_fronting_picture_interval_matches_win_event_clock() {
     use crate::app_state::image::WindowImageCapture;
     use crate::capture::AcquisitionFence;

@@ -885,7 +885,7 @@ mod tests {
 
     #[cfg(feature = "atspi-test-support")]
     #[tokio::test]
-    #[ignore = "requires a native Linux kernel with SO_PEERPIDFD and dbus-daemon"]
+    #[ignore = "ci: requires a native Linux kernel with SO_PEERPIDFD and dbus-daemon"]
     async fn native_daemon_process_is_bound_to_the_socket_peer() {
         let fixture = fixture::TestAtspiBus::start().await;
         let bus = Bus::connect(&fixture.selected).await.unwrap();

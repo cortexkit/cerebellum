@@ -702,7 +702,7 @@ pub(super) mod tests {
 
     #[test]
     #[cfg(feature = "x11-test-support")]
-    #[ignore = "requires isolated Xvfb with XI2"]
+    #[ignore = "ci: x11"]
     fn xvfb_busy_pointer_route_refuses_probe_down_and_fallback() {
         use crate::x11::fixture::button::withhold_next_release;
 
@@ -794,7 +794,7 @@ pub(super) mod tests {
 
     #[test]
     #[cfg(feature = "x11-test-support")]
-    #[ignore = "requires isolated Xvfb with XI2"]
+    #[ignore = "ci: x11"]
     fn xvfb_unset_client_pointer_is_resolved_for_the_fallback() {
         use crate::x11::fixture::button::{
             client_pointer, client_pointer_anchor, remove_master, second_pointer,
@@ -833,7 +833,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_unreadable_posting_master_refuses_the_down() {
         let (x, peer) = wires();
         FAIL_CLIENT_POINTER.set(true);
@@ -852,7 +852,7 @@ pub(super) mod tests {
 
     #[test]
     #[cfg(feature = "x11-test-support")]
-    #[ignore = "requires isolated Xvfb with XI2"]
+    #[ignore = "ci: x11"]
     fn xvfb_ungrabbed_first_up_never_follows_a_moved_client_pointer() {
         use crate::x11::fixture::button::{
             client_pointer, client_pointer_anchor, second_pointer, set_client_pointer,
@@ -898,7 +898,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_catcher_reply_after_setup_cutoff_cannot_prove_placement() {
         let (x, peer) = wires();
         let mut debt = None;
@@ -914,7 +914,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_cold_xid_refill_stays_outside_catcher_setup() {
         SMALL_XID_RANGE.set(true);
         let (x, peer) = wires();
@@ -941,7 +941,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_expired_setup_drains_input_to_finish_a_started_write() {
         let (x, peer) = wires();
         let mut debt = None;
@@ -961,7 +961,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_failed_catcher_preparation_keeps_the_fallback_up() {
         let (x, peer) = wires();
         SKIP_PREPARATION.set(true);
@@ -979,7 +979,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_expired_grab_check_skips_stalled_optional_fence() {
         let (x, peer) = wires();
         let mut debt = None;
@@ -1000,7 +1000,7 @@ pub(super) mod tests {
 
     #[test]
     #[cfg(feature = "x11-test-support")]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_release_allowance_cannot_post_key_or_relative_motion() {
         use crate::x11::fixture::button::before_next_button_release;
         use std::sync::{Arc, Mutex};
@@ -1030,7 +1030,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb with RECORD"]
+    #[ignore = "ci: x11"]
     fn xvfb_release_allowance_refuses_foreign_writes_and_discards_foreign_capture() {
         let (x, peer) = wires();
         let foreign = x.reopen_proven().unwrap();
@@ -1055,7 +1055,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_release_debt_is_wire_bound_single_use_and_cannot_nest() {
         let (x, peer) = wires();
         let mut debt = None;
@@ -1102,7 +1102,7 @@ pub(super) mod tests {
 
     #[test]
     #[cfg(feature = "x11-test-support")]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_dropped_pointer_debt_is_recorded_without_sending_input() {
         let (x, peer) = wires();
         let mut debt = None;
@@ -1116,7 +1116,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_lost_down_reply_leaves_its_debt_in_the_ledger() {
         let (x, peer) = wires();
         DOWN_CHECK.with_borrow_mut(|hook| *hook = Some(peer.reopen_proven().unwrap()));

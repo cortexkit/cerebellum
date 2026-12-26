@@ -12,7 +12,7 @@ use crate::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the hosted Windows headful phase, native Chrome and the isolated HTTPS fixture"]
+#[ignore = "ci: requires the hosted Windows headful phase, native Chrome and the isolated HTTPS fixture"]
 async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     assert!(crate::test_browser::windows_headful_ci());
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -102,7 +102,7 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
 /// Chrome runs without a window here: the capture is refused before it would
 /// show one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
+#[ignore = "ci: requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
 async fn windows_browser_real_capture_tells_a_silent_page_from_a_hung_browser() {
     use crate::login_capture::real_browser_tests as capture;
 

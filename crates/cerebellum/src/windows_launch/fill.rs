@@ -289,7 +289,7 @@ async fn inspect_fields(fixture: &mut BrowserFixture, pin: &str, expected: &str)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+#[ignore = "ci: requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_uses_only_the_approved_owner_frame() {
     assert!(crate::test_browser::windows_headful_ci());
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -445,7 +445,7 @@ async fn windows_browser_headful_fill_login_uses_only_the_approved_owner_frame()
 /// A sign-in page that sends its login by script has no form around the fields.
 /// The check that runs inside the page has to accept such a pair in real Chrome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+#[ignore = "ci: requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
     assert!(crate::test_browser::windows_headful_ci());
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -540,7 +540,7 @@ async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
 /// The approval of a login for signing in covers one press of the form's button. A
 /// real form in a real Chrome arrives once, and the second press asks the person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+#[ignore = "ci: requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_sends_the_filled_form_once() {
     assert!(crate::test_browser::windows_headful_ci());
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -643,7 +643,7 @@ async fn windows_browser_headful_fill_login_sends_the_filled_form_once() {
 /// and reading it would be allowed, and this test fails to say so. Its password would be
 /// empty then, as the next test shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+#[ignore = "ci: requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
     assert!(crate::test_browser::windows_headful_ci());
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -751,7 +751,7 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
 /// December 2026 with all four pages below, also with a password that the page showed as
 /// plain text when the tab left it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+#[ignore = "ci: requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_fields_after_going_back_to_a_reloaded_page() {
     assert!(crate::test_browser::windows_headful_ci());
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));

@@ -57,7 +57,7 @@ pub(super) fn stop_after_browser_exec(child: u32) {
 }
 
 #[test]
-#[ignore = "requires the runner's real packaged Chrome or Chromium files"]
+#[ignore = "ci: requires the runner's real packaged Chrome or Chromium files"]
 fn ubuntu_unprotected_opt_is_refused() {
     let (browser, kind, _) = browser_under_test();
     assert_eq!(kind, LinuxBrowser::GoogleChrome);
@@ -72,7 +72,7 @@ fn ubuntu_unprotected_opt_is_refused() {
 }
 
 #[test]
-#[ignore = "requires the runner's real packaged Chrome or Chromium files"]
+#[ignore = "ci: requires the runner's real packaged Chrome or Chromium files"]
 fn ubuntu_package_crashpad_image_is_refused() {
     let (browser, kind, _) = browser_under_test();
     assert_eq!(kind, LinuxBrowser::GoogleChrome);
@@ -86,7 +86,7 @@ fn ubuntu_package_crashpad_image_is_refused() {
 }
 
 #[test]
-#[ignore = "requires the runner's real packaged Chrome or Chromium files"]
+#[ignore = "ci: requires the runner's real packaged Chrome or Chromium files"]
 fn copied_browser_image_is_refused() {
     let (browser, _, _) = browser_under_test();
     let scratch = Scratch::new();
@@ -100,7 +100,7 @@ fn copied_browser_image_is_refused() {
 }
 
 #[test]
-#[ignore = "requires Ubuntu's apt chromium-browser snap"]
+#[ignore = "ci: requires Ubuntu's apt chromium-browser snap"]
 fn ubuntu_snap_chromium_is_refused() {
     let status = Command::new("dpkg-query")
         .args(["--show", "--showformat=${Status}", "chromium-browser"])
@@ -174,7 +174,7 @@ impl Drop for StatusFile {
 }
 
 #[test]
-#[ignore = "changes dpkg status only in the disposable Debian container"]
+#[ignore = "ci: changes dpkg status only in the disposable Debian container"]
 fn debian_uninstalled_package_is_refused() {
     let (image, _, _) = browser_under_test();
     let profile = Scratch::new();
@@ -199,7 +199,7 @@ impl Drop for RestoreImage<'_> {
 }
 
 #[test]
-#[ignore = "replaces the browser inode only in the disposable Debian container"]
+#[ignore = "ci: replaces the browser inode only in the disposable Debian container"]
 fn debian_live_image_replaced_by_upgrade_is_refused() {
     assert_eq!(
         std::env::var("CK_IMAGE_TEST_DPKG_DISPOSABLE").as_deref(),

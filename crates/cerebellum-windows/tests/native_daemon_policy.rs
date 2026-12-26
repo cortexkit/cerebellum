@@ -94,7 +94,7 @@ impl Drop for Consumer {
 }
 
 #[test]
-#[ignore = "needs the exact cerebellum-computer test executable built by the native CI step"]
+#[ignore = "ci: needs the exact cerebellum-computer test executable built by the native CI step"]
 fn windows_daemon_policy_fixture_supervisor() {
     let exe = PathBuf::from(
         env::var_os(CONSUMER_EXE_ENV).expect("exact cargo-built consumer executable"),

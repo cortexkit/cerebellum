@@ -2193,7 +2193,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the standard-stream tests"]
+    #[ignore = "helper: launched by the standard-stream tests"]
     fn stdio_parent_launches_observer() {
         let Some(report) = std::env::var_os("CEREBELLUM_STDIO_REPORT") else {
             return;
@@ -2235,7 +2235,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the stdio parent helper"]
+    #[ignore = "helper: launched by the stdio parent helper"]
     fn stdio_observer_reports_own_descriptors() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let Some(report) = std::env::var_os("CEREBELLUM_STDIO_REPORT") else {
@@ -2277,7 +2277,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the launcher-death regression tests"]
+    #[ignore = "helper: launched by the launcher-death regression tests"]
     fn owner_process_exits_at_requested_checkpoint() {
         if std::env::var_os("CEREBELLUM_LINUX_BARRIER_HELPER_REPORT").is_none() {
             return;

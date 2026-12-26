@@ -536,7 +536,7 @@ impl crate::management::TargetResolver for NativeFixture {
 /// The dedicated runner provides an owned, signed fixture with two normal
 /// windows, a button in the second window and an ordinary value-bearing edit.
 #[tokio::test]
-#[ignore = "requires the medium-integrity interactive Windows fixture"]
+#[ignore = "attended: requires the medium-integrity interactive Windows fixture"]
 async fn native_served_background_tree_value_wait_and_running_list() {
     assert_eq!(
         WindowsElevation::read_current_process(),

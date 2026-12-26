@@ -1230,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CK_WINDOWS_BROWSER_CHROME naming installed native Chrome"]
+    #[ignore = "ci: requires CK_WINDOWS_BROWSER_CHROME naming installed native Chrome"]
     fn windows_browser_real_installed_chrome_chain() {
         let path = std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
             .expect("the real-browser phase must name installed Chrome");
@@ -1265,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CK_WINDOWS_BROWSER_CHROME naming installed native Chrome"]
+    #[ignore = "ci: requires CK_WINDOWS_BROWSER_CHROME naming installed native Chrome"]
     fn windows_browser_real_machine_root_store_reports_self_signed_g4() {
         assert!(
             std::env::var_os("CK_WINDOWS_BROWSER_CHROME").is_some(),

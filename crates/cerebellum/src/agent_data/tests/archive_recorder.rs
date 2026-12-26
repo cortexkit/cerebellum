@@ -254,7 +254,7 @@ fn files(samples: &Samples) -> Vec<(String, Vec<u8>)> {
 }
 
 #[tokio::test]
-#[ignore = "writes the sample set into $CEREBELLUM_AGENT_DATA_ARCHIVE_RECORDING_OUTPUT"]
+#[ignore = "generator: writes the sample set into $CEREBELLUM_AGENT_DATA_ARCHIVE_RECORDING_OUTPUT"]
 async fn record_archive_and_restore_samples() {
     let dir = PathBuf::from(
         std::env::var_os(OUTPUT).unwrap_or_else(|| panic!("set {OUTPUT} to the output directory")),

@@ -400,7 +400,7 @@ fn windows_identity_withholds_unproven_catalog_context() {
 }
 
 #[test]
-#[ignore = "requires native Windows explorer.exe and WinTrust; can run in session 0"]
+#[ignore = "manual: requires native Windows explorer.exe and WinTrust; can run in session 0"]
 fn windows_native_explorer_embedded_signer_without_catalog() {
     let path = Path::new(r"C:\Windows\explorer.exe");
     let catalog_proven = false;

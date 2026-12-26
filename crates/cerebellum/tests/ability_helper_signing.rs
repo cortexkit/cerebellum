@@ -321,7 +321,7 @@ mod macos_tests {
     }
 
     #[tokio::test]
-    #[ignore = "started by the signed ability launcher fixture"]
+    #[ignore = "helper: started by the signed ability launcher fixture"]
     async fn hardened_launcher_fixture() {
         let executable = std::env::current_exe().unwrap();
         // Find the helper the way the service does, from this process's own

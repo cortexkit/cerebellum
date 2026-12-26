@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fixture process for the module startup lock test"]
+    #[ignore = "helper: fixture process for the module startup lock test"]
     fn module_startup_lock_holder() {
         // The parent places this copy beside the data home. Never take a path
         // from the environment or construct a cleanup owner in the child.

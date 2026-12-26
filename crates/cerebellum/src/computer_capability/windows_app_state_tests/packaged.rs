@@ -46,7 +46,7 @@ fn require_elevated() {
 }
 
 #[tokio::test]
-#[ignore = "hosted Windows runner, elevated: opens Settings, a System package under %SystemRoot%"]
+#[ignore = "ci: hosted Windows runner, elevated: opens Settings, a System package under %SystemRoot%"]
 async fn native_an_elevated_process_is_refused_and_never_verifies_settings() {
     require_elevated();
     let context = crate::windows_desktop::with_current_integrity(exact_inputs());

@@ -1414,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires sudo, rpm/rpmbuild and a private mount namespace on GitHub-hosted Ubuntu"]
+    #[ignore = "ci: requires sudo, rpm/rpmbuild and a private mount namespace on GitHub-hosted Ubuntu"]
     fn native_rpm_reads_real_file_digests_from_a_system_database() {
         require_hosted_runner();
         let scratch = Scratch::new();

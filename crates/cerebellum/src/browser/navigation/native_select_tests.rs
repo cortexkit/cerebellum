@@ -309,7 +309,7 @@ async fn choose(planes: &crate::Planes, corr: &mut u64, label: &str) -> Value {
 // Chrome 157 on macOS crashes its headless renderer (Inspector.targetCrashed)
 // after Target.setAutoAttach, before Page.enable replies. Keep this opt-in until
 // that installed-browser blocker is resolved; browser-wide handshake still works.
-#[ignore = "installed headless Chrome renderer crashes before Page.enable"]
+#[ignore = "manual: installed headless Chrome renderer crashes before Page.enable"]
 async fn real_chrome_closed_native_option_click_selects_and_refuses_sensitive_forms() {
     let page = Page::new();
     let mut planes = crate::Planes::with_browser_config_journaling(

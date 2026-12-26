@@ -1489,7 +1489,7 @@ mod live_chrome_test {
     }
 
     #[test]
-    #[ignore = "opens the installed Chrome binary and is run explicitly"]
+    #[ignore = "manual: opens the installed Chrome binary and is run explicitly"]
     fn real_chrome_pipe_returns_a_correlated_version() {
         static SEQUENCE: AtomicU64 = AtomicU64::new(1);
         let chrome = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");

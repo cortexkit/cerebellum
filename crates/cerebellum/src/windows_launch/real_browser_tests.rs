@@ -341,7 +341,7 @@ impl BrowserFixture {
 }
 
 #[tokio::test]
-#[ignore = "requires native installed Chrome; runs under the Windows CI real-browser phase"]
+#[ignore = "ci: requires native installed Chrome; runs under the Windows CI real-browser phase"]
 async fn windows_browser_real_refuses_missing_local_app_data_before_launch_effects() {
     use cerebellum_core::journal::JournalError;
 
@@ -389,7 +389,7 @@ async fn windows_browser_real_refuses_missing_local_app_data_before_launch_effec
 }
 
 #[tokio::test]
-#[ignore = "requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
+#[ignore = "ci: requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
 async fn windows_browser_real_public_launch_commits_before_resume_and_publishes_ready_session() {
     assert!(!crate::test_browser::windows_headful_ci());
     let mut fixture = BrowserFixture::new(
@@ -604,7 +604,7 @@ fn profile_path(intent: &AuthorizedLaunchIntent) -> PathBuf {
 }
 
 #[tokio::test]
-#[ignore = "requires native installed Chrome and an elevated Windows CI runner"]
+#[ignore = "ci: requires native installed Chrome and an elevated Windows CI runner"]
 async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_it() {
     use crate::profile_custody::{
         ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyRelease,
@@ -756,7 +756,7 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
 /// address counts as one of the person's own network. Tests with written-out events don't
 /// notice, because they repeat the form that was current when they were written.
 #[tokio::test]
-#[ignore = "requires native installed Chrome"]
+#[ignore = "ci: requires native installed Chrome"]
 async fn windows_browser_real_recognizes_the_ipv6_address_of_a_page() {
     assert!(!crate::test_browser::windows_headful_ci());
     let loopback = std::net::Ipv6Addr::LOCALHOST.into();
@@ -885,7 +885,7 @@ fn verified_image(
 }
 
 #[tokio::test]
-#[ignore = "copies and launches the CI runner's native Chrome under synthetic discovery roots"]
+#[ignore = "ci: copies and launches the CI runner's native Chrome under synthetic discovery roots"]
 async fn windows_browser_real_pathless_settings_discovers_the_per_user_image() {
     use super::discovery::SkipReason;
     assert!(!crate::test_browser::windows_headful_ci());
@@ -982,7 +982,7 @@ fn install_health_counts() -> InstallHealthCounts {
 mod guard_tests;
 
 #[tokio::test]
-#[ignore = "requires native Chrome in a test-owned protected Windows install copy"]
+#[ignore = "ci: requires native Chrome in a test-owned protected Windows install copy"]
 async fn windows_browser_real_install_acl_records_false_true_and_unknown() {
     assert!(!crate::test_browser::windows_headful_ci());
     let home = TestHome::new();
@@ -1042,7 +1042,7 @@ async fn windows_browser_real_install_acl_records_false_true_and_unknown() {
 }
 
 #[tokio::test]
-#[ignore = "requires CI=true and CK_WINDOWS_BROWSER_HEADFUL_CI=1 with native installed Chrome"]
+#[ignore = "ci: requires CI=true and CK_WINDOWS_BROWSER_HEADFUL_CI=1 with native installed Chrome"]
 async fn windows_browser_headful_public_launch_passes_the_unmodified_vector() {
     use cerebellum_windows::{identity::checked_path_forms, spawn::read_command_line_arguments};
     assert!(

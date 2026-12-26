@@ -694,19 +694,19 @@ async fn windows_automatic_completes_with_held_file(swap_before_creation: bool) 
 }
 
 #[tokio::test]
-#[ignore = "requires provisioned native Chrome Stable on Windows"]
+#[ignore = "ci: requires provisioned native Chrome Stable on Windows"]
 async fn windows_browser_real_automatic_holds_verified_image_before_creation() {
     windows_automatic_completes_with_held_file(true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires provisioned native Chrome Stable on Windows"]
+#[ignore = "ci: requires provisioned native Chrome Stable on Windows"]
 async fn windows_browser_real_automatic_holds_verified_image_until_resume() {
     windows_automatic_completes_with_held_file(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires provisioned native Chrome Stable on Windows"]
+#[ignore = "ci: requires provisioned native Chrome Stable on Windows"]
 async fn windows_browser_real_automatic_refuses_final_image_mismatch_before_resume() {
     assert!(!crate::test_browser::windows_headful_ci());
     let _serial = SERVICE_TESTS.lock().await;

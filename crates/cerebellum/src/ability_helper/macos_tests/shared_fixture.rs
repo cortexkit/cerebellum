@@ -285,19 +285,19 @@ fn serve_child(case: PeerCase, profile: HelperSandbox) {
 }
 
 #[test]
-#[ignore = "started by the ability launcher fixture"]
+#[ignore = "helper: started by the ability launcher fixture"]
 fn peer_ok_child() {
     serve_child(PeerCase::Accept, HelperSandbox::Fda);
 }
 
 #[test]
-#[ignore = "started by the ability launcher fixture"]
+#[ignore = "helper: started by the ability launcher fixture"]
 fn abort_on_call_child() {
     serve_subprocess_failure_fixture(true);
 }
 
 #[test]
-#[ignore = "started by the ability launcher fixture"]
+#[ignore = "helper: started by the ability launcher fixture"]
 fn healthy_call_child() {
     serve_subprocess_failure_fixture(false);
 }
@@ -317,31 +317,31 @@ fn serve_subprocess_failure_fixture(abort_on_call: bool) {
 }
 
 #[test]
-#[ignore = "started by the ability launcher fixture"]
+#[ignore = "helper: started by the ability launcher fixture"]
 fn peer_ok_pim_child() {
     serve_child(PeerCase::Accept, HelperSandbox::Pim);
 }
 
 #[test]
-#[ignore = "started by the ability launcher fixture"]
+#[ignore = "helper: started by the ability launcher fixture"]
 fn unhardened_peer_child() {
     serve_child(PeerCase::Unhardened, HelperSandbox::Fda);
 }
 
 #[test]
-#[ignore = "started by the ability launcher fixture"]
+#[ignore = "helper: started by the ability launcher fixture"]
 fn ad_hoc_child() {
     serve_child(PeerCase::AdHocSelf, HelperSandbox::Fda);
 }
 
 #[test]
-#[ignore = "started by the ability launcher fixture"]
+#[ignore = "helper: started by the ability launcher fixture"]
 fn wrong_identifier_child() {
     serve_child(PeerCase::Reject(WRONG_ID), HelperSandbox::Fda);
 }
 
 #[test]
-#[ignore = "started by the ability launcher fixture"]
+#[ignore = "helper: started by the ability launcher fixture"]
 fn wrong_leaf_child() {
     serve_child(PeerCase::Reject(WRONG_LEAF), HelperSandbox::Fda);
 }

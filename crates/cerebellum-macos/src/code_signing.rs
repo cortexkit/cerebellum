@@ -908,7 +908,7 @@ mod tests {
     /// one. Run with `--ignored --nocapture` to see the numbers; it asserts
     /// only that each call answers inside the bound.
     #[test]
-    #[ignore = "measurement; prints latencies"]
+    #[ignore = "measurement: prints latencies"]
     fn measure_latency() {
         for suffix in [
             "/Finder.app/Contents/MacOS/Finder",

@@ -633,7 +633,7 @@ impl Drop for TestMount {
 }
 
 #[test]
-#[ignore = "requires sudo, btrfs-progs, loop devices and a private mount namespace on GitHub-hosted Ubuntu"]
+#[ignore = "ci: requires sudo, btrfs-progs, loop devices and a private mount namespace on GitHub-hosted Ubuntu"]
 fn native_btrfs_private_namespace_and_package_upgrade() {
     require_hosted_runner();
     let scratch = Scratch::new();
@@ -813,7 +813,7 @@ fn native_btrfs_private_namespace_and_package_upgrade() {
 }
 
 #[test]
-#[ignore = "requires sudo, squashfs-tools and loop devices on GitHub-hosted Ubuntu"]
+#[ignore = "ci: requires sudo, squashfs-tools and loop devices on GitHub-hosted Ubuntu"]
 fn native_snap_loop_requires_snapd_backing_and_suid_mount() {
     require_hosted_runner();
     const NAME: &str = "/snap/ck-identity-fixture";

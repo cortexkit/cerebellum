@@ -1000,7 +1000,7 @@ mod pivot_tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires two private Xvfb displays"]
+    #[ignore = "ci: x11 two-displays"]
     fn observer_open_refuses_a_second_x_server() {
         use std::os::unix::fs::DirBuilderExt;
         use std::{

@@ -412,7 +412,7 @@ where
 /// wake drops the partial read, part 1 is lost, and the stream mis-frames so
 /// the frame is never reassembled. That is exactly the regression the
 /// pinned-read fence guards against (e.g. a future "simplify to timeout()").
-#[ignore = "fail-before fence: goes RED against a dropped-read (timeout-style) loop"]
+#[ignore = "manual: fail-before fence: goes RED against a dropped-read (timeout-style) loop"]
 #[tokio::test]
 async fn split_frame_fail_before_dropped_read_corrupts() {
     let health_state = Arc::new(HealthState::with_config(test_health_config()));

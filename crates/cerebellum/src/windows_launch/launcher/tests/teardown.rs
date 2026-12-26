@@ -509,13 +509,13 @@ fn live_close(suppress_accounting: bool) {
 }
 
 #[test]
-#[ignore = "requires installed native Chrome in headless mode"]
+#[ignore = "ci: requires installed native Chrome in headless mode"]
 fn windows_browser_real_live_holder_closes_drains_and_joins_before_settling_custody() {
     live_close(false);
 }
 
 #[test]
-#[ignore = "requires installed native Chrome in headless mode"]
+#[ignore = "ci: requires installed native Chrome in headless mode"]
 fn windows_browser_real_status_reports_reap_failure_and_timeout_keeps_the_reservation() {
     live_close(true);
 }
@@ -525,7 +525,7 @@ const HELPER_CUT: &str = "CK_TEST_WINDOWS_TEARDOWN_HELPER_CUT";
 const HELPER_TEST: &str = "windows_launch::launcher::tests::teardown::windows_parent_death_helper";
 
 #[test]
-#[ignore = "child process of the installed-Chrome parent death case"]
+#[ignore = "helper: child process of the installed-Chrome parent death case"]
 fn windows_parent_death_helper() {
     let Some(home) = std::env::var_os(HELPER_ROOT).map(PathBuf::from) else {
         return;
@@ -738,7 +738,7 @@ fn orphan_fixture_identity(
 }
 
 #[test]
-#[ignore = "requires installed native Chrome in headless mode"]
+#[ignore = "ci: requires installed native Chrome in headless mode"]
 fn windows_browser_real_parent_death_at_barrier_and_release_recovers_for_the_second_owner() {
     for cut in ["barred", "released"] {
         let home = TestHome::new();

@@ -12,7 +12,7 @@ const ENDPOINT_ENV: &str = "CK_BRIDGE_TEST_SOCKET";
 const ENDPOINT_ENV: &str = "CK_BRIDGE_TEST_PIPE";
 
 #[test]
-#[ignore = "signed test-parent subprocess entry point"]
+#[ignore = "helper: signed test-parent subprocess entry point"]
 fn launch_release_host() {
     let root = PathBuf::from(std::env::var_os("CK_BRIDGE_CI_PARENT_ROOT").unwrap());
     #[cfg(target_os = "linux")]
@@ -202,7 +202,7 @@ impl Session {
 }
 
 #[test]
-#[ignore = "requires the real-browser job's scratch Subc daemon and signed release build"]
+#[ignore = "ci: requires the real-browser job's scratch Subc daemon and signed release build"]
 fn signed_release_processes_hold_authentication_boundaries() {
     let root = coord();
     let endpoint = wait_for("signed release listener", || {
@@ -295,7 +295,7 @@ fn signed_release_processes_hold_authentication_boundaries() {
 }
 
 #[test]
-#[ignore = "requires the real-browser job's folders and gate-open native host"]
+#[ignore = "ci: requires the real-browser job's folders and gate-open native host"]
 fn signed_release_host_sends_no_hello_to_a_squatter() {
     let session = Session::new(Image::Signed, true);
     let endpoint = Squatter::bind(&session.scratch);
@@ -314,7 +314,7 @@ fn signed_release_host_sends_no_hello_to_a_squatter() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires an unprivileged runner and the signed release build"]
+#[ignore = "ci: requires an unprivileged runner and the signed release build"]
 fn signed_release_host_rejects_a_non_dumpable_parent_before_connecting() {
     // A valid trailer on the same fixture normally passes and connects.
     let session = Session::new(Image::Signed, true);

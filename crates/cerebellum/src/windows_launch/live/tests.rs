@@ -324,7 +324,7 @@ async fn windows_recovery_without_a_launcher_reconciles_old_records_and_refuses_
 }
 
 #[tokio::test]
-#[ignore = "requires a reviewed cfg with the launch-admission revision unset"]
+#[ignore = "manual: requires a reviewed cfg with the launch-admission revision unset"]
 async fn windows_revisionless_automatic_startup_reconciles_old_records() {
     assert!(!crate::browser_build_admits());
     assert_windows_recovery_without_a_launcher(Some("automatic")).await;

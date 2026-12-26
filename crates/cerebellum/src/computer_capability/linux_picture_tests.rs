@@ -265,7 +265,7 @@ async fn linux_picture_refusing_backends_return_a_tree_without_fronting() {
 }
 
 #[tokio::test]
-#[ignore = "requires two private Xvfb displays and the fixture JPEG decoder"]
+#[ignore = "ci: requires two private Xvfb displays and the fixture JPEG decoder"]
 async fn native_x11_picture_matrix() {
     let display = std::env::var("CK_X11_FIXTURE_DISPLAY").expect("run through run-picture.sh");
     let authority = std::env::var("CK_X11_FIXTURE_AUTHORITY").unwrap();

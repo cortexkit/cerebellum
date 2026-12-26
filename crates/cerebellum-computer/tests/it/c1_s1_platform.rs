@@ -2322,7 +2322,7 @@ fn v33_only_adds_the_optional_development_diagnostic_to_results() {
 
 /// Explicit writer for the content revision; ordinary test runs never write artifacts.
 #[test]
-#[ignore = "artifact-writing generator; run explicitly with --ignored --exact"]
+#[ignore = "generator: artifact-writing generator; run explicitly with --ignored --exact"]
 fn mint_current_vocabulary_artifact() {
     let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
     let revision = COMPUTER_ACTION_VOCABULARY_REVISION;

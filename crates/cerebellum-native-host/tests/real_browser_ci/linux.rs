@@ -10,7 +10,7 @@ pub(crate) mod diagnostics;
 mod refusals;
 
 #[test]
-#[ignore = "subprocess entry point"]
+#[ignore = "helper: subprocess entry point"]
 fn fixture_entry() {
     let root = PathBuf::from(std::env::var_os("CK_IMAGE_TEST_ROOT").unwrap());
     wait_for("the expected parent image", || {
@@ -145,7 +145,7 @@ fn browser_args(profile: &Path) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "requires a real packaged browser; run by the real-browser CI job"]
+#[ignore = "ci: requires a real packaged browser; run by the real-browser CI job"]
 fn browser_exec_after_child_start_is_refused() {
     linux::probe_kernel().expect("real-browser CI needs the production kernel floor");
     let (path, _, _) = browser_under_test();
@@ -159,7 +159,7 @@ fn browser_exec_after_child_start_is_refused() {
 }
 
 #[test]
-#[ignore = "records the kernel behavior on a disposable GitHub runner"]
+#[ignore = "ci: records the kernel behavior on a disposable GitHub runner"]
 fn running_fixture_executable_write_open_reports_etxtbsy() {
     let image = std::env::current_exe().unwrap();
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
@@ -172,7 +172,7 @@ fn running_fixture_executable_write_open_reports_etxtbsy() {
 }
 
 #[test]
-#[ignore = "requires system Python; run by the real-browser CI job"]
+#[ignore = "ci: requires system Python; run by the real-browser CI job"]
 fn python_parent_is_refused() {
     let python = fs::canonicalize("/usr/bin/python3").unwrap();
     let fixture = Fixture::new(

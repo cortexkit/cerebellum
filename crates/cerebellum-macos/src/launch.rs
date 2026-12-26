@@ -1902,7 +1902,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the helper sandbox test"]
+    #[ignore = "helper: launched by the helper sandbox test"]
     fn helper_sandbox_socket_fixture() {
         use std::ffi::c_uint;
         use std::io::{Read, Write};
@@ -2147,7 +2147,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the parent peer check test"]
+    #[ignore = "helper: launched by the parent peer check test"]
     fn parent_peer_check_fixture() {
         use std::io::{Read, Write};
         // SAFETY: the socket launch contract gives this child ownership of fd 3.
@@ -2173,7 +2173,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the parent peer check test"]
+    #[ignore = "helper: launched by the parent peer check test"]
     fn different_live_child_does_last_io_fixture() {
         use std::io::Write;
         // SAFETY: fd 3 is the launching test's end of the helper's socket.
@@ -2184,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the parent peer check test"]
+    #[ignore = "helper: launched by the parent peer check test"]
     fn exec_parent_fixture() {
         use std::os::unix::process::CommandExt;
         let executable = relocated_test_executable();
@@ -2208,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the parent peer check test"]
+    #[ignore = "helper: launched by the parent peer check test"]
     fn exec_parent_after_exec_fixture() {
         use std::io::Write;
         let Ok(link) = std::env::var("CK_EXEC_PARENT_LINK") else {
@@ -2248,7 +2248,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the isolated socket-helper test"]
+    #[ignore = "helper: launched by the isolated socket-helper test"]
     fn socket_observer_reports_isolation() {
         use std::io::{Read, Write};
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -2344,7 +2344,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "spawned by the responsibility contrast test"]
+    #[ignore = "helper: spawned by the responsibility contrast test"]
     fn responsibility_fixture_launcher() {
         // SAFETY: the socket launch contract gives this child ownership of fd 3.
         let mut observations = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };
@@ -2395,7 +2395,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "spawned by the responsibility contrast test"]
+    #[ignore = "helper: spawned by the responsibility contrast test"]
     fn responsibility_fixture_sleeper() {
         type ResponsiblePid = unsafe extern "C" fn(c_int) -> c_int;
         let symbol = unsafe {
@@ -2555,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the signal-state regression tests"]
+    #[ignore = "helper: launched by the signal-state regression tests"]
     fn signal_state_parent_launches_observer() {
         let Some(report) = std::env::var_os("CEREBELLUM_SIGNAL_STATE_REPORT") else {
             return;
@@ -2593,7 +2593,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the signal-state parent helper"]
+    #[ignore = "helper: launched by the signal-state parent helper"]
     fn signal_state_observer_reports_own_state() {
         let Some(report) = std::env::var_os("CEREBELLUM_SIGNAL_STATE_REPORT") else {
             return;
@@ -2680,7 +2680,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the standard-stream tests"]
+    #[ignore = "helper: launched by the standard-stream tests"]
     fn stdio_parent_launches_observer() {
         let Some(report) = std::env::var_os("CEREBELLUM_STDIO_REPORT") else {
             return;
@@ -2724,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by the stdio parent helper"]
+    #[ignore = "helper: launched by the stdio parent helper"]
     fn stdio_observer_reports_own_descriptors() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let Some(report) = std::env::var_os("CEREBELLUM_STDIO_REPORT") else {
@@ -3372,7 +3372,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "launched by parent_death_before_release_kills_the_suspended_target"]
+    #[ignore = "helper: launched by parent_death_before_release_kills_the_suspended_target"]
     fn owner_process_exits_before_release() {
         let Some(report) = std::env::var_os("CEREBELLUM_BARRIER_HELPER_REPORT") else {
             return;

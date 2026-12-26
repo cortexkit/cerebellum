@@ -39,7 +39,7 @@ impl WindowsLaunchGate for Gate {
 }
 
 #[test]
-#[ignore = "needs the separate daemon-policy fixture supervisor and inherited SDK pipe"]
+#[ignore = "ci: needs the separate daemon-policy fixture supervisor and inherited SDK pipe"]
 fn windows_daemon_policy_refuses_mapped_image_before_resume() {
     let path =
         PathBuf::from(std::env::var_os(wire::CONNECTION_ENV).expect("isolated connection file"));

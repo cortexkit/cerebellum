@@ -30,7 +30,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-#[ignore = "helper invoked by the image-mapping test"]
+#[ignore = "helper: helper invoked by the image-mapping test"]
 fn image_mapping_child() {
     println!("IMAGE_MAPPING_CHILD_READY");
     std::io::stdout().flush().unwrap();

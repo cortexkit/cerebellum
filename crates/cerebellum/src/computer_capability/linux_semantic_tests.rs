@@ -1518,7 +1518,7 @@ async fn assert_wait_after_atspi_loss(loss: AtspiLoss) {
 }
 
 #[tokio::test]
-#[ignore = "requires the hosted GTK fixture, a private AT-SPI bus, and Xvfb/Openbox or Weston with a virtual seat"]
+#[ignore = "ci: requires the hosted GTK fixture, a private AT-SPI bus, and Xvfb/Openbox or Weston with a virtual seat"]
 async fn native_gtk_semantic_actions() {
     let required = |key| std::env::var(key).unwrap_or_else(|_| panic!("fixture requires {key}"));
     let kind = match required("CK_SEMANTIC_KIND").as_str() {

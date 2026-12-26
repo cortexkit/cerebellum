@@ -35,7 +35,7 @@ pub(super) fn is_browser_foreground(generation: BrowserProcessGeneration) -> boo
 }
 
 #[tokio::test]
-#[ignore = "requires hosted Windows headful CI, native Chrome and the HTTPS sign-in fixture"]
+#[ignore = "ci: requires hosted Windows headful CI, native Chrome and the HTTPS sign-in fixture"]
 async fn windows_browser_headful_present_and_resume_use_verified_foreground() {
     assert!(crate::test_browser::windows_headful_ci());
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));

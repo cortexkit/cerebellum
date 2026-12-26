@@ -38,7 +38,7 @@ fn picture_rig(pid: u32) -> (crate::Planes, String) {
 }
 
 #[tokio::test]
-#[ignore = "requires the split-token interactive Windows WGC runner and the covered, multi-window signed picture fixture"]
+#[ignore = "attended: requires the split-token interactive Windows WGC runner and the covered, multi-window signed picture fixture"]
 async fn wire_picture_is_scaled_and_registered_to_the_fixture_hwnd() {
     let foreground = desktop();
     let pid = number("CK_WINDOWS_CAPTURE_FIXTURE_PID");
@@ -104,7 +104,7 @@ async fn wire_picture_is_scaled_and_registered_to_the_fixture_hwnd() {
 }
 
 #[tokio::test]
-#[ignore = "requires the split-token interactive Windows WGC runner plus signed affinity-excluded and minimized picture fixtures"]
+#[ignore = "attended: requires the split-token interactive Windows WGC runner plus signed affinity-excluded and minimized picture fixtures"]
 async fn wire_picture_capture_terminals_keep_the_tree_without_fronting() {
     let foreground = desktop();
     for (pid, reason) in [

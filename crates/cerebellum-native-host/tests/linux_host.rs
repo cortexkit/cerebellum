@@ -36,7 +36,7 @@ fn host_binary() -> &'static Path {
 }
 
 #[test]
-#[ignore = "requires a build with the Linux bridge gate open"]
+#[ignore = "manual: requires a build with the Linux bridge gate open"]
 fn linux_register_writes_both_manifests_and_preserves_identical_files() {
     use serde_json::{json, Value};
 

@@ -76,7 +76,7 @@ jobs:
     timeout-minutes: 90
     env:
       IDENTITY_APT_PACKAGES: rpm btrfs-progs squashfs-tools
-      SEMANTIC_APT_PACKAGES: at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xvfb
+      SEMANTIC_APT_PACKAGES: at-spi2-core dbus-daemon libgtk-3-dev libgtk-4-dev openbox weston x11-utils xauth xdotool xvfb
       PICTURE_APT_PACKAGES: xvfb xauth libjpeg-dev
       KEYBOARD_APT_PACKAGES: xvfb xauth dbus-daemon python3
     defaults:
@@ -296,39 +296,10 @@ jobs:
           timeout -k 10s 900s sudo -n apt-get -o Acquire::Retries=3 \
             -o Dir::Cache::archives="$FIXTURE_APT_ARCHIVES" install -qy --no-install-recommends "${packages[@]}"
 
-      # Uses Xvfb from the desktop fixture packages above.
-      - name: Native X11 release receipt and containment fixtures
+      - name: Isolated X11 input and release fixtures
         if: ${{ !cancelled() && steps.semantic-apt.outcome == 'success' }}
-        timeout-minutes: 8
-        shell: bash
-        run: |
-          if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
-            echo 'Skipping X11 release fixtures outside GitHub-hosted Ubuntu.'
-            exit 0
-          fi
-          # Only the shell started by xvfb-run knows the display number.
-          run_pointer="export CK_X11_POINTER_DISPLAY=\"\$DISPLAY\"; exec cargo test --locked -p \"\$1\" --lib \"\$2\" -- --ignored --exact --nocapture"
-          prefix=computer_capability::linux::semantic_tests::pointer_tests::
-          for test in native_x11_takeover_wire_matrix native_x11_unmapped_press_release_containment native_x11_without_record_does_not_complete_a_release; do
-            xvfb-run -a bash -c "$run_pointer" _ cerebellum "$prefix$test"
-          done
-          replay_tests=(
-            native_x11_release_waits_for_the_grab_owner_replay
-            native_x11_replay_wait_ends_at_the_bound_and_releases_once
-            native_x11_cancel_during_replay_wait_releases_once
-            native_x11_sync_grab_release_keeps_the_replay_wait_going
-            native_x11_late_release_echo_keeps_the_seat
-            native_x11_late_release_with_button_still_down_retires_the_seat
-            native_x11_late_release_after_queued_xtest_motion_retires_the_seat
-            native_x11_late_release_after_foreign_device_input_retires_the_seat
-            native_x11_late_release_after_device_change_retires_the_seat
-          )
-          prefix=platform::linux::pointer::replay::tests::
-          for test in "${replay_tests[@]}"; do
-            xvfb-run -a -s '-screen 0 1024x768x24 -noreset' bash -c "$run_pointer" _ cerebellum-computer "$prefix$test"
-          done
-          xvfb-run -a -s '-screen 0 1024x768x24 -extension RECORD' cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_without_record_extension_cannot_open_recorder -- --ignored --exact
-          xvfb-run -a cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_passive_key_probe_clears_activated_core_and_xi_grabs -- --ignored --exact
+        timeout-minutes: 26
+        run: python3 scripts/lib/run-x11-ignored.py
 
       - name: Native X11 window pictures
         if: ${{ !cancelled() && steps.picture-apt.outcome == 'success' }}
@@ -623,7 +594,7 @@ jobs:
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: bash crates/cerebellum-native-host/tests/real_browser_ci/linux.sh
-      - name: Verify native pathless Automatic launch
+      - name: Verify native pathless Automatic launch and login timeout
         if: ${{ runner.os == 'Linux' && matrix.container == '' && !cancelled() }}
         shell: bash
         env:
@@ -635,7 +606,6 @@ jobs:
           artifact=crates/cerebellum-native-host/tests/real_browser_ci/cargo-executable.py
           cargo test --locked -p cerebellum --lib --no-run --message-format=json > "$scratch/cargo.json"
           test_binary=$(python3 "$artifact" cerebellum < "$scratch/cargo.json")
-          test_case="browser_choice::native_tests::${AUTOMATIC_CASE:?missing Automatic test name}"
           run_as=()
           if [[ $(id -u) == 0 ]]; then
             # Debian's container builds as root, but Chromium's sandbox needs a normal user.
@@ -644,11 +614,19 @@ jobs:
             test_binary="$scratch/native-tests"
             run_as=(runuser -u ck-browser-ci --)
           fi
-          "${run_as[@]}" xvfb-run -a "$test_binary" "$test_case" --exact --ignored --color never | tee "$scratch/native.log"
-          if ! grep -Fxq "test $test_case ... ok" "$scratch/native.log"; then
-            echo "::error title=NOT VERIFIED::Native Automatic test did not pass: $test_case"
-            exit 1
-          fi
+          cases=(
+            "browser_choice::native_tests::${AUTOMATIC_CASE:?missing Automatic test name}"
+            login_capture::tests::real_browser_tests::linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser
+          )
+          failed=0
+          for test_case in "${cases[@]}"; do
+            if ! "${run_as[@]}" xvfb-run -a "$test_binary" "$test_case" --exact --ignored --color never | tee "$scratch/native.log" ||
+               ! grep -Fxq "test $test_case ... ok" "$scratch/native.log"; then
+              echo "::error title=NOT VERIFIED::Hosted Chrome test did not pass: $test_case"
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Build Debian Automatic test executable
         id: debian-automatic-build
         if: ${{ matrix.container == 'debian:bookworm' && !cancelled() }}

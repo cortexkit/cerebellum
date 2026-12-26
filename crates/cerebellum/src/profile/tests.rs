@@ -973,7 +973,7 @@ const SLOT_HELPER_ROOT: &str = "CK_TEST_PROFILE_SLOT_HELPER_ROOT";
 /// slot in the root they name, says so by creating `ready` beside it, and
 /// holds the slot until killed.
 #[test]
-#[ignore = "a helper process for the registry slot tests"]
+#[ignore = "helper: a helper process for the registry slot tests"]
 fn slot_helper_holds_the_registry_slot_until_killed() {
     let Some(root) = std::env::var_os(SLOT_HELPER_ROOT).map(PathBuf::from) else {
         return;

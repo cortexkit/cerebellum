@@ -232,7 +232,7 @@ pub(crate) async fn a_page_that_never_answers_is_slow_and_not_a_hung_browser(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires the hosted Ubuntu Chrome Stable package and private Xvfb display"]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package and private Xvfb display"]
 async fn linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser() {
     use super::super::test_support::{PrivateTree, SharedFakeVault};
     use crate::browser_choice::{

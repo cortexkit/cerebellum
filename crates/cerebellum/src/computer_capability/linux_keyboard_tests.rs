@@ -19,7 +19,7 @@ fn client_extents(x: &x11::Connection, xid: u32) -> (i32, i32, i32, i32) {
 /// wording fails these tests.
 const HANDED_OFF: &str = "The previous app wasn't confirmed back in front during the action. Browser and Computer Use may keep trying to bring it back for a few seconds while the person isn't using the computer, and may already have done so. Check which app is in front before sending more input.";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_keyboard_matrix() {
     let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
     let authority = std::env::var("XAUTHORITY").unwrap();
@@ -275,7 +275,7 @@ async fn native_x11_keyboard_matrix() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_keyboard_matrix_late_front_misses_restore() {
     let rig = KeyboardRig::start().await;
     let stack = rig.desk.stack();
@@ -296,7 +296,7 @@ async fn native_x11_keyboard_matrix_late_front_misses_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_restores_after_none_before_cutoff() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -322,7 +322,7 @@ async fn native_x11_late_front_restores_after_none_before_cutoff() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_settle_rejects_a_second_none_before_target() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -344,7 +344,7 @@ async fn native_x11_settle_rejects_a_second_none_before_target() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_settle_hands_a_clean_none_landing_to_the_watcher() {
     let rig = KeyboardRig::start().await;
     let reply = activate_after_none_read(&rig, Checkpoint::SettleReadNone, false).await;
@@ -357,7 +357,7 @@ async fn native_x11_settle_hands_a_clean_none_landing_to_the_watcher() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_confirmed_front_after_none_hands_restore_to_the_watcher() {
     let rig = KeyboardRig::start().await;
     let reply = activate_after_none_read(&rig, Checkpoint::FrontReadNone, false).await;
@@ -376,7 +376,7 @@ async fn native_x11_confirmed_front_after_none_hands_restore_to_the_watcher() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_keyboard_clear_before_grab_never_restores_synchronously() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -434,7 +434,7 @@ async fn activate_after_none_read(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_sync_restore_refuses_unmapped_previous_window() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -448,7 +448,7 @@ async fn native_x11_sync_restore_refuses_unmapped_previous_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_sync_restore_discloses_unreadable_previous_window() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -466,7 +466,7 @@ async fn native_x11_sync_restore_discloses_unreadable_previous_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_sync_restore_requires_keyboard_focus_on_the_previous_window() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -490,7 +490,7 @@ async fn native_x11_sync_restore_requires_keyboard_focus_on_the_previous_window(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_settle_target_read_requires_keyboard_focus_on_the_target() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -512,7 +512,7 @@ async fn native_x11_settle_target_read_requires_keyboard_focus_on_the_target() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_empty_active_window_restores_from_keyboard_focus() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -535,7 +535,7 @@ async fn native_x11_empty_active_window_restores_from_keyboard_focus() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_none_after_the_return_request_hands_off() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -566,7 +566,7 @@ async fn native_x11_none_after_the_return_request_hands_off() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_cleanup_never_releases_a_key_it_did_not_post() {
     let reserve_start = Arc::new(std::sync::OnceLock::new());
     let recorded = reserve_start.clone();
@@ -602,7 +602,7 @@ async fn native_x11_cleanup_never_releases_a_key_it_did_not_post() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_cleanup_never_releases_a_down_it_never_wrote() {
     let reserve_start = Arc::new(std::sync::OnceLock::new());
     let recorded = reserve_start.clone();
@@ -656,7 +656,7 @@ fn at_nth(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_restore_confirmation_uses_one_consistent_snapshot() {
     let rig = KeyboardRig::start().await;
     // The return leaves the stack as it was, so the first snapshot after
@@ -711,7 +711,7 @@ async fn await_core_focus(rig: &KeyboardRig, window: u32) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_failed_restore_drain_is_not_reported_as_the_person() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -741,7 +741,7 @@ async fn native_x11_failed_restore_drain_is_not_reported_as_the_person() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_person_input_in_the_request_drain_stops_the_return() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -768,7 +768,7 @@ async fn native_x11_person_input_in_the_request_drain_stops_the_return() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_session_change_before_the_return_request_stops_it() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -810,7 +810,7 @@ fn at_first(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_return_request_needs_keyboard_focus_on_the_target() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -835,7 +835,7 @@ async fn native_x11_return_request_needs_keyboard_focus_on_the_target() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_failed_return_request_snapshot_hands_off() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -859,7 +859,7 @@ async fn native_x11_failed_return_request_snapshot_hands_off() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_none_before_a_failed_confirmation_snapshot_reaches_the_watch() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -904,7 +904,7 @@ async fn native_x11_none_before_a_failed_confirmation_snapshot_reaches_the_watch
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_sent_return_with_a_dead_confirmation_wire_names_both_windows() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -925,7 +925,7 @@ async fn native_x11_sent_return_with_a_dead_confirmation_wire_names_both_windows
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_restored_needs_the_confirmation_wait_still_open() {
     let rig = KeyboardRig::start().await;
     rig.desk.hold_stack_on_next_front(rig.desk.previous);
@@ -954,7 +954,7 @@ async fn native_x11_restored_needs_the_confirmation_wait_still_open() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_restack_rechecks_the_session_before_its_deadline() {
     let reserve_start = Arc::new(std::sync::OnceLock::new());
     let recorded = reserve_start.clone();
@@ -1001,7 +1001,7 @@ async fn native_x11_restack_rechecks_the_session_before_its_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_grab_safe_session_recheck_rereads_the_published_serial() {
     let session_slot = Arc::new(std::sync::OnceLock::<Arc<LinuxSession>>::new());
     let bump = session_slot.clone();
@@ -1028,7 +1028,7 @@ async fn native_x11_grab_safe_session_recheck_rereads_the_published_serial() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_restored_rechecks_the_session_first() {
     let rig = KeyboardRig::start().await;
     rig.desk.hold_stack_on_next_front(rig.desk.previous);
@@ -1056,7 +1056,7 @@ async fn native_x11_restored_rechecks_the_session_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_restored_rechecks_the_session_first() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -1081,7 +1081,7 @@ async fn native_x11_late_restored_rechecks_the_session_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_unreadable_previous_record_in_the_request_snapshot_hands_off() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -1107,7 +1107,7 @@ async fn native_x11_unreadable_previous_record_in_the_request_snapshot_hands_off
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_restored_checks_cancellation_after_the_session_recheck() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -1194,7 +1194,7 @@ fn assert_blocked_at_none(rig: &KeyboardRig, reply: Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_rejects_a_core_only_focus_excursion() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1210,7 +1210,7 @@ async fn native_x11_late_front_rejects_a_core_only_focus_excursion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_same_user_core_only_residual() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1229,7 +1229,7 @@ async fn native_x11_late_front_same_user_core_only_residual() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_rejects_a_second_none() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -1245,13 +1245,13 @@ async fn native_x11_late_front_rejects_a_second_none() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_keeps_coverage_at_the_front_cutoff() {
     late_front_keeps_coverage_at_cutoff(Checkpoint::FrontPoll).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_keeps_coverage_at_the_settle_cutoff() {
     late_front_keeps_coverage_at_cutoff(Checkpoint::SettleStart).await;
 }
@@ -1289,7 +1289,7 @@ async fn late_front_keeps_coverage_at_cutoff(point: Checkpoint) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_rejects_none_with_previous_unmapped() {
     let rig = KeyboardRig::start().await;
     let release = blocked_activation_with_none(&rig).await;
@@ -1342,7 +1342,7 @@ async fn wait_for_active_target(rig: &KeyboardRig) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_leaves_focus_alone_after_person_input() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1354,7 +1354,7 @@ async fn native_x11_late_front_leaves_focus_alone_after_person_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_leaves_focus_alone_after_motion() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1367,7 +1367,7 @@ async fn native_x11_late_front_leaves_focus_alone_after_motion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_leaves_focus_alone_after_button_input() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1378,7 +1378,7 @@ async fn native_x11_late_front_leaves_focus_alone_after_button_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_leaves_focus_alone_after_a_third_window() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1389,7 +1389,7 @@ async fn native_x11_late_front_leaves_focus_alone_after_a_third_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_never_restores_a_destroyed_window() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1399,7 +1399,7 @@ async fn native_x11_late_front_never_restores_a_destroyed_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_yields_to_a_new_request_for_previous_xid() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1428,7 +1428,7 @@ async fn native_x11_late_front_yields_to_a_new_request_for_previous_xid() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_yields_to_a_new_request_for_target_xid() {
     let rig = KeyboardRig::start().await;
     let (release, _) = blocked_activation(&rig).await;
@@ -1450,7 +1450,7 @@ async fn native_x11_late_front_yields_to_a_new_request_for_target_xid() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_unfronted_read_stops_the_live_watch() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -1478,7 +1478,7 @@ async fn native_x11_unfronted_read_stops_the_live_watch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_binding_during_revalidation_stops_the_return_write() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -1528,7 +1528,7 @@ fn await_x11_watch_stop(domain: usize, bound: Duration) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_checks_cancellation_inside_the_grab() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -1543,7 +1543,7 @@ async fn native_x11_late_front_checks_cancellation_inside_the_grab() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_front_records_an_early_observer_disconnect() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -1562,7 +1562,7 @@ async fn native_x11_late_front_records_an_early_observer_disconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_restore_observes_input_in_the_post_send_drain() {
     use cerebellum_linux::x11::fixture::keyboard::device_key_on_wire;
 
@@ -1589,7 +1589,7 @@ async fn native_x11_late_restore_observes_input_in_the_post_send_drain() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_last_holder_releases_window_selection_after_drain_deadline() {
     use cerebellum_linux::x11::fixture::keyboard::window_event_selection;
 
@@ -1934,7 +1934,7 @@ impl KeyboardRig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_background_field_receives_keys_only_after_activation() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -1953,7 +1953,7 @@ async fn native_x11_background_field_receives_keys_only_after_activation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_keyboard_bracket_reuses_preflight_session_until_restore() {
     let active_desk = Arc::new(std::sync::OnceLock::<Arc<Desk>>::new());
     let discoveries = Arc::new(AtomicUsize::new(0));
@@ -1983,7 +1983,7 @@ async fn native_x11_keyboard_bracket_reuses_preflight_session_until_restore() {
 
 #[cfg(feature = "desk-probe")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "measurement: requires a private Xvfb display and desk-probe tracing"]
 async fn native_x11_desk_trace_measures_focus_posts_and_confirmations() {
     let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
     let authority = std::env::var("XAUTHORITY").unwrap();
@@ -2190,7 +2190,7 @@ fn report_routing_ms(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_active_typing_accepts_unset_atspi_window_active() {
     let rig = KeyboardRig::start().await;
     // GTK 3 can leave the AT-SPI frame inactive even with a focused entry
@@ -2209,7 +2209,7 @@ async fn native_x11_active_typing_accepts_unset_atspi_window_active() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_refuses_extents_in_sibling_toplevel() {
     let rig = KeyboardRig::start().await;
     rig.desk.expand_frame();
@@ -2224,7 +2224,7 @@ async fn native_x11_refuses_extents_in_sibling_toplevel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_refuses_ambiguous_toplevels_without_screen_position() {
     let rig = KeyboardRig::start().await;
     *rig.app.effects.keyboard_entry_extents.lock().unwrap() = Some((0, 0, 120, 24));
@@ -2236,7 +2236,7 @@ async fn native_x11_refuses_ambiguous_toplevels_without_screen_position() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_types_in_only_mapped_toplevel_without_screen_position() {
     let rig = KeyboardRig::start().await;
     rig.desk.hide_siblings();
@@ -2248,7 +2248,7 @@ async fn native_x11_types_in_only_mapped_toplevel_without_screen_position() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_refuses_embedded_child_on_a_second_x_client() {
     let rig = KeyboardRig::start().await;
     let display = std::env::var("CK_X11_KEYBOARD_DISPLAY").unwrap();
@@ -2264,7 +2264,7 @@ async fn native_x11_refuses_embedded_child_on_a_second_x_client() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_releases_the_key_without_rereading_accessibility() {
     let rig = KeyboardRig::start().await;
     let pressed = Arc::new(AtomicBool::new(false));
@@ -2291,7 +2291,7 @@ async fn native_x11_releases_the_key_without_rereading_accessibility() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_collection_requires_one_non_sensitive_focus_and_falls_back_on_error() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let reads = Arc::new(AtomicUsize::new(0));
@@ -2331,19 +2331,19 @@ async fn native_x11_collection_requires_one_non_sensitive_focus_and_falls_back_o
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_background_password_is_refused_and_restored() {
     assert_background_focus_refused(KeyboardFocus::Password, "secure_field_focused").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_background_unreadable_focus_is_refused_and_restored() {
     assert_background_focus_refused(KeyboardFocus::Unreadable, "focus_unreadable").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_background_focus_read_spends_the_fronting_bound() {
     let rig = KeyboardRig::start_with(Some(Arc::new(|_, checkpoint| {
         if matches!(checkpoint, KeyboardCheckpoint::BeforeKey) {
@@ -2366,7 +2366,7 @@ async fn native_x11_background_focus_read_spends_the_fronting_bound() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_background_typing_admits_thirty_characters() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -2386,7 +2386,7 @@ async fn native_x11_background_typing_admits_thirty_characters() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_overlong_text_refuses_before_fronting_or_posting() {
     let rig = KeyboardRig::start().await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -2403,7 +2403,7 @@ async fn native_x11_overlong_text_refuses_before_fronting_or_posting() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_confirmed_history_classifies_before_grab_but_refuses_a_stalled_recheck() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -2437,7 +2437,7 @@ async fn native_x11_confirmed_history_classifies_before_grab_but_refuses_a_stall
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_pipelines_the_no_collection_qt_focus_walk_before_the_first_grab() {
     let rig = KeyboardRig::start().await;
     rig.bus.enable_keyboard_focus_events();
@@ -2460,7 +2460,7 @@ async fn native_x11_pipelines_the_no_collection_qt_focus_walk_before_the_first_g
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_get_extents_can_make_an_app_x_round_trip() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -2498,7 +2498,7 @@ async fn native_x11_get_extents_can_make_an_app_x_round_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_app_finishes_x_work_between_typing_grabs() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -2556,7 +2556,7 @@ async fn native_x11_app_finishes_x_work_between_typing_grabs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_chord_lets_the_app_finish_x_work_after_a_down() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -2652,7 +2652,7 @@ async fn type_with_busy_app(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_typing_retries_when_app_is_doing_x_work() {
     let (rig, stack, reply, _) = type_with_busy_app(1, false).await;
     assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
@@ -2671,7 +2671,7 @@ async fn native_x11_typing_retries_when_app_is_doing_x_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_typing_refuses_after_three_busy_retries() {
     let (rig, stack, reply, elapsed) = type_with_busy_app(4, false).await;
     assert_eq!(reply["outcome"], "secure_field_refused", "{reply}");
@@ -2681,7 +2681,7 @@ async fn native_x11_typing_refuses_after_three_busy_retries() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_first_floor_retries_before_grabbing() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -2710,7 +2710,7 @@ async fn native_x11_first_floor_retries_before_grabbing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_chord_busy_retries_release_the_held_modifier() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -2741,7 +2741,7 @@ async fn native_x11_chord_busy_retries_release_the_held_modifier() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_typing_refuses_focus_change_during_retry_gap() {
     let (rig, stack, reply, _) = type_with_busy_app(1, true).await;
     assert_eq!(reply["reason"], "focus_changed", "{reply}");
@@ -2756,7 +2756,7 @@ async fn native_x11_typing_refuses_focus_change_during_retry_gap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_ordered_atspi_focus_event_stops_the_next_tap() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -2789,7 +2789,7 @@ async fn native_x11_ordered_atspi_focus_event_stops_the_next_tap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_atspi_role_change_without_event_stops_the_next_tap() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -2823,7 +2823,7 @@ async fn native_x11_atspi_role_change_without_event_stops_the_next_tap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_new_payment_ancestor_without_focus_signal_refuses_first_down() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -2849,7 +2849,7 @@ async fn native_x11_new_payment_ancestor_without_focus_signal_refuses_first_down
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_new_payment_attribute_refuses_next_chord_down() {
     for collection in [true, false] {
         let rig = KeyboardRig::start_fixture(None, collection).await;
@@ -2879,7 +2879,7 @@ async fn native_x11_new_payment_attribute_refuses_next_chord_down() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_unconfirmed_atspi_listener_refuses_before_fronting() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.disable_keyboard_focus_events();
@@ -2992,31 +2992,31 @@ async fn type_after_floor_event_on(event: Option<KeyboardEvent>, collection: boo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_pre_grab_floor_refuses_announced_state_change() {
     type_after_floor_event(Some(KeyboardEvent::EditorDefunct)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_pre_grab_floor_refuses_announced_reparent() {
     type_after_floor_event(Some(KeyboardEvent::WindowChildRemoved)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_pre_grab_floor_posts_for_unchanged_field() {
     type_after_floor_event(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_attribute_change_after_the_attribute_read_refuses_the_down() {
     type_after_floor_event(Some(KeyboardEvent::EditorAttributesChanged)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_children_change_on_a_walked_branch_refuses_the_down() {
     for collection in [true, false] {
         type_after_floor_event_on(Some(KeyboardEvent::PaymentChildAdded), collection).await;
@@ -3024,7 +3024,7 @@ async fn native_x11_children_change_on_a_walked_branch_refuses_the_down() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_floor_change_after_the_under_grab_drain_withholds_the_down() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -3065,7 +3065,7 @@ async fn assert_late_floor_signal_withholds_down(rig: &KeyboardRig, event: Keybo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_legacy_focus_after_the_drain_withholds_the_down() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -3073,7 +3073,7 @@ async fn native_x11_legacy_focus_after_the_drain_withholds_the_down() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_other_window_activation_after_the_drain_withholds_the_down() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     background_qt_editor(&rig, EditorContainer::Panel, KeyboardFocus::Kate).await;
@@ -3085,7 +3085,7 @@ async fn native_x11_qt_other_window_activation_after_the_drain_withholds_the_dow
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_peer_stops_typing_on_both_focus_walks() {
     for collection in [true, false] {
         let rig = KeyboardRig::start_fixture(None, collection).await;
@@ -3108,7 +3108,7 @@ async fn native_x11_late_peer_stops_typing_on_both_focus_walks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_keyboard_refuses_an_unattributed_registry_peer() {
     let rig = KeyboardRig::start().await;
     let peer = rig.bus.app("Vanished keyboard peer").await;
@@ -3119,7 +3119,7 @@ async fn native_x11_keyboard_refuses_an_unattributed_registry_peer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_keyboard_refuses_an_unreadable_singleton_toolkit() {
     let rig = KeyboardRig::start().await;
     rig.app
@@ -3130,7 +3130,7 @@ async fn native_x11_keyboard_refuses_an_unreadable_singleton_toolkit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_active_typing_still_confirms_a_text_change() {
     let rig = KeyboardRig::start().await;
     let effects = rig.app.effects.clone();
@@ -3147,7 +3147,7 @@ async fn native_x11_active_typing_still_confirms_a_text_change() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_exact_focus_refuses_two_focused_accessibles() {
     let rig = KeyboardRig::start().await;
     rig.focus_reading(|| KeyboardFocus::Both);
@@ -3178,7 +3178,7 @@ async fn background_qt_editor(rig: &KeyboardRig, container: EditorContainer, foc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_requires_a_confirmed_focus_anchor() {
     let rig = KeyboardRig::start().await;
     rig.bus.enable_keyboard_focus_events();
@@ -3189,7 +3189,7 @@ async fn native_x11_qt_requires_a_confirmed_focus_anchor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_same_process_qt_gtk_window_union() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -3251,7 +3251,7 @@ async fn native_x11_same_process_qt_gtk_window_union() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_anchor_types_into_the_focused_editor() {
     // Collection's FOCUSED matches can include Qt widgets that cannot receive typing.
     let rig = KeyboardRig::start_fixture(None, true).await;
@@ -3276,7 +3276,7 @@ async fn native_x11_qt_anchor_types_into_the_focused_editor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_anchor_refuses_stale_or_ambiguous_focus() {
     use KeyboardEvent::{EditorFocused, TreeFocused, WindowActivated};
     for (focus, events) in [
@@ -3308,7 +3308,7 @@ async fn native_x11_qt_anchor_refuses_stale_or_ambiguous_focus() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_anchor_refuses_secure_ancestors_and_editors() {
     for (ancestor, editor_password, editor_payment) in [
         (EditorContainer::Password, false, false),
@@ -3334,7 +3334,7 @@ async fn native_x11_qt_anchor_refuses_secure_ancestors_and_editors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_anchor_rechecks_the_editor_before_grab() {
     let rig = KeyboardRig::start().await;
     background_qt_editor(&rig, EditorContainer::Panel, KeyboardFocus::Kate).await;
@@ -3389,7 +3389,7 @@ async fn assert_qt_walk_refusal(change: KeyboardWalkChange, reason: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_walk_classifies_a_silent_payment_change_after_uniqueness() {
     assert_qt_walk_refusal(
         KeyboardWalkChange::AddPaymentAttribute,
@@ -3399,7 +3399,7 @@ async fn native_x11_qt_walk_classifies_a_silent_payment_change_after_uniqueness(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_walk_drains_an_announced_state_change_before_classification() {
     // The accessible's state reply stays unchanged. Only the deliberately
     // early announcement can stop this otherwise admissible key.
@@ -3411,7 +3411,7 @@ async fn native_x11_qt_walk_drains_an_announced_state_change_before_classificati
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_qt_anchor_refuses_a_new_focus_event_under_grab() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     background_qt_editor(&rig, EditorContainer::Panel, KeyboardFocus::Kate).await;
@@ -3430,7 +3430,7 @@ async fn native_x11_qt_anchor_refuses_a_new_focus_event_under_grab() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_gtk_still_requires_exactly_one_focused_accessible() {
     let rig = KeyboardRig::start().await;
     set_editor_view(&rig, "gtk", EditorContainer::Panel);
@@ -3445,7 +3445,7 @@ async fn native_x11_gtk_still_requires_exactly_one_focused_accessible() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_exact_focus_refuses_sibling_before_accessibility_read() {
     let desk = Arc::new(std::sync::OnceLock::<Arc<Desk>>::new());
     let redirected = Arc::new(AtomicBool::new(false));
@@ -3481,7 +3481,7 @@ async fn native_x11_exact_focus_refuses_sibling_before_accessibility_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_exact_focus_refuses_a_move_while_reading_accessibility() {
     let armed = Arc::new(AtomicBool::new(false));
     let checkpoint = {
@@ -3511,7 +3511,7 @@ async fn native_x11_exact_focus_refuses_a_move_while_reading_accessibility() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_focus_history_refuses_away_and_back_during_classification() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let desk = rig.desk.clone();
@@ -3529,7 +3529,7 @@ async fn native_x11_focus_history_refuses_away_and_back_during_classification() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_history_refuses_active_property_changes_without_core_focus_change() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let desk = rig.desk.clone();
@@ -3547,7 +3547,7 @@ async fn native_x11_history_refuses_active_property_changes_without_core_focus_c
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_grab_refuses_focus_move_after_last_pre_grab_check() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (_, seat) = rig.live_seat().await;
@@ -3564,7 +3564,7 @@ async fn native_x11_grab_refuses_focus_move_after_last_pre_grab_check() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_grab_refuses_window_geometry_changed_since_extents() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -3588,7 +3588,7 @@ async fn native_x11_grab_refuses_window_geometry_changed_since_extents() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_second_grab_requires_the_original_window_geometry() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -3612,7 +3612,7 @@ async fn native_x11_second_grab_requires_the_original_window_geometry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_grab_refuses_same_window_password_switch_and_restores() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -3640,7 +3640,7 @@ async fn native_x11_grab_refuses_same_window_password_switch_and_restores() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_stalled_atspi_revalidation_never_grabs_or_posts() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (_, seat) = rig.live_seat().await;
@@ -3673,7 +3673,7 @@ async fn native_x11_stalled_atspi_revalidation_never_grabs_or_posts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_grab_panic_disconnects_and_releases_the_server() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (_, seat) = rig.live_seat().await;
@@ -3691,7 +3691,7 @@ async fn native_x11_grab_panic_disconnects_and_releases_the_server() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_policy_refusal_with_unconfirmed_ungrab_disconnects() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (_, seat) = rig.live_seat().await;
@@ -3715,7 +3715,7 @@ async fn native_x11_policy_refusal_with_unconfirmed_ungrab_disconnects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_stalled_read_restores_only_if_ungrab_is_confirmed() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -3768,7 +3768,7 @@ async fn native_x11_stalled_read_restores_only_if_ungrab_is_confirmed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_fatal_observer_read_after_ungrab_is_observation_only() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -3810,7 +3810,7 @@ async fn native_x11_fatal_observer_read_after_ungrab_is_observation_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_cancel_after_down_still_releases_on_the_retained_wire() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (_, seat) = rig.live_seat().await;
@@ -3834,7 +3834,7 @@ async fn native_x11_cancel_after_down_still_releases_on_the_retained_wire() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -3875,7 +3875,7 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_cutoff_reached_after_admission_withholds_the_down() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.background_focus(KeyboardFocus::Entry).await;
@@ -3895,7 +3895,7 @@ async fn native_x11_cutoff_reached_after_admission_withholds_the_down() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_does_not_grab_when_next_tap_cannot_fit() {
     let cutoff = Arc::new(std::sync::OnceLock::new());
     let deadline = cutoff.clone();
@@ -4008,7 +4008,7 @@ fn assert_cutoff_restore(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_restores() {
     let cutoff = Arc::new(std::sync::OnceLock::new());
     let deadline = cutoff.clone();
@@ -4085,7 +4085,7 @@ async fn native_x11_cutoff_during_keyboard_state_request_keeps_observer_and_rest
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     rig.bus.enable_keyboard_focus_events();
@@ -4116,7 +4116,7 @@ async fn native_x11_later_unit_past_cutoff_releases_then_restores() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_session_switch_after_down_does_not_redirect_releases() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (serial, seat) = rig.live_seat().await;
@@ -4139,7 +4139,7 @@ async fn native_x11_session_switch_after_down_does_not_redirect_releases() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_grab_finishes_a_balanced_chord_before_the_next_unit() {
     let rig = KeyboardRig::start_fixture(None, true).await;
     let (_, seat) = rig.live_seat().await;
@@ -4242,7 +4242,7 @@ fn keyboard_fixture_identity(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_reused_xid_is_never_reactivated_or_typed_into() {
     let rig = KeyboardRig::start().await;
     let desk = &rig.desk;
@@ -4293,7 +4293,7 @@ async fn native_x11_reused_xid_is_never_reactivated_or_typed_into() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_observer_reconnect_resets_idle_after_an_admitted_post() {
     let rig = KeyboardRig::start().await;
     let sent = rig.type_text("a").await;
@@ -4319,7 +4319,7 @@ async fn native_x11_observer_reconnect_resets_idle_after_an_admitted_post() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_cleanup_is_unknown_while_a_second_device_holds_the_key() {
     let rig = KeyboardRig::start().await;
     let reply = rig.second_device_interrupt().await;
@@ -4327,7 +4327,7 @@ async fn native_x11_cleanup_is_unknown_while_a_second_device_holds_the_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_unconfirmed_second_device_release_prevents_restore() {
     let rig = KeyboardRig::start().await;
     rig.desk.focus(Some(rig.desk.previous));
@@ -4343,7 +4343,7 @@ async fn native_x11_unconfirmed_second_device_release_prevents_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_core_active_grab_refuses_before_posts() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -4358,7 +4358,7 @@ async fn native_x11_late_core_active_grab_refuses_before_posts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_core_passive_ancestor_grab_refuses_modifier_down() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -4378,7 +4378,7 @@ async fn native_x11_late_core_passive_ancestor_grab_refuses_modifier_down() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_xi2_grab_on_intermediate_delivery_window_refuses() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -4401,7 +4401,7 @@ async fn native_x11_late_xi2_grab_on_intermediate_delivery_window_refuses() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_legacy_passive_grab_refuses_before_posts() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -4433,19 +4433,19 @@ async fn late_active_device_grab_refuses(legacy: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_xi2_active_grab_refuses_before_posts() {
     late_active_device_grab_refuses(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_late_legacy_active_grab_refuses_before_posts() {
     late_active_device_grab_refuses(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_pointer_over_foreign_child_refuses_before_posts() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -4464,7 +4464,7 @@ async fn native_x11_pointer_over_foreign_child_refuses_before_posts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_focus_with_a_mapped_child_refuses_whatever_the_pointer() {
     let rig = KeyboardRig::start().await;
     // A child of the focused window from the same client: the person can
@@ -4477,7 +4477,7 @@ async fn native_x11_focus_with_a_mapped_child_refuses_whatever_the_pointer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_route_change_after_post_reports_unknown_and_releases() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -4495,7 +4495,7 @@ async fn native_x11_route_change_after_post_reports_unknown_and_releases() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_later_chord_probe_refusal_releases_the_modifier() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
@@ -4513,7 +4513,7 @@ async fn native_x11_later_chord_probe_refusal_releases_the_modifier() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_numlock_grab_modifier_subset_refuses_before_posts() {
     let rig = KeyboardRig::start().await;
     let num_lock = num_lock_mod(&rig);
@@ -4537,7 +4537,7 @@ fn num_lock_mod(rig: &KeyboardRig) -> u8 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_caps_lock_does_not_change_planned_case() {
     let rig = KeyboardRig::start().await;
     rig.desk.lock_caps();
@@ -4562,7 +4562,7 @@ async fn native_x11_caps_lock_does_not_change_planned_case() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: requires a private Xvfb display"]
 async fn native_x11_real_same_group_map_change_aborts_after_the_first_post() {
     let rig = KeyboardRig::start().await;
     let a = rig.code(b'a'.into());
@@ -4630,7 +4630,7 @@ async fn wait_for_fixture_file(path: &std::path::Path) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "helper executable launched only by the private keyboard fixture runner"]
+#[ignore = "helper: helper executable launched only by the private keyboard fixture runner"]
 async fn x11_keyboard_peer_fixture() {
     let directory = peer_directory();
     let request = wait_for_fixture_file(&directory.join("request")).await;
@@ -4688,7 +4688,7 @@ async fn finish_peer() -> Vec<(u32, u8, bool, u16)> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display and the separate fixture process"]
+#[ignore = "ci: requires a private Xvfb display and the separate fixture process"]
 async fn native_x11_same_name_different_process_stays_ambiguous() {
     let rig = KeyboardRig::start().await;
     start_peer_named(&rig, None, "Keyboard Fixture").await;
@@ -4701,7 +4701,7 @@ async fn native_x11_same_name_different_process_stays_ambiguous() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display and the separate fixture process"]
+#[ignore = "ci: requires a private Xvfb display and the separate fixture process"]
 async fn native_x11_foreign_focused_child_is_refused_before_any_post() {
     let rig = KeyboardRig::start().await;
     let (child, _) = start_peer(&rig, Some(rig.desk.target)).await;
@@ -4753,7 +4753,7 @@ async fn second_conversation_call(planes: &crate::Planes, action: &str, args: Va
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a private Xvfb display and the separate fixture process"]
+#[ignore = "ci: requires a private Xvfb display and the separate fixture process"]
 async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
     use std::{future::Future, task::Poll};
 

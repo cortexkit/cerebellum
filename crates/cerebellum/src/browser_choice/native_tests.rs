@@ -95,21 +95,21 @@ async fn assert_verified_launch(product: BrowserProduct) {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires the hosted Ubuntu Chrome Stable package and private Xvfb display"]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package and private Xvfb display"]
 async fn linux_browser_real_automatic_launches_ubuntu_chrome() {
     assert_verified_launch(BrowserProduct::ChromeStable).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires the hosted Debian Chromium package and private Xvfb display"]
+#[ignore = "ci: requires the hosted Debian Chromium package and private Xvfb display"]
 async fn linux_browser_real_automatic_launches_debian_chromium() {
     assert_verified_launch(BrowserProduct::DebianChromium).await;
 }
 
 #[cfg(windows)]
 #[tokio::test]
-#[ignore = "requires hosted native Chrome Stable in a standard Windows install location"]
+#[ignore = "ci: requires hosted native Chrome Stable in a standard Windows install location"]
 async fn windows_browser_real_automatic_launches_installed_chrome() {
     assert_verified_launch(BrowserProduct::ChromeStable).await;
 }
