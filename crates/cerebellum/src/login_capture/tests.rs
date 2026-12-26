@@ -820,7 +820,7 @@ fn the_question_names_the_site_account_and_login_store() {
     assert_eq!(facts[0], json!({"label": "Account", "value": "work"}));
     let text = facts.to_string();
     assert_eq!(
-        facts[2],
+        facts[3],
         json!({"label": "Storage", "value": "Your CortexKit login store."})
     );
     assert!(
@@ -831,6 +831,44 @@ fn the_question_names_the_site_account_and_login_store() {
     assert!(!question.to_string().contains("insula"), "{question}");
 }
 
+/// The person's yes covers a sign-in page and an opened page that the site's
+/// name doesn't give away, so both have to be on the card.
+#[test]
+fn the_question_names_the_addresses_the_site_does_not_say() {
+    let labels = |login_url: &str, fetch_url: &str| {
+        let question = consent_question(&CaptureRequest {
+            login_url: login_url.into(),
+            fetch_url: fetch_url.into(),
+            ..ollama()
+        });
+        crate::consent_card::assert_contract(&question, &["allow", "deny"], "deny");
+        question["params"]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fact| (fact["label"].clone(), fact["value"].clone()))
+            .filter(|(label, _)| label == "Sign-in page" || label == "Opened after sign-in")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        labels("https://www.ollama.com/signin", "https://ollama.com/"),
+        []
+    );
+    assert_eq!(
+        labels(
+            "https://login.ollama.com/signin",
+            "https://ollama.com/account/close?confirm=yes"
+        ),
+        [
+            (json!("Sign-in page"), json!("login.ollama.com")),
+            (
+                json!("Opened after sign-in"),
+                json!("ollama.com/account/close?confirm=…")
+            ),
+        ]
+    );
+}
+
 #[test]
 fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
     let mut expected = json!({"params": {
@@ -839,6 +877,7 @@ fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
         "target": {"kind": "site", "label": "ollama.com"},
         "facts": [
             {"label": "Account", "value": "work"},
+            {"label": "Opened after sign-in", "value": "ollama.com/settings"},
             {"label": "Browser", "value": "Sign in in a new, empty browser window; your own browser is not touched"},
             {"label": "Storage", "value": "Your CortexKit login store."},
             {"label": "Other browsers", "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."},
@@ -852,7 +891,7 @@ fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
         "expires_in_ms": 1800000, "material_damage": true, "late_execution": "execute"
     }});
     if cfg!(all(windows, windows_agent_browser_reviewed)) {
-        expected["params"]["facts"][1]["value"] = json!("Sign in in a new, empty browser window; your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
+        expected["params"]["facts"][2]["value"] = json!("Sign in in a new, empty browser window; your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
     }
     assert_eq!(
         serde_json::to_vec(&consent_question(&ollama())).unwrap(),

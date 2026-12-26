@@ -653,16 +653,11 @@ pub(super) async fn handle_management_request_observed(
         let request = match login_capture::parse_request(params_object) {
             Ok(request) => request,
             Err(error) => {
-                return send_invalid_request_response(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    &error.field,
-                    error.reason,
-                )
-                .await
+                let mut reply = crate::invalid_request_reply(&error.field, error.reason);
+                if let Some(remedy) = error.remedy {
+                    reply["remedy"] = json!(remedy);
+                }
+                return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
             }
         };
         let Some(call_key) = call_key else {

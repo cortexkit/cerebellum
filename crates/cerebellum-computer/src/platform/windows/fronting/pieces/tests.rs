@@ -891,7 +891,10 @@ fn windows_keys_that_make_characters_need_a_field_that_says_what_it_is() {
         shift,
         ..SyntheticKeyModifiers::NONE
     };
-    use SyntheticKey::{Digit4, DownArrow, KeypadPlus, Return, Space, Tab, A, E, F5, S, V};
+    use SyntheticKey::{
+        Digit4, DownArrow, Home, Keypad0, Keypad9, KeypadClear, KeypadPlus, Return, Space, Tab, A,
+        E, F5, S, V,
+    };
     let enters = |key, modifiers| {
         let events = chord_events(key, modifiers).unwrap();
         enters_text(&one_step(events))
@@ -912,6 +915,25 @@ fn windows_keys_that_make_characters_need_a_field_that_says_what_it_is() {
     }
     assert!(!enters(S, modifiers(true, false, false)));
     assert!(!enters(E, modifiers(false, true, false)));
+
+    // Alt with a number of the keypad makes a character. With the other numbers,
+    // the arrows and Home it is a shortcut.
+    let alt = modifiers(false, true, false);
+    for key in [Keypad0, Keypad9, KeypadClear] {
+        assert!(enters(key, alt), "{key:?}");
+    }
+    for key in [Digit4, DownArrow, Home] {
+        assert!(!enters(key, alt), "{key:?}");
+    }
+
+    // Shift and Insert paste. Insert alone and with Control, which copies, don't.
+    let insert = |modifiers: &[u16]| {
+        let mut events: Vec<_> = modifiers.iter().map(|key| vk(*key, false, false)).collect();
+        events.extend([vk(0x2D, false, true), vk(0x2D, true, true)]);
+        enters_text(&one_step(events))
+    };
+    assert!(insert(&[0xA0]) && insert(&[0xA2, 0xA0]));
+    assert!(!insert(&[]) && !insert(&[0xA2]) && !insert(&[0xA4, 0xA0]));
 
     let need = |action| Plan::new(&action, false).unwrap().need();
     let typed = need(SyntheticAction::type_text("a"));

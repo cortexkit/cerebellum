@@ -7,6 +7,10 @@
       "value": "work"
     },
     {
+      "label": "Opened after sign-in",
+      "value": "ollama.com/settings"
+    },
+    {
       "label": "Browser",
       "value": "Sign in in a new, empty browser window; your own browser is not touched"
     },

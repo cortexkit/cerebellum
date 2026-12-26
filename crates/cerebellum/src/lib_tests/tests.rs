@@ -3653,9 +3653,24 @@ async fn capture_login_params_are_exactly_closed() {
     missing_account.as_object_mut().unwrap().remove("account");
     let mut extra = ollama_capture_params();
     extra["holder"] = json!("someone-else");
+    // An ending that many sites share is no site, and a password typed for it
+    // could go to anybody's page there.
+    let shared = |ending: &str| {
+        let mut params = ollama_capture_params();
+        params["credential_domain"] = json!(ending);
+        params["login_url"] = json!(format!("https://someone.{ending}/login"));
+        params["fetch_url"] = json!(format!("https://someone.{ending}/"));
+        params
+    };
     for (correlation, (params, field, reason)) in [
         (missing_account, "account", "missing_field"),
         (extra, "holder", "unknown_field"),
+        (
+            shared("github.io"),
+            "credential_domain",
+            "unsupported_value",
+        ),
+        (shared("co.uk"), "credential_domain", "unsupported_value"),
     ]
     .into_iter()
     .enumerate()
@@ -3672,6 +3687,11 @@ async fn capture_login_params_are_exactly_closed() {
         assert_eq!(body["outcome"], "invalid_request", "{body}");
         assert_eq!(body["detail"]["field"], field, "{body}");
         assert_eq!(body["detail"]["reason_code"], reason, "{body}");
+        assert_eq!(
+            body["remedy"].is_string(),
+            field == "credential_domain",
+            "{body}"
+        );
     }
     assert!(fixture.events.snapshot().is_empty());
 }

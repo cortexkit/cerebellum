@@ -548,6 +548,17 @@ fn verified_basename_blocks_proxy_interpreter_and_operator_images() {
         "/usr/bin/gnome-shell",
         "/usr/bin/kwin_wayland",
         "/usr/bin/alfonso",
+        // They ask for the administrator password.
+        "/usr/libexec/xfce-polkit",
+        "/usr/libexec/budgie-desktop/budgie-polkit-dialog",
+        "/usr/libexec/policykit-1-pantheon/io.elementary.desktop.agent-polkit",
+        "/usr/lib/x86_64-linux-gnu/ukui-polkit/polkit-ukui-authentication-agent-1",
+        "/opt/deepin/dde-polkit-agent",
+        "/usr/bin/lxqt-sudo",
+        "/usr/lib/x86_64-linux-gnu/libexec/kf6/kdesu",
+        "/usr/libexec/hyprpolkitagent",
+        "/usr/libexec/soteria",
+        "/usr/bin/cosmic-osd",
     ] {
         assert_eq!(check_basename(Path::new(path)), Err(OperatorAppBlocked));
     }

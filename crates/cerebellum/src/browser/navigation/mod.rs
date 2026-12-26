@@ -10,6 +10,7 @@ mod frames;
 mod hit;
 pub(crate) use hit::{checkable_label_from_capture, click_destination, ClickHit};
 mod implicit_submit;
+mod input_focus;
 pub(crate) mod native_select;
 mod peers;
 mod point_view;
@@ -5059,6 +5060,8 @@ fn collect_dom_facts(
 #[cfg(test)]
 mod evidence_tests;
 #[cfg(test)]
+mod input_focus_tests;
+#[cfg(test)]
 mod large_page_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod native_select_tests;
@@ -9603,13 +9606,18 @@ mod tests {
 
     /// Every `functionDeclaration` the typing path sends, read from its source
     /// so the classification below cannot drift from what is actually sent.
-    /// The clear check is the one function it shares with the extension.
+    /// It shares the clear check with the extension, and the questions about
+    /// the focus with key presses.
     fn typing_function_declarations() -> Vec<&'static str> {
         include_str!("typing.rs")
             .split("\"functionDeclaration\":\"")
             .skip(1)
             .map(|rest| rest.split("\",\"").next().unwrap())
-            .chain([typing::TYPE_CLEAR_SOURCE.trim_start_matches("export default ")])
+            .chain([
+                typing::TYPE_CLEAR_SOURCE.trim_start_matches("export default "),
+                input_focus::WATCH_FOCUS,
+                input_focus::INPUT_ARRIVED,
+            ])
             .collect()
     }
 
@@ -9625,11 +9633,11 @@ mod tests {
     #[test]
     fn typing_selection_calls_are_gated_mutations_and_its_checks_are_reads() {
         let declarations = typing_function_declarations();
-        assert_eq!(declarations.len(), 3, "{declarations:?}");
+        assert_eq!(declarations.len(), 4, "{declarations:?}");
         for function in declarations {
-            // Only the focus check never touches the page. The clear check can
-            // select the field's text, so it's gated in every mode.
-            let read = function.starts_with("function() { return this.ownerDocument.hasFocus()");
+            // Only the questions about the focus never touch the page. The clear
+            // check can select the field's text, so it's gated in every mode.
+            let read = [input_focus::WATCH_FOCUS, input_focus::INPUT_ARRIVED].contains(&function);
             let params = function_call(function);
             let effect = command_effect(
                 "Runtime.callFunctionOn",

@@ -4105,6 +4105,9 @@ impl CdpPipeIo for ChromeLikePipe {
                         if let Some(name) = &page.name_after_focus {
                             *page.field_name.lock().unwrap() = name.clone();
                         }
+                        if page.steals_focus {
+                            *page.has_focus.lock().unwrap() = false;
+                        }
                     }
                     self.reply(id, json!({}));
                 }
@@ -4125,7 +4128,12 @@ impl CdpPipeIo for ChromeLikePipe {
                 if page.cold_runtime && !*page.runtime_enabled.lock().unwrap() {
                     self.queue(json!({"id":id,"sessionId":"session-own","error":{"code":-32000,"message":"Execution context not ready"}}));
                 } else {
-                    self.reply(id, json!({"object":{"objectId":"field"}}));
+                    let world = if command["params"]["executionContextId"] == 7 {
+                        "field"
+                    } else {
+                        "field-as-the-page-sees-it"
+                    };
+                    self.reply(id, json!({"object":{"objectId":world}}));
                 }
             }
             "Runtime.callFunctionOn" => {
@@ -4160,7 +4168,17 @@ impl CdpPipeIo for ChromeLikePipe {
                     );
                     return Ok(());
                 }
-                let value = if function.contains("collapse(false)") {
+                let value = if command["params"]["objectId"] != "field" {
+                    // Here the page's own functions answer.
+                    true
+                } else if function.contains("addEventListener") {
+                    let mut has_focus = page.has_focus.lock().unwrap();
+                    let answer = *has_focus;
+                    *has_focus &= !page.steals_after_check;
+                    answer
+                } else if function.contains("arrived") {
+                    *page.text_arrived.lock().unwrap() || *page.has_focus.lock().unwrap()
+                } else if function.contains("collapse(false)") {
                     assert!(
                         !matches!(page.input_type.as_str(), "number" | "email"),
                         "number and email inputs reject setSelectionRange"
@@ -4168,8 +4186,6 @@ impl CdpPipeIo for ChromeLikePipe {
                     *page.caret.lock().unwrap() = page.value.lock().unwrap().len();
                     *page.selected.lock().unwrap() = false;
                     true
-                } else if function.contains("hasFocus()") {
-                    *page.has_focus.lock().unwrap()
                 } else {
                     true
                 };
@@ -4201,11 +4217,14 @@ impl CdpPipeIo for ChromeLikePipe {
             "Input.insertText" => {
                 let page = self.typing.as_ref().unwrap();
                 let text = command["params"]["text"].as_str().unwrap();
+                if !*page.has_focus.lock().unwrap() {
+                    // Chrome gives the text to whatever has the focus.
+                    self.reply(id, json!({}));
+                    return Ok(());
+                }
+                *page.text_arrived.lock().unwrap() = true;
                 let mut value = page.value.lock().unwrap();
                 let mut caret = page.caret.lock().unwrap();
-                if !*page.has_focus.lock().unwrap() {
-                    *caret = 0;
-                }
                 if *page.selected.lock().unwrap() {
                     value.clear();
                     *caret = 0;
@@ -10041,6 +10060,12 @@ struct TypePage {
     name_after_focus: Option<String>,
     name_after_end: Option<String>,
     blur_after_end: bool,
+    /// The page moves the focus elsewhere when its field gets it, and its own
+    /// functions say that the field still has it.
+    steals_focus: bool,
+    /// The page moves the focus elsewhere right after it was checked.
+    steals_after_check: bool,
+    text_arrived: Arc<Mutex<bool>>,
     caret: Arc<Mutex<usize>>,
     selected: Arc<Mutex<bool>>,
     ignore_delete: bool,
@@ -10363,6 +10388,60 @@ async fn wire_type_rechecks_sensitive_name_and_focus_after_end_key() {
             .any(|method| method == "Input.insertText"));
         assert_eq!(*value.lock().unwrap(), "7");
     }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
+async fn wire_type_does_not_believe_a_page_that_claims_the_focus() {
+    for (kind, clear_first) in [("text", false), ("text", true), ("number", false)] {
+        let page = TypePage {
+            input_type: kind.into(),
+            steals_focus: true,
+            ..Default::default()
+        };
+        let (planes, _, commands, reference) = type_fixture(page).await;
+        let reply = type_wire(&planes, &reference, "30", clear_first).await;
+        assert_eq!(reply["outcome"], "type_not_ready", "{kind}: {reply}");
+        let sent = commands.lock().unwrap();
+        assert!(
+            !sent.iter().any(|method| matches!(
+                method.as_str(),
+                "Input.insertText" | "Input.dispatchKeyEvent"
+            )),
+            "{kind}: {sent:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
+async fn wire_type_says_when_the_text_did_not_reach_the_page() {
+    let page = TypePage {
+        steals_after_check: true,
+        ..Default::default()
+    };
+    let value = page.value.clone();
+    let (planes, _, commands, reference) = type_fixture(page).await;
+    let reply = type_wire(&planes, &reference, "hello", false).await;
+    assert!(commands
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|method| method == "Input.insertText"));
+    assert_eq!(*value.lock().unwrap(), "");
+    assert_eq!(reply["outcome"], "type_not_ready", "{reply}");
+    assert_eq!(
+        reply["detail"],
+        json!({"reason_code":"type_focus_not_ready","command_sent":true}),
+        "{reply}"
+    );
+    assert!(
+        reply["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("it isn't certain what was typed"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]
