@@ -2026,10 +2026,16 @@ mod tests {
     #[test]
     fn release_refuses_a_process_generation_that_no_longer_matches() {
         let mut child = spawn_sleep();
+        let pid = child.generation().pid;
         child.generation.start_ticks += 1;
         assert_eq!(
             child.release().map(|_| ()),
             Err(ProcessControlError::GenerationChanged)
+        );
+        assert_eq!(
+            process_start_time(pid),
+            ProcessStartTime::NoSuchProcess,
+            "the refused target was left behind"
         );
     }
 

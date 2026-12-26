@@ -1,8 +1,7 @@
 //! Closed connector test-plan and evidence artifacts.
 //!
-//! S2 does not perform network I/O.  It validates the immutable release
-//! evidence and exposes a pure eligibility result; S4 consumes the custody
-//! admission proof and applies the selected connector policy at runtime.
+//! This module performs no network I/O. It validates the immutable release
+//! evidence and exposes a pure eligibility result.
 
 use super::custody::{canonical_json_bytes, sha256_hex, valid_digest};
 use serde::{Deserialize, Serialize};
@@ -305,18 +304,4 @@ pub fn verify_connector_evidence(
     } else {
         Err(eligibility)
     }
-}
-
-/// A small adapter useful to S4: proofs are accepted only for the exact child
-/// and generation that custody verified.  It deliberately does not authorize
-/// a request; attribution and address policy remain S4 responsibilities.
-pub fn admission_proof_is_current(
-    proof: &super::custody::ConnectorAdmissionProof,
-    process_id: u64,
-    generation: u64,
-    custody_sha256: &str,
-) -> bool {
-    proof.process_id() == process_id
-        && proof.generation() == generation
-        && proof.custody_digest() == custody_sha256
 }
