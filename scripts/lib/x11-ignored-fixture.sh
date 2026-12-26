@@ -72,7 +72,7 @@ pids+=("$!")
 target=$(xdotool search --sync --onlyvisible --name '^Replay target$')
 focused=$(xdotool search --sync --onlyvisible --name '^Initially focused$')
 xdotool windowactivate --sync "$focused" mousemove --window "$target" 50 50
-[[ $(xdotool getactivewindow) == "$focused" ]]
+[[ $(xdotool getactivewindow) == "$focused" ]] || { printf 'The other window did not keep the focus\n' >&2; exit 1; }
 # The measurement reads one prepared trial and acknowledges it after release.
 printf 'ready 0x%x\nend\n' "$target" >"$work/ready"
 touch "$work/next"

@@ -140,8 +140,12 @@ impl AgentGrants {
     }
 
     fn publish_durable_health(&self, state: &GrantState) {
+        let available = state.stored().is_ok();
+        if available && self.machine_uuid.is_none() {
+            return crate::computer_grants::note_durable_grant_store_without_identity();
+        }
         crate::computer_grants::note_durable_grant_store_health(
-            state.stored().is_ok(),
+            available,
             self.state.pending_health(),
         );
     }

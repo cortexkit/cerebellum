@@ -47,6 +47,11 @@ pub mod identity;
 pub use identity::desktop_entry;
 #[cfg(target_os = "linux")]
 mod launch;
+// Reads a file and nothing else, so its checks run on every Unix.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod machine_id;
+#[cfg(target_os = "linux")]
+pub use machine_id::machine_id;
 #[cfg(target_os = "linux")]
 pub mod session;
 #[cfg(target_os = "linux")]

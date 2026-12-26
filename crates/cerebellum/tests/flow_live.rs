@@ -7,6 +7,8 @@ mod basal_flow_scope;
 mod flow_revoke_bus;
 #[path = "it/support/hang_guard.rs"]
 mod hang_guard;
+#[path = "support/machine_identity.rs"]
+mod machine_identity;
 #[path = "support/managed_settings.rs"]
 mod managed_settings;
 mod support;
@@ -825,11 +827,10 @@ async fn assert_missing_computer_grant() {
 }
 
 #[tokio::test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "manual: production hardware identity for standing grants is only available on macOS"
-)]
 async fn standing_owner_grant_gets_past_consent_without_asking() {
+    if !machine_identity::present() {
+        return;
+    }
     let Some(home) = managed_settings::fenced_home(
         "standing_owner_grant_gets_past_consent_without_asking",
         HANG_GUARD,
