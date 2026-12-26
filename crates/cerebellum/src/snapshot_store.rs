@@ -533,12 +533,13 @@ impl BrowserSnapshotStore {
         Ok(snapshot)
     }
 
-    pub fn pin(
+    /// Keep a screenshot until [`Self::unpin`]. It is lent, because its picture can
+    /// be megabytes and a click needs only its size and position.
+    pub fn pin_screenshot(
         &mut self,
         id: &str,
-        kind: SnapshotKind,
         epoch: u64,
-    ) -> Result<StoredSnapshot, SnapshotError> {
+    ) -> Result<&ScreenshotSnapshot, SnapshotError> {
         if self.teardown {
             return Err(SnapshotError::Teardown);
         }
@@ -546,14 +547,14 @@ impl BrowserSnapshotStore {
         if record.invalidated {
             return Err(SnapshotError::Evicted);
         }
-        if record.snapshot.kind() != kind {
+        let StoredSnapshot::Screenshot(snapshot) = &record.snapshot else {
             return Err(SnapshotError::WrongKind);
-        }
-        if record.snapshot.epoch() != epoch {
+        };
+        if snapshot.document_epoch != epoch {
             return Err(SnapshotError::EpochMismatch);
         }
         record.pinned = record.pinned.saturating_add(1);
-        Ok(record.snapshot.clone())
+        Ok(snapshot)
     }
 
     pub fn unpin(&mut self, id: &str) {
@@ -1060,6 +1061,40 @@ mod tests {
             credential: verdict,
             ..NodeFacts::default()
         }
+    }
+
+    #[test]
+    fn pinning_a_screenshot_lends_the_kept_picture() {
+        let snapshot = ScreenshotSnapshot::new(
+            id("picture"),
+            3,
+            "https://example.test",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+            1,
+            1,
+            crate::coordinate::InputRect::new(0.0, 0.0, 40.0, 20.0),
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        let snapshot_id = snapshot.snapshot_id.clone();
+        let (encoded, decoded) = (snapshot.image_b64.as_ptr(), snapshot.image_bytes.as_ptr());
+        let mut store = BrowserSnapshotStore::new(1).unwrap();
+        store.retain_screenshot(snapshot).unwrap();
+
+        assert_eq!(
+            store.pin_screenshot(&snapshot_id, 4).err(),
+            Some(SnapshotError::EpochMismatch)
+        );
+        assert_eq!(store.pin_count(&snapshot_id), 0);
+        let pinned = store.pin_screenshot(&snapshot_id, 3).unwrap();
+        assert_eq!(pinned.image_b64.as_ptr(), encoded, "the picture was copied");
+        assert_eq!(
+            pinned.image_bytes.as_ptr(),
+            decoded,
+            "the picture was copied"
+        );
+        assert_eq!(store.pin_count(&snapshot_id), 1);
     }
 
     #[test]

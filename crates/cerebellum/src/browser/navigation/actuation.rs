@@ -258,8 +258,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 break;
             }
             if matches!(turn, ReadTurn::WouldBlock) {
-                let remaining = window_end.saturating_duration_since(clock.now());
-                clock.sleep(cmp::min(POLL_INTERVAL, remaining));
+                self.wait_for_chrome(window_end, clock)?;
             }
         }
 

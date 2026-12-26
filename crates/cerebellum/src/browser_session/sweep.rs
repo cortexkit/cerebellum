@@ -27,6 +27,29 @@ impl BrowserSessions {
         }
     }
 
+    /// Return as soon as a browser is starting or running.
+    pub(crate) async fn wait_until_active(&self) {
+        self.wait_until_active_after(|| {}).await;
+    }
+
+    /// `found_none` runs between the look at the sessions and the sleep.
+    async fn wait_until_active_after(&self, mut found_none: impl FnMut()) {
+        loop {
+            // Made before the look: it also hears of a launch that comes after the
+            // look and before the sleep.
+            let activated = self.activated.notified();
+            let active = recovered(self.registry())
+                .routes
+                .values()
+                .any(|route| route.active.is_some());
+            if active {
+                return;
+            }
+            found_none();
+            activated.await;
+        }
+    }
+
     /// Tear down sessions whose browsers have exited. First check each for
     /// an overdue CDP command that requires killing the browser process.
     ///
@@ -40,6 +63,8 @@ impl BrowserSessions {
     /// session's stuck operation must not stall the sweep for every other.
     /// Returns (route key, session ID) pairs for the page contexts to retire.
     pub fn observe_exits_all(&self, config: &BrowserConfig) -> Vec<(String, String)> {
+        #[cfg(test)]
+        self.sweeps.fetch_add(1, Ordering::Relaxed);
         let mut ended = Vec::new();
         for cell in self.active_cells_recovering() {
             self.write_backstop(&cell);
@@ -105,3 +130,7 @@ impl BrowserSessions {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "sweep_tests.rs"]
+mod tests;

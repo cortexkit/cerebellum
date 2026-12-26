@@ -1,4 +1,5 @@
 mod actuation;
+pub(crate) mod ax_index;
 mod capture;
 #[cfg(test)]
 mod classification_golden;
@@ -11,11 +12,13 @@ pub(crate) use hit::{checkable_label_from_capture, click_destination, ClickHit};
 mod implicit_submit;
 pub(crate) mod native_select;
 mod peers;
+mod point_view;
 mod present;
 mod scroll;
 mod service;
 #[cfg(test)]
 mod service_tests;
+pub(crate) use point_view::page_moved_since_picture;
 pub use service::ConnectionMetadata;
 mod typing;
 pub use capture::{BrowserSnapshotObservation, SnapshotTimings};
@@ -60,6 +63,7 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// catches a start the renderer reports late on a loaded machine without
 /// making every non-navigating click wait long.
 const CLICK_NAVIGATION_WINDOW: Duration = Duration::from_millis(100);
+/// How long a wait for Chrome goes on before it looks whether the call was stopped.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 type CommandEncoder<'a> = dyn Fn(&crate::cdp::CdpCommand) -> Result<zeroize::Zeroizing<Vec<u8>>, crate::cdp::CdpError>
     + 'a;
@@ -331,6 +335,7 @@ pub struct CdpNavigationDriver<IO> {
     active_frame: Option<crate::snapshot_store::FrameDocument>,
     point_frame: Option<crate::snapshot_store::FrameDocument>,
     point_target: Option<(String, BrowserClickPosition)>,
+    point_viewport: Option<super::screenshot_frame::ImageViewport>,
     downloads_denied: bool,
     prefer_bulk_ax: bool,
     last_snapshot_timings: Option<SnapshotTimings>,
@@ -405,6 +410,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             active_frame: None,
             point_frame: None,
             point_target: None,
+            point_viewport: None,
             downloads_denied: false,
             prefer_bulk_ax: true,
             last_snapshot_timings: None,
@@ -772,6 +778,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .clone()
             .ok_or(NavigationDriveError::CdpFailure)?;
         let visual = self.read_css_visual_viewport(&attachment.session_id, deadline, clock)?;
+        self.check_point_viewport(&visual)?;
         let params = document_hit_params(position, visual)?;
         let response = self.command_response(
             "DOM.getNodeForLocation",
@@ -1486,7 +1493,10 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             ))?;
         let viewport = self
             .read_css_visual_viewport(&attachment.session_id, deadline, clock)
-            .map(|visual| visual.rect)
+            .and_then(|visual| {
+                self.check_point_viewport(&visual)?;
+                Ok(visual.rect)
+            })
             .map_err(ClickPointDriveError::Navigation)?;
         match geometry::require_point_in_viewport(position.x_css, position.y_css, viewport) {
             Ok(()) => {}
@@ -2319,8 +2329,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 self.read_turn(None, None, clock.now())?,
                 ReadTurn::WouldBlock
             ) {
-                let remaining = deadline.saturating_duration_since(clock.now());
-                clock.sleep(cmp::min(POLL_INTERVAL, remaining));
+                self.wait_for_chrome(deadline, clock)?;
             }
         }
         let status = self.verification.as_ref().and_then(|load| load.status);
@@ -2687,8 +2696,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 return Ok(());
             }
             if matches!(turn, ReadTurn::WouldBlock) {
-                let remaining = deadline.saturating_duration_since(clock.now());
-                clock.sleep(cmp::min(POLL_INTERVAL, remaining));
+                self.wait_for_chrome(deadline, clock)?;
             }
         }
         tracker.poll_settlement(clock.now());
@@ -3010,10 +3018,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             match response {
                 ReadTurn::Progress(Some(response)) => break response,
                 ReadTurn::Progress(None) => {}
-                ReadTurn::WouldBlock => {
-                    let remaining = deadline.saturating_duration_since(clock.now());
-                    clock.sleep(cmp::min(POLL_INTERVAL, remaining));
-                }
+                ReadTurn::WouldBlock => self.wait_for_chrome(deadline, clock)?,
             }
         };
         if let Some(context) = &context {
@@ -3056,9 +3061,21 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         Ok(())
     }
 
+    /// Wait for Chrome's next bytes, at most until the next look for a stop or `until`.
+    fn wait_for_chrome<C: NavigationClock>(
+        &mut self,
+        until: Instant,
+        clock: &mut C,
+    ) -> Result<(), NavigationDriveError> {
+        let remaining = until.saturating_duration_since(clock.now());
+        clock
+            .wait_readable(&mut self.pipe, cmp::min(POLL_INTERVAL, remaining))
+            .map_err(|_| NavigationDriveError::ConnectorFailure)
+    }
+
     // Keep each drain turn to one read (at most READ_CHUNK_BYTES). Callers
     // recheck their absolute deadline and cancellation between these bounded
-    // turns, including under a continuous event stream, and sleep only when
+    // turns, including under a continuous event stream, and wait only when
     // the pipe reports WouldBlock, never merely because no reply matched.
     fn read_turn(
         &mut self,
@@ -3504,12 +3521,9 @@ pub(crate) fn snapshot_from_capture(
     document_url: &str,
     effective_origin: &str,
 ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
-    let nodes = ax_nodes
-        .iter()
-        .map(RawAxNode::from_value)
-        .collect::<Result<Vec<_>, _>>()?;
+    let nodes = ax_index::AxNodes::parse(ax_nodes)?;
     let mut root = nodes
-        .first()
+        .root()
         .cloned()
         .ok_or(NavigationDriveError::CdpFailure)?;
     if root
@@ -3521,15 +3535,7 @@ pub(crate) fn snapshot_from_capture(
     }
     root.frame_id = Some(frame_id.into());
     let mut observation = traverse_ax_tree(root, target, MAX_AX_NODES, MAX_AX_DEPTH, |id, _| {
-        let parent = nodes
-            .iter()
-            .find(|node| node.node_id == id)
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        Ok(parent
-            .child_ids
-            .iter()
-            .filter_map(|id| nodes.iter().find(|node| &node.node_id == id).cloned())
-            .collect())
+        nodes.children(id)
     })?;
     let projected = parse_flattened_dom_nodes(dom);
     // Blank/srcdoc children inherit an origin that cannot be derived from
@@ -4938,6 +4944,15 @@ fn optional_result_number(
 pub(crate) trait NavigationClock {
     fn now(&mut self) -> Instant;
     fn sleep(&mut self, duration: Duration);
+    /// A clock of its own time lets it pass. The system's waits on the pipe.
+    fn wait_readable<IO: CdpPipeIo>(
+        &mut self,
+        _pipe: &mut IO,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        self.sleep(limit);
+        Ok(())
+    }
 }
 
 struct SystemNavigationClock;
@@ -4949,6 +4964,14 @@ impl NavigationClock for SystemNavigationClock {
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn wait_readable<IO: CdpPipeIo>(
+        &mut self,
+        pipe: &mut IO,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        pipe.wait_readable(limit)
     }
 }
 

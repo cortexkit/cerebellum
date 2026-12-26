@@ -108,10 +108,10 @@ async fn a_call_stopped_while_the_tab_opens_says_that_there_may_be_one() {
     terminal.stop(crate::TerminalCause::Deadline);
     let reply = fixture.finish(started).await;
     assert!(reply.get("tab").is_none(), "{reply}");
-    assert!(
-        reply["remedy"].as_str().unwrap().contains(MAY_BE_OPEN),
-        "{reply}"
-    );
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(remedy.contains(MAY_BE_OPEN), "{reply}");
+    // status can't list a tab that arrived too late to be claimed.
+    assert!(remedy.contains("may still be open in Chrome"), "{reply}");
 }
 
 #[tokio::test]

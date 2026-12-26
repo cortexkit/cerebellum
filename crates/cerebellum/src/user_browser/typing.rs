@@ -114,13 +114,7 @@ pub(super) fn allows_focus_form_controls(
 }
 
 pub(super) fn role_name(nodes: &[Value], backend: u64) -> Option<(String, String)> {
-    let node = nodes
-        .iter()
-        .find(|node| node["backendDOMNodeId"] == backend && node["ignored"] == false)?;
-    Some((
-        node.pointer("/role/value")?.as_str()?.into(),
-        node.pointer("/name/value")?.as_str()?.into(),
-    ))
+    AxRoleNames::new(nodes).get(backend)
 }
 
 /// A focus handler may replace its input. Only this one post-focus handoff can

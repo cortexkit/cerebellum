@@ -294,6 +294,15 @@ export class AgentTabs {
     this.saveLater();
   }
 
+  // An agent worked in this group. Stored only when another group was used last,
+  // so that a restarted worker still knows it without a write for every action.
+  used(group) {
+    if (!group) return;
+    const latest = this.groups.latest();
+    this.groups.use(group);
+    if (group !== latest) this.saveLater();
+  }
+
   saveLater() { void this.save().catch(() => {}); } // Event listeners cannot await persistence.
 
   // Checked before every action on a tab: Chrome must report it in one of the
@@ -620,10 +629,18 @@ export class AgentTabs {
     catch (error) {
       // Chrome keeps the tab, although nobody can use it here.
       error.openedTabId = tab.id;
+      // If it closed before Chrome confirmed its creation, the event about that
+      // came before there was anything to forget.
+      void this.chrome.tabs.get(tab.id).catch(() => this.forgetCreated(tab.id));
       throw error;
     }
     return { tabId: tab.id, record, ...record };
   }
+
+  // Chrome never uses a closed or replaced tab's id again, so no pop-up event
+  // about it can need the mark. Until then the mark stays: Chrome can report one
+  // new tab in two events, in either order.
+  forgetCreated(tabId) { this.extensionCreated.delete(tabId); }
 
   async adoptPopup(tabId, openerTabId) {
     await this.ready;

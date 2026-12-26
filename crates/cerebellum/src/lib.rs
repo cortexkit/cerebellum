@@ -2370,23 +2370,11 @@ fn prepare_module(
         }));
     }
     let idle_enforcer = browser_config.clone().map(|browser| {
-        let sessions = planes.sessions.clone();
-        let clock = Arc::clone(&planes.lease_clock);
-        let plane = Arc::clone(&planes.browser);
-        tokio::spawn(async move {
-            let period = Duration::from_millis(
-                browser
-                    .browser_idle_timeout_ms
-                    .min(browser.browser_exit_observation_deadline_ms)
-                    .min(50),
-            );
-            loop {
-                tokio::time::sleep(period).await;
-                plane
-                    .sweep_owned_contexts(sessions.clone(), Arc::clone(&clock), browser.clone())
-                    .await;
-            }
-        })
+        tokio::spawn(Arc::clone(&planes.browser).keep_sweeping(
+            planes.sessions.clone(),
+            Arc::clone(&planes.lease_clock),
+            browser,
+        ))
     });
     let teardown = ShutdownTeardown::new(
         &planes,

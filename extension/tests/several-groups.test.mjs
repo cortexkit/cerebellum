@@ -224,6 +224,33 @@ test("open_tab without an opener opens beside the tab its session used last", as
   assert.equal(f.chrome.groups.size, 2, "no window got a second group");
 });
 
+for (const step of ["create", "group"]) for (const stop of ["cancel", "goodbye", "disconnect"]) {
+  test(`a tab that arrives after ${stop} ended its call during tabs.${step} leaves the group and stays open`, async t => {
+    const f = await claimed(t);
+    const original = f.chrome.tabs[step];
+    const asked = deferred(), answer = deferred();
+    f.chrome.tabs[step] = async options => {
+      asked.resolve();
+      await answer.promise;
+      return original(options);
+    };
+    const state = await f.agent.prepare(route, { version: 2, action: "open_tab" }, f.agent.connectionEpoch);
+    const ended = assert.rejects(f.agent.execute(state), { reason: "cancelled" });
+    await asked.promise;
+    if (stop === "cancel") await f.agent.cancel(state);
+    else if (stop === "goodbye") await f.agent.goodbye(route);
+    else await f.agent.disconnect();
+    answer.resolve();
+    await ended;
+    await settle();
+    // The fake Chrome's first new tab is 10. It refuses to close any tab.
+    assert.equal(groupOf(f.chrome, 10), -1);
+    assert.equal(f.tabs.tabs.has(10), false);
+    assert.equal(f.agent.claims.has(10), false);
+    assert.equal(groupOf(f.chrome, 2), 7, "the person's tab stays handed over");
+  });
+}
+
 test("open_tab falls back when its session's last tab was taken back, and works with no group at all", async t => {
   const f = await claimed(t);
   await f.tabs.join(41, "handed");
@@ -373,6 +400,25 @@ test("a restarted worker keeps every group, handle and moved window", async t =>
   assert.deepEqual([...restarted.tabs].map(([id, tab]) => [id, tab.handle]).sort(), [[2, f.record.handle], [41, second.handle]]);
   assert.equal(restarted.groups.get(7).windowId, 4);
   assert.equal(restarted.groups.size, 2);
+});
+
+test("a restarted worker opens a tab in the group an agent used last", async t => {
+  const f = await claimed(t);
+  await f.tabs.join(41, "handed");
+  let writes = 0;
+  const set = f.chrome.storage.session.set;
+  f.chrome.storage.session.set = async value => { if ("agentGroup" in value) writes += 1; return set(value); };
+  await f.fresh();
+  await settle();
+  assert.equal(writes, 1);
+  await f.fresh();
+  await settle();
+  assert.equal(writes, 1, "a further use of the same group changes nothing");
+  const restarted = new AgentTabs(f.chrome);
+  await restarted.ready;
+  assert.equal(groupOf(f.chrome, (await restarted.open()).tabId), 7);
+  // Which group the person touched last, and so where the toolbar button puts a tab, is unchanged.
+  assert.deepEqual([...restarted.groups].map(({ touched }) => touched), [...f.tabs.groups].map(({ touched }) => touched));
 });
 
 test("after a reload each group is judged on its own", async t => {

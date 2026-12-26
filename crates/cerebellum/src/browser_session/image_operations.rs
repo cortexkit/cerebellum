@@ -1,5 +1,9 @@
-use super::{NavigationDriveError, OperationGuard};
-use crate::browser::{navigation::BrowserImageFrame, screenshot_frame::CaptureRegion};
+use super::{
+    BrowserClickOutcome, BrowserClickPosition, BrowserInputEvent, ClickDriveError,
+    NavigationDriveError, OperationGuard,
+};
+use crate::browser::navigation::BrowserImageFrame;
+use crate::browser::screenshot_frame::{CaptureRegion, ImageViewport};
 use crate::snapshot_store::FrameDocument;
 
 impl OperationGuard {
@@ -61,5 +65,67 @@ impl OperationGuard {
             |error| error,
             |process| process.capture_image_frame(context, epoch, deadline, options, region),
         )
+    }
+
+    pub(crate) fn expect_point_viewport(
+        &mut self,
+        viewport: Option<ImageViewport>,
+    ) -> Result<(), NavigationDriveError> {
+        self.drive(
+            |error| error,
+            |process| process.expect_point_viewport(viewport),
+        )
+    }
+
+    pub(crate) fn classify_point(
+        &mut self,
+        context_key: &str,
+        position: BrowserClickPosition,
+        document_epoch: u64,
+        document_url: &str,
+        deadline_ms: u64,
+    ) -> Result<
+        Result<
+            crate::classification::NonTypeClassificationRecord,
+            crate::classification::ClassificationUnavailable,
+        >,
+        NavigationDriveError,
+    > {
+        self.drive(
+            |error| error,
+            |process| {
+                process.classify_point(
+                    context_key,
+                    position,
+                    document_epoch,
+                    document_url,
+                    deadline_ms,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn click_point_classified(
+        &mut self,
+        context_key: &str,
+        position: BrowserClickPosition,
+        document_epoch: u64,
+        document_url: &str,
+        expected: &crate::classification::NonTypeClassificationRecord,
+        deadline_ms: u64,
+        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
+    ) -> Result<BrowserClickOutcome, ClickDriveError> {
+        self.drive(ClickDriveError::Navigation, |process| {
+            process.click_point_classified(
+                context_key,
+                position,
+                document_epoch,
+                document_url,
+                expected,
+                deadline_ms,
+                input_dispatched,
+            )
+        })
     }
 }

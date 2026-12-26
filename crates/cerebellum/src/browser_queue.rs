@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::time::Duration;
 
-use cerebellum_core::identity::RouteSurface;
+use cerebellum_core::identity::{AcceptedBindFacts, RouteSurface};
 use cerebellum_core::journal::message_position_from_request_member;
 use serde_json::{json, Value};
 use subc_protocol::Frame;
@@ -178,11 +178,44 @@ fn plane_capability(name: &str) -> Option<(&'static str, bool)> {
         })
 }
 
-fn session_call(frame: &Frame, planes: &Planes) -> Option<SessionCall> {
-    let facts = planes
-        .routes
-        .get(frame.header.channel, frame.header.epoch)?;
-    let body: Value = serde_json::from_slice(&frame.body).ok()?;
+#[cfg(test)]
+thread_local! { static TEXTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// The call texts that this queue read on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_texts_read() -> usize {
+    TEXTS_READ.with(std::cell::Cell::take)
+}
+
+fn read_text(frame: &Frame) -> Option<Value> {
+    #[cfg(test)]
+    TEXTS_READ.with(|read| read.set(read.get() + 1));
+    serde_json::from_slice(&frame.body).ok()
+}
+
+/// What a call's text says about its place in the queue. The text can be long and
+/// can't change, so it is read once, at the arrival. While the call waits, only the
+/// state of the browsers is looked at.
+#[derive(Clone)]
+struct QueuedCall {
+    session: Option<SessionCall>,
+    user: Option<UserCall>,
+}
+
+/// A call on the person's own browser.
+#[derive(Clone)]
+struct UserCall {
+    tab: Option<String>,
+}
+
+fn user_call(body: &Value) -> Option<UserCall> {
+    let args = &body["arguments"];
+    (body["name"] == crate::flat_tools::BROWSER_USE && args["browser"] == "user").then(|| UserCall {
+        tab: args["tab"].as_str().map(str::to_owned),
+    })
+}
+
+fn session_call(body: &Value, facts: &AcceptedBindFacts) -> Option<SessionCall> {
     let ((capability, drives_session), arguments) = match facts.surface {
         RouteSurface::Tools => {
             let name = body.get("name")?.as_str()?;
@@ -238,25 +271,22 @@ enum Quarantined {
     Refuse(QueueRefusal),
 }
 
-fn user_quarantine(frame: &Frame, planes: &Planes) -> Option<Quarantined> {
-    let body: Value = serde_json::from_slice(&frame.body).ok()?;
-    let args = &body["arguments"];
-    if body["name"] != crate::flat_tools::BROWSER_USE || args["browser"] != "user" {
-        return None;
-    }
+fn user_quarantine(
+    call: &UserCall,
+    (channel, epoch): (u16, u32),
+    planes: &Planes,
+) -> Option<Quarantined> {
     if let Some(connection) = planes.user_browser.connected_epoch() {
         planes.user_browser.target().synchronize(connection);
     }
     // A run's user-browser work is recorded under its head's route, so its
     // quarantine is read there too. A run whose head is gone is refused when
     // it is served, with that refusal.
-    let route =
-        crate::codemode::user_browser_route(planes, frame.header.channel, frame.header.epoch)
-            .ok()?;
+    let route = crate::codemode::user_browser_route(planes, channel, epoch).ok()?;
     planes
         .user_browser
         .target()
-        .quarantine(route, args["tab"].as_str())
+        .quarantine(route, call.tab.as_deref())
         .map(Quarantined::Refuse)
 }
 
@@ -280,8 +310,19 @@ fn execution_quarantine(call: &SessionCall, planes: &Planes) -> Option<Quarantin
     )
 }
 
+/// The state that can stop a call, looked at when it enters and while it waits.
+fn quarantine(call: &QueuedCall, route: (u16, u32), planes: &Planes) -> Option<Quarantined> {
+    let user = call.user.as_ref();
+    user.and_then(|call| user_quarantine(call, route, planes))
+        .or_else(|| {
+            let session = call.session.as_ref();
+            session.and_then(|call| execution_quarantine(call, planes))
+        })
+}
+
 pub(crate) struct Arrival {
     position: RefCell<Option<ConversationPosition>>,
+    call: QueuedCall,
     may_cold_navigate: bool,
 }
 
@@ -311,7 +352,7 @@ pub(crate) fn arrive(frame: &Frame, planes: &Planes) -> Option<Arrival> {
     let facts = planes
         .routes
         .get(frame.header.channel, frame.header.epoch)?;
-    let body: Value = serde_json::from_slice(&frame.body).ok()?;
+    let body = read_text(frame)?;
     #[cfg(windows)]
     if planes.enforce_windows_browser_refusals() {
         match facts.surface {
@@ -355,15 +396,20 @@ pub(crate) fn arrive(frame: &Frame, planes: &Planes) -> Option<Arrival> {
             false
         }
     };
-    let bypass = || {
-        session_call(frame, planes).is_some_and(|call| {
-            matches!(
-                execution_quarantine(&call, planes),
-                Some(Quarantined::Bypass)
-            )
-        })
+    if !queued {
+        return None;
+    }
+    let call = QueuedCall {
+        session: session_call(&body, &facts),
+        user: user_call(&body),
     };
-    (queued && !bypass()).then(|| {
+    let bypass = call.session.as_ref().is_some_and(|call| {
+        matches!(
+            execution_quarantine(call, planes),
+            Some(Quarantined::Bypass)
+        )
+    });
+    (!bypass).then(|| {
         // A session that disappears while the request waits must not turn it
         // into a cold start. A resumed call keeps the original observation.
         let may_cold_navigate = facts.surface == RouteSurface::Tools
@@ -381,6 +427,7 @@ pub(crate) fn arrive(frame: &Frame, planes: &Planes) -> Option<Arrival> {
         );
         Arrival {
             position: RefCell::new(Some(position)),
+            call,
             may_cold_navigate,
         }
     })
@@ -397,18 +444,24 @@ pub(crate) async fn enter(
     frame: &Frame,
     planes: &Planes,
 ) -> Result<Option<BrowserLane>, QueueRefusal> {
-    let Some(ticket) = ARRIVAL
-        .try_with(|arrival| arrival.as_ref()?.position.borrow_mut().take())
+    let Some((ticket, mut queued)) = ARRIVAL
+        .try_with(|arrival| {
+            let arrival = arrival.as_ref()?;
+            let ticket = arrival.position.borrow_mut().take()?;
+            Some((ticket, arrival.call.clone()))
+        })
         .ok()
         .flatten()
     else {
         return Ok(None);
     };
-    let call = session_call(frame, planes);
-    match user_quarantine(frame, planes).or_else(|| {
-        call.as_ref()
-            .and_then(|call| execution_quarantine(call, planes))
-    }) {
+    let route = (frame.header.channel, frame.header.epoch);
+    // The route can have ended since the arrival. Its call drives no session then.
+    if planes.routes.get(route.0, route.1).is_none() {
+        queued.session = None;
+    }
+    let call = queued.session.clone();
+    match quarantine(&queued, route, planes) {
         Some(Quarantined::Refuse(refusal)) => return Err(refusal),
         Some(Quarantined::Bypass) => return Ok(None),
         None => {}
@@ -417,18 +470,11 @@ pub(crate) async fn enter(
         .cancellations
         .get((frame.header.channel, frame.header.epoch, frame.header.corr))
         .expect("frame reader registered cancellation");
-    let quarantine: Option<QuarantineCheck> = Some({
-        let call = call.clone();
-        let frame = frame.clone();
+    let check: QuarantineCheck = {
         let planes = planes.clone();
-        Box::new(move || {
-            user_quarantine(&frame, &planes).or_else(|| {
-                call.as_ref()
-                    .and_then(|call| execution_quarantine(call, &planes))
-            })
-        }) as QuarantineCheck
-    });
-    let Some(guard) = acquire(ticket, cancel, planes.drain_signal.subscribe(), quarantine).await?
+        Box::new(move || quarantine(&queued, route, &planes))
+    };
+    let Some(guard) = acquire(ticket, cancel, planes.drain_signal.subscribe(), Some(check)).await?
     else {
         return Ok(None);
     };

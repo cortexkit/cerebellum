@@ -147,6 +147,27 @@ impl BrowserPlane {
             .retain(|_, lane| lane.strong_count() > 0);
     }
 
+    /// Sweep for as long as a browser is active, and sleep without a timer when none is.
+    pub(crate) async fn keep_sweeping<C: MonotonicClock + Send + Sync + 'static>(
+        self: Arc<Self>,
+        sessions: BrowserSessions,
+        clock: Arc<C>,
+        config: BrowserConfig,
+    ) {
+        let period = Duration::from_millis(
+            config
+                .browser_idle_timeout_ms
+                .min(config.browser_exit_observation_deadline_ms)
+                .min(50),
+        );
+        loop {
+            sessions.wait_until_active().await;
+            tokio::time::sleep(period).await;
+            self.sweep_owned_contexts(sessions.clone(), Arc::clone(&clock), config.clone())
+                .await;
+        }
+    }
+
     pub(crate) async fn sweep_owned_contexts<C: MonotonicClock + Send + Sync + 'static>(
         &self,
         sessions: BrowserSessions,

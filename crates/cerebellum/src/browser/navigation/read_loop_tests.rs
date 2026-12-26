@@ -122,6 +122,65 @@ fn each_frame_is_parsed_once_and_events_are_not_queued() {
     );
 }
 
+/// Chrome's answer arrives while the driver waits, never while it sleeps.
+#[derive(Default)]
+struct AnswersDuringWait {
+    answer: Option<Vec<u8>>,
+    reads: VecDeque<Vec<u8>>,
+    empty_reads: usize,
+    waits: Vec<Duration>,
+}
+
+impl CdpPipeIo for AnswersDuringWait {
+    fn write_frame(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let request: Value = serde_json::from_slice(&bytes[..bytes.len() - 1]).unwrap();
+        let mut answer = serde_json::to_vec(&json!({"id":request["id"],"result":{}})).unwrap();
+        answer.push(0);
+        self.answer = Some(answer);
+        Ok(())
+    }
+    fn read(&mut self, destination: &mut [u8]) -> io::Result<PipeRead> {
+        let Some(bytes) = self.reads.pop_front() else {
+            self.empty_reads += 1;
+            return Ok(PipeRead::WouldBlock);
+        };
+        destination[..bytes.len()].copy_from_slice(&bytes);
+        Ok(PipeRead::Bytes(bytes.len()))
+    }
+    fn wait_readable(&mut self, limit: Duration) -> io::Result<()> {
+        self.waits.push(limit);
+        self.reads.extend(self.answer.take());
+        Ok(())
+    }
+}
+
+#[test]
+fn a_command_waits_on_the_pipe_for_its_answer() {
+    const COMMANDS: usize = 20;
+    let mut driver = CdpNavigationDriver::new(
+        AnswersDuringWait::default(),
+        CdpTransport::new(),
+        CdpFrameDecoder::default(),
+    );
+    for _ in 0..COMMANDS {
+        driver
+            .command_response(
+                "Page.getFrameTree",
+                None,
+                None,
+                Instant::now() + Duration::from_secs(10),
+                None,
+                None,
+                &mut SystemNavigationClock,
+            )
+            .unwrap();
+    }
+    assert_eq!(driver.pipe.waits.len(), COMMANDS, "one wait per answer");
+    assert_eq!(driver.pipe.empty_reads, COMMANDS);
+    // Between two waits the driver looks whether the call was stopped.
+    assert!(driver.pipe.waits.iter().all(|limit| *limit <= POLL_INTERVAL));
+}
+
 struct Clock {
     now: Arc<Mutex<Instant>>,
     sleeps: usize,

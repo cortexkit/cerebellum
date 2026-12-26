@@ -70,11 +70,13 @@ export class BrowserEvents {
     });
     this.chrome.tabs.onRemoved.addListener(tabId => {
       if (this.agent.isGroupHintTab(tabId)) this.tabs.membershipHint();
+      this.tabs.forgetCreated(tabId);
       this.agent.noteStop(tabId, "tab_closed");
       this.tabs.withdraw(tabId);
       for (const [windowId, active] of this.activeTabs) if (active === tabId) this.activeTabs.delete(windowId);
     });
     this.chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+      this.tabs.forgetCreated(removedTabId);
       // Chrome replaces a tab without an onRemoved event. A recorded tab keeps
       // its handle and claim under the new id. Otherwise revoke the old
       // identity and its plan before adopting eligible members.

@@ -279,6 +279,8 @@ The extension never closes a tab, so a tab that `open_tab` created stays open if
 a later step fails, for example because Chrome doesn't group it. From contract
 43 such a refusal carries `tab_left_open:true` if Chrome still has the tab. It
 names no handle: the tab is not in custody, so no route can use it.
+A tab that Chrome makes only after its `open_tab` was stopped is taken out of the
+Fonso group again and stays open. `status` can't list it.
 
 `release_tab` leaves the named tab open and returns only that route's claim on
 that handed tab. The extension checks the exact handle and Fonso group membership

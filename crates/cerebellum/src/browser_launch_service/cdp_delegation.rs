@@ -249,6 +249,16 @@ macro_rules! delegate_cdp_operations {
                 .settle_read(context, deadline)
         }
 
+        fn expect_point_viewport(
+            &mut self,
+            viewport: Option<crate::browser::screenshot_frame::ImageViewport>,
+        ) -> Result<(), crate::browser_session::NavigationDriveError> {
+            self.cdp_driver_mut()
+                .ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
+                .expect_point_viewport(viewport);
+            Ok(())
+        }
+
         fn classify_point(
             &mut self,
             context_key: &str,

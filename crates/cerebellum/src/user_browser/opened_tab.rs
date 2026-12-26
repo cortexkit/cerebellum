@@ -35,7 +35,7 @@ impl OpenedTab {
         }
         let mut sentence = match &*self.stage() {
             Stage::None => return,
-            Stage::MayBeOpen => "This call may already have opened a tab. Call status to see it before you open another one.".to_owned(),
+            Stage::MayBeOpen => "This call may already have opened a tab. Call status before you open another one. If no new tab is listed, one may still be open in Chrome. Tell the person, so that they can close it.".to_owned(),
             Stage::LeftOpen => "The tab that this call opened is still open in Chrome, but you can't use it. Tell the person, so that they can close it.".to_owned(),
             Stage::Claimed(tab) => {
                 reply["tab"] = json!(tab);

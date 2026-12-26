@@ -34,6 +34,54 @@ test("explicit popup open creates a background grouped tab without changing focu
   assert.equal(events.popupSources.size, 0);
 });
 
+test("an opened tab is no pop-up in either order of Chrome's events, and its id is forgotten when it closes", async () => {
+  for (const creationFirst of [true, false]) {
+    const f = await setup();
+    const events = listen(f);
+    const opened = await f.run({ version: 2, action: "open_tab", opener_tab: f.record.handle });
+    const { tabId } = await f.tabs.resolve(opened.tab);
+    // An agent's click on the opener is running, so a new tab would count as its pop-up.
+    f.agent.inputRoute = () => "2:1";
+    const reports = [
+      () => f.chrome.tabs.onCreated.emit({ id: tabId, openerTabId: 2, windowId: 3, active: false }),
+      () => f.chrome.webNavigation.onCreatedNavigationTarget.emit({ tabId, sourceTabId: 2 }),
+    ];
+    for (const report of creationFirst ? reports : reports.reverse()) {
+      report();
+      await turn();
+      assert.equal(events.popupTasks.size, 0);
+      assert.equal(events.popupSources.size, 0);
+      assert.deepEqual([...f.tabs.extensionCreated], [tabId]);
+    }
+    f.chrome.tabData.delete(tabId);
+    f.chrome.tabs.onRemoved.emit(tabId, { windowId: 3, isWindowClosing: false });
+    assert.equal(f.tabs.extensionCreated.size, 0);
+  }
+});
+
+test("the id of an opened tab is forgotten when Chrome replaces it or closes it before confirming it", async () => {
+  const f = await setup();
+  listen(f);
+  const opened = await f.run({ version: 2, action: "open_tab" });
+  const { tabId } = await f.tabs.resolve(opened.tab);
+  assert.equal(f.tabs.extensionCreated.size, 1);
+  f.chrome.replaceTab(tabId, 70);
+  await turn();
+  assert.equal(f.tabs.extensionCreated.size, 0);
+  assert.equal((await f.tabs.resolve(opened.tab)).tabId, 70);
+
+  const create = f.chrome.tabs.create;
+  f.chrome.tabs.create = async options => {
+    const tab = await create(options);
+    f.chrome.tabData.delete(tab.id);
+    f.chrome.tabs.onRemoved.emit(tab.id, { windowId: 3, isWindowClosing: false });
+    return tab;
+  };
+  await assert.rejects(f.run({ version: 2, action: "open_tab" }));
+  await turn();
+  assert.equal(f.tabs.extensionCreated.size, 0);
+});
+
 // Runs an agent click on the claimed tab 2 and calls `whilePressed` while
 // Chrome handles the press, which is when a page script's pop-up appears.
 async function agentClick(f, whilePressed) {

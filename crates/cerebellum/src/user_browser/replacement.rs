@@ -512,12 +512,13 @@ async fn search(
     ) else {
         return Ok(Search::Different);
     };
+    let names = AxRoleNames::new(named);
     let same_name: Vec<_> = tree
         .nodes
         .iter()
         .filter(|(id, _)| tree.name(**id) == place.path[0].0)
         .filter_map(|(id, node)| Some((*id, node["backendNodeId"].as_u64()?)))
-        .filter(|(_, backend)| typing::role_name(named, *backend).as_ref() == Some(role_name))
+        .filter(|(_, backend)| names.get(*backend).as_ref() == Some(role_name))
         .collect();
     let document = capture.results.last();
     let effect = |backend| replacement(context, tab, snapshot, original, document, backend);
