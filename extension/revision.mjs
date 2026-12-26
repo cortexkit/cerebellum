@@ -81,7 +81,7 @@
 // tab stayed open. A navigation can leave a page that another extension has a
 // frame in, through about:blank. A tab that Chrome makes only after its open_tab
 // was stopped leaves the Fonso group, and a restarted worker still knows which
-// group a Fonso used last.
+// group a Fonso used last. The group record of revisions up to 38 isn't read.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 43;

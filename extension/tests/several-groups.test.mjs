@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AgentTabs } from "../tabs.mjs";
-import { AgentTabs as SingleGroupTabs } from "./tabs-revision-38.mjs";
 import { BrowserEvents } from "../events.mjs";
 import { start } from "../service-worker.mjs";
 import { deferred, fakeChrome } from "./fake-chrome.mjs";
@@ -83,14 +82,14 @@ test("the first group a window gets is made once for two handovers at the same t
   assert.equal(groupOf(chrome, 41), groupOf(chrome, 42));
 });
 
-for (const title of ["Fonso", "Agent"]) test(`a group a person named ${title} gets no tab and makes no tab available`, async t => {
+test("a group a person named Fonso gets no tab and makes no tab available", async t => {
   const f = await worker(t);
-  f.chrome.groups.set(99, { id: 99, windowId: 4, title, color: "blue" });
+  f.chrome.groups.set(99, { id: 99, windowId: 4, title: "Fonso", color: "blue" });
   f.chrome.tabData.get(42).groupId = 99;
   await f.click(2);
   await f.click(41);
   assert.notEqual(groupOf(f.chrome, 41), 99);
-  assert.equal(f.chrome.groups.get(99).title, title);
+  assert.equal(f.chrome.groups.get(99).title, "Fonso");
   assert.deepEqual(await f.tabs.list().then(tabs => tabs.map(tab => tab.tabId)), [2, 41]);
 });
 
@@ -291,7 +290,7 @@ test("status finds tabs dragged into any recorded group and asks about no other"
   await f.tabs.join(41, "handed");
   f.chrome.tabData.get(1).groupId = 7;
   f.chrome.tabData.get(42).groupId = groupOf(f.chrome, 41);
-  f.chrome.groups.set(99, { id: 99, windowId: 5, title: "Agent", color: "blue" });
+  f.chrome.groups.set(99, { id: 99, windowId: 5, title: "Fonso", color: "blue" });
   f.chrome.tabData.set(51, { id: 51, windowId: 5, groupId: 99, active: false });
   f.chrome.calls.length = 0;
   assert.equal((await f.status()).length, 4);
@@ -437,67 +436,10 @@ test("after a reload each group is judged on its own", async t => {
   assert.deepEqual(f.chrome.localStore.agentGroupRecord.groups.map(group => group.members), [[1]]);
 });
 
-test("the record of the version with one group is read after an update", async () => {
-  for (const reloaded of [true, false]) {
-    const chrome = twoWindows();
-    const before = new SingleGroupTabs(chrome);
-    const { handle } = await before.join(2, "handed");
-    assert.deepEqual(chrome.localStore.agentGroupRecord, { id: 7, windowId: 3, members: [2] });
-    // Chrome clears storage.session on an update; without that it is a restart.
-    if (reloaded) chrome.clearSession();
-    const after = new AgentTabs(chrome);
-    await after.ready;
-    assert.deepEqual([...after.tabs.keys()], [2]);
-    assert.equal(after.tabs.get(2).handle === handle, !reloaded);
-    assert.equal(chrome.groups.get(7).title, "Fonso");
-    assert.equal(groupOf(chrome, 2), 7);
-    await after.join(41, "handed");
-    assert.equal(after.groups.size, 2);
-    assert.equal(chrome.localStore.agentGroupRecord.id, undefined);
-  }
-});
-
-test("an old group Chrome won't rename now is adopted and renamed at the next start", async () => {
-  const chrome = twoWindows();
-  await new SingleGroupTabs(chrome).join(2, "handed");
-  chrome.clearSession();
-  const update = chrome.tabGroups.update;
-  chrome.tabGroups.update = async () => { throw new Error("Tabs cannot be edited right now (user may be dragging a tab)."); };
-  const first = new AgentTabs(chrome);
-  await first.ready;
-  assert.deepEqual([...first.tabs.keys()], [2]);
-  assert.equal(chrome.groups.get(7).title, "Agent");
-  chrome.tabGroups.update = update;
-  const second = new AgentTabs(chrome);
-  await second.ready;
-  assert.equal(second.tabs.get(2).handle, first.tabs.get(2).handle);
-  assert.equal(chrome.groups.get(7).title, "Fonso");
-});
-
-test("the version with one group adopts nothing from the new record and deletes it", async () => {
-  for (const reloaded of [true, false]) {
-    const chrome = twoWindows();
-    const newer = new AgentTabs(chrome);
-    await newer.join(2, "handed");
-    await newer.join(41, "handed");
-    if (reloaded) chrome.clearSession();
-    chrome.calls.length = 0;
-    const older = new SingleGroupTabs(chrome);
-    await older.ready;
-    assert.equal(older.group, null);
-    assert.deepEqual(await older.list(), []);
-    assert.deepEqual(chrome.calls.filter(call => ["group", "ungroup", "groupUpdate", "query"].includes(call[0])), []);
-    if (reloaded) assert.equal(chrome.localStore.agentGroupRecord, undefined, "a later update can't adopt from it either");
-    // The person hands the tab over again.
-    await older.join(2, "handed");
-    assert.deepEqual([...older.tabs.keys()], [2]);
-  }
-});
-
 test("a damaged or unknown record adopts nothing", async () => {
-  for (const record of [{ version: 3, groups: [{ id: 7, windowId: 3, members: [2] }] }, { version: 2 }, { version: 2, groups: [null, {}, { id: "7", windowId: 3 }] }, 7, []]) {
+  for (const record of [{ id: 7, windowId: 3, members: [2] }, { version: 3, groups: [{ id: 7, windowId: 3, members: [2] }] }, { version: 2 }, { version: 2, groups: [null, {}, { id: "7", windowId: 3 }] }, 7, []]) {
     const chrome = twoWindows();
-    chrome.groups.set(7, { id: 7, windowId: 3, title: "Agent", color: "blue" });
+    chrome.groups.set(7, { id: 7, windowId: 3, title: "Fonso", color: "blue" });
     chrome.tabData.get(2).groupId = 7;
     chrome.localStore.agentGroupRecord = record;
     const tabs = new AgentTabs(chrome);

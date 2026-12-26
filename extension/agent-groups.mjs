@@ -76,21 +76,16 @@ export class AgentGroups {
     return true;
   }
 
-  // The stored form. It has no top-level `id`: versions that kept a single
-  // group look for one there, find none, and delete the record without
-  // adopting a tab. Dropping to such a version therefore releases every tab.
+  // The stored form.
   record(extra = () => ({})) {
     return { version: RECORD_VERSION, groups: [...this].map(group => ({ ...group, ...extra(group) })) };
   }
 }
 
-// The groups named by a stored record, of this version or of the one before,
-// which kept a single group as the record itself. Anything else names none.
+// The groups named by a stored record of this version. Anything else names none.
 export function recordedGroups(record) {
-  if (!record || typeof record !== "object") return [];
-  const groups = record.version === undefined ? [record]
-    : record.version === RECORD_VERSION && Array.isArray(record.groups) ? record.groups : [];
-  return groups.filter(group => validId(group?.id) && validId(group.windowId)).map(group => ({
+  if (record?.version !== RECORD_VERSION || !Array.isArray(record.groups)) return [];
+  return record.groups.filter(group => validId(group?.id) && validId(group.windowId)).map(group => ({
     id: group.id, windowId: group.windowId,
     touched: validOrder(group.touched), used: validOrder(group.used),
     members: Array.isArray(group.members) ? group.members : [],

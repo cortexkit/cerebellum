@@ -37,11 +37,11 @@ clears when the extension is reloaded or updated, and a copy in `chrome.storage.
 After a reload the extension re-adopts each of its groups only if the recorded id,
 window, title (Fonso), colour (blue) and at least one recorded member tab still
 match; the members come back as unclaimed handed tabs with new handles, also after
-an update. A group titled "Agent", the title up to revision 38, still matches and gets
-the new title. A group that does not match is dropped from the record and left alone.
+an update. A group that does not match is dropped from the record and left alone.
 A browser start discards the record, because ids restart then; tabs must be handed over again.
-Revisions up to 38 kept one group. Their record is read; going back to one of them
-deletes the newer record and releases every tab.
+The first public extension starts this record. Development revisions up to 38 kept one
+group, titled "Agent", in a record of another form. That older record isn't read: it is
+deleted, its group is left alone, and its tabs must be handed over again.
 The extension does not list/read/drive outside tab contents.
 It remembers only active tab/window **ids** for the popup exception below. Hand-over
 never moves a tab to another window. Tabs a Fonso creates open with
