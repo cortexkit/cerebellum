@@ -1,5 +1,11 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
+pub(crate) const CLICK_ENTER_ALTERNATIVE: &str =
+    " Try press_key with key enter on the element's ref to open it.";
+
 /// A native checkbox/radio can be visually hidden even though its backend
 /// node is live. Resolve its associated label in the control's own document.
 pub(crate) fn checkable_label_from_capture(
@@ -108,6 +114,7 @@ pub(crate) struct ClickHit {
     row_ancestors: Option<Vec<u64>>,
     /// The start of a sentence, such as "A dialog", without any page text.
     pub description: String,
+    pub target_opens_with_enter: bool,
 }
 
 pub(crate) fn click_destination(
@@ -193,7 +200,22 @@ impl ClickHit {
         Some(Self {
             row_ancestors,
             description,
+            target_opens_with_enter: nodes
+                .iter()
+                .find(|node| node.backend_node_id == requested)
+                .is_some_and(opens_with_enter),
         })
+    }
+
+    pub(crate) fn within_single_control(
+        capture: &Map<String, Value>,
+        hit: &BackendNodeIdentity,
+        expected: &NonTypeClassificationRecord,
+    ) -> bool {
+        parse_flattened_dom_nodes(capture)
+            .ok()
+            .and_then(|nodes| single_control_hit(&nodes, hit, expected))
+            .is_some()
     }
 
     pub(crate) fn row_ancestors(
@@ -223,13 +245,7 @@ impl ClickHit {
                 )
                 .ok()?;
             if live.activation_target_identity != live.node_identity
-                || live.required_tier > expected.required_tier
-                || (live.credential && !expected.credential)
-                || (live.financial && !expected.financial)
-                || live.activation_destination_origin != expected.activation_destination_origin
-                || !crate::authorization::target_hazards(click, Some(&live))
-                    .ok()?
-                    .is_subset(&granted_hazards)
+                || !within_click_permission(expected, &live, &granted_hazards)
                 || (backend == *path.last()? && live != *expected)
             {
                 return None;
@@ -239,11 +255,367 @@ impl ClickHit {
     }
 }
 
+fn within_click_permission(
+    expected: &NonTypeClassificationRecord,
+    live: &NonTypeClassificationRecord,
+    granted: &BTreeSet<crate::authorization::HazardClass>,
+) -> bool {
+    live.required_tier <= expected.required_tier
+        && (!live.credential || expected.credential)
+        && (!live.financial || expected.financial)
+        && live.activation_destination_origin == expected.activation_destination_origin
+        && crate::authorization::target_hazards(crate::authorization::Action::Click, Some(live))
+            .is_ok_and(|hazards| hazards.is_subset(granted))
+}
+
+fn role(node: &RawDomNode) -> Option<&'static str> {
+    node.attributes
+        .get("role")?
+        .split_ascii_whitespace()
+        .find_map(|token| {
+            ["generic", "none", "presentation"]
+                .into_iter()
+                .chain(KNOWN_ROLES.iter().copied())
+                .find(|role| role.eq_ignore_ascii_case(token))
+        })
+}
+
+fn click_control(node: &RawDomNode) -> bool {
+    match node.local_name.as_str() {
+        "button" | "input" | "select" | "textarea" | "summary" => true,
+        "a" | "area" if node.attributes.contains_key("href") => true,
+        _ => matches!(
+            role(node),
+            Some(
+                "combobox"
+                    | "button"
+                    | "checkbox"
+                    | "radio"
+                    | "switch"
+                    | "option"
+                    | "menuitem"
+                    | "tab"
+                    | "link"
+                    | "textbox"
+                    | "searchbox"
+                    | "spinbutton"
+                    | "slider"
+                    | "listbox"
+            )
+        ),
+    }
+}
+
+fn opens_with_enter(node: &RawDomNode) -> bool {
+    matches!(node.local_name.as_str(), "select" | "summary")
+        || role(node) == Some("combobox")
+        || (click_control(node)
+            && node.attributes.get("aria-haspopup").is_some_and(|value| {
+                matches!(
+                    value.as_str(),
+                    "true" | "menu" | "listbox" | "tree" | "grid" | "dialog"
+                )
+            }))
+}
+
+pub(super) fn has_closed_shadow_root(node: &Value) -> bool {
+    node["shadowRootType"] == "closed"
+        || node
+            .get("shadowRoots")
+            .and_then(Value::as_array)
+            .is_some_and(|roots| roots.iter().any(|root| root["shadowRootType"] == "closed"))
+}
+
+fn independent_control(node: &RawDomNode) -> bool {
+    click_control(node)
+        || node.has_closed_shadow_root
+        || matches!(
+            node.local_name.as_str(),
+            "iframe" | "frame" | "embed" | "object"
+        )
+        || (matches!(node.local_name.as_str(), "audio" | "video")
+            && node.attributes.contains_key("controls"))
+        || node
+            .attributes
+            .get("tabindex")
+            .map(String::as_str)
+            .is_some_and(nonnegative_tabindex)
+        || node.attributes.get("contenteditable").is_some_and(|value| {
+            value.is_empty()
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+        })
+}
+
+fn nonnegative_tabindex(value: &str) -> bool {
+    // HTML parses the leading integer, ignoring trailing non-digits. Avoid
+    // overflowing on an attribute with more digits than a Rust integer holds.
+    let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let (negative, digits) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && (!negative
+            || digits
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .all(|digit| digit == b'0'))
+}
+
+fn single_control_hit(
+    nodes: &[RawDomNode],
+    hit: &BackendNodeIdentity,
+    expected: &NonTypeClassificationRecord,
+) -> Option<()> {
+    if expected.activation_target_identity != expected.node_identity {
+        return None;
+    }
+    let by_id: HashMap<_, _> = nodes.iter().map(|node| (node.node_id, node)).collect();
+    let by_backend: HashMap<_, _> = nodes
+        .iter()
+        .map(|node| (node.backend_node_id, node))
+        .collect();
+    if by_id.len() != nodes.len() || by_backend.len() != nodes.len() {
+        return None;
+    }
+    let target = *by_backend.get(&expected.activation_backend_node_id)?;
+    let hit_node = *by_backend.get(&hit.backend_node_id)?;
+    if !click_control(target) || hit_node == target {
+        return None;
+    }
+
+    let target_path = dom_ancestors(target, &by_id)?;
+    let hit_path = dom_ancestors(hit_node, &by_id)?;
+    let boundary = |node: &&RawDomNode| {
+        node.local_name.starts_with('#') || node.assigned_slot_backend_node_id.is_some()
+    };
+    let target_ancestors: HashSet<_> = target_path
+        .iter()
+        .take_while(|node| !boundary(node))
+        .map(|node| node.node_id)
+        .collect();
+    let end = hit_path
+        .iter()
+        .take_while(|node| !boundary(node))
+        .position(|node| target_ancestors.contains(&node.node_id))?;
+    let ancestor = hit_path[end];
+    if matches!(ancestor.local_name.as_str(), "html" | "body") {
+        return None;
+    }
+    // Check both complete paths: aria-hidden and aria-disabled can be set on
+    // a container, and a fieldset can disable the control it contains.
+    let unavailable = |node: &&RawDomNode| {
+        (node.local_name == "fieldset" && node.attributes.contains_key("disabled"))
+            || ["aria-hidden", "aria-disabled"].into_iter().any(|attr| {
+                node.attributes
+                    .get(attr)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+            })
+    };
+    if target.attributes.contains_key("disabled")
+        || hit_node.attributes.contains_key("disabled")
+        || target_path.iter().any(unavailable)
+        || hit_path.iter().any(unavailable)
+    {
+        return None;
+    }
+
+    let batch = DomClassificationBatch::new(nodes);
+    let classify = |node: &RawDomNode| {
+        let identity =
+            BackendNodeIdentity::new(&hit.target_id, &hit.frame_id, node.backend_node_id).ok()?;
+        batch
+            .classify(
+                &identity,
+                expected.document_epoch,
+                &expected.current_top_level_origin,
+            )
+            .ok()
+    };
+    if !expected.still_holds(&classify(target)?) {
+        return None;
+    }
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for node in nodes {
+        children.entry(node.parent_id).or_default().push(node);
+        if let Some(slot) = node
+            .assigned_slot_backend_node_id
+            .and_then(|id| by_backend.get(&id))
+        {
+            children.entry(Some(slot.node_id)).or_default().push(node);
+        }
+    }
+    let mut pending: Vec<_> = if ancestor.node_id == target.node_id {
+        hit_path[..end].to_vec()
+    } else {
+        vec![ancestor]
+    };
+    let mut visited = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !visited.insert(node.node_id) || node.node_id == target.node_id {
+            continue;
+        }
+        if independent_control(node) {
+            return None;
+        }
+        if node.local_name == "label" {
+            let label = classify(node)?;
+            if label.activation_target_identity != label.node_identity
+                && label.activation_target_identity != expected.node_identity
+            {
+                return None;
+            }
+        }
+        if ancestor.node_id != target.node_id {
+            pending.extend(
+                children
+                    .get(&Some(node.node_id))
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
+        }
+    }
+
+    // The permission already covers a plain click anywhere on this page, so
+    // the field's box can use a listener to open the control. Every element on
+    // the hit path still has to fit the original tier, hazards and destination.
+    let granted =
+        crate::authorization::target_hazards(crate::authorization::Action::Click, Some(expected))
+            .ok()?;
+    for node in &hit_path[..=end] {
+        let live = classify(node)?;
+        if (live.activation_target_identity != live.node_identity
+            && live.activation_target_identity != expected.node_identity)
+            || !within_click_permission(expected, &live, &granted)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn dom_ancestors<'a>(
+    mut node: &'a RawDomNode,
+    by_id: &HashMap<u64, &'a RawDomNode>,
+) -> Option<Vec<&'a RawDomNode>> {
+    let mut path = Vec::new();
+    for _ in 0..=64 {
+        path.push(node);
+        let Some(parent) = node.parent_id else {
+            return Some(path);
+        };
+        node = *by_id.get(&parent)?;
+    }
+    None
+}
+
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
+    pub(super) fn click_interceptor<C: NavigationClock>(
+        &mut self,
+        identity: &BackendNodeIdentity,
+        attachment: &AttachedTarget,
+        hit: u64,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<Option<u64>, ClickDriveError> {
+        if hit == identity.backend_node_id {
+            return Ok(None);
+        }
+        let response = self
+            .command_response(
+                "DOM.describeNode",
+                Some(Map::from_iter([
+                    ("backendNodeId".into(), identity.backend_node_id.into()),
+                    ("depth".into(), (-1).into()),
+                    ("pierce".into(), true.into()),
+                ])),
+                Some(attachment.session_id.clone()),
+                deadline,
+                None,
+                None,
+                clock,
+            )
+            .map_err(ClickDriveError::Navigation)?;
+        if response.error.is_some() {
+            return Err(unavailable_position("target_dom_read failed"));
+        }
+        let described = response.result.ok_or(ClickDriveError::Navigation(
+            NavigationDriveError::CdpFailure,
+        ))?;
+        let contained =
+            described_node_contains(&described, hit).map_err(ClickDriveError::Navigation)?;
+        Ok((!contained).then_some(hit))
+    }
+
+    pub(super) fn verify_ref_click<C: NavigationClock>(
+        &mut self,
+        identity: &BackendNodeIdentity,
+        attachment: &AttachedTarget,
+        revalidation: Option<(u64, &str, Option<&NonTypeClassificationRecord>)>,
+        interceptor: Option<u64>,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<(), ClickDriveError> {
+        let Some((epoch, url, expected)) = revalidation else {
+            return Ok(());
+        };
+        if let Some(backend) = interceptor {
+            let nodes = self
+                .flattened_dom_nodes_before(attachment, deadline, clock)
+                .map_err(ClickDriveError::Navigation)?;
+            let hit = BackendNodeIdentity {
+                backend_node_id: backend,
+                ..identity.clone()
+            };
+            if nodes.as_ref().is_ok_and(|nodes| {
+                expected.is_some_and(|expected| single_control_hit(nodes, &hit, expected).is_some())
+            }) {
+                return Ok(());
+            }
+            let opens_with_enter = nodes
+                .as_ref()
+                .ok()
+                .and_then(|nodes| {
+                    nodes
+                        .iter()
+                        .find(|node| node.backend_node_id == identity.backend_node_id)
+                })
+                .is_some_and(opens_with_enter);
+            return Err(self.describe_interceptor(
+                &attachment.session_id,
+                backend,
+                opens_with_enter,
+                deadline,
+                clock,
+            ));
+        }
+        let actual = self
+            .classify_click_before(
+                &attachment.context_key,
+                identity,
+                epoch,
+                url,
+                deadline,
+                clock,
+            )
+            .map_err(ClickDriveError::Navigation)?;
+        // Authorization binds the complete original record, including its
+        // source node and activated ancestor, rather than just its severity.
+        match (expected, &actual) {
+            (Some(expected), Ok(actual)) if expected.still_holds(actual) => Ok(()),
+            (None, Err(_)) => Ok(()),
+            _ => Err(ClickDriveError::ClassificationChanged),
+        }
+    }
+
     pub(super) fn describe_interceptor<C: NavigationClock>(
         &mut self,
         session_id: &str,
         backend: u64,
+        opens_with_enter: bool,
         deadline: Instant,
         clock: &mut C,
     ) -> ClickDriveError {
@@ -287,7 +659,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             element_kind(None, described.get("node")?.get("localName")?.as_str()?)
         });
         // The element's accessible name is page text, so it isn't reported.
-        ClickDriveError::Intercepted(serde_json::json!({
+        let mut detail = serde_json::json!({
             "hit_backend_node_id":backend,
             "hit_role":match kind {
                 Some(Kind::Role(word) | Kind::Tag(word)) => word,
@@ -295,6 +667,10 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             },
             "hit_name":null,
             "hit_inside_target":false,
-        }))
+        });
+        if opens_with_enter {
+            detail["target_opens_with_enter"] = Value::Bool(true);
+        }
+        ClickDriveError::Intercepted(detail)
     }
 }

@@ -4,6 +4,9 @@ mod capture;
 #[cfg(test)]
 mod classification_golden;
 mod classification_index;
+#[cfg(test)]
+#[path = "hit/own_click_tests.rs"]
+mod click_hit_tests;
 mod cookies;
 mod fill;
 #[cfg_attr(
@@ -18,7 +21,9 @@ mod handoff;
 mod form_press;
 mod frames;
 mod hit;
-pub(crate) use hit::{checkable_label_from_capture, click_destination, ClickHit};
+pub(crate) use hit::{
+    checkable_label_from_capture, click_destination, ClickHit, CLICK_ENTER_ALTERNATIVE,
+};
 mod implicit_submit;
 mod input_focus;
 pub(crate) mod native_select;
@@ -204,6 +209,7 @@ struct RawDomNode {
     local_name: String,
     attributes: HashMap<String, String>,
     assigned_slot_backend_node_id: Option<u64>,
+    has_closed_shadow_root: bool,
 }
 
 struct PendingAxNode {
@@ -1305,41 +1311,18 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         if hit_frame_id != identity.frame_id {
             return Err(unavailable_position("document_hit_frame mismatch"));
         }
-        if hit_backend_node_id != identity.backend_node_id {
-            let mut describe_params = Map::new();
-            describe_params.insert(
-                "backendNodeId".into(),
-                Value::Number(identity.backend_node_id.into()),
-            );
-            describe_params.insert("depth".into(), Value::Number((-1).into()));
-            describe_params.insert("pierce".into(), Value::Bool(true));
-            let describe_response = self
-                .command_response(
-                    "DOM.describeNode",
-                    Some(describe_params),
-                    Some(attachment.session_id.clone()),
-                    deadline,
-                    None,
-                    None,
-                    clock,
-                )
-                .map_err(ClickDriveError::Navigation)?;
-            if describe_response.error.is_some() {
-                return Err(unavailable_position("target_dom_read failed"));
-            }
-            let described = describe_response.result.ok_or(ClickDriveError::Navigation(
-                NavigationDriveError::CdpFailure,
-            ))?;
-            if !described_node_contains(&described, hit_backend_node_id)
-                .map_err(ClickDriveError::Navigation)?
-            {
-                return Err(self.describe_interceptor(
-                    &attachment.session_id,
-                    hit_backend_node_id,
-                    deadline,
-                    clock,
-                ));
-            }
+        let interceptor =
+            self.click_interceptor(identity, &attachment, hit_backend_node_id, deadline, clock)?;
+        if let Some(backend) =
+            interceptor.filter(|_| revalidation.is_none() || label_geometry || text_geometry)
+        {
+            return Err(self.describe_interceptor(
+                &attachment.session_id,
+                backend,
+                false,
+                deadline,
+                clock,
+            ));
         }
 
         if label_geometry || text_geometry {
@@ -1379,28 +1362,14 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 return Err(ClickDriveError::ClassificationChanged);
             }
         }
-        if let Some((document_epoch, current_origin, expected)) = revalidation {
-            let actual = self
-                .classify_click_before(
-                    context_key,
-                    requested_identity,
-                    document_epoch,
-                    current_origin,
-                    deadline,
-                    clock,
-                )
-                .map_err(ClickDriveError::Navigation)?;
-            // Authorization binds the complete original record, including its
-            // source node and activated ancestor, rather than just its severity.
-            let holds = match (expected, &actual) {
-                (Some(expected), Ok(actual)) => expected.still_holds(actual),
-                (None, Err(_)) => true,
-                _ => false,
-            };
-            if !holds {
-                return Err(ClickDriveError::ClassificationChanged);
-            }
-        }
+        self.verify_ref_click(
+            requested_identity,
+            &attachment,
+            revalidation,
+            interceptor,
+            deadline,
+            clock,
+        )?;
 
         self.send_input(
             context_key,
@@ -3740,6 +3709,7 @@ fn parse_flattened_dom_nodes(
             local_name,
             attributes,
             assigned_slot_backend_node_id,
+            has_closed_shadow_root: hit::has_closed_shadow_root(value),
         });
     }
     Ok(nodes)
@@ -6012,7 +5982,7 @@ mod tests {
         assert!(text.contains("Shadow check"), "{text}");
     }
 
-    fn flattened_dom_node(
+    pub(super) fn flattened_dom_node(
         node_id: u64,
         parent_id: Option<u64>,
         backend_node_id: u64,
@@ -6033,7 +6003,7 @@ mod tests {
         node
     }
 
-    fn layout_metrics(x: f64, y: f64, width: f64, height: f64) -> Value {
+    pub(super) fn layout_metrics(x: f64, y: f64, width: f64, height: f64) -> Value {
         json!({
             "cssVisualViewport": {
                 "offsetX": x,
@@ -6466,7 +6436,7 @@ mod tests {
     /// A page URL with a path: the shape a session's navigation tracker
     /// records and the snapshot path hands to classification. Fixtures that
     /// passed a bare origin here are how a URL-shaped input went unnoticed.
-    const PAGE_URL: &str = "https://login.example/account";
+    pub(super) const PAGE_URL: &str = "https://login.example/account";
 
     /// `DOM.getFlattenedDocument` of a loopback page holding a same-origin
     /// link, a cross-origin link, a relative link, a plain button and a login

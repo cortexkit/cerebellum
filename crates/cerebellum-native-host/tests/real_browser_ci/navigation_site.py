@@ -51,6 +51,11 @@ def navigation_site(root):
                     self.send_response(204)
                     self.end_headers()
                     return
+                if self.path == "/dropdown-opened":
+                    (root / "dropdown-opened").touch()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 if self.path.startswith("/key-default-line-break?"):
                     result = self.path.partition("?")[2]
                     if not result:
@@ -103,6 +108,11 @@ def navigation_site(root):
 <input id="unicode">
 <form id="line-break-form"><input id="line-break-single" value="unchanged"><button>Submit single line</button></form>
 <input id="line-break-check">
+<div style="position:fixed;left:20px;top:180px;width:180px;height:40px">
+  <div id="dropdown" role="combobox" tabindex="0" aria-expanded="false" aria-controls="choices" aria-label="Choose a color" style="height:100%">Choose a color</div>
+  <div id="dropdown-outline" style="position:absolute;inset:0;border:1px solid"></div>
+</div>
+<div id="choices" role="listbox" hidden><div role="option">Teal</div></div>
 <script>
 document.querySelector('form').onsubmit = event => event.preventDefault();
 for (const [id, kind, name] of [
@@ -128,6 +138,14 @@ document.getElementById('line-break-form').addEventListener('submit', event => {
 });
 document.getElementById('line-break-check').addEventListener('focus', () => {
   fetch(`/key-default-line-break?keys=${keys}&submissions=${submissions}&unchanged=${single.value === 'unchanged'}`, {keepalive: true});
+});
+const dropdown = document.getElementById('dropdown');
+const outline = document.getElementById('dropdown-outline');
+outline.addEventListener('click', event => {
+  if (!event.isTrusted || event.target !== outline) return;
+  dropdown.setAttribute('aria-expanded', 'true');
+  document.getElementById('choices').hidden = false;
+  fetch('/dropdown-opened', {keepalive: true});
 });
 </script>"""
                 elif self.path == "/young-press":
