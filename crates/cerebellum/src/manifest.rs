@@ -16,15 +16,14 @@ pub mod custody {
 }
 
 pub use connector_evidence::{
-    admission_proof_is_current, connector_evidence_eligibility, verify_connector_evidence,
-    ConnectorEvidence, ConnectorTestPlan, EvidenceCaseResult, EvidenceEligibility,
-    EvidenceSelection, TestPlanCase, REQUIREMENTS as CONNECTOR_REQUIREMENTS,
+    connector_evidence_eligibility, verify_connector_evidence, ConnectorEvidence,
+    ConnectorTestPlan, EvidenceCaseResult, EvidenceEligibility, EvidenceSelection, TestPlanCase,
+    REQUIREMENTS as CONNECTOR_REQUIREMENTS,
 };
 pub use custody::{
     arguments_are_quarantinable, canonical_json_bytes, sha256_file, sha256_hex,
     verify_registration, verify_registration_in_profile_directory, verify_registration_path,
-    ConnectorAdmissionProof, CustodyArtifact, CustodyArtifactError, LaunchError, LaunchQuarantine,
-    LaunchStage, QuarantineMechanism, RegistrationError, RegistrationObservation, SpawnObservation,
+    CustodyArtifact, CustodyArtifactError, RegistrationError, RegistrationObservation,
 };
 
 use crate::browser_type::{
@@ -1674,6 +1673,7 @@ mod tests {
         let missing_report = evaluate_unfenceable_gates(&missing);
         assert_eq!(missing_report.missing_inputs(), vec!["b1_journal_pin"]);
         assert!(missing_report.implementation_failures().is_empty());
+        assert!(!missing_report.passed());
 
         // Implementation failure: the B1 pin is present but conformance failed.
         let failed = UnfenceableReleaseInputs {
@@ -1691,6 +1691,7 @@ mod tests {
             vec!["b1_journal_pin"]
         );
         assert!(failed_report.missing_inputs().is_empty());
+        assert!(!failed_report.passed());
 
         // The two outcomes are distinct variants for the same gate (index 1).
         assert_ne!(

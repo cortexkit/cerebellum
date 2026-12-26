@@ -1,10 +1,10 @@
-//! Canonical managed-Chromium custody and launch-quarantine primitives.
+//! Canonical managed-Chromium custody artifacts and the arguments a browser may
+//! be launched with.
 //!
-//! This module is deliberately data-oriented.  Registration can validate a
-//! release artifact without launching a browser, while the launch gate makes
-//! the ordering needed by the enforcing connector explicit: inspect a child
-//! while quarantine is closed, issue a proof for that exact child, then allow
-//! execution.
+//! This module is deliberately data-oriented: registration can validate a
+//! release artifact without launching a browser. The order of a real launch
+//! (start the child stopped, check its image, record it, then let it run) lives
+//! in `browser_launch`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -153,10 +153,9 @@ pub enum RegistrationError {
 /// PAGE's own scripts reach unconstrained by this module, which is the layer a
 /// proxy would add.
 ///
-/// `src/network/` holds the policy half of that intended proxy -- address
-/// classification and admission accounting -- with no listener and no caller
-/// outside its own directory. It is a model of an egress gate rather than one
-/// that runs.
+/// `src/network/` holds the address classification that such a proxy would
+/// need. It has no listener, and today it only tells which documents came from
+/// a public address. It doesn't gate egress.
 ///
 /// The refusals stay rather than being deleted, and the reason is the failure
 /// mode of deleting them: whoever builds the proxy would have to REMEMBER to
@@ -469,192 +468,6 @@ pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
     output.into_bytes()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuarantineMechanism {
-    Suspended,
-    ProcessBound,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpawnObservation {
-    pub process_id: u64,
-    pub quarantine: Option<QuarantineMechanism>,
-    pub executable_sha256: String,
-    pub ordered_args: Vec<String>,
-    pub connector_endpoint_mode: String,
-    pub resolver_mode: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LaunchError {
-    QuarantineNotEstablished,
-    ProcessIdentityMismatch,
-    InspectionUnavailable,
-    ExecutableMismatch,
-    ArgumentsMismatch,
-    ConnectorModeMismatch,
-    ResolverModeMismatch,
-    ProofNotCurrent,
-    MissingCommitment,
-    ChildAlreadyReleased,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectorAdmissionProof {
-    process_id: u64,
-    custody_digest: String,
-    generation: u64,
-    nonce: u64,
-}
-
-impl ConnectorAdmissionProof {
-    pub fn process_id(&self) -> u64 {
-        self.process_id
-    }
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-    pub fn custody_digest(&self) -> &str {
-        &self.custody_digest
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchStage {
-    Closed,
-    Accepted,
-    Released,
-    Terminated,
-}
-
-/// A process-bound, restart-aware custody gate.  A proof from one generation
-/// cannot authorize a replacement process in a later generation.
-#[derive(Debug, Clone)]
-pub struct LaunchQuarantine {
-    artifact_digest: String,
-    generation: u64,
-    stage: LaunchStage,
-    process_id: Option<u64>,
-    commitment_sequence: Option<u64>,
-    next_nonce: u64,
-}
-
-impl LaunchQuarantine {
-    pub fn new(artifact: &CustodyArtifact) -> Self {
-        Self {
-            artifact_digest: artifact.digest(),
-            generation: 1,
-            stage: LaunchStage::Closed,
-            process_id: None,
-            commitment_sequence: None,
-            next_nonce: 1,
-        }
-    }
-
-    pub fn stage(&self) -> LaunchStage {
-        self.stage
-    }
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// Record the matching durable dispatch commitment.  A zero sequence is
-    /// rejected because it cannot identify a journal commitment.
-    pub fn commit_for_launch(&mut self, sequence: u64) -> Result<(), LaunchError> {
-        if sequence == 0 || self.stage != LaunchStage::Closed || self.commitment_sequence.is_some()
-        {
-            return Err(LaunchError::MissingCommitment);
-        }
-        self.commitment_sequence = Some(sequence);
-        Ok(())
-    }
-
-    pub fn verify_and_admit(
-        &mut self,
-        artifact: &CustodyArtifact,
-        expected_process_id: u64,
-        observation: &SpawnObservation,
-    ) -> Result<ConnectorAdmissionProof, LaunchError> {
-        if self.stage != LaunchStage::Closed {
-            return Err(LaunchError::ChildAlreadyReleased);
-        }
-        if self.commitment_sequence.is_none() {
-            return Err(LaunchError::MissingCommitment);
-        }
-        if artifact.digest() != self.artifact_digest {
-            return Err(LaunchError::ExecutableMismatch);
-        }
-        let mechanism = observation
-            .quarantine
-            .ok_or(LaunchError::QuarantineNotEstablished)?;
-        if !matches!(
-            mechanism,
-            QuarantineMechanism::Suspended | QuarantineMechanism::ProcessBound
-        ) {
-            return Err(LaunchError::QuarantineNotEstablished);
-        }
-        if observation.process_id != expected_process_id {
-            return Err(LaunchError::ProcessIdentityMismatch);
-        }
-        let registration = RegistrationObservation {
-            executable_sha256: observation.executable_sha256.clone(),
-            ordered_args: observation.ordered_args.clone(),
-            connector_endpoint_mode: observation.connector_endpoint_mode.clone(),
-            resolver_mode: observation.resolver_mode.clone(),
-        };
-        verify_registration(artifact, &registration).map_err(|error| match error {
-            RegistrationError::ExecutableMismatch => LaunchError::ExecutableMismatch,
-            RegistrationError::ArgumentsMismatch => LaunchError::ArgumentsMismatch,
-            RegistrationError::ConnectorModeMismatch => LaunchError::ConnectorModeMismatch,
-            RegistrationError::ResolverModeMismatch => LaunchError::ResolverModeMismatch,
-            RegistrationError::ProfilePathMismatch => LaunchError::InspectionUnavailable,
-            RegistrationError::Artifact(_) => LaunchError::InspectionUnavailable,
-        })?;
-        self.process_id = Some(observation.process_id);
-        self.stage = LaunchStage::Accepted;
-        let proof = ConnectorAdmissionProof {
-            process_id: observation.process_id,
-            custody_digest: self.artifact_digest.clone(),
-            generation: self.generation,
-            nonce: self.next_nonce,
-        };
-        self.next_nonce = self.next_nonce.saturating_add(1);
-        Ok(proof)
-    }
-
-    pub fn release(&mut self, proof: &ConnectorAdmissionProof) -> Result<(), LaunchError> {
-        if self.stage != LaunchStage::Accepted || !self.proof_matches(proof) {
-            return Err(LaunchError::ProofNotCurrent);
-        }
-        self.stage = LaunchStage::Released;
-        Ok(())
-    }
-
-    pub fn proof_is_current(&self, proof: &ConnectorAdmissionProof, process_id: u64) -> bool {
-        self.stage == LaunchStage::Released
-            && proof.process_id == process_id
-            && self.proof_matches(proof)
-    }
-
-    pub fn terminate(&mut self) {
-        self.stage = LaunchStage::Terminated;
-        self.process_id = None;
-    }
-
-    pub fn restart(&mut self) {
-        self.generation = self.generation.saturating_add(1);
-        self.stage = LaunchStage::Closed;
-        self.process_id = None;
-        self.commitment_sequence = None;
-    }
-
-    fn proof_matches(&self, proof: &ConnectorAdmissionProof) -> bool {
-        Some(proof.process_id) == self.process_id
-            && proof.custody_digest == self.artifact_digest
-            && proof.generation == self.generation
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,7 +524,7 @@ mod tests {
 
 #[cfg(test)]
 mod proxy_pairing_tests {
-    /// A tripwire for the day someone configures a proxy or wires the connector.
+    /// A tripwire for the day someone configures or builds a proxy.
     ///
     /// The refusals in `forbidden_argument` reject arguments that would DISABLE a
     /// proxy, and this module configures none, so today they forbid turning off
@@ -746,24 +559,31 @@ mod proxy_pairing_tests {
              forbidden_argument have become load-bearing. Verify the pairing -- \
              every argument that could disable or bypass the proxy must be \
              refused, and the address policy in src/network/ must be the thing \
-             deciding admission rather than a model beside it. See the comment \
-             on forbidden_argument."
+             deciding admission. See the comment on forbidden_argument."
         );
 
-        // The companion half. A proxy could equally arrive by wiring the
-        // connector to a listener rather than by adding a launch argument, and
-        // that path would leave the assertion above green.
-        let module = include_str!("network/mod.rs");
-        let connector = include_str!("network/connector.rs");
-        let has_listener = [module, connector]
+        // The companion half. A proxy could equally arrive as a listener in
+        // src/network/ rather than as a launch argument, and that path would
+        // leave the assertion above green. The directory is read rather than a
+        // list of files, because the listener would come in a file of its own.
+        let network = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/network");
+        let sources: Vec<String> = std::fs::read_dir(network)
+            .expect("list src/network")
+            .map(|entry| {
+                std::fs::read_to_string(entry.expect("an entry of src/network").path())
+                    .expect("read a source of src/network")
+            })
+            .collect();
+        assert!(!sources.is_empty(), "src/network has no sources to check");
+        let has_listener = sources
             .iter()
             .any(|source| source.contains("TcpListener") || source.contains("UnixListener"));
         assert!(
             !has_listener,
-            "src/network/ now binds a listener: the connector is becoming a real \
-             egress gate rather than a policy model. The launch vector must point \
-             the browser at it, or a browser that reaches the network directly \
-             will run beside a gate that believes it is enforcing."
+            "src/network/ now binds a listener: a real egress gate is being built. \
+             The launch vector must point the browser at it, or a browser that \
+             reaches the network directly will run beside a gate that believes it \
+             is enforcing."
         );
     }
 }

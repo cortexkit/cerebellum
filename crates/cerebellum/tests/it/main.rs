@@ -3,7 +3,6 @@ mod app_commands_review;
 mod b1_s2_connector_evidence;
 mod b1_s2_custody;
 mod b1_s3_browser;
-mod b1_s4_network;
 mod b1_s5_coordinate;
 mod b1_s6_authorization;
 mod b2a_s10_admin;

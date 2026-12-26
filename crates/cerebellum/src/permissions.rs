@@ -34,15 +34,15 @@ const CATCHING_UP: (&str, &str) = (
     "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
 );
 
+/// What `permissions.revoke` answers.
+///
+/// Earlier versions could also answer `kept_regranted`. The word stays reserved for
+/// that meaning, because readers of the reply may still know it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RevokeOutcome {
     NotFound,
     Revoked,
-    // Kept in the wire vocabulary for compatibility. Wall stamps do not
-    // prove a regrant happened after a revoke, so we no longer emit it.
-    #[allow(dead_code)]
-    KeptRegranted,
     /// A "Don't allow" rule was kept because the revoke carried no device
     /// check. The person can remove it again from Permissions.
     CheckRequired,

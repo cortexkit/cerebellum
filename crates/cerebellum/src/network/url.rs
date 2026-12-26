@@ -1,14 +1,7 @@
-//! Pure URL parsing and transition-target reuse for the browser connector.
-//!
-//! URL parsing is intentionally independent of a browser, resolver, or connector.
-//! A transition target is parsed once and the resulting immutable object is shared
-//! by retries. This keeps a retry from observing a different interpretation of the
-//! same caller-supplied URL.
+//! Pure URL parsing, independent of a browser or a resolver.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 
 const MAX_URL_BYTES: usize = 4096;
 const MAX_SCHEME_BYTES: usize = 64;
@@ -90,7 +83,7 @@ impl CanonicalUrl {
         self.scheme == "http" || self.scheme == "https"
     }
 
-    /// Return the RFC 6454 origin used by transition authorization.
+    /// Return the RFC 6454 origin.
     pub fn origin(&self) -> String {
         let authority = self.host.clone();
         let default_port = match self.scheme.as_str() {
@@ -101,18 +94,6 @@ impl CanonicalUrl {
         match self.port.filter(|port| Some(*port) != default_port) {
             Some(port) => format!("{}://{}:{port}", self.scheme, authority),
             None => format!("{}://{authority}", self.scheme),
-        }
-    }
-
-    /// Return the host as a binary address when it is a canonical IP literal.
-    pub fn literal_address(&self) -> Option<std::net::IpAddr> {
-        if self.host.starts_with('[') {
-            self.host[1..self.host.len() - 1]
-                .parse::<Ipv6Addr>()
-                .ok()
-                .map(std::net::IpAddr::V6)
-        } else {
-            self.host.parse::<Ipv4Addr>().ok().map(std::net::IpAddr::V4)
         }
     }
 }
@@ -322,89 +303,15 @@ fn validate_component(component: &str) -> Result<(), UrlParseError> {
     Ok(())
 }
 
-/// Cache of parsed transition targets. Both successful and failed parses are
-/// cached, so a retry cannot trigger a second parse or a second interpretation.
-#[derive(Debug, Default)]
-pub struct TransitionTargetCache {
-    parsed: BTreeMap<String, Result<Arc<CanonicalUrl>, UrlParseError>>,
-    parse_count: usize,
-}
-
-impl TransitionTargetCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn parse_once(&mut self, raw: &str) -> Result<Arc<CanonicalUrl>, UrlParseError> {
-        if let Some(parsed) = self.parsed.get(raw) {
-            return parsed.clone();
-        }
-        self.parse_count += 1;
-        let parsed = parse_canonical_url(raw).map(Arc::new);
-        self.parsed.insert(raw.to_string(), parsed.clone());
-        parsed
-    }
-
-    pub fn parsed_target(&mut self, raw: &str) -> Result<TransitionTarget, UrlParseError> {
-        self.parse_once(raw).map(TransitionTarget::new)
-    }
-
-    pub fn parse_count(&self) -> usize {
-        self.parse_count
-    }
-    pub fn len(&self) -> usize {
-        self.parsed.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.parsed.is_empty()
-    }
-}
-
-/// An immutable parsed target carried from an invocation to every retry.
-#[derive(Debug, Clone)]
-pub struct TransitionTarget {
-    url: Arc<CanonicalUrl>,
-    attempts: usize,
-}
-
-impl TransitionTarget {
-    fn new(url: Arc<CanonicalUrl>) -> Self {
-        Self { url, attempts: 0 }
-    }
-    pub fn url(&self) -> &CanonicalUrl {
-        &self.url
-    }
-    pub fn shared_url(&self) -> Arc<CanonicalUrl> {
-        Arc::clone(&self.url)
-    }
-    pub fn attempts(&self) -> usize {
-        self.attempts
-    }
-    pub fn retry(&self) -> Self {
-        Self {
-            url: Arc::clone(&self.url),
-            attempts: self.attempts + 1,
-        }
-    }
-    pub fn same_parsed_object(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.url, &other.url)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn canonicalizes_once_and_reuses_the_object_for_retries() {
-        let mut cache = TransitionTargetCache::new();
-        let first = cache.parsed_target("HTTPS://Example.COM:443").unwrap();
-        let retry = first.retry();
-        let second = cache.parsed_target("HTTPS://Example.COM:443").unwrap();
-        assert_eq!(first.url().as_str(), "https://example.com/");
-        assert!(first.same_parsed_object(&retry));
-        assert!(first.same_parsed_object(&second));
-        assert_eq!(cache.parse_count(), 1);
+    fn case_and_the_default_port_are_canonicalized() {
+        let url = CanonicalUrl::parse("HTTPS://Example.COM:443").unwrap();
+        assert_eq!(url.as_str(), "https://example.com/");
+        assert_eq!(url.origin(), "https://example.com");
     }
 
     #[test]

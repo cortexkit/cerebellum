@@ -335,7 +335,7 @@ test("a failure that names no tab leaves the button of the other tabs alone", as
 
 test("a tab in a person-made Agent group moves into our group without adopting its neighbors", async () => {
   const chrome = fakeChrome();
-  chrome.groups.set(99, { id: 99, title: "Agent", windowId: 3 });
+  chrome.groups.set(99, { id: 99, title: "Fonso", windowId: 3 });
   for (const tab of chrome.tabData.values()) tab.groupId = 99;
   const worker = start(chrome);
   await turn();
@@ -378,7 +378,7 @@ test("a delayed group event cannot adopt an outside tab or a namesake group", as
   f.chrome.tabs.onUpdated.emit(1, { groupId: f.tabs.groups.latest().id });
   await turn();
   assert.equal(f.tabs.tabs.has(1), false);
-  f.chrome.groups.set(99, { id: 99, title: "Agent", windowId: 3 });
+  f.chrome.groups.set(99, { id: 99, title: "Fonso", windowId: 3 });
   f.chrome.tabData.get(1).groupId = 99;
   f.chrome.tabs.onUpdated.emit(1, { groupId: 99 });
   await turn();

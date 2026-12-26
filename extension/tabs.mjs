@@ -2,19 +2,13 @@ import { AgentGroups, recordedGroups } from "./agent-groups.mjs";
 import { bounded, Refusal } from "./errors.mjs";
 import { webOrigin } from "./navigation-guard.mjs";
 
-// The names are singular because versions that kept one group used them. The
-// record of several groups stays under the same names so that such a version,
-// if the person goes back to it, finds the record and deletes it instead of
-// leaving it for a later update to trust.
+// The record of all groups, although the names are singular.
 const STORAGE_KEY = "agentGroup";
 // chrome.storage.session is cleared when the extension is reloaded, updated
 // or disabled, so a copy of the group record also lives in storage.local.
 // It lets a reloaded extension recognise the Agent groups it made before.
 const LOCAL_KEY = "agentGroupRecord";
 const GROUP_TITLE = "Fonso";
-// The title revisions up to 38 gave their group. Such a group is still ours and
-// gets the present title when this version first finds it in the stored record.
-const FORMER_GROUP_TITLE = "Agent";
 const GROUP_COLOR = "blue";
 // Every tab handle minted during the current extension load, current or
 // retired. storage.session outlives a worker restart, so a restarted worker
@@ -166,7 +160,6 @@ export class AgentTabs {
       // storage.session lasts no longer than Chrome's ids, so the id still
       // names our group even if the person moved it while no worker ran.
       if (this.groups.follow(group, live.windowId)) changed = true;
-      await this.retitle(live);
       for (const tab of members) {
         // A worker restart keeps each recorded tab's handle, since an agent
         // may hold it. Only a tab without one, such as a tab dragged in while
@@ -211,15 +204,15 @@ export class AgentTabs {
     if (!record) return;
     const matches = [];
     for (const recorded of recordedGroups(record)) {
-      let members = [], live;
+      let members = [];
       try {
-        live = await this.chrome.tabGroups.get(recorded.id);
-        if (live.windowId === recorded.windowId && [GROUP_TITLE, FORMER_GROUP_TITLE].includes(live.title) && live.color === GROUP_COLOR) {
+        const live = await this.chrome.tabGroups.get(recorded.id);
+        if (live.windowId === recorded.windowId && live.title === GROUP_TITLE && live.color === GROUP_COLOR) {
           members = await this.chrome.tabs.query({ groupId: recorded.id, windowId: recorded.windowId });
         }
       } catch { members = []; }
       const known = new Set(recorded.members);
-      if (members.some(tab => known.has(tab.id))) matches.push({ recorded, members, live });
+      if (members.some(tab => known.has(tab.id))) matches.push({ recorded, members });
       else this.adoptionDecision("none", "reload", "record_mismatch", recorded);
     }
     if (this.browserStarted || !matches.length) {
@@ -227,10 +220,9 @@ export class AgentTabs {
       await this.chrome.storage.local.remove(LOCAL_KEY);
       return;
     }
-    for (const { recorded, members, live } of matches) {
+    for (const { recorded, members } of matches) {
       const group = this.groups.add(recorded);
       this.readopted.push(group);
-      await this.retitle(live);
       for (const tab of members) {
         // Minted under the new load's prefix, so no handle an agent held before
         // the reload names a tab again.
@@ -244,13 +236,6 @@ export class AgentTabs {
       this.adoptionDecision("none", "reload", "readopted_group", group);
     }
     await this.save();
-  }
-
-  // Gives a group an earlier version made the present title. Its id, and so its
-  // tabs' handover, don't depend on it: if Chrome refuses the change now, for
-  // example during a drag, the next start of the worker tries again.
-  async retitle({ id, title }) {
-    if (title === FORMER_GROUP_TITLE) await this.chrome.tabGroups.update(id, { title: GROUP_TITLE }).catch(() => {});
   }
 
   // Called on chrome.runtime.onStartup. After a browser start the stored

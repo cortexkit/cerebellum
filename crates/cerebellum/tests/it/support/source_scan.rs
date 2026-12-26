@@ -649,6 +649,33 @@ const SKIPPER_CASES: &[SkipperCase] = &[
         &[1, 2, 3, 4],
     ),
     (
+        "a cfg(all(test, target_os = ..)) fn whose signature spans lines, between shipped code",
+        &[
+            "fn shipped() {}",
+            "#[cfg(all(test, target_os = \"macos\"))]",
+            "fn helper(",
+            ") -> Token {",
+            "    mint()",
+            "}",
+            "fn also_shipped() {}",
+        ],
+        &[1, 7],
+        &[2, 3, 4, 5, 6],
+    ),
+    (
+        "a lone marked test fn, with its own test attribute below the marker",
+        &[
+            "#[cfg(test)]",
+            "#[test]",
+            "fn lone() {",
+            "    check();",
+            "}",
+            "fn shipped() {}",
+        ],
+        &[6],
+        &[1, 2, 3, 4, 5],
+    ),
+    (
         "test nested inside all(..)",
         &[
             "#[cfg(all(unix, all(test, feature = \"live\")))]",

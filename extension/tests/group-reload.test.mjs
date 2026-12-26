@@ -71,12 +71,12 @@ test("a tab taken back before a reload stays taken back", async () => {
   assert.deepEqual([...reloaded.tabs.tabs.keys()], [2]);
 });
 
-test("a group the person titled Agent is not adopted without a matching record", async () => {
-  for (const record of [undefined, { id: 9, windowId: 3, members: [2] }, { id: 9, windowId: 4, members: [1] }]) {
+test("a group the person titled Fonso is not adopted without a matching record", async () => {
+  for (const group of [undefined, { id: 9, windowId: 3, members: [2] }, { id: 9, windowId: 4, members: [1] }]) {
     const chrome = fakeChrome();
-    chrome.groups.set(9, { id: 9, windowId: 3, title: "Agent", color: "blue" });
+    chrome.groups.set(9, { id: 9, windowId: 3, title: "Fonso", color: "blue" });
     chrome.tabData.get(1).groupId = 9;
-    if (record) chrome.localStore.agentGroupRecord = record;
+    if (group) chrome.localStore.agentGroupRecord = { version: 2, groups: [group] };
     const reloaded = await reload(chrome);
     assert.equal(reloaded.tabs.groups.latest(), null);
     assert.deepEqual(await reloaded.status(), []);

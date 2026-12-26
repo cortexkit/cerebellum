@@ -78,6 +78,40 @@ check "files removed from the source are removed" test ! -e "$dest/removed-upstr
 check "no staging or retired copy is left behind" \
   test -z "$(find "$TMP_DIR/installed" -maxdepth 1 -name '.cerebellum-extension.*' -print)"
 
+# An mv that refuses to move the sources named by MV_REFUSES to the destination.
+mkdir -p "$TMP_DIR/bin"
+cat > "$TMP_DIR/bin/mv" <<'SH'
+#!/usr/bin/env bash
+if [[ "$2" == "$MV_DEST" && "$1" == $MV_REFUSES ]]; then
+  echo "mv: refused by the test" >&2
+  exit 1
+fi
+exec /bin/mv "$@"
+SH
+chmod 755 "$TMP_DIR/bin/mv"
+run_refusing() {
+  MV_REFUSES="$1" MV_DEST="$dest" PATH="$TMP_DIR/bin:$PATH" run "$dest"
+}
+leftovers() {
+  find "$TMP_DIR/installed" -maxdepth 1 -name '.cerebellum-extension.*' -print
+}
+
+echo 'previous' > "$dest/previous-only.mjs"
+expect "a failed update puts the previous copy back" 1 "the previous copy is unchanged" \
+  run_refusing '*/.cerebellum-extension.new.*'
+check "the previous copy is in place again" test "$(cat "$dest/previous-only.mjs")" = previous
+check "a failed update leaves nothing else behind" test -z "$(leftovers)"
+
+expect "a failed way back names where the previous copy is" 1 \
+  "The previous copy is kept at $TMP_DIR/installed/.cerebellum-extension.old." run_refusing '*'
+check "nothing is at the destination after a failed way back" test ! -e "$dest"
+kept="$(leftovers)"
+check "the previous copy survives a failed way back" grep -qx previous "$kept/previous/previous-only.mjs"
+if [[ -n "$kept" ]]; then
+  /bin/mv "$kept/previous" "$dest"
+  rmdir "$kept"
+fi
+
 unpacked="$TMP_DIR/unpacked-release"
 cp -R "$SOURCE" "$unpacked"
 printf '%s\n' 'fixture notices' > "$unpacked/THIRD-PARTY-NOTICES.md"
