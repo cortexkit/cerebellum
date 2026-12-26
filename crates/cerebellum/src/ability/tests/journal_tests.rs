@@ -185,56 +185,54 @@ async fn failed_reservation_never_calls_source_or_leaves_an_entry() {
 
 #[tokio::test]
 async fn failed_commit_settles_only_its_record_before_the_next_journaled_request() {
-    for point in ["establish_marker", "commit_rejection"] {
-        let (planes, source) = setup(Data::default(), Platform::MacOs);
-        let unrelated = planes
-            .browser
-            .with_ability_journal(|store| {
-                store
-                    .unwrap()
-                    .reserve_policy_event(&crate::browser::journal_identity(&flow().identity))
-            })
-            .await
-            .unwrap();
-        let before = active(&planes).await;
-        fault(&planes, point, 1).await;
-        assert_refusal(
-            &reserved(&planes, list(Token::Calendar, 100)).await,
-            "journal_unavailable",
-        );
-        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
-        assert!(entries(&planes).await.is_empty());
-        assert_eq!(active(&planes).await, before + 1);
-        fault(&planes, point, 0).await;
-        let export = planes.browser.journal_export_for_test().await;
-        exchange(&planes, &flow(), json!({"method":DESCRIBE})).await;
-        assert_eq!(active(&planes).await, before + 1);
-        assert_eq!(planes.browser.journal_export_for_test().await, export);
-        fault(&planes, "recover_policy_event", 1).await;
-        let calls = source.calls.load(Ordering::SeqCst);
-        assert_refusal(
-            &reserved(&planes, list(Token::Calendar, 100)).await,
-            "journal_unavailable",
-        );
-        assert_eq!(source.calls.load(Ordering::SeqCst), calls);
-        assert_eq!(active(&planes).await, before + 1);
-        let reply = reserved(&planes, list(Token::Calendar, 100)).await;
-        assert_eq!(body(&reply)["items"], json!([]));
-        assert_eq!(active(&planes).await, before);
-        assert_eq!(
-            entries(&planes).await.len(),
-            if point == "commit_rejection" { 2 } else { 1 }
-        );
-        planes
-            .browser
-            .with_ability_journal(|store| {
-                assert!(store.unwrap().recover_policy_event(unrelated.sequence()));
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert_eq!(active(&planes).await, 0);
-    }
+    let point = "commit_rejection";
+    let (planes, source) = setup(Data::default(), Platform::MacOs);
+    let unrelated = planes
+        .browser
+        .with_ability_journal(|store| {
+            store
+                .unwrap()
+                .reserve_policy_event(&crate::browser::journal_identity(&flow().identity))
+        })
+        .await
+        .unwrap();
+    let before = active(&planes).await;
+    fault(&planes, point, 1).await;
+    assert_refusal(
+        &reserved(&planes, list(Token::Calendar, 100)).await,
+        "journal_unavailable",
+    );
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    assert!(entries(&planes).await.is_empty());
+    assert_eq!(active(&planes).await, before + 1);
+    fault(&planes, point, 0).await;
+    let export = planes.browser.journal_export_for_test().await;
+    exchange(&planes, &flow(), json!({"method":DESCRIBE})).await;
+    assert_eq!(active(&planes).await, before + 1);
+    assert_eq!(planes.browser.journal_export_for_test().await, export);
+    fault(&planes, "recover_policy_event", 1).await;
+    let calls = source.calls.load(Ordering::SeqCst);
+    assert_refusal(
+        &reserved(&planes, list(Token::Calendar, 100)).await,
+        "journal_unavailable",
+    );
+    assert_eq!(source.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(active(&planes).await, before + 1);
+    let reply = reserved(&planes, list(Token::Calendar, 100)).await;
+    assert_eq!(body(&reply)["items"], json!([]));
+    assert_eq!(active(&planes).await, before);
+    // Only the second read: nothing was stored for the first, whose reply was
+    // refused.
+    assert_eq!(entries(&planes).await.len(), 1);
+    planes
+        .browser
+        .with_ability_journal(|store| {
+            assert!(store.unwrap().recover_policy_event(unrelated.sequence()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(active(&planes).await, 0);
 }
 
 #[tokio::test]
@@ -507,4 +505,86 @@ async fn unsupported_os_refuses_before_the_busy_unit_and_status_omits_its_tokens
         assert!(seen.contains(&vec![Token::Messages, Token::Mail]));
     }
     assert!(entries(&planes).await.is_empty());
+}
+
+/// Counted at the storage both share: a read keeps its reservation from before
+/// the source is opened, an event of "Your Chrome" is over when it's written.
+#[tokio::test]
+async fn an_ability_read_is_two_saves_and_an_event_of_the_persons_chrome_one() {
+    let (planes, source) = setup(Data::default(), Platform::MacOs);
+    let saves = planes
+        .browser
+        .observe_journal_saves_for_test(Default::default())
+        .await;
+    saves.count.store(0, Ordering::SeqCst);
+    let reply = reserved(&planes, list(Token::Calendar, 100)).await;
+    assert_eq!(body(&reply)["items"], json!([]));
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(saves.count.swap(0, Ordering::SeqCst), 2, "an ability read");
+
+    planes
+        .browser
+        .journal_user_browser(
+            &flow().identity,
+            "read_page",
+            Some("https://example.com"),
+            "read_committed",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saves.count.load(Ordering::SeqCst), 1, "an event");
+    let rows = entries(&planes).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["sequence"], 2);
+    assert_eq!(rows[1]["detail"]["outcome"], "read_committed");
+}
+
+/// On a runtime with one worker, an unrelated timer goes on while a slow disk
+/// saves the steps of an ability read and an event of "Your Chrome".
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_slow_journal_does_not_hold_up_the_runtime_during_a_read_or_an_event() {
+    let (planes, _) = setup(Data::default(), Platform::MacOs);
+    let planes = Arc::new(planes);
+    planes
+        .browser
+        .observe_journal_saves_for_test(std::time::Duration::from_millis(300))
+        .await;
+    let beats = Arc::new(AtomicUsize::new(0));
+    let heartbeat = tokio::spawn({
+        let beats = beats.clone();
+        async move {
+            loop {
+                beats.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Spawned, so that each runs on the worker like a request does.
+    let before = beats.load(Ordering::SeqCst);
+    let reader = planes.clone();
+    tokio::spawn(async move { reserved(&reader, list(Token::Calendar, 100)).await })
+        .await
+        .unwrap();
+    let read = beats.load(Ordering::SeqCst) - before;
+
+    let before = beats.load(Ordering::SeqCst);
+    let writer = planes.clone();
+    tokio::spawn(async move {
+        writer
+            .browser
+            .journal_user_browser(&flow().identity, "tabs", None, "read_committed", None, None)
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let event = beats.load(Ordering::SeqCst) - before;
+    heartbeat.abort();
+
+    assert!(read >= 10, "the timer ran {read} times during a read");
+    assert!(event >= 10, "the timer ran {event} times during an event");
 }

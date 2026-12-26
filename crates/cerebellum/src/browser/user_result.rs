@@ -12,6 +12,24 @@ impl BrowserPlane {
             .faults
             .arm("commit_policy_event", 1);
     }
+
+    /// Replace the isolated journal by an empty one whose saves the test
+    /// counts, slows down or fails. Each save takes `delay`.
+    pub(crate) async fn observe_journal_saves_for_test(
+        &self,
+        delay: std::time::Duration,
+    ) -> journal::store::ObservedSaves {
+        let BrowserJournalMode::InMemory(config) = self.journal_mode else {
+            panic!("only an isolated journal can be replaced");
+        };
+        let saves = journal::store::ObservedSaves {
+            delay,
+            ..Default::default()
+        };
+        let store = JournalStore::observed_in_memory_for_test(config, saves.clone()).unwrap();
+        self.journal.lock().await.store = Some(store);
+        saves
+    }
 }
 
 /// Replies from the extension describe a tab in the person's Chrome, not a

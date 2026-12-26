@@ -16,26 +16,41 @@ use serde::{Deserialize, Serialize};
 use super::{DurableState, StorageError};
 use crate::format_floor::{DurableFormat, FormatFloor};
 
+/// The newest form this build reads: the whole state on the first line and one
+/// line for each step after it (see [`super::appended`]). Nothing writes it
+/// yet. Reading it first lets a computer go back to this build from the one
+/// that writes it.
+const JOURNAL_SCHEMA_VERSION: u64 = 5;
 /// Version 4 adds position-based computer ordering to record identities.
 /// Writes without that metadata remain at version 3, keeping rollback to an
 /// origin-aware build possible until the first positioned record is written.
-const JOURNAL_SCHEMA_VERSION: u64 = 4;
+const POSITIONED_JOURNAL_SCHEMA_VERSION: u64 = 4;
 const ORIGIN_JOURNAL_SCHEMA_VERSION: u64 = 3;
 
 /// The journal file format, shared by every audit journal this module keeps
 /// (browser, computer and launch): they are written and read by this one
-/// storage, so they rise and fall together.
+/// storage, so they rise and fall together. Its version is the newest one read
+/// here; a save raises the floor only to the version it writes.
 pub const AUDIT_JOURNAL_FORMAT: DurableFormat =
     DurableFormat::new("audit-journal", JOURNAL_SCHEMA_VERSION);
 const LEGACY_JOURNAL_SCHEMA_VERSION: u64 = 1;
 const PREVIOUS_JOURNAL_SCHEMA_VERSION: u64 = 2;
 static TEMPORARY_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredJournal {
-    schema_version: u64,
+    #[serde(rename = "schema_version")]
+    _schema_version: u64,
     state: DurableState,
+}
+
+/// [`StoredJournal`] as a save writes it, over the lifecycle's own state: a
+/// full journal is too large to copy for every step.
+#[derive(Debug, Serialize)]
+struct JournalToStore<'a> {
+    schema_version: u64,
+    state: &'a DurableState,
 }
 
 /// Storage contract used by the lifecycle binding.
@@ -219,14 +234,33 @@ impl FilesystemJournalStorage {
             path: path.to_owned(),
             source,
         };
-        let mut value: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|source| corrupt(source.to_string()))?;
+        // The appended form is JSON line by line. Every form before it is one
+        // JSON value over the whole file, on one line or on many.
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(bytes.len());
+        let (mut value, rest) = match serde_json::from_slice::<serde_json::Value>(&bytes[..end]) {
+            Ok(value) => (value, &bytes[end..]),
+            Err(_) => {
+                let value =
+                    serde_json::from_slice(bytes).map_err(|source| corrupt(source.to_string()))?;
+                (value, &bytes[bytes.len()..])
+            }
+        };
         let version = value
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| {
                 corrupt("schema_version is missing or is not an unsigned integer".into())
             })?;
+        if version == JOURNAL_SCHEMA_VERSION {
+            let stored = serde_json::from_value::<StoredJournal>(value)
+                .map_err(|source| corrupt(source.to_string()))?;
+            let steps = rest.strip_prefix(b"\n").unwrap_or(rest);
+            let state = super::appended::replay(stored.state, steps).map_err(corrupt)?;
+            return Ok((state, false));
+        }
         let migrated = version == LEGACY_JOURNAL_SCHEMA_VERSION;
         if migrated {
             migrate_v1_byte_arrays(&mut value).map_err(corrupt)?;
@@ -234,7 +268,7 @@ impl FilesystemJournalStorage {
         } else if ![
             PREVIOUS_JOURNAL_SCHEMA_VERSION,
             ORIGIN_JOURNAL_SCHEMA_VERSION,
-            JOURNAL_SCHEMA_VERSION,
+            POSITIONED_JOURNAL_SCHEMA_VERSION,
         ]
         .contains(&version)
         {
@@ -243,6 +277,9 @@ impl FilesystemJournalStorage {
                 found: version,
                 supported: JOURNAL_SCHEMA_VERSION,
             });
+        }
+        if !rest.trim_ascii().is_empty() {
+            return Err(corrupt("data follows the end of the journal".into()));
         }
         let mut state = serde_json::from_value::<StoredJournal>(value)
             .map(|stored| stored.state)
@@ -431,7 +468,7 @@ impl JournalStorage for FilesystemJournalStorage {
             .chain(state.entries.values().map(|record| &record.identity))
             .any(|identity| !super::ComputerOrderRecord::is_legacy(&identity.computer_order));
         let schema_version = if positioned {
-            JOURNAL_SCHEMA_VERSION
+            POSITIONED_JOURNAL_SCHEMA_VERSION
         } else {
             ORIGIN_JOURNAL_SCHEMA_VERSION
         };
@@ -444,15 +481,14 @@ impl JournalStorage for FilesystemJournalStorage {
                 schema_version,
             ))
             .map_err(StorageError::FormatFloor)?;
-        let stored = StoredJournal {
+        let stored = JournalToStore {
             schema_version,
-            state: state.clone(),
+            state,
         };
-        let bytes =
-            serde_json::to_vec_pretty(&stored).map_err(|source| StorageError::Serialization {
-                path: self.path.clone(),
-                source: source.to_string(),
-            })?;
+        let bytes = serde_json::to_vec(&stored).map_err(|source| StorageError::Serialization {
+            path: self.path.clone(),
+            source: source.to_string(),
+        })?;
         let directory = self.directory();
         let temporary = unique_sibling_path(&self.path, "tmp");
         let mut file = private_fs::create_new_file(&temporary).map_err(|source| {
@@ -1069,14 +1105,14 @@ mod tests {
     fn unrecognized_schema_version_is_typed_and_never_starts_fresh() {
         let directory = TemporaryDirectory::new("unknown-version");
         let path = directory.join("journal.json");
-        fs::write(&path, br#"{"schema_version":5,"state":{}}"#).expect("write future journal");
+        fs::write(&path, br#"{"schema_version":6,"state":{}}"#).expect("write future journal");
 
         assert_eq!(
             FilesystemJournalStorage::new(&path).load(),
             Err(StorageError::UnknownSchemaVersion {
                 path,
-                found: 5,
-                supported: 4,
+                found: 6,
+                supported: 5,
             })
         );
     }
@@ -1180,25 +1216,6 @@ mod tests {
                 .expect("load committed state"),
             state(11)
         );
-    }
-
-    #[test]
-    fn fault_injection_schedule_does_not_survive_restart() {
-        let directory = TemporaryDirectory::new("faults");
-        let path = directory.join("journal.json");
-        let mut with_fault = state(9);
-        with_fault.faults.insert("commit_dispatch".to_string(), 1);
-        FilesystemJournalStorage::new(&path)
-            .save(&with_fault)
-            .expect("save state with process-local fault");
-
-        let reopened = FilesystemJournalStorage::new(&path)
-            .load()
-            .expect("reload without process-local fault");
-
-        assert!(reopened.faults.is_empty());
-        with_fault.faults.clear();
-        assert_eq!(reopened, with_fault);
     }
 
     #[test]

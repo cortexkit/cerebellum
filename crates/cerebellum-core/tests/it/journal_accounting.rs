@@ -268,14 +268,6 @@ fn terminal_accounting_matches_serialized_record_not_payload() {
     let transition_bytes = compact_transition_bytes(&path);
     assert_eq!(journal.active_reserved_bytes(), 0);
     assert_eq!(journal.retained_bytes(), entry_bytes + transition_bytes);
-    // Purge removes the entry, not its separately retained transitions.
-    assert_eq!(journal.purge().purged_bytes, entry_bytes);
-    let purged: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).expect("read purged journal file"))
-            .expect("parse purged journal file");
-    assert!(purged["state"]["entries"].as_object().unwrap().is_empty());
-    assert_eq!(compact_transition_bytes(&path), transition_bytes);
-    assert_eq!(journal.retained_bytes(), transition_bytes);
 }
 
 /// Finalize one small record, then hold a large reservation. Returns the bytes

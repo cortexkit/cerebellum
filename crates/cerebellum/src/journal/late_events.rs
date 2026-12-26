@@ -170,18 +170,33 @@ impl LateEventQueue {
         }
     }
 
+    /// Commit each event whose commit failed, under the number it reserved.
+    /// Only the queue still has the event, so this comes before the journal's
+    /// own recovery, which would cancel the reservation without a record.
     pub fn recover_obligations(&mut self, store: &mut JournalStore) {
-        for outcome in store.recover_all() {
-            let Some((&local, _)) = self
-                .actual_sequences
-                .iter()
-                .find(|(_, actual)| **actual == outcome.sequence)
+        let mut all_committed = true;
+        let reserved: Vec<(u64, u64)> = self
+            .actual_sequences
+            .iter()
+            .map(|(local, actual)| (*local, *actual))
+            .collect();
+        for (local, actual) in reserved {
+            let (Some(&token), Some(payload)) =
+                (self.tokens.get(&local), self.payloads.get(&local))
             else {
                 continue;
             };
-            let Some(&token) = self.tokens.get(&local) else {
+            if self.core.is_committed(token) {
                 continue;
-            };
+            }
+            let entry = build_policy_event_entry(actual, payload);
+            if store
+                .retry_policy_event(actual, entry.export_line().into_bytes())
+                .is_err()
+            {
+                all_committed = false;
+                continue;
+            }
             if !self.core.recover_late_event(token) {
                 continue;
             }
@@ -194,6 +209,9 @@ impl LateEventQueue {
                 self.payloads.remove(&local);
                 self.tokens.remove(&local);
             }
+        }
+        if all_committed {
+            store.recover_all();
         }
     }
 

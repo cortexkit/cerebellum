@@ -17,7 +17,7 @@
 //! recovery. The concrete storage substrate is a release-time dependency; this
 //! implementation models durability with an in-memory store whose every
 //! mutating step is an explicit, atomic "commit". Fault injection lets tests
-//! fail a specific durable-write step so the marker, recovery, and cancellation
+//! fail a specific durable-write step so the recovery and cancellation
 //! contracts can be exercised without a real disk. Crash/restart is modeled by
 //! dropping invocation-only state (handles and tokens) and re-running recovery
 //! against the surviving durable records.
@@ -667,19 +667,104 @@ pub(crate) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
 mod tests {
     use super::*;
 
-    /// A journal transition waiting on a slow disk does not stop an unrelated
-    /// task on the runtime's only worker.
+    use super::reservation::{
+        CompletedResult, DispatchCommitmentToken, DispatchMaterial, FinalContextAssociation,
+        RejectionMaterial, ReservationHandle,
+    };
+    use super::store::{JournalStore, ObservedSaves};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn observed(retention: u64, saves: &ObservedSaves) -> JournalStore {
+        JournalStore::observed_in_memory_for_test(
+            JournalConfig {
+                journal_retention_bytes: retention,
+                journal_max_entry_bytes: 10_000,
+            },
+            saves.clone(),
+        )
+        .unwrap()
+    }
+
+    fn reserve(store: &mut JournalStore) -> ReservationHandle {
+        let identity = JournalIdentity {
+            witness: cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+            ..identity()
+        };
+        store.reserve(identity, Capability::Navigate).unwrap()
+    }
+
+    fn dispatch(store: &mut JournalStore) -> DispatchCommitmentToken {
+        let handle = reserve(store);
+        store
+            .commit_dispatched(
+                handle,
+                &DispatchMaterial {
+                    intent_redacted: None,
+                    requested_severity: None,
+                    effective_severity: None,
+                    grant_decision: GrantDecision::not_reached(),
+                    action: None,
+                    locator: None,
+                    snapshot_ids: Vec::new(),
+                    governing_observation: GoverningObservation::observation_not_required(),
+                },
+            )
+            .unwrap()
+    }
+
+    fn finish(
+        store: &mut JournalStore,
+        token: DispatchCommitmentToken,
+    ) -> Result<reservation::Committed, JournalError> {
+        store.finalize_dispatched(
+            token,
+            &FinalContextAssociation {
+                profile_uuid: None,
+                profile_name: None,
+            },
+            &CompletedResult {
+                outcome: Outcome::Success,
+                detail: serde_json::Value::Null,
+            },
+        )
+    }
+
+    fn reject(
+        store: &mut JournalStore,
+        handle: ReservationHandle,
+    ) -> Result<reservation::Committed, JournalError> {
+        store.finalize_rejected(
+            handle,
+            &RejectionMaterial {
+                intent_redacted: None,
+                requested_severity: None,
+                effective_severity: None,
+                grant_decision: GrantDecision::not_reached(),
+                governing_observation: GoverningObservation::observation_not_required(),
+                action: None,
+                locator: None,
+                snapshot_ids: Vec::new(),
+                outcome: Outcome::Denied,
+                detail: serde_json::Value::Null,
+            },
+        )
+    }
+
+    fn event(store: &mut JournalStore) {
+        store
+            .commit_user_browser(identity(), "read_page", None, "read_committed", None, None)
+            .unwrap();
+    }
+
+    /// Any step of the journal that waits on a slow disk leaves the runtime's
+    /// only worker to an unrelated task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_slow_journal_write_does_not_stall_the_runtime_worker() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let mut store = store::JournalStore::slow_in_memory_for_test(
-            JournalConfig {
-                journal_retention_bytes: 1_000_000,
-                journal_max_entry_bytes: 100_000,
-            },
-            std::time::Duration::from_millis(500),
-        )
-        .unwrap();
+        let saves = ObservedSaves {
+            delay: std::time::Duration::from_millis(300),
+            ..Default::default()
+        };
+        let mut store = observed(1_000_000, &saves);
         let beats = std::sync::Arc::new(AtomicUsize::new(0));
         let heartbeat = tokio::spawn({
             let beats = beats.clone();
@@ -691,18 +776,111 @@ mod tests {
             }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let before = beats.load(Ordering::SeqCst);
-        // On the worker, like a request handler; the test body itself is
-        // polled on a separate thread.
-        tokio::spawn(async move { store.reserve(identity(), Capability::Navigate).unwrap() })
+        let steps: [(&str, fn(&mut JournalStore)); 3] = [
+            ("an action", |store| {
+                let token = dispatch(store);
+                finish(store, token).unwrap();
+            }),
+            ("an event", event),
+            ("a recovery", |store| {
+                let handle = store.reserve_policy_event(&identity()).unwrap();
+                assert!(store.recover_policy_event(handle.sequence()));
+            }),
+        ];
+        for (name, step) in steps {
+            let before = beats.load(Ordering::SeqCst);
+            // On the worker, like a request handler; the test body itself is
+            // polled on a separate thread.
+            store = tokio::spawn(async move {
+                let mut store = store;
+                step(&mut store);
+                store
+            })
             .await
             .unwrap();
-        let during = beats.load(Ordering::SeqCst) - before;
+            let during = beats.load(Ordering::SeqCst) - before;
+            assert!(
+                during >= 10,
+                "the heartbeat ran {during} times during {name}"
+            );
+        }
         heartbeat.abort();
-        assert!(
-            during >= 10,
-            "the heartbeat ran {during} times during a 500ms write"
-        );
+    }
+
+    #[test]
+    fn an_action_is_three_saves_a_rejection_two_and_an_event_one() {
+        let saves = ObservedSaves::default();
+        let mut store = observed(1_000_000, &saves);
+        saves.count.store(0, Ordering::SeqCst);
+
+        let token = dispatch(&mut store);
+        finish(&mut store, token).unwrap();
+        assert_eq!(saves.count.swap(0, Ordering::SeqCst), 3, "an action");
+
+        let handle = reserve(&mut store);
+        reject(&mut store, handle).unwrap();
+        assert_eq!(saves.count.swap(0, Ordering::SeqCst), 2, "a rejection");
+
+        event(&mut store);
+        assert_eq!(saves.count.swap(0, Ordering::SeqCst), 1, "an event");
+
+        store
+            .commit_handoff(
+                identity(),
+                "https://login.example".into(),
+                HandoffJournalOutcome::Opened,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saves.count.load(Ordering::SeqCst), 1, "a handoff");
+        let sequences: Vec<u64> = store
+            .export()
+            .lines()
+            .map(|line| serde_json::from_str::<JournalEntry>(line).unwrap().sequence)
+            .collect();
+        assert_eq!(sequences, [1, 2, 3, 4]);
+    }
+
+    /// However an action ends, nothing of it stays in memory once that is
+    /// saved. When it could not be saved its row stays, and ends it later.
+    #[test]
+    fn an_action_leaves_memory_only_when_its_end_is_saved() {
+        let saves = ObservedSaves::default();
+        let mut store = observed(100_000, &saves);
+        for index in 0..1_000 {
+            match index % 4 {
+                0 => {
+                    let handle = reserve(&mut store);
+                    reject(&mut store, handle).unwrap();
+                }
+                1 => {
+                    let token = dispatch(&mut store);
+                    finish(&mut store, token).unwrap();
+                }
+                2 => {
+                    let handle = reserve(&mut store);
+                    store.recover_one(handle.sequence()).unwrap();
+                }
+                _ => {
+                    dispatch(&mut store);
+                    assert_eq!(store.recover_all().len(), 1);
+                }
+            }
+        }
+        assert!(store.metadata.is_empty() && store.provisional.is_empty());
+
+        let token = dispatch(&mut store);
+        let handle = reserve(&mut store);
+        saves.fail.store(true, Ordering::SeqCst);
+        finish(&mut store, token).unwrap_err();
+        reject(&mut store, handle).unwrap_err();
+        assert_eq!(store.metadata.len(), 2);
+        assert_eq!(store.provisional.len(), 1);
+
+        saves.fail.store(false, Ordering::SeqCst);
+        finish(&mut store, token).unwrap();
+        reject(&mut store, handle).unwrap();
+        assert!(store.metadata.is_empty() && store.provisional.is_empty());
     }
 
     fn identity() -> JournalIdentity {

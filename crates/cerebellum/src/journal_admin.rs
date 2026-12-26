@@ -1,6 +1,6 @@
 //! The journal administration surface (Spec B2A, slice S10).
 //!
-//! `cerebellum.journal.*` consists of `export`, `purge`, `retention.get`,
+//! `cerebellum.journal.*` consists of `export`, `retention.get`,
 //! `retention.set`, and `status` on the [`ManagementSurface`]. The family is
 //! never exposed as `browser.*` and is unavailable until BOTH family-level
 //! registration bindings are compatible: the concrete operation-schema binding
@@ -11,13 +11,13 @@
 //! bound predicate; every `mcp:*` principal, every first-party principal that
 //! does not satisfy the predicate, and every forged caller-supplied role or
 //! authorization field is denied before operation-specific parsing, export
-//! snapshot creation, purge, retention mutation, or status disclosure.
+//! snapshot creation, retention mutation, or status disclosure.
 //!
 //! Missing serialization-fit inputs affect ONLY `retention.set`, and only after
-//! the family gates pass: the other four operations remain available under
+//! the family gates pass: the other three operations remain available under
 //! compatible bindings.
 
-use crate::journal::store::{JournalStatus, JournalStore, PurgeReport};
+use crate::journal::store::{JournalStatus, JournalStore};
 use crate::journal::{JournalConfig, JournalError, EXPORT_FORMAT_VERSION};
 
 /// The expected operation-schema binding identifier for `cerebellum.journal.*`.
@@ -114,8 +114,8 @@ impl AdminPrincipal {
 ///
 /// These are the B2B profile-fact maxima and other computed serialization-fit
 /// inputs required to validate a proposed retention maximum. Their absence
-/// makes ONLY `retention.set` unavailable; `export`, `purge`, `retention.get`,
-/// and `status` do not consume them.
+/// makes ONLY `retention.set` unavailable; `export`, `retention.get`, and
+/// `status` do not consume them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SerializationFit {
     /// The maximum request-entry size over every enabled capability
@@ -130,7 +130,7 @@ pub struct SerializationFit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminError {
     /// The family is not registered: one or both registration bindings are
-    /// missing or incompatible. The entire five-operation family is unavailable.
+    /// missing or incompatible. The entire four-operation family is unavailable.
     FamilyUnavailable,
     /// Authorization was denied before operation-specific parsing or data
     /// disclosure.
@@ -215,17 +215,6 @@ impl ManagementSurface {
         })
     }
 
-    /// `purge`: atomically remove finalized exportable entries and clear the
-    /// oversize flag.
-    pub fn purge(
-        &self,
-        principal: &AdminPrincipal,
-        store: &mut JournalStore,
-    ) -> Result<PurgeReport, AdminError> {
-        self.authorize(principal)?;
-        Ok(store.purge())
-    }
-
     /// `retention.get`: the active retention configuration.
     pub fn retention_get(
         &self,
@@ -241,7 +230,7 @@ impl ManagementSurface {
     ///
     /// After the family gates pass, this operation ALONE requires the
     /// serialization-fit inputs: if they are absent the operation is
-    /// unavailable while the other four remain available. Every applicable
+    /// unavailable while the other three remain available. Every applicable
     /// computed maximum must fit the proposed maximum entry size before the S7
     /// active-capacity and ordering checks run.
     pub fn retention_set(

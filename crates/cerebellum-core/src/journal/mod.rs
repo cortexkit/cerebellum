@@ -4,7 +4,7 @@
 //! material. Codecs, redactors, and severity tables remain policy bindings; the
 //! types in this module do not interpret their bytes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 
@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::SessionKind;
 
+use step::{Accounting, Change, Eviction};
+
+mod appended;
 pub mod codec;
 pub mod late_events;
 pub mod origin;
@@ -29,12 +32,12 @@ pub mod reservation {
 pub mod store {
     pub use super::{
         BindingError, DurableState, JournalBinding, JournalConfig, JournalError, JournalStatus,
-        PurgeReport,
     };
     pub type JournalStore<C, R = (), T = (), S = super::InMemoryJournalStorage> =
         super::JournalBinding<C, R, T, S>;
 }
 pub mod severity;
+mod step;
 pub mod storage;
 
 pub use codec::{
@@ -398,6 +401,10 @@ pub struct RejectionMaterial {
     pub rejection_material: Vec<u8>,
 }
 
+/// What an earlier build saved on a reservation right before the step that
+/// ended or dispatched it. That step is one save now, so nothing writes a
+/// marker any more, but a journal left by such a build still holds them and
+/// recovery finishes what they announced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReservationMarker {
@@ -466,11 +473,6 @@ pub struct DurableState {
     reservations: BTreeMap<u64, ReservationRecord>,
     transitions: Vec<TerminalTransition>,
     oversize_flag: bool,
-    // Fault injection is a process-local test control, not audit history. Not
-    // persisting it prevents an intentionally armed failure from surprising a
-    // production process after restart.
-    #[serde(skip, default)]
-    faults: BTreeMap<String, usize>,
 }
 
 impl DurableState {
@@ -491,6 +493,9 @@ pub struct JournalBinding<C, R = (), T = (), S = InMemoryJournalStorage> {
     config: JournalConfig,
     storage: S,
     state: DurableState,
+    sums: Accounting,
+    /// Failures armed by tests, by the point that fails.
+    faults: BTreeMap<String, usize>,
 }
 
 impl<C, R, T, S> JournalBinding<C, R, T, S>
@@ -516,10 +521,18 @@ where
             storage.save(&state).map_err(BindingError::Storage)?;
         }
         // Older writers did not charge the terminal feed. Apply the same
-        // retention policy on reopen before copying that history on each write.
-        let before = state.clone();
-        trim(&mut state, 0, config);
-        if state != before {
+        // retention policy on reopen before writing that history on each step.
+        let mut sums = Accounting::of(&state);
+        let eviction = step::trim(&state, &sums, config);
+        if !eviction.is_empty() {
+            step::apply(
+                &mut state,
+                &mut sums,
+                Change {
+                    eviction,
+                    ..Change::default()
+                },
+            );
             storage.save(&state).map_err(BindingError::Storage)?;
         }
         Ok(Self {
@@ -529,6 +542,8 @@ where
             config,
             storage,
             state,
+            sums,
+            faults: BTreeMap::new(),
         })
     }
 
@@ -602,15 +617,11 @@ where
     }
 
     pub fn retained_bytes(&self) -> u64 {
-        retained_bytes(&self.state)
+        self.sums.retained()
     }
 
     pub fn active_reserved_bytes(&self) -> u64 {
-        self.state
-            .reservations
-            .values()
-            .map(|record| record.charge)
-            .sum()
+        self.sums.reserved()
     }
 
     pub fn active_pre_dispatch_count(&self) -> usize {
@@ -644,8 +655,7 @@ where
 
     pub fn set_oversize_flag(&mut self) {
         self.state.oversize_flag = true;
-        let candidate = self.state.clone();
-        let _ = self.commit_state(candidate);
+        let _ = self.save();
     }
 
     pub fn status(&self) -> JournalStatus {
@@ -662,14 +672,9 @@ where
             entry_count: sequences.len(),
             oldest_retained_sequence: sequences.first().copied(),
             newest_retained_sequence: sequences.last().copied(),
-            retained_bytes: retained_bytes(&self.state),
+            retained_bytes: self.sums.retained(),
             active_reservation_count: self.state.reservations.len(),
-            active_reserved_bytes: self
-                .state
-                .reservations
-                .values()
-                .map(|record| record.charge)
-                .sum(),
+            active_reserved_bytes: self.sums.reserved(),
             oversize_flag: self.state.oversize_flag,
         }
     }
@@ -677,13 +682,14 @@ where
     /// Allocate and persist the next sequence number without reserving or
     /// committing a journal entry for it.
     pub fn allocate_sequence(&mut self) -> Result<u64, JournalError> {
-        let mut candidate = self.state.clone();
-        if take_fault(&mut candidate, "advance_allocator") {
+        if self.take_fault("advance_allocator") {
             return Err(JournalError::ReservationFailed);
         }
-        let sequence = candidate.next_sequence;
-        candidate.next_sequence = candidate.next_sequence.saturating_add(1);
-        self.commit_state(candidate)?;
+        let sequence = self.state.next_sequence;
+        self.commit(Change {
+            next_sequence: Some(sequence.saturating_add(1)),
+            ..Change::default()
+        })?;
         Ok(sequence)
     }
 
@@ -693,12 +699,10 @@ where
         identity: JournalIdentity,
         invocation_descriptor: Vec<u8>,
     ) -> Result<ReservationHandle, JournalError> {
-        let mut candidate = self.state.clone();
-        if take_fault(&mut candidate, "advance_allocator") {
+        if self.take_fault("advance_allocator") {
             return Err(JournalError::ReservationFailed);
         }
-        let action_obligation_id = candidate.next_sequence;
-        candidate.next_sequence = candidate.next_sequence.saturating_add(1);
+        let action_obligation_id = self.state.next_sequence;
         let input = ProvisionalInput {
             action_obligation_id,
             identity: identity.clone(),
@@ -707,7 +711,7 @@ where
         let provisional = match self.encode(|codec| codec.encode_provisional(&input)) {
             Ok(encoded) => encoded,
             Err(error) => {
-                let _ = self.commit_state(candidate);
+                self.skip_sequence(action_obligation_id);
                 return Err(error);
             }
         };
@@ -723,14 +727,16 @@ where
             attachments: BTreeMap::new(),
         };
         let charge = refresh_reservation_charge(&mut reservation)?;
-        if !make_room(&mut candidate, charge, self.config) {
-            let _ = self.commit_state(candidate);
+        let Some(eviction) = self.make_room(0, charge) else {
+            self.skip_sequence(action_obligation_id);
             return Err(JournalError::ReservationFailed);
-        }
-        candidate
-            .reservations
-            .insert(action_obligation_id, reservation);
-        self.commit_state(candidate)?;
+        };
+        self.commit(Change {
+            next_sequence: Some(action_obligation_id.saturating_add(1)),
+            reservations: vec![(action_obligation_id, reservation)],
+            eviction,
+            ..Change::default()
+        })?;
         Ok(ReservationHandle {
             action_obligation_id,
         })
@@ -767,48 +773,28 @@ where
             governing_observation: material.governing_observation.clone(),
         };
         let encoded = self.encode(|codec| codec.encode_dispatched(&input))?;
-        let mut marked = self.state.clone();
-        if take_fault(&mut marked, "establish_marker") {
+        if self.take_fault("commit_dispatch") {
             return Err(JournalError::ReservationFailed);
         }
-        let mut marked_record = marked
-            .reservations
-            .get(&sequence)
-            .cloned()
-            .ok_or(JournalError::ObligationUnknown)?;
-        marked_record.marker = Some(ReservationMarker::DispatchCommitment);
-        let marked_charge = refresh_reservation_charge(&mut marked_record)?;
-        if !make_room_delta(&mut marked, record.charge, marked_charge, self.config) {
-            return Err(JournalError::ReservationFailed);
-        }
-        marked.reservations.insert(sequence, marked_record);
-        self.commit_state(marked)?;
-
-        let mut committed = self.state.clone();
-        if take_fault(&mut committed, "commit_dispatch") {
-            self.commit_state(committed)?;
-            return Err(JournalError::ReservationFailed);
-        }
-        let mut dispatched_record = committed
-            .reservations
-            .get(&sequence)
-            .cloned()
-            .ok_or(JournalError::ObligationUnknown)?;
-        let old_charge = dispatched_record.charge;
+        let witness = record.identity.witness.clone();
+        let old_charge = record.charge;
+        let mut dispatched_record = record;
         dispatched_record.state = LifecycleState::Dispatched;
-        dispatched_record.marker = None;
         dispatched_record.provisional = encoded;
         dispatched_record.dispatch = Some(material);
         let dispatched_charge = refresh_reservation_charge(&mut dispatched_record)?;
-        if !make_room_delta(&mut committed, old_charge, dispatched_charge, self.config) {
-            return Err(JournalError::ReservationFailed);
-        }
-        committed.reservations.insert(sequence, dispatched_record);
-        self.commit_state(committed)?;
+        let eviction = self
+            .make_room(old_charge, dispatched_charge)
+            .ok_or(JournalError::ReservationFailed)?;
+        self.commit(Change {
+            reservations: vec![(sequence, dispatched_record)],
+            eviction,
+            ..Change::default()
+        })?;
         // Every journal's dispatch commitment passes here, so a commit made for
         // a request marks that request's witness, and one made under a
         // detached witness is counted as unattributed.
-        record.identity.witness.mark_committed();
+        witness.mark_committed();
         Ok(DispatchCommitmentToken {
             action_obligation_id: sequence,
         })
@@ -837,40 +823,60 @@ where
             rejection_material: material.rejection_material.clone(),
         };
         let encoded = self.encode(|codec| codec.encode_rejection(&input))?;
-        let mut marked = self.state.clone();
-        if take_fault(&mut marked, "establish_marker") {
+        if self.take_fault("commit_rejection") {
             return Err(JournalError::ReservationFailed);
         }
-        let mut marked_record = marked
-            .reservations
-            .get(&sequence)
-            .cloned()
-            .ok_or(JournalError::ObligationUnknown)?;
-        marked_record.marker = Some(ReservationMarker::Rejection(material));
-        let marked_charge = refresh_reservation_charge(&mut marked_record)?;
-        if !make_room_delta(&mut marked, record.charge, marked_charge, self.config) {
-            return Err(JournalError::ReservationFailed);
-        }
-        marked.reservations.insert(sequence, marked_record);
-        self.commit_state(marked)?;
-        let mut committed = self.state.clone();
-        if take_fault(&mut committed, "commit_rejection") {
-            self.commit_state(committed)?;
-            return Err(JournalError::ReservationFailed);
-        }
-        self.insert_terminal(
-            &mut committed,
-            TerminalCommit {
-                sequence,
-                record,
-                encoded,
-                kind: TerminalKind::RejectedCommitted,
-                reason: None,
-                recovered: false,
-            },
-        )?;
-        self.commit_state(committed)?;
+        self.finish(TerminalCommit {
+            sequence,
+            record,
+            encoded,
+            kind: TerminalKind::RejectedCommitted,
+            reason: None,
+            recovered: false,
+        })?;
         Ok(Committed)
+    }
+
+    /// Record something that is already over when it is written, such as an
+    /// event no effect depends on: one save, with the same terminal record as
+    /// reserving first and rejecting next. `material` builds the bytes from
+    /// the sequence number they are stored under. When nothing could be saved,
+    /// the number wasn't used and goes to the next record.
+    pub fn record_finished(
+        &mut self,
+        identity: JournalIdentity,
+        invocation_descriptor: Vec<u8>,
+        material: impl FnOnce(u64) -> Vec<u8>,
+    ) -> Result<u64, JournalError> {
+        if self.take_fault("advance_allocator") {
+            return Err(JournalError::ReservationFailed);
+        }
+        let sequence = self.state.next_sequence;
+        let input = RejectionInput {
+            action_obligation_id: sequence,
+            identity,
+            invocation_descriptor,
+            rejection_material: material(sequence),
+        };
+        let encoded = self.encode(|codec| codec.encode_rejection(&input))?;
+        if self.take_fault("commit_rejection") {
+            return Err(JournalError::ReservationFailed);
+        }
+        let terminal = TerminalRecord {
+            identity: input.identity,
+            invocation_descriptor: input.invocation_descriptor,
+            bytes: encoded.durable_bytes,
+            accounted_size: 0,
+            codec_id: encoded.codec_version,
+            kind: TerminalKind::RejectedCommitted,
+            reason: None,
+            severity_inputs: None,
+            severity: None,
+            attachments: BTreeMap::new(),
+            recovered: false,
+        };
+        self.commit_terminal(sequence, terminal, None)?;
+        Ok(sequence)
     }
 
     /// Publish a reduced terminal record without retaining adapter material.
@@ -899,39 +905,17 @@ where
                 .and_then(|material| material.severity_inputs),
         };
         let encoded = self.encode(|codec| codec.encode_reduced_terminal(&input))?;
-        let mut marked = self.state.clone();
-        if take_fault(&mut marked, "establish_marker") {
+        if self.take_fault("commit_rejection") {
             return Err(JournalError::ReservationFailed);
         }
-        let mut marked_record = marked
-            .reservations
-            .get(&sequence)
-            .cloned()
-            .ok_or(JournalError::ObligationUnknown)?;
-        marked_record.marker = Some(ReservationMarker::Reduced(reason));
-        let marked_charge = refresh_reservation_charge(&mut marked_record)?;
-        if !make_room_delta(&mut marked, record.charge, marked_charge, self.config) {
-            return Err(JournalError::ReservationFailed);
-        }
-        marked.reservations.insert(sequence, marked_record);
-        self.commit_state(marked)?;
-        let mut committed = self.state.clone();
-        if take_fault(&mut committed, "commit_rejection") {
-            self.commit_state(committed)?;
-            return Err(JournalError::ReservationFailed);
-        }
-        self.insert_terminal(
-            &mut committed,
-            TerminalCommit {
-                sequence,
-                record,
-                encoded,
-                kind: TerminalKind::RejectedCommitted,
-                reason: Some(reason),
-                recovered: false,
-            },
-        )?;
-        self.commit_state(committed)?;
+        self.finish(TerminalCommit {
+            sequence,
+            record,
+            encoded,
+            kind: TerminalKind::RejectedCommitted,
+            reason: Some(reason),
+            recovered: false,
+        })?;
         Ok(Committed)
     }
 
@@ -968,23 +952,17 @@ where
                 .collect(),
         };
         let encoded = self.encode(|codec| codec.encode_completion(&input))?;
-        let mut committed = self.state.clone();
-        if take_fault(&mut committed, "commit_finalization") {
-            self.commit_state(committed)?;
+        if self.take_fault("commit_finalization") {
             return Err(JournalError::FinalizationPending);
         }
-        self.insert_terminal(
-            &mut committed,
-            TerminalCommit {
-                sequence,
-                record,
-                encoded,
-                kind: TerminalKind::FinalizedCommitted,
-                reason: None,
-                recovered: false,
-            },
-        )?;
-        self.commit_state(committed)?;
+        self.finish(TerminalCommit {
+            sequence,
+            record,
+            encoded,
+            kind: TerminalKind::FinalizedCommitted,
+            reason: None,
+            recovered: false,
+        })?;
         Ok(Committed)
     }
 
@@ -1018,8 +996,8 @@ where
             return Err(JournalError::AttachmentFailed);
         }
         let slot = slot.into();
-        let mut candidate = self.state.clone();
-        let mut record = candidate
+        let mut record = self
+            .state
             .reservations
             .get(&handle.action_obligation_id)
             .cloned()
@@ -1043,13 +1021,14 @@ where
         );
         let new_charge =
             refresh_reservation_charge(&mut record).map_err(|_| JournalError::AttachmentFailed)?;
-        if !make_room_delta(&mut candidate, old_charge, new_charge, self.config) {
-            return Err(JournalError::AttachmentFailed);
-        }
-        candidate
-            .reservations
-            .insert(handle.action_obligation_id, record);
-        self.commit_state(candidate)?;
+        let eviction = self
+            .make_room(old_charge, new_charge)
+            .ok_or(JournalError::AttachmentFailed)?;
+        self.commit(Change {
+            reservations: vec![(handle.action_obligation_id, record)],
+            eviction,
+            ..Change::default()
+        })?;
         Ok(revision)
     }
 
@@ -1193,10 +1172,10 @@ where
             .collect())
     }
 
+    /// Make the next `count` passes through `point` fail, for tests. The
+    /// schedule belongs to this binding and never reaches storage.
     pub fn arm_fault(&mut self, point: impl Into<String>, count: usize) {
-        self.state.faults.insert(point.into(), count);
-        let candidate = self.state.clone();
-        let _ = self.commit_state(candidate);
+        self.faults.insert(point.into(), count);
     }
 
     pub fn oversize_flag(&self) -> bool {
@@ -1228,22 +1207,6 @@ where
         String::from_utf8_lossy(&self.export_bytes()).into_owned()
     }
 
-    pub fn purge(&mut self) -> PurgeReport {
-        let mut candidate = self.state.clone();
-        let report = PurgeReport {
-            purged_entry_count: candidate.entries.len() as u64,
-            purged_bytes: candidate
-                .entries
-                .values()
-                .map(|entry| entry.accounted_size)
-                .sum(),
-        };
-        candidate.entries.clear();
-        candidate.oversize_flag = false;
-        let _ = self.commit_state(candidate);
-        report
-    }
-
     pub fn retention_get(&self) -> JournalConfig {
         self.config
     }
@@ -1252,25 +1215,14 @@ where
         config
             .validate()
             .map_err(|_| JournalError::StorageUnavailable)?;
-        let mut candidate = self.state.clone();
-        let active: u64 = candidate
-            .reservations
-            .values()
-            .map(|record| record.charge)
-            .sum();
-        if active > config.journal_retention_bytes {
-            return Err(JournalError::ReservationFailed);
-        }
-        if !make_room(&mut candidate, 0, config) {
-            return Err(JournalError::ReservationFailed);
-        }
-        candidate.oversize_flag = false;
-        let previous = self.config;
+        let eviction = step::make_room(&self.state, &self.sums, 0, 0, config)
+            .ok_or(JournalError::ReservationFailed)?;
+        self.commit(Change {
+            eviction,
+            oversize_flag: Some(false),
+            ..Change::default()
+        })?;
         self.config = config;
-        if let Err(error) = self.commit_state(candidate) {
-            self.config = previous;
-            return Err(error);
-        }
         Ok(config)
     }
 
@@ -1296,20 +1248,15 @@ where
         let encoded = self
             .encode(|codec| codec.encode_recovery_terminal(&input))
             .ok()?;
-        let mut candidate = self.state.clone();
-        self.insert_terminal(
-            &mut candidate,
-            TerminalCommit {
-                sequence,
-                record: record.clone(),
-                encoded,
-                kind: TerminalKind::RecoveryDispatchFinalized,
-                reason: Some(JournalReason::InterruptedAfterDispatch),
-                recovered: true,
-            },
-        )
+        self.finish(TerminalCommit {
+            sequence,
+            record: record.clone(),
+            encoded,
+            kind: TerminalKind::RecoveryDispatchFinalized,
+            reason: Some(JournalReason::InterruptedAfterDispatch),
+            recovered: true,
+        })
         .ok()?;
-        self.commit_state(candidate).ok()?;
         Some(CoreRecoveryOutcome {
             action_obligation_id: sequence,
             classification: RecoveryClassification::ProvisionalDispatched,
@@ -1353,20 +1300,15 @@ where
             };
             self.encode(|codec| codec.encode_rejection(&input)).ok()?
         };
-        let mut candidate = self.state.clone();
-        self.insert_terminal(
-            &mut candidate,
-            TerminalCommit {
-                sequence,
-                record: record.clone(),
-                encoded,
-                kind: TerminalKind::RecoveryRejectionCommitted,
-                reason,
-                recovered: true,
-            },
-        )
+        self.finish(TerminalCommit {
+            sequence,
+            record: record.clone(),
+            encoded,
+            kind: TerminalKind::RecoveryRejectionCommitted,
+            reason,
+            recovered: true,
+        })
         .ok()?;
-        self.commit_state(candidate).ok()?;
         Some(CoreRecoveryOutcome {
             action_obligation_id: sequence,
             classification: RecoveryClassification::FailedRejection,
@@ -1382,14 +1324,15 @@ where
         record: ReservationRecord,
         classification: RecoveryClassification,
     ) -> Option<CoreRecoveryOutcome> {
-        let mut candidate = self.state.clone();
-        candidate.reservations.remove(&sequence)?;
-        let transition = next_transition(&candidate, sequence, TerminalKind::RecoveryCancelled);
-        if !make_room(&mut candidate, transition_charge(&transition), self.config) {
-            return None;
-        }
-        publish_transition(&mut candidate, sequence, TerminalKind::RecoveryCancelled);
-        self.commit_state(candidate).ok()?;
+        let transition = self.next_transition(sequence, TerminalKind::RecoveryCancelled);
+        let eviction = self.make_room(record.charge, transition.1)?;
+        self.commit(Change {
+            released: vec![sequence],
+            transition: Some(transition),
+            eviction,
+            ..Change::default()
+        })
+        .ok()?;
         Some(CoreRecoveryOutcome {
             action_obligation_id: sequence,
             classification,
@@ -1405,22 +1348,17 @@ where
         record: ReservationRecord,
         classification: RecoveryClassification,
     ) -> Option<CoreRecoveryOutcome> {
-        let mut candidate = self.state.clone();
         let attachments = attachments_from(&record.attachments);
         let kind = TerminalKind::RecoveryCancelled;
-        self.insert_terminal(
-            &mut candidate,
-            TerminalCommit {
-                sequence,
-                encoded: record.provisional.clone(),
-                record,
-                kind,
-                reason: None,
-                recovered: true,
-            },
-        )
+        self.finish(TerminalCommit {
+            sequence,
+            encoded: record.provisional.clone(),
+            record,
+            kind,
+            reason: None,
+            recovered: true,
+        })
         .ok()?;
-        self.commit_state(candidate).ok()?;
         Some(CoreRecoveryOutcome {
             action_obligation_id: sequence,
             classification,
@@ -1472,11 +1410,8 @@ where
         Ok(first)
     }
 
-    fn insert_terminal(
-        &self,
-        candidate: &mut DurableState,
-        commit: TerminalCommit,
-    ) -> Result<(), JournalError> {
+    /// End a reservation with a terminal record and its transition.
+    fn finish(&mut self, commit: TerminalCommit) -> Result<(), JournalError> {
         let TerminalCommit {
             sequence,
             record,
@@ -1490,8 +1425,7 @@ where
             .as_ref()
             .and_then(|material| material.severity_inputs);
         let severity = severity_inputs.and_then(|inputs| self.resolve_severity(inputs));
-        let old_charge = record.charge;
-        let mut terminal = TerminalRecord {
+        let terminal = TerminalRecord {
             identity: record.identity,
             invocation_descriptor: record.invocation_descriptor,
             bytes: encoded.durable_bytes,
@@ -1504,35 +1438,94 @@ where
             attachments: record.attachments,
             recovered,
         };
+        self.commit_terminal(sequence, terminal, Some(record.charge))
+    }
+
+    /// Save a terminal record with its transition as one step. `released` is
+    /// the charge of the reservation it ends; `None` records something that
+    /// never had one, and takes the next sequence number for it.
+    fn commit_terminal(
+        &mut self,
+        sequence: u64,
+        mut terminal: TerminalRecord,
+        released: Option<u64>,
+    ) -> Result<(), JournalError> {
         let terminal_charge = refresh_terminal_charge(&mut terminal)?;
-        let transition = next_transition(candidate, sequence, kind);
-        if !make_room_delta(
-            candidate,
-            old_charge,
-            terminal_charge.saturating_add(transition_charge(&transition)),
-            self.config,
-        ) {
-            return Err(JournalError::ReservationFailed);
+        let transition = self.next_transition(sequence, terminal.kind);
+        let eviction = self
+            .make_room(
+                released.unwrap_or(0),
+                terminal_charge.saturating_add(transition.1),
+            )
+            .ok_or(JournalError::ReservationFailed)?;
+        self.commit(Change {
+            next_sequence: released.is_none().then_some(sequence.saturating_add(1)),
+            released: released.map(|_| sequence).into_iter().collect(),
+            entries: vec![(sequence, terminal)],
+            transition: Some(transition),
+            eviction,
+            ..Change::default()
+        })
+    }
+
+    /// The transition that ends `sequence`, with its charge.
+    fn next_transition(&self, sequence: u64, kind: TerminalKind) -> (TerminalTransition, u64) {
+        let transition = TerminalTransition {
+            cursor: self.state.next_cursor,
+            action_obligation_id: sequence,
+            kind,
+        };
+        (transition, step::transition_charge(&transition))
+    }
+
+    fn make_room(&self, freed: u64, needed: u64) -> Option<Eviction> {
+        step::make_room(&self.state, &self.sums, freed, needed, self.config)
+    }
+
+    /// Use up a sequence number whose reservation was refused.
+    fn skip_sequence(&mut self, sequence: u64) {
+        let _ = self.commit(Change {
+            next_sequence: Some(sequence.saturating_add(1)),
+            ..Change::default()
+        });
+    }
+
+    fn take_fault(&mut self, point: &str) -> bool {
+        match self.faults.get_mut(point) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
         }
-        candidate.reservations.remove(&sequence);
-        candidate.entries.insert(sequence, terminal);
-        publish_transition(candidate, sequence, kind);
+    }
+
+    /// Make one step durable. The step is taken back when it can't be saved,
+    /// so the state in memory never says more than the disk.
+    fn commit(&mut self, change: Change) -> Result<(), JournalError> {
+        let undo = step::apply(&mut self.state, &mut self.sums, change);
+        if let Err(error) = self.save() {
+            undo.restore(&mut self.state);
+            self.sums = Accounting::of(&self.state);
+            return Err(error);
+        }
         Ok(())
     }
 
-    fn commit_state(&mut self, candidate: DurableState) -> Result<(), JournalError> {
+    fn save(&self) -> Result<(), JournalError> {
         // Raise the entry format's floor before saving. Otherwise an entry
         // could reach disk in a version the floor does not record, and staging
         // would accept a build that cannot read it.
         // The codec's default format protects legacy writes. A conditional
         // newer format is floored only when an actual record carries it, not
         // merely because this build can read or encode that version.
-        let versions = candidate
+        let versions = self
+            .state
             .reservations
             .values()
             .map(|record| record.provisional.codec_version.as_str())
             .chain(
-                candidate
+                self.state
                     .entries
                     .values()
                     .map(|record| record.codec_id.as_str()),
@@ -1547,10 +1540,8 @@ where
             self.raise_format_floor(format)?;
         }
         self.storage
-            .save(&candidate)
-            .map_err(|_| JournalError::StorageUnavailable)?;
-        self.state = candidate;
-        Ok(())
+            .save(&self.state)
+            .map_err(|_| JournalError::StorageUnavailable)
     }
 }
 
@@ -1575,16 +1566,6 @@ fn map_codec_error(error: JournalCodecError) -> JournalError {
         }
         JournalCodecError::DescriptorRefused => JournalError::CodecFailed,
         JournalCodecError::Failed => JournalError::CodecFailed,
-    }
-}
-
-fn take_fault(state: &mut DurableState, point: &str) -> bool {
-    match state.faults.get_mut(point) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            true
-        }
-        _ => false,
     }
 }
 
@@ -1618,178 +1599,6 @@ fn refresh_terminal_charge(record: &mut TerminalRecord) -> Result<u64, JournalEr
     Err(JournalError::CodecFailed)
 }
 
-fn retained_bytes(state: &DurableState) -> u64 {
-    state
-        .entries
-        .values()
-        .map(|entry| entry.accounted_size)
-        .sum::<u64>()
-        + state
-            .reservations
-            .values()
-            .map(|record| record.charge)
-            .sum::<u64>()
-        + state.transitions.iter().map(transition_charge).sum::<u64>()
-}
-
-/// Bytes held by active reservations, which eviction cannot remove.
-fn reserved_bytes(state: &DurableState) -> u64 {
-    state
-        .reservations
-        .values()
-        .map(|record| record.charge)
-        .sum()
-}
-
-fn make_room(state: &mut DurableState, needed: u64, config: JournalConfig) -> bool {
-    // Refuse before evicting anything when the charge could not fit even with
-    // every finalized record gone: a refused action must not erase history.
-    if reserved_bytes(state).saturating_add(needed) > config.journal_retention_bytes {
-        return false;
-    }
-    trim(state, needed, config)
-}
-
-/// Evict the oldest finalized records until `needed` more bytes fit, as far as
-/// eviction can go. Reopening a journal trims this way even when active
-/// reservations alone exceed the budget.
-fn trim(state: &mut DurableState, needed: u64, config: JournalConfig) -> bool {
-    evict_oldest_while(state, |retained| {
-        retained.saturating_add(needed) > config.journal_retention_bytes
-    })
-}
-
-fn make_room_delta(
-    state: &mut DurableState,
-    old_charge: u64,
-    new_charge: u64,
-    config: JournalConfig,
-) -> bool {
-    // As in `make_room`: `old_charge` is an active reservation's charge being
-    // replaced, so it is part of the reserved bytes that eviction cannot free.
-    if reserved_bytes(state)
-        .saturating_sub(old_charge)
-        .saturating_add(new_charge)
-        > config.journal_retention_bytes
-    {
-        return false;
-    }
-    evict_oldest_while(state, |retained| {
-        retained
-            .saturating_sub(old_charge)
-            .saturating_add(new_charge)
-            > config.journal_retention_bytes
-    })
-}
-
-/// Evict the oldest finalized history while `over` says the retained bytes
-/// are over budget, oldest first: a transition older than the oldest entry,
-/// otherwise that entry with all of its transitions. Returns false when
-/// nothing evictable is left and `over` still holds.
-///
-/// Each record is measured once and subtracted when it goes, and evicted
-/// transitions are removed in one pass at the end, so trimming a long feed
-/// costs time linear in its length rather than remeasuring and shifting the
-/// remaining feed for every eviction.
-fn evict_oldest_while(state: &mut DurableState, over: impl Fn(u64) -> bool) -> bool {
-    let charges: Vec<u64> = state.transitions.iter().map(transition_charge).collect();
-    let mut retained = state
-        .entries
-        .values()
-        .map(|entry| entry.accounted_size)
-        .sum::<u64>()
-        + reserved_bytes(state)
-        + charges.iter().sum::<u64>();
-    // The charge of each obligation's transitions not yet evicted.
-    let mut by_obligation: HashMap<u64, u64> = HashMap::new();
-    for (transition, charge) in state.transitions.iter().zip(&charges) {
-        *by_obligation
-            .entry(transition.action_obligation_id)
-            .or_default() += charge;
-    }
-    let mut evicted_entries = BTreeSet::new();
-    // Transitions before `front` are evicted.
-    let mut front = 0;
-    let mut fits = true;
-    while over(retained) {
-        while state
-            .transitions
-            .get(front)
-            .is_some_and(|transition| evicted_entries.contains(&transition.action_obligation_id))
-        {
-            front += 1;
-        }
-        let entry = state.entries.keys().next().copied();
-        let transition = state
-            .transitions
-            .get(front)
-            .map(|item| item.action_obligation_id);
-        match (entry, transition) {
-            (Some(sequence), Some(id)) if id >= sequence => {
-                let entry = state.entries.remove(&sequence).expect("the oldest entry");
-                retained = retained
-                    .saturating_sub(entry.accounted_size)
-                    .saturating_sub(by_obligation.remove(&sequence).unwrap_or(0));
-                evicted_entries.insert(sequence);
-            }
-            (Some(sequence), None) => {
-                let entry = state.entries.remove(&sequence).expect("the oldest entry");
-                retained = retained.saturating_sub(entry.accounted_size);
-                evicted_entries.insert(sequence);
-            }
-            (_, Some(id)) => {
-                retained = retained.saturating_sub(charges[front]);
-                if let Some(remaining) = by_obligation.get_mut(&id) {
-                    *remaining = remaining.saturating_sub(charges[front]);
-                }
-                front += 1;
-            }
-            (None, None) => {
-                fits = false;
-                break;
-            }
-        }
-    }
-    if front > 0 || !evicted_entries.is_empty() {
-        let mut index = 0;
-        state.transitions.retain(|transition| {
-            let keep =
-                index >= front && !evicted_entries.contains(&transition.action_obligation_id);
-            index += 1;
-            keep
-        });
-    }
-    fits
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many times `transition_charge` measured a transition on this thread.
-    static TRANSITION_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn transition_charge(transition: &TerminalTransition) -> u64 {
-    #[cfg(test)]
-    TRANSITION_MEASUREMENTS.with(|count| count.set(count.get() + 1));
-    serde_json::to_vec(transition)
-        .expect("terminal transition serializes")
-        .len() as u64
-}
-
-fn next_transition(state: &DurableState, sequence: u64, kind: TerminalKind) -> TerminalTransition {
-    TerminalTransition {
-        cursor: state.next_cursor,
-        action_obligation_id: sequence,
-        kind,
-    }
-}
-
-fn publish_transition(state: &mut DurableState, sequence: u64, kind: TerminalKind) {
-    let transition = next_transition(state, sequence, kind);
-    state.next_cursor = state.next_cursor.saturating_add(1);
-    state.transitions.push(transition);
-}
-
 fn attachments_from(attachments: &BTreeMap<String, AttachmentState>) -> Vec<ObligationAttachment> {
     attachments
         .iter()
@@ -1810,12 +1619,6 @@ pub struct JournalStatus {
     pub active_reservation_count: usize,
     pub active_reserved_bytes: u64,
     pub oversize_flag: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PurgeReport {
-    pub purged_entry_count: u64,
-    pub purged_bytes: u64,
 }
 
 /// A policy object that is explicitly unavailable rather than a permissive
@@ -1856,7 +1659,7 @@ mod tests {
     };
 
     #[derive(Debug, Clone, Copy)]
-    struct FixtureCodec;
+    pub(super) struct FixtureCodec;
 
     impl PlaneJournalCodec for FixtureCodec {
         fn encode_provisional(
@@ -1915,7 +1718,7 @@ mod tests {
         }
     }
 
-    fn identity() -> JournalIdentity {
+    pub(super) fn identity() -> JournalIdentity {
         JournalIdentity {
             witness: crate::dispatch_witness::DispatchWitness::armed(),
             principal: "p".to_string(),
@@ -1925,95 +1728,6 @@ mod tests {
             origin: CallOriginRecord::Absent,
             computer_order: None,
         }
-    }
-
-    /// The eviction loop as it was before it became linear: remeasure the
-    /// retained bytes and evict one record per pass. The reference result.
-    fn trim_one_at_a_time(state: &mut DurableState, budget: u64) {
-        while retained_bytes(state) > budget {
-            let entry = state.entries.keys().next().copied();
-            let transition = state
-                .transitions
-                .first()
-                .map(|item| item.action_obligation_id);
-            match (entry, transition) {
-                (Some(sequence), Some(id)) if id < sequence => {
-                    state.transitions.remove(0);
-                }
-                (Some(sequence), _) => {
-                    state.entries.remove(&sequence);
-                    state
-                        .transitions
-                        .retain(|item| item.action_obligation_id != sequence);
-                }
-                (None, Some(_)) => {
-                    state.transitions.remove(0);
-                }
-                (None, None) => return,
-            }
-        }
-    }
-
-    /// A journal with `feed` terminal transitions. The first half carry no
-    /// retained entry; after the halfway point, every third transition also
-    /// has one.
-    fn long_history(feed: u64) -> DurableState {
-        let mut state = DurableState::fresh();
-        for id in 1..=feed {
-            if id > feed / 2 && id % 3 == 0 {
-                state.entries.insert(
-                    id,
-                    TerminalRecord {
-                        identity: identity(),
-                        invocation_descriptor: b"invoke".to_vec(),
-                        bytes: b"done".to_vec(),
-                        accounted_size: 120,
-                        codec_id: "fixture-v1".into(),
-                        kind: TerminalKind::FinalizedCommitted,
-                        reason: None,
-                        severity_inputs: None,
-                        severity: None,
-                        attachments: BTreeMap::new(),
-                        recovered: false,
-                    },
-                );
-            }
-            state.transitions.push(TerminalTransition {
-                cursor: id,
-                action_obligation_id: id,
-                kind: TerminalKind::FinalizedCommitted,
-            });
-        }
-        state
-    }
-
-    /// Trimming a long feed to a much smaller budget measures each transition
-    /// a bounded number of times, and keeps exactly what evicting one record
-    /// at a time keeps.
-    #[test]
-    fn bulk_trimming_is_linear_and_keeps_the_newest_history() {
-        let feed = 3_000;
-        let budget = 20_000;
-        let mut state = long_history(feed);
-        let mut expected = state.clone();
-        trim_one_at_a_time(&mut expected, budget);
-        TRANSITION_MEASUREMENTS.with(|count| count.set(0));
-        assert!(trim(
-            &mut state,
-            0,
-            JournalConfig {
-                journal_retention_bytes: budget,
-                journal_max_entry_bytes: budget,
-            },
-        ));
-        let measured = TRANSITION_MEASUREMENTS.with(std::cell::Cell::get);
-        assert!(
-            measured <= 2 * feed as usize,
-            "{measured} transition measurements to trim a feed of {feed}"
-        );
-        assert_eq!(state, expected);
-        assert!(retained_bytes(&state) <= budget);
-        assert!(!state.entries.is_empty() && !state.transitions.is_empty());
     }
 
     fn binding() -> JournalBinding<FixtureCodec, (), (), InMemoryJournalStorage> {

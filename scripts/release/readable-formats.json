@@ -7,7 +7,7 @@
   "agent-data-cuts": 3,
   "agent-grants": 2,
   "app-approval-exceptions": 1,
-  "audit-journal": 4,
+  "audit-journal": 5,
   "browser-journal-entry": 9,
   "browser-signed-in-domains": 1,
   "browser-standing-grants": 2,

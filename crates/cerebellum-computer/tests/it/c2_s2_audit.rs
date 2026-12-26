@@ -751,7 +751,7 @@ fn terminal_closure_deletes_unpinned_artifact_but_preserves_audit_descriptor() {
 }
 
 #[test]
-fn pin_survives_terminal_closure_until_release_and_journal_purge() {
+fn pin_survives_terminal_closure_until_release() {
     let mut audit = audit();
     let handle = audit
         .reserve(
@@ -786,11 +786,6 @@ fn pin_survives_terminal_closure_until_release_and_journal_purge() {
         .pin_capture(&artifact_id, Some("grant-1".into()), 40, 10)
         .unwrap();
     audit.finalize_rejected(handle, b"done".to_vec()).unwrap();
-    assert_eq!(
-        audit.custody().read_artifact(&artifact_id),
-        Ok(Some(vec![7, 7]))
-    );
-    audit.journal_purge();
     assert_eq!(
         audit.custody().read_artifact(&artifact_id),
         Ok(Some(vec![7, 7]))
