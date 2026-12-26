@@ -171,7 +171,9 @@ async fn an_older_note_stays_and_the_missing_permission_is_named_after_a_reply()
     ended.store(true, Ordering::SeqCst);
     leftovers.try_now();
     tokio::time::timeout(HANG_GUARD, async {
-        while leftovers.health_message() != Some(mail_leftovers::HEALTH_WITHOUT_PERMISSION) {
+        while leftovers.health_message().map(|(message, _)| message)
+            != Some(mail_leftovers::HEALTH_WITHOUT_PERMISSION)
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

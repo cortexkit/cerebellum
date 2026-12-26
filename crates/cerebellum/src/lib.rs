@@ -144,6 +144,7 @@ pub mod flat_tools;
 mod fleet_permissions;
 mod grant_enforcement;
 mod grant_revokes;
+mod health_sentences;
 mod image_handles;
 #[cfg(test)]
 mod isolated_grants_tests;

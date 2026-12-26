@@ -31,15 +31,17 @@ use std::{
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
 use tokio::{task::AbortHandle, time::Instant};
 
+use crate::health_sentences::Sentence;
+
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("mail-temporary-signature", 1);
 pub(crate) const FILE: &str = "mail-temporary-signature.json";
 
-/// What `ck health` says while a text may be left. The product owner hasn't
+/// What health says to operators while a text may be left. The product owner hasn't
 /// approved the wording yet.
 pub(crate) const HEALTH_MESSAGE: &str =
     "An email's text may be left in Mail's signatures as \"Alfonso temporary text\".";
 
-/// What `ck health` says instead when macOS refused the last try. The product
+/// What it says instead when macOS refused the last try. The product
 /// owner hasn't approved this wording either.
 pub(crate) const HEALTH_WITHOUT_PERMISSION: &str =
     "An email's text may be left in Mail's signatures as \"Alfonso temporary text\", and Alfonso isn't allowed to control Mail, so it can't remove it. Allow that in System Settings → Privacy & Security → Automation, or delete the text in Mail's settings under Signatures.";
@@ -274,12 +276,16 @@ impl Leftovers {
         self.left_behind.load(Ordering::Relaxed)
     }
 
-    /// What `ck health` says about a text that is left, or `None` if none is.
-    pub(crate) fn health_message(&self) -> Option<&'static str> {
+    /// What health says about a text that is left, for operators and for the person, or
+    /// `None` if none is.
+    pub(crate) fn health_message(&self) -> Option<(&'static str, Sentence)> {
         self.left_behind()
             .then(|| match self.not_permitted.load(Ordering::Relaxed) {
-                true => HEALTH_WITHOUT_PERMISSION,
-                false => HEALTH_MESSAGE,
+                true => (
+                    HEALTH_WITHOUT_PERMISSION,
+                    Sentence::MailTextLeftWithoutPermission,
+                ),
+                false => (HEALTH_MESSAGE, Sentence::MailTextLeft),
             })
     }
 

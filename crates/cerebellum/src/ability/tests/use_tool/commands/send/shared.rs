@@ -11,6 +11,7 @@ use crate::fleet_permissions::{
     tests::signed_mail::{one, sending, Phone},
     EverywhereRequest, Problem, RemovalRecord,
 };
+use crate::health_sentences::Sentence;
 use cortexkit_fleet_guard::cingulate_grant::DenyHolder;
 
 const SENDER: &str = "from@example.net";
@@ -293,7 +294,8 @@ async fn health_says_that_a_removal_waits_for_mail_and_only_as_long_as_it_does()
     drain.begin();
     let deliver = || crate::grant_revokes::mail_test_feed::deliver(&f.planes, &id);
     assert!(deliver().await.is_none());
-    let said = drain.health_message().unwrap();
+    let (said, sentence) = drain.health_message().unwrap();
+    assert_eq!(sentence, Sentence::EmailStillHandedOver);
     assert!(said.contains("still being handed an email"), "{said}");
     assert!(!said.contains("can't be carried out"), "{said}");
     release.send(()).unwrap();

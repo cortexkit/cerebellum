@@ -583,7 +583,8 @@ impl Desk {
     }
 
     pub(super) fn health(&self) -> Vec<&'static str> {
-        self.grants.fleet.health_messages().collect()
+        let messages = self.grants.fleet.health_messages();
+        messages.map(|(message, _)| message).collect()
     }
 
     /// The last answer about this record that is still to be reported.

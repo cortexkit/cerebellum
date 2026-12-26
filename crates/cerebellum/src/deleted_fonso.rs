@@ -109,7 +109,7 @@ struct State {
     before_removal: Option<Box<dyn FnOnce() + Send>>,
 }
 
-/// What `ck health` says while [`Ended::has_browser_left`].
+/// What health says while [`Ended::has_browser_left`], to operators and to the person.
 pub(crate) const BROWSER_LEFT_MESSAGE: &str = "The browser of a deleted Fonso couldn't be removed yet, so its sign-ins may still be on this computer. Restart the computer to try again.";
 
 impl Ended {

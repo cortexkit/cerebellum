@@ -1,0 +1,172 @@
+use subc_protocol::session::{HealthStatus, HEALTH_SUMMARY_MAX_CHARS};
+
+use super::*;
+use crate::control::degrade_health;
+
+/// What the service checks before it passes a sentence on. It drops one that breaks this,
+/// and the person then reads nothing.
+fn problem(text: &str) -> Option<&'static str> {
+    let without_end = text.strip_suffix(['.', '!', '?']).unwrap_or(text);
+    let one_command_at_the_end = || {
+        let (before, command) = without_end.strip_suffix('`')?.rsplit_once('`')?;
+        let named = command.strip_prefix("ck ")?;
+        (!before.contains('`') && !named.trim().is_empty()).then_some(())
+    };
+    if text.trim().is_empty() {
+        Some("empty")
+    } else if text.chars().count() > HEALTH_SUMMARY_MAX_CHARS {
+        Some("too long")
+    } else if text.contains(['\u{2028}', '\u{2029}']) || text.chars().any(char::is_control) {
+        Some("a line break or a control character")
+    } else if text.contains(['{', '[']) {
+        Some("looks like JSON")
+    } else if text.contains('`') && one_command_at_the_end().is_none() {
+        Some("a backtick that isn't around one command at the end")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn every_sentence_keeps_the_rule_of_the_service() {
+    assert!(Sentence::ALL.len() > 30);
+    let broken: Vec<_> = Sentence::ALL
+        .iter()
+        .filter_map(|sentence| {
+            let text = sentence.text();
+            let length = text.chars().count();
+            Some(format!("{sentence:?} ({length}): {}", problem(text)?))
+        })
+        .collect();
+    assert!(broken.is_empty(), "{broken:#?}");
+
+    // The check itself.
+    let long = "a".repeat(HEALTH_SUMMARY_MAX_CHARS + 1);
+    for text in [
+        "",
+        &long,
+        "Two\nlines",
+        "{\"queue\": 3}",
+        "Run `ck health` now.",
+        "The `work` login",
+        "Run `ck health`, then `ck doctor`",
+        "Run `rm`",
+    ] {
+        assert!(problem(text).is_some(), "{text}");
+    }
+    assert_eq!(problem("Restart it: `ck module restart cerebellum`"), None);
+}
+
+/// Words for people who don't program, and no text twice, because its place in the list is
+/// found by the text.
+#[test]
+fn every_sentence_is_plain_and_different() {
+    for (place, sentence) in Sentence::ALL.iter().enumerate() {
+        let text = sentence.text();
+        let words = text.split('`').next().unwrap().to_lowercase();
+        for word in ["agent", "module", "cerebellum", "daemon", "queue", "bus "] {
+            assert!(!words.contains(word), "{sentence:?} says {word}");
+        }
+        let twice = Sentence::ALL[..place]
+            .iter()
+            .any(|other| other.text() == text);
+        assert!(!twice, "{sentence:?}");
+    }
+}
+
+fn report() -> ModuleControlResponse {
+    ModuleControlResponse::HealthCheck {
+        status: HealthStatus::Ok,
+        detail: None,
+        metrics: None,
+        summary: None,
+    }
+}
+
+fn read(report: ModuleControlResponse) -> (HealthStatus, Option<String>, Option<String>) {
+    let ModuleControlResponse::HealthCheck {
+        status,
+        detail,
+        summary,
+        ..
+    } = report
+    else {
+        panic!("not a health report");
+    };
+    (status, detail, summary)
+}
+
+/// Whichever is found first, the person reads the one that matters most and operators read
+/// all of them.
+#[test]
+fn of_several_reasons_the_person_reads_the_one_that_matters_most() {
+    let most_first = [
+        // Something that was removed or refused still happens.
+        Sentence::RemovalRefused,
+        Sentence::DenyUnread,
+        Sentence::BusUnreachable,
+        // Something that was allowed doesn't count.
+        Sentence::PermissionsUnsafe,
+        Sentence::SharedPaused,
+        Sentence::EmailStillHandedOver,
+        // Something was left behind.
+        Sentence::BrowserLeft,
+        Sentence::MailTextLeft,
+        // Something doesn't work.
+        Sentence::CortexKitTooOld,
+        Sentence::SettingsRefused,
+        Sentence::SharedNearlyFull,
+        // Something is slow.
+        Sentence::ActionDoesntEnd,
+        Sentence::SavesSlowly,
+    ];
+    for (place, more) in most_first.iter().enumerate() {
+        for less in &most_first[place + 1..] {
+            for order in [[more, less], [less, more]] {
+                let mut report = report();
+                for sentence in order {
+                    degrade_health(&mut report, &format!("{sentence:?}"), Some(*sentence));
+                }
+                let (status, detail, summary) = read(report);
+                assert_eq!(status, HealthStatus::Degraded);
+                assert_eq!(detail, Some(format!("{:?}; {:?}", order[0], order[1])));
+                assert_eq!(summary.as_deref(), Some(more.text()), "{more:?} {less:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reason_that_nobody_notices_is_only_for_operators() {
+    let mut unnoticed = report();
+    degrade_health(&mut unnoticed, "startup_in_progress", None);
+    let expected = Some("startup_in_progress".to_owned());
+    assert_eq!(read(unnoticed), (HealthStatus::Degraded, expected, None));
+
+    let mut both = report();
+    degrade_health(&mut both, "one", Some(Sentence::MailTextLeft));
+    degrade_health(&mut both, "two", None);
+    let (_, detail, summary) = read(both);
+    assert_eq!(detail.as_deref(), Some("one; two"));
+    assert_eq!(summary.as_deref(), Some(Sentence::MailTextLeft.text()));
+}
+
+/// The report of the core crate has its own three sentences and their order.
+#[test]
+fn a_reason_of_this_crate_takes_the_place_of_a_slow_action() {
+    let state = crate::HealthState::new();
+    let _worker = state.enter_detached_worker();
+    let mut report = state.report();
+    assert_eq!(
+        read(report.clone()).2.as_deref(),
+        Some(Sentence::ActionDoesntEnd.text())
+    );
+    degrade_health(&mut report, "left", Some(Sentence::BrowserLeft));
+    show(&mut report, Sentence::SavesSlowly);
+    let (_, detail, summary) = read(report);
+    assert_eq!(
+        detail.as_deref(),
+        Some("1 detached workers still running; left")
+    );
+    assert_eq!(summary.as_deref(), Some(Sentence::BrowserLeft.text()));
+}

@@ -8,14 +8,12 @@ use std::{
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use subc_client_rs::config::*;
-use subc_protocol::{
-    session::{HealthStatus, ModuleControlResponse},
-    ErrorBody, Frame, FrameType,
-};
+use subc_protocol::{session::ModuleControlResponse, ErrorBody, Frame, FrameType};
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::time::Instant;
 
 use super::{config_apply, config_review, has_unknown_source, LiveSettings, StartupSettings};
+use crate::health_sentences::Sentence;
 use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange};
 use crate::{control_flags, ModuleError};
 
@@ -34,6 +32,9 @@ const APPLY_REFRESH_DELAYS: [u64; 4] = [1, 2, 4, 8];
 /// module answering `not_ready` for good.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 
+/// After this long, a person who waits for a Fonso notices the start.
+const LONG_START: Duration = Duration::from_secs(30);
+
 /// The wait before the next attempt after `previous`.
 fn next_retry(previous: Option<Duration>) -> Duration {
     previous.map_or(RETRY_FIRST, |delay| (delay * 2).min(RETRY_MAX))
@@ -44,6 +45,8 @@ pub(crate) struct Session {
     changed: Notify,
     version: u8,
     health: Mutex<SettingsHealth>,
+    /// When this start began.
+    since: Instant,
     reviews: Arc<Semaphore>,
 }
 
@@ -86,6 +89,7 @@ impl Session {
             changed: Notify::new(),
             version,
             health: Mutex::new(SettingsHealth::Waiting(None)),
+            since: Instant::now(),
             reviews: Arc::new(Semaphore::new(crate::DISPATCH_LOOKAHEAD_FRAMES)),
         }
     }
@@ -127,26 +131,35 @@ impl Session {
         }
     }
 
+    /// Without settings nothing starts, and every call is refused with `not_ready`.
     pub(crate) fn annotate_health(&self, response: &mut ModuleControlResponse) {
         let health = self.health.try_lock().ok();
-        let (reason, code) = match health.as_deref() {
+        let (reason, code, sentence) = match health.as_deref() {
             Some(SettingsHealth::Applied) => return,
-            Some(SettingsHealth::Refused(code)) => ("settings_declaration_refused", Some(code)),
-            Some(SettingsHealth::Waiting(code)) => ("settings_view_missing", code.as_ref()),
-            None => ("settings_view_missing", None),
+            Some(SettingsHealth::Refused(code)) => (
+                "settings_declaration_refused",
+                Some(code),
+                Some(Sentence::SettingsRefused),
+            ),
+            Some(SettingsHealth::Waiting(Some(code))) => (
+                "settings_view_missing",
+                Some(code),
+                Some(Sentence::SettingsMissing),
+            ),
+            // The settings are on their way, or they are here and what an earlier start left
+            // is being read. Every start has this for a moment, and nobody notices it.
+            Some(SettingsHealth::Waiting(None)) | None => (
+                "settings_view_missing",
+                None,
+                (self.since.elapsed() >= LONG_START).then_some(Sentence::StillStarting),
+            ),
         };
         let reason = match code {
             Some(code) => format!("{reason}: {code}"),
             None => reason.to_owned(),
         };
         let reason = format!("{reason}; check `ck config status`.");
-        if let ModuleControlResponse::HealthCheck { status, detail, .. } = response {
-            *status = HealthStatus::Degraded;
-            *detail = Some(match detail.take() {
-                Some(existing) => format!("{existing}; {reason}"),
-                None => reason,
-            });
-        }
+        crate::control::degrade_health(response, &reason, sentence);
     }
 
     /// Responses and change hints may be handled while an unrelated route
@@ -505,6 +518,30 @@ fn is_op(frame: &Frame, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the person reads. In the first seconds of a start that is nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_person_reads_that_the_settings_are_missing_once_that_can_be_noticed() {
+        let session = Session::new(subc_protocol::PROTOCOL_VERSION);
+        let summary = || {
+            let mut report = crate::HealthState::new().report();
+            session.annotate_health(&mut report);
+            let ModuleControlResponse::HealthCheck { summary, .. } = report else {
+                panic!("not a health report");
+            };
+            summary
+        };
+        assert_eq!(summary(), None);
+        tokio::time::advance(LONG_START).await;
+        let said = |sentence: Sentence| Some(sentence.text().to_owned());
+        assert_eq!(summary(), said(Sentence::StillStarting));
+        session.set_waiting_health(Some("config_gated".into()));
+        assert_eq!(summary(), said(Sentence::SettingsMissing));
+        session.set_health(SettingsHealth::Refused("value_invalid".into()));
+        assert_eq!(summary(), said(Sentence::SettingsRefused));
+        session.mark_applied();
+        assert_eq!(summary(), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn config_correlation_boundary_refuses_without_sending() {

@@ -9,6 +9,7 @@ use subc_protocol::config::CONFIG_GATE_CAPABILITY;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::health_sentences::Sentence;
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
 pub(crate) mod shared_bus;
@@ -74,7 +75,8 @@ pub(super) struct ConnectionControl<'a> {
 impl ConnectionControl<'_> {
     fn annotate_health(self, report: &mut ModuleControlResponse) {
         if !self.missing_features.is_empty() {
-            control::degrade_health(report, self.missing_features);
+            let sentence = Some(Sentence::CortexKitTooOld);
+            control::degrade_health(report, self.missing_features, sentence);
         }
         if let Some(session) = self.settings {
             session.annotate_health(report);
@@ -355,7 +357,8 @@ where
                 if control::is_health_request(&frame) {
                     let mut report = health.report();
                     if session.is_none() {
-                        control::degrade_health(&mut report, "startup_in_progress");
+                        // The first moments of a start. Nobody notices them.
+                        control::degrade_health(&mut report, "startup_in_progress", None);
                     }
                     event_publish::gauges().annotate_health(&mut report);
                     connection_control.annotate_health(&mut report);

@@ -28,7 +28,7 @@
 //! - [`approvals`]: whether a mere tap may allow something on this computer.
 //! - [`operations`]: the calls that Connected Devices makes here.
 //! - [`outbox`]: sends the answers and the removals until they are taken over.
-//! - [`health`]: what `ck health` says about all of it.
+//! - [`health`]: what health says about all of it.
 //!
 //! **Every change has one order:** a step of the library, save the file, publish
 //! in both places, and only then reply or report. A save that fails changes neither
@@ -93,7 +93,7 @@ pub(crate) use approvals::RunningApprovals;
 pub(crate) use carrier::ConnectedDevices;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) use email_card::{EnclosedMail, MailChoice};
-pub(crate) use health::NOT_SAVED;
+pub(crate) use health::{sentence_of, NOT_SAVED};
 pub(crate) use offer::Enclosed;
 #[cfg(not(test))]
 pub(crate) use outbox::start;

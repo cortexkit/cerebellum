@@ -15,7 +15,8 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     email_rules,
-    fleet_permissions::{EverywhereRequest, Problem, RemovalRecord, NOT_SAVED},
+    fleet_permissions::{sentence_of, EverywhereRequest, Problem, RemovalRecord, NOT_SAVED},
+    health_sentences::Sentence,
     mail_handoffs::{Drain, Settlement},
     permissions, Planes,
 };
@@ -150,22 +151,22 @@ impl FirstDrain {
             .take_if(|unfinished| unfinished.revoke_id == revoke_id);
     }
 
-    /// What `ck health` says while no permission from a card is used, because a
-    /// removal that has to come first isn't finished. After that, only that a removal
-    /// of a shared permission couldn't be saved.
-    pub(crate) fn health_message(&self) -> Option<String> {
+    /// What health says, to operators and to the person, while no permission from a card is
+    /// used, because a removal that has to come first isn't finished. After that, only that
+    /// a removal of a shared permission couldn't be saved.
+    pub(crate) fn health_message(&self) -> Option<(String, Sentence)> {
         let held_by = self.held_by();
         let unfinished = held_by.as_ref()?;
         if !self.draining() {
             return matches!(unfinished.why, Why::Shared(Problem::NotSaved))
-                .then(|| NOT_SAVED.to_owned());
+                .then(|| (NOT_SAVED.to_owned(), Sentence::ChangeNotSaved));
         }
         Some(match &unfinished.why {
-            Why::EmailOutstanding => "What you allowed on cards doesn't count yet, because Apple Mail is still being handed an email under a permission that you have removed since. This ends by itself once Mail has answered. If it lasts longer than a few minutes, quit Mail and open it again.".to_owned(),
-            Why::Shared(why) => format!(
+            Why::EmailOutstanding => ("What you allowed on cards doesn't count yet, because Apple Mail is still being handed an email under a permission that you have removed since. This ends by itself once Mail has answered. If it lasts longer than a few minutes, quit Mail and open it again.".to_owned(), Sentence::EmailStillHandedOver),
+            Why::Shared(why) => (format!(
                 "What you allowed on cards doesn't count yet, because a removal of a permission shared between your computers comes first and isn't finished. {}",
                 why.message()
-            ),
+            ), sentence_of(why)),
         })
     }
 

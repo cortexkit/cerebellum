@@ -22,9 +22,21 @@ use std::time::Duration;
 
 use subc_protocol::session::{HealthStatus, ModuleControlResponse};
 
-use crate::clock::{MonotonicClock, SystemClock};
+use crate::clock::{AwakeClock, MonotonicClock};
 use crate::config::HealthConfig;
 use crate::dispatch::DispatchTimingState;
+
+/// For a person: a call was given up, and what it started in an app or a browser still runs.
+/// The conversation or the app may be blocked until it ends.
+pub const ACTION_DOESNT_END: &str = "An action in an app or a browser doesn't end, so the next ones may have to wait. If this lasts longer than a few minutes, restart Browser and Computer Use: `ck module restart cerebellum`";
+
+/// For a person: an action waits in line or runs for longer than half a minute. Some do that
+/// and still end well.
+pub const ACTION_TAKES_LONG: &str = "An action of a Fonso in an app or a browser is taking unusually long, so others may have to wait. If it doesn't end, restart Browser and Computer Use: `ck module restart cerebellum`";
+
+/// For a person: the heartbeat is late. It can't mean that nothing answers any more, because
+/// the loop that is late has just answered this health check.
+pub const ANSWERS_SLOWLY: &str = "Browser and Computer Use is answering slowly at the moment, so your Fonsos may have to wait. If this lasts longer than a few minutes, restart it: `ck module restart cerebellum`";
 
 /// The insulated health state: a clock, a frozen config, and the dispatch
 /// timing atomics. The health lane reads only the atomics (via one clock
@@ -37,8 +49,10 @@ use crate::dispatch::DispatchTimingState;
 /// visible).
 #[derive(Debug)]
 pub struct HealthState {
-    /// The monotonic clock shared by the dispatch path and the health lane.
-    clock: SystemClock,
+    /// The monotonic clock shared by the dispatch path and the health lane. It
+    /// stands still while the computer sleeps: nothing here is stuck only
+    /// because the lid was closed for a night.
+    clock: AwakeClock,
     /// The frozen health configuration (thresholds).
     config: HealthConfig,
     /// The dispatch timing atomics: heartbeat, oldest queued, oldest
@@ -62,7 +76,7 @@ impl HealthState {
     /// Create the health state with a custom [`HealthConfig`] (parsed from the
     /// config file at boot). The heartbeat is stamped at construction.
     pub fn with_config(config: HealthConfig) -> Self {
-        let clock = SystemClock::new();
+        let clock = AwakeClock::new();
         let timing = std::sync::Arc::new(DispatchTimingState::new(&clock));
         Self {
             clock,
@@ -97,7 +111,7 @@ impl HealthState {
     /// the insulated health lane reads, keeping stamped instants and computed
     /// ages on a single epoch (instants from different clock epochs are not
     /// comparable).
-    pub fn clock(&self) -> &SystemClock {
+    pub fn clock(&self) -> &AwakeClock {
         &self.clock
     }
 
@@ -159,7 +173,7 @@ impl HealthState {
 
     /// Refresh the heartbeat using a custom monotonic clock (for the
     /// deterministic test harness). The wire handler uses
-    /// [`Self::stamp_heartbeat`] which uses the internal system clock.
+    /// [`Self::stamp_heartbeat`] which uses the internal clock.
     pub fn stamp_heartbeat_with_clock(&self, clock: &impl crate::clock::MonotonicClock) {
         self.timing.refresh_heartbeat(clock);
         self.heartbeat_stamped.store(1, Ordering::SeqCst);
@@ -168,7 +182,8 @@ impl HealthState {
     /// Build the insulated health report: a mechanical mapper over the stamped
     /// atomics. This never blocks on a lock and never forms its own opinion.
     /// The wire-visible response is `ModuleControlResponse::HealthCheck {
-    /// status, detail, metrics }`, and `metrics` retains the established keys
+    /// status, detail, metrics, summary }`. `summary` is the one sentence for a
+    /// person, and `metrics` retains the established keys
     /// (`heartbeatAgeSecs`, `oldestQueuedAgeSecs`, `oldestInFlightAgeSecs`,
     /// `heartbeatThresholdSecs`, `queueAgeThresholdSecs`, `inFlightAgeThresholdSecs`) expected by
     /// health-check clients.
@@ -214,6 +229,24 @@ impl HealthState {
             None
         };
 
+        // What was given up and still runs can block the next actions, so it comes first.
+        // The module that embeds this has the same order in its own list.
+        let too_old = |age: Option<Duration>, limit| age.is_some_and(|age| age > limit);
+        let summary = if status != HealthStatus::Degraded {
+            None
+        } else if detached > 0 {
+            Some(ACTION_DOESNT_END)
+        } else if too_old(ages.oldest_queued_age, self.config.queue_age_threshold())
+            || too_old(
+                ages.oldest_in_flight_age,
+                self.config.in_flight_age_threshold(),
+            )
+        {
+            Some(ACTION_TAKES_LONG)
+        } else {
+            Some(ANSWERS_SLOWLY)
+        };
+
         let metrics = serde_json::json!({
             "inFlightActions": self.timing.in_flight(),
             "awaitingConsent": self.timing.awaiting_consent(),
@@ -230,7 +263,7 @@ impl HealthState {
             status,
             detail,
             metrics: Some(metrics),
-            summary: None,
+            summary: summary.map(str::to_owned),
         }
     }
 
@@ -367,32 +400,49 @@ mod tests {
             in_flight_age_stale_ms: 50_000,
             ..HealthConfig::default()
         });
-        for (queued, flight, expected, reason) in [
+        for (heartbeat, queued, flight, expected, reason, sentence) in [
             (
+                0,
                 11,
                 40,
                 HealthStatus::Degraded,
                 Some("oldest queued action 11s stale"),
+                Some(ACTION_TAKES_LONG),
             ),
             (
+                0,
                 9,
                 51,
                 HealthStatus::Degraded,
                 Some("oldest in-flight action 51s stale"),
+                Some(ACTION_TAKES_LONG),
             ),
-            (9, 40, HealthStatus::Ok, None),
+            (
+                3,
+                9,
+                40,
+                HealthStatus::Degraded,
+                Some("dispatch heartbeat 3s stale"),
+                Some(ANSWERS_SLOWLY),
+            ),
+            (0, 9, 40, HealthStatus::Ok, None, None),
         ] {
-            let ModuleControlResponse::HealthCheck { status, detail, .. } =
-                state.report_ages(HealthAges {
-                    heartbeat_age: Duration::ZERO,
-                    oldest_queued_age: Some(Duration::from_secs(queued)),
-                    oldest_in_flight_age: Some(Duration::from_secs(flight)),
-                })
+            let ModuleControlResponse::HealthCheck {
+                status,
+                detail,
+                summary,
+                ..
+            } = state.report_ages(HealthAges {
+                heartbeat_age: Duration::from_secs(heartbeat),
+                oldest_queued_age: Some(Duration::from_secs(queued)),
+                oldest_in_flight_age: Some(Duration::from_secs(flight)),
+            })
             else {
                 panic!("health report")
             };
             assert_eq!(status, expected);
             assert_eq!(detail.as_deref(), reason);
+            assert_eq!(summary.as_deref(), sentence);
         }
     }
 
@@ -655,7 +705,7 @@ mod detached_worker_tests {
             status,
             metrics: Some(metrics),
             detail,
-            summary: None,
+            summary,
         } = state.report()
         else {
             panic!("health report")
@@ -664,6 +714,7 @@ mod detached_worker_tests {
         assert_eq!(metrics["detachedWorkers"], 2);
         assert_eq!(metrics["inFlightActions"], 0);
         assert!(detail.unwrap().contains("2 detached workers"));
+        assert_eq!(summary.as_deref(), Some(ACTION_DOESNT_END));
         drop(first);
         assert_eq!(state.detached_workers(), 1);
         drop(second);
