@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -82,13 +82,93 @@ impl LoginJournalEvidence {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     version: u64,
     profiles: BTreeMap<String, BTreeMap<String, ProfileFacts>>,
     #[serde(skip)]
     seeded_legacy: BTreeSet<(String, String, String)>,
+    /// Keep known facts after a failed save, but do not use them to prove that a
+    /// site is signed out until the file can be saved again.
+    #[serde(skip)]
+    dirty: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            version: SIGNED_IN_FORMAT.version,
+            profiles: BTreeMap::new(),
+            seeded_legacy: BTreeSet::new(),
+            dirty: false,
+        }
+    }
+}
+
+enum LoadError {
+    Unavailable(String),
+    Damaged(Vec<u8>, String),
+}
+
+fn load(path: &Path) -> Result<State, LoadError> {
+    let bytes = match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(error) => return Err(LoadError::Unavailable(error.to_string())),
+        Ok(bytes) => bytes,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => return Err(LoadError::Damaged(bytes, error.to_string())),
+    };
+    if let Some(version) = value["version"].as_u64() {
+        if version != SIGNED_IN_FORMAT.version {
+            return Err(LoadError::Unavailable(
+                "unsupported signed-in domains version".into(),
+            ));
+        }
+    }
+    let state: State = match serde_json::from_value(value) {
+        Ok(state) => state,
+        Err(error) => return Err(LoadError::Damaged(bytes, error.to_string())),
+    };
+    if state
+        .profiles
+        .values()
+        .flat_map(|profiles| profiles.values())
+        .flat_map(|facts| facts.domains.iter())
+        .any(|domain| crate::public_suffix::registrable_domain(domain).as_deref() != Some(domain))
+    {
+        return Err(LoadError::Damaged(bytes, "invalid signed-in domain".into()));
+    }
+    Ok(state)
+}
+
+fn archive_damaged(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let directory = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+    loop {
+        let archive = directory.join(format!(
+            "{FILE_NAME}.corrupt.{}.{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match cerebellum_core::private_fs::create_new_file(&archive) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+            Ok(mut file) => {
+                // Preserve the damaged bytes before the live file is replaced.
+                let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = written {
+                    let _ = fs::remove_file(archive);
+                    return Err(error);
+                }
+                #[cfg(not(windows))]
+                cerebellum_core::private_fs::sync_directory(directory)?;
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// Shared by authorization, the login handoff and the install-time grant check.
@@ -109,11 +189,7 @@ impl Default for SignedInDomains {
         Self {
             path: None,
             floor: FormatFloor::isolated(),
-            state: Mutex::new(Ok(State {
-                version: SIGNED_IN_FORMAT.version,
-                profiles: BTreeMap::new(),
-                seeded_legacy: BTreeSet::new(),
-            })),
+            state: Mutex::new(Ok(State::default())),
             ended: EndedAgents::default(),
         }
     }
@@ -122,34 +198,9 @@ impl Default for SignedInDomains {
 impl SignedInDomains {
     /// Opening a missing store creates neither the file nor its format floor.
     pub fn open(path: PathBuf) -> Self {
-        let state = match fs::read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(State {
-                version: SIGNED_IN_FORMAT.version,
-                profiles: BTreeMap::new(),
-                seeded_legacy: BTreeSet::new(),
-            }),
-            Err(error) => Err(error.to_string()),
-            Ok(bytes) => (|| {
-                let value: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                if value["version"].as_u64() != Some(SIGNED_IN_FORMAT.version) {
-                    return Err("unsupported signed-in domains version".into());
-                }
-                let state: State = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                if state
-                    .profiles
-                    .values()
-                    .flat_map(|profiles| profiles.values())
-                    .flat_map(|facts| facts.domains.iter())
-                    .any(|domain| {
-                        crate::public_suffix::registrable_domain(domain).as_deref() != Some(domain)
-                    })
-                {
-                    return Err("invalid signed-in domain".into());
-                }
-                Ok(state)
-            })(),
-        };
+        let state = load(&path).map_err(|error| match error {
+            LoadError::Unavailable(reason) | LoadError::Damaged(_, reason) => reason,
+        });
         Self {
             floor: FormatFloor::governing(&path),
             path: Some(path),
@@ -253,21 +304,17 @@ impl SignedInDomains {
                 );
             }
         }
-        if let Err(error) = self.save(state) {
-            *locked = Err(error.clone());
-            return Err(error);
-        }
-        Ok(())
+        self.persist(state)
     }
 
     pub fn contains_profile(&self, agent: &str, profile: &str) -> bool {
         match self.state.lock() {
             Ok(locked) => match locked.as_ref() {
-                Ok(state) => state
+                Ok(state) if !state.dirty => state
                     .profiles
                     .get(agent)
                     .is_some_and(|profiles| profiles.contains_key(profile)),
-                Err(_) => true,
+                _ => true,
             },
             Err(_) => true,
         }
@@ -314,11 +361,7 @@ impl SignedInDomains {
         state
             .seeded_legacy
             .insert((agent.into(), profile.into(), uuid.into()));
-        if let Err(error) = self.save(state) {
-            *locked = Err(error.clone());
-            return Err(error);
-        }
-        Ok(())
+        self.persist(state)
     }
 
     pub fn is_signed_in(&self, agent: &str, profile: &str, origin: &str) -> bool {
@@ -327,7 +370,7 @@ impl SignedInDomains {
         };
         match self.state.lock() {
             Ok(state) => match state.as_ref() {
-                Ok(state) => state
+                Ok(state) if !state.dirty => state
                     .profiles
                     .get(agent)
                     .and_then(|profiles| profiles.get(profile))
@@ -335,7 +378,7 @@ impl SignedInDomains {
                         facts.signed_in_coverage == SignedInCoverage::Incomplete
                             || facts.domains.contains(&domain)
                     }),
-                Err(_) => true,
+                _ => true,
             },
             Err(_) => true,
         }
@@ -349,7 +392,7 @@ impl SignedInDomains {
     pub(crate) fn has_login_evidence(&self, agent: &str, profile: &str) -> bool {
         match self.state.lock() {
             Ok(state) => match state.as_ref() {
-                Ok(state) => state
+                Ok(state) if !state.dirty => state
                     .profiles
                     .get(agent)
                     .and_then(|profiles| profiles.get(profile))
@@ -357,7 +400,7 @@ impl SignedInDomains {
                         facts.signed_in_coverage == SignedInCoverage::Incomplete
                             || !facts.domains.is_empty()
                     }),
-                Err(_) => true,
+                _ => true,
             },
             Err(_) => true,
         }
@@ -394,6 +437,23 @@ impl SignedInDomains {
             .lock()
             .map_err(|_| "signed-in domains lock poisoned".to_string())?;
         self.refuse_ended(agent)?;
+        if locked.is_err() {
+            if let Some(path) = &self.path {
+                *locked = match load(path) {
+                    Ok(state) => Ok(state),
+                    Err(LoadError::Unavailable(reason)) => Err(reason),
+                    Err(LoadError::Damaged(bytes, _)) => {
+                        archive_damaged(path, &bytes)
+                            .map(|()| State {
+                                // Without trusted login facts, no existing profile is known clean.
+                                dirty: true,
+                                ..State::default()
+                            })
+                            .map_err(|error| error.to_string())
+                    }
+                };
+            }
+        }
         let state = locked.as_mut().map_err(|error| error.clone())?;
         let facts = state
             .profiles
@@ -415,15 +475,10 @@ impl SignedInDomains {
         if let Some(domain) = domain {
             changed |= facts.domains.insert(domain);
         }
-        if !changed {
+        if !changed && !state.dirty {
             return Ok(());
         }
-        if let Err(error) = self.save(state) {
-            // A failed write is not evidence that the profile is signed out.
-            *locked = Err(error.clone());
-            return Err(error);
-        }
-        Ok(())
+        self.persist(state)
     }
 
     /// Every agent that the file names.
@@ -448,13 +503,19 @@ impl SignedInDomains {
         let Some(removed) = state.profiles.remove(agent) else {
             return Ok(0);
         };
-        if let Err(error) = self.save(state) {
+        if let Err(error) = self.persist(state) {
             // The file may still have the row, so keep it for the next attempt.
             state.profiles.insert(agent.to_owned(), removed);
             return Err(error);
         }
         state.seeded_legacy.retain(|(owner, _, _)| owner != agent);
         Ok(removed.len())
+    }
+
+    fn persist(&self, state: &mut State) -> Result<(), String> {
+        let result = self.save(state);
+        state.dirty = result.is_err();
+        result
     }
 
     fn save(&self, state: &State) -> Result<(), String> {
@@ -554,15 +615,67 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_login_store_requires_consent_and_is_not_overwritten() {
+    fn a_damaged_login_store_is_kept_beside_its_careful_replacement() {
         let scratch = cortexkit_test_support::ScratchDir::new("signed-in-domains-corrupt");
         let path = scratch.join(FILE_NAME);
         fs::write(&path, b"corrupt").unwrap();
         let store = SignedInDomains::open(path.clone());
         assert!(store.is_signed_in("agent", "default", "https://example.com"));
         assert!(store
+            .record_handoff("agent", "default", "https://example.com")
+            .is_ok());
+        let archive = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("signed-in-domains.json.corrupt.")
+            })
+            .unwrap();
+        assert_eq!(fs::read(archive.path()).unwrap(), b"corrupt");
+        let reopened = SignedInDomains::open(path);
+        assert!(reopened.is_signed_in("agent", "default", "https://example.org"));
+        assert!(reopened.is_signed_in("another-agent", "default", "https://example.org"));
+    }
+
+    #[test]
+    fn the_next_login_record_retries_a_failed_save_without_losing_facts() {
+        let scratch = cortexkit_test_support::ScratchDir::new("signed-in-domains-save");
+        let path = scratch.join(FILE_NAME);
+        let store = SignedInDomains::open(path.clone());
+        // A directory at the destination makes the otherwise valid save fail.
+        fs::create_dir(&path).unwrap();
+        assert!(store
+            .initialize_profile("agent", "default", "fresh", true)
+            .is_err());
+        assert!(store
             .record("agent", "default", "https://example.com")
             .is_err());
-        assert_eq!(fs::read(path).unwrap(), b"corrupt");
+        assert!(store.is_signed_in("agent", "default", "https://example.net"));
+        fs::remove_dir(&path).unwrap();
+        store
+            .record("agent", "default", "https://example.org")
+            .unwrap();
+
+        let reopened = SignedInDomains::open(path);
+        assert!(reopened.is_signed_in("agent", "default", "https://example.com"));
+        assert!(reopened.is_signed_in("agent", "default", "https://example.org"));
+        assert!(!reopened.is_signed_in("agent", "default", "https://example.net"));
+    }
+
+    #[test]
+    fn an_unknown_store_version_is_not_replaced() {
+        let scratch = cortexkit_test_support::ScratchDir::new("signed-in-domains-newer");
+        let path = scratch.join(FILE_NAME);
+        let bytes = br#"{"version":42,"profiles":{}}"#;
+        fs::write(&path, bytes).unwrap();
+        let store = SignedInDomains::open(path.clone());
+        assert!(store
+            .record_handoff("agent", "default", "https://example.com")
+            .is_err());
+        assert!(store.is_signed_in("agent", "default", "https://example.org"));
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 }

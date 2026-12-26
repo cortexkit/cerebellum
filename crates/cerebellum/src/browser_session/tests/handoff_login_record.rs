@@ -92,7 +92,7 @@ fn a_handoff_counts_as_a_possible_login_everywhere_however_it_ends() {
 fn a_handoff_whose_possible_login_cannot_be_saved_shows_no_window() {
     let scratch = cortexkit_test_support::ScratchDir::new("handoff-login-unsaved");
     let path = scratch.join("signed-in-domains.json");
-    std::fs::write(&path, b"not a record").unwrap();
+    std::fs::create_dir(&path).unwrap();
     let sessions =
         BrowserSessions::default().with_signed_in_domains(Arc::new(SignedInDomains::open(path)));
     let clock = FakeClock::new();
