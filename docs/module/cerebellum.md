@@ -267,12 +267,7 @@ No approval allows these:
 
 Other user accounts on the same computer can't reach a Fonso's own browser, your handed-over Chrome tabs, or desktop control, on any platform.
 
-Programs running under your own account are a different matter:
-
-- **On macOS**, they are kept out of the Fonso's own browser and out of Browser and Computer Use itself.
-- **On Windows and Linux**, they can't be kept out. Any program running as you can read the sign-ins saved in a Fonso's own browser, pretend to be the Alfonso extension, and interfere with what a Fonso is doing on screen. Browser and Computer Use makes this harder, but no program can fully protect itself from another program running in the same account. On Windows, such a program can also take over some background threads that Windows and its libraries start inside Chrome and inside Browser and Computer Use.
-
-This includes a Fonso's own shell commands, which run as you. On Windows and Linux, treat anything a Fonso can run as able to reach the sign-ins in its own browser. The real protection is running those commands in a sandbox, which CortexKit is building.
+Programs running under your own account are a different matter. They can't be kept out, on any system, and that includes a Fonso's own shell commands. Such a program can, for example, use the sign-ins saved in a Fonso's own browser or interfere with what a Fonso is doing on screen. What this means and how you can protect yourself: [The security model](https://docs.cortexkit.io/how-it-works/security-model).
 
 **Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If a Tab hasn't left a field with one line by then, it types nothing more. If an app takes longer after a new line, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
 

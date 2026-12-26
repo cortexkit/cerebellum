@@ -17,6 +17,7 @@ const BRING_TO_FRONT: &str = "\"Page.bringToFront\"";
 const ACTIVATE_TARGET: &str = "\"Target.activateTarget\"";
 const SET_WINDOW_BOUNDS: &str = "\"Browser.setWindowBounds\"";
 const SET_FOREGROUND: &str = "set_foreground_window";
+const FRONT_FOR_PERSON: &str = "request_foreground_for_person";
 const FLASH_TASKBAR: &str = "flash_taskbar_button";
 
 const FRONTING: &[&str] = &[
@@ -24,6 +25,7 @@ const FRONTING: &[&str] = &[
     ACTIVATE_TARGET,
     SET_WINDOW_BOUNDS,
     SET_FOREGROUND,
+    FRONT_FOR_PERSON,
     FLASH_TASKBAR,
     "SetForegroundWindow",
     "FlashWindowEx",
@@ -58,7 +60,7 @@ const HANDOFF: &[(&str, &str, &[&str])] = &[
         &[
             "present_window",
             "present_windowed",
-            SET_FOREGROUND,
+            FRONT_FOR_PERSON,
             FLASH_TASKBAR,
         ],
     ),
@@ -248,12 +250,13 @@ fn type_field() { command("Page.bringToFront"); }
 fn browser_focus_scanner_sees_windows_fronting_outside_the_handoff() {
     let source = r#"pub(crate) fn present_window() {
     driver.present_windowed();
-    cerebellum_windows::set_foreground_window(1);
+    fronting::request_foreground_for_person(1);
     cerebellum_windows::flash_taskbar_button(1);
 }
 fn observe_window() { cerebellum_windows::set_foreground_window (1); }
 use cerebellum_windows::flash_taskbar_button as renamed_flash;
 fn native() { FlashWindowEx(info); }
+fn navigate() { fronting::request_foreground_for_person(1); }
 // set_foreground_window is a foreground request.
 #[cfg(test)] fn fixture() { cerebellum_windows::set_foreground_window(1); }"#;
     assert_eq!(
@@ -263,7 +266,8 @@ fn native() { FlashWindowEx(info); }
             vec![
                 (6, SET_FOREGROUND),
                 (7, FLASH_TASKBAR),
-                (8, "FlashWindowEx")
+                (8, "FlashWindowEx"),
+                (9, FRONT_FOR_PERSON)
             ]
         )
     );

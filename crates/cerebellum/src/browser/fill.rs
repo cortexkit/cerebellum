@@ -2462,7 +2462,7 @@ mod tests {
             asked: true,
         }
         .remedy()
-        .contains("call fill_login again"));
+        .contains("Call fill_login again"));
     }
 
     #[test]
