@@ -8,10 +8,11 @@ use cerebellum_windows::{
 };
 
 use crate::browser_session::NavigationDriveError;
-use crate::login_capture::WINDOWS_FOREGROUND_REFUSAL;
 
 use super::LiveProcess;
 
+const WINDOWS_FOREGROUND_REFUSAL: &str =
+    "Windows kept the browser window behind other windows; its taskbar button is flashing";
 const FOREGROUND_SETTLE: Duration = Duration::from_millis(250);
 const FOREGROUND_POLL: Duration = Duration::from_millis(10);
 

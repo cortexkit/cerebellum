@@ -216,26 +216,3 @@ async fn an_error_text_that_is_not_a_network_error_name_is_left_out() {
         .await;
     }
 }
-
-/// A window Windows wouldn't bring to the front keeps its own refusal.
-#[tokio::test]
-async fn a_foreground_refusal_keeps_its_stage_and_its_journal_record() {
-    let fixture = fixture();
-    fixture.launcher.script.lock().unwrap().present_error =
-        Some(CapturePresentError::WindowsForegroundDenied);
-    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
-    assert_eq!(
-        outcome.reply,
-        json!({
-            "outcome": "capture_launch_failed",
-            "stage": "present",
-            "message": "Windows kept the browser window behind other windows; its taskbar button is flashing",
-            "remedy": "retry the capture",
-        })
-    );
-    assert_eq!(
-        told(&outcome.reply),
-        "Windows kept the browser window behind other windows; its taskbar button is flashing.\nRetry the capture.\nStage: present."
-    );
-    assert_eq!(outcome.journal.outcome, "refused:capture_launch_failed");
-}

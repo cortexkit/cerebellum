@@ -24,8 +24,8 @@ use crate::{
     },
     login_capture::{
         CaptureBrowser, CaptureDriveError, CaptureEnv, CaptureFs, CaptureLaunchRefusal,
-        CaptureLauncher, CaptureNavigateError, CapturePlacement, CapturePresentError,
-        CaptureScratch, CookieHeader, CookieHeaderError, HostFs, ResidueEntry, SessionProbe,
+        CaptureLauncher, CaptureNavigateError, CapturePlacement, CaptureScratch, CookieHeader,
+        CookieHeaderError, HostFs, ResidueEntry, SessionProbe, SignInWindow,
     },
     profile::{HeldManagedRoot, ProfileLifecycle, RootError},
     profile_custody::{GenerationObservation, ProfileCustodyKey, SupervisorGeneration},
@@ -469,17 +469,12 @@ impl CaptureBrowser for WindowsCaptureBrowser {
             .map_err(Into::into)
     }
 
-    fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError> {
-        self.process()?
-            .present_window(CONTEXT, deadline_ms)
-            .map_err(|error| match error {
-                WindowPresentationError::ForegroundDenied => {
-                    CapturePresentError::WindowsForegroundDenied
-                }
-                WindowPresentationError::Navigation(error) => {
-                    CapturePresentError::Drive(error.into())
-                }
-            })
+    fn present(&mut self, deadline_ms: u64) -> Result<SignInWindow, CaptureDriveError> {
+        match self.process()?.present_window(CONTEXT, deadline_ms) {
+            Ok(()) => Ok(SignInWindow::InFront),
+            Err(WindowPresentationError::ForegroundDenied) => Ok(SignInWindow::BehindOtherWindows),
+            Err(WindowPresentationError::Navigation(error)) => Err(error.into()),
+        }
     }
 
     fn main_frame_url(&mut self, deadline_ms: u64) -> Result<String, CaptureDriveError> {

@@ -51,6 +51,8 @@ use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, Severi
 use serde_json::{json, Value};
 
 use super::audit_thread;
+#[cfg(target_os = "linux")]
+use super::{APP_UPDATED, APP_UPDATED_REMEDY};
 use crate::computer_grants::{ConsentRefusal, GrantCaller, TakeoverDispatch};
 use crate::management::ManagementPlane;
 use crate::CancelHandle;
@@ -559,6 +561,7 @@ fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
         }),
         pointer::NOT_FRONTMOST => return refusal_reply(&DispatchError::TargetFocusMismatch),
         pointer::UNVERIFIABLE => ("dispatch_failed", "The pointer recipient or button state could not be verified. Call read_state before you try again."),
+        APP_UPDATED => ("dispatch_failed", APP_UPDATED_REMEDY),
         "user_idle_below_threshold" => ("not_idle", "The person is using the computer, so nothing was done. Wait until they have stepped away, or ask them."),
         "human_or_ambiguous_input" => ("user_seized_control", "The person, or another program, used the mouse or keyboard, so the action was stopped. Ask them before you try again."),
         _ => ("dispatch_failed", "The pointer action stopped before it finished. Call read_state before you try again."),
@@ -1306,7 +1309,11 @@ where
                 session
                     .verify_bound(&grant)
                     .await
-                    .map_err(|_| image_unknown())?;
+                    .map_err(|reason| match reason {
+                        APP_UPDATED => json!({"outcome": "dispatch_failed", "reason": reason,
+                            "remedy": APP_UPDATED_REMEDY}),
+                        _ => image_unknown(),
+                    })?;
                 let points: Vec<_> = points
                     .into_iter()
                     .map(|point| desktop(&image, point))
@@ -2000,6 +2007,36 @@ mod tests {
         let platform = refusal_reply(&DispatchError::Platform);
         assert_eq!(platform["outcome"], "dispatch_failed");
         assert_eq!(platform["reason"], "platform_error");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pointer_action_in_an_updated_app_asks_the_person_to_open_it_again() {
+        use cerebellum_computer::platform::linux::pointer;
+        use cerebellum_computer::platform::process_event::ProcessEventRefusal;
+        use cerebellum_computer::platform::vocabulary::validate_capability_result;
+
+        for (reason, remedy) in [
+            (
+                "image_replaced_since_launch",
+                "The app was updated while it was open, so it can't be used until it starts again. Ask the person to close and open it.",
+            ),
+            (
+                "stale_reference",
+                "The pointer recipient or button state could not be verified. Call read_state before you try again.",
+            ),
+        ] {
+            let reply = linux_pointer_refusal(&DispatchError::SyntheticSequenceFailed {
+                posts_returned: 0,
+                refusal: ProcessEventRefusal::WindowServerUnreadable {
+                    reason: pointer::target_refusal(reason).into(),
+                },
+                held_state: HeldStateDisposition::NoneHeld,
+            });
+            assert_eq!(reply["outcome"], "dispatch_failed");
+            assert_eq!(reply["remedy"], remedy);
+            validate_capability_result("computer.takeover_click", &reply).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]

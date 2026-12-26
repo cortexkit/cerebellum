@@ -31,7 +31,7 @@ Other modules it works with:
 
 ### Let a Fonso browse in its own browser
 
-1. Install Google Chrome Stable if it isn't already installed. Setup has turned the Fonso's browser on. If you turned it off, choose **Automatic** under **Fonso browser** in Settings and restart Browser and Computer Use.
+1. Install Google Chrome Stable if it isn't already installed. Setup has turned the Fonso's browser on. If you turned it off, choose **Automatic** under **Fonso browser** in Settings and restart Browser and Computer Use with `ck module restart cerebellum`.
 2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the Alfonso apps.
 3. Choose how long the approval lasts, or decline.
 
@@ -298,7 +298,7 @@ Whoever opens encrypted connections on your network can read what the Fonso's br
 
 ## Settings
 
-You can change these settings in the Settings screen of the Alfonso desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call, and the notice about macOS's permission windows changes right away; the other settings apply when the module restarts.
+You can change these settings in the Settings screen of the Alfonso desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call, and the notice about macOS's permission windows changes right away; the other settings apply when Browser and Computer Use restarts, for example with `ck module restart cerebellum`.
 
 ### `/health/dispatch_heartbeat_stale_ms`
 
@@ -404,7 +404,7 @@ On Windows, `ck doctor` checks for leftover Fonso browser sessions regardless of
 - "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
 - "Couldn't check whether programs running as you can change your Chrome install."
 - "The Chrome set for your Fonsos is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
-- "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use."
+- "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use with `ck module restart cerebellum`."
 - "Couldn't tell whether a Chrome window started for your Fonsos is still in use."
 
 On macOS and Linux, `ck doctor` and `ck health cerebellum` tell you for seven days when Browser and Computer Use started and found that other accounts on this computer could change your saved permissions, for example after a backup was restored. It closes the folder or file at that start and keeps your permissions. Look through them, because another account may have changed them.

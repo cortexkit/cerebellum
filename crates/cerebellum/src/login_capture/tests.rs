@@ -28,6 +28,7 @@ mod launch_refusal_tests;
 mod navigate_tests;
 #[cfg(any(target_os = "linux", all(windows, windows_agent_browser_reviewed)))]
 pub(crate) mod real_browser_tests;
+mod window_behind_tests;
 
 fn accepted() -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(
@@ -1199,7 +1200,11 @@ async fn created_and_replaced_each_reply_captured_with_the_vault_fields() {
 #[tokio::test]
 async fn each_vault_refusal_is_capture_not_stored_with_its_reason_and_remedy() {
     for (class, code, remedy) in [
-        ("permanent", "not_found", "deposit grant"),
+        (
+            "permanent",
+            "not_found",
+            "the vault doesn't know yet that Browser and Computer Use may save logins",
+        ),
         (
             "permanent",
             "not_permitted",
@@ -1282,7 +1287,11 @@ async fn every_fixture_reply_gives_the_capture_reply_it_should() {
     for (code, remedy, calls) in [
         ("invalid_id", "internal fault", None),
         ("invalid_payload", "internal fault", None),
-        ("not_found", "deposit grant", None),
+        (
+            "not_found",
+            "the vault doesn't know yet that Browser and Computer Use may save logins",
+            None,
+        ),
         (
             "not_permitted",
             "operator-managed vault record already holds cookie:example.com:ada",
@@ -2015,51 +2024,6 @@ async fn unchanged_inputs_wait_for_the_retry_interval() {
     for gap in &gaps {
         assert!(*gap >= retry, "re-verified after {gap:?}: {gaps:?}");
     }
-}
-
-#[tokio::test]
-async fn windows_foreground_refusal_passes_capture_login_result_schema() {
-    let fixture = fixture();
-    fixture.launcher.script.lock().unwrap().present_error =
-        Some(CapturePresentError::WindowsForegroundDenied);
-
-    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
-    assert_eq!(outcome.reply["outcome"], "capture_launch_failed");
-    assert_eq!(outcome.reply["stage"], "present");
-    validate(&outcome.reply);
-}
-
-#[tokio::test]
-async fn foreground_refusal_never_sends_a_handoff_and_disposes_the_profile() {
-    let fixture = fixture();
-    fixture.launcher.script.lock().unwrap().present_error =
-        Some(CapturePresentError::WindowsForegroundDenied);
-    let (notify, notified) = tokio::sync::oneshot::channel();
-    let request = ollama();
-    let script = allow().script();
-    let call = CaptureCall {
-        accepted: &accepted(),
-        grants: &Arc::new(ComputerGrants::in_memory()),
-        consent: consent(&script, &request, true),
-        cancelled: || false,
-    };
-    let (outcome, handed_off) = tokio::join!(
-        fixture
-            .module
-            .run_notifying(&request, call, Some(notify), None),
-        async { notified.await.is_ok() }
-    );
-    assert!(!handed_off);
-    assert_eq!(outcome.reply["outcome"], "capture_launch_failed");
-    assert_eq!(outcome.reply["stage"], "present");
-    assert_eq!(
-        outcome.reply["message"],
-        "Windows kept the browser window behind other windows; its taskbar button is flashing"
-    );
-    assert!(!fixture.events.contains_prefix("cookie_names:"));
-    assert!(fixture.events.contains_prefix("browser_closed"));
-    assert!(fixture.events.contains_prefix("profile_deleted"));
-    nothing_captured(&fixture);
 }
 
 #[tokio::test]

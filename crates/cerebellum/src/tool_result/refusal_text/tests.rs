@@ -121,7 +121,11 @@ fn every_text_is_plain_and_ends_as_a_sentence() {
     for (code, text) in TEXTS.iter().copied().chain(causes) {
         assert!(text.ends_with('.'), "{code}: {text}");
         assert!(!text.contains(['{', '}', ';', '—', '\n']), "{code}: {text}");
-        let words = text.to_lowercase();
+        // The person types this command as it stands, so its words may appear
+        // there and nowhere else.
+        let words = text
+            .replace("`ck module restart cerebellum`", "")
+            .to_lowercase();
         for ours in [
             "cdp",
             "epoch",

@@ -370,6 +370,38 @@ fn every_refusal_reason_has_its_own_remedy_or_a_text() {
     );
 }
 
+/// Nobody can follow "restart Browser and Computer Use" without knowing how,
+/// so every sentence that asks for it names the command.
+#[test]
+fn every_sentence_that_asks_for_a_restart_names_the_command() {
+    const ASKS: &str = "estart Browser and Computer Use";
+    const COMMAND: &str = " with `ck module restart cerebellum`";
+    let mut files = Vec::new();
+    rust_files(&crate_root().join("src"), &mut files);
+    let test_files = source_scan::test_only_module_files(&files);
+    let mut sentences = 0;
+    let mut without = Vec::new();
+    for file in files.iter().filter(|file| !test_files.contains(file)) {
+        let source = std::fs::read_to_string(file).expect("read a source file");
+        for (number, line) in source_scan::shipped_lines(&source) {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for rest in after(&line, ASKS) {
+                sentences += 1;
+                if !rest.starts_with(COMMAND) {
+                    without.push(format!("{}:{number}", file.display()));
+                }
+            }
+        }
+    }
+    assert!(
+        without.is_empty(),
+        "add{COMMAND} to the sentences at {without:#?}"
+    );
+    assert!(sentences >= 8, "only {sentences} sentences were found");
+}
+
 /// A new code is seen in every form the sources write one in, and one that
 /// has its remedy beside it isn't reported.
 #[test]

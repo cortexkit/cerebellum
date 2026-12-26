@@ -37,6 +37,47 @@ pub async fn disconnect_client(bus: Bus) {
     bus.0.close().await.unwrap();
 }
 
+/// How the stand-in answers whether the desktop's accessibility support is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchReading {
+    On,
+    Off,
+    Unreadable,
+    /// The question is never answered.
+    Slow,
+}
+
+struct Status {
+    reading: SwitchReading,
+    reads: Arc<AtomicUsize>,
+}
+
+#[zbus::interface(name = "org.a11y.Status")]
+impl Status {
+    #[zbus(property)]
+    async fn is_enabled(&self) -> fdo::Result<bool> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        match self.reading {
+            SwitchReading::On => Ok(true),
+            SwitchReading::Off => Ok(false),
+            SwitchReading::Unreadable => Err(fdo::Error::Failed("unreadable".into())),
+            SwitchReading::Slow => std::future::pending().await,
+        }
+    }
+}
+
+/// The desktop's service that names the accessibility switch.
+pub struct TestAccessibilitySwitch {
+    reads: Arc<AtomicUsize>,
+    _connection: Connection,
+}
+
+impl TestAccessibilitySwitch {
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
 pub struct TestAtspiBus {
     daemon: Child,
     pub selected: AccessibilityBus,
@@ -203,6 +244,30 @@ impl TestAtspiBus {
             .lock()
             .unwrap()
             .contains(&(app.to_owned(), event.to_owned()))
+    }
+
+    /// Serve the switch on this bus, as a session bus does.
+    pub async fn serve_accessibility_switch(
+        &self,
+        reading: SwitchReading,
+    ) -> TestAccessibilitySwitch {
+        let reads = Arc::default();
+        let connection = Builder::address(self.selected.address.as_str())
+            .name("org.a11y.Bus")
+            .serve_at(
+                "/org/a11y/bus",
+                Status {
+                    reading,
+                    reads: Arc::clone(&reads),
+                },
+            )
+            .build()
+            .await
+            .unwrap();
+        TestAccessibilitySwitch {
+            reads,
+            _connection: connection,
+        }
     }
 
     pub async fn app(&self, name: &str) -> TestAtspiApp {

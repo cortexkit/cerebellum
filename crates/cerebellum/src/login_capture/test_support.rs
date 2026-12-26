@@ -19,9 +19,8 @@ use super::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use super::{
     BackupExclusion, CaptureBrowser, CaptureCandidate, CaptureDriveError, CaptureEnv, CaptureFs,
     CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CaptureNavigateError, CapturePlacement,
-    CapturePresentError, CookieHeader, CookieHeaderError, ProfileIdentity, RemovalGate,
-    ResidueEntry, ScratchEvidence, ScratchIdentity, ScratchKind, SessionProbe, StableIdentity,
-    ToolError,
+    CookieHeader, CookieHeaderError, ProfileIdentity, RemovalGate, ResidueEntry, ScratchEvidence,
+    ScratchIdentity, ScratchKind, SessionProbe, SignInWindow, StableIdentity, ToolError,
 };
 use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
 
@@ -527,7 +526,9 @@ pub(crate) struct BrowserScript {
     pub(crate) window_gone: bool,
     /// How the first reads of the cookies fail, in order.
     pub(crate) cookie_read_errors: VecDeque<NavigationDriveError>,
-    pub(crate) present_error: Option<CapturePresentError>,
+    pub(crate) present_error: Option<CaptureDriveError>,
+    /// The system keeps the window behind the others.
+    pub(crate) window_behind: bool,
     pub(crate) close_fails: bool,
     /// The close panics, as browser work that fails part way.
     pub(crate) close_panics: bool,
@@ -557,6 +558,7 @@ impl Default for BrowserScript {
             window_gone: false,
             cookie_read_errors: VecDeque::new(),
             present_error: None,
+            window_behind: false,
             close_fails: false,
             close_panics: false,
             verifications: vec![ScriptedVerification::works()],
@@ -807,10 +809,17 @@ impl CaptureBrowser for FakeBrowser {
             .map_or(Ok(()), |error| Err(error.into()))
     }
 
-    fn present(&mut self, _deadline_ms: u64) -> Result<(), CapturePresentError> {
+    fn present(&mut self, _deadline_ms: u64) -> Result<SignInWindow, CaptureDriveError> {
         self.events.push("present");
-        self.failed = self.script.present_error.is_some();
-        self.script.present_error.clone().map_or(Ok(()), Err)
+        if let Some(error) = self.script.present_error.clone() {
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(if self.script.window_behind {
+            SignInWindow::BehindOtherWindows
+        } else {
+            SignInWindow::InFront
+        })
     }
 
     fn main_frame_url(&mut self, _deadline_ms: u64) -> Result<String, CaptureDriveError> {

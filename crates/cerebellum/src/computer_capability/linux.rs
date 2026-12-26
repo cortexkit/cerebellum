@@ -35,6 +35,7 @@ use super::{
     RunningComputerPlane,
 };
 use super::{JournalStorage, MonotonicClock, Redactor, ServeContext, SeverityTaxonomy};
+use super::{APP_UPDATED, APP_UPDATED_REMEDY};
 use crate::computer_grants::{
     AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantAdmission, GrantNeed,
 };
@@ -558,7 +559,44 @@ impl LinuxSession {
         .unwrap_or(Err("focus_unreadable"))
     }
 
+    /// Whether the desktop's accessibility support is known to be off, so that
+    /// an open app can be missing here. This module never turns it on: that
+    /// changes every app the person uses.
+    async fn hides_apps(&self) -> bool {
+        match self.refresh_with_environment().await {
+            Ok((_, _, environment)) => {
+                session::read_accessibility_switch(&environment).await == Some(false)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Say in a list of apps that open ones may be missing from it.
+    pub(super) async fn name_hidden_apps(&self, reply: &mut Value) {
+        if !self.hides_apps().await {
+            return;
+        }
+        let note = super::hidden_apps::SOME_ARE_HIDDEN;
+        let text = reply[super::STATE_TEXT_FIELD].as_str().unwrap_or_default();
+        reply[super::STATE_TEXT_FIELD] = json!(format!("{text}{note}\n"));
+        // The text an agent reads is built from `apps` and `remedy`.
+        reply["remedy"] = json!(note);
+    }
+
     pub(super) async fn select(
+        self: &Arc<Self>,
+        target: &str,
+    ) -> Result<(ProcessGrant, String), Value> {
+        let mut selected = self.select_visible(target).await;
+        if let Err(refusal) = &mut selected {
+            if refusal["outcome"] == "not_running" && self.hides_apps().await {
+                refusal["remedy"] = json!(super::hidden_apps::APP_MAY_BE_HIDDEN);
+            }
+        }
+        selected
+    }
+
+    async fn select_visible(
         self: &Arc<Self>,
         target: &str,
     ) -> Result<(ProcessGrant, String), Value> {
@@ -1875,6 +1913,8 @@ pub(super) fn semantic_read_refusal(reason: &'static str) -> Value {
         }
         "operator_app_blocked" => json!({"outcome": "authorization_denied", "reason": reason,
             "remedy": "choose a different application"}),
+        APP_UPDATED => json!({"outcome": "targets_unreadable", "reason": reason,
+            "remedy": APP_UPDATED_REMEDY}),
         _ => json!({"outcome": "targets_unreadable", "reason": reason,
             "remedy": "The apps on this desktop can't be read now. Wait a moment, then call read_state once more. If that fails too, tell the person."}),
     }
@@ -1896,6 +1936,8 @@ pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
             "remedy": "It couldn't be checked whether this field holds a secret, so nothing was done. Call read_state, then use the element's new id. If it's refused again, ask the person to do this step."}),
         "web_content_needs_type" => json!({"outcome": "web_content_needs_type", "reason": reason,
             "remedy": "This field belongs to a web page and can only be typed into. Call press_element on the field to place the caret, then use type."}),
+        APP_UPDATED => json!({"outcome": "stale_element", "reason": reason,
+            "remedy": APP_UPDATED_REMEDY}),
         _ => json!({"outcome": "stale_element", "reason": reason,
             "remedy": "The app changed after your last read, so this element id doesn't work any more. Call read_state and use a new id."}),
     }
@@ -1940,7 +1982,10 @@ where
         Ok(Ok(result)) => {
             let terminal_reason = match &result.evidence {
                 cerebellum_computer::dispatch::WaitEvidence::Indeterminate { reason, .. }
-                    if matches!(reason.as_str(), "stale_reference" | "no_supported_session") =>
+                    if matches!(
+                        reason.as_str(),
+                        "stale_reference" | "no_supported_session" | APP_UPDATED
+                    ) =>
                 {
                     Some(reason.clone())
                 }
@@ -2695,7 +2740,13 @@ fn keyboard_reason_reply(
         // Typing may have begun: a post returned, a key may still be held or
         // was released, or a failed post call may have gone out. The post
         // count is input events, not characters, so it is not repeated here.
-        json!({"outcome": outcome, "reason": reason, "remedy": super::keystrokes::INPUT_MAY_HAVE_REACHED})
+        let mut remedy = super::keystrokes::INPUT_MAY_HAVE_REACHED.to_owned();
+        if reason == APP_UPDATED {
+            remedy = format!("{remedy} {APP_UPDATED_REMEDY}");
+        }
+        json!({"outcome": outcome, "reason": reason, "remedy": remedy})
+    } else if reason == APP_UPDATED {
+        json!({"outcome": outcome, "reason": reason, "remedy": APP_UPDATED_REMEDY})
     } else {
         json!({"outcome": outcome, "reason": reason, "remedy": "read the current desktop state before deciding whether to retry"})
     };
@@ -3037,7 +3088,7 @@ impl PlatformDriver for LinuxDriver {
         let source = self.source();
         source
             .verify(&grant)
-            .map_err(|_| fail(pointer::UNVERIFIABLE))?;
+            .map_err(|reason| fail(pointer::target_refusal(reason)))?;
         let x = &seat.connection;
         let id = match (exact, fronting) {
             (Some(id), true) => id,

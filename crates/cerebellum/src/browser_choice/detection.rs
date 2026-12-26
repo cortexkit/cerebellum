@@ -130,8 +130,13 @@ pub(crate) async fn detect<T: Send + 'static>(
         + budget
             .remaining_at(Instant::now(), Duration::MAX)
             .unwrap_or_default();
+    let place = tokio::select! {
+        biased;
+        _ = time::sleep_until(timeout_at) => return Detection::Unverified,
+        place = workers.place() => place,
+    };
     let (send, receive) = oneshot::channel();
-    let started = workers.start(product.clone(), budget, resolve, move |outcome| {
+    let started = place.start(product.clone(), budget, resolve, move |outcome| {
         let detection = match outcome {
             Ok(evidence) => {
                 // Discard the held executable and any private identity facts

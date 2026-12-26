@@ -31,30 +31,27 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
         &cingulate,
     );
     let reply = capture_reply(&planes).await;
-    if arch == "ARM64" {
-        assert_eq!(reply["outcome"], "capture_launch_failed", "{reply}");
-        assert_eq!(reply["stage"], "present", "{reply}");
-        assert_eq!(
-            reply["message"],
-            "Windows kept the browser window behind other windows; its taskbar button is flashing"
-        );
-        assert!(trace
+    assert_eq!(reply["outcome"], "capture_pending", "{reply}");
+    // The hosted ARM64 runner refuses to bring the window forward, and the X64
+    // one allows it. The capture goes on in both cases.
+    let behind = arch == "ARM64";
+    assert_eq!(
+        reply.get("remedy"),
+        behind.then(|| json!("The sign-in window is open but behind other windows. Ask the person to click its flashing button in the taskbar.")).as_ref(),
+        "{reply}"
+    );
+    assert_eq!(
+        trace
             .events
             .lock()
             .unwrap()
-            .contains(&"browser taskbar flash requested"));
-        assert_eq!(vault.calls(), 0);
-        let record = open_journal(&home.0).read_attempt(1).unwrap();
-        assert_ne!(record.lifecycle, LifecycleState::Dispatched);
-        let intent: AuthorizedLaunchIntent =
-            serde_json::from_slice(&record.descriptor_bytes).unwrap();
-        assert!(!profile_path(&intent).exists());
-        return;
-    }
-    assert_eq!(reply["outcome"], "capture_pending", "{reply}");
-    assert!(
+            .contains(&"browser taskbar flash requested"),
+        behind
+    );
+    assert_eq!(
         is_browser_foreground(browser_generation(&home.0)),
-        "capture reported a handover without owning the foreground"
+        !behind,
+        "the reply is wrong about which window is in front"
     );
     let record = open_journal(&home.0).read_attempt(1).unwrap();
     assert_eq!(record.lifecycle, LifecycleState::Dispatched);

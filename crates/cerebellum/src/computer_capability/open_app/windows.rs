@@ -476,9 +476,7 @@ fn resolve_entries<'a>(
             .collect();
     }
     match matches.as_slice() {
-        [] => Err(
-            json!({"outcome":"no_installed_app_named", "target":wanted, "remedy":"list_apps shows installed applications; use an exact name or app identity"}),
-        ),
+        [] => Err(super::no_installed_app(wanted)),
         [entry] => {
             let app = entry.app;
             // An unsigned program is never started, so the original name that

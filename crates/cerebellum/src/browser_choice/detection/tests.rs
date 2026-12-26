@@ -203,18 +203,32 @@ async fn timed_out_readers_hold_their_permits_until_they_finish() {
     let config = BrowserTiming::default().into_pathless_config();
     let calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = Arc::clone(&calls);
+    // A third caller waits for a place until its own limit, and not longer.
+    let mut third = pin!(detect(
+        automatic(),
+        &config,
+        move |_, _| {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+        hooks(&WORKERS, true)
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    time::pause();
+    assert_eq!(third.as_mut().poll(&mut context), Poll::Pending);
+    time::advance(MAX_DETECTION_BUDGET - Duration::from_secs(1)).await;
+    assert_eq!(third.as_mut().poll(&mut context), Poll::Pending);
+    time::advance(Duration::from_millis(1_001)).await;
     assert_eq!(
-        poll_once(detect(
-            automatic(),
-            &config,
-            move |_, _| {
-                probe_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            },
-            hooks(&WORKERS, true)
-        )),
+        third.as_mut().poll(&mut context),
         Poll::Ready(Detection::Unverified)
     );
+    time::resume();
+
+    // A caller that is still waiting when a read ends gets its place.
+    let next = detect(automatic(), &config, |_, _| Ok(()), hooks(&WORKERS, true));
+    let mut next = pin!(next);
+    assert_eq!(next.as_mut().poll(&mut context), Poll::Pending);
 
     for (release, discarded, reader_thread) in [first, second] {
         release.send(()).unwrap();
@@ -223,6 +237,12 @@ async fn timed_out_readers_hold_their_permits_until_they_finish() {
             reader_thread
         );
     }
+    assert_eq!(
+        time::timeout(TEST_WAIT, next).await.unwrap(),
+        Detection::Detected {
+            name: DetectedName("Google Chrome")
+        }
+    );
     time::timeout(TEST_WAIT, WORKERS.wait_until_idle())
         .await
         .unwrap();

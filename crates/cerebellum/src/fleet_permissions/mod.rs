@@ -277,9 +277,9 @@ impl Problem {
     /// What happened and what to do next, for a person.
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::Unusable(Unusable::Damaged) if cfg!(target_os = "macos") => "The permissions shared between your computers can't be read, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Restart Browser and Computer Use. If that doesn't help, keep the file fleet-permissions.json as it is and ask for help.",
+            Self::Unusable(Unusable::Damaged) if cfg!(target_os = "macos") => "The permissions shared between your computers can't be read, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Restart Browser and Computer Use with `ck module restart cerebellum`. If that doesn't help, keep the file fleet-permissions.json as it is and ask for help.",
             Self::Unusable(Unusable::Newer) if cfg!(target_os = "macos") => "A newer version of Browser and Computer Use saved the permissions shared between your computers, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Update Browser and Computer Use.",
-            Self::Unusable(Unusable::Damaged) => "The permissions shared between your computers can't be read, so none of them applies here. Restart Browser and Computer Use. If that doesn't help, keep the file fleet-permissions.json as it is and ask for help.",
+            Self::Unusable(Unusable::Damaged) => "The permissions shared between your computers can't be read, so none of them applies here. Restart Browser and Computer Use with `ck module restart cerebellum`. If that doesn't help, keep the file fleet-permissions.json as it is and ask for help.",
             Self::Unusable(Unusable::Newer) => "A newer version of Browser and Computer Use saved the permissions shared between your computers, so none of them applies here. Update Browser and Computer Use.",
             Self::ConnectedDevicesSilent => "Connected Devices didn't answer, so it isn't known which computers share permissions. Try again in a moment.",
             Self::NotSaved => "The change to the shared permissions couldn't be saved, so nothing was changed. Check that the disk has free space, then try again.",
@@ -308,7 +308,7 @@ impl Problem {
     fn no_email_leaves(&self) -> &'static str {
         match self {
             Self::Unusable(Unusable::Newer) => "No email was sent. A newer version of Browser and Computer Use saved which emails the person doesn't allow, and this version can't read that. Tell the person to update Browser and Computer Use.",
-            Self::Unusable(Unusable::Damaged) => "No email was sent, because it can't be read which emails the person doesn't allow. Tell the person to restart Browser and Computer Use. If that doesn't help, the person should keep the file fleet-permissions.json as it is and ask for help.",
+            Self::Unusable(Unusable::Damaged) => "No email was sent, because it can't be read which emails the person doesn't allow. Tell the person to restart Browser and Computer Use with `ck module restart cerebellum`. If that doesn't help, the person should keep the file fleet-permissions.json as it is and ask for help.",
             Self::ConnectedDevicesSilent => "No email was sent, because it isn't known at the moment which emails the person doesn't allow: the file with that is missing, and Connected Devices hasn't answered yet. Try again in a minute. If it fails again, tell the person to restart Connected Devices.",
             _ => "No email was sent, because the start of Browser and Computer Use couldn't save which emails the person doesn't allow. Try again in a minute. If it fails again, tell the person that the disk may be full.",
         }

@@ -22,6 +22,15 @@ use crate::platform::{
 /// or evidence, once `AXObserver` notifications are wired into this crate.
 pub const WAIT_POLL_INTERVAL_MS: u64 = 50;
 
+/// Failures of a Linux read that no later read in the same wait can overcome.
+#[cfg(target_os = "linux")]
+const FINAL_FAILURES: [&str; 3] = [
+    "stale_reference",
+    "no_supported_session",
+    // The app was updated while it ran, so it stays refused until a restart.
+    "image_replaced_since_launch",
+];
+
 /// The reason a platform's scoped read gives when it met a locked screen.
 const SCREEN_LOCKED: &str = "screen_locked";
 
@@ -171,9 +180,11 @@ fn readback_failure_reason(error: &DriverError) -> &'static str {
         DriverError::Unsupported(_) => "scoped_read_unsupported",
         DriverError::InvalidRequest(_) => "invalid_scoped_read",
         #[cfg(target_os = "linux")]
-        DriverError::StartupRefused(
-            reason @ ("stale_reference" | "no_supported_session" | "screen_locked"),
-        ) => reason,
+        DriverError::StartupRefused(reason)
+            if *reason == SCREEN_LOCKED || FINAL_FAILURES.contains(reason) =>
+        {
+            reason
+        }
         DriverError::StartupRefused(_) => "platform_startup_refused",
         DriverError::EventConstructionFailed(_) => "event_construction_failed",
         DriverError::SyntheticDispatchFailed(_) => "synthetic_dispatch_failed",
@@ -261,7 +272,7 @@ pub fn wait_until_predicate<P: PredicatePoller>(
             // read reports that it could not look.
             Err(reason) => {
                 #[cfg(target_os = "linux")]
-                if matches!(reason.as_str(), "stale_reference" | "no_supported_session") {
+                if FINAL_FAILURES.contains(&reason.as_str()) {
                     return WaitResult {
                         outcome: WaitOutcome::Indeterminate,
                         evidence: WaitEvidence::Indeterminate {

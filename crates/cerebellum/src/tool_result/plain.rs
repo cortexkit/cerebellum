@@ -185,6 +185,13 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
         "capture_launch_failed" => {
             sentence(text(object, "message").unwrap_or("Capture launch failed."))
         }
+        // The app may be open but hidden, which the remedy says.
+        "not_running"
+            if text(object, "remedy")
+                == Some(crate::computer_capability::hidden_apps::APP_MAY_BE_HIDDEN) =>
+        {
+            return None
+        }
         "consent_pending" => match text(object, "ask_id") {
             Some(ask) => format!("Waiting for the person to answer a consent question (ask_id {ask})."),
             None => "Waiting for the person to answer a consent question.".into(),
@@ -1191,7 +1198,7 @@ mod tests {
 
     #[test]
     fn launch_refusals_explain_off_absence_and_verification_once() {
-        let off = "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use.";
+        let off = "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use with `ck module restart cerebellum`.";
         let absent = "The stable version of Google Chrome wasn’t found on this computer. Install it, then try again.";
         let unverified = "Couldn’t verify Google Chrome on this computer. Check the Chrome installation before trying again.";
         for (outcome, reason, remedy, expected) in [

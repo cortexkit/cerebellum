@@ -242,7 +242,7 @@ async fn a_window_that_was_not_shown_says_what_the_browser_was_doing() {
         ),
     ] {
         let (fixture, outcome) = run(BrowserScript {
-            present_error: Some(CapturePresentError::Drive(error.into())),
+            present_error: Some(error.into()),
             ..script
         })
         .await;

@@ -266,6 +266,36 @@ fn a_linux_key_sequence_that_stopped_part_way_says_input_may_have_reached_the_ap
     assert_eq!(structured["outcome"], "secure_field_refused");
 }
 
+/// Keys that already went out are still reported before the person is asked
+/// to open the app again.
+#[cfg(target_os = "linux")]
+#[test]
+fn typing_into_an_updated_app_asks_the_person_to_open_it_again() {
+    const REMEDY: &str = "The app was updated while it was open, so it can't be used until it starts again. Ask the person to close and open it.";
+    for (posts_returned, expected) in [
+        (0, REMEDY.to_owned()),
+        (
+            2,
+            format!("Some input may have reached the app. Check the field before typing again. {REMEDY}"),
+        ),
+    ] {
+        let reply = linux::keyboard_dispatch_refusal(
+            &DispatchError::SyntheticSequenceFailed {
+                posts_returned,
+                refusal: ProcessEventRefusal::WindowServerUnreadable {
+                    reason: "image_replaced_since_launch".into(),
+                },
+                held_state: HeldStateDisposition::NoneHeld,
+            },
+            None,
+        )
+        .expect("a Linux keyboard refusal");
+        assert_eq!(reply["remedy"], expected);
+        let (text, _) = rendered(reply);
+        assert!(text.contains(REMEDY), "{text}");
+    }
+}
+
 /// A read whose picture was withheld at one stage of the visibility check.
 fn withheld_picture(stage: image_withholding::ImageWithholding) -> Value {
     json!({

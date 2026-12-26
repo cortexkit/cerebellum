@@ -702,6 +702,31 @@ async fn accessibility_bus(environment: &Environment) -> Result<AccessibilityBus
         .map_err(|_| NoSupportedSession)
 }
 
+/// How long the desktop gets to say whether its accessibility support is on.
+const SWITCH_LIMIT: Duration = Duration::from_millis(500);
+
+/// Read whether the desktop's accessibility support is on. While it's off, many
+/// apps, Firefox among them, stay out of the accessibility bus although they
+/// are open. `None` when the desktop doesn't answer as expected in time.
+pub async fn read_accessibility_switch(environment: &Environment) -> Option<bool> {
+    let read = async {
+        let session = connect(environment.get("DBUS_SESSION_BUS_ADDRESS")?)
+            .await
+            .ok()?;
+        let owner = unique_owner(&session, A11Y).await.ok()?;
+        property(
+            &session,
+            &owner,
+            "/org/a11y/bus",
+            "org.a11y.Status",
+            "IsEnabled",
+        )
+        .await
+        .ok()
+    };
+    timeout_at(Instant::now() + SWITCH_LIMIT, read).await.ok()?
+}
+
 async fn accessibility_address_on(session: &Connection) -> Result<String, SessionRefusal> {
     let owner = unique_owner(session, A11Y)
         .await

@@ -1320,12 +1320,15 @@ async fn open_app_partial_inventory_missing_match_discloses_unreadable_part() {
             if complete { "complete" } else { "partial" }
         );
         if complete {
+            #[cfg(target_os = "windows")]
+            assert_eq!(remedy, "list_apps shows installed applications; use an exact name or app identity. Apps from the Microsoft Store can't be opened by this tool. Ask the person to open it.");
+            #[cfg(not(target_os = "windows"))]
             assert!(remedy.contains("app identity (a bundle id on macOS)"));
         } else {
             #[cfg(target_os = "windows")]
             assert_eq!(
                 remedy,
-                "the installed list is incomplete; retry list_apps, then open_app again"
+                "the installed list is incomplete; retry list_apps, then open_app again. Apps from the Microsoft Store can't be opened by this tool. Ask the person to open it."
             );
             #[cfg(target_os = "macos")]
             assert_eq!(remedy, "the application may be in the unreadable part of the installed inventory; restore access and retry, or use the exact name or app identity (a bundle id on macOS) of an app shown by list_apps");

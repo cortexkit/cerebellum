@@ -50,7 +50,7 @@ mod navigate;
 mod profile_directory;
 mod scratch;
 pub use drive::CaptureDriveError;
-use drive::{PresentFailure, Trouble};
+use drive::Trouble;
 #[cfg(unix)]
 pub(crate) use host_fs::remove_everything_in;
 pub use launch_refusal::CaptureLaunchRefusal;
@@ -769,20 +769,17 @@ pub trait ScratchEvidence: Send + Sync {
     fn profile_use(&self, directory: &Path) -> Option<crate::launch_recovery::ProfileEvidence>;
 }
 
-pub(crate) const WINDOWS_FOREGROUND_REFUSAL: &str =
-    "Windows kept the browser window behind other windows; its taskbar button is flashing";
-
-#[derive(Clone, Debug)]
-pub enum CapturePresentError {
-    Drive(CaptureDriveError),
-    WindowsForegroundDenied,
+/// Where a sign-in window is once it has been shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInWindow {
+    InFront,
+    /// The window is open, but Windows didn't let it come to the front. Its
+    /// taskbar button flashes, so the person can still reach it.
+    BehindOtherWindows,
 }
 
-impl From<CaptureDriveError> for CapturePresentError {
-    fn from(error: CaptureDriveError) -> Self {
-        Self::Drive(error)
-    }
-}
+/// What the caller is told about a sign-in window the person can't see yet.
+pub(crate) const WINDOW_BEHIND_NOTICE: &str = "The sign-in window is open but behind other windows. Ask the person to click its flashing button in the taskbar.";
 
 /// Where a verification load of `fetch_url` ended. Carries no cookie, header
 /// or page text: only the URL the tab settled on, the HTTP status of the main
@@ -891,8 +888,8 @@ pub fn session_verified(fetch_url: &str, probe: &SessionProbe) -> Result<(), Ver
 pub trait CaptureBrowser: Send {
     /// Open the sign-in page. The error says why it wasn't opened.
     fn navigate(&mut self, url: &str, deadline_ms: u64) -> Result<(), CaptureNavigateError>;
-    /// Front the window for the person.
-    fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError>;
+    /// Show the window to the person, in front where the system allows it.
+    fn present(&mut self, deadline_ms: u64) -> Result<SignInWindow, CaptureDriveError>;
     fn main_frame_url(&mut self, deadline_ms: u64) -> Result<String, CaptureDriveError>;
     fn has_credential_field(&mut self, deadline_ms: u64) -> Result<bool, CaptureDriveError>;
     /// Cookie NAMES for the login origin, for the login observation.
@@ -1390,6 +1387,7 @@ pub struct CaptureOutcome {
 pub(crate) struct CaptureHandoff {
     pub origin: String,
     pub expires_in_ms: u64,
+    pub window: SignInWindow,
     pub proceed: tokio::sync::oneshot::Sender<bool>,
 }
 
@@ -1399,7 +1397,7 @@ enum HandoffFailure {
         error: CaptureNavigateError,
         host: String,
     },
-    Present(PresentFailure),
+    Present(Trouble),
     Stage(&'static str),
 }
 
@@ -1407,7 +1405,7 @@ impl HandoffFailure {
     fn refusal(&self) -> Value {
         match self {
             Self::Navigate { error, host } => error.refusal(host),
-            Self::Present(failure) => failure.refusal(),
+            Self::Present(trouble) => drive::present_refusal(*trouble),
             Self::Stage(stage) => json!({"stage": stage, "remedy": "retry the capture"}),
         }
     }
@@ -1416,7 +1414,7 @@ impl HandoffFailure {
     fn kind(&self) -> Option<&str> {
         match self {
             Self::Navigate { error, .. } => Some(error.kind()),
-            Self::Present(failure) => failure.kind(),
+            Self::Present(trouble) => Some(trouble.kind()),
             Self::Stage(_) => None,
         }
     }
@@ -2263,19 +2261,22 @@ impl CaptureModule {
         }
         let opening_origin = origin.to_string();
         let (browser, opened) = on_browser(slot, browser, move |browser| {
-            let names = browser
+            let (window, names) = browser
                 .present(deadline_ms)
-                .and_then(|()| Ok(browser.cookie_names_for_origin(&opening_origin, deadline_ms)?))
-                .map_err(|error| PresentFailure::of(browser, &error, deadline_ms))?;
+                .and_then(|window| {
+                    let names = browser.cookie_names_for_origin(&opening_origin, deadline_ms)?;
+                    Ok((window, names))
+                })
+                .map_err(|error| Trouble::of(browser, &error, deadline_ms))?;
             // Preserve the credential step even if sign-in finishes before the
             // first poll after the window is handed to the person.
             let credential_field = browser.has_credential_field(deadline_ms).unwrap_or(false);
-            Ok::<_, PresentFailure>((names, credential_field))
+            Ok::<_, Trouble>((window, names, credential_field))
         })
         .await;
-        let (opening_cookie_names, mut saw_credential_field) = match opened {
+        let (window, opening_cookie_names, mut saw_credential_field) = match opened {
             Some(Ok(baseline)) => baseline,
-            Some(Err(failure)) => return (browser, Err(HandoffFailure::Present(failure))),
+            Some(Err(trouble)) => return (browser, Err(HandoffFailure::Present(trouble))),
             None => return (browser, Err(HandoffFailure::Stage("present"))),
         };
         let Some(mut browser) = browser else {
@@ -2292,6 +2293,7 @@ impl CaptureModule {
             let ready = CaptureHandoff {
                 origin: origin.to_owned(),
                 expires_in_ms: self.env.handoff_duration.as_millis() as u64,
+                window,
                 proceed,
             };
             if handoff.send(ready).is_err() || saved.await != Ok(true) {

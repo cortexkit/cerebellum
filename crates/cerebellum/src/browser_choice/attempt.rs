@@ -116,8 +116,19 @@ impl<'a> LaunchAttempt<'a> {
         read: impl FnOnce(ResolutionBudget) -> Result<T, ResolutionFailure> + Send + 'static,
     ) -> Result<T, Refusal> {
         self.check()?;
+        let place = ResolutionWorkers::shared()
+            .place_blocking(self.budget(), || {
+                if self.cancelled() {
+                    Err(Refusal::Cancelled)
+                } else {
+                    Ok(())
+                }
+            })?
+            // Other reads kept every place until the deadline, so this one
+            // never began and nothing is known about the browser.
+            .ok_or(Refusal::Unverified)?;
         let (reply, result) = mpsc::channel();
-        let started = ResolutionWorkers::shared().start_read(self.budget(), read, move |outcome| {
+        let started = place.start_read(self.budget(), read, move |outcome| {
             let _ = reply.send(outcome);
         });
         self.check()?;
@@ -151,5 +162,107 @@ impl HandshakeClock for AttemptClock<'_> {
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_choice::{resolution::TEST_LOCK, BrowserTiming};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        Barrier,
+    };
+
+    fn start<T: Send + 'static>(
+        limit: Duration,
+        cancelled: &dyn Fn() -> bool,
+        read: impl FnOnce(ResolutionBudget) -> Result<T, ResolutionFailure> + Send + 'static,
+    ) -> Result<T, Value> {
+        let config = BrowserConfig {
+            launch_handshake_deadline_ms: limit.as_millis() as u64,
+            ..BrowserTiming::default().into_pathless_config()
+        };
+        LaunchAttempt::new(&config, cancelled, None)
+            .resolve(read)
+            .map_err(Refusal::as_json)
+    }
+
+    #[test]
+    fn four_starts_at_once_all_get_an_answer() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let _serial = TEST_LOCK.blocking_lock();
+        let together = Barrier::new(4);
+        std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..4)
+                .map(|number| {
+                    let together = &together;
+                    scope.spawn(move || {
+                        together.wait();
+                        start(Duration::from_secs(20), &|| false, move |_| {
+                            MOST.fetch_max(RUNNING.fetch_add(1, SeqCst) + 1, SeqCst);
+                            // Long enough for the other starts to arrive.
+                            std::thread::sleep(Duration::from_millis(200));
+                            RUNNING.fetch_sub(1, SeqCst);
+                            Ok(number)
+                        })
+                    })
+                })
+                .collect();
+            for (number, start) in starts.into_iter().enumerate() {
+                assert_eq!(start.join().unwrap(), Ok(number));
+            }
+        });
+        assert!(MOST.load(SeqCst) <= 2, "more than two reads ran at once");
+    }
+
+    #[test]
+    fn a_start_without_a_place_is_refused_at_its_limit_and_a_cancelled_one_at_once() {
+        let _serial = TEST_LOCK.blocking_lock();
+        let held: Vec<_> = (0..2)
+            .map(|_| {
+                ResolutionWorkers::shared()
+                    .place_blocking(
+                        ResolutionBudget::until(Instant::now() + Duration::from_secs(20)),
+                        || Ok::<_, ()>(()),
+                    )
+                    .unwrap()
+                    .expect("no other test holds a place")
+            })
+            .collect();
+        let read = |_| -> Result<(), ResolutionFailure> { panic!("a read ran without a place") };
+
+        let limit = Duration::from_millis(300);
+        let began = Instant::now();
+        assert_eq!(
+            start(limit, &|| false, read),
+            Err(json!({
+                "outcome": "identity_unverifiable",
+                "reason_code": "executable_probe_failed",
+            }))
+        );
+        let waited = began.elapsed();
+        assert!(waited >= limit, "refused after {waited:?}");
+        assert!(
+            waited < Duration::from_secs(5),
+            "refused only after {waited:?}"
+        );
+
+        let cancelled = AtomicBool::new(false);
+        let began = Instant::now();
+        std::thread::scope(|scope| {
+            let cancelled = &cancelled;
+            let waiting = scope
+                .spawn(move || start(Duration::from_secs(20), &|| cancelled.load(SeqCst), read));
+            std::thread::sleep(Duration::from_millis(50));
+            cancelled.store(true, SeqCst);
+            assert_eq!(
+                waiting.join().unwrap(),
+                Err(json!({"outcome": "launch_cancelled"}))
+            );
+        });
+        assert!(began.elapsed() < Duration::from_secs(10));
+        drop(held);
     }
 }

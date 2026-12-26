@@ -53,6 +53,8 @@ use super::action_effects::{append_lines, ActionEffects};
 use super::audit_thread;
 use super::cursor::{Arrival, BadgeWatch, Landing};
 use super::press_reply_windows::{certify_press_reply_windows, quiet_reply_window_change};
+#[cfg(target_os = "linux")]
+use super::APP_UPDATED;
 use crate::action_result_line::Line;
 use crate::computer_grants::{ConsentContext, ConsentRefusal, GrantAdmission};
 use crate::management::ManagementPlane;
@@ -3304,6 +3306,9 @@ where
             return match session.select(&target).await {
                 Ok((current, _)) if &current == binding => None,
                 Err(reply) if reply["reason"] == "operator_app_blocked" => Some(reply),
+                Err(reply) if reply["reason"] == APP_UPDATED => {
+                    Some(super::linux::semantic_element_refusal(APP_UPDATED))
+                }
                 Err(reply) if reply["reason"] == "ambiguous_app" => Some(json!({
                     "outcome": "target_mismatch", "reason": "ambiguous_app",
                     "remedy": "choose an application name that matches just one running instance"})),
@@ -3332,6 +3337,7 @@ where
                     let reason = match reply["reason"].as_str() {
                         Some("no_supported_session") => "no_supported_session",
                         Some("operator_app_blocked") => "operator_app_blocked",
+                        Some(APP_UPDATED) => APP_UPDATED,
                         _ if reply["outcome"] == "screen_locked" => "screen_locked",
                         _ => "stale_reference",
                     };

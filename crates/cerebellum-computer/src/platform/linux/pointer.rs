@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cerebellum_linux::identity::Refusal::ImageReplacedSinceLaunch;
 use cerebellum_linux::x11::{self, Connection, Rect, WindowFacts};
 
 use super::input::{self, bracket, PointerPress, Seat, PERSON};
@@ -18,6 +19,18 @@ use crate::platform::{
 pub const UNVERIFIABLE: &str = "pointer_target_unverifiable";
 pub const NOT_FRONTMOST: &str = "target_focus_mismatch";
 pub const RELEASE_OUTCOME_UNKNOWN: &str = "dispatch_outcome_unknown";
+
+/// Why an app that failed its identity check gets no pointer input. Only an
+/// update of the running app keeps its own reason: the person can end it by
+/// opening the app again.
+pub fn target_refusal(reason: &'static str) -> &'static str {
+    if reason == ImageReplacedSinceLaunch.reason() {
+        reason
+    } else {
+        UNVERIFIABLE
+    }
+}
+
 const LEFT: u8 = 1;
 const SHOWING: usize = 25;
 type Point = (i16, i16);
@@ -32,9 +45,7 @@ impl Source {
         point: Point,
         deadline: Instant,
     ) -> Result<Option<OuterFrame>, &'static str> {
-        let open = self
-            .open(target.grant, deadline)
-            .map_err(|_| UNVERIFIABLE)?;
+        let open = self.open(target.grant, deadline).map_err(target_refusal)?;
         let point = (i32::from(point.0), i32::from(point.1));
         let bus = &open.live.bus;
         let (mut current, matched_frame) = match_window(

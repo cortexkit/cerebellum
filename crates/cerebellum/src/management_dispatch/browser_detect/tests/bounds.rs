@@ -70,7 +70,8 @@ async fn recv(rx: &mut mpsc::Receiver<Frame>, corr: u64) -> Frame {
 }
 
 #[tokio::test]
-async fn detection_timeout_and_cancel_leave_both_readers_held_without_queuing() {
+async fn detection_timeout_and_cancel_leave_both_readers_held_and_later_calls_wait_out_their_limit()
+{
     if !crate::browser_build_admits() {
         return;
     }
@@ -140,9 +141,12 @@ async fn detection_timeout_and_cancel_leave_both_readers_held_without_queuing() 
     assert_eq!(cancelled.header.ty, FrameType::Response);
     assert_eq!(body(&cancelled), json!({"outcome":"cancelled"}));
 
-    // Both worker permits are still held, even though neither caller is waiting.
+    // Both worker permits are still held, even though neither caller is
+    // waiting. A later call waits for one until its own limit.
+    let start = Instant::now();
     crate::handle_frame(query(3), &tx, &planes).await.unwrap();
     assert_eq!(body(&recv(&mut rx, 3).await), status("unverified"));
+    assert!(start.elapsed() >= Duration::from_millis(690));
     assert_eq!(starts.load(SeqCst), 2);
 
     let config = planes.browser_config.as_ref().unwrap();

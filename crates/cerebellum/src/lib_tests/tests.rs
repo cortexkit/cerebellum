@@ -2138,7 +2138,7 @@ impl ScriptedConsent {
     /// Planes running the fixture's capture module behind the production
     /// frame dispatcher, on the route at channel 4. Each call builds them
     /// anew over the same registry.
-    fn planes(&self, fixture: &login_capture::test_support::Fixture) -> Planes {
+    pub(super) fn planes(&self, fixture: &login_capture::test_support::Fixture) -> Planes {
         let planes = capture_fixture_planes(fixture);
         let admission = json!({
             "agentProjectId": "test-project",

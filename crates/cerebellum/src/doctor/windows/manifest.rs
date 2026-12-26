@@ -24,7 +24,7 @@ pub(super) const MACHINE_INSTALL_BYPASSED_SUMMARY: &str = "The Chrome set for yo
 pub(super) const TEARDOWN_PENDING: Definition = Definition {
     id: "browser.teardown_pending",
     severity: Severity::Warning,
-    summary: "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use.",
+    summary: "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use with `ck module restart cerebellum`.",
 };
 pub(super) const TEARDOWN_UNKNOWN: Definition = Definition {
     id: "browser.teardown_status_unknown",
