@@ -120,6 +120,13 @@ impl Reconciler {
         self.applied.get()
     }
 
+    /// No refresh has ever been applied on this computer, so having no packages
+    /// doesn't say that none are installed.
+    pub(crate) fn never_refreshed(&self) -> bool {
+        let applied = self.applied_snapshot();
+        applied.revision == 0 && applied.generation_id.is_none()
+    }
+
     pub(crate) fn installed(&self, name: &str) -> bool {
         self.applied_snapshot().packages.contains_key(name)
     }

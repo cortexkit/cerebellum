@@ -840,8 +840,8 @@ where
     /// Record something that is already over when it is written, such as an
     /// event no effect depends on: one save, with the same terminal record as
     /// reserving first and rejecting next. `material` builds the bytes from
-    /// the sequence number they are stored under. When nothing could be saved,
-    /// the number wasn't used and goes to the next record.
+    /// the sequence number they are stored under. When nothing reached the
+    /// file, the number wasn't used and goes to the next record.
     pub fn record_finished(
         &mut self,
         identity: JournalIdentity,
@@ -1505,14 +1505,25 @@ where
     fn commit(&mut self, change: Change) -> Result<(), JournalError> {
         let undo = step::apply(&mut self.state, &mut self.sums, change);
         if let Err(error) = self.save() {
+            let next_sequence = self.state.next_sequence;
             undo.restore(&mut self.state);
             self.sums = Accounting::of(&self.state);
-            return Err(error);
+            if matches!(
+                error,
+                SaveError::Storage(StorageError::DirectorySync { .. })
+            ) {
+                // The new file is in place, so it already holds the refused
+                // step. Its number stays used, and the state without the step
+                // goes over it, or the next start would believe the step.
+                self.state.next_sequence = next_sequence;
+                let _ = self.save();
+            }
+            return Err(error.into());
         }
         Ok(())
     }
 
-    fn save(&self) -> Result<(), JournalError> {
+    fn save(&self) -> Result<(), SaveError> {
         // Raise the entry format's floor before saving. Otherwise an entry
         // could reach disk in a version the floor does not record, and staging
         // would accept a build that cannot read it.
@@ -1539,9 +1550,29 @@ where
         if let Some(format) = format {
             self.raise_format_floor(format)?;
         }
-        self.storage
-            .save(&self.state)
-            .map_err(|_| JournalError::StorageUnavailable)
+        self.storage.save(&self.state).map_err(SaveError::Storage)
+    }
+}
+
+/// Why a state wasn't saved.
+enum SaveError {
+    /// Refused before anything was written.
+    Refused(JournalError),
+    Storage(StorageError),
+}
+
+impl From<JournalError> for SaveError {
+    fn from(error: JournalError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<SaveError> for JournalError {
+    fn from(error: SaveError) -> Self {
+        match error {
+            SaveError::Refused(error) => error,
+            SaveError::Storage(_) => Self::StorageUnavailable,
+        }
     }
 }
 

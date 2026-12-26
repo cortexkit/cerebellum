@@ -13,12 +13,14 @@ use crate::journal::{
     TerminalKind,
 };
 
-/// Keeps every saved state, and refuses to save while `fail` is set.
+/// Keeps every saved state. Refuses to save while `fail` is set, and reports one
+/// failure after the file was replaced when `fail_after_replacing` is.
 #[derive(Clone, Default)]
 pub(in crate::journal) struct RecordingStorage {
     inner: InMemoryJournalStorage,
     pub(in crate::journal) saved: Arc<Mutex<Vec<DurableState>>>,
     fail: Arc<AtomicBool>,
+    fail_after_replacing: Arc<AtomicBool>,
 }
 
 impl RecordingStorage {
@@ -51,7 +53,17 @@ impl JournalStorage for RecordingStorage {
             });
         }
         self.saved.lock().unwrap().push(state.clone());
-        self.inner.save(state)
+        self.inner.save(state)?;
+        if self.fail_after_replacing.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::DirectorySync {
+                path: PathBuf::from("injected"),
+                source: IoDiagnostic {
+                    kind: std::io::ErrorKind::Other,
+                    message: "injected".into(),
+                },
+            });
+        }
+        Ok(())
     }
 
     fn raise_format(&self, _format: DurableFormat) -> Result<(), StorageError> {
@@ -340,6 +352,39 @@ fn a_step_that_was_not_saved_changes_nothing() {
         assert_eq!(open.sums, Accounting::of(&open.state), "step {index}");
         assert_eq!(storage.load().unwrap(), open.state, "step {index}");
     }
+}
+
+/// The folder can't be synced after the new file took the old one's place. The
+/// step is refused, so the file must lose it again, and its number, which
+/// somebody may have read there, isn't given to another record.
+#[test]
+fn a_step_refused_after_the_file_was_replaced_is_taken_out_of_the_file() {
+    let storage = RecordingStorage::default();
+    let mut open = journal(&storage, 100_000);
+    let active = open.reserve(identity(), vec![1]).unwrap();
+    let before = open.state.clone();
+
+    storage.fail_after_replacing.store(true, Ordering::SeqCst);
+    assert!(open.commit_dispatched(active, dispatch()).is_err());
+    assert_eq!(open.state, before);
+    assert_eq!(storage.load().unwrap(), before);
+
+    storage.take_saves();
+    storage.fail_after_replacing.store(true, Ordering::SeqCst);
+    let mut seen = 0;
+    let refused = open.record_finished(identity(), vec![1], |sequence| {
+        seen = sequence;
+        vec![5]
+    });
+    assert!(refused.is_err());
+    assert_eq!(storage.take_saves(), 2);
+    assert_eq!(open.state.entries, before.entries);
+    assert_eq!(open.sums, Accounting::of(&open.state));
+    assert_eq!(storage.load().unwrap(), open.state);
+    let next = open
+        .record_finished(identity(), vec![1], |_| vec![5])
+        .unwrap();
+    assert_eq!(next, seen + 1);
 }
 
 /// A journal saved between a marker and the step it announced, as builds with

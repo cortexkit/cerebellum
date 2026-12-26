@@ -45,6 +45,9 @@ enum Known {
     Hidden,
     /// Its package was uninstalled.
     Absent,
+    /// The permissions came back with a backup, the installed abilities didn't,
+    /// and no refresh has run since.
+    NeverRefreshed,
     /// The record of the installed abilities can't be read.
     Unreadable,
     /// It is installed, but its copy on disk was altered.
@@ -55,7 +58,7 @@ impl Known {
     fn name(self) -> &'static str {
         match self {
             Self::Hidden => CALENDAR,
-            Self::Absent => GONE,
+            Self::Absent | Self::NeverRefreshed => GONE,
             Self::Unreadable | Self::Altered => ROOT,
         }
     }
@@ -73,8 +76,13 @@ impl World {
     async fn new(known: Known) -> Self {
         let home = Home::new();
         let install = home.load();
-        if known == Known::Altered {
+        if matches!(known, Known::Altered | Known::Absent) {
             catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
+        }
+        if known == Known::Absent {
+            run(&install, &everything_uninstalled(2), "empty")
+                .await
+                .unwrap();
         }
         let name = known.name();
         save_two(&install, name);
@@ -178,6 +186,7 @@ async fn asking_in_settings_removes_only_the_permissions_of_an_uninstalled_abili
             (Known::Absent, "ability_not_installed", [false; 2]),
             (Known::Unreadable, "ability_grants_unavailable", [true; 2]),
             (Known::Altered, "ability_copy_invalid", [true; 2]),
+            (Known::NeverRefreshed, "ability_unknown", [true; 2]),
         ] {
             let world = World::new(known).await;
             let answer = world.setting(method, world.name).await;
@@ -204,6 +213,7 @@ async fn a_withdrawal_removes_another_agents_permission_only_with_an_uninstalled
         (Known::Absent, &off, [false; 2]),
         (Known::Unreadable, &unavailable, [true; 2]),
         (Known::Altered, &off, [false, true]),
+        (Known::NeverRefreshed, &off, [false, true]),
     ] {
         let world = World::new(known).await;
         assert_eq!(
@@ -223,6 +233,7 @@ async fn using_an_ability_removes_only_the_permissions_of_an_uninstalled_one() {
         (Known::Absent, "ability_not_installed", [false; 2]),
         (Known::Unreadable, "ability_grants_unavailable", [true; 2]),
         (Known::Altered, "ability_copy_invalid", [true; 2]),
+        (Known::NeverRefreshed, "ability_unknown", [true; 2]),
     ] {
         let world = World::new(known).await;
         let answer = reply(&invoke(&world.planes, world.name, true).await);
@@ -267,6 +278,7 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
         (Known::Hidden, [true; 2]),
         (Known::Absent, [false; 2]),
         (Known::Unreadable, [true; 2]),
+        (Known::NeverRefreshed, [true; 2]),
     ] {
         let world = World::new(known).await;
         let cingulate = ScriptedCingulate::new().accept_execution_reports();

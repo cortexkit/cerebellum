@@ -23,9 +23,10 @@ mod packaged;
 #[derive(Debug)]
 pub(crate) enum Lookup<T, E> {
     Available(T),
-    /// This build knows the ability but doesn't offer it here. Whoever asked
-    /// gets the same answer as for a name nobody knows, but its saved
-    /// permissions stay for a build that offers it.
+    /// This build knows the ability but doesn't offer it here, or this computer
+    /// has never been told which abilities are installed. Whoever asked gets
+    /// the same answer as for a name nobody knows, but the saved permissions
+    /// stay for the time when the ability is there.
     NotOffered,
     /// No such package is installed.
     Absent(Absent),
@@ -150,6 +151,11 @@ pub(crate) fn find(planes: &Planes, name: &str) -> Lookup<ResolvedPackage, Resol
     #[cfg(any(test, feature = "test-support"))]
     if let Some(found) = stand_in(planes, name) {
         return found.map(ResolvedPackage::Local);
+    }
+    // A restored backup brings the permissions back but not the installed
+    // abilities. Until the first refresh, a missing package proves nothing.
+    if catalog.is_some_and(|catalog| catalog.never_refreshed()) {
+        return Lookup::NotOffered;
     }
     Lookup::Absent(Absent::new(name))
 }
