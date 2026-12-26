@@ -221,6 +221,67 @@ async fn a_stop_between_saving_and_reporting_loses_no_answer() {
 }
 
 #[tokio::test]
+async fn a_remote_removal_is_not_saved_if_its_note_cannot_be_saved() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let saved = std::fs::read(desk.file()).unwrap();
+    let notes = desk.local_file().with_file_name("permission-removals.json");
+    let unblock = block(&notes);
+
+    let err = desk.deliver(&removal(20, 1)).await.unwrap_err();
+    assert_eq!(err.code(), "shared_permissions_not_saved");
+    assert_eq!(std::fs::read(desk.file()).unwrap(), saved);
+    assert!(desk.allows(SITE, COMPOSE));
+
+    unblock();
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert!(!desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn a_remote_removal_saved_just_before_a_stop_holds_back_an_older_answer() {
+    use crate::agent_grants::browser_answer::BrowserAnswerAdmission;
+    use crate::cingulate_client::answer_time::{applying_card, AnswerTime, Raised};
+
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+    let row = local(CEDAR, GrantSubject::Domain("example.com".into()));
+    desk.clock.advance_ms(1_000);
+
+    desk.grants.fleet.records().stop_after_save = true;
+    let grants = Arc::clone(&desk.grants);
+    let stopped = tokio::spawn(async move {
+        grants
+            .deliver_shared(&URL_SAFE_NO_PAD.encode(removal(20, 1)))
+            .await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        stopped.into_panic().downcast_ref::<&str>(),
+        Some(&"stopped after saving fleet records")
+    );
+
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    applying_card(AnswerTime::Answered(NOW), None, Raised::BeforeStart, || {
+        desk.grants
+            .apply_browser_answer(
+                vec![(row, BrowserAnswerAdmission::Insert)],
+                Some(NOW),
+                NOW + 1_000,
+                None,
+            )
+            .unwrap();
+    });
+    assert!(
+        !desk.allows(SITE, COMPOSE),
+        "the removed permission came back"
+    );
+}
+
+#[tokio::test]
 async fn a_journal_from_a_backup_pauses_until_every_removal_was_delivered_again() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();

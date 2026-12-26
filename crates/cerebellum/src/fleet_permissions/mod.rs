@@ -162,6 +162,8 @@ struct Records {
     /// Whether the library has looked at the records in this start. Until then
     /// none of them counts.
     opened: bool,
+    #[cfg(test)]
+    stop_after_save: bool,
     /// What the mark file says.
     mark: Option<Mark>,
     /// Whether the mark or the email rules said at the start that something was shared.
@@ -821,9 +823,15 @@ impl AgentGrants {
         // nothing that was removed comes back.
         let mut removed = std::mem::take(&mut work.removed_rows);
         removed.extend(work.removed_uncounted(&before.state));
-        let websites = removed.iter().filter_map(|key| rules::website_of_key(key));
-        self.note_removed(websites.map(removal::in_own_browser).collect())
-            .map_err(|_| Problem::NotSaved)?;
+        let websites = published.as_ref().map(|(rows, _)| rows.as_slice());
+        let mut notes = self.shared_taken_away(websites, &ended);
+        notes.extend(
+            removed
+                .iter()
+                .filter_map(|key| rules::website_of_key(key))
+                .map(removal::in_own_browser),
+        );
+        self.note_removed(notes).map_err(|_| Problem::NotSaved)?;
         let not_applied = work.in_effect.as_ref().map(|in_effect| {
             let unread = !in_effect.unread_denies.is_empty();
             (unread, mail::some_deny_has_no_effect(in_effect))
@@ -857,6 +865,10 @@ impl AgentGrants {
             next.forget_old_requests(self.now_ms());
             if let Some(place) = &records.place {
                 place.save(&next).map_err(|_| Problem::NotSaved)?;
+                #[cfg(test)]
+                if records.stop_after_save {
+                    panic!("stopped after saving fleet records");
+                }
             }
             records.saved = Some(next);
         }

@@ -10,8 +10,7 @@
 
 use super::removals::{overlap, Removed};
 use super::{
-    AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantState,
-    GrantSubject,
+    AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
 };
 use crate::authorization::{HazardClass, Severity};
 use crate::fleet_permissions::SignedRow;
@@ -144,7 +143,8 @@ impl AgentGrants {
         &self,
         mut removed: Vec<Removed>,
     ) -> Result<(), AgentGrantStoreError> {
-        removed.retain(|(holder, ..)| !self.has_ended(holder.agent_id()));
+        let mut seen = std::collections::HashSet::new();
+        removed.retain(|entry| !self.has_ended(entry.0.agent_id()) && seen.insert(entry.clone()));
         if removed.is_empty() {
             return Ok(());
         }
@@ -161,12 +161,12 @@ impl AgentGrants {
     ///
     /// Only rows that counted. A row that didn't is noted by whoever knows why it goes, see
     /// [`Self::note_removed`].
-    fn taken_away(
+    pub(crate) fn shared_taken_away(
         &self,
-        state: &GrantState,
         rows: Option<&[SharedRow]>,
         stand_ins: &[String],
     ) -> Vec<Removed> {
+        let state = self.state.lock();
         let ended = state.websites.stand_ins().into_iter().map(|(row, _)| row);
         let mut taken: Vec<AgentGrant> = ended.filter(|row| stand_ins.contains(&row.id)).collect();
         let is_in = |rows: &[SharedRow], id: &str| rows.iter().any(|row| row.id() == id);
@@ -201,11 +201,6 @@ impl AgentGrants {
         // uses, so that none is registered under a row that is going.
         let active = super::lock(&self.active);
         let mut state = self.state.write();
-        let taken = self.taken_away(&state, rows.as_deref(), stand_ins);
-        if !taken.is_empty() {
-            let at = self.moment();
-            state.removals.record(taken, at);
-        }
         let mut gone = state.end_stand_ins(stand_ins);
         let mut changed = !gone.is_empty();
         if let Some(rows) = rows {
