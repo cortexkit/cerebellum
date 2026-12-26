@@ -333,7 +333,7 @@ export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-rev
 # with Ufuk's acceptance of the same-user tampering limit. The build commit
 # must have 0bf971070 as an ancestor, and any later change to those paths goes
 # back to SUBC.
-export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-review/v1@0bf971070"
+export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-review/v1@634016106"
 
 # Desktop control on Windows. The keys are deliberately UNSET until SUBC has
 # reviewed their parts. Every action needs the app identity key, and every one
@@ -352,6 +352,14 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # docs/windows-desktop.md states what they don't cover, and the keys depend on
 # that page shipping with them. Bind each with a line of this form:
 #   export CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION="windows-app-identity-review/v1@<sha>"
+export CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION="windows-app-identity-review/v1@634016106"
+export CEREBELLUM_WINDOWS_APP_LAUNCH_REVIEW_REVISION="windows-app-launch-review/v1@634016106"
+export CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION="windows-app-state-review/v1@634016106"
+export CEREBELLUM_WINDOWS_CAPTURE_REVIEW_REVISION="windows-capture-review/v1@634016106"
+export CEREBELLUM_WINDOWS_ELEMENT_ADDRESSED_REVIEW_REVISION="windows-element-addressed-review/v1@634016106"
+export CEREBELLUM_WINDOWS_FRONTING_REVIEW_REVISION="windows-fronting-review/v1@634016106"
+export CEREBELLUM_WINDOWS_INPUT_BRACKET_REVIEW_REVISION="windows-input-bracket-review/v1@634016106"
+export CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION="windows-takeover-review/v1@634016106"
 
 # The macOS built-in readers (Calendar, Reminders, Contacts, Mail, Messages):
 # the two signed helpers, their launch and caller checks, and the read-only
@@ -414,6 +422,7 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # reviewed commit. A build without it has none of these. build.rs accepts this
 # form:
 #   export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@<sha>
+export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@634016106
 
 # Mail to one address, with replies: the key is UNSET until its review is issued,
 # and without it the ability is compiled out. It has the same form and the same
