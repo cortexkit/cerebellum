@@ -1,10 +1,11 @@
-//! One bounded startup reconciliation; drop the bucket watch after its snapshot.
+//! One bounded template reconciliation; drop the bucket watch after its snapshot.
 
 use std::collections::BTreeSet;
 
 use super::*;
 
 pub(super) const RECONCILE_WINDOW: Duration = Duration::from_secs(30);
+pub(super) const RETRY_DELAY: Duration = Duration::from_secs(60);
 const SNAPSHOT_WINDOW: Duration = Duration::from_secs(10);
 
 pub(crate) enum SnapshotItem {
@@ -70,13 +71,15 @@ pub(super) async fn reconcile(
     bucket: &dyn Bucket,
     replies: Vec<(String, Vec<u8>)>,
     gauges: &Gauges,
-) {
+) -> bool {
+    let mut repaired = true;
     // A failed snapshot cannot establish which keys are orphaned. Still repair
     // known pins through get/put, without relying on any partial snapshot.
     let existing = match snapshot(bucket).await {
         Ok(keys) => Some(keys),
         Err(reason) => {
             gauges.failed(reason);
+            repaired = false;
             None
         }
     };
@@ -98,7 +101,10 @@ pub(super) async fn reconcile(
             Ok(()) => {
                 gauges.published.fetch_add(1, Relaxed);
             }
-            Err(reason) => gauges.failed(reason),
+            Err(reason) => {
+                gauges.failed(reason);
+                repaired = false;
+            }
         }
     }
     if let Some(existing) = existing {
@@ -107,10 +113,14 @@ pub(super) async fn reconcile(
                 Ok(()) => {
                     gauges.published.fetch_add(1, Relaxed);
                 }
-                Err(reason) => gauges.failed(reason),
+                Err(reason) => {
+                    gauges.failed(reason);
+                    repaired = false;
+                }
             }
         }
     }
+    repaired
 }
 
 #[cfg(test)]

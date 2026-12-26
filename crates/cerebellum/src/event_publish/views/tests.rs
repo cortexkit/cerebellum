@@ -219,7 +219,7 @@ struct StartupTransport {
     opened: Arc<AtomicU64>,
     closed: Arc<AtomicU64>,
     published: Arc<AtomicU64>,
-    hang_open: bool,
+    hang_open: AtomicBool,
 }
 
 struct StartupConnection {
@@ -238,7 +238,7 @@ impl Transport for StartupTransport {
     fn open(&self) -> BoxFuture<'_, Result<Box<dyn Connection>, Failure>> {
         Box::pin(async move {
             self.opened.fetch_add(1, Relaxed);
-            if self.hang_open {
+            if self.hang_open.load(Relaxed) {
                 return std::future::pending().await;
             }
             Ok(Box::new(StartupConnection {
@@ -274,7 +274,7 @@ fn startup_transport(bucket: FakeBucket) -> Arc<StartupTransport> {
         opened: Arc::new(AtomicU64::new(0)),
         closed: Arc::new(AtomicU64::new(0)),
         published: Arc::new(AtomicU64::new(0)),
-        hang_open: false,
+        hang_open: AtomicBool::new(false),
     })
 }
 
@@ -339,9 +339,9 @@ async fn a_slow_startup_reconcile_does_not_delay_notices() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn bus_failure_does_not_block_startup_or_retry() {
-    let mut transport = startup_transport(FakeBucket::default());
-    Arc::get_mut(&mut transport).unwrap().hang_open = true;
+async fn templates_are_written_when_the_bus_recovers_without_queued_notices() {
+    let transport = startup_transport(FakeBucket::default());
+    transport.hang_open.store(true, Relaxed);
     let publisher = Publisher::new(Arc::new(Gauges::default()));
     publisher.connect_and_reconcile(transport.clone());
     assert_eq!(transport.opened.load(Relaxed), 0);
@@ -353,9 +353,18 @@ async fn bus_failure_does_not_block_startup_or_retry() {
         publisher.gauges.last_failure.load(Relaxed),
         Failure::Timeout as u8
     );
+    transport.hang_open.store(false, Relaxed);
+    tokio::time::advance(RETRY_DELAY).await;
+    super::super::tests::settle().await;
+    assert_eq!(transport.opened.load(Relaxed), 2);
+    assert_eq!(transport.closed.load(Relaxed), 1);
+    assert_eq!(
+        transport.bucket.values.lock().unwrap().len(),
+        crate::tool_provider::view_replies().len()
+    );
     tokio::time::advance(Duration::from_secs(3600)).await;
     super::super::tests::settle().await;
-    assert_eq!(transport.opened.load(Relaxed), 1);
+    assert_eq!(transport.opened.load(Relaxed), 2);
 }
 
 async fn handler_planes() -> crate::Planes {
