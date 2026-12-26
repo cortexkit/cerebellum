@@ -296,3 +296,6 @@ pub(super) fn snapshot(target: &ProcessGrant) -> Result<FrontingSnapshot, Driver
         completeness,
     })
 }
+
+#[cfg(test)]
+mod closed_process_tests;
