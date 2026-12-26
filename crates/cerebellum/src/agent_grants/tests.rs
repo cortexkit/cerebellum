@@ -16,6 +16,7 @@ mod elapsed_only;
 #[cfg(unix)]
 mod pending_write;
 mod publication;
+mod row_identity;
 mod store_version;
 
 const NOW: u64 = 1_000;
