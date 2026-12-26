@@ -91,9 +91,16 @@ esac
 # Chrome never reads a half-copied directory.
 staging="$(mktemp -d "$parent/.cerebellum-extension.new.XXXXXX")"
 retired=""
+installed=""
 cleanup() {
   rm -rf "$staging"
-  if [[ -n "$retired" ]]; then rm -rf "$retired"; fi
+  if [[ -z "$retired" ]]; then return; fi
+  # Until the new copy is in place, the retired one may be the only one left.
+  if [[ -z "$installed" && -e "$retired/previous" ]]; then
+    printf 'The previous copy is kept at %s. To use it again, move it to %s.\n' "$retired/previous" "$dest" >&2
+    return
+  fi
+  rm -rf "$retired"
 }
 source "$root/scripts/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit cleanup' EXIT
@@ -106,10 +113,14 @@ if [[ -d "$dest" ]]; then
 fi
 if ! mv "$staging" "$dest"; then
   # Put the previous copy back rather than leaving Chrome with nothing.
-  if [[ -n "$retired" ]]; then mv "$retired/previous" "$dest"; fi
+  if [[ -n "$retired" ]] && ! mv "$retired/previous" "$dest"; then
+    printf 'refused: could not move the new copy into %s, nor put the previous copy back.\n' "$dest" >&2
+    exit 1
+  fi
   printf 'refused: could not move the new copy into %s; the previous copy is unchanged.\n' "$dest" >&2
   exit 1
 fi
+installed=1
 
 printf 'Installed the Alfonso extension %s (contract revision %s) into %s.\n' "$version" "$revision" "$dest"
 printf 'Ask the person to reload it in chrome://extensions (Load unpacked from this directory the first time).\n'
