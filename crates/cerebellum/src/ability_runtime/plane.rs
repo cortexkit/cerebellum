@@ -61,11 +61,21 @@ pub(crate) fn plane_consent_context(
     #[cfg(takeover_timed_approval_reviewed)]
     {
         context.timed_worker_scopes = Some(Arc::clone(&planes.scopes));
+        context.program_chat = chat_of_program(facts);
     }
     if context.unattended {
         context.caller.conversation_key.clear();
     }
     context
+}
+
+/// The chat that a program runs for, if the Fonso runs it in its own chat.
+#[cfg(takeover_timed_approval_reviewed)]
+fn chat_of_program(facts: &AcceptedBindFacts) -> Option<scope_watch::ScopeKey> {
+    let head = facts.codemode_head.as_deref()?;
+    browser::login_press::in_own_chat(facts)
+        .then(|| head.scope.as_ref().map(scope_watch::ScopeKey::from_stamp))
+        .flatten()
 }
 
 tokio::task_local! {
@@ -231,6 +241,11 @@ impl<'a> PlaneCall<'a> {
             .inner
             .as_ref()
             .map(|inner| inner.guard.reach().apps().unwrap_or_default().to_vec());
+        // An ability acts under its own approval, whoever uses it.
+        #[cfg(takeover_timed_approval_reviewed)]
+        if self.inner.is_some() {
+            context.program_chat = None;
+        }
         context
     }
 

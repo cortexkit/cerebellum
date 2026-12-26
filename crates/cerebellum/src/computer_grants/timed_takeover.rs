@@ -119,6 +119,20 @@ impl Question {
         }
     }
 
+    /// Let the answer to this card start the approval even though no call waits
+    /// for it: a program's call has already ended with its pending reply when the
+    /// person answers, and the program repeats it afterwards.
+    pub(super) fn keep_late_answer(&self, state: &mut GrantState, card: &str) {
+        if let Some(entry) = state
+            .timed_takeover
+            .entries
+            .get_mut(&self.key)
+            .filter(|entry| entry.id == self.id)
+        {
+            entry.program_card = Some(card.to_owned());
+        }
+    }
+
     pub(super) fn subject(&self) -> Subject {
         Subject::TimedTakeover {
             id: self.id.clone(),
@@ -167,6 +181,32 @@ struct Entry {
     /// card, or `None` once a card was filed for which Approvals decides.
     own_device_check: Option<bool>,
     worker_scope: Option<ScopeKey>,
+    /// The card that a program of the Fonso's chat asked with, if one did.
+    program_card: Option<String>,
+}
+
+/// The 30 minutes of one answer, on both clocks.
+struct Window {
+    wall: WallWindow,
+    left_ms: u64,
+}
+
+impl Window {
+    /// From the answer, on each clock, like a saved yes for 30 minutes. `None`
+    /// when they have passed or can't be measured.
+    fn of_answer(answered: Option<Applying>, at: &Reading<'_>) -> Option<Self> {
+        answer_time::applying_again(answered, || {
+            let uptime_ms = at.now.as_nanos() / 1_000_000;
+            let (granted_at_ms, expires_at_ms) = answer_time::thirty_minute_window(at.now_ms)?;
+            Some(Self {
+                wall: WallWindow {
+                    granted_at_ms,
+                    expires_at_ms,
+                },
+                left_ms: answer_time::thirty_minutes_left(uptime_ms, at.now_ms)?,
+            })
+        })
+    }
 }
 
 struct WallWindow {
@@ -201,6 +241,11 @@ impl Entry {
     fn satisfies_device_check(&self, setting: bool) -> bool {
         self.own_device_check
             .is_none_or(|checked| checked || !setting)
+    }
+
+    fn start(&mut self, window: Window, now: MonoInstant) {
+        self.expires = now.saturating_add(Duration::from_millis(window.left_ms));
+        self.wall_window = Some(window.wall);
     }
 
     fn matches_worker_scope(&self, current: Option<&ScopeKey>) -> bool {
@@ -268,6 +313,7 @@ impl Approvals {
                     wall_window: None,
                     own_device_check: Some(device_check),
                     worker_scope: worker_scope.cloned(),
+                    program_card: None,
                 })
             }
         })
@@ -341,10 +387,22 @@ impl ComputerGrants {
                 .flatten();
             if let Some(entry) = entry {
                 if entry.wall_window.is_some() && self.agent_grants.revoke_drain.ready() {
+                    let timed = Some(Approval::new(&key, &entry.id));
+                    let program_card = entry.program_card.clone();
+                    drop(state);
+                    // Approvals still waits to hear what became of the answer to
+                    // a program's card, because no call waited for that answer.
+                    if let (Some(card), Some(carrier), Some(terminal)) = (
+                        program_card,
+                        &context.carrier,
+                        crate::TerminalArbiter::current(),
+                    ) {
+                        terminal.track_consent(carrier.desk(), &card);
+                    }
                     return Ok(TakeoverDispatch {
                         admission: GrantAdmission::default(),
                         token: OnceDispatchToken::admitted_by_takeover_grant(action),
-                        timed: Some(Approval::new(&key, &entry.id)),
+                        timed,
                     });
                 }
                 question = Some(Question {
@@ -402,14 +460,7 @@ impl ComputerGrants {
         // Revocation and tightening remove the pending entry too. A delayed
         // answer must not restore what the person just withdrew.
         let reading = self.takeover_reading(now);
-        let now_ms = reading.now_ms;
-        // From the answer, on each clock, like a saved yes for 30 minutes.
-        let left = answer_time::applying_again(answered, || {
-            let uptime_ms = now.as_nanos() / 1_000_000;
-            answer_time::thirty_minute_window(now_ms)
-                .zip(answer_time::thirty_minutes_left(uptime_ms, now_ms))
-        });
-        let Some(((granted_at_ms, expires_at_ms), left_ms)) = left else {
+        let Some(window) = Window::of_answer(answered, &reading) else {
             return Err(ConsentRefusal::Unavailable {
                 reason: "grant_not_recorded",
                 remedy: ANSWER_NOT_SAVED,
@@ -432,13 +483,50 @@ impl ComputerGrants {
                 .as_ref()
                 .is_some_and(|window| Some(window.granted_at_ms) == question.previous_granted_at_ms)
         {
-            entry.wall_window = Some(WallWindow {
-                granted_at_ms,
-                expires_at_ms,
-            });
-            entry.expires = now.saturating_add(Duration::from_millis(left_ms));
+            entry.start(window, now);
         }
         Ok(())
+    }
+
+    /// Start the approval that a program's card asked for. Whichever call of the
+    /// session applies the answer does this, because the program's own call has
+    /// ended. The answer to a card that only the chat asked with allows the call
+    /// that waits for it, so it starts nothing here.
+    pub(super) fn keep_program_takeover(&self, open: &AnsweredQuestion) {
+        let Subject::TimedTakeover { id, .. } = &open.subject else {
+            return;
+        };
+        let Some(now) = self.agent_grants.elapsed_now() else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        let reading = self.takeover_reading(now);
+        // Removing the approval, ending its agent or switching the setting off
+        // takes the entry away, so an answer that comes later finds none.
+        let entry = state
+            .timed_takeover
+            .entries
+            .iter_mut()
+            .find(|(key, entry)| {
+                entry.id == *id
+                    && entry.program_card.as_ref() == Some(&open.card_ref)
+                    && entry.wall_window.is_none()
+                    && entry.is_live(key, &reading)
+            });
+        if let (Some((_, entry)), Some(window)) =
+            (entry, Window::of_answer(answer_time::current(), &reading))
+        {
+            entry.start(window, now);
+        }
+    }
+
+    /// Whether the answer to this card started an approval for a program.
+    pub(super) fn keeps_program_takeover(&self, card: &str) -> bool {
+        lock(&self.state)
+            .timed_takeover
+            .entries
+            .values()
+            .any(|entry| entry.program_card.as_deref() == Some(card) && entry.wall_window.is_some())
     }
 
     pub(crate) fn timed_takeover_rows(
@@ -556,17 +644,18 @@ fn approval_key(
     context: &ConsentContext,
     cancel: &CancelHandle,
 ) -> Option<(ApprovalKey, SessionKey)> {
-    if context.unattended
-        || context.agent_run
-        || crate::codemode::active()
-        || cancel.is_cancelled()
-        || *context.drain.borrow()
-    {
+    if context.unattended || context.agent_run || cancel.is_cancelled() || *context.drain.borrow() {
         return None;
     }
     target.validate().ok()?;
     let holder = context.caller.holder.as_ref()?;
-    let scope = context.caller.scope.as_ref()?;
+    // A program has a scope of its own. Only one that runs for the Fonso's own
+    // chat stands in for that chat here, and it is held to the chat's scope.
+    let scope = if crate::codemode::active() {
+        context.program_chat.as_ref()?
+    } else {
+        context.caller.scope.as_ref()?
+    };
     let live = context.carrier.as_ref()?.live().ok()?;
     let live_session = live.session();
     if live.agent_id() != Some(holder.agent_id())

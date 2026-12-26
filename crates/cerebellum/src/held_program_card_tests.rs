@@ -9,6 +9,10 @@ use cingulate_client::Reply;
 use computer_grants::{ConsentRefusal, GrantAdmission, GrantNeed, SignedByFixtureTeam};
 use journal::call_records::{Begin, CallRecords, InMemoryCallRecordStorage, ScopeIdentity};
 
+#[cfg(takeover_timed_approval_reviewed)]
+#[path = "held_program_mouse_tests.rs"]
+mod mouse;
+
 const CARD: &str = "program-card";
 
 fn detaches(consent: &tests::ScriptedConsent) -> usize {

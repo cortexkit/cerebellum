@@ -967,6 +967,11 @@ pub struct ConsentContext {
     pub(crate) ability_apps: Option<Vec<crate::ability_grants::AppReach>>,
     #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) timed_worker_scopes: Option<Arc<crate::scope_watch::ScopeRevocation>>,
+    /// The chat of the Fonso that runs the calling program, if the program runs
+    /// in the Fonso's own chat. `None` for every other call, so also for an
+    /// automation, an ability, a worker and their programs.
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) program_chat: Option<crate::scope_watch::ScopeKey>,
     pub(crate) approvals: crate::settings::ApprovalSettings,
     /// Reads the asking Fonso's name for a card that says what it could do.
     pub(crate) agent_names: Option<Arc<crate::ability_grants::card_text::FleetIdentity>>,
@@ -1036,6 +1041,8 @@ impl ConsentContext {
             ability_apps: None,
             #[cfg(takeover_timed_approval_reviewed)]
             timed_worker_scopes: None,
+            #[cfg(takeover_timed_approval_reviewed)]
+            program_chat: None,
             approvals: Default::default(),
             agent_names: None,
             carrier,
@@ -2002,6 +2009,12 @@ impl ComputerGrants {
                 GrantNeed::App { .. } => CardKind::AppControl,
                 GrantNeed::Takeover => CardKind::Takeover,
             };
+            // Remember that a program asked with this card while the call still has
+            // the session's settlement lock, so that no answer is applied earlier.
+            #[cfg(takeover_timed_approval_reviewed)]
+            if let Some(question) = timed_takeover {
+                question.keep_late_answer(&mut lock(&self.state), &waiter.ask_id);
+            }
             session
                 .hold_for_program(&waiter.ask_id, kind)
                 .await
@@ -2752,7 +2765,12 @@ impl ComputerGrants {
                 allows: matches!(ending, CardEnding::Granted { .. }),
             }
         } else {
-            self.apply_answer(&open, ending)
+            let settlement = self.apply_answer(&open, ending);
+            #[cfg(takeover_timed_approval_reviewed)]
+            if executor.is_none() && matches!(settlement, Settlement::Once { .. }) {
+                self.keep_program_takeover(&open);
+            }
+            settlement
         };
         let mut state = lock(&self.state);
         let Some(question) = state.applying.get(ask_id) else {
@@ -3225,6 +3243,8 @@ fn question_body_for_scope(
             // allow_once option is the exception: apply_answer returns Once,
             // but the drain's apply settles without an executor, so no grant
             // is stored and execution is reported as approved_not_executed.
+            // Only a program's card for 30 minutes in one app starts its
+            // approval then (`keep_program_takeover`).
             GrantNeed::Takeover => LateExecution::Execute,
         },
         // Both kinds hold the call that needs the grant open while the person
@@ -3376,6 +3396,13 @@ impl ConsentEffects for ComputerGrants {
             ));
         }
         let completion = self.settle(&card.elicitation_id, ending, None)?;
+        #[cfg(takeover_timed_approval_reviewed)]
+        if completion.is_some() && self.keeps_program_takeover(&card.elicitation_id) {
+            return Ok(AppliedSettlement {
+                effect: Apply::KeptForLaterCalls,
+                completion,
+            });
+        }
         Ok(AppliedSettlement {
             // A late login answer can be recorded from its durable card subject
             // even when the in-memory question was lost on restart.
