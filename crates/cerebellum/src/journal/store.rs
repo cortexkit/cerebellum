@@ -65,18 +65,21 @@ pub struct ObservedSaves {
     pub(crate) fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Every step of the browser journal reaches the disk here, whoever holds the
+/// store. So this is where it leaves the runtime's thread: a caller that did
+/// it for itself could forget it, and hold up every other call for a write.
 impl JournalStorage for BrowserJournalStorage {
     fn load(&self) -> Result<DurableState, StorageError> {
-        match self {
+        super::off_worker(|| match self {
             Self::Filesystem(storage) => storage.load(),
             Self::Memory(storage) => storage.load(),
             #[cfg(test)]
             Self::Observed(storage, _) => storage.load(),
-        }
+        })
     }
 
     fn save(&self, state: &DurableState) -> Result<(), StorageError> {
-        match self {
+        super::off_worker(|| match self {
             Self::Filesystem(storage) => storage.save(state),
             Self::Memory(storage) => storage.save(state),
             #[cfg(test)]
@@ -92,19 +95,19 @@ impl JournalStorage for BrowserJournalStorage {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 storage.save(state)
             }
-        }
+        })
     }
 
     fn raise_format(
         &self,
         format: cerebellum_core::format_floor::DurableFormat,
     ) -> Result<(), StorageError> {
-        match self {
+        super::off_worker(|| match self {
             Self::Filesystem(storage) => storage.raise_format(format),
             Self::Memory(storage) => storage.raise_format(format),
             #[cfg(test)]
             Self::Observed(storage, _) => storage.raise_format(format),
-        }
+        })
     }
 }
 

@@ -190,8 +190,7 @@ impl JournalStore {
         identity: JournalIdentity,
         capability: Capability,
     ) -> Result<ReservationHandle, JournalError> {
-        let descriptor = self.max_entry_bytes().to_le_bytes().to_vec();
-        let handle = super::off_worker(|| self.reserve_core(&identity, descriptor))?;
+        let handle = self.reserve_core(&identity, self.capacity_descriptor())?;
         self.metadata
             .insert(handle.sequence(), (identity, capability));
         Ok(handle)
@@ -212,9 +211,10 @@ impl JournalStore {
         let material = core_journal::RejectionMaterial {
             rejection_material: entry.export_line().into_bytes(),
         };
-        super::off_worker(|| self.core.finalize_rejected(handle.core, material))
-            .map(|_| Committed)
-            .map_err(JournalStore::map_error)
+        self.core
+            .finalize_rejected(handle.core, material)
+            .map_err(JournalStore::map_error)?;
+        Ok(Committed)
     }
 
     pub fn commit_dispatched(
@@ -235,7 +235,9 @@ impl JournalStore {
             grant_decision: Vec::new(),
             governing_observation: None,
         };
-        let token = super::off_worker(|| self.core.commit_dispatched(handle.core, material))
+        let token = self
+            .core
+            .commit_dispatched(handle.core, material)
             .map_err(JournalStore::map_error)?;
         self.provisional.insert(handle.sequence(), entry);
         Ok(DispatchCommitmentToken { core: token })
@@ -264,11 +266,9 @@ impl JournalStore {
         let context = core_journal::FinalContextAssociation {
             final_context: Vec::new(),
         };
-        super::off_worker(|| {
-            self.core
-                .finalize_dispatched(token.core, completed, context)
-        })
-        .map(|_| Committed)
-        .map_err(JournalStore::map_error)
+        self.core
+            .finalize_dispatched(token.core, completed, context)
+            .map_err(JournalStore::map_error)?;
+        Ok(Committed)
     }
 }

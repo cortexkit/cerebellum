@@ -518,7 +518,7 @@ async fn write_missing_journal_rows(planes: &Planes) {
         let written = planes
             .browser
             .with_ability_journal(|store| match store {
-                Some(store) => crate::journal::off_worker(|| store.commit_policy_event(entry)),
+                Some(store) => store.commit_policy_event(entry),
                 None => Ok(()),
             })
             .await;

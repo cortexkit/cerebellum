@@ -756,8 +756,8 @@ mod tests {
             .unwrap();
     }
 
-    /// An action waiting on a slow disk leaves the runtime's only worker to an
-    /// unrelated task.
+    /// Any step of the journal that waits on a slow disk leaves the runtime's
+    /// only worker to an unrelated task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_slow_journal_write_does_not_stall_the_runtime_worker() {
         let saves = ObservedSaves {
@@ -776,10 +776,17 @@ mod tests {
             }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let steps: [(&str, fn(&mut JournalStore)); 1] = [("an action", |store| {
-            let token = dispatch(store);
-            finish(store, token).unwrap();
-        })];
+        let steps: [(&str, fn(&mut JournalStore)); 3] = [
+            ("an action", |store| {
+                let token = dispatch(store);
+                finish(store, token).unwrap();
+            }),
+            ("an event", event),
+            ("a recovery", |store| {
+                let handle = store.reserve_policy_event(&identity()).unwrap();
+                assert!(store.recover_policy_event(handle.sequence()));
+            }),
+        ];
         for (name, step) in steps {
             let before = beats.load(Ordering::SeqCst);
             // On the worker, like a request handler; the test body itself is

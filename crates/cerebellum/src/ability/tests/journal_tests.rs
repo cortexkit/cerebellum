@@ -540,3 +540,51 @@ async fn an_ability_read_is_two_saves_and_an_event_of_the_persons_chrome_one() {
     assert_eq!(rows[1]["sequence"], 2);
     assert_eq!(rows[1]["detail"]["outcome"], "read_committed");
 }
+
+/// On a runtime with one worker, an unrelated timer goes on while a slow disk
+/// saves the steps of an ability read and an event of "Your Chrome".
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_slow_journal_does_not_hold_up_the_runtime_during_a_read_or_an_event() {
+    let (planes, _) = setup(Data::default(), Platform::MacOs);
+    let planes = Arc::new(planes);
+    planes
+        .browser
+        .observe_journal_saves_for_test(std::time::Duration::from_millis(300))
+        .await;
+    let beats = Arc::new(AtomicUsize::new(0));
+    let heartbeat = tokio::spawn({
+        let beats = beats.clone();
+        async move {
+            loop {
+                beats.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Spawned, so that each runs on the worker like a request does.
+    let before = beats.load(Ordering::SeqCst);
+    let reader = planes.clone();
+    tokio::spawn(async move { reserved(&reader, list(Token::Calendar, 100)).await })
+        .await
+        .unwrap();
+    let read = beats.load(Ordering::SeqCst) - before;
+
+    let before = beats.load(Ordering::SeqCst);
+    let writer = planes.clone();
+    tokio::spawn(async move {
+        writer
+            .browser
+            .journal_user_browser(&flow().identity, "tabs", None, "read_committed", None, None)
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let event = beats.load(Ordering::SeqCst) - before;
+    heartbeat.abort();
+
+    assert!(read >= 10, "the timer ran {read} times during a read");
+    assert!(event >= 10, "the timer ran {event} times during an event");
+}
