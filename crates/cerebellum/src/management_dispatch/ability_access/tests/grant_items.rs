@@ -509,46 +509,39 @@ async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_s
     assert!(catalog.withdrawn(AGENT, ROOT).unwrap());
 }
 
+/// One check is enough however many abilities there are. When their names don't
+/// fit into its line, the line says how many there are.
 #[tokio::test]
-async fn a_batch_whose_titles_do_not_fit_is_refused_with_the_number_that_fits() {
-    let f = fixture();
+async fn a_batch_whose_titles_do_not_fit_is_asked_once_with_the_number() {
     let names: Vec<String> = (0..16).map(|index| format!("{NUMBERED}{index}")).collect();
     let numbered: Vec<_> = names.iter().map(|name| (name.as_str(), 0)).collect();
     // Two of the longest titles leave room for Calendar and nothing more.
-    let long = vec![(LONG[0], 0), (LONG[1], 0), (CALENDAR, 0), (REMINDERS, 0)];
-    for (picks, max) in [(numbered.clone(), 7), (long, 3)] {
-        let params = items(&f, &picks).await;
-        // `exchange` fails on any frame besides the reply, so no prompt was sent.
-        let (ty, reply) = exchange(&f.planes, grant_frame(7, &params)).await;
-        assert_eq!(
-            (ty, reply),
-            (
-                FrameType::Response,
-                json!({"outcome": "invalid_request", "detail": {
-                    "field": "/items", "reason": "invalid_value", "max": max,
-                }})
-            )
-        );
-        let abilities: Vec<_> = picks.iter().map(|(ability, _)| *ability).collect();
-        assert_nothing_saved(&f, &abilities);
-        assert!(grant_lines(&f).await.is_empty());
-    }
-
-    // The first `max` items fit, and the prompt names each of them.
-    let params = items(&f, &numbered[..7]).await;
-    let (writer, mut outgoing) = mpsc::channel(8);
-    start(&f, &writer, 8, &params).await;
+    let long = [(LONG[0], 0), (LONG[1], 0), (CALENDAR, 0), (REMINDERS, 0)];
     let listed: Vec<_> = (0..6)
         .map(|n| format!("Example notes number {n}"))
         .collect();
-    let summary = format!(
+    let named = format!(
         "Turn on {} and Example notes number 6 for this Fonso",
         listed.join(", ")
     );
-    let check = confirmation(&mut outgoing, &summary).await;
-    allow(&f, check);
-    let reply = reply(&mut outgoing, 8).await;
-    assert_eq!(reply["result"]["items"].as_array().unwrap().len(), 7);
+    for (picks, summary) in [
+        (&numbered[..], "Turn on 16 abilities for this Fonso"),
+        (&long[..], "Turn on 4 abilities for this Fonso"),
+        // Seven of these names still fit, so the line names them.
+        (&numbered[..7], named.as_str()),
+    ] {
+        let f = fixture();
+        let params = items(&f, picks).await;
+        let (writer, mut outgoing) = mpsc::channel(8);
+        start(&f, &writer, 7, &params).await;
+        let check = confirmation(&mut outgoing, summary).await;
+        allow(&f, check);
+        let reply = reply(&mut outgoing, 7).await;
+        let results = reply["result"]["items"].as_array().unwrap();
+        assert_eq!(results.len(), picks.len());
+        assert_eq!(f.store().save_count(), 1);
+        assert_eq!(confirmations(&f).await, [json!("confirmed")]);
+    }
 }
 
 #[tokio::test]

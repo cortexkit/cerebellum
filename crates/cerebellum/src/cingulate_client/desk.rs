@@ -827,6 +827,11 @@ pub(crate) trait Enclosures: Sync {
 pub enum Apply {
     /// The effect is stored.
     Applied,
+    /// The effect is stored for the calls that come after this answer, although the
+    /// chosen option is called `allow_once`, which otherwise allows only the call
+    /// that waits for it.
+    #[cfg(takeover_timed_approval_reviewed)]
+    KeptForLaterCalls,
     /// The flow holds no record that could carry the effect (it was kept
     /// only in memory and lost in a restart), so nothing was done. The
     /// settlement is still acknowledged, so it is not read again, and no
@@ -2701,6 +2706,10 @@ impl DeskSession<'_> {
                     report.failed.push(card.elicitation_id.clone());
                     continue;
                 }
+                #[cfg(takeover_timed_approval_reviewed)]
+                let kept_for_later = applied == Apply::KeptForLaterCalls;
+                #[cfg(not(takeover_timed_approval_reviewed))]
+                let kept_for_later = false;
                 if (turn_on || execution.is_some()) && record.state == CardState::Answered {
                     self.retry_reports_for(Some(&card.elicitation_id)).await;
                 }
@@ -2730,6 +2739,7 @@ impl DeskSession<'_> {
                         Some(ExecutionReason::TargetGone),
                     );
                 } else if matches!(card.kind, CardKind::AppControl | CardKind::Takeover)
+                    && !kept_for_later
                     && matches!(&ending, Ending::Granted { choice_id } if choice_id == "allow_once")
                 {
                     // The drain is not an action holder. A one-call permission
@@ -2753,6 +2763,8 @@ impl DeskSession<'_> {
                 }
                 match applied {
                     Apply::Applied => report.applied.push(card.elicitation_id.clone()),
+                    #[cfg(takeover_timed_approval_reviewed)]
+                    Apply::KeptForLaterCalls => report.applied.push(card.elicitation_id.clone()),
                     Apply::NoRecord | Apply::RemovedSince => {
                         report.without_effect.push(card.elicitation_id.clone())
                     }

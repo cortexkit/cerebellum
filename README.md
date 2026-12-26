@@ -34,8 +34,9 @@ Where an action needs the application in front (some shortcuts, a picture of a
 covered window), cerebellum brings it forward briefly and switches back to your
 application within a fixed time limit. On Linux (X11) it switches back only
 when it can prove that is safe (see Platforms). Pointer actions that take over your mouse
-("takeover" move, scroll, click and drag) need your approval for each action
-and stop the moment you touch the mouse or keyboard.
+("takeover" move, scroll, click and drag) need your approval, for 30 minutes in
+one app or for each action, as you choose in the settings. They stop the moment
+you touch the mouse or keyboard.
 
 ## Approvals
 

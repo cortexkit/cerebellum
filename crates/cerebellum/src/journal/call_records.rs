@@ -562,9 +562,10 @@ struct RetainedReply {
     action: Option<ReplayAction>,
     release: crate::grant_enforcement::reply_release::Release,
     outcome: Option<String>,
-    /// The call posted keys. The reply body cannot say so, and another reader's
-    /// format words an unconfirmed `keys` reply by it. Never written to disk.
-    keys_posted: bool,
+    /// What the call posted with the keyboard. The reply body cannot say so, and
+    /// another reader's format words an unconfirmed `keys` or `type` reply by it.
+    /// Never written to disk.
+    input_posted: Option<crate::tool_result::Posted>,
     /// Length of the state text before recognised picture text was appended.
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     picture_text_original_len: Option<usize>,
@@ -579,8 +580,12 @@ impl CachedReply {
         self.0.outcome.as_deref()
     }
 
-    pub(crate) fn keys_posted(&self) -> bool {
-        self.0.keys_posted
+    pub(crate) fn input_posted(&self) -> crate::tool_result::InputPosted {
+        let posted = std::sync::OnceLock::new();
+        if let Some(what) = self.0.input_posted {
+            let _ = posted.set(what);
+        }
+        Arc::new(posted)
     }
 
     pub(crate) fn permits_disclosure(&self) -> bool {
@@ -609,7 +614,7 @@ impl CachedReply {
             action: self.0.action.clone(),
             release: crate::grant_enforcement::reply_release::Release::ProviderMetadata,
             outcome,
-            keys_posted: false,
+            input_posted: None,
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             picture_text_original_len: None,
         });
@@ -745,7 +750,7 @@ impl Settlement {
                 action: None,
                 release,
                 outcome: None,
-                keys_posted: false,
+                input_posted: None,
                 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
                 picture_text_original_len: retention.flatten(),
             }))
@@ -830,11 +835,11 @@ impl Settlement {
         settlement
     }
 
-    /// Keep with the held reply whether the call posted keys, so a repeat of
-    /// the call in another task can word it as the first answer was.
-    pub(crate) fn with_keys_posted(mut self, posted: bool) -> Self {
+    /// Keep with the held reply what the call posted, so a repeat of the call in
+    /// another task can word it as the first answer was.
+    pub(crate) fn with_input_posted(mut self, posted: Option<crate::tool_result::Posted>) -> Self {
         if let Some(reply) = &mut self.reply {
-            Arc::make_mut(&mut reply.0).keys_posted = posted;
+            Arc::make_mut(&mut reply.0).input_posted = posted;
         }
         self
     }
@@ -2337,19 +2342,24 @@ mod tests {
     }
 
     #[test]
-    fn a_held_reply_keeps_that_keys_were_posted_until_its_body_is_replaced() {
+    fn a_held_reply_keeps_what_was_posted_until_its_body_is_replaced() {
+        use crate::tool_result::Posted;
         let frame = reply(json!({"outcome": "delivery_unconfirmed"}));
-        for posted in [false, true] {
+        for posted in [None, Some(Posted::Keys), Some(Posted::Text)] {
             let records = CallRecords::in_memory();
             let ticket = executed(records.begin("direct", "k", "c", 1));
-            let settlement = Settlement::from_reply(&frame, ran()).with_keys_posted(posted);
+            let settlement = Settlement::from_reply(&frame, ran()).with_input_posted(posted);
             records.settle(ticket, settlement, 2);
             let Begin::Replay(mut held) = records.begin("direct", "k", "c", 3) else {
                 panic!("the reply is held for a repeat");
             };
-            assert_eq!(held.keys_posted(), posted);
+            assert_eq!(held.input_posted().get().copied(), posted);
             held.withhold_ability();
-            assert!(!held.keys_posted(), "another body was not about those keys");
+            assert_eq!(
+                held.input_posted().get(),
+                None,
+                "another body was not about that input"
+            );
         }
     }
 

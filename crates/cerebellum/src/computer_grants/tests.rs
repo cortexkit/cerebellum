@@ -20,6 +20,8 @@ struct ServiceState {
     records: HashMap<String, Value>,
     errors: HashMap<String, CallError>,
     calls: Vec<(String, Value)>,
+    /// Whose clock says when an answer was given.
+    grants: Option<Arc<crate::agent_grants::AgentGrants>>,
 }
 
 /// Holds await calls until the test answers or their requested park elapses.
@@ -81,6 +83,7 @@ impl CardService {
                     .insert(channel, epoch, facts.with_scope(Some(stamp)));
             }
         }
+        lock(&service.state).grants = Some(Arc::clone(planes.management.agent_grants()));
         planes.consent_test = Some(service);
         planes
     }
@@ -142,11 +145,15 @@ impl CardService {
                 if let Some(answered_at) = body.get("answered_at_ms") {
                     record["answered_at_ms"] = answered_at.clone();
                 }
-                // A test that answers a timed website card names the elapsed
-                // reading at which this computer accepted the answer.
-                if let Some(accepted) = body.get("answered_uptime_ms") {
-                    record["answered_uptime_ms"] = accepted.clone();
-                }
+                // Approvals names the elapsed reading at which this computer
+                // accepted the answer. A test clock starts at 1 ms.
+                record["answered_uptime_ms"] = match body.get("answered_uptime_ms") {
+                    Some(accepted) => accepted.clone(),
+                    None => json!(state
+                        .grants
+                        .as_ref()
+                        .map_or(Some(1), |grants| grants.accepted_uptime_ms())),
+                };
                 state.records.insert(id.into(), record);
             }
             ScriptedAnswer::NoAnswer => {
@@ -427,7 +434,9 @@ async fn app_cards_use_cingulate_ids_and_never_the_route_writer() {
     let planes = app_planes();
     let script = crate::cingulate_client::ScriptedCingulate::new();
     script.then(wire::CONSENT_REQUEST, crate::cingulate_client::Reply::Result(json!({"elicitation_id":"el_remote"})))
-        .then(wire::CONSENT_AWAIT, crate::cingulate_client::Reply::Result(json!({"elicitation_id":"el_remote","state":"answered","answered_choice_id":"allow_30m"})));
+        .then(wire::CONSENT_AWAIT, crate::cingulate_client::Reply::Result(json!({"elicitation_id":"el_remote","state":"answered","answered_choice_id":"allow_30m",
+            "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()})));
+    script.advertise_answer_uptime();
     let store = Arc::new(crate::cingulate_client::desk::FileRegistryStore::new(
         planes
             .consent_test
@@ -473,7 +482,9 @@ async fn computer_cards_require_an_attested_agent_session_not_elicitation() {
         planes.routes.insert(1, 1, facts);
         let script = crate::cingulate_client::ScriptedCingulate::new();
         script.then(wire::CONSENT_REQUEST, crate::cingulate_client::Reply::Result(json!({"elicitation_id":"el_admission"})))
-            .then(wire::CONSENT_AWAIT, crate::cingulate_client::Reply::Result(json!({"elicitation_id":"el_admission","state":"answered","answered_choice_id":"allow_30m"})));
+            .then(wire::CONSENT_AWAIT, crate::cingulate_client::Reply::Result(json!({"elicitation_id":"el_admission","state":"answered","answered_choice_id":"allow_30m",
+                "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()})));
+        script.advertise_answer_uptime();
         let store = Arc::new(crate::cingulate_client::desk::FileRegistryStore::new(
             planes
                 .consent_test

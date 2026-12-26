@@ -33,10 +33,21 @@ pub(super) fn scripted(planes: Planes, choice: &str) -> (Planes, Arc<ScriptedCin
 }
 
 pub(super) fn scripted_consent(planes: Planes, choice: &str) -> (Planes, Arc<ScriptedCingulate>) {
-    let script = ScriptedCingulate::new().accept_execution_reports();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     script
-        .then(wire::CONSENT_REQUEST, Reply::Result(json!({"elicitation_id":"el_worker"})))
-        .then(wire::CONSENT_AWAIT, Reply::Result(json!({"elicitation_id":"el_worker","state":"answered","answered_choice_id":choice})));
+        .then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":"el_worker"})),
+        )
+        .then(
+            wire::CONSENT_AWAIT,
+            Reply::Result(
+                json!({"elicitation_id":"el_worker","state":"answered","answered_choice_id":choice,
+            "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()}),
+            ),
+        );
     let store = Arc::new(crate::cingulate_client::desk::FileRegistryStore::new(
         planes
             .consent_test

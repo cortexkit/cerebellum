@@ -19,8 +19,9 @@ export const refusalTitle = screenLocked ? "Refused: the screen is locked" : rea
 export const declined = outcome == "error" && reason == "consent_declined"
 export const executable = EndsWith(Lower(app ?? ""), ".exe")
 export const declinedText = kind == "press_element" && app != null && name != "" && !executable ? "You declined the request to press a control in " + name + "." : "You declined this desktop request."
+export const undone = kind == "press_element" || kind == "press_point" ? "Nothing was pressed." : kind == "write_text" || kind == "type" ? "Nothing was typed." : kind == "keys" ? "No keys were pressed." : kind == "takeover_move" ? "The pointer wasn't moved." : kind == "takeover_click" ? "Nothing was clicked." : kind == "takeover_drag" ? "Nothing was dragged." : kind == "takeover_scroll" ? "Nothing was scrolled." : kind == "open_app" ? "Nothing was opened." : kind == "read_state" ? "Nothing was read." : "Nothing was done."
 
-{declined ? <TextContent text={declinedText} /> : <CardHeader title={action} subtitle={name} />}
+{declined ? <TextContent text={declinedText + " " + undone} /> : <CardHeader title={action} subtitle={name} />}
 {outcome == "error" && !declined ? <Callout tone="danger" title={refusalTitle} description={screenLocked ? "Nothing reached the app. Desktop control acts only while the screen is unlocked." : null} /> : null}
 {recorded && !declined ? <Facts>
 <Fact label="Did" value={did} />

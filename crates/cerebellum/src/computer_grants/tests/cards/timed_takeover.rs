@@ -13,6 +13,13 @@ fn editor() -> ProcessGrant {
     }
 }
 
+/// A clock just after boot. At zero it would read as one that can't be read.
+fn booted() -> FakeClock {
+    let mut clock = FakeClock::new();
+    clock.advance(Duration::from_millis(1));
+    clock
+}
+
 pub(crate) async fn approve(
     service: &CardService,
     grants: &Arc<ComputerGrants>,
@@ -36,7 +43,10 @@ pub(crate) async fn approve(
     };
     assert!(service.answer(
         card.header.corr,
-        ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+        ScriptedAnswer::Answered(json!({
+            "decision": "allow_once",
+            "answered_uptime_ms": clock.suspend_inclusive_now().as_nanos() / 1_000_000,
+        }))
     ));
     let dispatch = tokio::time::timeout(HANG_GUARD, admission)
         .await
@@ -54,7 +64,7 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
     let context = context(TestCarrier::new(&service));
     let grants = grants();
     grants.set_takeover_timed(true);
-    let card = approve(&service, &grants, &context, &editor(), &FakeClock::new()).await;
+    let card = approve(&service, &grants, &context, &editor(), &booted()).await;
     assert_eq!(
         card["title"],
         "Allow mouse control in Example Editor for 30 minutes"
@@ -97,7 +107,7 @@ async fn a_different_app_requires_its_own_takeover_approval() {
     let context = context(TestCarrier::new(&service));
     let grants = grants();
     grants.set_takeover_timed(true);
-    let clock = FakeClock::new();
+    let clock = booted();
     let mut target = editor();
     approve(&service, &grants, &context, &target, &clock).await;
     target.bundle_identity = "com.example.Mail".into();
@@ -110,7 +120,7 @@ async fn a_restarted_app_requires_approval_even_if_it_keeps_its_pid() {
     let context = context(TestCarrier::new(&service));
     let grants = grants();
     grants.set_takeover_timed(true);
-    let clock = FakeClock::new();
+    let clock = booted();
     let mut target = editor();
     approve(&service, &grants, &context, &target, &clock).await;
     target.process_generation_evidence = "2000".into();
@@ -129,7 +139,7 @@ async fn expiry_is_thirty_minutes_from_approval_and_use_does_not_extend_it() {
     let grants = grants();
     grants.set_takeover_timed(true);
     let target = editor();
-    let mut clock = FakeClock::new();
+    let mut clock = booted();
     clock.advance(Duration::from_secs(900));
     approve(&service, &grants, &context, &target, &clock).await;
     clock.advance(Duration::from_secs(1799));
@@ -177,7 +187,7 @@ async fn wall_deadline_expires_takeover_even_if_the_lease_clock_pauses() {
     let service = CardService::new();
     let context = context(TestCarrier::new(&service));
     let (grants, wall) = wall_clock_grants();
-    let clock = FakeClock::new();
+    let clock = booted();
     let target = editor();
     approve(&service, &grants, &context, &target, &clock).await;
     let deadline = APPROVED_AT_MS + 1_800_000;
@@ -199,7 +209,7 @@ async fn moving_the_wall_clock_before_approval_expires_it() {
     let service = CardService::new();
     let context = context(TestCarrier::new(&service));
     let (grants, wall) = wall_clock_grants();
-    let clock = FakeClock::new();
+    let clock = booted();
     let target = editor();
     approve(&service, &grants, &context, &target, &clock).await;
     wall.0.store(APPROVED_AT_MS - 1, Ordering::Relaxed);
@@ -211,7 +221,7 @@ async fn posting_wall_clock_refusal_requires_a_new_timed_approval() {
     let service = CardService::new();
     let context = context(TestCarrier::new(&service));
     let (grants, wall) = wall_clock_grants();
-    let clock = FakeClock::new();
+    let clock = booted();
     let target = editor();
     approve(&service, &grants, &context, &target, &clock).await;
     let dispatch = tokio::time::timeout(
@@ -244,7 +254,6 @@ async fn posting_wall_clock_refusal_requires_a_new_timed_approval() {
 async fn sleep_then_an_in_window_wall_clock_rollback_cannot_extend_takeover() {
     use cerebellum_core::clock::MonoInstant;
 
-    #[derive(Default)]
     struct SuspendClock {
         awake: FakeClock,
         since_boot: FakeClock,
@@ -263,7 +272,10 @@ async fn sleep_then_an_in_window_wall_clock_rollback_cannot_extend_takeover() {
     let service = CardService::new();
     let context = context(TestCarrier::new(&service));
     let (grants, wall) = wall_clock_grants();
-    let mut clock = SuspendClock::default();
+    let mut clock = SuspendClock {
+        awake: booted(),
+        since_boot: booted(),
+    };
     let target = editor();
     approve(&service, &grants, &context, &target, &clock).await;
 
@@ -318,7 +330,7 @@ async fn a_different_agent_requires_its_own_timed_takeover_approval() {
     let grants = grants();
     grants.set_takeover_timed(true);
     let target = editor();
-    let clock = FakeClock::new();
+    let clock = booted();
     for holder in [head("head"), head("another-head")] {
         let context = holder_context(&service, holder);
         approve(&service, &grants, &context, &target, &clock).await;
@@ -336,7 +348,7 @@ async fn heads_workers_and_siblings_cannot_share_timed_takeover_approval() {
         let grants = grants();
         grants.set_takeover_timed(true);
         let target = editor();
-        let clock = FakeClock::new();
+        let clock = booted();
         for holder in [first, second] {
             let context = holder_context(&service, holder);
             approve(&service, &grants, &context, &target, &clock).await;
@@ -356,7 +368,7 @@ async fn same_epoch_worker_reconnect_keeps_approval_but_task_end_removes_it() {
     let grants = grants();
     grants.set_takeover_timed(true);
     let target = editor();
-    let clock = FakeClock::new();
+    let clock = booted();
     let head_context = holder_context(&service, head("head"));
     let worker_context = holder_context(&service, worker("worker-a"));
     for context in [&head_context, &worker_context] {
@@ -397,7 +409,7 @@ async fn turning_on_device_checks_requires_a_new_timed_approval() {
     let grants = grants();
     grants.set_takeover_timed(true);
     let target = editor();
-    let clock = FakeClock::new();
+    let clock = booted();
     approve(&service, &grants, &context, &target, &clock).await;
     context.approvals.device_check = true;
     let card = approve(&service, &grants, &context, &target, &clock).await;
@@ -422,7 +434,7 @@ async fn timed_takeover_cards_leave_the_device_check_to_approvals_when_it_decide
         context.approvals.device_check = setting;
         let grants = grants();
         grants.set_takeover_timed(true);
-        let card = approve(&service, &grants, &context, &editor(), &FakeClock::new()).await;
+        let card = approve(&service, &grants, &context, &editor(), &booted()).await;
         let mut expected = plain.get_or_insert_with(|| card.clone()).clone();
         if let Some(member) = member {
             expected[member] = json!(true);
@@ -445,7 +457,7 @@ async fn our_device_check_setting_never_ends_a_timed_approval_that_approvals_dec
     let grants = grants();
     grants.set_takeover_timed(true);
     let target = editor();
-    let mut clock = FakeClock::new();
+    let mut clock = booted();
 
     context.approvals.device_check = false;
     let waiting = context.clone().with_park_limit(Duration::from_millis(5));
@@ -516,7 +528,7 @@ async fn whole_computer_permission_keeps_its_own_enforcement_without_seeding_tim
     let context = context(TestCarrier::new(&service));
     let grants = grants();
     grants.set_takeover_timed(true);
-    let clock = FakeClock::new();
+    let clock = booted();
     let target = editor();
     approve(&service, &grants, &context, &target, &clock).await;
     let whole_card = AnsweredQuestion {
@@ -575,7 +587,7 @@ async fn an_exited_process_loses_its_permission_and_inventory_entry() {
     let context = context(TestCarrier::new(&service));
     let grants = grants();
     grants.set_takeover_timed(true);
-    let clock = FakeClock::new();
+    let clock = booted();
     let target = editor();
     approve(&service, &grants, &context, &target, &clock).await;
     assert_eq!(
@@ -601,7 +613,7 @@ async fn reopening_the_same_grant_store_cannot_restore_timed_takeover() {
     )));
     let open = || Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::clone(&store)));
     let target = editor();
-    let clock = FakeClock::new();
+    let clock = booted();
     let prior = open();
     prior.set_takeover_timed(true);
     approve(&service, &prior, &context, &target, &clock).await;
@@ -617,7 +629,7 @@ async fn a_deleted_fonso_loses_its_timed_takeover_before_it_is_removed() {
     let context = context(TestCarrier::new(&service));
     let grants = grants();
     grants.set_takeover_timed(true);
-    let clock = FakeClock::new();
+    let clock = booted();
     approve(&service, &grants, &context, &editor(), &clock).await;
     let dispatch = grants
         .require_takeover_dispatch_for_process(
@@ -717,6 +729,35 @@ async fn a_timed_takeover_runs_from_the_answer() {
     }
 }
 
+/// The computer's own clock can be set, so without the elapsed reading nobody
+/// knows when the 30 minutes began.
+#[tokio::test]
+async fn an_answer_without_its_elapsed_time_starts_no_timed_takeover() {
+    let service = CardService::new();
+    let context = context(TestCarrier::new(&service));
+    let (grants, _) = wall_clock_grants();
+    let clock = booted();
+    let dispatch = answer_after((&service, &grants, &context), &clock, || {
+        json!({
+            "decision": "allow_once",
+            "answered_at_ms": APPROVED_AT_MS,
+            "answered_uptime_ms": null,
+        })
+    })
+    .await;
+    assert!(matches!(
+        dispatch.err(),
+        Some(ConsentRefusal::Unavailable {
+            reason: "grant_not_recorded",
+            ..
+        })
+    ));
+    assert!(grants
+        .timed_takeover_rows(None, clock.now(), |_| false)
+        .is_empty());
+    approve(&service, &grants, &context, &editor(), &clock).await;
+}
+
 /// Two conversations ask for the same approval. The person allows it in one,
 /// removes it, and only then the other's answer is applied.
 #[tokio::test]
@@ -726,7 +767,7 @@ async fn an_older_card_does_not_bring_a_removed_timed_takeover_back() {
     let mut second = first.clone();
     second.caller.conversation_key = "another conversation".into();
     let (grants, _) = wall_clock_grants();
-    let clock = FakeClock::new();
+    let clock = booted();
     let rows = || grants.timed_takeover_rows(None, clock.now(), |_| false);
 
     let (target, cancel) = (editor(), CancelHandle::pending());

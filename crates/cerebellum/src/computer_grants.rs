@@ -984,6 +984,11 @@ pub struct ConsentContext {
     pub(crate) ability_apps: Option<Vec<crate::ability_grants::AppReach>>,
     #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) timed_worker_scopes: Option<Arc<crate::scope_watch::ScopeRevocation>>,
+    /// The chat of the Fonso that runs the calling program, if the program runs
+    /// in the Fonso's own chat. `None` for every other call, so also for an
+    /// automation, an ability, a worker and their programs.
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) program_chat: Option<crate::scope_watch::ScopeKey>,
     pub(crate) approvals: crate::settings::ApprovalSettings,
     /// Reads the asking Fonso's name for a card that says what it could do.
     pub(crate) agent_names: Option<Arc<crate::ability_grants::card_text::FleetIdentity>>,
@@ -1053,6 +1058,8 @@ impl ConsentContext {
             ability_apps: None,
             #[cfg(takeover_timed_approval_reviewed)]
             timed_worker_scopes: None,
+            #[cfg(takeover_timed_approval_reviewed)]
+            program_chat: None,
             approvals: Default::default(),
             agent_names: None,
             carrier,
@@ -1501,17 +1508,20 @@ impl ComputerGrants {
                 crate::browser_standing_grants::InMemoryStandingGrantStorage::new(),
             ),
         };
-        // Without a clock a yes for 30 minutes grants nothing. The running
-        // module replaces this store by one on its own clock.
-        let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
-        let agent_grants = Arc::new(
-            crate::agent_grants::AgentGrants::open(
-                Arc::new(crate::agent_grants::InMemoryAgentGrantStorage::default()),
-                &legacy,
-                Some(machine_uuid.clone().unwrap_or_else(|| "isolated".into())),
-            )
-            .with_lease_clock(lease_clock),
+        let agent_grants = crate::agent_grants::AgentGrants::open(
+            Arc::new(crate::agent_grants::InMemoryAgentGrantStorage::default()),
+            &legacy,
+            Some(machine_uuid.clone().unwrap_or_else(|| "isolated".into())),
         );
+        // Without a clock a yes for 30 minutes grants nothing. The running
+        // module replaces this store by one on its own clock. In a unit test the
+        // store already has a clock that stands still.
+        #[cfg(not(test))]
+        let agent_grants = {
+            let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
+            agent_grants.with_lease_clock(lease_clock)
+        };
+        let agent_grants = Arc::new(agent_grants);
         Self {
             agent_grants,
             machine_uuid,
@@ -1971,9 +1981,7 @@ impl ComputerGrants {
             .ok_or_else(|| no_card(NoCard::NoAgentSession))?;
         // Read before the session opens, so that a slow answer can't outlast it.
         let agent_name = match (&context.agent_names, &caller.holder) {
-            (Some(names), Some(holder)) if need.is_terminal() => {
-                Box::pin(names.name(holder.agent_id())).await
-            }
+            (Some(names), Some(holder)) => Box::pin(names.name(holder.agent_id())).await,
             _ => None,
         };
         let live = carrier
@@ -2019,6 +2027,12 @@ impl ComputerGrants {
                 GrantNeed::App { .. } => CardKind::AppControl,
                 GrantNeed::Takeover => CardKind::Takeover,
             };
+            // Remember that a program asked with this card while the call still has
+            // the session's settlement lock, so that no answer is applied earlier.
+            #[cfg(takeover_timed_approval_reviewed)]
+            if let Some(question) = timed_takeover {
+                question.keep_late_answer(&mut lock(&self.state), &waiter.ask_id);
+            }
             session
                 .hold_for_program(&waiter.ask_id, kind)
                 .await
@@ -2769,7 +2783,12 @@ impl ComputerGrants {
                 allows: matches!(ending, CardEnding::Granted { .. }),
             }
         } else {
-            self.apply_answer(&open, ending)
+            let settlement = self.apply_answer(&open, ending);
+            #[cfg(takeover_timed_approval_reviewed)]
+            if executor.is_none() && matches!(settlement, Settlement::Once { .. }) {
+                self.keep_program_takeover(&open);
+            }
+            settlement
         };
         let mut state = lock(&self.state);
         let Some(question) = state.applying.get(ask_id) else {
@@ -3189,6 +3208,7 @@ fn question_body_for_scope(
     let grants = cards::render_options(
         need,
         offered,
+        agent_name,
         #[cfg(takeover_timed_approval_reviewed)]
         timed_takeover.map(timed_takeover::Question::app),
     );
@@ -3242,6 +3262,8 @@ fn question_body_for_scope(
             // allow_once option is the exception: apply_answer returns Once,
             // but the drain's apply settles without an executor, so no grant
             // is stored and execution is reported as approved_not_executed.
+            // Only a program's card for 30 minutes in one app starts its
+            // approval then (`keep_program_takeover`).
             GrantNeed::Takeover => LateExecution::Execute,
         },
         // Both kinds hold the call that needs the grant open while the person
@@ -3364,7 +3386,7 @@ mod consent_card_tests {
                 r#"{"label":"Covers","value":"Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."},"#,
                 r#"{"label":"To stop","value":"Touch your mouse or keyboard."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
                 r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
-                r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
+                r#"{"detail":"Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
                 r#"{"detail":"Covers every app except terminals, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
                 r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Allow control of your mouse and keyboard?","scope":{"takeover":"machine"},"#,
                 r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,
@@ -3393,6 +3415,13 @@ impl ConsentEffects for ComputerGrants {
             ));
         }
         let completion = self.settle(&card.elicitation_id, ending, None)?;
+        #[cfg(takeover_timed_approval_reviewed)]
+        if completion.is_some() && self.keeps_program_takeover(&card.elicitation_id) {
+            return Ok(AppliedSettlement {
+                effect: Apply::KeptForLaterCalls,
+                completion,
+            });
+        }
         Ok(AppliedSettlement {
             // A late login answer can be recorded from its durable card subject
             // even when the in-memory question was lost on restart.

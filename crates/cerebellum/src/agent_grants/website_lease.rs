@@ -109,10 +109,11 @@ impl WebsiteTime {
     /// The deadline of a 30-minute yes for an app or the whole computer, which
     /// is being applied at this reading and becomes `row`. It counts from the
     /// person's answer, also when that is applied late. `None` when the time has
-    /// passed or the elapsed clock can't be read.
+    /// passed, or when the elapsed clock can't be read or doesn't say when the
+    /// answer was given.
     pub(super) fn answer_deadline(&self, row: &AgentGrant) -> Option<WebsiteDeadline> {
         let uptime_ms = self.uptime_ns / NANOS_PER_MS;
-        let left_ms = thirty_minutes_left(uptime_ms, self.wall_ms)?;
+        let left_ms = thirty_minutes_left(uptime_ms)?;
         Some(WebsiteDeadline {
             granted_at_ms: row.granted_at_ms,
             answer_stamp_ms: row.granted_at_ms,

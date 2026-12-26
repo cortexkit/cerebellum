@@ -442,7 +442,7 @@ fn a_declined_browser_request_shows_one_sentence() {
 }
 
 #[test]
-fn a_declined_desktop_request_shows_one_sentence() {
+fn a_declined_desktop_request_says_what_was_declined_and_not_done() {
     let input =
         json!({"action":"press_element","app":"com.apple.Notes","element_id":"private-element"});
     let held = |action: &str, app: Option<&str>| {
@@ -455,24 +455,24 @@ fn a_declined_desktop_request_shows_one_sentence() {
         }
         record
     };
-    let generic = "You declined this desktop request.";
+    let generic = "You declined this desktop request. Nothing was pressed.";
     for (sample, sentence, absent) in [
         (
             json!({"input":input,"record":held("press_element",Some("com.apple.Notes")),"completion":consent_declined()}),
-            "You declined the request to press a control in Notes.",
+            "You declined the request to press a control in Notes. Nothing was pressed.",
             &["com.apple", "element_id"][..],
         ),
         (
             json!({"input":{"action":"press_element","app":"com.apple.finder","element_id":"private-element"},
                    "record":held("press_element",Some("com.apple.finder")),"completion":consent_declined()}),
-            "You declined the request to press a control in Finder.",
+            "You declined the request to press a control in Finder. Nothing was pressed.",
             &["com.apple"][..],
         ),
         // A record that itself ended declined, with no completion after it.
         (
             json!({"input":input,"record":{"plane":"computer","action":"press_element","app":"com.apple.Notes",
                                           "outcome":"error","reason":"consent_declined","durationMs":20}}),
-            "You declined the request to press a control in Notes.",
+            "You declined the request to press a control in Notes. Nothing was pressed.",
             &["com.apple"][..],
         ),
         // No recorded app: the requested app never stands in for it.
@@ -490,11 +490,40 @@ fn a_declined_desktop_request_shows_one_sentence() {
         (
             json!({"input":{"action":"read_state","app":"com.apple.Notes"},
                    "record":held("read_state",Some("com.apple.Notes")),"completion":consent_declined()}),
-            generic,
+            "You declined this desktop request. Nothing was read.",
             &["Notes"][..],
         ),
     ] {
         assert_one_sentence(flat_tools::COMPUTER_USE, &sample, sentence, absent);
+    }
+}
+
+/// The person sees at once that the action didn't happen, in the words of that
+/// action.
+#[test]
+fn a_declined_desktop_action_says_that_it_was_not_done() {
+    for (action, undone) in [
+        ("press_point", "Nothing was pressed."),
+        ("write_text", "Nothing was typed."),
+        ("type", "Nothing was typed."),
+        ("keys", "No keys were pressed."),
+        ("takeover_move", "The pointer wasn't moved."),
+        ("takeover_click", "Nothing was clicked."),
+        ("takeover_drag", "Nothing was dragged."),
+        ("takeover_scroll", "Nothing was scrolled."),
+        ("open_app", "Nothing was opened."),
+        ("wait", "Nothing was done."),
+    ] {
+        let sample = json!({
+            // Not every published definition knows every action, so only the
+            // record names it.
+            "input":{"action":"press_element"},
+            "record":{"plane":"computer","action":action,"app":"com.apple.Notes",
+                      "outcome":"held","reason":"consent","durationMs":20},
+            "completion":consent_declined(),
+        });
+        let sentence = format!("You declined this desktop request. {undone}");
+        assert_one_sentence(flat_tools::COMPUTER_USE, &sample, &sentence, &["Notes"]);
     }
 }
 
@@ -526,7 +555,7 @@ fn a_declined_press_in_a_windows_executable_names_no_app() {
         assert_one_sentence(
             flat_tools::COMPUTER_USE,
             &sample,
-            "You declined this desktop request.",
+            "You declined this desktop request. Nothing was pressed.",
             &[
                 "exe",
                 "EXE",
@@ -547,7 +576,7 @@ fn a_declined_press_in_a_windows_executable_names_no_app() {
     assert_one_sentence(
         flat_tools::COMPUTER_USE,
         &sample,
-        "You declined this desktop request.",
+        "You declined this desktop request. Nothing was pressed.",
         &["Exe", "press a control"],
     );
 }

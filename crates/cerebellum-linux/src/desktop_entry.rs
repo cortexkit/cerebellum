@@ -308,7 +308,7 @@ fn resolve_at(
             let id_match =
                 !qualified && (id == target || id.strip_suffix(".desktop") == Some(target));
             if export && id_match {
-                return Err(AppIdentityUnproven.into());
+                return Err(FlatpakApp.into());
             }
             let (leaf, protected_path) = match walk(root, path, true) {
                 Ok(leaf) => (leaf, true),
@@ -347,7 +347,7 @@ fn resolve_at(
                     .is_some_and(|name| name.eq_ignore_ascii_case(target));
             if export || parsed.flatpak {
                 if id_match || name_match {
-                    return Err(AppIdentityUnproven.into());
+                    return Err(FlatpakApp.into());
                 }
                 continue;
             }
@@ -1143,7 +1143,7 @@ mod tests {
                 let mut scan = Scan::new(&|| false);
                 assert_eq!(
                     resolve_at(&reader, &root, &env, target, &mut scan, no_program_expected).err(),
-                    Some(AppIdentityUnproven.into()),
+                    Some(FlatpakApp.into()),
                     "{data}: {target}"
                 );
             }

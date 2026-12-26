@@ -237,6 +237,24 @@ fn assert_stopped(reply: &Value, reason: &str, typed: usize, remedy: &str) {
     assert_eq!(reply["remedy"], remedy, "{reply}");
 }
 
+/// The field doesn't show the text. It went out all the same, so typing it again
+/// could put it there twice.
+#[tokio::test]
+async fn a_sent_text_that_was_not_seen_says_so_and_asks_for_a_read() {
+    use crate::tool_result::{InputPosted, Posted, INPUT_POSTED};
+    let typing = Typing::into("AXTextField").await;
+    let posted = InputPosted::default();
+    let reply = INPUT_POSTED.scope(posted.clone(), typing.text("abc")).await;
+    assert_eq!(typing.typed(), "abc");
+    assert_eq!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        "None of the text was confirmed. It was sent, but not seen in the app. Call read_state before you type again.",
+        "{reply}"
+    );
+    assert_eq!(posted.get(), Some(&Posted::Text));
+}
+
 #[tokio::test]
 async fn a_tab_into_a_password_field_stops_right_behind_the_tab() {
     // One of the characters needs two UTF-16 units. It counts as one.

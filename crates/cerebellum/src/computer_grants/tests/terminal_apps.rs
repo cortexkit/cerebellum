@@ -438,6 +438,20 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
             .map(|fact| fact["value"].as_str().unwrap())
             .collect();
         assert_eq!(commands, Vec::from_iter(said), "{app}");
+        // The whole computer includes the terminals, so its choice says it where
+        // the card doesn't.
+        let options = params["options"].as_array().unwrap();
+        let whole = options
+            .iter()
+            .find(|option| option["id"] == COMPUTER_30M)
+            .unwrap();
+        let covers = "Covers every app, including taking over your mouse and keyboard.";
+        let expected = if said.is_none() {
+            format!("{covers} In a terminal, Cedar can run any command as you.")
+        } else {
+            covers.to_owned()
+        };
+        assert_eq!(whole["detail"], expected, "{app}");
     }
 }
 
@@ -525,7 +539,10 @@ impl Session {
             let card = self.service.card(1, 1).await;
             assert!(self.service.answer(
                 card.header.corr,
-                ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+                ScriptedAnswer::Answered(json!({
+                    "decision": "allow_running_app",
+                    "answered_uptime_ms": self.uptime.now_ms(),
+                }))
             ));
             let body: Value = serde_json::from_slice(&card.body).unwrap();
             body["params"].clone()
@@ -892,6 +909,36 @@ fn the_stores_of_the_module_run_on_the_modules_own_clock() {
     ] {
         let clock = store.website_clock().unwrap();
         assert_eq!(Arc::as_ptr(&clock).cast::<()>(), own);
+    }
+}
+
+/// The wall clock can be set, so it doesn't say when the 30 minutes began. A yes
+/// for good has no such end and needs no time.
+#[tokio::test]
+async fn an_answer_without_its_elapsed_time_gives_no_thirty_minutes() {
+    for (app, choice, kept) in [
+        (EDITOR, ALLOW_30M, false),
+        (EDITOR, COMPUTER_30M, false),
+        (EDITOR, ALLOW_ALWAYS, true),
+    ] {
+        let clocks = Clocks::new();
+        let need = need(app);
+        let cancel = CancelHandle::pending();
+        let answer = async {
+            let card = clocks.service.card(1, 1).await;
+            let answer = ScriptedAnswer::Answered(json!({
+                "decision": choice,
+                "answered_at_ms": clocks.wall.now_ms(),
+                "answered_uptime_ms": null,
+            }));
+            assert!(clocks.service.answer(card.header.corr, answer));
+        };
+        let (used, ()) = tokio::join!(
+            clocks.grants.require(&need, &clocks.consent, &cancel),
+            answer
+        );
+        assert_eq!(used.is_ok(), kept, "{choice}");
+        assert_eq!(clocks.rows().len(), usize::from(kept), "{choice}");
     }
 }
 

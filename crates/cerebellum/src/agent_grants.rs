@@ -487,7 +487,8 @@ impl AgentGrants {
 
     /// The time on the service's elapsed clock, which counts sleep. `None`
     /// without a clock or from one that can't be read. It takes no lock.
-    pub(crate) fn elapsed_now(&self) -> Option<MonoInstant> {
+    #[doc(hidden)]
+    pub fn elapsed_now(&self) -> Option<MonoInstant> {
         #[cfg(not(test))]
         use cerebellum_core::clock::MonotonicClock;
         let now = self.lease_clock.as_deref()?.suspend_inclusive_now();

@@ -166,6 +166,13 @@ impl CingulateOpener for AllowingCingulate {
     }
 }
 
+/// The milliseconds since boot, sleep included, as Approvals records them with an
+/// answer.
+fn uptime_ms() -> u64 {
+    use cerebellum_core::clock::{MonotonicClock, SystemClock};
+    SystemClock::new().suspend_inclusive_now().as_nanos() / 1_000_000
+}
+
 /// Scripts the card's answer once its request shows what it offers.
 struct AllowingRoute {
     script: Arc<ScriptedCingulate>,
@@ -180,7 +187,13 @@ struct AllowingRoute {
 
 impl CingulateRoute for AllowingRoute {
     fn features(&self) -> Option<cerebellum::cingulate_client::features::CingulateFeatures> {
-        self.inner.features()
+        // An answer without the time that passed since boot grants no 30 minutes.
+        self.inner.features().map(|features| {
+            cerebellum::cingulate_client::features::CingulateFeatures {
+                answer_uptime: true,
+                ..features
+            }
+        })
     }
 
     fn call<'a>(
@@ -211,7 +224,8 @@ impl CingulateRoute for AllowingRoute {
                 Some(choice) => {
                     #[cfg(not(windows))]
                     println!("  QUESTION {} -> ANSWER {choice}", params["message"]);
-                    json!({"elicitation_id": self.id, "state": "answered", "answered_choice_id": choice})
+                    json!({"elicitation_id": self.id, "state": "answered", "answered_choice_id": choice,
+                        "answered_uptime_ms": uptime_ms()})
                 }
                 None => {
                     #[cfg(not(windows))]

@@ -750,6 +750,7 @@ async fn computer_type_reports_pid_structural_and_unconfirmed_delivery() {
             "containment_rung": "pid_structural",
             "target_fronted": false,
             "effect_status": "effect_indeterminate",
+            "remedy": "None of the text was confirmed. It was sent, but not seen in the app. Call read_state before you type again.",
             "state_report": "diff",
             "state_text": "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.\nNo change seen since the last read.\n",
             "unreadable_subtrees": 0,

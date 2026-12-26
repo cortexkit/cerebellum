@@ -162,7 +162,7 @@ fn schema_declaration() -> Value {
             "Takeover approval",
             "Choose whether using your mouse in an app asks for every action or every 30 minutes.",
             json!(["timed", "each_action"]),
-            json!("each_action"),
+            json!("timed"),
             safety_presets([
                 timed,
                 timed,
@@ -180,8 +180,11 @@ fn schema_declaration() -> Value {
             field(
                 "boolean",
                 "Tell you when your Mac asks for a permission",
-                "Send a notice to your phone when macOS waits for your answer and nobody is at the Mac. \
-                 It works once \"Browser and Computer Use\" is allowed under Privacy & Security → Accessibility.",
+                &format!(
+                    "Send a notice to your phone when macOS waits for your answer and nobody is at the Mac. \
+                     It works once \"Browser and Computer Use\" is allowed under Privacy & Security → {}.",
+                    crate::computer_capability::settings_pane_name(),
+                ),
                 json!(true),
                 Live,
             ),
@@ -523,6 +526,8 @@ pub(crate) struct ApprovalSettings {
     pub(crate) browser_all_sites: bool,
     pub(crate) user_browser_all_sites: bool,
     pub(crate) signed_apps: bool,
+    /// The default of this type, before any settings have been read, is off, so
+    /// that each action asks. The setting's own default is on.
     #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) takeover_timed: bool,
     pub(crate) device_check: bool,
@@ -552,7 +557,8 @@ impl ApprovalSettings {
             )?,
             signed_apps: choice(APP_APPROVAL, "signed_apps", "each_app")?,
             #[cfg(takeover_timed_approval_reviewed)]
-            takeover_timed: choice(TAKEOVER_APPROVAL, "timed", "each_action")?,
+            takeover_timed: effective.pointer(TAKEOVER_APPROVAL).is_none()
+                || choice(TAKEOVER_APPROVAL, "timed", "each_action")?,
             device_check: match effective.pointer(DEVICE_CHECK) {
                 Some(Value::Bool(required)) => *required,
                 None => false,

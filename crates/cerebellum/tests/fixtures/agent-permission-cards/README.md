@@ -68,5 +68,9 @@ The app cards later named the publisher and the app as two facts instead of
 one. That adds one entry to `facts` in the two `app-control` exports, whose new
 shape was checked only by the local tests.
 
+The choice of the whole computer for 30 minutes later said what it opens in a
+terminal. That changes one option's `detail` in the `app-control` and `takeover`
+exports and no key, id or scope.
+
 The two `user-browser-ordinary` exports are new and need receiver-side validation
 in CKIOS; the earlier receiver acceptance above does not cover these new files.

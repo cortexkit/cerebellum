@@ -1882,6 +1882,9 @@ fn launch_failure(reason: &'static str) -> Value {
         RESTART_SESSION_REASON => {
             LinuxRefusal::SessionRestartRequired.reply(ComputerCapability::OpenApp)
         }
+        FLATPAK_APP => {
+            json!({"outcome":"launch_failed", "reason":reason, "remedy":FLATPAK_REMEDY})
+        }
         _ => json!({"outcome":"launch_failed", "reason":reason}),
     }
 }
@@ -1905,8 +1908,17 @@ fn launch_settle_reply(settle: semantic::launch::Settle) -> Value {
     }
 }
 
+/// The reason and the remedy for a Flatpak app, whether it runs or is to be
+/// opened. Waiting or trying another name doesn't help, so it isn't told the
+/// general remedy for an app that can't be read now.
+const FLATPAK_APP: &str = "flatpak_app_unsupported";
+const FLATPAK_REMEDY: &str = "This is a Flatpak app. Fonsos can't use Flatpak apps yet. If the app also comes as a package of your Linux distribution, install that one.";
+
 pub(super) fn semantic_read_refusal(reason: &'static str) -> Value {
     match reason {
+        FLATPAK_APP => {
+            json!({"outcome": "targets_unreadable", "reason": reason, "remedy": FLATPAK_REMEDY})
+        }
         "screen_locked" => super::screen_locked_reply(),
         RESTART_SESSION_REASON => {
             LinuxRefusal::SessionRestartRequired.reply(ComputerCapability::ReadState)

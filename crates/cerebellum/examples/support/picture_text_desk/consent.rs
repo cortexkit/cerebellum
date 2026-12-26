@@ -68,6 +68,13 @@ impl CingulateOpener for QuietAllowing {
     }
 }
 
+/// The milliseconds since boot, sleep included, as Approvals records them with an
+/// answer.
+fn uptime_ms() -> u64 {
+    use cerebellum_core::clock::{MonotonicClock, SystemClock};
+    SystemClock::new().suspend_inclusive_now().as_nanos() / 1_000_000
+}
+
 struct QuietRoute {
     script: Arc<ScriptedCingulate>,
     inner: Box<dyn CingulateRoute>,
@@ -78,7 +85,13 @@ struct QuietRoute {
 
 impl CingulateRoute for QuietRoute {
     fn features(&self) -> Option<cerebellum::cingulate_client::features::CingulateFeatures> {
-        self.inner.features()
+        // An answer without the time that passed since boot grants no 30 minutes.
+        self.inner.features().map(|features| {
+            cerebellum::cingulate_client::features::CingulateFeatures {
+                answer_uptime: true,
+                ..features
+            }
+        })
     }
 
     fn call<'a>(
@@ -100,6 +113,7 @@ impl CingulateRoute for QuietRoute {
                     "elicitation_id": self.id,
                     "state": "answered",
                     "answered_choice_id": choice,
+                    "answered_uptime_ms": uptime_ms(),
                 })),
             );
         }

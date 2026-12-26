@@ -494,6 +494,9 @@ fn mailbox_url(url: &str) -> Option<MailboxUrl<'_>> {
     })
 }
 
+/// The mailbox's own name, and what tells two of that name apart. Mail's index
+/// names an account only by its identifier. The name that the person gave it is in
+/// macOS's own accounts database, which this helper doesn't open.
 pub(crate) fn mailbox_label(url: &str) -> Option<(String, String)> {
     let url = mailbox_url(url)?;
     let account = if url.authority.is_empty() {

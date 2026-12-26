@@ -202,6 +202,33 @@ pub(super) fn windows_input_reply<D: PlatformDriver>(
 const OTHER_KEYBOARD_REMEDY: &str =
     "This text has many characters that this keyboard layout doesn't have. Use write_text.";
 
+/// What a reply says of a text that was sent to the end, but of which not all
+/// was seen in the app. `parts` are the pieces it was sent in.
+fn text_unconfirmed(confirmed: usize, parts: usize) -> String {
+    let (seen, rest) = match confirmed {
+        0 => (
+            "None of the text was confirmed.".to_owned(),
+            "It was sent, but not seen in the app",
+        ),
+        _ => (
+            format!("{confirmed} of {parts} parts of the text were confirmed."),
+            "The others were sent, but not seen in the app",
+        ),
+    };
+    format!("{seen} {rest}. {READ_BEFORE_TYPING}")
+}
+
+const READ_BEFORE_TYPING: &str = "Call read_state before you type again.";
+
+/// Say it in a reply that doesn't yet. A platform that types a text in one
+/// piece and reads the field back afterwards knows only that it wasn't all there.
+pub(super) fn say_text_unconfirmed(reply: &mut Value) {
+    let said = reply["remedy"].as_str().unwrap_or_default();
+    if !said.contains(READ_BEFORE_TYPING) {
+        reply["remedy"] = json!(format!("{} {said}", text_unconfirmed(0, 1)).trim_end());
+    }
+}
+
 /// What the person used when their own input stopped ours.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy)]
@@ -317,10 +344,14 @@ fn apply_windows_input_result(
         reply["outcome"] = json!("completed");
         reply["effect_status"] = json!("effect_observed");
     }
-    let mut summary = format!(
-        "Confirmed pieces: {}; unverified pieces: {}.",
-        progress.confirmed, progress.unverified
-    );
+    let mut summary = if !shortcut && reply["outcome"] == "delivery_unconfirmed" {
+        text_unconfirmed(progress.confirmed, progress.confirmed + progress.unverified)
+    } else {
+        format!(
+            "Confirmed pieces: {}; unverified pieces: {}.",
+            progress.confirmed, progress.unverified
+        )
+    };
     if let Some(piece) = progress.uncertain {
         summary.push_str(&format!(
             " Piece {piece} may have been partly delivered; do not replay it."
@@ -407,6 +438,15 @@ mod windows_result_tests {
                 },
                 "delivery_unconfirmed",
                 "computer.keys",
+            ),
+            (
+                WindowsInputProgress {
+                    confirmed: 3,
+                    unverified: 2,
+                    ..Default::default()
+                },
+                "delivery_unconfirmed",
+                "computer.type",
             ),
             (
                 WindowsInputProgress {
@@ -1474,6 +1514,23 @@ mod pacing_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unconfirmed_text_says_how_much_was_seen() {
+        assert_eq!(
+            text_unconfirmed(3, 5),
+            "3 of 5 parts of the text were confirmed. The others were sent, but not seen in the app. Call read_state before you type again."
+        );
+        // What a reply already says stays, and nothing is said twice.
+        let mut reply = json!({"remedy": "Mail was left in front."});
+        for _ in 0..2 {
+            say_text_unconfirmed(&mut reply);
+            assert_eq!(
+                reply["remedy"],
+                "None of the text was confirmed. It was sent, but not seen in the app. Call read_state before you type again. Mail was left in front."
+            );
+        }
+    }
 
     #[test]
     fn a_stop_by_the_person_says_what_happened_and_then_what_to_do() {

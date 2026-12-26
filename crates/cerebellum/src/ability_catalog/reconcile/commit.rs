@@ -1,6 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
-use cerebellum_ability::Platform;
+use cerebellum_ability::{package::Package, Platform};
 use serde::{Deserialize, Serialize};
 use tokio::{task::JoinHandle, time::Instant};
 
@@ -56,6 +60,20 @@ pub(super) enum ReplayStop {
     Rows,
     Applied,
     Notices,
+}
+
+/// What the acting operations of a package are and take. A saved permission says
+/// only whether the ability may act, so an update is compared with the version
+/// that it replaces: one that adds or changes such an operation needs a new yes.
+/// What an operation answers doesn't widen what it does.
+fn acting_operations(package: &Package) -> Vec<[&serde_json::Value; 4]> {
+    package.manifest()["operations"]
+        .as_array()
+        .expect("validated operations")
+        .iter()
+        .filter(|operation| operation["acts"] == true)
+        .map(|operation| ["name", "title", "summary", "input"].map(|member| &operation[member]))
+        .collect()
 }
 
 impl Reconciler {
@@ -139,6 +157,7 @@ impl Reconciler {
             let removed = &pending.effects.remove;
             let updates = &pending.effects.update;
             let mut versions = BTreeMap::new();
+            let mut acts_more = BTreeSet::new();
             for name in updates {
                 let entry = pending.target.packages.get(name).ok_or_else(|| {
                     StoreError::Read(std::io::Error::other("staged update has no target package"))
@@ -148,6 +167,23 @@ impl Reconciler {
                         "could not verify updated ability copy",
                     ))
                 })?;
+                let acting = acting_operations(&copy.package);
+                if !acting.is_empty() {
+                    // The replaced copy is retired only after this commit. If it
+                    // can't be read, nothing shows that the person allowed these
+                    // operations, so they are asked.
+                    let replaced = previous
+                        .packages
+                        .get(name)
+                        .and_then(|replaced| self.copies.load(&replaced.copy).ok());
+                    let allowed = replaced
+                        .as_ref()
+                        .map(|replaced| acting_operations(&replaced.package))
+                        .unwrap_or_default();
+                    if acting.iter().any(|operation| !allowed.contains(operation)) {
+                        acts_more.insert(name.as_str());
+                    }
+                }
                 versions.insert(name.as_str(), AbilityVersion::from_package(&copy.package));
             }
             let mut nonce = [0; 16];
@@ -185,7 +221,10 @@ impl Reconciler {
                 }
                 let pair = GrantPair::from(row);
                 if let Some(version) = versions.get(row.ability.as_str()) {
-                    if let Some(narrowed) = row.narrowed_for(version) {
+                    let narrowed = row
+                        .narrowed_for(version)
+                        .filter(|_| !acts_more.contains(row.ability.as_str()));
+                    if let Some(narrowed) = narrowed {
                         effects
                             .rows
                             .push(CatalogRowEffect::Narrow(Box::new(narrowed)));
