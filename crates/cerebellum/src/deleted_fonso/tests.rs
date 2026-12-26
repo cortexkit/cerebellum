@@ -72,6 +72,14 @@ impl Home {
             &json!({"version": 1, "exceptions": of_both(|agent|
                 json!({"agent_id": agent, "app": "com.example.notes", "withdrawn_at_ms": 5}))}),
         );
+        home.write(
+            "journal/permission-removals.json",
+            &json!({"version": 1, "unknown_until": null, "removals": of_both(|agent| json!({
+                "holder": {"kind": "head", "agent_id": agent}, "browser": null,
+                "subject": {"kind": "app", "value": "com.example.mail"},
+                // Far ahead, so that it isn't deleted as too old.
+                "at": {"uptime_ms": null, "wall_ms": 4_102_444_800_000_u64}}))}),
+        );
         for file in ["browser_standing_grants", "user-browser-standing-grants"] {
             home.write(
                 &format!("journal/{file}.json"),
@@ -224,7 +232,7 @@ impl Home {
     }
 }
 
-const FILES_WITH_ROWS: [&str; 10] = [
+const FILES_WITH_ROWS: [&str; 11] = [
     "Cookies",
     ".ck-browser-profile-registry-v1.json",
     "signed-in-domains.json",
@@ -234,6 +242,7 @@ const FILES_WITH_ROWS: [&str; 10] = [
     "browser_standing_grants.json",
     "computer_grants.json",
     "email-rules.json",
+    "permission-removals.json",
     "user-browser-standing-grants.json",
 ];
 
@@ -379,7 +388,8 @@ fn all_removed() -> Value {
 
 fn permissions_removed() -> Value {
     json!({"ability_grants": 1, "agent_grants": 1, "app_approval_exceptions": 1,
-        "browser_standing_grants": 2, "computer_grants": 1, "email_rules": 2})
+        "browser_standing_grants": 2, "computer_grants": 1, "email_rules": 2,
+        "permission_removals": 1})
 }
 
 #[tokio::test]

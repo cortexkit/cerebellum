@@ -11,7 +11,7 @@ use super::{
 };
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
 use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
-use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
+use crate::cingulate_client::answer_time::{applying_recorded_card, Raised, THIRTY_MINUTES_MS};
 use crate::cingulate_client::desk::{ConsentDesk, Ending, RaisedCard, WebsiteEffect};
 use crate::cingulate_client::live_call::SessionKey;
 use crate::cingulate_client::wire::{CardState, Record};
@@ -647,19 +647,23 @@ impl ManagementPlane {
         // deadline before and after the save.
         let expired = !always && deadline.is_none();
         let installed: Vec<AgentGrant> = batch.iter().map(|(row, _)| row.clone()).collect();
+        let raised = Raised::AfterRemovals(observed.before_request.removals_known);
+        let raised_at_ms = Some(observed.before_request.wall_ms);
         let write = || {
-            if expired {
-                Ok(BrowserAnswerWrite::NotApplied)
-            } else if answered_at.is_some() {
-                store.apply_browser_answer(batch, answered_at, publish_now, deadline.as_ref())
-            } else {
-                store.insert_legacy_browser_answers(
-                    batch.into_iter().map(|(row, _)| row).collect(),
-                    start,
-                    publish_now,
-                    deadline.as_ref(),
-                )
-            }
+            applying_recorded_card(record, raised_at_ms, raised, || {
+                if expired {
+                    Ok(BrowserAnswerWrite::NotApplied)
+                } else if answered_at.is_some() {
+                    store.apply_browser_answer(batch, answered_at, publish_now, deadline.as_ref())
+                } else {
+                    store.insert_legacy_browser_answers(
+                        batch.into_iter().map(|(row, _)| row).collect(),
+                        start,
+                        publish_now,
+                        deadline.as_ref(),
+                    )
+                }
+            })
         };
         let result = match signed {
             // The person can have removed the permission since it was taken in.

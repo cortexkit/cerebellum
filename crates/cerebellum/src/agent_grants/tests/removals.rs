@@ -1,0 +1,380 @@
+//! A permission that was removed stays removed, whatever the person answered before.
+
+use super::*;
+use crate::agent_grants::browser_answer::BrowserAnswerAdmission;
+use crate::agent_grants::shared_rows::{RecordOf, SharedRow, SharedTerms};
+use crate::browser_standing_grants::{ManualWallClock, WallClock};
+use crate::cingulate_client::answer_time::{applying_card, AnswerTime, Moment, Raised};
+
+const MINUTE: u64 = 60_000;
+const DAY: u64 = 24 * 60 * MINUTE;
+/// Later than today, so that a start never takes a removal for an old one by the real clock.
+const WALL: u64 = 4_102_444_800_000;
+
+const OWN: Option<BrowserTarget> = Some(BrowserTarget::AgentProfile);
+const CHROME: Option<BrowserTarget> = Some(BrowserTarget::UserBrowser);
+
+/// A computer whose module can be started again on the same files.
+struct Computer {
+    scratch: Scratch,
+    wall: Arc<ManualWallClock>,
+    uptime: Arc<TestWebsiteClock>,
+}
+
+impl Computer {
+    fn new() -> Self {
+        let uptime = TestWebsiteClock::new();
+        uptime.set_ms(600 * MINUTE);
+        Self {
+            scratch: Scratch::new(),
+            wall: Arc::new(ManualWallClock::at(WALL)),
+            uptime,
+        }
+    }
+
+    fn start(&self) -> AgentGrants {
+        let storage = FilesystemAgentGrantStorage::new(self.scratch.0.join(AGENT_GRANT_STORE_FILE));
+        AgentGrants::open_filesystem(storage, Some(MACHINE.into()))
+            .with_clock(self.wall.clone())
+            .with_lease_clock(self.uptime.clone())
+    }
+
+    fn removals(&self) -> PathBuf {
+        self.scratch.0.join(REMOVALS_FILE)
+    }
+
+    fn pass(&self, ms: u64) {
+        self.wall.advance_ms(ms);
+        self.uptime.advance_ms(ms);
+    }
+
+    /// A minute later than the last reading.
+    fn next(&self) -> Moment {
+        self.pass(MINUTE);
+        Moment {
+            uptime_ms: Some(self.uptime.now_ms()),
+            wall_ms: self.wall.now_ms(),
+        }
+    }
+}
+
+fn origin(site: &str) -> GrantSubject {
+    GrantSubject::Origin(site.into())
+}
+
+fn domain(name: &str) -> GrantSubject {
+    GrantSubject::Domain(name.into())
+}
+
+fn grant(browser: Option<BrowserTarget>, subject: &GrantSubject, card: &str) -> AgentGrant {
+    AgentGrant {
+        subject: subject.clone(),
+        browser_target: browser,
+        max_level: 3,
+        card_ref: Some(card.into()),
+        team_id: None,
+        designated_requirement: browser.is_none().then(|| "signed requirement".into()),
+        ..row()
+    }
+}
+
+fn has(store: &AgentGrants, row: &AgentGrant) -> bool {
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    rows.iter().any(|saved| saved.card_ref == row.card_ref)
+}
+
+/// Apply an answer that was given at `at`. Returns whether it counts.
+fn answer(store: &AgentGrants, row: AgentGrant, at: Moment, raised: Raised) -> bool {
+    let time = AnswerTime::Answered(at.wall_ms);
+    let now = store.now_ms();
+    applying_card(time, at.uptime_ms, raised, || {
+        if row.browser_target.is_some() {
+            let batch = vec![(row.clone(), BrowserAnswerAdmission::Insert)];
+            store
+                .apply_browser_answer(batch, Some(at.wall_ms), now, None)
+                .unwrap();
+        } else {
+            store.upsert_app_answer(row.clone(), now).unwrap();
+        }
+    });
+    has(store, &row)
+}
+
+fn allow_and_remove(store: &AgentGrants, row: AgentGrant) {
+    let id = store.upsert(row, store.now_ms()).unwrap();
+    assert!(store.revoke(&id, store.now_ms()).unwrap());
+}
+
+/// Every pair of scopes, with and without a restart between the removal and the answer.
+#[test]
+fn an_older_answer_never_gives_back_a_part_of_what_was_removed() {
+    let websites = [
+        (origin("https://shop.example.com"), "s d a"),
+        (origin("https://news.example.com"), "n d a"),
+        (domain("example.com"), "s n d a"),
+        (domain("example.org"), "o a"),
+        (GrantSubject::AllSites, "s n d o a"),
+    ];
+    let computer = [
+        (GrantSubject::App("app.one".into()), "1 w"),
+        (GrantSubject::App("app.two".into()), "2 w"),
+        (GrantSubject::WholeComputer, "1 2 w"),
+    ];
+    type Case<'a> = (
+        Option<BrowserTarget>,
+        &'a [(GrantSubject, &'a str)],
+        &'a [&'a str],
+    );
+    let cases: [Case; 3] = [
+        (OWN, &websites, &["s", "n", "d", "o", "a"]),
+        (CHROME, &websites, &["s", "n", "d", "o", "a"]),
+        (None, &computer, &["1", "2", "w"]),
+    ];
+    for (browser, scopes, names) in cases {
+        for (removed, held_back) in scopes {
+            for ((answered, _), name) in scopes.iter().zip(names) {
+                for restart in [false, true] {
+                    let case = format!("{removed:?}, then {answered:?}, restart: {restart}");
+                    let computer = Computer::new();
+                    let mut store = computer.start();
+                    let older = computer.next();
+                    computer.pass(MINUTE);
+                    allow_and_remove(&store, grant(browser, removed, "removed"));
+                    let newer = computer.next();
+                    computer.pass(MINUTE);
+                    if restart {
+                        store = computer.start();
+                    }
+                    let raised = match (browser, restart) {
+                        // An app's answer comes without a word about its card.
+                        (None, _) => Raised::Unsaid,
+                        (Some(_), true) => Raised::BeforeStart,
+                        (Some(_), false) => Raised::AfterRemovals(0),
+                    };
+                    let counted = answer(&store, grant(browser, answered, "older"), older, raised);
+                    let expected = !held_back.split(' ').any(|held| held == *name);
+                    assert_eq!(counted, expected, "{case}");
+                    if !counted {
+                        let again = grant(browser, answered, "newer");
+                        assert!(answer(&store, again, newer, raised), "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_removal_concerns_only_this_browser_and_this_fonso() {
+    let computer = Computer::new();
+    let store = computer.start();
+    let older = computer.next();
+    computer.pass(MINUTE);
+    let site = domain("example.com");
+    allow_and_remove(&store, grant(OWN, &site, "removed"));
+    let raised = Raised::AfterRemovals(0);
+    assert!(!answer(&store, grant(OWN, &site, "own"), older, raised));
+    assert!(answer(
+        &store,
+        grant(CHROME, &site, "chrome"),
+        older,
+        raised
+    ));
+    let mut another = grant(OWN, &site, "another");
+    another.holder = GrantHolder::Head {
+        agent_id: "another".into(),
+    };
+    assert!(answer(&store, another, older, raised));
+}
+
+/// The module knows by itself that it raised a card after a removal. So the answer counts
+/// also if the clocks say otherwise.
+#[test]
+fn an_answer_on_a_card_that_was_raised_after_the_removal_counts_whatever_the_clock_says() {
+    let computer = Computer::new();
+    let store = computer.start();
+    let site = domain("example.com");
+    let known = store.observe_website_time().removals_known;
+    allow_and_remove(&store, grant(OWN, &site, "removed"));
+    let at = computer.next();
+    let behind = Moment {
+        uptime_ms: None,
+        wall_ms: at.wall_ms - DAY,
+    };
+    let row = grant(OWN, &site, "answer");
+    assert!(!answer(
+        &store,
+        row.clone(),
+        behind,
+        Raised::AfterRemovals(known)
+    ));
+    let known = store.observe_website_time().removals_known;
+    assert!(answer(&store, row, behind, Raised::AfterRemovals(known)));
+}
+
+/// The computer was started again after the answer, and its elapsed clock began anew. The
+/// older answer has the higher reading of it.
+#[test]
+fn an_answer_from_an_earlier_run_of_the_computer_is_older() {
+    let computer = Computer::new();
+    let site = domain("example.com");
+    let older = computer.next();
+    computer.wall.advance_ms(10 * MINUTE);
+    computer.uptime.set_ms(MINUTE);
+    allow_and_remove(&computer.start(), grant(CHROME, &site, "removed"));
+    computer.pass(700 * MINUTE);
+    let store = computer.start();
+    let row = grant(CHROME, &GrantSubject::AllSites, "older");
+    assert!(!answer(&store, row, older, Raised::BeforeStart));
+    let newer = computer.next();
+    let row = grant(CHROME, &GrantSubject::AllSites, "newer");
+    assert!(answer(&store, row, newer, Raised::BeforeStart));
+}
+
+/// What was removed before this start isn't known then, for no site and no app.
+#[test]
+fn without_a_readable_file_no_answer_from_before_the_start_counts() {
+    for damaged in ["{", r#"{"version":2,"unknown_until":null,"removals":[]}"#] {
+        let computer = Computer::new();
+        let before = computer.next();
+        fs::write(computer.removals(), damaged).unwrap();
+        computer.pass(MINUTE);
+        let store = computer.start();
+        let site = grant(CHROME, &domain("example.com"), "site");
+        let app = grant(None, &GrantSubject::App("app.one".into()), "app");
+        let refused = |store: &AgentGrants| {
+            assert!(!answer(store, site.clone(), before, Raised::BeforeStart));
+            assert!(!answer(store, app.clone(), before, Raised::Unsaid));
+        };
+        refused(&store);
+        assert_eq!(fs::read_to_string(computer.removals()).unwrap(), damaged);
+
+        // An answer from now on counts, and the next removal writes a file again. That one
+        // says since when it's complete.
+        let between = computer.next();
+        assert!(answer(&store, app.clone(), between, Raised::Unsaid));
+        let other = domain("example.org");
+        allow_and_remove(&store, grant(CHROME, &other, "removed"));
+        store.revoke_matching(store.now_ms(), |_| true).unwrap();
+        computer.pass(MINUTE);
+        let store = computer.start();
+        refused(&store);
+        assert!(answer(&store, site, between, Raised::BeforeStart));
+    }
+}
+
+#[test]
+fn a_removal_is_deleted_after_a_week_and_brings_nothing_back() {
+    let computer = Computer::new();
+    let store = computer.start();
+    let older = computer.next();
+    computer.pass(MINUTE);
+    let site = domain("example.com");
+    allow_and_remove(&store, grant(CHROME, &site, "removed"));
+    let names_the_site = || {
+        let saved = fs::read_to_string(computer.removals()).unwrap();
+        saved.contains("example.com")
+    };
+    computer.pass(6 * DAY);
+    drop(computer.start());
+    assert!(names_the_site());
+    computer.pass(2 * DAY);
+    let store = computer.start();
+    assert!(!names_the_site());
+    // Such an answer can't arrive any more, unless the computer's clock was wrong.
+    let row = grant(CHROME, &site, "older");
+    assert!(!answer(&store, row, older, Raised::BeforeStart));
+}
+
+/// The clock shows a month too much for a while.
+#[test]
+fn a_clock_that_is_ahead_doesnt_delete_what_was_removed_since_the_start() {
+    let computer = Computer::new();
+    let store = computer.start();
+    let older = computer.next();
+    computer.pass(MINUTE);
+    let site = domain("example.com");
+    allow_and_remove(&store, grant(OWN, &site, "removed"));
+    computer.wall.advance_ms(30 * DAY);
+    allow_and_remove(&store, grant(OWN, &domain("example.org"), "other"));
+    computer.pass(MINUTE);
+    let row = grant(OWN, &site, "older");
+    assert!(!answer(&store, row, older, Raised::AfterRemovals(0)));
+}
+
+/// Taking a permission away comes first. That the file can't be written is said, and the
+/// next attempt writes it.
+#[test]
+fn a_removal_that_cant_be_saved_still_removes_and_is_saved_later() {
+    let computer = Computer::new();
+    let store = computer.start();
+    let older = computer.next();
+    computer.pass(MINUTE);
+    let site = domain("example.com");
+    let id = store
+        .upsert(grant(OWN, &site, "removed"), store.now_ms())
+        .unwrap();
+    fs::create_dir(computer.removals()).unwrap();
+    assert!(matches!(
+        store.revoke(&id, store.now_ms()),
+        Err(AgentGrantStoreError::WriteFailed { .. })
+    ));
+    assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), []);
+    let row = grant(OWN, &site, "older");
+    assert!(!answer(
+        &store,
+        row.clone(),
+        older,
+        Raised::AfterRemovals(0)
+    ));
+
+    fs::remove_dir(computer.removals()).unwrap();
+    assert!(!store.revoke(&id, store.now_ms()).unwrap());
+    computer.pass(MINUTE);
+    assert!(!answer(&computer.start(), row, older, Raised::BeforeStart));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(computer.removals())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+fn shared(record: &str, subject: GrantSubject) -> SharedRow {
+    let terms = SharedTerms {
+        index: 0,
+        agent_id: "head".into(),
+        subject,
+        severity: crate::authorization::Severity::new(3, false, false),
+        hazards: &[],
+        granted_at_ms: WALL,
+    };
+    let record = RecordOf {
+        grant_id: record.into(),
+        record_digest: "digest".into(),
+        row_key: "key".into(),
+        computers: vec![],
+    };
+    SharedRow::new(MACHINE, terms, record, false).unwrap()
+}
+
+/// A permission for several computers that was removed is one, too. One that a new
+/// permission replaces wasn't removed.
+#[test]
+fn a_removed_shared_permission_holds_back_older_answers_and_a_replaced_one_doesnt() {
+    for replaced in [false, true] {
+        let computer = Computer::new();
+        let store = computer.start();
+        let older = computer.next();
+        computer.pass(MINUTE);
+        store.publish_shared(Some(vec![shared("first", domain("example.com"))]), &[]);
+        let next = replaced.then(|| shared("second", GrantSubject::AllSites));
+        store.publish_shared(Some(next.into_iter().collect()), &[]);
+        let row = grant(OWN, &GrantSubject::AllSites, "older");
+        let counted = answer(&store, row, older, Raised::AfterRemovals(0));
+        assert_eq!(counted, replaced);
+    }
+}

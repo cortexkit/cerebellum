@@ -264,6 +264,61 @@ async fn a_restart_applies_the_programs_site_answer_once() {
     }
 }
 
+/// The person answered, then removed a permission that lies in the answer, and only
+/// after a restart the answer is read.
+#[tokio::test]
+async fn after_a_restart_an_older_site_answer_doesnt_bring_back_what_was_removed() {
+    use crate::agent_grants::{AgentGrant, GrantSubject};
+
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
+    let clock = TestWebsiteClock::new();
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into())).with_lease_clock(clock.clone()),
+    );
+    let before = fixture(&script, &store, &[]).await;
+    raises(&script);
+    hold(&before).await;
+    let saved = saved_registry(&before);
+    drop(before);
+
+    clock.advance_ms(1);
+    let answer = always(&store);
+    clock.advance_ms(1);
+    let offer = saved[0].lifecycle.user_browser_grant.as_ref().unwrap();
+    let id = store
+        .upsert(
+            AgentGrant {
+                id: String::new(),
+                holder: offer.holder.clone(),
+                subject: GrantSubject::AllSites,
+                browser_target: Some(crate::agent_grants::BrowserTarget::UserBrowser),
+                machine_uuid: "test-machine".into(),
+                granted_at_ms: store.now_ms(),
+                expires_at_ms: None,
+                card_ref: Some("another-card".into()),
+                max_level: 3,
+                hazards: vec![],
+                team_id: None,
+                designated_requirement: None,
+            },
+            store.now_ms(),
+        )
+        .unwrap();
+    assert!(store.revoke(&id, store.now_ms()).unwrap());
+    clock.advance_ms(1);
+
+    let fixture = fixture(&script, &store, &saved).await;
+    detaches(&script);
+    feeds(&script, json!([]));
+    head_status(&fixture).await;
+    feeds(&script, json!([answer]));
+    head_status(&fixture).await;
+    assert_eq!(rows(&store), 0);
+    assert!(saved_registry(&fixture)[0].applied, "the answer was read");
+}
+
 /// A call that joins the program's card takes its grant offer off the disk,
 /// because it can cancel the card. When it ends it leaves the card to the
 /// program, and the offer goes back once no other call can cancel it.

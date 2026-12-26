@@ -235,6 +235,16 @@ impl AgentGrants {
             });
         }
 
+        // One answer counts as a whole: if a part of it was removed since, the
+        // person is asked again about all of it.
+        let now = self.moment();
+        if candidates
+            .iter()
+            .any(|(row, _)| !state.removals.permit(row, now))
+        {
+            return Ok(BrowserAnswerWrite::NotApplied);
+        }
+
         let mut next = current.clone();
         let ids: Vec<_> = candidates
             .into_iter()

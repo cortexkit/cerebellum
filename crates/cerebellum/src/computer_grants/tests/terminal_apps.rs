@@ -664,6 +664,13 @@ impl Clocks {
 
     /// The grants as a newly started module reads them from this file.
     fn over(file: Arc<InMemoryAgentGrantStorage>) -> Self {
+        Self::with(file, |store| store)
+    }
+
+    fn with(
+        file: Arc<InMemoryAgentGrantStorage>,
+        change: impl FnOnce(AgentGrants) -> AgentGrants,
+    ) -> Self {
         let uptime = TestWebsiteClock::new();
         uptime.set_ms(1000 * MINUTE);
         let wall = Arc::new(ManualWallClock::at(START));
@@ -676,6 +683,7 @@ impl Clocks {
         )
         .with_clock(wall.clone())
         .with_lease_clock(uptime.clone());
+        let store = change(store);
         let service = CardService::new();
         Self {
             grants: Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store))),
@@ -1000,10 +1008,10 @@ async fn a_removal_holds_back_older_answers_that_would_give_any_of_it_back() {
     }
 }
 
-/// The cards are saved and what was removed isn't, so nobody knows after a restart
-/// whether the permission of such an answer was removed in between.
+/// What was removed can't be read, so nobody knows after a restart whether the
+/// permission of such an answer was removed in between.
 #[tokio::test]
-async fn an_answer_from_before_the_start_gives_no_app_permission() {
+async fn without_the_saved_removals_an_answer_from_before_the_start_gives_no_app_permission() {
     use AnswerTime::{Answered, RaisedNoEarlierThan, Unknown};
     const UPTIME: u64 = 1000 * MINUTE;
     for (time, uptime_ms, counts) in [
@@ -1017,7 +1025,7 @@ async fn an_answer_from_before_the_start_gives_no_app_permission() {
         (RaisedNoEarlierThan(START - 1), None, false),
         (Unknown, None, true),
     ] {
-        let clocks = Clocks::new();
+        let clocks = Clocks::with(Arc::default(), AgentGrants::with_unreadable_removals);
         let ask_id = clocks.ask("first", &need(EDITOR)).await;
         clocks.pass(MINUTE);
         clocks.apply(&ask_id, ALLOW_ALWAYS, time, uptime_ms);

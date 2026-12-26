@@ -78,6 +78,7 @@ const FORMATS: &[(&str, Then)] = &[
         "open-app-launch-history",
         Kept("it says how fast apps start, not for whom"),
     ),
+    ("permission-removals", Removed(GRANTS)),
     (
         "permission-restart",
         Kept("it names macOS permissions of this program, not a Fonso"),

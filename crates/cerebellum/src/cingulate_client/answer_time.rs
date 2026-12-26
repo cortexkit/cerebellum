@@ -10,8 +10,25 @@
 //!
 //! The same time says whether a permission that was removed may come back: an
 //! answer from before the removal must not write it again.
+//!
+//! **Which clock decides.** The elapsed clock, which counts sleep and which
+//! nobody can set. It starts anew with the computer, and an answer's reading
+//! doesn't say in which run of the computer it was taken. So for a card that
+//! outlived a restart of this module the wall time is needed as well: together
+//! the two say when that run of the computer began.
+//!
+//! **If the computer's clock was wrong for an afternoon:** nothing changes for a
+//! card that is raised after the removal, because the order in which this module
+//! did the two proves it, or for one that is answered in the same run of this
+//! module. For a card that outlived a restart, the two readings then give a start
+//! of the computer that fits no other reading. The order is unclear, so the
+//! answer doesn't count and the Fonso asks again. Nothing that was removed comes
+//! back. Only an older Approvals, whose answers have no elapsed reading, leaves
+//! nothing but the wall time to compare.
 
 use std::cell::Cell;
+
+use serde::{Deserialize, Serialize};
 
 use super::wire::Record;
 
@@ -40,6 +57,19 @@ pub(crate) struct Applying {
     /// The elapsed clock's reading, in milliseconds, when this computer
     /// accepted the answer. `None` when the record doesn't vouch for one.
     uptime_ms: Option<u64>,
+    raised: Raised,
+}
+
+/// What is known about when the card was raised, apart from any clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Raised {
+    /// Whoever applies the answer didn't say.
+    Unsaid,
+    /// By this run of the module, when it knew this many removals.
+    AfterRemovals(u64),
+    /// Before this module started, so the answer can be older than the start of
+    /// the computer, too.
+    BeforeStart,
 }
 
 thread_local! {
@@ -48,26 +78,43 @@ thread_local! {
 
 /// Run `apply`, a synchronous application of one answer, with that answer's
 /// time in effect for the grant writers it calls.
+#[cfg(test)]
 pub(crate) fn applying<T>(
     time: AnswerTime,
     uptime_ms: Option<u64>,
     apply: impl FnOnce() -> T,
 ) -> T {
+    applying_card(time, uptime_ms, Raised::Unsaid, apply)
+}
+
+fn apply_as<T>(answer: Applying, apply: impl FnOnce() -> T) -> T {
     struct Restore(Option<Applying>);
     impl Drop for Restore {
         fn drop(&mut self) {
             APPLYING.with(|cell| cell.set(self.0));
         }
     }
-    let _restore = Restore(APPLYING.with(|cell| cell.replace(Some(Applying { time, uptime_ms }))));
+    let _restore = Restore(APPLYING.with(|cell| cell.replace(Some(answer))));
     apply()
 }
 
-/// [`applying`] for an answer that the consent service recorded, on a card that
-/// this computer raised at `raised_at_ms`.
+/// Run `apply`, a synchronous application of an answer that the consent service
+/// recorded, with that answer's time in effect for the grant writers it calls.
+/// This computer raised the card at `raised_at_ms`.
 pub(crate) fn applying_recorded<T>(
     record: &Record,
     raised_at_ms: Option<u64>,
+    apply: impl FnOnce() -> T,
+) -> T {
+    applying_recorded_card(record, raised_at_ms, Raised::Unsaid, apply)
+}
+
+/// [`applying_recorded`] for a card of which it's known whether this run of the
+/// module raised it.
+pub(crate) fn applying_recorded_card<T>(
+    record: &Record,
+    raised_at_ms: Option<u64>,
+    raised: Raised,
     apply: impl FnOnce() -> T,
 ) -> T {
     let answered_at_ms = record
@@ -78,7 +125,41 @@ pub(crate) fn applying_recorded<T>(
         Some(at) => AnswerTime::Answered(at),
         None => raised_at_ms.map_or(AnswerTime::Unknown, AnswerTime::RaisedNoEarlierThan),
     };
-    applying(time, record.answered_uptime_ms(), apply)
+    apply_as(
+        Applying {
+            time,
+            uptime_ms: record.answered_uptime_ms(),
+            raised,
+        },
+        apply,
+    )
+}
+
+/// [`applying`] for a card of which it's known whether this run of the module
+/// raised it.
+#[cfg(test)]
+pub(crate) fn applying_card<T>(
+    time: AnswerTime,
+    uptime_ms: Option<u64>,
+    raised: Raised,
+    apply: impl FnOnce() -> T,
+) -> T {
+    apply_as(
+        Applying {
+            time,
+            uptime_ms,
+            raised,
+        },
+        apply,
+    )
+}
+
+/// What is known about when the card of the answer that is being applied now was
+/// raised.
+pub(crate) fn raised() -> Raised {
+    APPLYING
+        .with(Cell::get)
+        .map_or(Raised::Unsaid, |answer| answer.raised)
 }
 
 /// The time of the answer that is being applied now, for a writer that only
@@ -92,7 +173,7 @@ pub(crate) fn current() -> Option<Applying> {
 #[cfg(takeover_timed_approval_reviewed)]
 pub(crate) fn applying_again<T>(answer: Option<Applying>, apply: impl FnOnce() -> T) -> T {
     match answer {
-        Some(answer) => applying(answer.time, answer.uptime_ms, apply),
+        Some(answer) => apply_as(answer, apply),
         None => apply(),
     }
 }
@@ -107,11 +188,21 @@ impl Applying {
 }
 
 /// One moment on both clocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Moment {
     /// The elapsed clock in milliseconds. `None` when it can't be read.
     pub(crate) uptime_ms: Option<u64>,
     pub(crate) wall_ms: u64,
+}
+
+/// How far apart two readings may put the start of the same run of the computer.
+/// The two clocks drift by seconds in a week.
+const SAME_RUN_MS: i128 = 2 * 60 * 1000;
+
+/// The wall time at which this run of the computer began, by these readings.
+fn run_began(wall_ms: u64, uptime_ms: u64) -> i128 {
+    i128::from(wall_ms) - i128::from(uptime_ms)
 }
 
 /// Whether the answer being applied at `now` was given after a permission was
@@ -136,6 +227,40 @@ pub(crate) fn answered_after(removed: Moment, now: Moment) -> bool {
         }
         AnswerTime::Unknown => false,
     }
+}
+
+/// [`answered_after`] for a card or a removal from before this module started.
+/// The computer can have started again since, too, and then two elapsed readings
+/// can't be compared.
+///
+/// They can if both put the start of the computer at the same time. Otherwise the
+/// answer is later only if the run of the computer in which it was given began
+/// after the removal. A run that began later than the present one never was: the
+/// wall clock was ahead when the person answered.
+pub(crate) fn answered_after_across_starts(removed: Moment, now: Moment) -> bool {
+    let Some(answer) = APPLYING.with(Cell::get) else {
+        return true;
+    };
+    let at = match answer.time {
+        AnswerTime::Answered(at) | AnswerTime::RaisedNoEarlierThan(at) => at,
+        AnswerTime::Unknown => return false,
+    };
+    if at > now.wall_ms {
+        return false;
+    }
+    let (Some(answered), Some(removed_uptime)) =
+        (answer.uptime_ms.filter(|ms| *ms > 0), removed.uptime_ms)
+    else {
+        return at > removed.wall_ms;
+    };
+    let answers_run = run_began(at, answered);
+    if (answers_run - run_began(removed.wall_ms, removed_uptime)).abs() <= SAME_RUN_MS {
+        return answered > removed_uptime;
+    }
+    let possible = now
+        .uptime_ms
+        .is_none_or(|uptime| answers_run <= run_began(now.wall_ms, uptime) + SAME_RUN_MS);
+    possible && answers_run > i128::from(removed.wall_ms)
 }
 
 /// Whether the answer being applied at `now` was given before this module started
@@ -232,6 +357,87 @@ mod tests {
             thirty_minute_window(now),
             Some((now, now + THIRTY_MINUTES_MS))
         );
+    }
+
+    /// The removal was made 300 minutes after the computer started, which was at minute
+    /// 9,700 of the wall clock.
+    #[test]
+    fn across_starts_an_answer_is_later_only_if_both_clocks_fit_together() {
+        const MINUTE: u64 = 60 * 1000;
+        let moment = |wall: u64, uptime: Option<u64>| Moment {
+            wall_ms: wall * MINUTE,
+            uptime_ms: uptime.map(|minutes| minutes * MINUTE),
+        };
+        let removed = moment(10_000, Some(300));
+        let same_run = moment(10_100, Some(400));
+        let days_later = moment(14_320, Some(4_620));
+        let next_run = moment(10_100, Some(50));
+        let removed_in_next_run = moment(10_060, Some(10));
+        for (case, removed, now, wall, uptime, later) in [
+            ("later", removed, same_run, 10_001, Some(301), true),
+            (
+                "at the same time",
+                removed,
+                same_run,
+                10_000,
+                Some(300),
+                false,
+            ),
+            ("earlier", removed, same_run, 9_999, Some(299), false),
+            (
+                "later, wall time only",
+                removed,
+                same_run,
+                10_001,
+                None,
+                true,
+            ),
+            (
+                "equal, wall time only",
+                removed,
+                same_run,
+                10_000,
+                None,
+                false,
+            ),
+            ("later than now", removed, same_run, 10_101, None, false),
+            // The clock was ahead when the person answered, and was set right before the
+            // removal.
+            ("an hour ahead", removed, same_run, 10_059, Some(299), false),
+            ("a day ahead", removed, days_later, 11_439, Some(299), false),
+            // The computer was started again in between, so the elapsed clock began anew.
+            ("in the next run", removed, next_run, 10_060, Some(10), true),
+            (
+                "in the run before",
+                removed,
+                next_run,
+                9_990,
+                Some(290),
+                false,
+            ),
+            (
+                "before the removal in the next run",
+                removed_in_next_run,
+                next_run,
+                9_999,
+                Some(299),
+                false,
+            ),
+        ] {
+            let answered = moment(wall, uptime);
+            let time = AnswerTime::Answered(answered.wall_ms);
+            assert_eq!(
+                applying(time, answered.uptime_ms, || {
+                    answered_after_across_starts(removed, now)
+                }),
+                later,
+                "{case}"
+            );
+        }
+        applying(AnswerTime::Unknown, Some(301 * MINUTE), || {
+            assert!(!answered_after_across_starts(removed, same_run));
+        });
+        assert!(answered_after_across_starts(removed, same_run));
     }
 
     #[test]

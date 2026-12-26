@@ -4,7 +4,8 @@
 //! otherwise leaves disk untouched. The grant file, even when empty, records
 //! that the legacy projection has migrated. No save includes this computer's
 //! temporary permissions, whether for a website, an app or the whole computer:
-//! they live only in memory.
+//! they live only in memory. What was removed is saved in a file beside it, for as
+//! long as an older answer can still arrive.
 
 mod address_refusals;
 pub(crate) use address_refusals::RefusedAddress;
@@ -14,6 +15,7 @@ mod enforcement;
 mod legacy;
 mod publication;
 mod removals;
+pub(crate) use removals::{REMOVALS_FILE, REMOVALS_FORMAT};
 mod row_identity;
 pub(crate) mod shared_rows;
 mod storage;
@@ -367,6 +369,16 @@ pub struct AgentGrants {
     pub(crate) fleet: crate::fleet_permissions::Fleet,
 }
 
+/// Why rows go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// They were taken back. `exact` for the one row that the person removed in
+    /// Permissions.
+    Removed { exact: bool },
+    /// Another permission stands in their place.
+    Replaced,
+}
+
 type LiveGrant = (AgentGrant, Option<Arc<WebsiteDeadline>>);
 
 impl AgentGrants {
@@ -428,9 +440,11 @@ impl AgentGrants {
     ) -> Self {
         let legacy = LegacyGrantStores::beside(storage.path());
         let exceptions = AppApprovalExceptions::beside_grants(storage.path());
+        let path = storage.path().to_owned();
         let mut grants = Self::open(Arc::new(storage), &legacy, machine_uuid);
         grants.app_approval_exceptions = Mutex::new(exceptions);
         grants.legacy = Some(legacy);
+        grants.open_removals(&path);
         grants
     }
 
@@ -575,10 +589,7 @@ impl AgentGrants {
         };
         let agent_id = row.holder.agent_id().to_owned();
         let mut state = self.state.write();
-        if !state
-            .removals
-            .permit(&row.holder, &row.subject, self.moment())
-        {
+        if !state.removals.permit(&row, self.moment()) {
             return Ok(());
         }
         self.recover_for_write(&mut state)?;
@@ -687,22 +698,32 @@ impl AgentGrants {
         now_ms: u64,
         matches: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        self.revoke_matching_inner(now_ms, false, matches, || {})
+        self.revoke_matching_inner(now_ms, Why::Removed { exact: false }, matches, || {})
+    }
+
+    /// Drop rows that a new permission makes pointless. Nothing was taken away from
+    /// the Fonso, so an older answer that is applied later still counts.
+    pub(crate) fn drop_replaced(
+        &self,
+        matches: impl Fn(&AgentGrant) -> bool,
+    ) -> Result<Vec<String>, AgentGrantStoreError> {
+        self.revoke_matching_inner(self.now_ms(), Why::Replaced, matches, || {})
     }
 
     fn revoke_matching_inner(
         &self,
         now_ms: u64,
-        exact_withdrawal: bool,
+        why: Why,
         mut matches: impl FnMut(&AgentGrant) -> bool,
         withdrawal_applied: impl FnOnce(),
     ) -> Result<Vec<String>, AgentGrantStoreError> {
+        let exact_withdrawal = why == Why::Removed { exact: true };
         let mut current = self.state.write();
         self.recover_for_write(&mut current)?;
         current.websites.refresh(self);
         let mut next = current.stored().as_ref().map_err(Clone::clone)?.clone();
         let mut removed = Vec::new();
-        let mut computer_subjects = Vec::new();
+        let mut subjects = Vec::new();
         // Write the exception first. A crash between the two files may
         // leave a grant to revoke again, but can't recreate a deleted grant.
         let mut retained = Vec::new();
@@ -736,14 +757,19 @@ impl AgentGrants {
                     }
                 }
                 removed.push(row.id);
-                if row.browser_target.is_none() {
-                    computer_subjects.push((row.holder, row.subject));
+                if why != Why::Replaced {
+                    subjects.push((row.holder, row.browser_target, row.subject));
                 }
             } else {
                 retained.push(row);
             }
         }
         next.grants = retained;
+        // Saved before the rows go, as the exceptions are.
+        let noted = (!subjects.is_empty()).then(|| {
+            let at = self.moment();
+            current.removals.record(subjects, at)
+        });
         if exact_withdrawal && removed.is_empty() {
             // Save before confirming absence. This also records the current
             // grant state when no grant file has been written yet.
@@ -760,12 +786,16 @@ impl AgentGrants {
                 });
             if applied {
                 // Also when the write failed and only memory lost the rows.
-                let at = self.moment();
-                current.removals.record(computer_subjects, at);
                 withdrawal_applied();
+            } else if let Some(before) = noted {
+                current.removals.undo(before);
             }
             result?;
         }
+        // Without the file, an older answer could bring them back after a restart.
+        // So whoever removes them hears that something failed, and trying again
+        // saves it.
+        current.removals.flush()?;
         Ok(removed)
     }
 

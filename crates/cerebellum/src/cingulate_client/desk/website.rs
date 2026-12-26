@@ -8,7 +8,7 @@ use crate::agent_grants::{
     AgentGrant, AgentGrants, BrowserTarget, ClassificationUpgrade, ClassificationUse, GrantDemand,
     GrantHolder, GrantSubject,
 };
-use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
+use crate::cingulate_client::answer_time::{applying_recorded_card, Raised, THIRTY_MINUTES_MS};
 use crate::management::BrowserGrantChoice;
 use crate::permission_cards::website_subject::{
     answer_terms_under, WebsiteAnswerTerms, WebsiteGrantTerms,
@@ -971,19 +971,25 @@ impl ConsentDesk {
             return Ok(false);
         }
         let installed = [row.clone()];
-        let result = if answered_at.is_none() {
-            store.insert_legacy_browser_answer(row, now, deadline.as_ref())
-        } else {
-            store.apply_browser_answer_with_classification(
-                vec![(row, admission)],
-                answered_at,
-                now,
-                deadline.as_ref(),
-                observed
-                    .as_ref()
-                    .map_or(&[], |offer| &offer.classification_waiters),
-            )
-        };
+        let raised = observed.as_ref().map_or(Raised::BeforeStart, |offer| {
+            Raised::AfterRemovals(offer.before_request.removals_known)
+        });
+        let raised_at_ms = current.lifecycle.raised_at_ms;
+        let result = applying_recorded_card(record, raised_at_ms, raised, || {
+            if answered_at.is_none() {
+                store.insert_legacy_browser_answer(row, now, deadline.as_ref())
+            } else {
+                store.apply_browser_answer_with_classification(
+                    vec![(row, admission)],
+                    answered_at,
+                    now,
+                    deadline.as_ref(),
+                    observed
+                        .as_ref()
+                        .map_or(&[], |offer| &offer.classification_waiters),
+                )
+            }
+        });
         // Record what the write did, still inside this ordering lock. A store
         // that already holds this card's rows says nothing new, so it leaves
         // the effect unknown. A failed save adds no authority, but a

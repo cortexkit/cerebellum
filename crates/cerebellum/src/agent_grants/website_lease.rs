@@ -26,6 +26,8 @@ pub(crate) struct WebsiteTime {
     pub(crate) wall_ms: u64,
     uptime_ns: u64,
     epoch: Option<Arc<()>>,
+    /// How many removals of permissions the store knew then.
+    pub(crate) removals_known: u64,
 }
 
 impl WebsiteTime {
@@ -215,6 +217,7 @@ impl WebsiteLeases {
                 wall_ms: store.now_ms(),
                 uptime_ns: 0,
                 epoch: None,
+                removals_known: 0,
             };
         };
         // Pair wall time with an elapsed reading taken no earlier than it, so
@@ -233,6 +236,7 @@ impl WebsiteLeases {
             wall_ms,
             uptime_ns,
             epoch: (valid && continuous).then(|| Arc::clone(&self.epoch)),
+            removals_known: 0,
         };
         self.rows.retain(|_, (_, deadline)| deadline.live_at(&time));
         time
@@ -329,7 +333,12 @@ impl WebsiteLeases {
 
 impl AgentGrants {
     pub(crate) fn observe_website_time(&self) -> WebsiteTime {
-        self.state.lock().websites.sample(self)
+        let mut state = self.state.lock();
+        let removals_known = state.removals.known();
+        WebsiteTime {
+            removals_known,
+            ..state.websites.sample(self)
+        }
     }
 
     /// The elapsed clock this store's temporary website permissions run on,

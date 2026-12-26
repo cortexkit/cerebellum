@@ -21,6 +21,7 @@ const JOURNAL_FILES: &[&str] = &[
     crate::agent_grants::AGENT_GRANT_STORE_FILE,
     "agent-grants.json.pending",
     "app-approval-exceptions.json",
+    crate::agent_grants::REMOVALS_FILE,
     crate::ability_grants::STORE_FILE,
     crate::computer_grants::GRANT_STORE_FILE,
     crate::browser_standing_grants::STANDING_GRANT_STORE_FILE,

@@ -19,6 +19,7 @@ impl AgentGrants {
                 .send_modify(|version| *version = version.wrapping_add(1));
         }
         state.stored().as_ref().map_err(Clone::clone)?;
+        let _ = state.removals.flush();
         let result = state.retry_cleanup();
         self.refresh_durable_health(state);
         result
