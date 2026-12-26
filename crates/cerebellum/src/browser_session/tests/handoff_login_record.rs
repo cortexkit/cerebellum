@@ -67,7 +67,7 @@ fn an_orderly_handoff_keeps_the_sites_read_at_the_end_but_an_incomplete_one_keep
             "expired" => {
                 clock.advance(Duration::from_millis(HANDOFF_DURATION_MS));
                 assert!(matches!(
-                    sessions.poll_handoff("route", presented.generation, 10, &clock),
+                    sessions.poll_handoff("route", presented.generation, 30_000, &clock),
                     HandoffPollResult::Closed(HandoffClose {
                         outcome: HandoffOutcome::Expired,
                         ..
@@ -83,7 +83,7 @@ fn an_orderly_handoff_keeps_the_sites_read_at_the_end_but_an_incomplete_one_keep
                     .clone();
                 assert_eq!(sessions.close("route", &id, &config())["outcome"], "closed");
                 assert_eq!(
-                    sessions.poll_handoff("route", presented.generation, 10, &clock),
+                    sessions.poll_handoff("route", presented.generation, 30_000, &clock),
                     HandoffPollResult::Gone
                 );
             }

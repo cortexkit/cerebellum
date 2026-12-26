@@ -5461,7 +5461,7 @@ mod tests {
             std::thread::scope(|scope| {
                 let presentation = scope.spawn(|| {
                     start.wait();
-                    sessions.present("route", "https://login.example", 100, &clock)
+                    sessions.present("route", "https://login.example", 30_000, &clock)
                 });
                 start.wait();
                 let closed = sessions.close_idle_for_import("route", &config());
@@ -5687,10 +5687,10 @@ mod tests {
         let clock = FakeClock::new();
         let facts = handoff_session(&sessions, &clock);
         let presented = sessions
-            .present("route", "https://login.example", 10, &clock)
+            .present("route", "https://login.example", 30_000, &clock)
             .unwrap();
         assert_eq!(
-            sessions.poll_handoff("route", presented.generation, 10, &clock),
+            sessions.poll_handoff("route", presented.generation, 30_000, &clock),
             HandoffPollResult::Open,
             "the first credential-bearing tick records the transition prerequisite"
         );
@@ -5702,7 +5702,7 @@ mod tests {
         *facts.credential_field.lock().unwrap() = false;
         facts.observations.lock().unwrap().clear();
 
-        let polled = sessions.poll_handoff("route", presented.generation, 10, &clock);
+        let polled = sessions.poll_handoff("route", presented.generation, 30_000, &clock);
         assert!(matches!(
             polled,
             HandoffPollResult::Closed(HandoffClose {
@@ -5723,7 +5723,7 @@ mod tests {
         let mut clock = FakeClock::new();
         let _ = handoff_session(&sessions, &clock);
         sessions
-            .present("route", "https://login.example", 10, &clock)
+            .present("route", "https://login.example", 30_000, &clock)
             .unwrap();
         clock.advance(Duration::from_millis(HANDOFF_DURATION_MS));
 
@@ -5741,7 +5741,7 @@ mod tests {
         let mut clock = FakeClock::new();
         let _ = handoff_session(&sessions, &clock);
         sessions
-            .present("route", "https://login.example", 10, &clock)
+            .present("route", "https://login.example", 30_000, &clock)
             .unwrap();
         clock.advance(Duration::from_millis(config().browser_idle_timeout_ms));
         assert!(!sessions.expire_idle("route", &clock, &config()));
@@ -6848,7 +6848,7 @@ mod tests {
         let presenting = sessions.clone();
         let present_clock = clock.clone();
         let present = in_thread(move || {
-            presenting.present("route", "https://login.example", 10, &present_clock)
+            presenting.present("route", "https://login.example", 30_000, &present_clock)
         });
         call_gate.wait_entered(1);
 
@@ -6879,7 +6879,7 @@ mod tests {
         let presenting = sessions.clone();
         let present_clock = clock.clone();
         let present = in_thread(move || {
-            presenting.present("route", "https://login.example", 10, &present_clock)
+            presenting.present("route", "https://login.example", 30_000, &present_clock)
         });
         call_gate.wait_entered(1);
 
@@ -6915,14 +6915,14 @@ mod tests {
         let presenting = sessions.clone();
         let first_clock = clock.clone();
         let first = in_thread(move || {
-            presenting.present("route", "https://login.example", 10, &first_clock)
+            presenting.present("route", "https://login.example", 30_000, &first_clock)
         });
         call_gate.wait_entered(1);
 
         let presenting = sessions.clone();
         let second_clock = clock.clone();
         let second = in_thread(move || {
-            presenting.present("route", "https://login.example", 10, &second_clock)
+            presenting.present("route", "https://login.example", 30_000, &second_clock)
         });
         let second_result = second.recv_timeout(HANG_GUARD);
         call_gate.open();
@@ -7247,13 +7247,14 @@ mod tests {
                 browser.call_gate = Arc::clone(&call_gate);
             });
         let presented = sessions
-            .present("route", "https://login.example", 10, &clock)
+            .present("route", "https://login.example", 30_000, &clock)
             .unwrap();
         call_gate.close();
         let polling = sessions.clone();
         let poll_clock = clock.clone();
-        let poll =
-            in_thread(move || polling.poll_handoff("route", presented.generation, 10, &poll_clock));
+        let poll = in_thread(move || {
+            polling.poll_handoff("route", presented.generation, 30_000, &poll_clock)
+        });
         call_gate.wait_entered(2);
         let closing = sessions.clone();
         let id = session.id.clone();

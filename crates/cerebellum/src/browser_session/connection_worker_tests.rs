@@ -495,7 +495,7 @@ fn handoff_ticks_coalesce_and_expiry_cannot_be_completed_by_a_late_poll() {
     let (process, fixture) = fixture();
     let id = establish(&sessions, "route", &clock, process, &fixture.state);
     let handoff = sessions
-        .present("route", "https://example.test", 1000, &clock)
+        .present("route", "https://example.test", 30_000, &clock)
         .unwrap();
     let lease = sessions.lease_deadline_for_test("route").unwrap();
     clock.0.store(100_000_000, Ordering::Release);
@@ -509,14 +509,14 @@ fn handoff_ticks_coalesce_and_expiry_cannot_be_completed_by_a_late_poll() {
     let poll_clock = clock.clone();
     let generation = handoff.generation;
     let poll =
-        std::thread::spawn(move || polling.poll_handoff("route", generation, 1000, &poll_clock));
+        std::thread::spawn(move || polling.poll_handoff("route", generation, 30_000, &poll_clock));
     fixture.entered.recv_timeout(GUARD).unwrap();
     let another = sessions.clone();
     let another_clock = clock.clone();
     let (coalesced, tick) = sync_channel(1);
     let second = std::thread::spawn(move || {
         coalesced
-            .send(another.poll_handoff("route", generation, 1000, &another_clock))
+            .send(another.poll_handoff("route", generation, 30_000, &another_clock))
             .unwrap()
     });
     // A tick that arrives while another poll is in progress answers Open at
@@ -548,7 +548,7 @@ fn handoff_ticks_coalesce_and_expiry_cannot_be_completed_by_a_late_poll() {
         matches!(result, HandoffPollResult::Closed(ref closed) if closed.outcome == HandoffOutcome::Expired)
     );
     assert!(
-        matches!(sessions.poll_handoff("route", generation, 1000, &clock), HandoffPollResult::Closed(ref closed) if closed.outcome == HandoffOutcome::Expired)
+        matches!(sessions.poll_handoff("route", generation, 30_000, &clock), HandoffPollResult::Closed(ref closed) if closed.outcome == HandoffOutcome::Expired)
     );
     sessions.close("route", &id, &config());
 }
@@ -612,14 +612,14 @@ fn an_expired_handoff_generation_closes_even_when_its_cookie_job_times_out() {
         .unwrap();
     assert!(!sessions.signed_in.has_login_evidence("route", "default"));
     let handoff = sessions
-        .present("route", "https://example.test", 1000, &clock)
+        .present("route", "https://example.test", 30_000, &clock)
         .unwrap();
     fixture.state.block_call.store(true, Ordering::Release);
     fixture.state.fail_cookie.store(true, Ordering::Release);
     let polling = sessions.clone();
     let poll_clock = clock.clone();
     let poll = std::thread::spawn(move || {
-        polling.poll_handoff("route", handoff.generation, 1000, &poll_clock)
+        polling.poll_handoff("route", handoff.generation, 30_000, &poll_clock)
     });
     fixture.entered.recv_timeout(GUARD).unwrap();
     clock
