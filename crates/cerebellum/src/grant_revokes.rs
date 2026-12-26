@@ -4,7 +4,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Mutex, PoisonError,
     },
     time::Duration,
@@ -21,7 +21,9 @@ use crate::{
     permissions, Planes,
 };
 
+mod mark;
 mod transport;
+pub(crate) use mark::FORMAT as UNREAD_FORMAT;
 #[cfg(not(test))]
 pub(crate) use transport::start;
 #[cfg(all(test, app_commands_reviewed))]
@@ -37,6 +39,7 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const BUS_DEADLINE: Duration = Duration::from_secs(5);
 const STARTUP_READ_WINDOW: Duration = Duration::from_millis(250);
+const HEALTH_WAIT: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
     /// The answer just received by an in-call consent handler. That call may
@@ -55,6 +58,8 @@ pub(crate) struct FirstDrain {
     /// The last removal that couldn't be finished. It comes again and again, and the
     /// drain doesn't end before it.
     held_by: Mutex<Option<Unfinished>>,
+    marks: Mutex<mark::Marks>,
+    queue_unavailable: AtomicBool,
 }
 
 struct Unfinished {
@@ -67,6 +72,7 @@ enum Why {
     EmailOutstanding,
     /// What happened to a removal of a shared permission.
     Shared(Problem),
+    NotSaved,
 }
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -77,8 +83,8 @@ pub(crate) struct ReadyForMail<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrainState {
     Ready,
-    Draining,
-    Unapplied,
+    Draining(Instant),
+    Unapplied(Instant),
 }
 
 impl Default for FirstDrain {
@@ -86,11 +92,31 @@ impl Default for FirstDrain {
         Self {
             state: watch::channel(DrainState::Ready).0,
             held_by: Mutex::default(),
+            marks: Mutex::default(),
+            queue_unavailable: AtomicBool::default(),
         }
     }
 }
 
 impl FirstDrain {
+    pub(crate) fn production() -> Self {
+        Self::with_marks(mark::Marks::production())
+    }
+
+    fn with_marks(marks: mark::Marks) -> Self {
+        let state = if marks.blocking() {
+            DrainState::Unapplied(Instant::now())
+        } else {
+            DrainState::Ready
+        };
+        Self {
+            state: watch::channel(state).0,
+            marks: Mutex::new(marks),
+            held_by: Mutex::default(),
+            queue_unavailable: AtomicBool::default(),
+        }
+    }
+
     pub(crate) fn ready(&self) -> bool {
         *self.state.borrow() == DrainState::Ready
     }
@@ -111,7 +137,7 @@ impl FirstDrain {
             if *state != DrainState::Ready {
                 return false;
             }
-            *state = DrainState::Draining;
+            *state = DrainState::Draining(Instant::now());
             true
         });
     }
@@ -120,18 +146,53 @@ impl FirstDrain {
         let mut state = self.state.subscribe();
         let _ = tokio::time::timeout(
             STARTUP_WAIT,
-            state.wait_for(|state| *state != DrainState::Draining),
+            state.wait_for(|state| !matches!(state, DrainState::Draining(_))),
         )
         .await;
     }
 
     pub(crate) fn draining(&self) -> bool {
-        *self.state.borrow() == DrainState::Draining
+        matches!(*self.state.borrow(), DrainState::Draining(_))
     }
 
     fn finish(&self) {
         self.state.send_replace(DrainState::Ready);
         *self.held_by() = None;
+    }
+
+    fn marks(&self) -> std::sync::MutexGuard<'_, mark::Marks> {
+        self.marks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn check_queue(&self) -> bool {
+        self.draining() || self.marks().could_clear_after_reading()
+    }
+
+    fn remove_mark(&self, id: &str) -> BusResult<()> {
+        let mut marks = self.marks();
+        marks.clear_applied(id).map_err(|_| ())?;
+        if !marks.blocking() {
+            self.state.send_if_modified(|state| {
+                let DrainState::Unapplied(since) = *state else {
+                    return false;
+                };
+                // Matching redelivery clears the mark, but other removals may
+                // still be waiting in the same queue.
+                *state = DrainState::Draining(since);
+                true
+            });
+        }
+        Ok(())
+    }
+
+    fn finish_reading(&self) -> BusResult<bool> {
+        let mut marks = self.marks();
+        marks.clear_after_reading().map_err(|_| ())?;
+        if marks.blocking() {
+            return Ok(false);
+        }
+        self.finish();
+        Ok(true)
     }
 
     fn held_by(&self) -> std::sync::MutexGuard<'_, Option<Unfinished>> {
@@ -155,8 +216,16 @@ impl FirstDrain {
     /// used, because a removal that has to come first isn't finished. After that, only that
     /// a removal of a shared permission couldn't be saved.
     pub(crate) fn health_message(&self) -> Option<(String, Sentence)> {
+        let fallback = self
+            .blocked_for_long()
+            .map(|sentence| (sentence.text().to_owned(), sentence));
+        if matches!(*self.state.borrow(), DrainState::Unapplied(_)) {
+            return fallback;
+        }
         let held_by = self.held_by();
-        let unfinished = held_by.as_ref()?;
+        let Some(unfinished) = held_by.as_ref() else {
+            return fallback;
+        };
         if !self.draining() {
             return matches!(unfinished.why, Why::Shared(Problem::NotSaved))
                 .then(|| (NOT_SAVED.to_owned(), Sentence::ChangeNotSaved));
@@ -167,11 +236,42 @@ impl FirstDrain {
                 "What you allowed on cards doesn't count yet, because a removal of a permission shared between your computers comes first and isn't finished. {}",
                 why.message()
             ), sentence_of(why)),
+            Why::NotSaved => return fallback,
         })
     }
 
-    fn unapplied(&self) {
-        self.state.send_replace(DrainState::Unapplied);
+    /// Every start has the same state for a moment, and nobody notices that.
+    fn blocked_for_long(&self) -> Option<Sentence> {
+        let state = *self.state.borrow();
+        let since = match state {
+            DrainState::Ready => return None,
+            DrainState::Draining(since) | DrainState::Unapplied(since) => since,
+        };
+        if since.elapsed() <= HEALTH_WAIT {
+            return None;
+        }
+        Some(if matches!(state, DrainState::Unapplied(_)) {
+            Sentence::RemovalNewer
+        } else if self.queue_unavailable.load(Relaxed) {
+            Sentence::RemovalsUnreachable
+        } else if self.held_by().is_some() {
+            Sentence::RemovalNotSaved
+        } else {
+            Sentence::RemovalsStillChecked
+        })
+    }
+
+    fn unapplied(&self, id: Option<String>) -> BusResult<()> {
+        self.state.send_if_modified(|state| {
+            let since = match *state {
+                DrainState::Unapplied(_) => return false,
+                DrainState::Draining(since) => since,
+                DrainState::Ready => Instant::now(),
+            };
+            *state = DrainState::Unapplied(since);
+            true
+        });
+        self.marks().note(id).map_err(|_| ())
     }
 }
 
@@ -242,6 +342,19 @@ type OpenReader<'a> = Pin<Box<dyn Future<Output = Result<Box<dyn Reader>, Failur
 enum Failure {
     Connection,
     Reader,
+    Application,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadError {
+    Transport,
+    Application,
+}
+
+impl From<()> for ReadError {
+    fn from((): ()) -> Self {
+        Self::Transport
+    }
 }
 
 trait Transport: Send + Sync {
@@ -260,6 +373,9 @@ trait Reader: Send {
 trait Delivery: Send + Sync {
     /// Only a valid revoke on the exact subject can be applied.
     fn revoke(&self) -> Option<Revoke>;
+    fn unread_id(&self) -> Option<String> {
+        None
+    }
     fn ack(&self) -> BusFuture<'_, ()>;
     fn term(&self) -> BusFuture<'_, ()>;
 }
@@ -297,6 +413,7 @@ async fn bounded<T>(future: impl Future<Output = BusResult<T>>) -> BusResult<T> 
 }
 
 async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
+    let drain = &planes.management.agent_grants().revoke_drain;
     let mut backoff = INITIAL_BACKOFF;
     let mut reader = None;
     loop {
@@ -307,11 +424,22 @@ async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
             let reader = reader.as_mut().expect("opened").as_mut();
             read_one(reader, &planes, gauges)
                 .await
-                .map_err(|()| reader.failure())
+                .map_err(|error| match error {
+                    ReadError::Transport => reader.failure(),
+                    ReadError::Application => Failure::Application,
+                })
         };
         match step.await {
             Ok(()) => backoff = INITIAL_BACKOFF,
+            Err(Failure::Application) => {
+                // This delivery stays unacknowledged. The pull consumer allows
+                // more than one outstanding delivery, so the same reader can
+                // receive later removals before this one comes again.
+                gauges.failures.fetch_add(1, Relaxed);
+                tokio::time::sleep(INITIAL_BACKOFF).await;
+            }
             Err(error) => {
+                drain.queue_unavailable.store(true, Relaxed);
                 if matches!(error, Failure::Reader) {
                     gauges.failures.fetch_add(1, Relaxed);
                 }
@@ -332,24 +460,42 @@ async fn settled(drain: Drain) -> BusResult<()> {
     }
 }
 
-async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> BusResult<()> {
+async fn read_one(
+    reader: &mut dyn Reader,
+    planes: &Planes,
+    gauges: &Gauges,
+) -> Result<(), ReadError> {
     let store = planes.management.agent_grants();
     let handoffs = &planes.management.email_rules.handoffs;
     // An empty server count is stronger than a local read timeout: a revoke
     // awaiting redelivery is still outstanding even when none arrives now.
-    if store.revoke_drain.draining() && bounded(reader.empty()).await? {
+    let empty = if store.revoke_drain.check_queue() {
+        let empty = bounded(reader.empty()).await?;
+        store.revoke_drain.queue_unavailable.store(false, Relaxed);
+        empty
+    } else {
+        false
+    };
+    if empty {
         // Starting the revoke drain closes admission for covered Send calls.
         // Reopen admission only after the already-admitted sends have settled.
         // If one hasn't, keep admission closed and check again after the backoff.
-        settled(handoffs.covered()).await?;
-        store.revoke_drain.finish();
-        gauges.drained.fetch_add(1, Relaxed);
+        settled(handoffs.covered())
+            .await
+            .map_err(|_| ReadError::Application)?;
+        if store
+            .revoke_drain
+            .finish_reading()
+            .map_err(|_| ReadError::Application)?
+        {
+            gauges.drained.fetch_add(1, Relaxed);
+        }
     }
     if let Some(done) = store.unconfirmed_removal() {
         // As for a request that is answered at once: nobody hears that the permission is
         // gone while Mail still has an email that it let go.
         if !store.withdrawn_sends_ended().await {
-            return Err(());
+            return Err(ReadError::Application);
         }
         bounded(reader.confirm(&Confirmation {
             revoke_id: done.revoke_id.clone(),
@@ -363,7 +509,7 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         gauges.confirmed.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let delivery = if store.revoke_drain.draining() {
+    let delivery = if store.revoke_drain.check_queue() {
         // EventReader::next waits across empty pulls. Poll the server counts
         // again if the last acknowledgement has settled but no event follows it.
         let Ok(delivery) = tokio::time::timeout(STARTUP_READ_WINDOW, reader.next()).await else {
@@ -378,13 +524,24 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
     };
     let Some(event) = delivery.revoke() else {
         gauges.invalid.fetch_add(1, Relaxed);
-        store.revoke_drain.unapplied();
+        let unread_id = delivery.unread_id();
+        let can_redeliver = unread_id.is_some();
+        store
+            .revoke_drain
+            .unapplied(unread_id)
+            .map_err(|_| ReadError::Application)?;
         // A malformed delivery cannot identify which agent lost access. Leave it
         // to be delivered again while any covered send is still outstanding.
-        settled(handoffs.covered()).await?;
-        // Terminate to make progress on valid records, but don't reopen the
-        // gate: the malformed record could have revoked a remembered grant.
-        return bounded(delivery.term()).await;
+        settled(handoffs.covered())
+            .await
+            .map_err(|_| ReadError::Application)?;
+        // A later build can apply an identified removal when it comes again.
+        // The pull consumer can deliver others without waiting for this ack.
+        if can_redeliver {
+            return Ok(());
+        }
+        // An event with no readable identifier cannot be matched to a removal.
+        return bounded(delivery.term()).await.map_err(Into::into);
     };
     let (outcome, fleet_revoke) = match &event.fleet {
         Some(Everywhere::AllComputers { grant_id, row_key }) => {
@@ -401,8 +558,12 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                 // one. Its confirmation is sent from the file, see above. Until then the
                 // person reads that the removal is pending.
                 Ok((true, None)) => {
+                    store
+                        .revoke_drain
+                        .remove_mark(&event.revoke_id)
+                        .map_err(|_| ReadError::Application)?;
                     store.revoke_drain.finished(&event.revoke_id);
-                    return bounded(delivery.ack()).await;
+                    return bounded(delivery.ack()).await.map_err(Into::into);
                 }
                 Ok((true, record)) => (permissions::RevokeOutcome::Revoked, record),
                 Ok((false, record)) => (permissions::RevokeOutcome::NotFound, record),
@@ -414,7 +575,7 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                         problem => Why::Shared(problem),
                     };
                     store.revoke_drain.unfinished(&event.revoke_id, why);
-                    return Err(());
+                    return Err(ReadError::Application);
                 }
             }
         }
@@ -435,17 +596,31 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                 Err(permissions::StoreError::Shared(problem)) => {
                     let why = Why::Shared(problem);
                     store.revoke_drain.unfinished(&event.revoke_id, why);
-                    return Err(());
+                    return Err(ReadError::Application);
                 }
                 Err(permissions::StoreError::HandoffOutstanding) => {
                     let why = Why::EmailOutstanding;
                     store.revoke_drain.unfinished(&event.revoke_id, why);
-                    return Err(());
+                    return Err(ReadError::Application);
                 }
-                Err(_) => return Err(()),
+                Err(_) => {
+                    store
+                        .revoke_drain
+                        .unfinished(&event.revoke_id, Why::NotSaved);
+                    return Err(ReadError::Application);
+                }
             }
         }
     };
+    if matches!(
+        outcome,
+        permissions::RevokeOutcome::Revoked | permissions::RevokeOutcome::NotFound
+    ) {
+        store
+            .revoke_drain
+            .remove_mark(&event.revoke_id)
+            .map_err(|_| ReadError::Application)?;
+    }
     store.revoke_drain.finished(&event.revoke_id);
     let confirmation = Confirmation {
         revoke_id: event.revoke_id,

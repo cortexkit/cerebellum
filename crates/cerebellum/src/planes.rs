@@ -245,6 +245,7 @@ impl Planes {
             // goes to the store that `management` gets below.
             let fleet = crate::fleet_permissions::Fleet::production();
             agent_grants = agent_grants.with_fleet(fleet, rules);
+            agent_grants.revoke_drain = crate::grant_revokes::FirstDrain::production();
             agent_grants.note_durable_store_health();
         }
         let agent_grants = Arc::new(agent_grants);

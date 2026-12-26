@@ -535,6 +535,13 @@ pub(super) fn health_report(
     }
     if let Some(planes) = planes {
         report = planes.call_record_workers.health_report(report);
+        if planes.calls.file_unavailable() {
+            let message = "the call records cannot be saved";
+            degrade_health(&mut report, message, Some(Sentence::CallsNotSaved));
+        }
+        if let Some((message, sentence)) = planes.consent.registry_health_message() {
+            degrade_health(&mut report, message, Some(sentence));
+        }
         // A build without the Mail commands can't remove it. `ck doctor` says so.
         let left = planes.management.email_rules.leftovers.health_message();
         if let Some((message, sentence)) = left.filter(|_| cfg!(mail_reviewed)) {
@@ -574,6 +581,12 @@ pub(super) fn health_report(
             .and_then(Value::as_u64)
             .unwrap_or(0);
         metrics.insert("detachedWorkers".into(), json!(workers + records));
+        if let Some(planes) = planes {
+            metrics.insert(
+                "consentAnswersUnread".into(),
+                json!(planes.consent.unread_answer_count()),
+            );
+        }
     }
     report
 }

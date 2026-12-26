@@ -181,6 +181,11 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
             crate::ability_grants::validate_store_snapshot(bytes).is_ok()
         }),
         (
+            "cingulate_raised",
+            "journal/cingulate_raised.json",
+            crate::cingulate_client::desk::registry_snapshot_readable,
+        ),
+        (
             "private_content",
             "private-content/private-content-marks.json",
             |bytes| crate::private_content::validate_snapshot(bytes).is_ok(),

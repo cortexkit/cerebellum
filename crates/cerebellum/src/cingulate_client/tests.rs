@@ -13,8 +13,8 @@ use subc_protocol::Principal;
 
 use super::card::{fixtures::FixtureCard, phone_visible, CardKind, CardRequest, GrantCardRequest};
 use super::desk::{
-    pending_reply, Apply, ConsentDesk, DeskSession, DrainReport, Ending, FileRegistryStore, InCall,
-    LetGo, NoCard, RaisedCard, RegistryStore, CINGULATE_RAISED_FORMAT,
+    pending_reply, Apply, ConsentDesk, DeskSession, DrainReport, Ending, ExecutionReport,
+    FileRegistryStore, InCall, LetGo, NoCard, RaisedCard, RegistryStore, CINGULATE_RAISED_FORMAT,
 };
 use super::double::{
     vector, vector_reply, vector_result, Reply, ScriptedCingulate, DETACH_PENDING, DETACH_SETTLED,
@@ -24,6 +24,7 @@ use super::live_call::{CallHold, LiveCall, NotLive};
 use super::route::CallError;
 use super::subject;
 use super::wire::{self, Record};
+use crate::health_sentences::Sentence;
 
 // ---------------------------------------------------------------------------
 // Every card kind, as the production builders render it
@@ -1277,6 +1278,121 @@ async fn a_detached_card_settled_later_is_picked_up_on_the_next_call() {
     assert!(desk.raised("el_1").unwrap().lifecycle.acked);
 }
 
+#[tokio::test]
+async fn a_failed_answer_in_the_middle_leaves_the_cursor_but_not_the_later_answers() {
+    let cingulate = ScriptedCingulate::new();
+    let (live, _) = live_call("sc_head_alf");
+    let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
+    let mut session = desk.session(&live).await.unwrap();
+    let ids = ["el_1", "el_2", "el_3"];
+    let mut records = Vec::new();
+    for id in ids {
+        let mut pending = pending();
+        pending["elicitation_id"] = json!(id);
+        cingulate.then(wire::CONSENT_REQUEST, Reply::Result(pending));
+        // Put both website answers in the deferred walk, on different pages.
+        let kind = if id == "el_1" {
+            CardKind::AppControl
+        } else {
+            CardKind::WebsiteAccessInCall
+        };
+        session.raise_fixture(vector_card(kind), id).await.unwrap();
+        let mut record = answered();
+        record["elicitation_id"] = json!(id);
+        records.push(record);
+    }
+    cingulate
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({
+                "records": records[..2], "cursor": 2, "continuation": 2
+            })),
+        )
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({
+                "records": records[2..], "cursor": 3
+            })),
+        );
+    let report = session
+        .drain_answers_recording(&mut |_, _, _| Ok(Apply::Applied), &mut |card, _| {
+            if card.elicitation_id == "el_2" {
+                return Err(super::desk::ApplyFailed(
+                    "could not save the call record".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.applied, ["el_1", "el_3"]);
+    assert_eq!(report.failed, ["el_2"]);
+    assert_eq!(report.acked, None);
+    assert!(!cingulate.methods().contains(&wire::CONSENT_ACK.to_owned()));
+
+    cingulate
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({"records": records, "cursor": 3})),
+        )
+        .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    let mut stored = Vec::new();
+    let report = session
+        .drain_answers_recording(
+            &mut |_, _, _| panic!("effect already applied"),
+            &mut |card, _| {
+                stored.push(card.elicitation_id.clone());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored, ids);
+    assert_eq!(report.acked, Some(3));
+}
+
+#[tokio::test]
+async fn unread_answers_are_counted_without_acknowledging_past_them() {
+    let cingulate = ScriptedCingulate::new();
+    cingulate.then(wire::CONSENT_REQUEST, created());
+    let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
+    let (live, _) = live_call("sc_head_alf");
+    let mut session = desk.session(&live).await.unwrap();
+    session
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
+        .await
+        .unwrap();
+    cingulate.then(wire::CONSENT_ANSWERS, Reply::Result(json!({
+        "records": [{"elicitation_id":"el_future", "state":"a_future_state"}, {"state":"answered"}, answered()],
+        "cursor": 3
+    })));
+    let report = session
+        .drain_answers(&mut |_, _, _| Ok(Apply::Applied))
+        .await
+        .unwrap();
+    assert_eq!(report.applied, ["el_1"]);
+    assert_eq!(report.acked, None);
+    assert_eq!(desk.unread_answer_count(), 2);
+    assert_eq!(report.unread, 2);
+    assert!(!cingulate
+        .calls()
+        .iter()
+        .any(|(method, _)| method == wire::CONSENT_ACK));
+
+    cingulate
+        .then(wire::CONSENT_ANSWERS, Reply::Result(json!({
+            "records": [{"elicitation_id":"el_future", "state":"expired", "settled_at": 10}, answered()],
+            "cursor": 3
+        })))
+        .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    let report = session
+        .drain_answers(&mut |_, _, _| panic!("effect already applied"))
+        .await
+        .unwrap();
+    assert_eq!(report.acked, Some(3));
+    assert_eq!(report.unread, 0);
+}
+
 /// An answer in the feed to a card this desk did not raise on this session
 /// is never applied, whatever it chose: only cards cerebellum raised mint
 /// grants.
@@ -1452,6 +1568,7 @@ async fn a_crash_between_apply_and_ack_reapplies_once_without_duplicating() {
 
     // Restarted again: the mark survived, so it is acknowledged, not re-applied.
     cingulate
+        .then(wire::CONSENT_REPORT_EXECUTION, Reply::Result(answered()))
         .then(wire::CONSENT_ANSWERS, feed())
         .then(wire::CONSENT_ACK, Reply::Result(json!({"ok": true})));
     let desk = ConsentDesk::with_store(Arc::new(cingulate.clone()), store.clone());
@@ -1550,6 +1667,7 @@ fn calls_that_cannot_raise_a_card_take_their_refusal_rows() {
     for (error, expected) in [
         (CallError::NotLive, NoCard::CallEnded),
         (CallError::RegistryUnreadable, NoCard::RegistryUnreadable),
+        (CallError::RegistryNewer, NoCard::RegistryNewer),
         (transport("scope_not_carrier"), NoCard::NotACarrier),
         (transport("scope_ended"), NoCard::ScopeEnded),
     ] {
@@ -1575,6 +1693,7 @@ fn calls_that_cannot_raise_a_card_take_their_refusal_rows() {
         NoCard::NotACarrier,
         NoCard::ScopeEnded,
         NoCard::RegistryUnreadable,
+        NoCard::RegistryNewer,
         NoCard::CallEnded,
     ]
     .into_iter()
@@ -1601,7 +1720,11 @@ fn calls_that_cannot_raise_a_card_take_their_refusal_rows() {
             ),
             (
                 Some("consent_registry_unreadable"),
-                Some("the consent registry file is newer or damaged; update cerebellum")
+                Some("Browser and Computer Use cannot read cingulate_raised.json, so it cannot ask for approval or read answers.")
+            ),
+            (
+                Some("consent_registry_unreadable"),
+                Some("Update Browser and Computer Use so it can read cingulate_raised.json and ask for approval again.")
             ),
             (None, None),
         ]
@@ -2283,8 +2406,7 @@ async fn finished_cards_are_pruned_and_live_ones_survive() {
 
 /// A registry file this build cannot read (a newer version, damaged, or
 /// unversioned) is never overwritten, and while it stands no route is
-/// opened and no card is raised: every call ends
-/// `NoCard::RegistryUnreadable`, reason `consent_registry_unreadable`.
+/// opened and no card is raised. Only a newer file calls for updating the module.
 #[tokio::test]
 async fn an_unreadable_registry_is_refused_and_never_overwritten() {
     for (name, bytes) in [
@@ -2300,16 +2422,94 @@ async fn an_unreadable_registry_is_refused_and_never_overwritten() {
         let desk = ConsentDesk::with_store(Arc::new(cingulate.clone()), Arc::new(scratch.store()));
         let (live, _) = live_call("sc_head_alf");
         let error = desk.session(&live).await.err();
-        assert_eq!(error, Some(CallError::RegistryUnreadable), "{name}");
-        assert_eq!(
-            Ending::of_refusal(&error.unwrap()),
-            Ending::NoCard(NoCard::RegistryUnreadable)
-        );
+        let expected = if name == "newer" {
+            CallError::RegistryNewer
+        } else {
+            CallError::RegistryUnreadable
+        };
+        assert_eq!(error, Some(expected), "{name}");
+        let sentence = if name == "newer" {
+            Sentence::CardsNewer
+        } else {
+            Sentence::CardsUnreadable
+        };
+        let (_, said) = desk.registry_health_message().unwrap();
+        assert_eq!(said, sentence, "{name}");
         assert_eq!(cingulate.opens(), 0, "{name}: a route was opened");
         assert!(desk.mark_applied("el_1").is_err(), "{name}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}: overwritten");
         assert!(!scratch.floor().exists(), "{name}: the floor was raised");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_raised_card_becomes_readable_again_without_restarting() {
+    let cingulate = ScriptedCingulate::new();
+    let (live, _) = live_call("sc_head_alf");
+    let scratch = Scratch::new("read-again");
+    let store = Arc::new(scratch.store());
+    cingulate.then(wire::CONSENT_REQUEST, created());
+    let writing = ConsentDesk::with_store(Arc::new(cingulate.clone()), store.clone());
+    writing
+        .session(&live)
+        .await
+        .unwrap()
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
+        .await
+        .unwrap();
+    let saved = std::fs::read(store.path()).unwrap();
+    std::fs::write(store.path(), b"{not json").unwrap();
+    let desk = ConsentDesk::with_store(Arc::new(cingulate.clone()), store.clone());
+    assert!(matches!(
+        desk.session(&live).await,
+        Err(CallError::RegistryUnreadable)
+    ));
+    std::fs::write(store.path(), &saved).unwrap();
+    assert!(matches!(
+        desk.session(&live).await,
+        Err(CallError::RegistryUnreadable)
+    ));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(desk.session(&live).await.is_ok());
+    assert!(desk.raised("el_1").is_some());
+    assert_eq!(desk.registry_health_message(), None);
+    assert_eq!(std::fs::read(store.path()).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn an_execution_report_gets_a_new_delivery_window_after_a_restart() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let cingulate = ScriptedCingulate::new();
+    let (live, _) = live_call("sc_head_alf");
+    let scratch = Scratch::new("report-after-restart");
+    let store = Arc::new(scratch.store());
+    cingulate.then(wire::CONSENT_REQUEST, created());
+    let writing = ConsentDesk::with_store(Arc::new(cingulate.clone()), store.clone());
+    writing
+        .session(&live)
+        .await
+        .unwrap()
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
+        .await
+        .unwrap();
+    let mut card = writing.raised("el_1").unwrap();
+    card.lifecycle.answered = true;
+    card.lifecycle.settled_at_ms = Some(1_000);
+    card.lifecycle.final_report = Some(ExecutionReport {
+        execution: wire::Execution::Executed,
+        reason: None,
+    });
+    store.save(&[card]).unwrap();
+
+    cingulate.then(wire::CONSENT_REPORT_EXECUTION, Reply::Result(answered()));
+    let desk = ConsentDesk::with_store(Arc::new(cingulate.clone()), store)
+        .with_clock(Arc::new(|| 2 * DAY));
+    desk.session(&live).await.unwrap();
+    assert!(cingulate
+        .calls()
+        .iter()
+        .any(|(method, _)| method == wire::CONSENT_REPORT_EXECUTION));
+    assert!(desk.raised("el_1").unwrap().lifecycle.reported);
 }
 
 /// `unapplied` lists only the given session's unapplied cards. A call uses

@@ -38,6 +38,7 @@ use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
 use crate::fleet_permissions::Enclosed;
+use crate::health_sentences::Sentence;
 use crate::journal::call_records::ConsentEnding;
 
 mod program;
@@ -117,10 +118,10 @@ pub enum NoCard {
     /// The daemon refused the route because the session's scope has ended
     /// (`scope_ended`).
     ScopeEnded,
-    /// The registry of raised cards on disk is newer than this build reads,
-    /// or damaged. Raising a card would mean saving over it, so none is
-    /// raised.
+    /// The registry of raised cards on disk cannot be read.
     RegistryUnreadable,
+    /// The registry of raised cards belongs to a newer version.
+    RegistryNewer,
     /// A pending grant-store write needs recovery before asking for a grant.
     GrantStoreUnavailable { remedy: &'static str },
     /// The call is no longer held: its reply was already decided or its
@@ -154,7 +155,7 @@ impl NoCard {
             Self::NoAgentSession => Some("no_agent_session"),
             Self::NotACarrier => Some("not_a_carrier"),
             Self::ScopeEnded => Some("scope_ended"),
-            Self::RegistryUnreadable => Some("consent_registry_unreadable"),
+            Self::RegistryUnreadable | Self::RegistryNewer => Some("consent_registry_unreadable"),
             Self::GrantStoreUnavailable { .. } => Some("grant_store_unavailable"),
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("consent_unavailable"),
@@ -185,9 +186,8 @@ impl NoCard {
                 Some("the agent session does not list cerebellum as a carrier; restart the session")
             }
             Self::ScopeEnded => Some("this session has ended; call from the current session"),
-            Self::RegistryUnreadable => {
-                Some("the consent registry file is newer or damaged; update cerebellum")
-            }
+            Self::RegistryUnreadable => Some(REGISTRY_UNREADABLE),
+            Self::RegistryNewer => Some(REGISTRY_NEWER),
             Self::GrantStoreUnavailable { remedy } => Some(remedy),
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("This approval needs you to verify it's you. Update Approvals to a version that can ask you to verify it's you on consent cards."),
@@ -213,6 +213,7 @@ impl Ending {
         match error {
             CallError::NotLive => Self::NoCard(NoCard::CallEnded),
             CallError::RegistryUnreadable => Self::NoCard(NoCard::RegistryUnreadable),
+            CallError::RegistryNewer => Self::NoCard(NoCard::RegistryNewer),
             CallError::Transport { code: Some(code) } if code == OPEN_REFUSED_NOT_CARRIER => {
                 Self::NoCard(NoCard::NotACarrier)
             }
@@ -593,6 +594,10 @@ pub trait RegistryStore: Send + Sync {
     /// version, or damaged); the desk then raises no cards and never saves
     /// over it.
     fn load(&self) -> Result<Vec<RaisedCard>, String>;
+    /// Distinguish files that require a newer reader without interpreting error text.
+    fn load_checked(&self) -> Result<Vec<RaisedCard>, RegistryReadError> {
+        self.load().map_err(RegistryReadError::Unreadable)
+    }
     /// Store the whole registry. An error means the change may not survive
     /// a restart, so nothing that depends on it is acknowledged.
     fn save(&self, cards: &[RaisedCard]) -> Result<(), String>;
@@ -600,6 +605,25 @@ pub trait RegistryStore: Send + Sync {
 
 /// The registry file's name under the module's journal directory.
 pub const CINGULATE_RAISED_FILE: &str = "cingulate_raised.json";
+const REGISTRY_UNREADABLE: &str = "Browser and Computer Use cannot read cingulate_raised.json, so it cannot ask for approval or read answers.";
+const REGISTRY_NEWER: &str = "Update Browser and Computer Use so it can read cingulate_raised.json and ask for approval again.";
+const REGISTRY_RETRY: Duration = Duration::from_secs(3);
+
+/// Why the stored list of cards could not be loaded.
+#[derive(Debug)]
+pub enum RegistryReadError {
+    Unreadable(String),
+    Newer(u64),
+}
+
+impl RegistryReadError {
+    fn refusal(&self) -> CallError {
+        match self {
+            Self::Unreadable(_) => CallError::RegistryUnreadable,
+            Self::Newer(_) => CallError::RegistryNewer,
+        }
+    }
+}
 
 /// The highest registry version this build reads. Writes use v4 when an
 /// AbilityTurnOn card is present, otherwise v3 when a SecretUse card is
@@ -620,6 +644,31 @@ pub const CINGULATE_RAISED_FORMAT: cerebellum_core::format_floor::DurableFormat 
 struct RegistryFile {
     version: u64,
     cards: Vec<RaisedCard>,
+}
+
+fn decode_registry(bytes: &[u8]) -> Result<Vec<RaisedCard>, RegistryReadError> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|error| RegistryReadError::Unreadable(error.to_string()))?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_u64)
+        .filter(|version| *version != 0)
+        .ok_or_else(|| {
+            RegistryReadError::Unreadable("the registry file has no supported version".into())
+        })?;
+    if version > CINGULATE_RAISED_VERSION {
+        return Err(RegistryReadError::Newer(version));
+    }
+    let file: RegistryFile = serde_json::from_value(value)
+        .map_err(|error| RegistryReadError::Unreadable(error.to_string()))?;
+    Ok(file.cards)
+}
+
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub(crate) fn registry_snapshot_readable(bytes: &[u8]) -> bool {
+    decode_registry(bytes)
+        .and_then(|cards| index_cards(cards).map_err(RegistryReadError::Unreadable))
+        .is_ok()
 }
 
 /// The registry in one JSON file, replaced atomically on every save.
@@ -661,25 +710,22 @@ impl FileRegistryStore {
 
 impl RegistryStore for FileRegistryStore {
     fn load(&self) -> Result<Vec<RaisedCard>, String> {
+        self.load_checked().map_err(|error| match error {
+            RegistryReadError::Unreadable(error) => error,
+            RegistryReadError::Newer(version) => format!(
+                "the registry file is version {version}; this build reads up to {CINGULATE_RAISED_VERSION}"
+            ),
+        })
+    }
+
+    fn load_checked(&self) -> Result<Vec<RaisedCard>, RegistryReadError> {
         let bytes = match crate::permission_files::read(&self.path) {
             Ok(bytes) => bytes,
             // Never written: no card has been raised on this machine.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(RegistryReadError::Unreadable(error.to_string())),
         };
-        let value: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        let version = value
-            .get("version")
-            .and_then(Value::as_u64)
-            .ok_or("the registry file has no version")?;
-        if !(1..=CINGULATE_RAISED_VERSION).contains(&version) {
-            return Err(format!(
-                "the registry file is version {version}; this build reads up to {CINGULATE_RAISED_VERSION}"
-            ));
-        }
-        let file: RegistryFile =
-            serde_json::from_value(value).map_err(|error| error.to_string())?;
-        Ok(file.cards)
+        decode_registry(&bytes)
     }
 
     fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
@@ -804,6 +850,10 @@ pub struct DrainReport {
     /// Settlements of cards cerebellum did not raise on this session, which
     /// were not applied.
     pub ignored: Vec<String>,
+    /// Cards that could not be withdrawn, applied or saved in this pass.
+    pub failed: Vec<String>,
+    /// Rows this reader could not interpret.
+    pub unread: usize,
     /// The cursor acknowledged, when the pass got that far.
     pub acked: Option<i64>,
 }
@@ -822,10 +872,9 @@ struct SingleUse {
 pub struct ConsentDesk {
     opener: Arc<dyn CingulateOpener>,
     store: Option<Arc<dyn RegistryStore>>,
-    /// False when the stored registry could not be read at startup. The desk
-    /// then opens no route, raises no card, and never saves, so the file it
-    /// could not read is left exactly as it was for a build that can.
-    readable: bool,
+    /// Until the registry can be loaded, no route opens and no save may
+    /// replace the file. One call at a time may try to read it again.
+    unavailable: Mutex<Option<RegistryUnavailable>>,
     registry: Mutex<HashMap<String, RaisedCard>>,
     single_use: Mutex<SingleUse>,
     reporting: tokio::sync::Mutex<()>,
@@ -839,10 +888,17 @@ pub struct ConsentDesk {
     /// Told of each change to the registry. One of them can be the end of a card.
     changed: tokio::sync::Notify,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    started_at_ms: u64,
     /// The grant store's suspend-inclusive clock, read when each reply from
     /// the consent service arrives. A timed website answer is bounded by that
     /// arrival; without it the answer cannot grant a temporary permission.
     receipt_clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
+    unread_answers: std::sync::atomic::AtomicU64,
+}
+
+struct RegistryUnavailable {
+    error: RegistryReadError,
+    retry_at: tokio::time::Instant,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -864,13 +920,40 @@ fn index_cards(cards: Vec<RaisedCard>) -> Result<HashMap<String, RaisedCard>, St
     Ok(registry)
 }
 
+fn restore_cards(
+    store: &dyn RegistryStore,
+) -> Result<HashMap<String, RaisedCard>, RegistryReadError> {
+    let mut registry = index_cards(store.load_checked()?).map_err(RegistryReadError::Unreadable)?;
+    // Never reuse a claimed approval after a restart. A dispatch with no
+    // final outcome may have run; a claim not yet dispatched did not run.
+    for card in registry.values_mut() {
+        card.discard_unproven_website_recovery();
+        if (card.lifecycle.dispatch_started || card.lifecycle.approval_taken)
+            && card.lifecycle.final_report.is_none()
+        {
+            card.lifecycle.final_report = Some(if card.lifecycle.dispatch_started {
+                ExecutionReport {
+                    execution: Execution::OutcomeUnknown,
+                    reason: None,
+                }
+            } else {
+                ExecutionReport {
+                    execution: Execution::ApprovedNotExecuted,
+                    reason: Some(ExecutionReason::RefusedAtDispatch),
+                }
+            });
+        }
+    }
+    Ok(registry)
+}
+
 impl ConsentDesk {
     /// A desk whose registry lives only in memory.
     pub fn new(opener: Arc<dyn CingulateOpener>) -> Self {
         Self {
             opener,
             store: None,
-            readable: true,
+            unavailable: Mutex::new(None),
             registry: Mutex::new(HashMap::new()),
             single_use: Mutex::new(SingleUse::default()),
             reporting: tokio::sync::Mutex::new(()),
@@ -880,22 +963,29 @@ impl ConsentDesk {
             waiting: Mutex::new(HashMap::new()),
             changed: tokio::sync::Notify::new(),
             clock: Arc::new(crate::wall_clock_ms),
+            started_at_ms: crate::wall_clock_ms(),
             receipt_clock: None,
+            unread_answers: Default::default(),
         }
     }
 
     /// A desk whose registry is loaded from, and saved to, `store`. When the
-    /// stored registry cannot be read, the desk is unusable: every
-    /// [`ConsentDesk::session`] returns `CallError::RegistryUnreadable`.
+    /// stored registry cannot be read, a later call tries to recover it.
     pub fn with_store(opener: Arc<dyn CingulateOpener>, store: Arc<dyn RegistryStore>) -> Self {
-        let (readable, cards) = match store.load().and_then(index_cards) {
-            Ok(cards) => (true, cards),
-            Err(_) => (false, HashMap::new()),
+        let (unavailable, cards) = match restore_cards(store.as_ref()) {
+            Ok(cards) => (None, cards),
+            Err(error) => (
+                Some(RegistryUnavailable {
+                    error,
+                    retry_at: tokio::time::Instant::now() + REGISTRY_RETRY,
+                }),
+                HashMap::new(),
+            ),
         };
-        let desk = Self {
+        Self {
             opener,
             store: Some(store),
-            readable,
+            unavailable: Mutex::new(unavailable),
             registry: Mutex::new(cards),
             single_use: Mutex::new(SingleUse::default()),
             reporting: tokio::sync::Mutex::new(()),
@@ -905,30 +995,52 @@ impl ConsentDesk {
             waiting: Mutex::new(HashMap::new()),
             changed: tokio::sync::Notify::new(),
             clock: Arc::new(crate::wall_clock_ms),
+            started_at_ms: crate::wall_clock_ms(),
             receipt_clock: None,
+            unread_answers: Default::default(),
+        }
+    }
+
+    pub(crate) fn require_registry(&self) -> Result<(), CallError> {
+        let mut state = lock(&self.unavailable);
+        let Some(unavailable) = state.as_mut() else {
+            return Ok(());
         };
-        // Never reuse a claimed approval after a restart. A dispatch with no
-        // final outcome may have run; a claim not yet dispatched did not run.
-        for card in lock(&desk.registry).values_mut() {
-            card.discard_unproven_website_recovery();
-            if (card.lifecycle.dispatch_started || card.lifecycle.approval_taken)
-                && card.lifecycle.final_report.is_none()
-            {
-                card.lifecycle.final_report = Some(ExecutionReport {
-                    execution: if card.lifecycle.dispatch_started {
-                        Execution::OutcomeUnknown
-                    } else {
-                        Execution::ApprovedNotExecuted
-                    },
-                    reason: if card.lifecycle.dispatch_started {
-                        None
-                    } else {
-                        Some(ExecutionReason::RefusedAtDispatch)
-                    },
-                });
+        if tokio::time::Instant::now() >= unavailable.retry_at {
+            let store = self
+                .store
+                .as_ref()
+                .expect("only a stored registry can fail to load");
+            match restore_cards(store.as_ref()) {
+                Ok(cards) => {
+                    *lock(&self.registry) = cards;
+                    *state = None;
+                    return Ok(());
+                }
+                Err(error) => {
+                    unavailable.error = error;
+                    unavailable.retry_at = tokio::time::Instant::now() + REGISTRY_RETRY;
+                }
             }
         }
-        desk
+        Err(unavailable.error.refusal())
+    }
+
+    /// What health says, to operators and to the person.
+    pub(crate) fn registry_health_message(&self) -> Option<(&'static str, Sentence)> {
+        let unreadable = (REGISTRY_UNREADABLE, Sentence::CardsUnreadable);
+        let Ok(state) = self.unavailable.try_lock() else {
+            return Some(unreadable);
+        };
+        state.as_ref().map(|unavailable| match unavailable.error {
+            RegistryReadError::Newer(_) => (REGISTRY_NEWER, Sentence::CardsNewer),
+            RegistryReadError::Unreadable(_) => unreadable,
+        })
+    }
+
+    pub(crate) fn unread_answer_count(&self) -> u64 {
+        self.unread_answers
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Serialize card creation and custody preparation with inbound answer
@@ -952,7 +1064,7 @@ impl ConsentDesk {
     /// routes to Cingulate under it), and that permission exists for calls the
     /// agent is making, not for cerebellum acting on its own.
     ///
-    /// Returns `CallError::RegistryUnreadable` without opening anything when
+    /// Returns without opening anything when
     /// the stored registry could not be read: a card raised now could not be
     /// remembered without saving over that file.
     pub async fn session<'a>(&'a self, live: &'a LiveCall) -> Result<DeskSession<'a>, CallError> {
@@ -975,9 +1087,7 @@ impl ConsentDesk {
         if !live.is_held() {
             return Err(CallError::NotLive);
         }
-        if !self.readable {
-            return Err(CallError::RegistryUnreadable);
-        }
+        self.require_registry()?;
         let route = self.opener.open(live).await?;
         if !live.is_held() {
             return Err(CallError::NotLive);
@@ -1107,6 +1217,7 @@ impl ConsentDesk {
 
     #[cfg(test)]
     pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.started_at_ms = clock();
         self.clock = clock;
         self
     }
@@ -1188,7 +1299,7 @@ impl ConsentDesk {
 
     fn save_with_website(&self, website: &WebsiteState) -> Result<(), String> {
         let mut unsaved = lock(&self.saving);
-        if !self.readable {
+        if lock(&self.unavailable).is_some() {
             // Never save over a registry this build could not read.
             return Err("the stored registry could not be read; it is not overwritten".into());
         }
@@ -2215,7 +2326,10 @@ impl DeskSession<'_> {
                 return;
             }
             if card.lifecycle.settled_at_ms.is_some_and(|settled| {
-                (self.desk.clock)().saturating_sub(settled) >= 24 * 60 * 60 * 1000
+                // Give reports left by an earlier process a full chance to
+                // reach Approvals once this process is running again.
+                (self.desk.clock)().saturating_sub(settled.max(self.desk.started_at_ms))
+                    >= 24 * 60 * 60 * 1000
             }) {
                 if let Some(current) = lock(&self.desk.registry).get_mut(&card.elicitation_id) {
                     current.lifecycle.report_undeliverable = true;
@@ -2390,10 +2504,12 @@ impl DeskSession<'_> {
                     .into_iter()
                     .map(|record| record.received_at(received, features))
                     .collect();
-                if raw["records"]
-                    .as_array()
-                    .is_none_or(|rows| rows.len() != page.records.len())
-                {
+                if page.unread > 0 {
+                    report.unread += page.unread;
+                    self.desk
+                        .unread_answers
+                        .fetch_add(page.unread as u64, std::sync::atomic::Ordering::Relaxed);
+                    can_ack = false;
                     website_walk.discontinuity();
                 }
                 match page.continuation {
@@ -2436,6 +2552,9 @@ impl DeskSession<'_> {
                     can_ack &= card.lifecycle.acked;
                     continue;
                 }
+                if report.failed.contains(&card.elicitation_id) {
+                    continue;
+                }
                 seen.push(card.elicitation_id.clone());
                 if card.kind == CardKind::UserBrowserSite
                     && website_walk.duplicate(&card.elicitation_id)
@@ -2469,7 +2588,7 @@ impl DeskSession<'_> {
                                 }))
                     }) {
                         if stored(&card, &ending).is_err() {
-                            return Ok(report);
+                            report.failed.push(card.elicitation_id.clone());
                         }
                     }
                     continue;
@@ -2519,8 +2638,10 @@ impl DeskSession<'_> {
                 };
                 let (applied, execution) = match result {
                     Ok(result) => result,
-                    // Not acknowledged: the next call reads it again.
-                    Err(ApplyFailed(_)) => return Ok(report),
+                    Err(ApplyFailed(_)) => {
+                        report.failed.push(card.elicitation_id.clone());
+                        continue;
+                    }
                 };
                 // Whoever waits for this answer hears that it allows nothing, whether the
                 // removal was found before the answer was applied or only then.
@@ -2577,7 +2698,8 @@ impl DeskSession<'_> {
                     .mark_applied_with_report(&card.elicitation_id, execution)
                     .is_err()
                 {
-                    return Ok(report);
+                    report.failed.push(card.elicitation_id.clone());
+                    continue;
                 }
                 if (turn_on || execution.is_some()) && record.state == CardState::Answered {
                     self.retry_reports_for(Some(&card.elicitation_id)).await;
@@ -2587,7 +2709,8 @@ impl DeskSession<'_> {
                         .then(|| self.desk.raised(&card.elicitation_id))
                         .flatten();
                     if stored(saved.as_ref().unwrap_or(&card), &ending).is_err() {
-                        return Ok(report);
+                        report.failed.push(card.elicitation_id.clone());
+                        continue;
                     }
                 }
                 if record.state == CardState::Answered && matches!(ending, Ending::Declined { .. })
@@ -2643,7 +2766,10 @@ impl DeskSession<'_> {
                 break cursor;
             }
         };
+        // The cursor covers the entire walk, not just the cards saved here.
+        // Leave it unacknowledged so a failed card comes back on the next call.
         if can_ack
+            && report.failed.is_empty()
             && self
                 .route
                 .call(wire::CONSENT_ACK, wire::ack_params(cursor))

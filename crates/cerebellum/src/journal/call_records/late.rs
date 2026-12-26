@@ -291,31 +291,10 @@ pub(super) fn reconcile(inner: &mut Inner, now_ms: u64) -> Vec<Key> {
     let mut ready = Vec::new();
     let mut keys = Vec::new();
     for (key, entry) in &mut inner.entries {
-        let Some(handoff) = entry.record.handoff.as_mut() else {
-            continue;
-        };
-        if matches!(handoff.phase, Phase::Pending) {
-            let outcome = if handoff.is_consent() {
-                LateOutcome::Consent(ConsentEnding::Withdrawn)
-            } else {
-                LateOutcome::Handoff(HandoffEnding::HandoffInterrupted)
-            };
-            handoff.phase = Phase::Result {
-                outcome,
-                settled_at: now_ms,
-            };
-            entry.record.outcome = Some(outcome.as_str().into());
-            entry.record.state = if handoff.is_consent() {
-                CallState::Asked
-            } else {
-                CallState::Replied
-            };
-            entry.record.refusal_reason = None;
-            entry.record.settled_at_ms = Some(now_ms);
+        if reconcile_record(&mut entry.record, now_ms) {
             ready.push(key.clone());
         }
-        if let Phase::Result { settled_at, .. } | Phase::Expired { settled_at, .. } = handoff.phase
-        {
+        if let Some(settled_at) = result_time(&entry.record) {
             keys.push((settled_at, key.clone()));
         }
     }
@@ -324,6 +303,41 @@ pub(super) fn reconcile(inner: &mut Inner, now_ms: u64) -> Vec<Key> {
         next_seq(inner, &key);
     }
     ready
+}
+
+pub(super) fn result_time(record: &CallRecord) -> Option<u64> {
+    match record.handoff.as_ref()?.phase {
+        Phase::Result { settled_at, .. } | Phase::Expired { settled_at, .. } => Some(settled_at),
+        Phase::Pending | Phase::Acked => None,
+    }
+}
+
+pub(super) fn reconcile_record(record: &mut CallRecord, now_ms: u64) -> bool {
+    let Some(handoff) = record
+        .handoff
+        .as_mut()
+        .filter(|held| matches!(held.phase, Phase::Pending))
+    else {
+        return false;
+    };
+    let outcome = if handoff.is_consent() {
+        LateOutcome::Consent(ConsentEnding::Withdrawn)
+    } else {
+        LateOutcome::Handoff(HandoffEnding::HandoffInterrupted)
+    };
+    handoff.phase = Phase::Result {
+        outcome,
+        settled_at: now_ms,
+    };
+    record.outcome = Some(outcome.as_str().into());
+    record.state = if handoff.is_consent() {
+        CallState::Asked
+    } else {
+        CallState::Replied
+    };
+    record.refusal_reason = None;
+    record.settled_at_ms = Some(now_ms);
+    true
 }
 
 fn wire_entry(record: &CallRecord) -> Option<LateEntry> {

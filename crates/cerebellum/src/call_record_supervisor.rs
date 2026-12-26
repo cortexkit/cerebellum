@@ -320,17 +320,27 @@ pub(crate) fn call_record_unavailable(
     address: (u8, u16, u32, u64),
     error: &journal::call_records::CallRecordError,
 ) -> Frame {
+    let message = if matches!(
+        error,
+        journal::call_records::CallRecordError::AdmissionTimedOut(_)
+    ) {
+        format!(
+            "this call carries a call_key, and no record of it can be kept ({error}), so \
+             it was not run: a resend could not be told apart from a new call. Send it \
+             without a call_key to run it unprotected"
+        )
+    } else {
+        "This call did not run because Browser and Computer Use could not save its record. \
+         Free up disk space, then run `ck module restart cerebellum`."
+            .to_owned()
+    };
     build_error_frame(
         address.0,
         address.1,
         address.2,
         address.3,
         "call_record_unavailable",
-        &format!(
-            "this call carries a call_key, and no record of it can be kept ({error}), so \
-                 it was not run: a resend could not be told apart from a new call. Send it \
-                 without a call_key to run it unprotected"
-        ),
+        &message,
     )
     .expect("the bounded call-record refusal serializes")
 }
@@ -350,12 +360,13 @@ pub(crate) async fn begin_call_record(
     )
     .await
     else {
-        return Begin::Unavailable(CallRecordError::WriteFailed(
+        return Begin::Unavailable(CallRecordError::AdmissionTimedOut(
             "call-record admission timed out while all record workers were busy".into(),
         ));
     };
     let permit = permit.expect("call-record pool stays open");
-    let timeout_error = CallRecordError::WriteFailed("call-record admission timed out".into());
+    let timeout_error =
+        CallRecordError::AdmissionTimedOut("call-record admission timed out".into());
     let refusal = Settlement::admission_timeout(&call_record_unavailable(address, &timeout_error));
     let task = CallRecordTask::new(&planes.call_record_workers);
     let delivery = Arc::new((
@@ -638,7 +649,7 @@ mod call_record_deadline_tests {
     }
 
     #[tokio::test]
-    async fn a_failed_startup_header_refuses_keyed_calls_without_changing_health() {
+    async fn a_failed_startup_header_refuses_keyed_calls_and_degrades_health() {
         struct UnwritableStorage(Arc<AtomicUsize>);
 
         impl CallRecordStorage for UnwritableStorage {
@@ -674,7 +685,7 @@ mod call_record_deadline_tests {
             assert!(body(&refusal)["message"]
                 .as_str()
                 .unwrap()
-                .contains("call records could not be written: test disk is full"));
+                .contains("Free up disk space, then run `ck module restart cerebellum`."));
             assert!(refused_before_dispatch(&refusal));
         }
         assert_eq!(
@@ -700,12 +711,16 @@ mod call_record_deadline_tests {
         let response = frames.try_recv().unwrap();
         assert_eq!(response.header.ty, FrameType::Response);
         let ModuleControlResponse::HealthCheck {
-            status, metrics, ..
+            status,
+            metrics,
+            summary,
+            ..
         } = serde_json::from_slice(&response.body).unwrap()
         else {
             panic!("expected a health reply");
         };
-        assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+        assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+        assert_eq!(summary.as_deref(), Some(Sentence::CallsNotSaved.text()));
         assert_eq!(metrics.unwrap()["detachedCallRecordWorkers"], 0);
     }
 
