@@ -126,7 +126,9 @@ and accept the permission once. Chrome needs it to block unapproved requests
 from popups during a Fonso's action.
 An embedded frame needs its own site's permission for reading or input. Reads
 name an unapproved embedded site in place of its content. Pictures blank those
-frames, including animated content in an unselected tab. If the element
+frames, including animated content in an unselected tab. Under a permission for
+all eligible public sites, a frame whose address is local or unknown is blanked
+as well. If the page itself has such an address, no picture is taken. If the element
 containing an embedded frame can move, the picture blacks out the containing
 frame or the entire capture, even for a panned, zoomed view or a cropped region.
 The screenshot may still be refused if Chrome cannot match the frame or verify

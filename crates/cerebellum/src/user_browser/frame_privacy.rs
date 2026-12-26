@@ -54,6 +54,29 @@ pub(super) fn hidden<'a>(
     document: &'a Document,
     grants: ReadGrants<'_>,
 ) -> BTreeMap<&'a str, Option<String>> {
+    outside(document, |frame| grants.covers_frame(context, frame))
+}
+
+/// The embedded parts to black out in a picture. A permission for all public
+/// sites reaches no part whose address is local or unknown, whatever else covers
+/// that part's site. The text of a page leaves such a part out as well.
+pub(super) fn blacked_out<'a>(
+    context: &Context<'_>,
+    document: &'a Document,
+    grants: ReadGrants<'_>,
+) -> BTreeMap<&'a str, Option<String>> {
+    let only_public = context.restrict_frames(grants.primary);
+    outside(document, |frame| {
+        let peer = context.peer_scope(&frame.origin, frame.network);
+        (!only_public || peer == PeerScope::Eligible)
+            && grants.covers_with_peer(context, &frame.origin, peer)
+    })
+}
+
+fn outside(
+    document: &Document,
+    covered: impl Fn(&FrameDocument) -> bool,
+) -> BTreeMap<&str, Option<String>> {
     let mut hidden = BTreeMap::new();
     // collect_frames visits parents before their descendants. Only the first
     // denied frame in each branch gets a marker; descendants disclose nothing.
@@ -63,7 +86,7 @@ pub(super) fn hidden<'a>(
         };
         if hidden.contains_key(parent.as_str()) {
             hidden.insert(frame.frame_id.as_str(), None);
-        } else if !grants.covers_frame(context, frame) {
+        } else if !covered(frame) {
             let display_origin = if frame.origin == "null" {
                 origin(&frame.url).ok().unwrap_or_default()
             } else {
