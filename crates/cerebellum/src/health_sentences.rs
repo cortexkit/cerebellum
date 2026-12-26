@@ -58,6 +58,7 @@ sentences! {
 
     // What the person allowed and what doesn't count.
     PermissionsUnsafe => "Your saved permissions don't count at the moment, because other accounts on this computer could change their files. To see what to do: `ck doctor`",
+    PermissionsUnreadable => "Your saved permissions can't be read, so your Fonsos ask again for what you had allowed. To see what's wrong: `ck doctor`",
     RemovalNewer => "What you allowed on cards doesn't count here, because this version can't read something that you removed. Update Browser and Computer Use.",
     RemovalNotSaved => "What you allowed on cards doesn't count yet, because something that you removed couldn't be saved. Check that the disk isn't full.",
     RemovalsUnreachable => "What you allowed on cards doesn't count yet, because Browser and Computer Use can't find out what you removed. If this lasts, restart the computer.",
@@ -80,9 +81,12 @@ sentences! {
     SettingsRefused => "The settings of Browser and Computer Use were refused, so it turns down everything that your Fonsos ask for. To see what's wrong with them: `ck config status`",
     SettingsMissing => "Browser and Computer Use didn't get its settings, so it turns down everything that your Fonsos ask for until they arrive. To see why: `ck config status`",
     StillStarting => "Browser and Computer Use is taking long to start, and turns down everything that your Fonsos ask for until then. To see whether it waits for its settings: `ck config status`",
+    MovesUnreadable => "What your Fonsos ask for is turned down, because the record of Fonsos that moved to another computer can't be read. If this lasts, ask for help.",
     CallsNotSaved => "What your Fonsos ask for is turned down, because Browser and Computer Use can't save its records. If this lasts, free up disk space and restart it: `ck module restart cerebellum`",
     CardsNewer => "Your Fonsos can't ask you for anything new, because a newer version saved the list of open approval cards. Update Browser and Computer Use.",
     CardsUnreadable => "Your Fonsos can't ask you for anything new, because the list of open approval cards can't be read. To see what's wrong: `ck doctor`",
+    ChromeNotListened => "Your Fonsos can't reach your Chrome, because the connection for the Alfonso extension couldn't be opened. If this lasts, restart the computer.",
+    PrivateRecordUnreadable => "The record of private content that your Fonsos have read can't be read, so everything counts as private for now. To see what's wrong: `ck doctor`",
     PermissionsCantBeSaved => "Nothing that you allow can be saved, because the ID of this computer can't be read, so your Fonsos ask every time. Restart the computer. If that doesn't help, ask for help.",
     SharedNearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Removing permissions frees no room, so ask for help before it's full.",
 

@@ -15,6 +15,10 @@ mod tests;
 
 const REVISION: Option<&str> = option_env!("CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION");
 
+pub(super) fn build_enabled() -> bool {
+    bridge_enabled(REVISION)
+}
+
 pub(super) fn bind(bridge: UserBrowserBridge) -> io::Result<SocketListener> {
     let trust = PeerTrust::for_build(|| ());
     bind_with(bridge, REVISION, trust, linux::probe_kernel, endpoint)

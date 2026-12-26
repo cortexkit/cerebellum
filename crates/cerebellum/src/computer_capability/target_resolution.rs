@@ -3,6 +3,9 @@ use cerebellum_computer::app_state::source::{InstalledApps, RunningApp, RunningA
 
 type Inventory = (RunningApps, InstalledApps);
 
+pub(crate) const INCOMPLETE_APP_LIST_REMEDY: &str =
+    "The list of running apps could not be read completely. Try again once.";
+
 pub(super) async fn read_inventory(
     source: Arc<dyn AppStateSource>,
     #[cfg(windows)] scheduling_hint: Option<String>,
@@ -101,24 +104,31 @@ where
         let source = self.app_state_source.clone();
         let listed = tokio::task::spawn_blocking(move || {
             let _permit = hold;
-            source.running_apps()
+            source.listed_running_apps()
         })
         .await
         .unwrap_or(Err(AppStateReadError::Unreadable));
         match listed {
-            Ok(apps) => match_target_name(syntax, target, &apps).map(|matched| {
-                crate::tool_display::app(&matched.bundle_identity);
-                // `serve` writes this name on the reply as matched_app, so the
-                // caller learns which application a partial name was taken to
-                // mean. The queueing step that resolves a target before
-                // `serve` runs has no MATCHED_APP slot, so it records nothing.
-                if let Some(name) = matched.partial_name {
-                    let _ = MATCHED_APP.try_with(|slot| {
-                        *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(name);
-                    });
-                }
-                matched.bundle_identity
-            }),
+            Ok(apps) => match_target_name(syntax, target, &apps.apps)
+                .map(|matched| {
+                    crate::tool_display::app(&matched.bundle_identity);
+                    // `serve` writes this name on the reply as matched_app, so the
+                    // caller learns which application a partial name was taken to
+                    // mean. The queueing step that resolves a target before
+                    // `serve` runs has no MATCHED_APP slot, so it records nothing.
+                    if let Some(name) = matched.partial_name {
+                        let _ = MATCHED_APP.try_with(|slot| {
+                            *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(name);
+                        });
+                    }
+                    matched.bundle_identity
+                })
+                .map_err(|mut refusal| {
+                    if !apps.complete && refusal["outcome"] == "no_running_app_named" {
+                        refusal["remedy"] = json!(INCOMPLETE_APP_LIST_REMEDY);
+                    }
+                    refusal
+                }),
             Err(_) => Ok(target.to_string()),
         }
     }

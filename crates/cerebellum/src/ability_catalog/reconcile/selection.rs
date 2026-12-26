@@ -46,6 +46,7 @@ pub(crate) struct SelectedCopy {
 #[derive(Debug)]
 pub(crate) enum SelectionError {
     Changed,
+    Checking,
     Ineligible(&'static str),
 }
 
@@ -53,6 +54,7 @@ impl SelectionError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Changed => "ability_changed",
+            Self::Checking => "unavailable",
             Self::Ineligible(code) => code,
         }
     }
@@ -148,6 +150,9 @@ impl Reconciler {
     }
 
     fn eligible_copy(&self, entry: &InstalledPackage) -> Result<LoadedCopy, SelectionError> {
+        if self.checking_empty.load(super::Acquire) {
+            return Err(SelectionError::Checking);
+        }
         if entry.unlocked {
             return Err(SelectionError::Changed);
         }

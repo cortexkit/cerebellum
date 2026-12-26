@@ -330,6 +330,10 @@ impl ResolutionError {
     pub(crate) fn reply(self) -> Value {
         match self {
             Self::Catalog(error) => refusal(error.code()),
+            Self::Applied(crate::ability_catalog::reconcile::SelectionError::Checking) => json!({
+                "outcome": "unavailable",
+                "remedy": "The list of installed abilities is being checked. Try again in a minute.",
+            }),
             Self::Applied(error) => catalog_refusal(error.code()),
             #[cfg(feature = "test-support")]
             Self::Local(error) => json!({"outcome": error.code(), "detail": {

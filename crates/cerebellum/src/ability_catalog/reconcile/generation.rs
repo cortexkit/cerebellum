@@ -118,6 +118,10 @@ impl GenerationRead {
         self.ready.first()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.active.is_none() && self.ready.is_empty() && self.locked.is_empty()
+    }
+
     pub(super) fn contains_generation(&self, id: &str) -> bool {
         self.active
             .iter()
@@ -128,7 +132,7 @@ impl GenerationRead {
     pub(super) fn mark_unlocked(&self, snapshot: &mut AppliedSnapshot) {
         let locked = self.locked_incarnations();
         for (name, entry) in &mut snapshot.packages {
-            entry.unlocked |= locked.get(name) != Some(&entry.incarnation);
+            entry.unlocked = locked.get(name) != Some(&entry.incarnation);
         }
     }
 

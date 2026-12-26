@@ -357,6 +357,7 @@ impl ReadAccess for Access {
                 continue;
             }
             let Ok(parent) = header.parent.encode() else {
+                read.omitted += 1;
                 continue;
             };
             if !scope.ids().contains(&parent) {

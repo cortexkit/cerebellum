@@ -20,7 +20,7 @@ pub(super) struct Prepared {
     pub(super) planes: Planes,
     pub(super) teardown: ShutdownTeardown,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    pub(super) _user_browser_listener: Option<user_browser_bridge::BridgeListener>,
+    pub(super) _user_browser_listener: Option<user_browser_bridge::ListenerTask>,
 }
 
 type Preparation<T = Prepared> = (ModuleConfig, T, Option<settings::ApplyReport>);

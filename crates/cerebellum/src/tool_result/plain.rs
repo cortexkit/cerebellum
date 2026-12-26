@@ -196,6 +196,11 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
             Some(ask) => format!("Waiting for the person to answer a consent question (ask_id {ask})."),
             None => "Waiting for the person to answer a consent question.".into(),
         },
+        "no_running_app_named"
+            if text(object, "remedy") == Some(crate::computer_capability::INCOMPLETE_APP_LIST_REMEDY) =>
+        {
+            return None;
+        }
         "no_running_app_named" => match target {
             Some(target) => format!("No running app is named {target}."),
             None => "No running app has that name.".into(),
@@ -1166,6 +1171,17 @@ mod tests {
 
     fn fact_lines(reply: Value) -> Vec<String> {
         facts(reply.as_object().unwrap(), None, true, false)
+    }
+
+    #[test]
+    fn an_incomplete_running_list_does_not_claim_the_app_is_absent() {
+        let remedy = "The list of running apps could not be read completely. Try again once.";
+        let lines = fact_lines(json!({
+            "outcome": "no_running_app_named",
+            "target": "Fixture",
+            "remedy": remedy,
+        }));
+        assert_eq!(lines, [remedy]);
     }
 
     #[test]

@@ -1314,12 +1314,12 @@ async fn registry_marker_signals_a_change_and_leaves_the_installs_alone() {
 #[test]
 fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     // Blocking verification, compilation and writes are awaited by the caller. They
-    // aren't independent task loops. Pin those sites and the sleeps for the
-    // delayed startup read, fallback read, watch retry, deferred copy retry and detached commit.
+    // aren't independent task loops. Pin those sites and the sleeps for startup,
+    // fallback, watch retry, empty-catalog confirmation, deferred copy retry and detached commit.
     for (source, spawns, blocking, sleeps, sleeps_until) in [
         (include_str!("../../marker_watch.rs"), 1, 0, 2, 1),
         (include_str!("../../mod.rs"), 0, 0, 0, 0),
-        (include_str!("../mod.rs"), 0, 0, 0, 0),
+        (include_str!("../mod.rs"), 0, 0, 0, 1),
         (include_str!("../commit.rs"), 1, 1, 1, 0),
         (include_str!("../stage.rs"), 0, 1, 0, 1),
         (include_str!("../../prefetch.rs"), 0, 2, 0, 0),

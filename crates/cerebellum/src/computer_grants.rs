@@ -436,7 +436,13 @@ pub(crate) fn durable_grant_store_health_report(
 ) -> (&'static str, Option<(&'static str, Option<Sentence>)>) {
     match DURABLE_STORE_STATE.load(Ordering::Acquire) {
         STORE_STATE_LOADED => ("loaded", None),
-        STORE_STATE_UNREADABLE => ("unreadable", None),
+        STORE_STATE_UNREADABLE => (
+            "unreadable",
+            Some((
+                "Saved permissions could not be read. They won't be used until the file can be read.",
+                Some(Sentence::PermissionsUnreadable),
+            )),
+        ),
         STORE_STATE_RECOVERY_REQUIRED => (
             "unreadable",
             Some((

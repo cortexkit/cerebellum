@@ -566,6 +566,19 @@ pub(super) fn health_report(
             let message = crate::deleted_fonso::BROWSER_LEFT_MESSAGE;
             degrade_health(&mut report, message, Some(Sentence::BrowserLeft));
         }
+        if let Some(message) = planes.agent_data.released_health_message() {
+            degrade_health(&mut report, message, Some(Sentence::MovesUnreadable));
+        }
+        if let Some(message) = planes.private_content.unreadable_store_health_message() {
+            degrade_health(
+                &mut report,
+                message,
+                Some(Sentence::PrivateRecordUnreadable),
+            );
+        }
+        if let Some(message) = planes.user_browser.listener_health_message() {
+            degrade_health(&mut report, message, Some(Sentence::ChromeNotListened));
+        }
     }
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),

@@ -141,7 +141,7 @@ async fn disk_count_and_byte_bounds_preserve_protected_records() {
 }
 
 #[test]
-fn startup_skips_damaged_display_file_and_loads_healthy_neighbor() {
+fn startup_skips_invalid_display_files_and_loads_healthy_neighbor() {
     let scratch = ScratchDir::new("display-damaged-startup");
     let directory = scratch.path().join("display-records");
     let gauges = Gauges::default();
@@ -178,13 +178,52 @@ fn startup_skips_damaged_display_file_and_loads_healthy_neighbor() {
     }
     drop(records);
     let mut loaded = Records::open(directory, &gauges);
-    assert_eq!(gauges.display_damaged.load(Relaxed), 2);
+    assert_eq!(gauges.display_damaged.load(Relaxed), 1);
     assert_eq!(gauges.display_loaded.load(Relaxed), 1);
-    assert_eq!(gauges.display_held.load(Relaxed), 1);
+    assert_eq!(gauges.display_held.load(Relaxed), 2);
     assert!(read(&mut loaded, &damaged, &gauges).is_none());
     assert!(read(&mut loaded, &invalid, &gauges).is_none());
     assert_eq!(
         read(&mut loaded, &healthy, &gauges),
         Some(write("healthy").1)
     );
+}
+
+#[test]
+fn a_newer_display_file_is_kept_until_expiry_and_cannot_be_overwritten() {
+    let scratch = ScratchDir::new("display-newer-startup");
+    let directory = scratch.path().join("display-records");
+    let gauges = Gauges::default();
+    let mut records = Records::open(directory.clone(), &gauges);
+    let (id, stored) = insert(&mut records, "newer", &gauges);
+    assert!(stored);
+    let path = records.path(&id).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.pop(), Some(b'}'));
+    bytes.extend_from_slice(br#", "new_member": 1}"#);
+    fs::write(&path, &bytes).unwrap();
+    let now = 2 * UNREAD_MS;
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(now))
+        .unwrap();
+    let (_, next) = write("another");
+    let size = HEADER_BYTES + next.len();
+    let mut loaded = Records {
+        max_bytes: bytes.len() + size,
+        ..Records::open_at(directory, &gauges, now)
+    };
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(loaded.read(&id, now, &gauges).is_none());
+    let duplicate = loaded
+        .insert(id, write("newer").1, now, &gauges)
+        .unwrap_err();
+    assert_eq!(duplicate.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(insert(&mut loaded, "another", &gauges).1);
+    assert!(!insert(&mut loaded, "third", &gauges).1);
+    loaded.expire(now + UNREAD_MS, &gauges).unwrap();
+    assert!(!path.exists());
 }

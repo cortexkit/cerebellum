@@ -455,7 +455,8 @@ impl<R: RawMail> AppleMail<R> {
             fixed.insert((inbox.clone(), mail.number), facts);
         }
         self.page = fixed;
-        Page::new(query, entries, exhausted, resume)
+        let without_date = self.inboxes.values().map(Kept::without_date).sum();
+        Ok(Page::new(query, entries, exhausted, resume)?.with_undated_mail(without_date))
     }
 
     /// Ends in front of the first mail there was no time for. If that is the very

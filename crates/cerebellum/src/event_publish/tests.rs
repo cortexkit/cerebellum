@@ -500,13 +500,14 @@ async fn bus_health_tracks_failed_connects_across_the_startup_watch_and_publishe
     assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
+    settle().await;
+    assert_eq!(gauges.failed.load(Relaxed), 3, "template retry also failed");
 
     publisher.late_result("reserved:broca", "second", "settlement:2", "declined");
     settle().await;
     assert_eq!(
         gauges.failed.load(Relaxed),
-        3,
+        4,
         "another publisher open failed"
     );
     assert_eq!(
@@ -518,7 +519,7 @@ async fn bus_health_tracks_failed_connects_across_the_startup_watch_and_publishe
     fake.fail_publish.store(true, Relaxed);
     publisher.late_result("reserved:broca", "third", "settlement:3", "declined");
     settle().await;
-    assert_eq!(gauges.failed.load(Relaxed), 4, "only the publish failed");
+    assert_eq!(gauges.failed.load(Relaxed), 5, "only the publish failed");
     assert_eq!(bus_health(&gauges), (HealthStatus::Ok, None));
 }
 
