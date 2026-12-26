@@ -554,6 +554,8 @@ expect_refused 'Mail source edit that a local filter hides' \
   "$commands_key ($commands): the reviewed Mail paths hold files that differ from the commit, and the key is stale while they do: $mail_source" address_build
 rm .git/info/attributes
 git config --unset filter.hide.clean
+# The index still counts the edited file as unchanged, so Git would leave it there.
+rm "$mail_source"
 git restore -- "$mail_source"
 address_build
 
