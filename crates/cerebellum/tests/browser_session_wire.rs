@@ -5012,7 +5012,7 @@ async fn a_page_that_moves_itself_off_the_granted_origin_refuses_the_next_snapsh
         "a refused snapshot still reached the capture: {:?}",
         launcher.effects.lock().unwrap()
     );
-    let notes = read_notes(&planes, "authorization_denied");
+    let notes = read_notes(&planes, "consent_unavailable");
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes
         .iter()
