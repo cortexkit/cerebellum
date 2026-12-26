@@ -585,8 +585,15 @@ async fn resolve_bound_on(
                 .and_then(|pid| u32::try_from(pid).ok())
                 .filter(|pid| *pid > 0)
                 .ok_or(NoSupportedSession)?;
+            // GNOME and Plasma run their display server as a service of the
+            // account's systemd manager, so it belongs to no session. Then it
+            // counts as the account's display session, as this module does.
             if peer.uid() != uid
-                || session_of(system, &logind_owner, pid).await.ok().as_ref() != Some(&selected)
+                || selected_session(system, &logind_owner, uid, pid)
+                    .await
+                    .ok()
+                    .as_ref()
+                    != Some(&selected)
             {
                 return Err(NoSupportedSession);
             }
@@ -1483,6 +1490,26 @@ mod tests {
         assert_eq!(
             found.environment["DISPLAY"], ":3",
             "Xwayland does not select the X11 route"
+        );
+
+        // GNOME and Plasma: the display server is a service of the account, so
+        // logind names no session for it.
+        state.lock().unwrap().peer = None;
+        assert_eq!(
+            resolve(true).await,
+            Err(NoSupportedSession),
+            "a display server without a session doesn't count for another session"
+        );
+        {
+            let mut f = state.lock().unwrap();
+            f.first = f.second.clone();
+            f.second.active = false;
+            f.selected = None;
+        }
+        let found = resolve(true).await.unwrap();
+        assert_eq!(
+            (found.id.as_str(), found.kind),
+            ("first", SessionKind::Wayland)
         );
         accept.abort();
     }
