@@ -369,7 +369,7 @@ mod tests {
 
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     #[test]
-    #[ignore = "requires an interactive Windows runner with a loaded user profile"]
+    #[ignore = "ci: requires an interactive Windows runner with a loaded user profile"]
     fn windows_browser_real_hosted_runner_has_a_usable_launch_session() {
         let environment: Vec<_> = std::env::vars_os().collect();
         let readings = windows::CurrentSessionReadings::read(&environment);

@@ -49,7 +49,7 @@ fn window_releases(trace: &[(&'static str, u32, u32)]) -> Vec<(&'static str, u32
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11"]
 async fn native_x11_takeover_wire_matrix() {
     // This matrix checks which window receives the button events. On hosted
     // runners, AT-SPI checks of the target and sensitive controls can take
@@ -59,19 +59,19 @@ async fn native_x11_takeover_wire_matrix() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(debug_assertions)]
-#[ignore = "requires private Xvfb with XTEST enabled"]
+#[ignore = "ci: x11"]
 async fn native_x11_without_record_does_not_complete_a_release() {
     takeover_wire_matrix(false, None, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11"]
 async fn native_x11_foreign_grab_does_not_complete_a_release() {
     takeover_wire_matrix(true, Some("foreign"), None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11"]
 async fn native_x11_catcher_failure_still_releases_button() {
     takeover_wire_matrix(true, Some("catcher_failure"), None).await;
 }
@@ -448,7 +448,7 @@ async fn takeover_wire_matrix(
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display; measures the Linux down-gesture release gate"]
+#[ignore = "ci: x11"]
 fn native_x11_down_gesture_recovery_measurement() {
     let (display, authority) = private_display();
     let desk = Desk::open(&display);
@@ -486,7 +486,7 @@ fn native_x11_down_gesture_recovery_measurement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a private two-screen Xvfb display"]
+#[ignore = "ci: x11 two-screens"]
 async fn native_x11_two_root_server_refuses_button_down() {
     let (display, authority) = private_display();
     let desk = Desk::open(&display);
@@ -543,7 +543,7 @@ async fn native_x11_two_root_server_refuses_button_down() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display; measures closed-window release delivery"]
+#[ignore = "ci: x11"]
 fn native_x11_closed_window_release_measurement() {
     assert!(
         measure_closed_window_releases(&[1]),
@@ -552,7 +552,7 @@ fn native_x11_closed_window_release_measurement() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display; measures wheel-button teardown separately from M"]
+#[ignore = "ci: x11"]
 fn native_x11_closed_window_wheel_measurement() {
     assert!(
         measure_closed_window_releases(&[4, 5, 6, 7]),
@@ -624,7 +624,7 @@ fn measure_closed_window_releases(codes: &[u8]) -> bool {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display; measures the release after a press child is destroyed"]
+#[ignore = "ci: x11"]
 fn native_x11_destroyed_press_child_release_measurement() {
     let (display, authority) = private_display();
     let seat = measurement_seat(&display, &authority);
@@ -672,7 +672,7 @@ fn native_x11_destroyed_press_child_release_measurement() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display; measures release after unmap and withdrawal"]
+#[ignore = "ci: x11"]
 fn native_x11_unmapped_press_release_containment() {
     let (display, authority) = private_display();
     let seat = measurement_seat(&display, &authority);
@@ -753,7 +753,7 @@ fn native_x11_unmapped_press_release_containment() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display; races a foreign override-redirect map with release"]
+#[ignore = "ci: x11"]
 fn native_x11_release_tooltip_order() {
     let (display, authority) = private_display();
     let seat = measurement_seat(&display, &authority);
@@ -794,7 +794,7 @@ fn native_x11_release_tooltip_order() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display; measures live and orphaned server-grab durations"]
+#[ignore = "measurement: requires a private Xvfb display to measure live and orphaned server-grab durations"]
 fn native_x11_release_grab_timings() {
     let (display, authority) = private_display();
     let seat = measurement_seat(&display, &authority);
@@ -837,7 +837,7 @@ fn native_x11_release_grab_timings() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display; races pointer motion and tests grab unwinding"]
+#[ignore = "ci: x11"]
 fn native_x11_release_contains_pointer_motion_and_unwinds() {
     let (display, authority) = private_display();
     let seat = measurement_seat(&display, &authority);
@@ -878,7 +878,7 @@ fn native_x11_release_contains_pointer_motion_and_unwinds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the hosted GTK 3 fixture, private AT-SPI bus and Xvfb/Openbox"]
+#[ignore = "ci: requires the hosted GTK 3 fixture, private AT-SPI bus and Xvfb/Openbox"]
 async fn native_x11_openbox_gtk_takeover() {
     let required = |key| std::env::var(key).unwrap_or_else(|_| panic!("fixture requires {key}"));
     let display = required("DISPLAY");

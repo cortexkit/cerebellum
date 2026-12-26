@@ -30,7 +30,7 @@ const Y: i32 = 28;
 type ProbeResult<T> = Result<T, String>;
 
 #[test]
-#[ignore = "opt-in: requires an installed Windows OCR recognizer"]
+#[ignore = "manual: opt-in: requires an installed Windows OCR recognizer"]
 fn unpackaged_windows_media_ocr() {
     println!(
         "Windows.Media.Ocr synthetic probe arch={}",

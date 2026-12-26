@@ -812,7 +812,7 @@ fn browser_region_view_matches_its_published_definition() {
 /// today's code. This generator only reprints a new entry's definition: its
 /// pinned schema is the structural form, which a tp1 pin hashes.
 #[test]
-#[ignore = "explicit fixture generator"]
+#[ignore = "generator: explicit fixture generator"]
 fn export_checker_inputs() {
     let root = std::env::var_os("CK_TOOL_VIEW_CHECK_OUTPUT")
         .map(std::path::PathBuf::from)

@@ -193,7 +193,7 @@ fn a_new_grant_in_a_folder_others_can_write_is_not_read_or_changed() {
 }
 
 #[test]
-#[ignore = "manual timing on a normal local folder"]
+#[ignore = "measurement: timing on a normal local folder"]
 fn measure_permission_check_per_lookup() {
     use std::time::Instant;
 

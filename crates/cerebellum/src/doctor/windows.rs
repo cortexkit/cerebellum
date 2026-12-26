@@ -199,7 +199,7 @@ fn writable_install_is_a_warning_with_the_reviewed_summary() {
 /// for the elevated GitHub runner token.
 #[cfg(test)]
 #[test]
-#[ignore = "requires native Chrome copied into a test-owned protected machine root"]
+#[ignore = "ci: requires native Chrome copied into a test-owned protected machine root"]
 fn windows_browser_real_doctor_reports_a_bypassed_protected_install() {
     use cerebellum_windows::writability::InstallFixtureAcl;
     use std::path::PathBuf;

@@ -147,7 +147,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "installs a process-wide Seatbelt profile; run alone with --ignored --exact"]
+    #[ignore = "manual: installs a process-wide Seatbelt profile; run alone with --ignored --exact"]
     fn authorization_status_only_works_under_seatbelt() {
         use cerebellum_macos::ability_store::{ContactsStore, EventStore};
 

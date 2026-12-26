@@ -85,7 +85,7 @@ impl Fixture {
 }
 
 #[test]
-#[ignore = "helper started by the program-name tests"]
+#[ignore = "helper: helper started by the program-name tests"]
 fn waiting_child() {
     let _ = std::io::stdin().read(&mut [0]);
 }

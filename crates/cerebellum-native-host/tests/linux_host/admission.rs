@@ -14,7 +14,7 @@ const STEP_2: &str = "step-2";
 const PARENT_TEST: &str = "admission::spawn_host_from_signed_test_parent";
 
 #[test]
-#[ignore = "fixture entry point; invoked from a signed copy of the test binary"]
+#[ignore = "helper: fixture entry point; invoked from a signed copy of the test binary"]
 fn spawn_host_from_signed_test_parent() {
     let output = Command::new(host_binary())
         .args([EXTENSION_ORIGIN, "--parent-window=1234"])
@@ -25,7 +25,7 @@ fn spawn_host_from_signed_test_parent() {
 }
 
 #[test]
-#[ignore = "requires the open CI gate and no LD_* variables"]
+#[ignore = "manual: requires the open CI gate and no LD_* variables"]
 fn linux_host_stalled_step_1_exits_without_connecting() {
     let fixture = Fixture::new();
     fixture.run(Some(STEP_1), STEP_1, None);
@@ -33,7 +33,7 @@ fn linux_host_stalled_step_1_exits_without_connecting() {
 }
 
 #[test]
-#[ignore = "requires the open CI gate and no LD_* variables"]
+#[ignore = "manual: requires the open CI gate and no LD_* variables"]
 fn linux_host_stalled_step_2_exits_without_a_hello() {
     let fixture = Fixture::new();
     fixture.run(Some(STEP_2), STEP_2, Some(&fixture.endpoint));
@@ -41,7 +41,7 @@ fn linux_host_stalled_step_2_exits_without_a_hello() {
 }
 
 #[test]
-#[ignore = "requires the open CI gate and no LD_* variables"]
+#[ignore = "manual: requires the open CI gate and no LD_* variables"]
 fn linux_host_refuses_insecure_modes_and_relative_overrides_before_connecting() {
     let fixture = Fixture::new();
     let directory = fixture.endpoint.parent().unwrap();

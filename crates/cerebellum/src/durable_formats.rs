@@ -131,7 +131,7 @@ mod tests {
     /// From the repository root, regenerate with:
     /// `cargo test --locked -p cerebellum --lib durable_formats::tests::write_release_formats_pin -- --ignored --exact`
     #[test]
-    #[ignore = "writes the release formats pin; opt in to regenerate it"]
+    #[ignore = "generator: writes the release formats pin; opt in to regenerate it"]
     fn write_release_formats_pin() {
         std::fs::write(release_formats_path(), release_formats_pin())
             .expect("write scripts/release/readable-formats.json");

@@ -24,7 +24,7 @@ const LIMIT: Duration = Duration::from_millis(2500);
 const HOST_NAME: &str = "ckdev-cerebellum-native-host";
 
 #[test]
-#[ignore = "entry point for signed subprocess fixtures"]
+#[ignore = "helper: entry point for signed subprocess fixtures"]
 fn fixture_process() {
     let variable = |name| std::env::var_os(name).expect("missing fixture input");
     if variable("CK_FIXTURE_ROLE") == "parent" {
@@ -70,7 +70,7 @@ fn fixture_process() {
 }
 
 #[tokio::test]
-#[ignore = "starts signed copies of this program, which must not inherit LD_* variables"]
+#[ignore = "manual: starts signed copies of this program, which must not inherit LD_* variables"]
 async fn linux_listener_signed_peers_enforce_image_and_hello_order() {
     let fixture = Fixture::new();
     for image in [&fixture.unsigned, &fixture.parent, &fixture.invalid] {
@@ -257,7 +257,7 @@ fn copy_into(unsigned: &Path, folder: &str) -> PathBuf {
 }
 
 #[tokio::test]
-#[ignore = "starts signed copies of this program, which must not inherit LD_* variables"]
+#[ignore = "manual: starts signed copies of this program, which must not inherit LD_* variables"]
 async fn linux_listener_refuses_exited_peer_while_its_passed_socket_stays_open() {
     let fixture = Fixture::new();
     let _listener = fixture.bind(&fixture.host);
@@ -281,7 +281,7 @@ async fn linux_listener_refuses_exited_peer_while_its_passed_socket_stays_open()
 }
 
 #[tokio::test]
-#[ignore = "starts signed copies of this program, which must not inherit LD_* variables"]
+#[ignore = "manual: starts signed copies of this program, which must not inherit LD_* variables"]
 async fn linux_listener_accepts_only_the_host_file_that_is_installed_now() {
     let fixture = Fixture::new();
     let _listener = fixture.bind(&fixture.host);
@@ -305,7 +305,7 @@ async fn linux_listener_accepts_only_the_host_file_that_is_installed_now() {
 }
 
 #[tokio::test]
-#[ignore = "starts signed copies of this program, which must not inherit LD_* variables"]
+#[ignore = "manual: starts signed copies of this program, which must not inherit LD_* variables"]
 async fn linux_listener_closes_every_connected_host_of_a_compromised_signer() {
     let fixture = Fixture::new();
     let bridge = UserBrowserBridge::new();

@@ -151,7 +151,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires a logged-on shell user with a reachable ApplicationActivationManager COM server"]
+    #[ignore = "attended: requires a logged-on shell user with a reachable ApplicationActivationManager COM server"]
     fn activation_manager_rejects_an_unregistered_application() {
         let _apartment = Apartment::mta().unwrap();
         let manager = Interface::create(

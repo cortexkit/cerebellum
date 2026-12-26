@@ -119,7 +119,7 @@ fn a_start_name_that_now_leads_elsewhere_is_not_the_started_program() {
 }
 
 #[test]
-#[ignore = "requires the disposable GitHub-hosted Windows signer fixtures"]
+#[ignore = "ci: requires the disposable GitHub-hosted Windows signer fixtures"]
 fn native_fixture_chain() {
     let path = std::path::PathBuf::from(std::env::var_os("CK_TEST_SIGNED_PE").unwrap());
     let image = OpenedProcessImage::open_path(&path).unwrap();
@@ -149,7 +149,7 @@ fn native_fixture_chain() {
 }
 
 #[test]
-#[ignore = "requires an installed Google-signed non-Chrome product on the Windows runner"]
+#[ignore = "ci: requires an installed Google-signed non-Chrome product on the Windows runner"]
 fn native_google_signer_does_not_override_product_name() {
     let candidates = std::env::var_os("CK_TEST_GOOGLE_PRODUCTS").unwrap();
     let products = std::env::var("CK_TEST_GOOGLE_PRODUCT_NAMES").unwrap();
@@ -178,7 +178,7 @@ fn native_google_signer_does_not_override_product_name() {
 }
 
 #[test]
-#[ignore = "requires a Windows runner where the catalog service is already inactive"]
+#[ignore = "manual: requires a Windows runner where the catalog service is already inactive"]
 fn native_cmd_refuses_inactive_catalog_service() {
     let cmd_path = read_system_directory()
         .unwrap()
@@ -194,7 +194,7 @@ fn native_cmd_refuses_inactive_catalog_service() {
 }
 
 #[test]
-#[ignore = "requires the real Chrome Stable installation on the GitHub-hosted Windows runner"]
+#[ignore = "ci: requires the real Chrome Stable installation on the GitHub-hosted Windows runner"]
 fn native_system_and_chrome_signers_are_isolated() {
     let cmd_path = read_system_directory()
         .unwrap()

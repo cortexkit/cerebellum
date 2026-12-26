@@ -8,7 +8,7 @@ use super::*;
 mod preferences;
 
 #[tokio::test]
-#[ignore = "requires native Chrome copied into a test-owned protected machine root"]
+#[ignore = "ci: requires native Chrome copied into a test-owned protected machine root"]
 async fn windows_browser_real_machine_install_bypass_is_recorded_and_the_launch_proceeds() {
     assert!(!crate::test_browser::windows_headful_ci());
     let images = TestHome::new();
@@ -40,7 +40,7 @@ async fn windows_browser_real_machine_install_bypass_is_recorded_and_the_launch_
 }
 
 #[tokio::test]
-#[ignore = "requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
+#[ignore = "ci: requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
 async fn windows_browser_real_agent_profile_keeps_password_saving_off() {
     assert!(!crate::test_browser::windows_headful_ci());
     let mut fixture = BrowserFixture::new(
@@ -108,7 +108,7 @@ async fn windows_browser_real_agent_profile_keeps_password_saving_off() {
 }
 
 #[tokio::test]
-#[ignore = "requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
+#[ignore = "ci: requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
 async fn windows_browser_real_profile_with_a_link_inside_is_refused() {
     assert!(!crate::test_browser::windows_headful_ci());
     let outside = TestHome::new();

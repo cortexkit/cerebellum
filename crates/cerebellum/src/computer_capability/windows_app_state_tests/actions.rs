@@ -552,7 +552,7 @@ async fn assert_value(planes: &crate::Planes, grant: &ProcessGrant, id: &str, ex
 }
 
 #[tokio::test]
-#[ignore = "requires the interactive split-token Windows fixture with duplicate buttons and recorded pattern effects"]
+#[ignore = "attended: requires the interactive split-token Windows fixture with duplicate buttons and recorded pattern effects"]
 async fn native_addressed_press_dispatches_each_pattern_and_rejects_removed_duplicate() {
     let (grant, foreground) = native();
     let mut context = inputs();
@@ -589,7 +589,7 @@ async fn native_addressed_press_dispatches_each_pattern_and_rejects_removed_dupl
 }
 
 #[tokio::test]
-#[ignore = "requires the interactive split-token Windows fixture with an ordinary and a protected edit"]
+#[ignore = "attended: requires the interactive split-token Windows fixture with an ordinary and a protected edit"]
 async fn native_addressed_write_uses_value_pattern_and_refuses_password() {
     let (grant, foreground) = native();
     let planes = rig(&inputs(), Arc::new(NativeFixture(grant.clone())), None);
@@ -623,7 +623,7 @@ async fn native_addressed_write_uses_value_pattern_and_refuses_password() {
 }
 
 #[tokio::test]
-#[ignore = "requires the interactive split-token Windows fixture with owned cover, resampled image and nested hit labels"]
+#[ignore = "attended: requires the interactive split-token Windows fixture with owned cover, resampled image and nested hit labels"]
 async fn native_addressed_point_presses_imaged_window_through_cover() {
     let (grant, foreground) = native();
     cerebellum_windows::set_process_per_monitor_v2();
@@ -687,7 +687,7 @@ async fn native_addressed_point_presses_imaged_window_through_cover() {
 }
 
 #[tokio::test]
-#[ignore = "requires the interactive split-token Windows fixture with a control that activates its own window"]
+#[ignore = "attended: requires the interactive split-token Windows fixture with a control that activates its own window"]
 async fn native_addressed_foreground_change_is_reported_without_restore() {
     let (grant, foreground) = native();
     let planes = rig(&inputs(), Arc::new(NativeFixture(grant.clone())), None);
@@ -715,7 +715,7 @@ async fn native_addressed_foreground_change_is_reported_without_restore() {
 }
 
 #[tokio::test]
-#[ignore = "requires the interactive split-token Windows fixture and a supervisor that restarts it on the Restart control"]
+#[ignore = "attended: requires the interactive split-token Windows fixture and a supervisor that restarts it on the Restart control"]
 async fn native_addressed_restarted_fixture_refuses_old_ids() {
     let (grant, _) = native();
     let resolver = Arc::new(RestartingResolver(Mutex::new(grant.clone())));
@@ -807,7 +807,7 @@ async fn windows_foreground_read_is_unavailable_with_all_windows_review_keys() {
 }
 
 #[tokio::test]
-#[ignore = "requires a signed fixture control that activates its own HWND, and a restorable fixture foreground"]
+#[ignore = "attended: requires a signed fixture control that activates its own HWND, and a restorable fixture foreground"]
 async fn windows_background_activation_restores_the_original_with_fronting_review() {
     let (grant, foreground) = native();
     let mut context = inputs();

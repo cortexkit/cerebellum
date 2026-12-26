@@ -96,7 +96,7 @@ fn phone_reader_capture_labels_match_served_views() {
 /// Capture the exact single-pin responses. Both sample labels now refer to
 /// the same publication: the phone reader's primary views are the served views.
 #[test]
-#[ignore = "explicit phone-reader sample generator"]
+#[ignore = "generator: explicit phone-reader sample generator"]
 fn export_phone_reader_provider_views() {
     let output = std::env::var_os("CK_PHONE_READER_VIEW_OUTPUT")
         .map(PathBuf::from)
@@ -314,7 +314,7 @@ async fn capture_call(
 /// Generate four deterministic call captures with only reserved `.test` sites,
 /// example app IDs and explicitly synthetic private-content sentinels.
 #[tokio::test(start_paused = true)]
-#[ignore = "explicit phone-reader sample generator"]
+#[ignore = "generator: explicit phone-reader sample generator"]
 async fn export_phone_reader_provider_calls() {
     let output = std::env::var_os("CK_PHONE_READER_VIEW_OUTPUT")
         .map(PathBuf::from)

@@ -3184,7 +3184,7 @@ mod linux {
         }
 
         #[tokio::test]
-        #[ignore = "requires a private Xvfb display"]
+        #[ignore = "ci: x11"]
         async fn repeat_observation_reopen_leaves_new_x_clients_unblocked() {
             let display = env::var("DISPLAY").unwrap();
             let authority = env::var_os("XAUTHORITY").map(std::path::PathBuf::from);

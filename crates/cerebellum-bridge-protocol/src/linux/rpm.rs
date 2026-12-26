@@ -55,7 +55,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Google Chrome from its .rpm package; run by the real-browser CI job"]
+    #[ignore = "ci: requires Google Chrome from its .rpm package; run by the real-browser CI job"]
     fn native_rpm_names_the_installed_google_chrome() {
         let chrome = Path::new("/opt/google/chrome/chrome");
         let image = File::open(chrome).unwrap();

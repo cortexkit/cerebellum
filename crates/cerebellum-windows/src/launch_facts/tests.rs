@@ -66,7 +66,7 @@ fn package_com_reads_current_user_registrations() {
 }
 
 #[test]
-#[ignore = "requires a signed package registered for the interactive test user"]
+#[ignore = "attended: requires a signed package registered for the interactive test user"]
 fn package_com_reads_the_provisioned_package_record() {
     let expected = std::env::var("CK_WINDOWS_LAUNCH_PACKAGE_FULL_NAME")
         .expect("fixture's installed package full name");

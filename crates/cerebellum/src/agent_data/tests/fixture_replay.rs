@@ -210,7 +210,7 @@ pub(super) fn required_v3_cases() -> BTreeSet<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires writer-generated goldens copied into the reader checkout"]
+#[ignore = "manual: requires writer-generated goldens copied into the reader checkout"]
 async fn replay_v3_fixtures() {
     let directory = fixtures().join("v3");
     let actual = paired_cases(&directory).unwrap();

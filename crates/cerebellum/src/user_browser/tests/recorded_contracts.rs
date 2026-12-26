@@ -284,7 +284,7 @@ async fn todays_service_works_with_the_extension_of_every_recorded_contract() {
 }
 
 #[tokio::test]
-#[ignore = "makes a recording together with extension/tests/contracts/record.mjs"]
+#[ignore = "generator: makes a recording together with extension/tests/contracts/record.mjs"]
 async fn record_todays_contract() {
     let folder = std::path::PathBuf::from(
         std::env::var_os(RECORD_INTO).expect("the folder shared with record.mjs"),

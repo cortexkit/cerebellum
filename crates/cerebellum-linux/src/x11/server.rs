@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires two private Xvfb displays with RECORD enabled"]
+    #[ignore = "ci: x11 two-displays"]
     fn desktop_and_record_open_refuse_a_second_x_server() {
         use super::super::{Connection, Error};
 

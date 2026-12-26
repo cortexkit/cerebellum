@@ -207,7 +207,7 @@ fn parent_death_before_release_kills_the_suspended_target() {
 }
 
 #[test]
-#[ignore = "launched by parent_death_before_release_kills_the_suspended_target"]
+#[ignore = "helper: launched by parent_death_before_release_kills_the_suspended_target"]
 fn owner_process_exits_before_release() {
     let Some(report) = std::env::var_os("CEREBELLUM_LINUX_BARRIER_HELPER_REPORT") else {
         return;

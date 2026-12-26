@@ -272,7 +272,7 @@ impl Drop for BoundedRuntime {
 }
 
 #[test]
-#[ignore = "requires native OCR with an installed language; run explicitly on macOS and Windows"]
+#[ignore = "manual: requires native OCR with an installed language; run explicitly on macOS and Windows"]
 fn native_picture_text_renders_within_the_submission_budget() {
     #[cfg(target_os = "macos")]
     let outlined = save_copy_picture(true);

@@ -990,10 +990,6 @@ async fn plain_basal_route_is_principal_denied_at_bind() {
     assert_eq!(body["code"], "principal_denied", "{body}");
 }
 
-#[test]
-#[ignore = "production manifest always declares flow-scopes/v1; no existing test-only switch"]
-fn daemon_gate_without_flow_declaration() {}
-
 mod startup_readiness {
     use super::*;
 

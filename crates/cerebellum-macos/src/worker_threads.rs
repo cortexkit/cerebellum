@@ -258,7 +258,7 @@ mod process_tests {
 
     /// Not a check: the test below runs only this in a process of its own.
     #[test]
-    #[ignore = "blocks worker threads for another test"]
+    #[ignore = "helper: blocks worker threads for another test"]
     fn block_worker_threads_for_the_test() {
         let Ok(count) = std::env::var(BLOCKED) else {
             return;

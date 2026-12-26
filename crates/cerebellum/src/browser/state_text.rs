@@ -2432,7 +2432,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual debug-render timing on a wide container"]
+    #[ignore = "measurement: debug-render timing on a wide container"]
     fn wide_container_text_filter_timing() {
         use sha2::Digest;
 

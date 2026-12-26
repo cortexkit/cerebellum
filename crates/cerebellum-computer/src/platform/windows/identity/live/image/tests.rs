@@ -151,7 +151,7 @@ impl Drop for Running {
 }
 
 #[test]
-#[ignore = "the program that the running-program tests start"]
+#[ignore = "helper: the program that the running-program tests start"]
 fn waits_until_its_input_ends() {
     println!("RUNNING_PROGRAM_READY");
     std::io::stdout().flush().unwrap();
@@ -265,7 +265,7 @@ fn windows_a_write_of_the_same_length_with_its_times_set_back_is_read_again() {
 }
 
 #[test]
-#[ignore = "needs a signed-in desktop"]
+#[ignore = "attended: needs a signed-in desktop"]
 fn windows_a_second_identity_of_a_running_program_does_not_read_its_file_again() {
     let folder = Folder::new("second-identity");
     let running = Running::start(&folder.program("fixture.exe"));
@@ -282,7 +282,7 @@ fn windows_a_second_identity_of_a_running_program_does_not_read_its_file_again()
 }
 
 #[test]
-#[ignore = "needs a signed-in desktop"]
+#[ignore = "attended: needs a signed-in desktop"]
 fn windows_an_inventory_proves_the_logon_once_and_a_second_one_reads_no_proven_program() {
     let inventory = || {
         let (reads, proofs) = (FILE_READS.get(), console_logon::tests::LOGON_PROOFS.get());

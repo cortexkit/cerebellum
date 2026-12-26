@@ -313,19 +313,19 @@ fn check_barred_vector(headful: bool) {
 }
 
 #[test]
-#[ignore = "requires installed native Chrome; creates a suspended process without resuming it"]
+#[ignore = "ci: requires installed native Chrome; creates a suspended process without resuming it"]
 fn windows_browser_real_barred_vector_is_quarantined_and_journalled_byte_for_byte() {
     check_barred_vector(false);
 }
 
 #[test]
-#[ignore = "requires the CI headful gate and native Chrome; never resumes the child"]
+#[ignore = "ci: requires the CI headful gate and native Chrome; never resumes the child"]
 fn windows_browser_headful_barred_launch_preserves_the_production_vector() {
     check_barred_vector(true);
 }
 
 #[test]
-#[ignore = "requires installed native Chrome; creates a suspended process without resuming it"]
+#[ignore = "ci: requires installed native Chrome; creates a suspended process without resuming it"]
 fn windows_browser_real_barred_image_mismatch_refuses_before_attestation() {
     let root = TestHome::new();
     let (mut prepared, _held, _profile) = prepare_real(&root);
@@ -357,7 +357,7 @@ fn windows_browser_real_barred_image_mismatch_refuses_before_attestation() {
 }
 
 #[test]
-#[ignore = "requires installed native Chrome; creates a suspended process without resuming it"]
+#[ignore = "ci: requires installed native Chrome; creates a suspended process without resuming it"]
 fn windows_browser_real_barred_image_through_a_hard_link_refuses_before_attestation() {
     // A test-owned copy of signed Chrome's whole Application folder, and a
     // hard link to its chrome.exe beside it: the same file id under a

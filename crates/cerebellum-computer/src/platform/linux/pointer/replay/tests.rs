@@ -226,7 +226,7 @@ impl Rig {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_release_waits_for_the_grab_owner_replay() {
     let rig = rig();
     let owner = SyncGrabOwner::open(
@@ -253,7 +253,7 @@ fn native_x11_release_waits_for_the_grab_owner_replay() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_replay_wait_ends_at_the_bound_and_releases_once() {
     let rig = rig();
     // The owner keeps its grab past the wait and the late drain, then lets
@@ -288,7 +288,7 @@ fn native_x11_replay_wait_ends_at_the_bound_and_releases_once() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_cancel_during_replay_wait_releases_once() {
     let rig = rig();
     let owner = SyncGrabOwner::open(
@@ -325,7 +325,7 @@ fn native_x11_cancel_during_replay_wait_releases_once() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_sync_grab_release_keeps_the_replay_wait_going() {
     let rig = rig();
     let owner = SyncGrabOwner::open(
@@ -355,7 +355,7 @@ fn native_x11_sync_grab_release_keeps_the_replay_wait_going() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_late_release_echo_keeps_the_seat() {
     let rig = rig();
     // The owner replays after the release is posted, within the late drain.
@@ -381,7 +381,7 @@ fn native_x11_late_release_echo_keeps_the_seat() {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_late_release_with_button_still_down_retires_the_seat() {
     let rig = rig();
     let owner = SyncGrabOwner::open(
@@ -481,19 +481,19 @@ fn late_release_with(interference: Interference) {
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_late_release_after_queued_xtest_motion_retires_the_seat() {
     late_release_with(Interference::QueuedXtestMotion);
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display with XI2"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_late_release_after_foreign_device_input_retires_the_seat() {
     late_release_with(Interference::ForeignDevice);
 }
 
 #[test]
-#[ignore = "requires a private Xvfb display with XI2"]
+#[ignore = "ci: x11 noreset"]
 fn native_x11_late_release_after_device_change_retires_the_seat() {
     late_release_with(Interference::DeviceChange);
 }
@@ -507,7 +507,7 @@ fn native_x11_late_release_after_device_change_retires_the_seat() {
 /// spacing: that stands in for a window manager whose replay lands just
 /// before the spacing ends.
 #[test]
-#[ignore = "requires a harness-driven X11 display with a real window manager"]
+#[ignore = "ci: x11 window-manager"]
 fn native_x11_first_drain_release_measurement() {
     use std::io::{BufRead as _, Write as _};
 

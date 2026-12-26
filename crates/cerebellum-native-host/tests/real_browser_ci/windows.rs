@@ -24,7 +24,7 @@ fn env_path(name: &str) -> PathBuf {
 }
 
 #[test]
-#[ignore = "subprocess entry point"]
+#[ignore = "helper: subprocess entry point"]
 fn fixture_entry() {
     let root = env_path("CK_IMAGE_TEST_ROOT");
     match std::env::var("CK_IMAGE_TEST_ENTRY").unwrap().as_str() {
@@ -324,7 +324,7 @@ fn directory_diagnostic(path: &Path) -> String {
 }
 
 #[test]
-#[ignore = "diagnostic only; run by the Windows Chrome startup diagnostics step"]
+#[ignore = "ci: diagnostic only; run by the Windows Chrome startup diagnostics step"]
 fn chrome_startup_diagnostics() {
     const ATTEMPTS: usize = 20;
     let mut ready_times = Vec::with_capacity(ATTEMPTS);
@@ -400,7 +400,7 @@ impl Drop for Suspended {
 }
 
 #[test]
-#[ignore = "records image-name behavior on a disposable GitHub runner"]
+#[ignore = "ci: records image-name behavior on a disposable GitHub runner"]
 fn image_name_after_renaming_a_suspended_fixture() {
     let scratch = Scratch::new();
     let original = scratch.join("before.exe");
@@ -542,7 +542,7 @@ fn wrong_path(sample: ParentSample) {
 }
 
 #[test]
-#[ignore = "requires installed Chrome Stable; run by the real-browser CI job"]
+#[ignore = "ci: requires installed Chrome Stable; run by the real-browser CI job"]
 fn cmd_launch_preserves_quoted_probe_path_and_redirection() {
     let scratch = Scratch::new();
     let chrome = start_chrome(&scratch);
@@ -564,7 +564,7 @@ fn cmd_launch_preserves_quoted_probe_path_and_redirection() {
 }
 
 #[test]
-#[ignore = "requires installed Chrome Stable; run by the real-browser CI job"]
+#[ignore = "ci: requires installed Chrome Stable; run by the real-browser CI job"]
 fn chrome_direct_launch_without_system_cmd_is_refused() {
     let scratch = Scratch::new();
     let chrome = start_chrome(&scratch);
@@ -574,7 +574,7 @@ fn chrome_direct_launch_without_system_cmd_is_refused() {
 }
 
 #[test]
-#[ignore = "requires installed Chrome Stable; run by the real-browser CI job"]
+#[ignore = "ci: requires installed Chrome Stable; run by the real-browser CI job"]
 fn chrome_cmd_without_chrome_native_messaging_stdio_is_refused() {
     let scratch = Scratch::new();
     let chrome = start_chrome(&scratch);
@@ -630,7 +630,7 @@ fn copy_chrome_application(source: &Path, target: &Path) -> std::io::Result<()> 
 }
 
 #[test]
-#[ignore = "requires Chrome Stable files; run by the real-browser CI job"]
+#[ignore = "ci: requires Chrome Stable files; run by the real-browser CI job"]
 fn signed_chrome_copies_fail_the_machine_path_predicate() {
     let scratch = Scratch::new();
     let native = env_path("CK_IMAGE_TEST_WINDOWS_CHROME");

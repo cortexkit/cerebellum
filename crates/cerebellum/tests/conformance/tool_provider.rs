@@ -661,7 +661,7 @@ async fn served_catalog(route: &Route) -> cortexkit_role_tool_provider::catalog:
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-#[ignore = "explicit served-catalog export; requires the release build attestations"]
+#[ignore = "generator: explicit served-catalog export; requires the release build attestations"]
 async fn export_served_flat_tools() {
     let root = live_daemon_directory(0);
     let planes = BROWSER.spawn(&root).await.unwrap();

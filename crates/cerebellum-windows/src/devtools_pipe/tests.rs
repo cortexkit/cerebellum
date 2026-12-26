@@ -38,7 +38,7 @@ fn windows_devtools_pipe_rejects_a_second_client() {
 const PEER_NAME_ENV: &str = "CK_TEST_DEVTOOLS_PEER_NAME";
 
 #[test]
-#[ignore = "subprocess entry point for the foreign DevTools pipe client test"]
+#[ignore = "helper: subprocess entry point for the foreign DevTools pipe client test"]
 fn foreign_client_fixture() {
     let name: Vec<_> = std::env::var_os(PEER_NAME_ENV)
         .unwrap()

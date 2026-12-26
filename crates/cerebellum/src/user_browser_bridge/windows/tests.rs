@@ -383,7 +383,7 @@ async fn oversized_hello_is_refused_from_the_prefix_without_waiting_for_a_body()
 }
 
 #[tokio::test]
-#[ignore = "requires authenticated loopback SMB access to named pipes"]
+#[ignore = "manual: requires authenticated loopback SMB access to named pipes"]
 async fn remote_client_refused_with_reachable_control() {
     let endpoint = fixture_endpoint();
     let control = fixture_endpoint();

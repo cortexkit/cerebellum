@@ -1947,7 +1947,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display"]
+    #[ignore = "ci: x11"]
     fn observation_deadline_preserves_coverage_for_the_next_sample() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").map(std::path::PathBuf::from);
@@ -1971,7 +1971,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a private Xvfb display"]
+    #[ignore = "ci: x11"]
     fn deadline_stall_still_pairs_a_posted_key() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY").map(std::path::PathBuf::from);

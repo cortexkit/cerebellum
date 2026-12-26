@@ -20,7 +20,7 @@ use std::{fs, time::Duration};
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the real-browser job's signed listener and installed extension"]
+#[ignore = "ci: requires the real-browser job's signed listener and installed extension"]
 async fn signed_listener_round_trips_with_real_extension() {
     use cerebellum::user_browser_bridge::{BridgeListener, Route, Terminal, UserBrowserBridge};
 

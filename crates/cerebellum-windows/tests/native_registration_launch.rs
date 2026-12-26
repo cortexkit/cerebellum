@@ -409,7 +409,7 @@ async fn fragmented_reply(pipe: &mut (impl AsyncRead + AsyncWrite + Unpin), repl
 }
 
 #[test]
-#[ignore = "re-executed by the registration supervisor with its own authenticated pipe"]
+#[ignore = "helper: re-executed by the registration supervisor with its own authenticated pipe"]
 fn registration_client() {
     let dir = PathBuf::from(std::env::var_os(DIR_ENV).unwrap());
     let name = std::env::var(CASE_ENV).unwrap();

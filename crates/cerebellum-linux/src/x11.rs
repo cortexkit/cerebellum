@@ -2756,7 +2756,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb"]
+    #[ignore = "ci: x11"]
     fn xvfb_expired_watch_check_does_not_leave_a_subscription_on_a_live_wire() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
@@ -2888,7 +2888,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires isolated Xvfb with -extension RECORD"]
+    #[ignore = "ci: x11 no-record"]
     fn xvfb_without_record_extension_cannot_open_recorder() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
@@ -2909,7 +2909,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated Xvfb server"]
+    #[ignore = "ci: x11"]
     fn xvfb_passive_key_probe_clears_activated_core_and_xi_grabs() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
@@ -2982,7 +2982,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated Xvfb server"]
+    #[ignore = "ci: x11"]
     fn xvfb_relative_marker_is_observed_without_moving_pointer() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");
@@ -3020,7 +3020,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a fresh isolated Xvfb server"]
+    #[ignore = "ci: x11"]
     fn xvfb_keyboard_notify_reports_xkb_set_map_after_only_xtest_fake_input() {
         let display = std::env::var("DISPLAY").unwrap();
         let authority = std::env::var_os("XAUTHORITY");

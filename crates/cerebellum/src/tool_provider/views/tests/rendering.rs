@@ -612,7 +612,7 @@ fn other_outcomes_keep_the_full_card() {
 /// Write one checker document for each exact pin, including the historical
 /// schemas. The document name is only an index; use its `pin` to tag samples.
 #[test]
-#[ignore = "explicit fixture generator"]
+#[ignore = "generator: explicit fixture generator"]
 fn export_published_checker_inputs() {
     let output = std::env::var_os("CK_TOOL_VIEW_CHECK_OUTPUT").expect("set the output directory");
     let output = std::path::Path::new(&output);

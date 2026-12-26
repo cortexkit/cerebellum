@@ -28,6 +28,7 @@ mod computer_synthetic;
 mod computer_takeover;
 mod crash_report_health;
 mod disclaimed_binary_paths;
+mod ignored_tests;
 mod image_resolve_v2;
 mod insulated_health;
 #[cfg(target_os = "macos")]

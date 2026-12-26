@@ -132,7 +132,7 @@ fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 #[test]
-#[ignore = "records a fixture reservation in a child of the Windows doctor test"]
+#[ignore = "helper: records a fixture reservation in a child of the Windows doctor test"]
 fn windows_doctor_producer() {
     let home = PathBuf::from(std::env::var_os(PRODUCER_ROOT).expect("parent fixture root"));
     let data = home.join("data");

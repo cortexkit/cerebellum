@@ -1150,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "invoked only as a scratch socket client subprocess"]
+    #[ignore = "helper: invoked only as a scratch socket client subprocess"]
     fn socket_client_fixture() {
         let mut stream =
             UnixStream::connect(std::env::var_os("CK_PEER_TEST_SOCKET").unwrap()).unwrap();

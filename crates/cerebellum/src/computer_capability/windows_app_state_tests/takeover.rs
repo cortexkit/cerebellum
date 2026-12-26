@@ -228,7 +228,7 @@ async fn served_windows_scroll_is_non_fronting_and_requires_cursor_bracket_and_t
 /// non-sensitive, non-child-HWND area. The fixture provides the point within
 /// its captured image; no test moves the cursor through an unrelated window.
 #[tokio::test]
-#[ignore = "requires the signed Windows takeover fixture and a reviewed live mouse probe"]
+#[ignore = "attended: requires the signed Windows takeover fixture and a reviewed live mouse probe"]
 async fn native_served_move_and_scroll_on_owned_signed_fixture() {
     assert_eq!(
         WindowsElevation::read_current_process(),

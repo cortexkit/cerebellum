@@ -205,25 +205,25 @@ async fn owned_launch(target: &str, handoff: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires a stopped signed Win32 fixture with a per-user Start-menu shortcut and a runner in a job"]
+#[ignore = "attended: requires a stopped signed Win32 fixture with a per-user Start-menu shortcut and a runner in a job"]
 async fn native_win32_launch_binds_a_process_and_scoped_read() {
     owned_launch(&required("CK_WINDOWS_LAUNCH_WIN32"), false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires a stopped signed package with an ApplicationFrameHost-hosted fixture app"]
+#[ignore = "attended: requires a stopped signed package with an ApplicationFrameHost-hosted fixture app"]
 async fn native_package_launch_binds_the_hosted_owner_and_scoped_read() {
     owned_launch(&required("CK_WINDOWS_LAUNCH_PACKAGE"), false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires a runner in a job and a stopped signed launcher that exits after creating a same-principal child with a different image path"]
+#[ignore = "attended: requires a runner in a job and a stopped signed launcher that exits after creating a same-principal child with a different image path"]
 async fn native_same_principal_handoff_returns_the_window_owners_pid() {
     owned_launch(&required("CK_WINDOWS_LAUNCH_HANDOFF"), true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires a runner in a job and a stopped signed launcher stub that starts a same-publisher child with a different OriginalFilename"]
+#[ignore = "attended: requires a runner in a job and a stopped signed launcher stub that starts a same-publisher child with a different OriginalFilename"]
 async fn native_different_principal_child_remains_ungranted() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_WRONG_CHILD_STUB");
@@ -241,7 +241,7 @@ async fn native_different_principal_child_remains_ungranted() {
 }
 
 #[tokio::test]
-#[ignore = "requires a runner in a job and a stopped signed shortcut fixture whose manifest requests elevation; UAC enabled"]
+#[ignore = "attended: requires a runner in a job and a stopped signed shortcut fixture whose manifest requests elevation; UAC enabled"]
 async fn native_elevation_required_creates_no_process() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_ELEVATED");
@@ -260,7 +260,7 @@ async fn native_elevation_required_creates_no_process() {
 }
 
 #[tokio::test]
-#[ignore = "requires a stopped installed signed fixture in the interactive session"]
+#[ignore = "attended: requires a stopped installed signed fixture in the interactive session"]
 async fn native_installed_list_is_partial_until_review_and_cache_are_ready() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_INVENTORY");
@@ -285,7 +285,7 @@ async fn native_installed_list_is_partial_until_review_and_cache_are_ready() {
 }
 
 #[tokio::test]
-#[ignore = "requires a signed package with two apps, one operator-named by its manifest executable"]
+#[ignore = "attended: requires a signed package with two apps, one operator-named by its manifest executable"]
 async fn native_package_inventory_excludes_just_the_operator_application() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_PACKAGE_ALLOWED");
@@ -298,7 +298,7 @@ async fn native_package_inventory_excludes_just_the_operator_application() {
 }
 
 #[tokio::test]
-#[ignore = "requires per-user launch fixtures with a nonempty shortcut argument list and a neutral shortcut to an operator-named executable"]
+#[ignore = "attended: requires per-user launch fixtures with a nonempty shortcut argument list and a neutral shortcut to an operator-named executable"]
 async fn native_inventory_omits_shortcut_arguments_and_neutral_operator_title() {
     desktop();
     let sentinel = required("CK_WINDOWS_LAUNCH_INVENTORY");
@@ -327,7 +327,7 @@ async fn native_inventory_omits_shortcut_arguments_and_neutral_operator_title() 
 }
 
 #[tokio::test]
-#[ignore = "requires an unsigned Win32 fixture installed via a per-user shortcut"]
+#[ignore = "attended: requires an unsigned Win32 fixture installed via a per-user shortcut"]
 async fn native_unsigned_inventory_entry_cannot_be_launched() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_UNSIGNED");
@@ -358,7 +358,7 @@ impl Drop for OwnedChild {
 }
 
 #[tokio::test]
-#[ignore = "requires a runner in a job, a signed windowless launch fixture, and a separate signed GUI fixture executable"]
+#[ignore = "attended: requires a runner in a job, a signed windowless launch fixture, and a separate signed GUI fixture executable"]
 async fn native_unrelated_window_during_wait_does_not_receive_the_grant() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_WINDOWLESS");
@@ -395,7 +395,7 @@ async fn native_unrelated_window_during_wait_does_not_receive_the_grant() {
 }
 
 #[tokio::test]
-#[ignore = "requires a stopped signed fixture, a test-owned Start-menu shortcut, and a startup marker written only if the fixture executes"]
+#[ignore = "attended: requires a stopped signed fixture, a test-owned Start-menu shortcut, and a startup marker written only if the fixture executes"]
 async fn native_changed_shortcut_after_consent_prompt_starts_no_fixture() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_CHANGED");
@@ -425,7 +425,7 @@ async fn native_changed_shortcut_after_consent_prompt_starts_no_fixture() {
 }
 
 #[tokio::test]
-#[ignore = "requires a running signed fixture with its Start-menu shortcut on the interactive Windows runner"]
+#[ignore = "attended: requires a running signed fixture with its Start-menu shortcut on the interactive Windows runner"]
 async fn windows_foreground_open_is_unavailable_with_all_windows_review_keys() {
     let before = desktop();
     let target = required("CK_WINDOWS_FRONTING_OPEN_RUNNING");

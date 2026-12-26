@@ -108,7 +108,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-#[ignore = "requires a split-token medium-integrity Windows console, Default input desktop and WGC"]
+#[ignore = "attended: requires a split-token medium-integrity Windows console, Default input desktop and WGC"]
 fn wgc_captures_and_encodes_fresh_frames_then_tears_down() {
     crate::test_desktop::with_window_fixture(exercise_wgc_capture);
 }

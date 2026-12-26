@@ -141,7 +141,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "installs a process-wide Seatbelt profile; run alone with --ignored --exact"]
+    #[ignore = "manual: installs a process-wide Seatbelt profile; run alone with --ignored --exact"]
     fn synthetic_files_are_readable_under_seatbelt() {
         use cerebellum_macos::ability_store::StoreDirectory;
         use std::{fs, io::Read, os::unix::fs::DirBuilderExt, path::Path};
