@@ -964,7 +964,8 @@ pub(super) fn activity_role(facts: &ElementFacts) -> &'static str {
         .unwrap_or("AXUnknown")
 }
 
-/// A worker carries the gate, witness and selected grants from its serving task.
+/// A blocking worker must be able to check for a stop or a withdrawn grant
+/// and mark the call as unsafe to replay, without the serving task's context.
 #[derive(Clone)]
 pub(crate) struct ElementEffects {
     work: CallWork,
@@ -1127,7 +1128,7 @@ fn send_press(
 }
 
 /// Activate one element, preferring a press to opening its menu.
-/// The caller adds the observed diff to a completed reply.
+/// The caller adds any observed changes in the app to a completed reply.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn press_blocking(
     source: &dyn AppStateSource,
@@ -1383,6 +1384,7 @@ pub(super) fn select_range(
 /// Native fields may update asynchronously, so confirmation polls their value.
 /// Web editors must never receive AXValue or AXSelectedText writes: those can
 /// bypass the editor's state and leave the visible text impossible to edit.
+#[cfg_attr(all(test, target_os = "linux"), allow(clippy::too_many_arguments))]
 pub(super) fn write_blocking(
     source: &dyn AppStateSource,
     effects: &ElementEffects,

@@ -4492,7 +4492,7 @@ async fn a_late_landing_over_an_app_that_ignores_the_first_route_is_put_back() {
     );
     assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
     assert_eq!(record.restore, RestoreStatus::Restored, "{record:?}");
-    assert_eq!(record.person_input, false);
+    assert!(!record.person_input);
     assert!(rig.screen.log().iter().any(|event| event == "fallback:100"));
     assert!(!rig.screen.log().iter().any(|event| event == "post"));
 }

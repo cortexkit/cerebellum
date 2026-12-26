@@ -926,13 +926,7 @@ async fn a_scroll_allowed_once_posts_nothing_after_its_fonso_was_deleted() {
             crate::grant_enforcement::scope(cancel, call),
         );
         let deletion = async {
-            tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-                while reserved_actions(&rig) == 0 {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("the call was allowed and is waiting");
+            rig.lock.wait_until_contended().await;
             if deleted {
                 let grants = rig.management.computer_grants().agent_grants();
                 grants.end_for_test(support::GRANTEE);
@@ -945,16 +939,14 @@ async fn a_scroll_allowed_once_posts_nothing_after_its_fonso_was_deleted() {
         assert_eq!(reply["outcome"] == "completed", !deleted, "{reply}");
         let posted = rig.screen.log().iter().any(|post| post == "move");
         assert_eq!(posted, !deleted, "{:?}", rig.screen.log());
+        if deleted {
+            assert!(
+                rig.screen.log().is_empty(),
+                "the stopped call must not front either"
+            );
+        }
         assert!(!rig.lock.held());
     }
-}
-
-fn reserved_actions(rig: &Rig) -> usize {
-    rig.plane
-        .audit
-        .request(|audit| Ok(audit.journal().active_pre_dispatch_count()))
-        .wait(None)
-        .unwrap()
 }
 
 #[tokio::test]

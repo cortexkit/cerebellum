@@ -1176,7 +1176,8 @@ impl CellHooks {
         ))
     }
 
-    /// Read the bracket's current result without releasing an unregistered lock.
+    /// Read the bracket's current result. The fronting lock stays held even
+    /// if the bracket has not transferred it to a restore obligation yet.
     #[cfg(any(test, windows, target_os = "macos"))]
     pub(crate) fn peek(&self) -> HookedEnd {
         let state = self.state();

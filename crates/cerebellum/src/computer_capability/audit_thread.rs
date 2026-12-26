@@ -1,9 +1,9 @@
 //! Journal-only work that must not keep the runtime alive during shutdown.
 
-#[cfg(test)]
+#[cfg(all(test, ability_package_host_reviewed))]
 use super::{Arc, JournalStorage, Redactor, SeverityTaxonomy};
 use cerebellum_computer::audit::{AuditReply, ComputerAuditError};
-#[cfg(test)]
+#[cfg(all(test, ability_package_host_reviewed))]
 use cerebellum_computer::audit::{AuditToken, SharedAudit};
 
 pub(super) async fn wait<X>(
@@ -19,7 +19,7 @@ pub(super) async fn wait<X>(
     Ok(value)
 }
 
-#[cfg(test)]
+#[cfg(all(test, ability_package_host_reviewed))]
 pub(super) fn token<R, T, S>(
     audit: SharedAudit<R, T, S>,
     gate: Arc<dyn cerebellum_computer::dispatch::MutationGate>,

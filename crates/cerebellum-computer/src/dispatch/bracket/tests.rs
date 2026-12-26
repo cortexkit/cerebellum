@@ -96,6 +96,7 @@ struct FakeDesk {
     /// What happens between two fronts of one call, and whether the host then
     /// allows the second one.
     between_fronts: Option<Between>,
+    after_restore: Option<Box<dyn FnOnce()>>,
     /// Events the bracket's own tap has not handed over yet.
     tap_events: Vec<SourcedInputEvent>,
     /// The hardware table and the tap's state, on a host whose marker counts
@@ -155,6 +156,7 @@ impl FakeDesk {
             input_at: None,
             listing: None,
             between_fronts: None,
+            after_restore: None,
             tap_events: Vec::new(),
             evidence: None,
             focus: None,
@@ -191,6 +193,11 @@ impl FakeDesk {
         if self.frontmost == Some(TARGET) && pid != TARGET {
             let since = self.fronted_since.take().unwrap();
             self.fronted_intervals.push(self.now - since);
+            if pid == PREVIOUS {
+                if let Some(after_restore) = self.after_restore.take() {
+                    after_restore();
+                }
+            }
         }
         if pid == TARGET && self.frontmost != Some(TARGET) {
             self.fronted_since = Some(self.now);
