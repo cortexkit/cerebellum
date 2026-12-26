@@ -529,7 +529,8 @@ async fn another_program_under_the_same_name_gets_nothing_from_the_answer() {
 async fn a_store_that_says_not_yet_leaves_the_answer_for_later() {
     for website in [false, true] {
         let computer = Computer::new(true);
-        let planes = computer.start_with(NotYet::grants(&computer));
+        let planes = computer.start();
+        NotYet::guard(&planes);
         let option = if website {
             ask_website(&planes).await;
             WEBSITE_ALWAYS

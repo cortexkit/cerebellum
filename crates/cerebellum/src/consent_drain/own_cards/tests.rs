@@ -508,53 +508,37 @@ async fn a_removal_that_comes_after_an_older_yes_was_read_wins() {
     assert!(!computer.saved_grants().contains(EDITOR));
 }
 
-/// A store that refuses its first write, because removals came in the meantime.
+/// Removals come in just after the reader has admitted the first yes, and before the
+/// permission is written.
 pub(crate) struct NotYet {
-    inner: crate::agent_grants::FilesystemAgentGrantStorage,
-    grants: std::sync::OnceLock<std::sync::Weak<AgentGrants>>,
-    refused: std::sync::atomic::AtomicBool,
+    gate: Arc<dyn Gate>,
+    grants: Arc<AgentGrants>,
+    came: std::sync::atomic::AtomicBool,
 }
 
 impl NotYet {
-    pub(crate) fn grants(computer: &Computer) -> Arc<AgentGrants> {
-        let path = computer.files.path().join("agent-grants.json");
-        let storage = Arc::new(Self {
-            inner: crate::agent_grants::FilesystemAgentGrantStorage::new(&path),
-            grants: Default::default(),
-            refused: Default::default(),
-        });
-        let legacy = crate::agent_grants::LegacyGrantStores::beside(&path);
-        let grants = AgentGrants::open(storage.clone(), &legacy, Some("this-computer".into()))
-            .with_clock(computer.wall.clone())
-            .with_lease_clock(computer.uptime.clone());
-        let grants = Arc::new(grants);
-        storage.grants.set(Arc::downgrade(&grants)).unwrap();
-        grants
+    pub(crate) fn guard(planes: &Planes) {
+        let mut gate = planes.consent_drain.own.gate.lock().unwrap();
+        *gate = Some(Arc::new(Self {
+            gate: gate.take().unwrap(),
+            grants: Arc::clone(planes.management.agent_grants()),
+            came: Default::default(),
+        }));
     }
 }
 
-impl crate::agent_grants::AgentGrantStorage for NotYet {
-    fn load(
-        &self,
-    ) -> Result<
-        Option<crate::agent_grants::AgentGrantStoreState>,
-        crate::agent_grants::AgentGrantStoreError,
-    > {
-        self.inner.load()
+impl Gate for NotYet {
+    fn admit(&self, card: &RaisedCard, allows: bool) -> Admitted {
+        let admitted = self.gate.admit(card, allows);
+        if allows && !self.came.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            assert!(matches!(admitted, Admitted::Now(_)));
+            self.grants.revoke_drain.begin();
+        }
+        admitted
     }
 
-    fn save(
-        &self,
-        state: &crate::agent_grants::AgentGrantStoreState,
-    ) -> Result<(), crate::agent_grants::AgentGrantStoreError> {
-        if !self.refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            let grants = self.grants.get().and_then(std::sync::Weak::upgrade);
-            grants.unwrap().revoke_drain.begin();
-            return Err(crate::agent_grants::AgentGrantStoreError::WriteFailed {
-                detail: "not yet".into(),
-            });
-        }
-        self.inner.save(state)
+    fn removals(&self) -> BoxFuture<'_, ()> {
+        self.gate.removals()
     }
 }
 
