@@ -176,6 +176,10 @@ impl Delivery for BusDelivery {
         decode_revoke(&delivery.subject, &delivery.body)
     }
 
+    fn unread_id(&self) -> Option<String> {
+        mark::unread_id(&self.exact()?.body)
+    }
+
     fn ack(&self) -> BusFuture<'_, ()> {
         Box::pin(async { self.exact().ok_or(())?.ack().await.map_err(|_| ()) })
     }
