@@ -2828,6 +2828,12 @@ impl Record {
     }
 
     fn refused(self, code: &'static str, mut detail: Value) -> CaptureOutcome {
+        // Several refusals share one code. The step that failed is a fixed word of
+        // ours, and without it the log can't tell them apart.
+        if let Some(stage) = detail["stage"].as_str() {
+            use cerebellum_core::activity::{Code, Detail};
+            crate::browser::activity::detail(Detail::Cause(Code::new(stage)));
+        }
         if let Some(object) = detail.as_object_mut() {
             object.insert("outcome".into(), Value::String(code.to_string()));
         }
