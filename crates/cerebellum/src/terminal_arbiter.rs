@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod computer_stop;
-use computer_stop::{computer_stop_capability, finish_computer_stop_reply, pre_dispatch_stop_body};
+use computer_stop::{computer_stop_capability, finish_computer_stop_reply};
 #[cfg(test)]
 mod computer_stop_tests;
 
@@ -2141,10 +2141,7 @@ impl TerminalArbiter {
                         .then(|| computer_stop_capability(&request))
                         .flatten()
                 {
-                    match pre_dispatch_stop_body(&self.request, capability, cause) {
-                        Ok(body) => body,
-                        Err(error) => return error,
-                    }
+                    crate::computer_capability::stop_before_dispatch(capability, cause.name())
                 } else if request["name"].as_str().is_some_and(|name| {
                     name == flat_tools::BROWSER_USE || name.starts_with("browser.")
                 }) {

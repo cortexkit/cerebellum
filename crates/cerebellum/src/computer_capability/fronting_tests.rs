@@ -246,6 +246,7 @@ fn every_restore_value_and_reason_reaches_the_reply() {
         FrontingStop::HeldInputUnconfirmed,
         FrontingStop::PersonChangedTarget,
         FrontingStop::ObserverUnavailable,
+        FrontingStop::AdministratorWindow,
         FrontingStop::IdleGateRefused(IdleGateRefusal::BelowThreshold {
             threshold_ms: OBSERVED_DISPATCH_IDLE_MS,
             hid_idle_ms: 1,
@@ -499,6 +500,7 @@ struct ScreenState {
     panic_in_restore_focus: bool,
     restore_until: Option<Arc<std::sync::atomic::AtomicBool>>,
     picture_read_ms: u64,
+    administrator_in_front: bool,
     after_picture_bracket: Option<support::DeskHook>,
     /// Isolated predictor evidence; ordinary scenarios start with a known
     /// zero-cost fake restore, while cold-start tests clear it explicitly.
@@ -626,6 +628,7 @@ impl Screen {
                 target_wait_until: None,
                 last_input_ms: None,
                 picture_read_ms: 0,
+                administrator_in_front: false,
                 after_picture_bracket: None,
                 post_unknown: false,
                 post_cost_ms: 0,
@@ -1282,6 +1285,33 @@ impl PlatformDriver for FakeDriver {
         cancelled: &dyn Fn() -> bool,
         read: &mut dyn FnMut(),
     ) -> Result<cerebellum_computer::dispatch::BracketReport, DriverError> {
+        if self.screen.state().administrator_in_front {
+            let report = cerebellum_computer::dispatch::BracketReport {
+                previous_frontmost: None,
+                chunks: 0,
+                units_posted: 0,
+                posts_returned: 0,
+                generation_verifications: 0,
+                longest_fronted_interval_ms: 0,
+                slowest_unit_ms: 0,
+                slowest_restore_ms: 0,
+                restore: RestoreStatus::NotNeeded,
+                stop: Some(cerebellum_computer::dispatch::BracketStop::AdministratorWindow),
+                waiting_out_slow_post: false,
+                waiting_out_slow_restore: false,
+                restore_calibrated: false,
+                restore_started_by_cutoff: false,
+            };
+            self.hooks
+                .take()
+                .unwrap()
+                .finished(&cerebellum_computer::dispatch::BracketOutcome {
+                    report: report.clone(),
+                    person_input_during_fronting: false,
+                    deferred_restore: None,
+                });
+            return Ok(report);
+        }
         let plan = cerebellum_computer::dispatch::BracketPlan {
             target_pid: target.pid,
             units: 1,

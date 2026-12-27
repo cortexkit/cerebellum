@@ -1334,6 +1334,10 @@ fn every_fronting_stop_maps_to_its_not_fronted_reason() {
             NotFrontedReason::ObserverUnavailable,
         ),
         (
+            FrontingStop::AdministratorWindow,
+            NotFrontedReason::AdministratorWindowInFront,
+        ),
+        (
             FrontingStop::IdleGateRefused(unreadable),
             NotFrontedReason::ObserverUnavailable,
         ),
@@ -1453,6 +1457,10 @@ fn observer_aborts_and_unfronted_bracket_stops_map_to_fronting_stops() {
         (
             BracketStop::ObserverUnavailable,
             Some(FrontingStop::ObserverUnavailable),
+        ),
+        (
+            BracketStop::AdministratorWindow,
+            Some(FrontingStop::AdministratorWindow),
         ),
         (BracketStop::FrontFailed, Some(FrontingStop::FrontFailed)),
         (

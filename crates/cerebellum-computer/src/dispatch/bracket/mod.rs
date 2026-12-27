@@ -436,6 +436,8 @@ pub enum BracketStop {
     PreviousUnknown,
     /// No input observer could be started; nothing was fronted.
     ObserverUnavailable,
+    /// The foreground window was found to have administrator rights; nothing was fronted.
+    AdministratorWindow,
     /// The target did not become frontmost within the bound.
     FrontFailed,
     /// A chunk could not fit inside the bound, or ran past it.

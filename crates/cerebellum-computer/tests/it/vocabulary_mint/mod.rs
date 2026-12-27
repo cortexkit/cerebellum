@@ -3193,3 +3193,69 @@ pub fn v45_from_v44(previous: &Value, revision: &str) -> Value {
     }
     next
 }
+
+/// A fronting preflight can identify an elevated foreground without treating
+/// a failed integrity read as evidence of elevation.
+pub fn v46_from_v45(previous: &Value, revision: &str) -> Value {
+    let mut next = previous.clone();
+    next["revision"] = json!(revision);
+    let reason = (
+        "administrator_window_in_front",
+        "Windows confirmed that the foreground window has administrator rights; nothing was sent or brought forward",
+    );
+    let add_fronting_reason = |fronting: &mut Value| {
+        let reasons = fronting["properties"]["not_fronted_reason"]["enum"]
+            .as_array_mut()
+            .unwrap();
+        let observer = reasons
+            .iter()
+            .position(|v| v == "observer_unavailable")
+            .unwrap();
+        reasons.insert(observer + 1, json!(reason.0));
+    };
+    for row in next["rows"].as_array_mut().unwrap() {
+        let id = row["capability_id"].as_str().unwrap().to_owned();
+        let schema = &mut row["result_schema"];
+        if let Some(fronting) = schema["properties"].get_mut("fronting") {
+            add_fronting_reason(fronting);
+            // The keystroke envelopes also declare fronting in their reply shapes.
+            if let Some(shapes) = schema.get_mut("anyOf").and_then(Value::as_array_mut) {
+                for shape in shapes {
+                    if let Some(fronting) = shape["properties"].get_mut("fronting") {
+                        add_fronting_reason(fronting);
+                    }
+                }
+            }
+        }
+        let fields = &mut schema["properties"];
+        if matches!(
+            id.as_str(),
+            "computer.type"
+                | "computer.keys"
+                | "computer.takeover_move"
+                | "computer.takeover_scroll"
+                | "computer.takeover_click"
+                | "computer.takeover_drag"
+        ) {
+            describe_reasons(&mut fields["reason"], &[reason]);
+        }
+        if id == "computer.read_state" {
+            let picture_reason = &mut fields["image_unavailable"]["properties"]["reason"];
+            describe_reasons(picture_reason, &[reason]);
+            picture_reason["enum"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(reason.0));
+        }
+        if id == "computer.list_apps" {
+            let outcome = &mut fields["outcome"];
+            outcome["enum"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("cancelled"));
+            let description = outcome["description"].as_str().unwrap();
+            outcome["description"] = json!(format!("{description} cancelled means the inventory call stopped before it returned a list."));
+        }
+    }
+    next
+}

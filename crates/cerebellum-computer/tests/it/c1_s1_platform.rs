@@ -15,7 +15,7 @@ use cerebellum_computer::platform::{MacOs26PlatformDriver, StartupProbeInput};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const VOCABULARY: &str = include_str!("../../resources/computer_action_vocabulary-v45.json");
+const VOCABULARY: &str = include_str!("../../resources/computer_action_vocabulary-v46.json");
 const V33_ARTIFACT_SHA256: &str =
     "bec5b6cad004606960c684bafea3c7b219fc780cec9630158c29ff935833c849";
 const V34_ARTIFACT_SHA256: &str =
@@ -40,6 +40,8 @@ const V43_ARTIFACT_SHA256: &str =
     "5d0eb182eeb0ca22d1aacd03693e3d29501cca7921ed879b1b38cd6caaae57fb";
 const V44_ARTIFACT_SHA256: &str =
     "86ab8eadbb2665b54677b6179f8324536f8846fb7356c3b19306f4e427d703b3";
+const V45_ARTIFACT_SHA256: &str =
+    "aa0ed05fa349470b7a3a175a5f4e1f500a0ef8a44bea8115793b2d17493c2837";
 /// The digests of retained historical artifacts: operator-app refusal, image
 /// handles and terminal-keystroke result envelopes, respectively.
 const V30_ARTIFACT_SHA256: &str =
@@ -189,6 +191,8 @@ fn every_repository_vocabulary_mirror_names_the_current_revision() {
                 V43_ARTIFACT_SHA256
             } else if path.ends_with("v44.json") {
                 V44_ARTIFACT_SHA256
+            } else if path.ends_with("v45.json") {
+                V45_ARTIFACT_SHA256
             } else {
                 panic!("{path} is a vocabulary artifact with no pinned digest")
             };
@@ -318,6 +322,15 @@ fn historical_v44() -> Value {
     serde_json::from_slice(&bytes).expect("v44 is valid JSON")
 }
 
+fn historical_v45() -> Value {
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let revision = historical_revision(45);
+    let bytes = std::fs::read(resources.join(format!("{}.json", revision.as_str().unwrap())))
+        .expect("read the historical v45 artifact");
+    assert_eq!(hex_digest(&bytes), V45_ARTIFACT_SHA256);
+    serde_json::from_slice(&bytes).expect("v45 is valid JSON")
+}
+
 #[test]
 fn v41_only_describes_the_session_restart_reason() {
     let previous = historical_v40();
@@ -409,7 +422,7 @@ fn v45_only_describes_the_reason_of_a_flatpak_app() {
     const ADDED: &str =
         " flatpak_app_unsupported: the application is a Flatpak app, which is not supported yet.";
     let previous = historical_v44();
-    let mut current: Value = serde_json::from_str(VOCABULARY).unwrap();
+    let mut current = historical_v45();
     current["revision"] = previous["revision"].clone();
     let mut described = 0;
     for row in current["rows"].as_array_mut().unwrap() {
@@ -1110,6 +1123,7 @@ fn the_minted_artifact_is_the_generator_output_from_v12() {
     let generated =
         vocabulary_mint::v44_from_v43(&generated, historical_revision(44).as_str().unwrap());
     let generated = vocabulary_mint::v45_from_v44(&generated, COMPUTER_ACTION_VOCABULARY_REVISION);
+    let generated = vocabulary_mint::v46_from_v45(&generated, COMPUTER_ACTION_VOCABULARY_REVISION);
     let bytes = canonical_json_bytes(&generated).unwrap();
     assert!(
         bytes == VOCABULARY.as_bytes(),
@@ -2362,13 +2376,23 @@ fn v33_only_adds_the_optional_development_diagnostic_to_results() {
 fn mint_current_vocabulary_artifact() {
     let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
     let revision = COMPUTER_ACTION_VOCABULARY_REVISION;
-    let generated = vocabulary_mint::v45_from_v44(&historical_v44(), revision);
+    let generated = vocabulary_mint::v46_from_v45(&historical_v45(), revision);
     let bytes = canonical_json_bytes(&generated).unwrap();
-    std::fs::write(resources.join(format!("{revision}.json")), &bytes).unwrap();
     let source_lock = resources.join("../../cerebellum/resources/implementation-source-lock.json");
     let mut lock: Value = serde_json::from_slice(&std::fs::read(&source_lock).unwrap()).unwrap();
     lock["computer_action_vocabulary_sha256"] = json!(hex_digest(&bytes));
-    std::fs::write(source_lock, canonical_json_bytes(&lock).unwrap()).unwrap();
+    let (artifact, lock_file) = match std::env::var_os("CEREBELLUM_VOCABULARY_MINT_DIR") {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            (
+                dir.join(format!("{revision}.json")),
+                dir.join("implementation-source-lock.json"),
+            )
+        }
+        None => (resources.join(format!("{revision}.json")), source_lock),
+    };
+    std::fs::write(artifact, &bytes).unwrap();
+    std::fs::write(lock_file, canonical_json_bytes(&lock).unwrap()).unwrap();
     println!(
         "minted {} bytes; sha256 {}",
         bytes.len(),

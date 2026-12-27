@@ -763,8 +763,8 @@ pub(crate) fn post_call_made(
         } => Some(*posts_returned > 0 || failed_call(refusal) || released(held_state)),
         // The driver returned from delivery, but its evidence did not establish containment.
         DispatchError::DispatchOutcomeUnknown { .. } => Some(true),
-        // Refused at the gate, before asking the platform to post.
-        DispatchError::DispatchStopped => Some(false),
+        // These refusals happen before any input can be posted.
+        DispatchError::DispatchStopped | DispatchError::AdministratorWindow => Some(false),
         _ => None,
     };
     match bracket {

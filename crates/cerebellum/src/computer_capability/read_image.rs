@@ -251,6 +251,9 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
         }
     });
     trace.fronting.set(Some(ImageFronting::from(&report)));
+    if report.stop == Some(BracketStop::AdministratorWindow) {
+        return Err(ImageUnavailable::AdministratorWindow);
+    }
     if matches!(report.restore, RestoreStatus::Failed { .. }) {
         return Err(ImageUnavailable::RestoreFailed);
     }
