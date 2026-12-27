@@ -418,7 +418,7 @@
     {
       "code": "shared_permissions_missing",
       "group": "permission",
-      "about": "The permissions shared between the person's computers are missing here, so none counts. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps."
+      "about": "The permissions shared between the person's computers are missing here, so none counts, and on a Mac no Fonso can send emails. What is forbidden stays forbidden. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps."
     },
     {
       "code": "shared_permissions_nearly_full",

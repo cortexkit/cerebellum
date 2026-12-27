@@ -211,7 +211,7 @@ causes! {
     SharedPermissionUnusable = "shared_permission_unusable", OTHER:
         "This computer can't use a permission that is shared between the person's computers, for example because it isn't in their group any more. Trying again rarely helps.",
     SharedPermissionsMissing = "shared_permissions_missing", PERMISSION:
-        "The permissions shared between the person's computers are missing here, so none counts. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps.",
+        "The permissions shared between the person's computers are missing here, so none counts, and on a Mac no Fonso can send emails. What is forbidden stays forbidden. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps.",
     SharedPermissionsNearlyFull = "shared_permissions_nearly_full", LIMIT:
         "The room for changes to the permissions shared between the person's computers is nearly full. Taking permissions back frees no room, so they need help from somebody before it's full.",
     SharedPermissionsNewer = "shared_permissions_newer", UPDATE:

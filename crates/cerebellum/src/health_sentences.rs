@@ -76,7 +76,7 @@ sentences! {
     SharedUnreadable => "Permissions shared between your computers can't be read, so none counts here, and on a Mac no email goes out. Restart Browser and Computer Use: `ck module restart cerebellum`",
     SharedNewer => "A newer version saved the permissions shared between your computers, so none of them counts here, and on a Mac no Fonso can send emails. Update Browser and Computer Use.",
     SharedNotOpened => "The permissions shared between your computers couldn't be saved, so none of them counts here, and on a Mac no Fonso can send emails. Check that the disk isn't full.",
-    SharedFileMissing => "The permissions shared between your computers are missing here, so none of them counts. If this lasts longer than a few minutes, restart Connected Devices.",
+    SharedFileMissing => "The permissions shared between your computers are missing here, so none of them counts, and on a Mac no Fonso can send emails. If this lasts longer than a few minutes, restart Connected Devices.",
     SharedPaused => "Permissions shared between your computers don't count here until every removal has arrived, so your Fonsos ask again. If this lasts, check that this computer is online.",
     EmailStillHandedOver => "What you allowed on cards doesn't count yet, because Apple Mail is still busy with an email. If this lasts longer than a few minutes, quit Mail and open it again.",
 
