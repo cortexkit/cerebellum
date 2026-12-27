@@ -134,6 +134,9 @@ run_arm() {
                     # Do not take the front away from an unrelated application.
                     if "$cover" --check-front "$scratch_front" </dev/null; then
                         send_cover "reclaim $scratch_front" || failed_cover=1
+                        # Once the scratch app is hidden, macOS may give the front to
+                        # Finder instead of the cover. Opening the cover takes it back.
+                        pause; pause; activate_cover || failed_cover=1
                     fi
                 fi
             fi
