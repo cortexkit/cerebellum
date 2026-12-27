@@ -4260,7 +4260,8 @@ async fn user_slow_type_and_hanging_last_plan_end_at_the_shared_action_deadline(
         {
             let mut state = f.state.lock().unwrap();
             state.plan_count = 0;
-            state.plan_delay = Duration::from_secs(27);
+            // Ten of them use up the time of the whole call.
+            state.plan_delay = Duration::from_millis(crate::budgets::USER_TYPE.work_ms / 10);
             state.hang_plan = hanging.then_some(10);
         }
         tokio::time::pause();
@@ -4957,7 +4958,8 @@ async fn child_type_keeps_the_same_deadline_after_switching_sessions() {
         let mut state = f.state.lock().unwrap();
         state.commands.clear();
         state.plan_count = 0;
-        state.plan_delay = Duration::from_secs(27);
+        // Ten of them use up the time of the whole call.
+        state.plan_delay = Duration::from_millis(crate::budgets::USER_TYPE.work_ms / 10);
         state.hang_plan = Some(10);
     }
     tokio::time::pause();
