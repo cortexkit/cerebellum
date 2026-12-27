@@ -279,6 +279,11 @@ impl Desktop {
         self.compositor = Some(cm);
     }
 
+    /// The window manager's frame and the app's window inside it.
+    pub fn windows(&self) -> (u32, u32) {
+        (self.frame, self.client)
+    }
+
     pub fn paint_old(&self) {
         paint(&self.app, self.client, self.gc, OLD, b"OLD LABEL");
     }

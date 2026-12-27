@@ -40,6 +40,27 @@ fn retire_removes_only_the_two_legacy_records_and_their_own_side_files() {
     }
 }
 
+/// It holds the only word on which sites the browsers of older versions signed in to.
+#[cfg(unix)]
+#[test]
+fn a_browser_record_that_cant_be_read_now_stays() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = ScratchDir::new("legacy-action-records-unread");
+    let journal = module_directory(home.path()).join("journal");
+    fs::create_dir_all(&journal).unwrap();
+    let path = journal.join(BROWSER);
+    fs::write(&path, b"not a journal").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&path).is_ok() {
+        return; // root reads everything
+    }
+    retire(home.path());
+    assert!(path.exists());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    retire(home.path());
+    assert!(!path.exists(), "a damaged one never gets readable");
+}
+
 #[test]
 fn release_readers_start_empty_when_their_old_action_records_are_missing() {
     let home = ScratchDir::new("legacy-action-records-rollback");

@@ -11,8 +11,8 @@ use crate::authorization::COMPOSE;
 
 const SAMPLES: &str = include_str!("../../../tests/vectors/tap-key-v1/key-book.json");
 const SHA256: &str = "fe5cca73fdf4d8ffe41a84dbe09a71d0889451e4b03073288ba543e27136422e";
-const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v1/cases.json");
-const REMOVED_SHA256: &str = "7aeee9807363a7b45e78e3eb6df1ca5ac6c6f5cb9524de49d809da9f66cc8aa3";
+const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v2/cases.json");
+const REMOVED_SHA256: &str = "084b8bc7695140d51a1411b2655def3745acf6ff3d35587455d24c7fb5d1fe9f";
 const SITE: &str = "https://www.example.com";
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -130,10 +130,7 @@ fn email(number: u64) -> Vec<u8> {
 /// the watch says that the shared permissions have ended.
 #[tokio::test(start_paused = true)]
 async fn a_computer_removed_from_the_account_stops_counting_shared_permissions_at_once() {
-    const GROUP: &str = "fixture-fleet";
-    assert_eq!(fingerprint(REMOVED.as_bytes()), REMOVED_SHA256);
-    let recorded: Value = serde_json::from_str(REMOVED).unwrap();
-    let recorded = recorded["cases"].as_array().unwrap();
+    let recorded = recorded();
     // The made-up phone of the recording.
     let phone = SigningKey::from_slice(&[42; 32]).unwrap();
     let signed = |number: u64, row: RowInput| {
@@ -180,6 +177,58 @@ async fn a_computer_removed_from_the_account_stops_counting_shared_permissions_a
     desk.devices.go_silent();
     desk.restart();
     assert_eq!(counts(&desk).await, (false, 0));
+}
+
+const GROUP: &str = "fixture-fleet";
+
+fn recorded() -> Vec<Value> {
+    assert_eq!(fingerprint(REMOVED.as_bytes()), REMOVED_SHA256);
+    let recorded: Value = serde_json::from_str(REMOVED).unwrap();
+    recorded["cases"].as_array().unwrap().clone()
+}
+
+/// The person removed the computer and signed in again while this module heard nothing:
+/// it was stopped, or the watch was gone. The group is the same as before. Only the other
+/// `membership` says that removals may be missing.
+#[tokio::test(start_paused = true)]
+async fn a_return_that_nobody_saw_pauses_the_shared_permissions() {
+    let recorded = recorded();
+    let phone = SigningKey::from_slice(&[42; 32]).unwrap();
+    let mut permission = Permission::new(1, vec![site(CEDAR, EXAMPLE, "browse")]);
+    permission.fleet_id = GROUP.into();
+    let website = permission.sign_with(&phone);
+    for stopped in [true, false] {
+        let mut desk = Desk::new();
+        let mut running = runs(&desk);
+        let says = |desk: &Desk, name: &str| {
+            let case = recorded.iter().find(|case| case["name"] == name).unwrap();
+            desk.devices.book.send_replace(Some(case["reply"].clone()));
+        };
+        says(&desk, "before_the_removal");
+        a_while().await;
+        desk.deliver(&website).await.unwrap();
+        a_while().await;
+        desk.answered(GROUP).await;
+        assert!(desk.allows(SITE, COMPOSE));
+
+        if stopped {
+            running.abort();
+            desk.restart();
+            running = runs(&desk);
+            a_while().await;
+            assert!(desk.allows(SITE, COMPOSE), "still the same membership");
+            running.abort();
+            desk.restart();
+            running = runs(&desk);
+        }
+        says(&desk, "back_in_the_account");
+        a_while().await;
+        assert!(!desk.allows(SITE, COMPOSE), "stopped: {stopped}");
+        a_while().await;
+        desk.answered(GROUP).await;
+        assert!(desk.allows(SITE, COMPOSE), "stopped: {stopped}");
+        running.abort();
+    }
 }
 
 /// What the old group shared must not count beside the records of the new one.

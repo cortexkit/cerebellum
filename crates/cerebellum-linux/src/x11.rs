@@ -14,12 +14,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use x11rb::connection::Connection as _;
+use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
 use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::res::{self, ConnectionExt as _};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
+use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
@@ -927,6 +928,58 @@ impl Connection {
             request.reply()
         )?;
         Ok(sequence)
+    }
+
+    /// Waits until the server has run its block handlers once, where extensions
+    /// finish the drawing that they put off. Every event of that drawing has a
+    /// lower sequence number than the one returned.
+    ///
+    /// Round trips don't prove this: while any client has a request waiting,
+    /// the server goes on to the next request without its block handlers. An
+    /// Await on the server's clock does, because the server looks at that clock
+    /// only after them. The value is relative, so that the server takes the
+    /// present time itself; a time that we had read before could be over when
+    /// the Await arrives, and the server would answer it at once.
+    ///
+    /// `None` for a server without that clock: there nothing proves it.
+    pub fn after_deferred_drawing(&self) -> Result<Option<u64>, Error> {
+        let Some(clock) = self.server_clock()? else {
+            return Ok(None);
+        };
+        let condition = sync::Waitcondition {
+            trigger: sync::Trigger {
+                counter: clock,
+                wait_type: sync::VALUETYPE::RELATIVE,
+                wait_value: sync::Int64 { hi: 0, lo: 1 },
+                test_type: sync::TESTTYPE::POSITIVE_COMPARISON,
+            },
+            // A distance that the clock never has, so that no event comes with it.
+            event_threshold: sync::Int64 {
+                hi: i32::MAX,
+                lo: u32::MAX,
+            },
+        };
+        let waited = self.wire.sync_await_(&[condition])?;
+        let after = waited.sequence_number() + 1;
+        waited.check()?;
+        Ok(Some(after))
+    }
+
+    /// The SYNC extension's counter of the server's time in milliseconds.
+    fn server_clock(&self) -> Result<Option<sync::Counter>, Error> {
+        if self
+            .wire
+            .extension_information(sync::X11_EXTENSION_NAME)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.wire.sync_initialize(3, 1)?.reply()?;
+        let counters = self.wire.sync_list_system_counters()?.reply()?.counters;
+        Ok(counters
+            .into_iter()
+            .find(|counter| counter.name == b"SERVERTIME")
+            .map(|counter| counter.counter))
     }
 
     pub fn root(&self) -> u32 {
@@ -3094,6 +3147,59 @@ mod tests {
             "XTEST={xtest}, XKEYBOARD={xkb}"
         );
         assert!(events.iter().any(|event| matches!(event, Event::XinputRawKeyPress(e) if e.sourceid == devices.keyboard && e.detail == u32::from(shift))));
+    }
+
+    #[test]
+    #[ignore = "ci: x11"]
+    fn drawing_that_the_server_put_off_comes_before_the_returned_number() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let authority = std::env::var_os("XAUTHORITY");
+        let server =
+            ProvenX11Server::for_fixture(&display, authority.as_deref().map(Path::new)).unwrap();
+        let x = Connection::open_proven(&server).unwrap();
+        let desktop = fixture::Desktop::open(&display);
+        let (frame, client) = desktop.windows();
+        // Clients that always have a request waiting keep the server from its block handlers.
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let busy: Vec<_> = (0..3)
+            .map(|_| {
+                let (other, _) = x11rb::connect(Some(&display)).unwrap();
+                let done = std::sync::Arc::clone(&done);
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let batch: Vec<_> =
+                            (0..64).map(|_| other.get_input_focus().unwrap()).collect();
+                        batch.into_iter().for_each(|one| {
+                            one.reply().unwrap();
+                        });
+                    }
+                })
+            })
+            .collect();
+        let mut late = Vec::new();
+        for round in 0..200 {
+            let damage = x.damage(client).unwrap();
+            let redirect = x.redirect_automatic(frame).unwrap();
+            let from = x.after_deferred_drawing().unwrap().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            x.check().unwrap();
+            while let Some(event) = x.poll_event().unwrap() {
+                if let Reading::Damaged { sequence, rect, .. } = event {
+                    if sequence >= from {
+                        late.push((round, sequence, from, rect));
+                    }
+                }
+            }
+            drop((redirect, damage));
+        }
+        done.store(true, Ordering::Relaxed);
+        busy.into_iter().for_each(|one| one.join().unwrap());
+        assert!(
+            late.is_empty(),
+            "{} of 200: {:?}",
+            late.len(),
+            &late[..late.len().min(5)]
+        );
     }
 
     fn entry(family: u16, address: &[u8], display: &[u8], secret: u8) -> Vec<u8> {

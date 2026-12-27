@@ -44,6 +44,8 @@ const BROWSER_NOT_VERIFIED: &str = "Google Chrome on this computer couldn't be v
 pub(crate) const TARGET_MOVED: &str = "The press was stopped before any button, link or field got it: the page changed at the last moment, and something else was in that place. Read the page and click again.";
 pub(crate) const WINDOW_CLOSED: &str = "The window of the Fonso's browser was closed. Call navigate with the page's address: it opens a new one. Most sign-ins in this browser are kept.";
 
+pub(crate) const CLOSED_DURING_NAVIGATION: &str = "The window of the Fonso's browser was closed while this page was loading. The site may have got the request already. If opening this address changes something there, look at another page of the site first. Otherwise call navigate again: it opens a new window.";
+
 const PROFILE_UNAVAILABLE: &str = "The browser's own profile folder can't be used now, so the browser wasn't started. Repeating the call won't help. Tell the person.";
 
 const SESSION_ENDED: &str =

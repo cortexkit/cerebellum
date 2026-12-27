@@ -6,7 +6,9 @@
 use std::io;
 use std::path::Path;
 
-use super::{format, load, write_atomically, write_marker, Document, FILE_NAME, MARKER_NAME};
+use super::{
+    format, load, read_marker, write_atomically, write_marker, Document, FILE_NAME, MARKER_NAME,
+};
 use super::{DurableFormat, FormatFloor, MAX_BYTES, PRIVATE_CONTENT_FORMAT, RETENTION_MS};
 
 const FOLDER: &str = "private-content";
@@ -16,6 +18,10 @@ const FOLDER: &str = "private-content";
 /// are opened.
 pub(crate) fn take_over(data: &Path, earlier: Option<&Path>, now: u64) -> io::Result<()> {
     let folder = data.join(FOLDER);
+    // Until when every chat counted because the last stop wasn't clean.
+    let until = earlier.map_or(0, |earlier| {
+        read_marker(&earlier.join(FOLDER).join(MARKER_NAME), now)
+    });
     let earlier = earlier
         .ok_or_else(|| io::Error::other("the earlier notes are unknown"))
         .and_then(|earlier| load(&earlier.join(FOLDER).join(FILE_NAME)));
@@ -24,17 +30,17 @@ pub(crate) fn take_over(data: &Path, earlier: Option<&Path>, now: u64) -> io::Re
         // There were no notes on this computer.
         None => Ok(()),
     });
-    if merged.is_ok() {
+    // If nobody knows what the earlier notes said, every chat counts for a day as one
+    // that has read private content, as after a crash.
+    let until = match merged {
+        Ok(()) => until,
+        Err(_) => until.max(now.saturating_add(RETENTION_MS)),
+    };
+    if until <= now {
         return Ok(());
     }
-    // Nobody knows what the earlier notes said. As after a crash, every chat counts as
-    // one that has read private content for a day.
-    write_marker(
-        &folder.join(MARKER_NAME),
-        now,
-        now.saturating_add(RETENTION_MS),
-        false,
-    )
+    let marker = folder.join(MARKER_NAME);
+    write_marker(&marker, now, until.max(read_marker(&marker, now)), false)
 }
 
 fn add(folder: &Path, earlier: &Document) -> io::Result<()> {
@@ -167,6 +173,31 @@ mod tests {
             assert!(!computer.has_note(), "{name}");
             assert_eq!(computer.marked(["another"]), [true], "{name}");
         }
+    }
+
+    /// After an unclean stop, notes may be missing in the file. Only the marker says so.
+    #[test]
+    fn the_marker_of_an_unclean_stop_before_the_restore_goes_on_counting() {
+        let computer = Computer::restored();
+        let marker = |folder: PathBuf| folder.join(FOLDER).join(MARKER_NAME);
+        write_marker(&marker(computer.undo()), NOW - 1, NOW - 1 + DAY, false).unwrap();
+        take_over(&computer.data(), NOW).unwrap();
+        assert!(!computer.has_note());
+        assert_eq!(computer.marked(["another"]), [true]);
+
+        // One whose time is over says nothing.
+        let computer = Computer::restored();
+        write_marker(&marker(computer.undo()), 0, 1, true).unwrap();
+        take_over(&computer.data(), NOW).unwrap();
+        assert_eq!(computer.marked(["another"]), [false]);
+    }
+
+    /// The service's note is still there when the data couldn't be put together. The
+    /// notes that are opened then lack those of this computer.
+    #[test]
+    fn a_restore_that_isnt_finished_makes_every_chat_count() {
+        let computer = Computer::restored();
+        assert_eq!(computer.marked(["another"]), [true]);
     }
 
     #[test]

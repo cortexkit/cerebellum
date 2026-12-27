@@ -707,7 +707,11 @@ impl PrivateContent {
             ..Self::in_memory()
         };
         let marker = path.with_file_name(MARKER_NAME);
-        let inherited = read_marker(&marker, now);
+        let mut inherited = read_marker(&marker, now);
+        let data = path.parent().and_then(Path::parent);
+        if data.is_some_and(crate::restored::waits) {
+            inherited = inherited.max(now + RETENTION_MS);
+        }
         // Carry an inherited window in this process's own marker, so a crash
         // inside it still fails closed for at least as long.
         let marker_written =

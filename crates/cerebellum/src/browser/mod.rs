@@ -3988,6 +3988,9 @@ fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveErro
         crate::browser_session::NavigationDriveError::ClickUnconfirmed => {
             BrowserError::ClickUnconfirmed
         }
+        crate::browser_session::NavigationDriveError::ClosedDuringNavigation => {
+            BrowserError::ClosedDuringNavigation
+        }
         crate::browser_session::NavigationDriveError::NavigateNotReady {
             reason_code,
             navigation_sent,
@@ -5435,6 +5438,7 @@ mod tests {
             BrowserError::TargetMoved => "TargetMoved",
             BrowserError::TargetChanged { .. } => "TargetChanged",
             BrowserError::ClickUnconfirmed => "ClickUnconfirmed",
+            BrowserError::ClosedDuringNavigation => "ClosedDuringNavigation",
         }
     }
 

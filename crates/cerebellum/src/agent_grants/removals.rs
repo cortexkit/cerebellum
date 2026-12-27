@@ -20,8 +20,11 @@ use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    storage::save_private_atomic, AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget,
-    GrantHolder, GrantSubject,
+    storage::{
+        save_private_atomic, AgentGrantStorage as _, FilesystemAgentGrantStorage,
+        GrantWriteDirection,
+    },
+    AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
 };
 use crate::browser_standing_grants::domain_covers;
 use crate::cingulate_client::answer_time::{
@@ -305,6 +308,44 @@ fn load(path: &Path) -> Result<Saved, Unreadable> {
         .ok()
         .filter(|saved: &Saved| saved.version == REMOVALS_FORMAT.version)
         .ok_or(Unreadable::Damaged)
+}
+
+/// A backup of this computer is back in `journal`, and `earlier` is the folder that was
+/// there before. What the person removed since the backup goes from the restored
+/// permissions, as far as the earlier list still names it. If that list is lost, they
+/// are as they were at the time of the backup.
+pub(crate) fn take_over_restored(journal: &Path, earlier: &Path) -> std::io::Result<()> {
+    let failed = |what: &dyn std::fmt::Debug| std::io::Error::other(format!("{what:?}"));
+    let Ok(mut since) = load(&earlier.join(REMOVALS_FILE)) else {
+        return Ok(());
+    };
+    let storage = FilesystemAgentGrantStorage::new(journal.join(super::AGENT_GRANT_STORE_FILE));
+    let restored = storage.load().ok().flatten();
+    let removed = |row: &AgentGrant| {
+        since.removals.iter().any(|removal| {
+            (&removal.holder, removal.browser, &removal.subject)
+                == (&row.holder, row.browser_target, &row.subject)
+                && removal.at.wall_ms >= row.granted_at_ms
+        })
+    };
+    if let Some(mut state) = restored.filter(|state| state.grants.iter().any(removed)) {
+        state.grants.retain(|row| !removed(row));
+        storage
+            .save_with_recovery(&state, GrantWriteDirection::Narrowing)
+            .map_err(|_| failed(&"the restored permissions couldn't be saved"))?;
+    }
+    // An answer from before one of these removals can still arrive.
+    let path = journal.join(REMOVALS_FILE);
+    if let Ok(restored) = load(&path) {
+        since.removals.extend(restored.removals);
+        since.removals.sort_by_key(|removal| removal.at.wall_ms);
+        since.unknown_until = [since.unknown_until, restored.unknown_until]
+            .into_iter()
+            .flatten()
+            .max_by_key(|until| until.wall_ms);
+    }
+    let bytes = serde_json::to_vec_pretty(&since)?;
+    save_private_atomic(&path, &bytes)
 }
 
 impl AgentGrants {

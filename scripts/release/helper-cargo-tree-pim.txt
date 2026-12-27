@@ -38,6 +38,8 @@ serde_json v1.0.151
 sha2 v0.10.9
 siphasher v1.0.4
 syn v3.0.3
+tinyvec v1.13.3
 typenum v1.20.1
 unicode-ident v1.0.24
+unicode-normalization v0.1.25
 zmij v1.0.23

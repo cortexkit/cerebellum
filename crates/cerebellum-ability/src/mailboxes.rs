@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
+use unicode_normalization::UnicodeNormalization as _;
+
 use crate::ids::MAX_ID_BYTES;
 
 const PREFIX: &str = "account:";
@@ -188,42 +190,17 @@ fn excluded_names() -> &'static BTreeSet<String> {
 }
 
 fn fold(name: &str) -> String {
-    let mut folded = String::with_capacity(name.len());
-    for c in name.chars() {
+    // Mail and servers store the same name with whole letters or with letters and marks.
+    let whole: String = name.nfc().collect();
+    let mut folded = String::with_capacity(whole.len());
+    for c in whole.chars() {
         match c {
             'İ' | 'ı' => folded.push('i'),
             _ => folded.extend(c.to_lowercase()),
         }
     }
-    // Mail often stores decomposed names. Compose the pairs that can match
-    // one of the excluded names, including a lowercased Turkish dotted I.
-    let mut out = String::with_capacity(folded.len());
-    let mut chars = folded.chars().peekable();
-    while let Some(base) = chars.next() {
-        let composed = match (base, chars.peek()) {
-            ('e', Some('\u{301}')) => Some('é'),
-            ('i', Some('\u{301}')) => Some('í'),
-            ('o', Some('\u{301}')) => Some('ó'),
-            ('s', Some('\u{301}')) => Some('ś'),
-            ('c', Some('\u{301}')) => Some('ć'),
-            ('o', Some('\u{302}')) => Some('ô'),
-            ('e', Some('\u{328}')) => Some('ę'),
-            ('o', Some('\u{308}')) => Some('ö'),
-            ('u', Some('\u{308}')) => Some('ü'),
-            ('c', Some('\u{327}')) => Some('ç'),
-            ('s', Some('\u{327}')) => Some('ş'),
-            ('g', Some('\u{306}')) => Some('ğ'),
-            ('i', Some('\u{307}')) => Some('i'),
-            _ => None,
-        };
-        if let Some(letter) = composed {
-            chars.next();
-            out.push(letter);
-        } else {
-            out.push(base);
-        }
-    }
-    out
+    // A Turkish İ that was already made lower case.
+    folded.replace("i\u{307}", "i").nfc().collect()
 }
 
 #[cfg(test)]
@@ -281,10 +258,10 @@ mod tests {
             assert!(both.contains_container(&mailbox), "{path}");
         }
         for name in EXCLUDED_NAMES {
-            assert!(
-                excluded_names().contains(&fold(&name.to_uppercase())),
-                "{name}"
-            );
+            let marks_apart: String = name.nfd().collect();
+            for form in [name.to_uppercase(), name.to_lowercase(), marks_apart] {
+                assert!(excluded_names().contains(&fold(&form)), "{form}");
+            }
         }
     }
 }
