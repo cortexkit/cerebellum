@@ -2236,9 +2236,12 @@ async fn application_supplied_roles_do_not_reach_the_activity_log() {
     let args = json!({"element_id": send});
     let known = serve(&plane, &management, "computer.press_element", args.clone()).await;
     assert_eq!(known["outcome"], "completed", "{known}");
-    let rows = begins(&activity, "computer.press_element");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["with"]["element"], "AXButton");
+    let rows = effects(&activity, "computer.press_element");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["do"], "begin");
+    assert_eq!(rows[1]["do"], "end");
+    assert_eq!(rows[1]["id"], rows[0]["id"]);
+    assert_eq!(rows[1]["with"]["element"], "AXButton");
 
     let provisional = Arc::new(std::sync::Mutex::new(None));
     {
@@ -2248,7 +2251,7 @@ async fn application_supplied_roles_do_not_reach_the_activity_log() {
         let activity = activity.clone();
         let provisional = provisional.clone();
         state.on_press = Some(support::computer::DeskHook(Arc::new(move || {
-            let rows = begins(&activity, "computer.press_element");
+            let rows = effects(&activity, "computer.press_element");
             *provisional.lock().unwrap() = rows.last().cloned();
         })));
     }
@@ -2264,8 +2267,15 @@ async fn application_supplied_roles_do_not_reach_the_activity_log() {
         .unwrap()
         .take()
         .expect("press reached the desktop");
-    assert_eq!(before_effect["with"]["element"], "AXUnknown");
+    assert_eq!(before_effect["do"], "begin");
+    assert_eq!(before_effect["where"], TARGET_BUNDLE_ID);
+    assert!(!before_effect.to_string().contains(PRIVATE_ROLE));
     let rows = effects(&activity, "computer.press_element");
+    let end = rows
+        .iter()
+        .find(|row| row["do"] == "end" && row["id"] == before_effect["id"])
+        .expect("the press logged its result");
+    assert_eq!(end["with"]["element"], "AXUnknown");
     assert_eq!(rows.last().unwrap()["do"], "note");
     assert_eq!(rows.last().unwrap()["how"], "element_disabled");
     assert!(!activity.lines().contains(PRIVATE_ROLE));
