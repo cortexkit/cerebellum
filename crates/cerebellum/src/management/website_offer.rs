@@ -11,7 +11,7 @@ use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 use crate::cingulate_client::desk::{DeskSession, Ending};
 use crate::cingulate_client::features::CingulateFeatures;
 use crate::consent_card::words::{
-    AccessStep, Names, PublicAccess, SiteAccess, Where, WhichBrowser,
+    MoreAccess, Names, PublicAccess, SiteAccess, Where, WhichBrowser,
 };
 use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Target, TargetKind, Urgency,
@@ -421,19 +421,27 @@ pub(crate) fn website_access_copy(
     escalation: bool,
 ) -> (Phrase, Vec<Fact>) {
     let access = SiteAccess::from(site);
-    let question = Phrase::AskForWebsiteAccess {
-        browser,
-        access,
-        step: match (site, escalation) {
-            (WebsiteAccessOffer::Edit, true) => AccessStep::Increase,
-            (WebsiteAccessOffer::Full, true) => AccessStep::Switch,
-            _ => AccessStep::New,
+    let public_access = match public {
+        None => PublicAccess::None,
+        Some(WebsiteAccessOffer::Browse) => PublicAccess::Browse,
+        // Public choices never grant Full site access.
+        Some(WebsiteAccessOffer::Edit | WebsiteAccessOffer::Full) => PublicAccess::Edit,
+    };
+    let more = match (site, escalation) {
+        (WebsiteAccessOffer::Edit, true) => Some(MoreAccess::Edit),
+        (WebsiteAccessOffer::Full, true) => Some(MoreAccess::Full),
+        _ => None,
+    };
+    let question = match more {
+        Some(access) => Phrase::AskForMoreWebsiteAccess {
+            browser,
+            access,
+            public: public_access,
         },
-        public: match public {
-            None => PublicAccess::None,
-            Some(WebsiteAccessOffer::Browse) => PublicAccess::Browse,
-            // Public choices never grant Full site access.
-            Some(WebsiteAccessOffer::Edit | WebsiteAccessOffer::Full) => PublicAccess::Edit,
+        None => Phrase::AskForWebsiteAccess {
+            browser,
+            access,
+            public: public_access,
         },
     };
     let mut facts = vec![Fact::new(

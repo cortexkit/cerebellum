@@ -526,11 +526,10 @@ impl SiteAccess {
 }
 
 choice! {
-    /// Whether a card gives a Fonso its first access to a site or more than it has.
-    AccessStep {
-        New = "new",
-        Increase = "increase",
-        Switch = "switch",
+    /// What a Fonso that can already read a website may do there after a yes.
+    MoreAccess {
+        Edit = "edit",
+        Full = "full",
     }
 }
 
@@ -561,32 +560,27 @@ impl Where {
     }
 }
 
+/// The question of a website card: `asked`, and where the answers count.
 fn website_question(
     browser: &WhichBrowser,
-    access: &SiteAccess,
-    step: &AccessStep,
+    asked: &str,
+    full: bool,
     public: &PublicAccess,
 ) -> String {
     let browser = match browser {
         WhichBrowser::Own => "Fonso's own browser",
         WhichBrowser::Yours => "Your Chrome",
     };
-    let name = access.name();
-    let mut question = match (step, access) {
-        (AccessStep::New, SiteAccess::Full) => format!("{browser}: allow {name}"),
-        (AccessStep::New, _) => format!("{browser}: allow {name} access"),
-        (AccessStep::Increase, _) => format!("{browser}: increase access to {name}"),
-        (AccessStep::Switch, _) => format!("{browser}: switch to {name}"),
-    };
     let public = match public {
         PublicAccess::None => None,
         PublicAccess::Browse => Some(SiteAccess::Browse),
         PublicAccess::Edit => Some(SiteAccess::Edit),
     };
+    let mut question = format!("{browser}: {asked}");
     if public.is_some() {
         question.push_str(" on the listed sites");
     }
-    if *access == SiteAccess::Full {
+    if full {
         question.push_str(", including sign-in and payment forms");
     }
     if let Some(public) = public {
@@ -771,15 +765,25 @@ phrases! {
     AskForApp { app: Option<Name> } = "ask_for_app", SENTENCE,
         "The question on the card that asks whether a Fonso may use this app. The name can be missing.":
         format!("Allow access to {}?", app_name(app)),
+    AskForMoreWebsiteAccess { browser: WhichBrowser, access: MoreAccess, public: PublicAccess } = "ask_for_more_website_access", SENTENCE,
+        "The question on the card of a website if the Fonso can already read it. \"browser\" is the one of the Fonso or the person's own Chrome. \"public\" is what an answer for all public sites allows there, and with \"none\" the card has no such answer. \"full\" includes signing in and paying.":
+        match access {
+            MoreAccess::Edit => website_question(browser, "increase access to Edit", false, public),
+            MoreAccess::Full => website_question(browser, "switch to Full site access", true, public),
+        },
     AskForMouseAndKeyboard = "ask_for_mouse_and_keyboard", SENTENCE,
         "The question on the card that asks whether a Fonso may move the real pointer and type into any app.":
         "Allow control of your mouse and keyboard?",
     AskForMouseInApp { app: Option<Name>, time: Duration } = "ask_for_mouse_in_app", SENTENCE,
         "The question on the card that asks whether a Fonso may use the mouse in one app for the given time. The name can be missing.":
         format!("Allow use of your mouse in {} for {}?", app_name(app), minutes(time)),
-    AskForWebsiteAccess { browser: WhichBrowser, access: SiteAccess, step: AccessStep, public: PublicAccess } = "ask_for_website_access", SENTENCE,
-        "The question on the card of a website. \"browser\" is the one of the Fonso or the person's own Chrome. \"step\" is \"increase\" or \"switch\" if the Fonso can already read the site. \"public\" is what an answer for all public sites allows there, and with \"none\" the card has no such answer. \"full\" includes signing in and paying.":
-        website_question(browser, access, step, public),
+    AskForWebsiteAccess { browser: WhichBrowser, access: SiteAccess, public: PublicAccess } = "ask_for_website_access", SENTENCE,
+        "The question on the card of a website. \"browser\" is the one of the Fonso or the person's own Chrome. \"public\" is what an answer for all public sites allows there, and with \"none\" the card has no such answer. \"full\" includes signing in and paying.":
+        match access {
+            SiteAccess::Browse => website_question(browser, "allow Browse access", false, public),
+            SiteAccess::Edit => website_question(browser, "allow Edit access", false, public),
+            SiteAccess::Full => website_question(browser, "allow Full site access", true, public),
+        },
     AskToClearTheRecord = "ask_to_clear_the_record", SENTENCE,
         "The question whether to forget that the last Fonso browser may still be running, so that a new one can open.":
         "Clear the stuck record so the Fonso browser can open again?",

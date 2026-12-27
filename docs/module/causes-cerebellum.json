@@ -903,6 +903,38 @@
       ]
     },
     {
+      "code": "ask_for_more_website_access",
+      "as": "sentence",
+      "about": "The question on the card of a website if the Fonso can already read it. \"browser\" is the one of the Fonso or the person's own Chrome. \"public\" is what an answer for all public sites allows there, and with \"none\" the card has no such answer. \"full\" includes signing in and paying.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "edit",
+            "full"
+          ]
+        },
+        {
+          "name": "browser",
+          "type": "choice",
+          "options": [
+            "own",
+            "yours"
+          ]
+        },
+        {
+          "name": "public",
+          "type": "choice",
+          "options": [
+            "none",
+            "browse",
+            "edit"
+          ]
+        }
+      ]
+    },
+    {
       "code": "ask_for_mouse_and_keyboard",
       "as": "sentence",
       "about": "The question on the card that asks whether a Fonso may move the real pointer and type into any app."
@@ -926,7 +958,7 @@
     {
       "code": "ask_for_website_access",
       "as": "sentence",
-      "about": "The question on the card of a website. \"browser\" is the one of the Fonso or the person's own Chrome. \"step\" is \"increase\" or \"switch\" if the Fonso can already read the site. \"public\" is what an answer for all public sites allows there, and with \"none\" the card has no such answer. \"full\" includes signing in and paying.",
+      "about": "The question on the card of a website. \"browser\" is the one of the Fonso or the person's own Chrome. \"public\" is what an answer for all public sites allows there, and with \"none\" the card has no such answer. \"full\" includes signing in and paying.",
       "values": [
         {
           "name": "access",
@@ -952,15 +984,6 @@
             "none",
             "browse",
             "edit"
-          ]
-        },
-        {
-          "name": "step",
-          "type": "choice",
-          "options": [
-            "new",
-            "increase",
-            "switch"
           ]
         }
       ]
