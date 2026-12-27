@@ -62,7 +62,21 @@ trait PackageEvidence {
 
 impl PackageEvidence for IdentityReader {
     fn image(&self, candidate: &Candidate, deadline: Instant) -> io::Result<SystemHelperReading> {
-        read_system_helper_until(self, candidate.path, deadline, candidate.packages)
+        read_system_helper_until(self, candidate.path, deadline, candidate.packages).map_err(
+            |error| {
+                // The walk to the program stops at a folder that other users may change, as
+                // `/opt` is on GitHub's Ubuntu computers, before it knows whether the program
+                // is there. A person without the browser should read that it wasn't found.
+                let absent = error.kind() == io::ErrorKind::PermissionDenied
+                    && std::fs::symlink_metadata(candidate.path)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+                if absent {
+                    io::ErrorKind::NotFound.into()
+                } else {
+                    error
+                }
+            },
+        )
     }
 
     fn dpkg_status(&self, package: &str) -> Result<DpkgPackageStatus, Refusal> {
