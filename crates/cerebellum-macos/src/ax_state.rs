@@ -32,7 +32,6 @@ const AX_VALUE_ERROR_TYPE: u32 = 5;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateApplication(pid: c_int) -> CfTypeRef;
     fn AXUIElementGetPid(element: CfTypeRef, pid: *mut c_int) -> i32;
     fn AXUIElementGetTypeID() -> usize;
@@ -821,8 +820,7 @@ pub fn read_app_state_with_menus(
     if pid <= 0 || !process_exists(pid) {
         return Err(AxAppStateError::ProcessGone);
     }
-    // SAFETY: a non-prompting Boolean query.
-    if !unsafe { AXIsProcessTrusted() } {
+    if !crate::accessibility_is_permitted() {
         return Err(AxAppStateError::NotPermitted);
     }
     // SAFETY: creates an application element for a pid passed by value; it
@@ -938,10 +936,7 @@ pub fn read_element_state(
     bounds: AxAppStateBounds,
     expand_menus: bool,
 ) -> Result<AxAppState, AxAppStateError> {
-    // SAFETY: AXIsProcessTrusted checks current trust without showing the
-    // Accessibility permission prompt.
-
-    if !unsafe { AXIsProcessTrusted() } {
+    if !crate::accessibility_is_permitted() {
         return Err(AxAppStateError::NotPermitted);
     }
     let deadline = Instant::now() + crate::ax_budget::messaging_timeout(bounds.timeout);

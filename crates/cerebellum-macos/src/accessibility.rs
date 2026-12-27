@@ -1451,7 +1451,6 @@ mod platform {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
-        fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateSystemWide() -> CfTypeRef;
         fn AXUIElementGetPid(element: CfTypeRef, pid: *mut c_int) -> i32;
         fn AXUIElementCreateApplication(pid: c_int) -> CfTypeRef;
@@ -2115,14 +2114,11 @@ mod platform {
         Ax { code: i32 },
     }
 
-    /// Whether macOS currently permits this process to read accessibility data.
-    ///
-    /// `AXIsProcessTrusted` is the non-prompting query. The variant taking an
-    /// options dictionary can request a prompt and is deliberately not used.
+    /// Whether macOS currently permits this process to read accessibility data
+    /// of every app. Single apps that a person chose on macOS 27.3 aren't enough:
+    /// with them this process doesn't notice the person's own keys and clicks.
     pub fn accessibility_is_permitted() -> bool {
-        // SAFETY: takes no arguments, returns a Boolean reading, and does not
-        // perform an accessibility action or present a permission prompt.
-        unsafe { AXIsProcessTrusted() }
+        crate::control_permission() == crate::ControlPermission::EveryApp
     }
 
     /// Read the accessibility tree macOS reports for `pid`.

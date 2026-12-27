@@ -376,6 +376,8 @@ impl Desktop {
 }
 
 fn paint(app: &RustConnection, client: u32, gc: u32, color: u32, label: &[u8]) {
+    // Nobody takes a picture between the ground and the label.
+    app.grab_server().unwrap().check().unwrap();
     app.change_gc(gc, &ChangeGCAux::new().foreground(color))
         .unwrap()
         .check()
@@ -404,4 +406,5 @@ fn paint(app: &RustConnection, client: u32, gc: u32, color: u32, label: &[u8]) {
         .unwrap()
         .check()
         .unwrap();
+    app.ungrab_server().unwrap().check().unwrap();
 }
