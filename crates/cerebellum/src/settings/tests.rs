@@ -68,7 +68,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             json!(["all_sites", "each_site"]),
             json!("each_site"),
             json!({
-                "open": {"value": "all_sites", "line": "Eligible public sites up to Edit; Full site access only on named sites"},
+                "open": {"value": "all_sites", "line": "All public websites up to Edit; Full site access only on named sites"},
                 "balanced": {"value": "each_site", "line": "Each new website asks you"},
                 "careful": {"value": "each_site", "line": "Each new website asks you"},
                 "locked": {"value": "each_site", "line": "Each new website asks you"},
@@ -80,7 +80,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             json!(["all_sites", "each_site"]),
             json!("each_site"),
             json!({
-                "open": {"value": "all_sites", "line": "Your Chrome: eligible public sites up to Edit; Full only on named sites"},
+                "open": {"value": "all_sites", "line": "Your Chrome: all public websites up to Edit; Full only on named sites"},
                 "balanced": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
                 "careful": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
                 "locked": {"value": "each_site", "line": "Each new website in your Chrome asks you"},

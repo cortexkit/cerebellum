@@ -104,7 +104,7 @@ async fn full_site_uses_the_peer_choices_in_the_text_subject_and_answer() {
         let card = fixture.planes.consent.raised("el_site_1").unwrap();
         assert_full_subject(&card, expected, false);
 
-        let public_fact = json!({"label":"Edit on eligible public sites",
+        let public_fact = json!({"label":"Edit on all public websites",
             "value":"Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."});
         assert_eq!(
             request["facts"].as_array().unwrap().contains(&public_fact),
@@ -120,11 +120,11 @@ async fn full_site_uses_the_peer_choices_in_the_text_subject_and_answer() {
             groups
         );
         assert!(request["facts"].as_array().unwrap().contains(&json!({
-            "label":"Full site access on the listed sites",
+            "label":"Full site access on the sites named on this card",
             "value":FULL_DETAIL.strip_prefix("Full site access: ").unwrap()
         })));
         let prompt = if groups {
-            "Your Chrome: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?"
+            "Your Chrome: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?"
         } else {
             "Your Chrome: allow Full site access, including sign-in and payment forms?"
         };
@@ -151,7 +151,7 @@ async fn full_site_uses_the_peer_choices_in_the_text_subject_and_answer() {
             assert_eq!(request["options"][0]["group"], "danger");
             assert_eq!(
                 request["options"][0]["label"],
-                "Allow on eligible public sites for up to 30 minutes"
+                "Allow on all public websites for up to 30 minutes"
             );
             assert_eq!(
                 request["options"][0]["detail"],
@@ -160,7 +160,7 @@ async fn full_site_uses_the_peer_choices_in_the_text_subject_and_answer() {
             assert_eq!(request["options"][1]["group"], "danger");
             assert_eq!(
                 request["options"][1]["label"],
-                "Always allow on eligible public sites"
+                "Always allow on all public websites"
             );
             assert_eq!(request["options"][1]["detail"], public);
         }
@@ -304,7 +304,7 @@ async fn long_chrome_host_discloses_the_exact_site_and_the_distinct_always_scope
         let options = &card["options"];
         assert_eq!(
             options[0]["label"],
-            "Allow for up to 30 minutes on the sites listed below"
+            "Allow for up to 30 minutes on the sites named below"
         );
         assert_eq!(
             options[0]["detail"],
@@ -320,7 +320,7 @@ async fn long_chrome_host_discloses_the_exact_site_and_the_distinct_always_scope
         } else {
             assert_eq!(
                 options[1]["label"],
-                "Always allow on the sites listed below"
+                "Always allow on the sites named below"
             );
             // The exact site keeps its unusual port and gets no 443 note.
             assert_eq!(

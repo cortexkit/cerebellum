@@ -84,7 +84,7 @@ async fn the_choice_carries_a_record_and_says_what_an_older_app_gives() {
     let mut card = ask(&f, TO_ZOE).await.card;
     let option = card["options"][1].as_object_mut().unwrap();
     let grant = option.remove("grant").unwrap();
-    let label = "Always allow emails to zoe@example.com";
+    let label = "Send, and always allow this Fonso to email zoe@example.com";
     assert_eq!(
         card["options"][1],
         json!({"id": ALWAYS, "label": label, "effect": "grant", "require_presence": true,
@@ -119,7 +119,7 @@ async fn where_it_cant_be_signed_the_choice_says_that_it_stays_here() {
         let asked = ask(&f, TO_ZOE).await;
         assert_eq!(
             asked.card["options"][1],
-            json!({"id": ALWAYS, "label": format!("Always allow emails to zoe@example.com{HERE}"),
+            json!({"id": ALWAYS, "label": format!("Send, and always allow this Fonso to email zoe@example.com{HERE}"),
                 "effect": "grant", "require_presence": true}),
             "{case}"
         );

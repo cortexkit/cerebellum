@@ -1215,7 +1215,7 @@ fn a_shared_runtime_card_says_that_different_apps_can_run_in_it() {
     let card = question_body(&need, &choices, false, None);
     let option = &card["params"]["options"][0];
     assert_eq!(option["label"], "Allow until the app closes");
-    assert_eq!(option["detail"], "Different apps can run in this program");
+    assert_eq!(option["detail"], "Different apps can run in this program. Your yes covers all of them.");
 }
 
 pub(crate) const PROCESS_BUNDLE: &str = "com.example.Editor";

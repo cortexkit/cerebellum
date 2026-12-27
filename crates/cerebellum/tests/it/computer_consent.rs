@@ -922,7 +922,7 @@ async fn takeover_is_asked_separately_and_no_app_grant_satisfies_it() {
     );
     assert_eq!(
         fact("To stop"),
-        Some(json!("Touch your mouse or keyboard."))
+        Some(json!("Move your mouse or press a key."))
     );
     assert!(grants.holds(&attested, &GrantNeed::Takeover));
     assert!(grants.holds(&caller("conversation-2", true), &GrantNeed::Takeover));

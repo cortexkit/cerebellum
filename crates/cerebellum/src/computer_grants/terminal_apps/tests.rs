@@ -287,6 +287,6 @@ fn the_warning_names_the_fonso_when_its_name_is_known() {
     );
     assert_eq!(
         warning(None).english(),
-        "In a terminal, a Fonso can run any command as you."
+        "In a terminal, this Fonso can run any command as you."
     );
 }

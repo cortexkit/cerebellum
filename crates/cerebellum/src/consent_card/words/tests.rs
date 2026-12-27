@@ -337,7 +337,7 @@ fn a_fonso_without_a_name_is_left_out_of_the_values() {
     let nobody = said(None);
     assert_eq!(
         nobody.english(),
-        "In a terminal, a Fonso can run any command as you."
+        "In a terminal, this Fonso can run any command as you."
     );
     assert_eq!(
         nobody.sent(),

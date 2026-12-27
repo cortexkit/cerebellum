@@ -318,18 +318,18 @@ async fn without_a_group_the_card_is_todays() {
     let expected = json!({
         "kind": "consent",
         "title": "Allow browser access",
-        "prompt": "Fonso's own browser: allow Edit access on the listed sites, or Edit on eligible public sites?",
+        "prompt": "Fonso's own browser: allow Edit access on the sites named on this card, or Edit on all public websites?",
         "target": {"kind": "site", "label": "www.example.com"},
         "facts": [
-            {"label": "Edit on the listed sites", "value": edit},
-            {"label": "Edit on eligible public sites", "value": format!("{edit} {limits}")},
+            {"label": "Edit on the sites named on this card", "value": edit},
+            {"label": "Edit on all public websites", "value": format!("{edit} {limits}")},
             {"label": "Warning", "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."},
         ],
         "options": [
             {"id": "allow_30m", "label": "Allow on www.example.com for up to 30 minutes", "effect": "grant", "detail": format!("Edit: {edit} {ends}")},
             {"id": ALWAYS, "label": "Always allow on example.com and its subdomains", "effect": "grant", "detail": format!("Edit: {edit} Only over HTTPS on the standard port (443).")},
-            {"id": "allow_all_sites_30m", "label": "Allow on eligible public sites for up to 30 minutes", "effect": "grant", "detail": format!("Edit: {edit} {limits} {ends}"), "group": "danger"},
-            {"id": PUBLIC, "label": "Always allow on eligible public sites", "effect": "grant", "detail": format!("Edit: {edit} {limits}"), "group": "danger"},
+            {"id": "allow_all_sites_30m", "label": "Allow on all public websites for up to 30 minutes", "effect": "grant", "detail": format!("Edit: {edit} {limits} {ends}"), "group": "danger"},
+            {"id": PUBLIC, "label": "Always allow on all public websites", "effect": "grant", "detail": format!("Edit: {edit} {limits}"), "group": "danger"},
             {"id": "deny", "label": "Don't allow", "effect": "decline"},
         ],
         "default": "deny",
@@ -532,7 +532,7 @@ async fn both_labels_of_a_signed_choice_fit_where_only_one_would() {
     let sites: Vec<_> = sites.iter().map(String::as_str).collect();
     let card = module(&desk).await.card_for(&sites, 3).await;
     let option = option(&card, ALWAYS);
-    let label = "Always allow on the sites listed below";
+    let label = "Always allow on the sites named below";
     assert_eq!(option["label"], label);
     assert_eq!(option["local_label"], format!("{label}{HERE_ONLY}"));
     let detail = option["detail"].as_str().unwrap();

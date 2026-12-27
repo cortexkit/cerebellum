@@ -555,7 +555,7 @@ impl Where {
     pub(crate) fn suffix(self) -> &'static str {
         match self {
             Self::Unsaid => "",
-            Self::ThisComputer => " on this computer",
+            Self::ThisComputer => ", on this computer only",
         }
     }
 }
@@ -578,27 +578,38 @@ fn website_question(
     };
     let mut question = format!("{browser}: {asked}");
     if public.is_some() {
-        question.push_str(" on the listed sites");
+        question.push_str(" on the sites named on this card");
     }
     if full {
         question.push_str(", including sign-in and payment forms");
     }
     if let Some(public) = public {
-        question.push_str(&format!(", or {} on eligible public sites", public.name()));
+        question.push_str(&format!(", or {} on all public websites", public.name()));
     }
     question + "?"
 }
 
-/// "a.com and b.org and their subdomains, and on c.net". The sites with their subdomains
-/// always come first, because an app has the two lists and not the order between them.
-fn lasting_sites(domains: Option<&Names>, sites: Option<&Names>) -> String {
+/// "Always allow on a.com and b.org and their subdomains, and on c.net without subdomains".
+/// The sites with their subdomains always come first, because an app has the two lists and
+/// not the order between them. That an answer counts on this computer only stands in front,
+/// so that it isn't read as a part of the last site.
+fn always_on_sites(domains: Option<&Names>, sites: Option<&Names>, counts: Where) -> String {
     let domains = domains.map(|domains| match domains.0.len() {
         1 => format!("{domains} and its subdomains"),
         _ => format!("{domains} and their subdomains"),
     });
-    let sites = sites.map(Names::to_string);
-    let named: Vec<_> = domains.into_iter().chain(sites).collect();
-    named.join(", and on ")
+    let (start, on) = match counts {
+        Where::Unsaid => ("Always allow on ", "on "),
+        Where::ThisComputer => ("Always allow, on this computer only: ", ""),
+    };
+    match (domains, sites) {
+        (Some(domains), Some(sites)) => {
+            format!("{start}{domains}, and {on}{sites} without subdomains")
+        }
+        (Some(domains), None) => format!("{start}{domains}"),
+        (None, Some(sites)) => format!("{start}{sites}, without subdomains"),
+        (None, None) => format!("{start}these sites"),
+    }
 }
 
 /// Each entry is `Name { value: Type } = "code", WHERE, "about": English`.
@@ -671,10 +682,10 @@ phrases! {
         "A browser on this computer.",
     AccessOnListedSites { access: SiteAccess } = "access_on_listed_sites", LABEL,
         "In front of what this kind of access allows on the sites that the card names.":
-        format!("{} on the listed sites", access.name()),
+        format!("{} on the sites named on this card", access.name()),
     AccessOnPublicSites { access: SiteAccess } = "access_on_public_sites", LABEL,
         "In front of what this kind of access allows on every public site, if the person picks that answer.":
-        format!("{} on eligible public sites", access.name()),
+        format!("{} on all public websites", access.name()),
     Accessibility = "accessibility", LABEL,
         "Linux only: in front of the sentence that a yes also switches on the accessibility support of the desktop.":
         "Accessibility",
@@ -713,19 +724,19 @@ phrases! {
         format!("Allow mouse control in {} for {}", app_name(app), minutes(time)),
     AllowOnListedSitesForAWhile { time: Duration } = "allow_on_listed_sites_for_a_while", BUTTON,
         "The answer that allows the access for at most the given time, if the names of the sites are too long for a button. They stand below it.":
-        format!("Allow for up to {} on the sites listed below", minutes(time)),
+        format!("Allow for up to {} on the sites named below", minutes(time)),
     AllowOnPublicSitesForAWhile { time: Duration } = "allow_on_public_sites_for_a_while", BUTTON,
         "The answer that allows the access on every public site for at most the given time.":
-        format!("Allow on eligible public sites for up to {}", minutes(time)),
+        format!("Allow on all public websites for up to {}", minutes(time)),
     AllowOnSitesForAWhile { sites: Names, time: Duration } = "allow_on_sites_for_a_while", BUTTON,
         "The answer that allows the access on these sites for at most the given time.":
-        format!("Allow on {sites} for up to {}", minutes(time)),
+        format!("Allow on {sites} for up to {}, without subdomains", minutes(time)),
     AllowThisCallOnce = "allow_this_call_once", BUTTON,
         "The answer that lets a Fonso use the app for this one step only.":
-        "Allow this call once",
+        "Allow once, only for this one action",
     AllowThisTakeoverOnce = "allow_this_takeover_once", BUTTON,
         "The answer that lets a Fonso use the mouse and keyboard for this one step only.":
-        "Allow this takeover once",
+        "Allow your mouse and keyboard once, only for this one action",
     AllowUntilAppCloses = "allow_until_app_closes", BUTTON,
         "The answer that lets a Fonso use the app that is running now. Once that app has closed, the Fonso has to ask again.":
         "Allow until the app closes",
@@ -734,19 +745,19 @@ phrases! {
         format!("Always allow {}", app_name(app)),
     AlwaysAllowComputer = "always_allow_computer", BUTTON,
         "The answer that lets a Fonso use every app but terminals, the mouse and the keyboard until the person takes it back.":
-        "Always allow the whole computer",
+        "Always allow the whole computer, except terminals",
     AlwaysAllowEmailsTo { address: Name, r#where: Where } = "always_allow_emails_to", BUTTON,
         "The answer that sends this email and lets the Fonso send every later one from the same sender to this address without asking. \"where\" is \"this_computer\" if it counts on this one only although the person has others.":
-        format!("Always allow emails to {address}{}", r#where.suffix()),
+        format!("Send, and always allow this Fonso to email {address}{}", r#where.suffix()),
     AlwaysAllowOnListedSites { r#where: Where } = "always_allow_on_listed_sites", BUTTON,
         "The answer that allows the access until the person takes it back, if the names of the sites are too long for a button. They stand below it.":
-        format!("Always allow on the sites listed below{}", r#where.suffix()),
+        format!("Always allow on the sites named below{}", r#where.suffix()),
     AlwaysAllowOnPublicSites { r#where: Where } = "always_allow_on_public_sites", BUTTON,
         "The answer that allows the access on every public site until the person takes it back.":
-        format!("Always allow on eligible public sites{}", r#where.suffix()),
+        format!("Always allow on all public websites{}", r#where.suffix()),
     AlwaysAllowOnSites { sites: Option<Names>, domains: Option<Names>, r#where: Where } = "always_allow_on_sites", BUTTON,
         "The answer that allows the access until the person takes it back. \"domains\" are sites that include their subdomains, \"sites\" only count exactly. At least one of the two is there. \"where\" is \"this_computer\" if it counts on this one only although the person has others.":
-        format!("Always allow on {}{}", lasting_sites(domains.as_ref(), sites.as_ref()), r#where.suffix()),
+        always_on_sites(domains.as_ref(), sites.as_ref(), *r#where),
     AnAppWithoutAReadableName = "an_app_without_a_readable_name", VALUE,
         "What the card is about, where another card has the name of an app: this app has no name that could be shown.":
         UNNAMED_APP,
@@ -758,7 +769,7 @@ phrases! {
         "App",
     ApplicationChanged = "application_changed", LABEL,
         "In front of the warning that an app is no longer signed as it was when the person approved it.":
-        "Application changed",
+        "This app has changed",
     AppsItMayUse = "apps_it_may_use", LABEL,
         "Above the list of apps to pick from when an ability is switched on.":
         "Apps it may use",
@@ -786,7 +797,7 @@ phrases! {
         },
     AskToClearTheRecord = "ask_to_clear_the_record", SENTENCE,
         "The question whether to forget that the last Fonso browser may still be running, so that a new one can open.":
-        "Clear the stuck record so the Fonso browser can open again?",
+        "Forget the last Fonso browser, so that a new one can open?",
     AskToCopyLogin { site: Name } = "ask_to_copy_login", SENTENCE,
         "The question on the card that asks whether the login for this site is copied from the person's browser.":
         format!("Copy your {site} login into the Fonso browser?"),
@@ -804,7 +815,7 @@ phrases! {
         "Use the Fonso browser profiles at their new location?",
     BeforeClearing = "before_clearing", LABEL,
         "In front of what still happens after a yes, before the record is cleared.":
-        "Before clearing",
+        "Before that",
     Browser = "browser", LABEL,
         "In front of the browser that the card is about.":
         "Browser",
@@ -858,7 +869,7 @@ phrases! {
         "Chats it may read",
     Checked = "checked", LABEL,
         "In front of what was found when it was checked whether the last Fonso browser still runs.":
-        "Checked",
+        "What the check found",
     ChecksRunAgain = "checks_run_again", SENTENCE,
         "After a yes it's checked once more whether the last Fonso browser still runs. If it does, nothing is cleared.":
         "These checks run again.",
@@ -867,7 +878,7 @@ phrases! {
         format!("To choose specific people instead, turn {ability} on in Abilities."),
     ClearIt = "clear_it", BUTTON,
         "The answer that forgets the last Fonso browser, so that a new one can open.":
-        "Clear it",
+        "Forget it",
     Commands = "commands", LABEL,
         "In front of the sentence that a Fonso can run commands in a terminal.":
         "Commands",
@@ -891,13 +902,13 @@ phrases! {
         "Covers every app except terminals, including taking over your mouse and keyboard.",
     CreateDraftInMail = "create_draft_in_mail", LABEL,
         "A row to pick when an ability is switched on: it may put drafts into Apple Mail.":
-        "Create a draft email in Mail",
+        "Create draft emails in Mail",
     Decline = "decline", BUTTON,
         "The answer that leaves an ability switched off.":
         "Decline",
     DifferentAppsRunInIt = "different_apps_run_in_it", SENTENCE,
         "Below the answer for a program such as Python or Java, because a yes for it covers each app that runs in it.":
-        "Different apps can run in this program",
+        "Different apps can run in this program. Your yes covers all of them.",
     DomainsAre { domains: Names } = "domains_are", SENTENCE,
         "Below an answer whose button has no room for them: the sites that include their subdomains.":
         format!("Sites with their subdomains: {domains}"),
@@ -933,7 +944,7 @@ phrases! {
         "Fix the Fonso browser",
     From = "from", LABEL,
         "In front of where the login is copied from.":
-        "From",
+        "Copied from",
     FrontAndPointerInAnyApp = "front_and_pointer_in_any_app", SENTENCE,
         "What the person allows on the card about their mouse and keyboard.":
         "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.",
@@ -943,12 +954,12 @@ phrases! {
     InANewEmptyWindow { system: CaptureSystem } = "in_a_new_empty_window", SENTENCE,
         "Where the person signs in when a login is saved. The word \"windows\" adds that on Windows the temporary folder of the sign-in can get into backups.":
         match system {
-            CaptureSystem::Any => "Sign in in a new, empty browser window; your own browser is not touched",
-            CaptureSystem::Windows => "Sign in in a new, empty browser window; your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.",
+            CaptureSystem::Any => "You sign in in a new, empty browser window. Your own browser is not touched.",
+            CaptureSystem::Windows => "You sign in in a new, empty browser window. Your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.",
         },
     InYourLoginStore = "in_your_login_store", SENTENCE,
         "Where a saved login is kept: in the Credential Vault on this computer.":
-        "Your CortexKit login store.",
+        "In the Credential Vault on this computer.",
     KeepItLocked = "keep_it_locked", BUTTON,
         "The answer that changes nothing, so the Fonso browser stays closed.":
         "Keep it locked",
@@ -969,10 +980,10 @@ phrases! {
         format!("Let {} use {ability}?", fonso.name),
     Limit = "limit", LABEL,
         "In front of what an answer doesn't change.":
-        "Limit",
+        "What it affects",
     Location = "location", LABEL,
         "In front of the path of the folder where the Fonso browser is now.":
-        "Location",
+        "New location",
     MailAddsItBelow = "mail_adds_it_below", SENTENCE,
         "Beside Original email: Apple Mail puts the email that is answered below the reply.":
         mail::REPLY_ORIGINAL_BELOW,
@@ -988,7 +999,7 @@ phrases! {
     MouseInAppCovers { app: Option<Name>, time: Duration } = "mouse_in_app_covers", SENTENCE,
         "What the person allows on the card about the mouse in one app for the given time. The name can be missing.":
         format!(
-            "This covers the use of your mouse in {0} for the next {1}. {0} may come to the front during that time.",
+            "This covers the use of your mouse in {} for the next {}. This app may come to the front during that time.",
             app_name(app),
             minutes(time)
         ),
@@ -997,7 +1008,7 @@ phrases! {
         format!("{}: {}", access.name(), access.covers()),
     NoCookieIsRead = "no_cookie_is_read", SENTENCE,
         "What the person can rely on when a login is copied. A login is kept in cookies.":
-        "No cookie value is read by any Fonso or worker",
+        "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves.",
     NotAudited = "not_audited", SENTENCE,
         "The ability comes from another publisher, and CortexKit hasn't looked through it.":
         "Not audited by CortexKit.",
@@ -1048,7 +1059,7 @@ phrases! {
         "Other browsers",
     OtherProgramsCanChangeIt = "other_programs_can_change_it", SENTENCE,
         "Windows only: below an answer that counts until the app closes, as the reason why it can't count for longer.":
-        "Other programs can change this app's files",
+        "Other programs can change this app's files.",
     Privacy = "privacy", LABEL,
         "In front of the sentence that no Fonso reads the login that is copied.":
         "Privacy",
@@ -1084,7 +1095,7 @@ phrases! {
         "Send",
     SendEmailInMail = "send_email_in_mail", LABEL,
         "A row to pick when an ability is switched on: it may send emails with Apple Mail.":
-        "Send an email in Mail",
+        "Send emails with Mail",
     SendEmailWithAppleMail = "send_email_with_apple_mail", TITLE,
         "The title of the card that shows a whole email before it is sent.":
         "Send email with Apple Mail",
@@ -1096,7 +1107,7 @@ phrases! {
         "Sign-in page",
     SignatureHasChanged = "signature_has_changed", SENTENCE,
         "The warning that an app is no longer signed as it was when the person approved it, so somebody could have replaced it.":
-        "This application's code signature has changed since it was approved, so it may not be the application you approved",
+        "This app's digital signature has changed since you allowed it. It may not be the same app any more.",
     Site = "site", LABEL,
         "In front of the address of the website on the card about the person's own Chrome.":
         "Site",
@@ -1105,7 +1116,7 @@ phrases! {
         "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.",
     SitesAre { sites: Names } = "sites_are", SENTENCE,
         "Below an answer whose button has no room for them: the sites that only count exactly.":
-        format!("Sites: {sites}"),
+        format!("Sites without their subdomains: {sites}"),
     SitesItMayOpen = "sites_it_may_open", LABEL,
         "Above the list of websites to pick from when an ability is switched on.":
         "Sites it may open",
@@ -1117,12 +1128,12 @@ phrases! {
         "Entries that include subdomains: only over HTTPS on the standard port (443).",
     SwitchesAccessibilityOn = "switches_accessibility_on", SENTENCE,
         "Linux only: a yes also changes this setting of the desktop, because apps can't be read without it.":
-        "This also switches on your desktop's accessibility support, so that Fonsos can see your apps.",
+        "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps.",
     TerminalRunsCommands { fonso: Option<Fonso> } = "terminal_runs_commands", SENTENCE,
         "What using a terminal means, on the card of a terminal and of the whole computer. Without a name it's any Fonso.":
         format!(
             "In a terminal, {} can run any command as you.",
-            fonso.as_ref().map_or("a Fonso", |fonso| &fonso.name)
+            fonso.as_ref().map_or("this Fonso", |fonso| &fonso.name)
         ),
     TheAbility { ability: Ability } = "the_ability", VALUE,
         "What the card is about, where another card has the name of an app. The name stands alone.":
@@ -1144,16 +1155,16 @@ phrases! {
         "To stop",
     TouchMouseOrKeyboard = "touch_mouse_or_keyboard", SENTENCE,
         "How the person stops a Fonso that moves the pointer or types.":
-        "Touch your mouse or keyboard.",
+        "Move your mouse or press a key.",
     Unknown = "unknown", VALUE,
         "Beside Publisher or App, if the computer can't tell who published an app or which one it is.":
         "unknown",
     UseAppForAWhile { app: Option<Name>, time: Duration } = "use_app_for_a_while", BUTTON,
         "The answer that lets a Fonso use this app for the given time. The name can be missing.":
-        format!("Use {} for {}", app_name(app), minutes(time)),
+        format!("Allow {} for {}", app_name(app), minutes(time)),
     UseComputerForAWhile { time: Duration } = "use_computer_for_a_while", BUTTON,
         "The answer that lets a Fonso use every app, the mouse and the keyboard for the given time.":
-        format!("Use the whole computer for {}", minutes(time)),
+        format!("Allow the whole computer for {}", minutes(time)),
     UseThemHere = "use_them_here", BUTTON,
         "The answer that says that the moved folder of the Fonso browser is the right one.":
         "Use them here",

@@ -808,7 +808,7 @@ fn the_question_names_the_site_account_and_login_store() {
     let text = facts.to_string();
     assert_eq!(
         facts[3],
-        json!({"label": "Storage", "value": "Your CortexKit login store."})
+        json!({"label": "Storage", "value": "In the Credential Vault on this computer."})
     );
     assert!(
         text.contains("Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."),
@@ -866,7 +866,7 @@ fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
             {"label": "Account", "value": "work"},
             {"label": "Opened after sign-in", "value": "ollama.com/settings"},
             {"label": "Browser", "value": "Sign in in a new, empty browser window; your own browser is not touched"},
-            {"label": "Storage", "value": "Your CortexKit login store."},
+            {"label": "Storage", "value": "In the Credential Vault on this computer."},
             {"label": "Other browsers", "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."},
         ],
         "options": [

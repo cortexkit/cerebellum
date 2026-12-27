@@ -127,7 +127,7 @@ async fn takeover_without_advertised_elapsed_time_allows_only_one_action() {
         };
         let body = serde_json::from_slice::<Value>(&card.body).unwrap();
         let options = body["params"]["options"].as_array().unwrap();
-        assert_eq!(options[0]["label"], "Allow this takeover once");
+        assert_eq!(options[0]["label"], "Allow your mouse and keyboard once, only for this one action");
         assert!(options.iter().all(|option| option["id"] != COMPUTER_30M));
         assert!(service.answer(
             card.header.corr,

@@ -146,7 +146,7 @@ fn a_runtime_that_many_apps_share_gets_no_lasting_choice_of_its_own() {
         let card = question_body(&need, &offered, false, None);
         assert_eq!(
             card["params"]["options"][0]["detail"],
-            "Different apps can run in this program"
+            "Different apps can run in this program. Your yes covers all of them."
         );
     }
     assert!(grants.grant_signed_app(&caller, &need(EDITOR)).is_some());
@@ -404,7 +404,7 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
         (
             TERMINAL,
             false,
-            Some("In a terminal, a Fonso can run any command as you."),
+            Some("In a terminal, this Fonso can run any command as you."),
         ),
         (EDITOR, true, None),
     ] {

@@ -167,7 +167,7 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
                         option["detail"],
                         match id {
                             "computer_always" => "Covers every app except terminals, including taking over your mouse and keyboard.",
-                            "computer_30m" => "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+                            "computer_30m" => "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
                             "allow_all_sites_30m" => "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
                             _ => "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
                         }

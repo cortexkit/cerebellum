@@ -901,7 +901,7 @@ async fn move_drag_and_location_free_scroll_share_the_temporary_front() {
     }
 }
 
-/// "Allow this takeover once" is saved nowhere, and a scroll needs no app
+/// "Allow your mouse and keyboard once, only for this one action" is saved nowhere, and a scroll needs no app
 /// permission either. The Fonso is deleted after the answer and before the
 /// first post.
 #[tokio::test]

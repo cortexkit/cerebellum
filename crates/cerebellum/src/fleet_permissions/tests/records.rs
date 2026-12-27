@@ -427,7 +427,7 @@ fn todays_card_shows_the_words_of_the_newest_definitions() {
         assert_eq!(
             shown,
             json!({
-                "label": format!("{} on the listed sites", definition.name),
+                "label": format!("{} on the sites named on this card", definition.name),
                 "value": definition.text,
             })
         );

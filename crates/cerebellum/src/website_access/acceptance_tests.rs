@@ -518,7 +518,7 @@ fn assert_site_card(card: &Value, target: BrowserTarget, level: u8, added: bool)
     assert_eq!(card["prompt"], format!("{browser}: {first_line}"), "{card}");
     let card_facts = card["facts"].as_array().unwrap();
     assert!(
-        card_facts.contains(&json!({"label":format!("{name} on the listed sites"),"value":facts})),
+        card_facts.contains(&json!({"label":format!("{name} on the sites named on this card"),"value":facts})),
         "{card}"
     );
     // Browse and Edit cards warn that a site can still save changes; a card
@@ -1244,11 +1244,11 @@ async fn all_public_and_always_answers_grant_only_the_disclosed_scope() {
         };
         assert_eq!(
             card["prompt"],
-            format!("{browser}: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?")
+            format!("{browser}: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?")
         );
         assert_eq!(
             option(card, ALL_PUBLIC)["label"],
-            "Allow on eligible public sites for up to 30 minutes"
+            "Allow on all public websites for up to 30 minutes"
         );
         assert_eq!(
             option(card, ALL_PUBLIC)["detail"],

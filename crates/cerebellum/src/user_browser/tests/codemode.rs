@@ -1657,7 +1657,7 @@ mod waiting_site_card {
         assert_eq!(
             card["prompt"],
             match case {
-                Case::Mixed => "Your Chrome: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?",
+                Case::Mixed => "Your Chrome: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?",
                 Case::Partial => "Your Chrome: switch to Full site access, including sign-in and payment forms?",
             },
             "{case:?}"

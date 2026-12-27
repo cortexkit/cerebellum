@@ -45,7 +45,7 @@ async fn the_offer_adds_exactly_the_recorded_choice() {
     );
     assert_eq!(
         asked.card["options"][1],
-        json!({"id": ALWAYS, "label": "Always allow emails to zoe@example.com",
+        json!({"id": ALWAYS, "label": "Send, and always allow this Fonso to email zoe@example.com",
             "effect": "grant", "require_presence": true})
     );
     let mut without = asked.card.clone();
@@ -154,7 +154,7 @@ async fn the_sender_and_recipients_decide_whether_the_offer_is_there() {
         let to = to.join(", ");
         if offered {
             let label = asked.card["options"][1]["label"].as_str().unwrap();
-            assert_eq!(label, format!("Always allow emails to {to}"));
+            assert_eq!(label, format!("Send, and always allow this Fonso to email {to}"));
             assert!(label.len() <= 200);
         } else {
             assert_eq!(fixed(&asked.card), two_buttons(&preview(&to)));

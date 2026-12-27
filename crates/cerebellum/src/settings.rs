@@ -309,7 +309,7 @@ fn schema_declaration() -> Value {
                     json!(["all_sites", "each_site"]),
                     json!("each_site"),
                     safety_presets([
-                        ("all_sites", "Eligible public sites up to Edit; Full site access only on named sites"),
+                        ("all_sites", "All public websites up to Edit; Full site access only on named sites"),
                         each_site, each_site, each_site,
                     ]),
                 ),
@@ -331,7 +331,7 @@ fn schema_declaration() -> Value {
                     json!(["all_sites", "each_site"]),
                     json!("each_site"),
                     safety_presets([
-                        ("all_sites", "Your Chrome: eligible public sites up to Edit; Full only on named sites"),
+                        ("all_sites", "Your Chrome: all public websites up to Edit; Full only on named sites"),
                         each_chrome_site, each_chrome_site, each_chrome_site,
                     ]),
                 ),

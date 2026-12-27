@@ -153,7 +153,7 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
         assert_eq!(
             card["prompt"],
             if groups {
-                "Fonso's own browser: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?"
+                "Fonso's own browser: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?"
             } else {
                 "Fonso's own browser: allow Full site access, including sign-in and payment forms?"
             }
@@ -161,13 +161,13 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
         let full = "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.";
         assert_eq!(
             card["facts"][0],
-            json!({"label":"Full site access on the listed sites","value":full})
+            json!({"label":"Full site access on the sites named on this card","value":full})
         );
         // The public Edit alternative brings the warning about how sites
         // respond; a card offering only Full site access has none.
-        let mut facts = vec![json!({"label":"Full site access on the listed sites","value":full})];
+        let mut facts = vec![json!({"label":"Full site access on the sites named on this card","value":full})];
         if groups {
-            facts.push(json!({"label":"Edit on eligible public sites","value":"Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."}));
+            facts.push(json!({"label":"Edit on all public websites","value":"Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."}));
             facts.push(json!({"label":"Warning","value":"A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."}));
         }
         assert_eq!(card["facts"], json!(facts));
@@ -185,11 +185,11 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
                     format!("Full site access: {full} Only over HTTPS on the standard port (443)."),
                 ),
                 PUBLIC => (
-                    "Allow on eligible public sites for up to 30 minutes".to_string(),
+                    "Allow on all public websites for up to 30 minutes".to_string(),
                     format!("{public} Ends early if Browser and Computer Use restarts."),
                 ),
                 PUBLIC_ALWAYS => (
-                    "Always allow on eligible public sites".to_string(),
+                    "Always allow on all public websites".to_string(),
                     public.to_string(),
                 ),
                 _ => continue,
@@ -479,13 +479,13 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
     for (index, label, note, sites) in [
         (
             0,
-            "Allow for up to 30 minutes on the sites listed below",
+            "Allow for up to 30 minutes on the sites named below",
             " Ends early if Browser and Computer Use restarts.",
             format!("Sites: {common} and app.example.org"),
         ),
         (
             1,
-            "Always allow on the sites listed below",
+            "Always allow on the sites named below",
             " Entries that include subdomains: only over HTTPS on the standard port (443).",
             format!(
                 "Sites with their subdomains: example.org\nSites: {} and {}",
@@ -715,7 +715,7 @@ async fn escalation_headlines_name_edit_and_full_without_offering_public_for_ful
             assert_eq!(
                 card["prompt"],
                 format!(
-                    "Fonso's own browser: increase access to {label} on the listed sites, or {label} on eligible public sites?"
+                    "Fonso's own browser: increase access to {label} on the sites named on this card, or {label} on all public websites?"
                 )
             );
         }
