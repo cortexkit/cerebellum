@@ -434,9 +434,9 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 
 # scripts/release/check-workflow-pins.py checks that the release workflows install
 # this version.
-readonly REVIEWED_RUST_VERSION=1.100.0
-readonly REVIEWED_RUSTC_COMMIT=0ef1bc386059596dada8fb65b50425aab2ea637a
-readonly REVIEWED_CARGO_COMMIT=3acc79c0c841844675bc53a605922dbfc441e750
+readonly REVIEWED_RUST_VERSION=1.101.0
+readonly REVIEWED_RUSTC_COMMIT=4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25
+readonly REVIEWED_CARGO_COMMIT=6b5fa4792519f6f5da5af5cc67d7f00ae8170532
 
 release_main() {
 cd -P "$(dirname "${BASH_SOURCE[0]}")/.."

@@ -3204,7 +3204,7 @@ mod tests {
             point: Option<[f64; 2]>,
             frame: Option<[f64; 4]>,
         ) -> Option<[f64; 2]> {
-            Some(point.unwrap_or_else(|| match frame {
+            Some(point.unwrap_or(match frame {
                 Some([x, y, width, height]) => [x + width / 2.0, y + height / 2.0],
                 None => [500.0, 380.0],
             }))

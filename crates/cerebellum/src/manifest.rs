@@ -888,6 +888,308 @@ pub fn browser_evidence_eligibility_sha256() -> &'static str {
     BROWSER_EVIDENCE_ELIGIBILITY_SHA256
 }
 
+// ---------------------------------------------------------------------------
+// Browser-plane release pins: values that identify the exact contracts and
+// policies used by the browser-facing execution plane.
+// ---------------------------------------------------------------------------
+
+/// The closed top-level browser-plane pin object. It is kept separate from
+/// tool JSON schemas so release tooling and browser-facing protocol messages
+/// serialize and reuse exactly the same pin bytes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestPinSet {
+    pub schema: String,
+    pub spec_a_contract_sha256: String,
+    pub spec_b2_contract_bundle_sha256: String,
+    pub browser_custody_sha256: String,
+    pub browser_address_policy_sha256: String,
+    pub browser_connector_evidence_sha256: String,
+    pub browser_connector_runner_revision: String,
+    pub browser_connector_test_plan_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_extraction_corpus_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_extraction_evidence_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_extraction_runner_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_type_evidence_eligibility_sha256: Option<String>,
+}
+
+pub const MANIFEST_PINS_SCHEMA: &str = "ck-browser-plane-pins/v1";
+pub type BrowserPlanePins = ManifestPinSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenTypeEvidenceStatus {
+    Absent,
+    Accepted,
+    OmittedMalformed,
+    OmittedMismatched,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestPinParseReport {
+    pub frozen_type_evidence: FrozenTypeEvidenceStatus,
+    pub messages: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedManifestPins {
+    pub pins: ManifestPinSet,
+    pub report: ManifestPinParseReport,
+    pub canonical_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestPinError {
+    InvalidJson,
+    NonCanonical,
+    UnknownField(String),
+    MissingField(&'static str),
+    InvalidField(&'static str),
+}
+
+impl ManifestPinSet {
+    pub fn parse(
+        bytes: &[u8],
+        expected_frozen_type_digest: &str,
+    ) -> Result<ParsedManifestPins, ManifestPinError> {
+        parse_manifest_pins(bytes, expected_frozen_type_digest)
+    }
+
+    pub fn validate(&self) -> Result<(), ManifestPinError> {
+        self.validate_common()
+    }
+
+    /// Validate fields that gate every minted capability. Extraction pins are
+    /// checked separately because snapshot consumers may be suppressed while
+    /// navigate, screenshot, click-point, and wait-for remain live.
+    pub fn validate_common(&self) -> Result<(), ManifestPinError> {
+        if self.schema != MANIFEST_PINS_SCHEMA {
+            return Err(ManifestPinError::InvalidField("schema"));
+        }
+        for (name, value) in [
+            ("spec_a_contract_sha256", &self.spec_a_contract_sha256),
+            (
+                "spec_b2_contract_bundle_sha256",
+                &self.spec_b2_contract_bundle_sha256,
+            ),
+            ("browser_custody_sha256", &self.browser_custody_sha256),
+            (
+                "browser_address_policy_sha256",
+                &self.browser_address_policy_sha256,
+            ),
+            (
+                "browser_connector_evidence_sha256",
+                &self.browser_connector_evidence_sha256,
+            ),
+            (
+                "browser_connector_test_plan_sha256",
+                &self.browser_connector_test_plan_sha256,
+            ),
+        ] {
+            if !custody::valid_digest(value) {
+                return Err(ManifestPinError::InvalidField(name));
+            }
+        }
+        if !(1..=256).contains(&self.browser_connector_runner_revision.len())
+            || matches!(
+                self.browser_connector_runner_revision
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "placeholder" | "tbd" | "unknown"
+            )
+        {
+            return Err(ManifestPinError::InvalidField(
+                "browser_connector_runner_revision",
+            ));
+        }
+        // The legacy type-route digest is optional and non-blocking. Invalid or
+        // mismatched candidates are omitted by `parse_manifest_pins`; they never
+        // gate a newly minted browser capability.
+        Ok(())
+    }
+
+    /// Whether the extraction pins are present and usable as a group.
+    ///
+    /// The three are eligible together or not at all. A partly supplied group is
+    /// refused for the same reason an absent one is, which is deliberate: the
+    /// pins describe one artifact set, and two of three would gate a capability
+    /// on evidence that does not cover it.
+    pub fn extraction_group_eligible(&self) -> bool {
+        let extraction = [
+            self.browser_extraction_corpus_sha256.as_ref(),
+            self.browser_extraction_evidence_sha256.as_ref(),
+            self.browser_extraction_runner_revision.as_ref(),
+        ];
+        if extraction.iter().any(Option::is_none) {
+            return false;
+        }
+        let (Some(corpus), Some(evidence), Some(revision)) = (
+            self.browser_extraction_corpus_sha256.as_ref(),
+            self.browser_extraction_evidence_sha256.as_ref(),
+            self.browser_extraction_runner_revision.as_ref(),
+        ) else {
+            return false;
+        };
+        custody::valid_digest(corpus)
+            && custody::valid_digest(evidence)
+            && (1..=256).contains(&revision.len())
+            && !matches!(
+                revision.to_ascii_lowercase().as_str(),
+                "placeholder" | "tbd" | "unknown"
+            )
+    }
+
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        custody::canonical_json_bytes(&serde_json::to_value(self).expect("manifest pins serialize"))
+    }
+}
+
+/// Parse a canonical pin object. The optional pin for the expected frozen
+/// browser type is handled differently: if it is invalid or does not match the
+/// expected digest, report and remove it instead of blocking a minted action.
+///
+/// The expected digest is required rather than optional. It was optional, and a
+/// caller passing nothing got [`FrozenTypeEvidenceStatus::Accepted`] for any
+/// well-formed digest -- a verified-looking answer produced without comparing
+/// anything. A caller that does not know the value it expects is exactly the one
+/// that must not be told the pin was accepted, and it can pass the digest it
+/// believes correct to have that belief checked. Compare
+/// [`browser_type::validate_evidence_eligibility`], which refuses outright when
+/// a digest is missing.
+pub fn parse_manifest_pins(
+    bytes: &[u8],
+    expected_frozen_type_digest: &str,
+) -> Result<ParsedManifestPins, ManifestPinError> {
+    let mut value: Value =
+        serde_json::from_slice(bytes).map_err(|_| ManifestPinError::InvalidJson)?;
+    if custody::canonical_json_bytes(&value) != bytes {
+        return Err(ManifestPinError::NonCanonical);
+    }
+    let object = value.as_object_mut().ok_or(ManifestPinError::InvalidJson)?;
+    let allowed = [
+        "schema",
+        "spec_a_contract_sha256",
+        "spec_b2_contract_bundle_sha256",
+        "browser_custody_sha256",
+        "browser_address_policy_sha256",
+        "browser_connector_evidence_sha256",
+        "browser_connector_runner_revision",
+        "browser_connector_test_plan_sha256",
+        "browser_extraction_corpus_sha256",
+        "browser_extraction_evidence_sha256",
+        "browser_extraction_runner_revision",
+        "browser_type_evidence_eligibility_sha256",
+    ];
+    if let Some(field) = object
+        .keys()
+        .find(|field| !allowed.contains(&field.as_str()))
+    {
+        return Err(ManifestPinError::UnknownField(field.clone()));
+    }
+    let candidate = object
+        .get("browser_type_evidence_eligibility_sha256")
+        .cloned();
+    let (status, message) = match candidate {
+        None => (FrozenTypeEvidenceStatus::Absent, None),
+        Some(Value::String(value))
+            if custody::valid_digest(&value) && expected_frozen_type_digest == value =>
+        {
+            (FrozenTypeEvidenceStatus::Accepted, None)
+        }
+        Some(Value::String(_)) => {
+            object.remove("browser_type_evidence_eligibility_sha256");
+            (
+                FrozenTypeEvidenceStatus::OmittedMismatched,
+                Some("optional frozen-type evidence digest omitted: mismatch"),
+            )
+        }
+        Some(_) => {
+            object.remove("browser_type_evidence_eligibility_sha256");
+            (
+                FrozenTypeEvidenceStatus::OmittedMalformed,
+                Some("optional frozen-type evidence digest omitted: malformed"),
+            )
+        }
+    };
+    let normalized_bytes = custody::canonical_json_bytes(&value);
+    let pins: ManifestPinSet = serde_json::from_value(value).map_err(|error| {
+        let text = error.to_string();
+        if text.contains("missing field") {
+            ManifestPinError::MissingField("browser_plane_pins")
+        } else {
+            ManifestPinError::InvalidField("browser_plane_pins")
+        }
+    })?;
+    pins.validate()?;
+    Ok(ParsedManifestPins {
+        pins,
+        report: ManifestPinParseReport {
+            frozen_type_evidence: status,
+            messages: message.into_iter().collect(),
+        },
+        canonical_bytes: normalized_bytes,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityGateInputs {
+    pub common_artifacts_eligible: bool,
+    pub extraction_evidence_eligible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityEligibility {
+    pub capability: &'static str,
+    pub eligible: bool,
+    pub requires_extraction: bool,
+}
+
+pub fn capability_relative_eligibility(
+    pins: &ManifestPinSet,
+    capability: &str,
+    gates: CapabilityGateInputs,
+) -> CapabilityEligibility {
+    let requires_extraction = matches!(capability, "browser.snapshot" | "browser.click");
+    let known = matches!(
+        capability,
+        "browser.navigate"
+            | "browser.snapshot"
+            | "browser.click"
+            | "browser.screenshot"
+            | "browser.click_point"
+            | "browser.wait_for"
+    );
+    let eligible = known
+        && pins.validate().is_ok()
+        && gates.common_artifacts_eligible
+        && (!requires_extraction
+            || (pins.extraction_group_eligible() && gates.extraction_evidence_eligible));
+    CapabilityEligibility {
+        capability: match capability {
+            "browser.navigate" => "browser.navigate",
+            "browser.snapshot" => "browser.snapshot",
+            "browser.click" => "browser.click",
+            "browser.screenshot" => "browser.screenshot",
+            "browser.click_point" => "browser.click_point",
+            "browser.wait_for" => "browser.wait_for",
+            _ => "",
+        },
+        eligible,
+        requires_extraction,
+    }
+}
+
+pub fn capability_is_eligible(
+    pins: &ManifestPinSet,
+    capability: &str,
+    gates: CapabilityGateInputs,
+) -> bool {
+    capability_relative_eligibility(pins, capability, gates).eligible
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1582,306 +1884,4 @@ mod tests {
             "missing input and implementation failure must be distinct outcomes"
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// Browser-plane release pins: values that identify the exact contracts and
-// policies used by the browser-facing execution plane.
-// ---------------------------------------------------------------------------
-
-/// The closed top-level browser-plane pin object. It is kept separate from
-/// tool JSON schemas so release tooling and browser-facing protocol messages
-/// serialize and reuse exactly the same pin bytes.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManifestPinSet {
-    pub schema: String,
-    pub spec_a_contract_sha256: String,
-    pub spec_b2_contract_bundle_sha256: String,
-    pub browser_custody_sha256: String,
-    pub browser_address_policy_sha256: String,
-    pub browser_connector_evidence_sha256: String,
-    pub browser_connector_runner_revision: String,
-    pub browser_connector_test_plan_sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub browser_extraction_corpus_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub browser_extraction_evidence_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub browser_extraction_runner_revision: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub browser_type_evidence_eligibility_sha256: Option<String>,
-}
-
-pub const MANIFEST_PINS_SCHEMA: &str = "ck-browser-plane-pins/v1";
-pub type BrowserPlanePins = ManifestPinSet;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrozenTypeEvidenceStatus {
-    Absent,
-    Accepted,
-    OmittedMalformed,
-    OmittedMismatched,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestPinParseReport {
-    pub frozen_type_evidence: FrozenTypeEvidenceStatus,
-    pub messages: Vec<&'static str>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedManifestPins {
-    pub pins: ManifestPinSet,
-    pub report: ManifestPinParseReport,
-    pub canonical_bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ManifestPinError {
-    InvalidJson,
-    NonCanonical,
-    UnknownField(String),
-    MissingField(&'static str),
-    InvalidField(&'static str),
-}
-
-impl ManifestPinSet {
-    pub fn parse(
-        bytes: &[u8],
-        expected_frozen_type_digest: &str,
-    ) -> Result<ParsedManifestPins, ManifestPinError> {
-        parse_manifest_pins(bytes, expected_frozen_type_digest)
-    }
-
-    pub fn validate(&self) -> Result<(), ManifestPinError> {
-        self.validate_common()
-    }
-
-    /// Validate fields that gate every minted capability. Extraction pins are
-    /// checked separately because snapshot consumers may be suppressed while
-    /// navigate, screenshot, click-point, and wait-for remain live.
-    pub fn validate_common(&self) -> Result<(), ManifestPinError> {
-        if self.schema != MANIFEST_PINS_SCHEMA {
-            return Err(ManifestPinError::InvalidField("schema"));
-        }
-        for (name, value) in [
-            ("spec_a_contract_sha256", &self.spec_a_contract_sha256),
-            (
-                "spec_b2_contract_bundle_sha256",
-                &self.spec_b2_contract_bundle_sha256,
-            ),
-            ("browser_custody_sha256", &self.browser_custody_sha256),
-            (
-                "browser_address_policy_sha256",
-                &self.browser_address_policy_sha256,
-            ),
-            (
-                "browser_connector_evidence_sha256",
-                &self.browser_connector_evidence_sha256,
-            ),
-            (
-                "browser_connector_test_plan_sha256",
-                &self.browser_connector_test_plan_sha256,
-            ),
-        ] {
-            if !custody::valid_digest(value) {
-                return Err(ManifestPinError::InvalidField(name));
-            }
-        }
-        if !(1..=256).contains(&self.browser_connector_runner_revision.len())
-            || matches!(
-                self.browser_connector_runner_revision
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "placeholder" | "tbd" | "unknown"
-            )
-        {
-            return Err(ManifestPinError::InvalidField(
-                "browser_connector_runner_revision",
-            ));
-        }
-        // The legacy type-route digest is optional and non-blocking. Invalid or
-        // mismatched candidates are omitted by `parse_manifest_pins`; they never
-        // gate a newly minted browser capability.
-        Ok(())
-    }
-
-    /// Whether the extraction pins are present and usable as a group.
-    ///
-    /// The three are eligible together or not at all. A partly supplied group is
-    /// refused for the same reason an absent one is, which is deliberate: the
-    /// pins describe one artifact set, and two of three would gate a capability
-    /// on evidence that does not cover it.
-    pub fn extraction_group_eligible(&self) -> bool {
-        let extraction = [
-            self.browser_extraction_corpus_sha256.as_ref(),
-            self.browser_extraction_evidence_sha256.as_ref(),
-            self.browser_extraction_runner_revision.as_ref(),
-        ];
-        if extraction.iter().any(Option::is_none) {
-            return false;
-        }
-        let (Some(corpus), Some(evidence), Some(revision)) = (
-            self.browser_extraction_corpus_sha256.as_ref(),
-            self.browser_extraction_evidence_sha256.as_ref(),
-            self.browser_extraction_runner_revision.as_ref(),
-        ) else {
-            return false;
-        };
-        custody::valid_digest(corpus)
-            && custody::valid_digest(evidence)
-            && (1..=256).contains(&revision.len())
-            && !matches!(
-                revision.to_ascii_lowercase().as_str(),
-                "placeholder" | "tbd" | "unknown"
-            )
-    }
-
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        custody::canonical_json_bytes(&serde_json::to_value(self).expect("manifest pins serialize"))
-    }
-}
-
-/// Parse a canonical pin object. The optional pin for the expected frozen
-/// browser type is handled differently: if it is invalid or does not match the
-/// expected digest, report and remove it instead of blocking a minted action.
-///
-/// The expected digest is required rather than optional. It was optional, and a
-/// caller passing nothing got [`FrozenTypeEvidenceStatus::Accepted`] for any
-/// well-formed digest -- a verified-looking answer produced without comparing
-/// anything. A caller that does not know the value it expects is exactly the one
-/// that must not be told the pin was accepted, and it can pass the digest it
-/// believes correct to have that belief checked. Compare
-/// [`browser_type::validate_evidence_eligibility`], which refuses outright when
-/// a digest is missing.
-pub fn parse_manifest_pins(
-    bytes: &[u8],
-    expected_frozen_type_digest: &str,
-) -> Result<ParsedManifestPins, ManifestPinError> {
-    let mut value: Value =
-        serde_json::from_slice(bytes).map_err(|_| ManifestPinError::InvalidJson)?;
-    if custody::canonical_json_bytes(&value) != bytes {
-        return Err(ManifestPinError::NonCanonical);
-    }
-    let object = value.as_object_mut().ok_or(ManifestPinError::InvalidJson)?;
-    let allowed = [
-        "schema",
-        "spec_a_contract_sha256",
-        "spec_b2_contract_bundle_sha256",
-        "browser_custody_sha256",
-        "browser_address_policy_sha256",
-        "browser_connector_evidence_sha256",
-        "browser_connector_runner_revision",
-        "browser_connector_test_plan_sha256",
-        "browser_extraction_corpus_sha256",
-        "browser_extraction_evidence_sha256",
-        "browser_extraction_runner_revision",
-        "browser_type_evidence_eligibility_sha256",
-    ];
-    if let Some(field) = object
-        .keys()
-        .find(|field| !allowed.contains(&field.as_str()))
-    {
-        return Err(ManifestPinError::UnknownField(field.clone()));
-    }
-    let candidate = object
-        .get("browser_type_evidence_eligibility_sha256")
-        .cloned();
-    let (status, message) = match candidate {
-        None => (FrozenTypeEvidenceStatus::Absent, None),
-        Some(Value::String(value))
-            if custody::valid_digest(&value) && expected_frozen_type_digest == value =>
-        {
-            (FrozenTypeEvidenceStatus::Accepted, None)
-        }
-        Some(Value::String(_)) => {
-            object.remove("browser_type_evidence_eligibility_sha256");
-            (
-                FrozenTypeEvidenceStatus::OmittedMismatched,
-                Some("optional frozen-type evidence digest omitted: mismatch"),
-            )
-        }
-        Some(_) => {
-            object.remove("browser_type_evidence_eligibility_sha256");
-            (
-                FrozenTypeEvidenceStatus::OmittedMalformed,
-                Some("optional frozen-type evidence digest omitted: malformed"),
-            )
-        }
-    };
-    let normalized_bytes = custody::canonical_json_bytes(&value);
-    let pins: ManifestPinSet = serde_json::from_value(value).map_err(|error| {
-        let text = error.to_string();
-        if text.contains("missing field") {
-            ManifestPinError::MissingField("browser_plane_pins")
-        } else {
-            ManifestPinError::InvalidField("browser_plane_pins")
-        }
-    })?;
-    pins.validate()?;
-    Ok(ParsedManifestPins {
-        pins,
-        report: ManifestPinParseReport {
-            frozen_type_evidence: status,
-            messages: message.into_iter().collect(),
-        },
-        canonical_bytes: normalized_bytes,
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapabilityGateInputs {
-    pub common_artifacts_eligible: bool,
-    pub extraction_evidence_eligible: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapabilityEligibility {
-    pub capability: &'static str,
-    pub eligible: bool,
-    pub requires_extraction: bool,
-}
-
-pub fn capability_relative_eligibility(
-    pins: &ManifestPinSet,
-    capability: &str,
-    gates: CapabilityGateInputs,
-) -> CapabilityEligibility {
-    let requires_extraction = matches!(capability, "browser.snapshot" | "browser.click");
-    let known = matches!(
-        capability,
-        "browser.navigate"
-            | "browser.snapshot"
-            | "browser.click"
-            | "browser.screenshot"
-            | "browser.click_point"
-            | "browser.wait_for"
-    );
-    let eligible = known
-        && pins.validate().is_ok()
-        && gates.common_artifacts_eligible
-        && (!requires_extraction
-            || (pins.extraction_group_eligible() && gates.extraction_evidence_eligible));
-    CapabilityEligibility {
-        capability: match capability {
-            "browser.navigate" => "browser.navigate",
-            "browser.snapshot" => "browser.snapshot",
-            "browser.click" => "browser.click",
-            "browser.screenshot" => "browser.screenshot",
-            "browser.click_point" => "browser.click_point",
-            "browser.wait_for" => "browser.wait_for",
-            _ => "",
-        },
-        eligible,
-        requires_extraction,
-    }
-}
-
-pub fn capability_is_eligible(
-    pins: &ManifestPinSet,
-    capability: &str,
-    gates: CapabilityGateInputs,
-) -> bool {
-    capability_relative_eligibility(pins, capability, gates).eligible
 }

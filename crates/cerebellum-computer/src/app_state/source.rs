@@ -1369,20 +1369,6 @@ impl AppStateSource for UnsupportedAppStateSource {
     }
 }
 
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-
-    #[test]
-    fn unsupported_sources_cannot_select_text() {
-        let handle: ElementHandle = std::sync::Arc::new(FixtureElementToken(1));
-        assert_eq!(
-            UnsupportedAppStateSource.select_range(&handle, (0, 4)),
-            Err(ElementActionError::UnsupportedOnPlatform),
-        );
-    }
-}
-
 /// A token for fixture trees: two tokens name the same element when their
 /// numbers are equal, the way two retained references to one live element
 /// compare equal on a real host.
@@ -1457,5 +1443,19 @@ impl RawElement {
     pub fn with_url(mut self, url: &str) -> Self {
         self.url = Some(url.to_string());
         self
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_sources_cannot_select_text() {
+        let handle: ElementHandle = std::sync::Arc::new(FixtureElementToken(1));
+        assert_eq!(
+            UnsupportedAppStateSource.select_range(&handle, (0, 4)),
+            Err(ElementActionError::UnsupportedOnPlatform),
+        );
     }
 }

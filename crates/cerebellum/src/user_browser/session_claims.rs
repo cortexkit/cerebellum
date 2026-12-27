@@ -52,57 +52,6 @@ impl std::hash::Hash for SessionKey {
     }
 }
 
-#[cfg(test)]
-mod rename_tests {
-    use super::*;
-
-    #[test]
-    fn prefrontal_rename_tab_claim_session_survives_owner_and_epoch_changes() {
-        use std::hash::{Hash, Hasher};
-        for (before, after) in [
-            ("prefrontal-core", "prefrontal"),
-            ("prefrontal", "prefrontal-core"),
-        ] {
-            let mut stamp = crate::computer_grants::tests::stamp("head");
-            stamp.owner = subc_protocol::Principal::Reserved {
-                module_id: before.into(),
-            };
-            let old = SessionKey::new(&stamp);
-            let mut claims = SessionClaims::default();
-            let alias = Route {
-                channel: 1,
-                epoch: 1,
-            };
-            claims.owners.insert(
-                old.clone(),
-                SessionClaim {
-                    alias,
-                    last_call: std::time::Instant::now(),
-                },
-            );
-            stamp.owner = subc_protocol::Principal::Reserved {
-                module_id: after.into(),
-            };
-            stamp.scope_epoch += 1;
-            let new = SessionKey::new(&stamp);
-            assert_eq!(old, new);
-            assert_eq!(old.cmp(&new), std::cmp::Ordering::Equal);
-            let hash = |key: &SessionKey| {
-                let mut state = std::collections::hash_map::DefaultHasher::new();
-                key.hash(&mut state);
-                state.finish()
-            };
-            assert_eq!(hash(&old), hash(&new));
-            assert_eq!(claims.owners.remove(&new).unwrap().alias, alias);
-            stamp.scope_ref.push_str("-different");
-            assert_ne!(old, SessionKey::new(&stamp));
-            stamp.scope_ref = "head".into();
-            stamp.owner = subc_protocol::Principal::Direct;
-            assert_ne!(old, SessionKey::new(&stamp));
-        }
-    }
-}
-
 struct SessionClaim {
     alias: Route,
     last_call: std::time::Instant,
@@ -223,5 +172,56 @@ impl UserBrowser {
     #[cfg(test)]
     pub(super) fn set_claim_clock(&self, now: std::time::Instant) {
         self.sessions.lock().unwrap().clock = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn prefrontal_rename_tab_claim_session_survives_owner_and_epoch_changes() {
+        use std::hash::{Hash, Hasher};
+        for (before, after) in [
+            ("prefrontal-core", "prefrontal"),
+            ("prefrontal", "prefrontal-core"),
+        ] {
+            let mut stamp = crate::computer_grants::tests::stamp("head");
+            stamp.owner = subc_protocol::Principal::Reserved {
+                module_id: before.into(),
+            };
+            let old = SessionKey::new(&stamp);
+            let mut claims = SessionClaims::default();
+            let alias = Route {
+                channel: 1,
+                epoch: 1,
+            };
+            claims.owners.insert(
+                old.clone(),
+                SessionClaim {
+                    alias,
+                    last_call: std::time::Instant::now(),
+                },
+            );
+            stamp.owner = subc_protocol::Principal::Reserved {
+                module_id: after.into(),
+            };
+            stamp.scope_epoch += 1;
+            let new = SessionKey::new(&stamp);
+            assert_eq!(old, new);
+            assert_eq!(old.cmp(&new), std::cmp::Ordering::Equal);
+            let hash = |key: &SessionKey| {
+                let mut state = std::collections::hash_map::DefaultHasher::new();
+                key.hash(&mut state);
+                state.finish()
+            };
+            assert_eq!(hash(&old), hash(&new));
+            assert_eq!(claims.owners.remove(&new).unwrap().alias, alias);
+            stamp.scope_ref.push_str("-different");
+            assert_ne!(old, SessionKey::new(&stamp));
+            stamp.scope_ref = "head".into();
+            stamp.owner = subc_protocol::Principal::Direct;
+            assert_ne!(old, SessionKey::new(&stamp));
+        }
     }
 }

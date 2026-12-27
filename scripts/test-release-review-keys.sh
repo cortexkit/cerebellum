@@ -299,7 +299,7 @@ done
 mkdir "$scratch/wrong-cargo"
 printf '#!/bin/sh\necho "cargo 0.0.0 (fixture)"\n' > "$scratch/wrong-cargo/cargo"
 chmod +x "$scratch/wrong-cargo/cargo"
-refuses 'release builds require Cargo 1.100.0' PATH="$scratch/wrong-cargo:$release_path"
+refuses 'release builds require Cargo 1.101.0' PATH="$scratch/wrong-cargo:$release_path"
 mkdir "$scratch/wrong-rustc"
 cat > "$scratch/wrong-rustc/rustc" <<'EOF'
 #!/usr/bin/env bash
@@ -307,11 +307,11 @@ if [[ $1 == -vV ]]; then printf 'rustc 0.0.0 (fixture)\nrelease: 0.0.0\n'; exit;
 EOF
 printf 'exec %q "$@"\n' "$(PATH="$release_path" command -v rustc)" >> "$scratch/wrong-rustc/rustc"
 chmod +x "$scratch/wrong-rustc/rustc"
-refuses 'release builds require rustc 1.100.0' PATH="$scratch/wrong-rustc:$release_path"
-printf '#!/bin/sh\nprintf "release: 1.100.0\\ncommit-hash: wrong\\n"\n' > "$scratch/wrong-cargo/cargo"
-refuses 'release builds require Cargo 1.100.0' PATH="$scratch/wrong-cargo:$release_path"
-printf '#!/bin/sh\nprintf "release: 1.100.0\\ncommit-hash: wrong\\n"\n' > "$scratch/wrong-rustc/rustc"
-refuses 'release builds require rustc 1.100.0' PATH="$scratch/wrong-rustc:$release_path"
+refuses 'release builds require rustc 1.101.0' PATH="$scratch/wrong-rustc:$release_path"
+printf '#!/bin/sh\nprintf "release: 1.101.0\\ncommit-hash: wrong\\n"\n' > "$scratch/wrong-cargo/cargo"
+refuses 'release builds require Cargo 1.101.0' PATH="$scratch/wrong-cargo:$release_path"
+printf '#!/bin/sh\nprintf "release: 1.101.0\\ncommit-hash: wrong\\n"\n' > "$scratch/wrong-rustc/rustc"
+refuses 'release builds require rustc 1.101.0' PATH="$scratch/wrong-rustc:$release_path"
 
 rustup_home="$scratch/machine-home/.rustup"
 RUSTUP_HOME="$rustup_home" rustup toolchain link release-fixture "$(dirname "$(dirname "$toolchain_rustc")")"

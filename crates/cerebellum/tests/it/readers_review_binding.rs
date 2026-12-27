@@ -18,7 +18,7 @@ fn reviewed() -> String {
         "# The readers key is bound only on a readers release branch.",
         ANCHOR,
         "",
-        "readonly REVIEWED_RUST_VERSION=1.100.0",
+        "readonly REVIEWED_RUST_VERSION=1.101.0",
         "run_build \\",
         "  --locked",
         "if [[ -n ${CI:-} ]]; then",
@@ -130,7 +130,7 @@ fn a_moved_or_doubled_anchor_refuses() {
 
 #[test]
 fn any_other_differing_line_refuses() {
-    let changed = with_line(BINDING).replace("1.100.0", "1.101.0");
+    let changed = with_line(BINDING).replace("1.101.0", "1.102.0");
     assert!(release_script_matches_review(&reviewed(), &changed).is_err());
     let added = with_line(&format!("{BINDING}\necho unreviewed"));
     assert!(release_script_matches_review(&reviewed(), &added).is_err());
