@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 const ALL_EIGHT: &[u8] = br#"{"method":"permission.status","params":{"rows":[{"feature":"mail","permission":"full-disk-access"},{"feature":"contacts","permission":"contacts"},{"feature":"computer-use","permission":"accessibility"},{"feature":"computer-use","permission":"screen-recording"},{"feature":"calendar","permission":"calendars"},{"feature":"messages","permission":"full-disk-access"},{"feature":"computer-use","permission":"input-monitoring"},{"feature":"reminders","permission":"reminders"}]}}"#;
+const COMPUTER_USE: &[u8] = br#"{"method":"permission.status","params":{"rows":[{"feature":"computer-use","permission":"accessibility"},{"feature":"computer-use","permission":"screen-recording"},{"feature":"computer-use","permission":"input-monitoring"}]}}"#;
 const INVALID: &[u8] = br#"{"method":"permission.status","params":{"rows":[]}}"#;
 
 async fn wire_samples() -> BTreeMap<&'static str, Vec<u8>> {
@@ -76,6 +77,25 @@ async fn wire_samples() -> BTreeMap<&'static str, Vec<u8>> {
         ]}})
     );
 
+    // As macOS answers before the person did anything, and after somebody switched
+    // Input Monitoring off for the program.
+    let computer_request = request(COMPUTER_USE);
+    let mut computer = Vec::new();
+    for states in [
+        [State::Unknown, State::Unknown, State::NotRequested],
+        [State::Granted, State::Granted, State::Denied],
+    ] {
+        let features = &["computer-use"];
+        let probe = |rows: Vec<Row>| async move {
+            assert_eq!(rows, [Accessibility, ScreenRecording, InputMonitoring]);
+            let running = |state| matches!(state, State::Granted).then_some(false);
+            let read = |(row, state)| reading(row, state, running(state));
+            Ok(rows.into_iter().zip(states).map(read).collect())
+        };
+        computer.push(exchange(&computer_request, &trusted, features, probe).await);
+    }
+    let [nothing_yet, switched_off] = <[_; 2]>::try_from(computer).ok().unwrap();
+
     let invalid_request = request(INVALID);
     let invalid = exchange(&invalid_request, &trusted, ALL_FEATURES, no_probe).await;
     assert_eq!(invalid.body.as_slice(), br#"{"outcome":"invalid_request"}"#);
@@ -94,6 +114,22 @@ async fn wire_samples() -> BTreeMap<&'static str, Vec<u8>> {
         ("desktop-granted-restart-response.json", restart.body),
         ("desktop-all-eight-request.json", all_request.body),
         ("desktop-all-eight-response.json", all_eight.body),
+        (
+            "desktop-computer-use-nothing-yet-request.json",
+            computer_request.body.clone(),
+        ),
+        (
+            "desktop-computer-use-nothing-yet-response.json",
+            nothing_yet.body,
+        ),
+        (
+            "desktop-input-monitoring-off-request.json",
+            computer_request.body,
+        ),
+        (
+            "desktop-input-monitoring-off-response.json",
+            switched_off.body,
+        ),
         ("desktop-invalid-request.json", invalid_request.body),
         ("desktop-invalid-response.json", invalid.body),
         (
@@ -131,6 +167,22 @@ async fn permission_status_matches_frozen_wire_vectors() {
         (
             "desktop-granted-restart-response.json",
             include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-granted-restart-response.json"),
+        ),
+        (
+            "desktop-computer-use-nothing-yet-request.json",
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-computer-use-nothing-yet-request.json"),
+        ),
+        (
+            "desktop-computer-use-nothing-yet-response.json",
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-computer-use-nothing-yet-response.json"),
+        ),
+        (
+            "desktop-input-monitoring-off-request.json",
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-input-monitoring-off-request.json"),
+        ),
+        (
+            "desktop-input-monitoring-off-response.json",
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-input-monitoring-off-response.json"),
         ),
         (
             "desktop-invalid-request.json",
