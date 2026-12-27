@@ -139,6 +139,34 @@ impl FleetIdentity {
         }
     }
 
+    /// Agents and Projects that knows only this Fonso.
+    #[cfg(test)]
+    pub(crate) fn naming(agent_id: &str, name: &str) -> Self {
+        use crate::login_capture::vault::{BoxFuture, VaultReachError, VaultRoute};
+
+        #[derive(Clone)]
+        struct Fleet(Vec<u8>);
+
+        impl CookieVault for Fleet {
+            fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
+                Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn VaultRoute>) })
+            }
+        }
+
+        impl VaultRoute for Fleet {
+            fn call<'a>(
+                &'a mut self,
+                _request: &'a [u8],
+            ) -> BoxFuture<'a, Result<Vec<u8>, VaultReachError>> {
+                Box::pin(async { Ok(self.0.clone()) })
+            }
+        }
+
+        let agents = [serde_json::json!({"agentId": agent_id, "displayName": name})];
+        let reply = serde_json::json!({"result": {"token": "fleet", "agents": agents}});
+        Self::for_test(Fleet(serde_json::to_vec(&reply).unwrap()))
+    }
+
     pub async fn name(&self, agent_id: &str) -> Option<String> {
         read_name(self.route.as_ref(), agent_id).await
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ability_grants::card_text::FleetIdentity;
 
 /// The card without the offer, byte for byte, apart from the id and lifetime
 /// that every card gets anew.
@@ -54,6 +55,38 @@ async fn the_offer_adds_exactly_the_recorded_choice() {
     // The address is in the label and the preview, and nowhere else.
     without["transient_preview"]["text"] = json!("");
     assert!(!without.to_string().contains("example.com"));
+}
+
+/// The person reads who may send from then on, in the English and in what an app makes
+/// its own sentence from. A long name and a long address together must not cost the choice.
+#[tokio::test]
+async fn the_choice_names_the_fonso_if_there_is_room() {
+    let long = "N".repeat(100);
+    let far = format!("zoe@{}.example.com", "d".repeat(60));
+    for (name, to, said) in [
+        ("Cedar", "zoe@example.com", "Cedar"),
+        (long.as_str(), "zoe@example.com", long.as_str()),
+        (long.as_str(), far.as_str(), "this Fonso"),
+    ] {
+        let f = rig_with(&Fake::sole_owner());
+        f.service.report_features(Some(CingulateFeatures {
+            card_words: true,
+            transient_preview_once: true,
+            option_presence: true,
+            ..Default::default()
+        }));
+        f.planes
+            .management
+            .set_ability_fleet_identity(FleetIdentity::naming(AGENT, name));
+        let input = json!({"from": "From@example.net", "to": [to],
+            "subject": "private-message-marker", "body": "private-body-marker"});
+        let card = ask(&f, &input.to_string()).await.card;
+        let label = format!("Send, and always allow {said} to email {to}");
+        assert_eq!(card["options"][1]["label"], label);
+        let facts = card["words"].to_string();
+        assert_eq!(facts.contains(AGENT), name == said, "{card}");
+        assert_eq!(facts.contains(name), name == said, "{card}");
+    }
 }
 
 type Setup = fn(&mut Fixture, &Disk, Vec<u8>);
@@ -154,7 +187,10 @@ async fn the_sender_and_recipients_decide_whether_the_offer_is_there() {
         let to = to.join(", ");
         if offered {
             let label = asked.card["options"][1]["label"].as_str().unwrap();
-            assert_eq!(label, format!("Send, and always allow this Fonso to email {to}"));
+            assert_eq!(
+                label,
+                format!("Send, and always allow this Fonso to email {to}")
+            );
             assert!(label.len() <= 200);
         } else {
             assert_eq!(fixed(&asked.card), two_buttons(&preview(&to)));

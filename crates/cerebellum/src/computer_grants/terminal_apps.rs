@@ -11,7 +11,6 @@
 
 use super::AppCode;
 use crate::consent_card::{Fonso, Phrase};
-use cerebellum_ability::label::clean_app_name;
 use cerebellum_computer::platform::windows_principal::Principal;
 
 /// The operating systems whose apps are identified in different ways.
@@ -503,14 +502,6 @@ pub(super) fn warning(fonso: Option<&Fonso>) -> Phrase {
     Phrase::TerminalRunsCommands {
         fonso: fonso.cloned(),
     }
-}
-
-/// The Fonso of a card with a name that can stand in a sentence, if it has one.
-pub(super) fn named(id: &str, name: &str) -> Option<Fonso> {
-    Some(Fonso {
-        id: id.into(),
-        name: clean_app_name(name)?,
-    })
 }
 
 /// A terminal as this computer's system identifies it, for tests of the rules.

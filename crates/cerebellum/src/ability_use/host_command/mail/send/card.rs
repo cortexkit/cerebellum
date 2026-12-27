@@ -15,7 +15,7 @@ use crate::{
     },
     consent_card::{
         words::{Members, Texts, Where},
-        Fact, Name, Phrase, Said, MAX_OPTION_LABEL_CHARS,
+        Fact, Fonso, Name, Phrase, Said, MAX_OPTION_LABEL_CHARS,
     },
     fleet_permissions::MailChoice,
 };
@@ -77,14 +77,21 @@ impl Card {
 
 /// The words of the answer that saves a rule for `recipient`, or `None` when
 /// the whole address doesn't fit. A shortened one could look like another.
+/// The name of the Fonso is left out when it's unknown or leaves no room for the address.
 /// `counts` is [`Where::ThisComputer`] for an answer that counts on this computer only,
 /// although the person has others.
-pub(super) fn always_label(recipient: &str, counts: Where) -> Option<Said> {
-    let label = Said::from(Phrase::AlwaysAllowEmailsTo {
-        address: Name::new(recipient),
-        r#where: counts,
-    });
-    (label.english().chars().count() <= MAX_OPTION_LABEL_CHARS).then_some(label)
+pub(super) fn always_label(fonso: Option<&Fonso>, recipient: &str, counts: Where) -> Option<Said> {
+    let label = |fonso| {
+        let label = Said::from(Phrase::AlwaysAllowEmailsTo {
+            fonso,
+            address: Name::new(recipient),
+            r#where: counts,
+        });
+        (label.english().chars().count() <= MAX_OPTION_LABEL_CHARS).then_some(label)
+    };
+    fonso
+        .and_then(|fonso| label(Some(fonso.clone())))
+        .or_else(|| label(None))
 }
 
 /// The answer that saves a permission, as the card offers it.
@@ -104,9 +111,8 @@ pub(super) struct Everywhere {
     pub(super) grants: Arc<AgentGrants>,
 }
 
-/// The card names no Fonso in its own text. Browser and Computer Use knows
-/// only the Fonso's internal id, and the apps already name the asking Fonso
-/// in the card's header from the verified subject Approvals serves.
+/// Only the answer that saves a permission names the Fonso. The apps name it above
+/// the card, too, from the verified subject that Approvals serves.
 pub(super) struct Preview {
     pub(super) review_id: String,
     pub(super) text: String,
@@ -235,8 +241,9 @@ pub(super) async fn open(
 #[cfg(all(test, mail_reviewed))]
 pub(crate) fn samples() -> Vec<(&'static str, Value)> {
     let recipient = "anna@example.com";
-    let label = || always_label(recipient, Where::Unsaid).unwrap();
-    let here = || always_label(recipient, Where::ThisComputer).unwrap();
+    let cedar = Fonso::named("agent-cedar", "Cedar");
+    let label = || always_label(cedar.as_ref(), recipient, Where::Unsaid).unwrap();
+    let here = || always_label(cedar.as_ref(), recipient, Where::ThisComputer).unwrap();
     let text = "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve.";
     let shown = |card: Card, always| {
         let preview = Preview {
@@ -264,6 +271,13 @@ pub(crate) fn samples() -> Vec<(&'static str, Value)> {
     vec![
         ("email", shown(Card::SEND, None)),
         ("email-always", shown(Card::SEND, once(label()))),
+        (
+            "email-always-without-a-name",
+            shown(
+                Card::SEND,
+                once(always_label(None, recipient, Where::Unsaid).unwrap()),
+            ),
+        ),
         (
             "email-always-on-this-computer",
             shown(Card::SEND, once(here())),

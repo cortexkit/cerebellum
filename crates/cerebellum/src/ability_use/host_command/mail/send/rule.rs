@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     agent_grants::shared_rows::row_id,
-    consent_card::{words::Where, Said},
+    consent_card::{words::Where, Fonso, Said},
     email_rules::{
         from_card::NotSaved,
         matching::{Evaluation, Path, SendScope},
@@ -81,7 +81,8 @@ impl Services {
         if !sender.can_have_rule {
             return None;
         }
-        let label = card::always_label(recipient, Where::Unsaid)?;
+        let fonso = self.fonso(cutoff).await;
+        let label = card::always_label(fonso.as_ref(), recipient, Where::Unsaid)?;
         let store = &self.management.email_rules;
         let rules = store.lock_commit_rules(cutoff).await.ok()?;
         let current_self = timeout_at(cutoff, self.computer()).await.ok()?;
@@ -103,7 +104,7 @@ impl Services {
             return Some(Offer { always, cutoff });
         }
         // The card then says where each answer counts, or doesn't have it.
-        let here = card::always_label(recipient, Where::ThisComputer)?;
+        let here = card::always_label(fonso.as_ref(), recipient, Where::ThisComputer)?;
         let everywhere = if can_be_signed {
             let everywhere = self.for_every_computer(sender, recipient, &here);
             timeout_at(cutoff, everywhere).await.ok()?
@@ -113,6 +114,13 @@ impl Services {
         let label = if everywhere.is_some() { label } else { here };
         let always = card::Always { label, everywhere };
         Some(Offer { always, cutoff })
+    }
+
+    /// The asking Fonso by its name, if the name can be read in time.
+    async fn fonso(&self, cutoff: Instant) -> Option<Fonso> {
+        let names = self.management.ability_fleet_identity()?;
+        let name = timeout_at(cutoff, names.name(&self.agent)).await.ok()??;
+        Fonso::named(&self.agent, &name)
     }
 
     /// The answer as a permission for all of the person's computers, if it can be one now.

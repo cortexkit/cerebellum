@@ -12,7 +12,7 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cerebellum_ability::label::{ANOTHER_MAIL_ACCOUNT, UNNAMED_APP};
+use cerebellum_ability::label::{clean_app_name, ANOTHER_MAIL_ACCOUNT, UNNAMED_APP};
 use cerebellum_ability::package::mail_address_texts as mail;
 use cortexkit_causes::{
     As, Join, Phrase as SentPhrase, PhraseDefinition, Text, ThingOf, Value as SentValue, ValueSpec,
@@ -333,6 +333,17 @@ impl PhraseValue for Names {
 pub(crate) struct Fonso {
     pub id: String,
     pub name: String,
+}
+
+impl Fonso {
+    /// The Fonso with its name as it can stand in a sentence. `None` if nothing of the
+    /// name can be shown.
+    pub(crate) fn named(id: &str, name: &str) -> Option<Self> {
+        Some(Self {
+            id: id.into(),
+            name: clean_app_name(name)?,
+        })
+    }
 }
 
 impl PhraseValue for Fonso {
@@ -746,9 +757,13 @@ phrases! {
     AlwaysAllowComputer = "always_allow_computer", BUTTON,
         "The answer that lets a Fonso use every app but terminals, the mouse and the keyboard until the person takes it back.":
         "Always allow the whole computer, except terminals",
-    AlwaysAllowEmailsTo { address: Name, r#where: Where } = "always_allow_emails_to", BUTTON,
-        "The answer that sends this email and lets the Fonso send every later one from the same sender to this address without asking. \"where\" is \"this_computer\" if it counts on this one only although the person has others.":
-        format!("Send, and always allow this Fonso to email {address}{}", r#where.suffix()),
+    AlwaysAllowEmailsTo { fonso: Option<Fonso>, address: Name, r#where: Where } = "always_allow_emails_to", BUTTON,
+        "The answer that sends this email and lets this Fonso send every later one from the same sender to this address without asking. The name of the Fonso can be missing. \"where\" is \"this_computer\" if it counts on this one only although the person has others.":
+        format!(
+            "Send, and always allow {} to email {address}{}",
+            fonso.as_ref().map_or("this Fonso", |fonso| &fonso.name),
+            r#where.suffix()
+        ),
     AlwaysAllowOnListedSites { r#where: Where } = "always_allow_on_listed_sites", BUTTON,
         "The answer that allows the access until the person takes it back, if the names of the sites are too long for a button. They stand below it.":
         format!("Always allow on the sites named below{}", r#where.suffix()),

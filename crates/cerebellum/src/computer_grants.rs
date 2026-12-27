@@ -54,6 +54,7 @@ use crate::cingulate_client::desk::{
 };
 use crate::cingulate_client::live_call::{LiveCall, NotLive};
 use crate::cingulate_client::wire::{Execution, Record};
+use crate::consent_card::Fonso;
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::health_sentences::Sentence;
 use crate::CancelHandle;
@@ -2706,7 +2707,7 @@ impl ComputerGrants {
             .holder
             .as_ref()
             .zip(agent_name)
-            .and_then(|(holder, name)| terminal_apps::named(holder.agent_id(), name));
+            .and_then(|(holder, name)| Fonso::named(holder.agent_id(), name));
         let body = question_body_for_scope(
             need,
             &offered,
@@ -3278,7 +3279,7 @@ pub(crate) fn sample_question(
     signature_changed: bool,
     fonso: Option<&str>,
 ) -> Value {
-    let fonso = fonso.and_then(|name| terminal_apps::named("agent-cedar", name));
+    let fonso = fonso.and_then(|name| Fonso::named("agent-cedar", name));
     question_body_for_scope(
         need,
         offered,
@@ -3306,7 +3307,7 @@ fn question_body_for_scope(
     offered: &[&'static str],
     signature_changed: bool,
     identity: Option<&AppIdentity>,
-    fonso: Option<&crate::consent_card::Fonso>,
+    fonso: Option<&Fonso>,
     #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
 ) -> Value {
     use crate::consent_card::*;
