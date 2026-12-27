@@ -431,7 +431,7 @@ async fn press_guard_stops_a_row_inserted_after_the_last_look(
     assert_eq!(reply.terminal, Terminal::Completed, "{reply:?}");
     let shown = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
     assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
-    let (fresh, backend) = read_control(bridge, &tab, "BUTTON").await;
+    let (_, backend) = read_control(bridge, &tab, "BUTTON").await;
     let tree = invoke(bridge, json!({"version":2,"action":"cdp","tab":tab,"commands":[{"method":"Page.getFrameTree","params":{}}]})).await.result.unwrap();
     let frame = &tree["results"][0]["result"]["frameTree"]["frame"];
     let scope = |method: &str, params: Value| {
@@ -439,29 +439,42 @@ async fn press_guard_stops_a_row_inserted_after_the_last_look(
         "frame_id":frame["id"],"loader_id":frame["loaderId"],"session_id":"root"})
     };
     let mouse = |kind, y| json!({"type":kind,"x":47,"y":y,"button":"left","clickCount":1});
-    let click = |y, reading: &Value| {
-        let mut press = mouse("mousePressed", y);
-        press["clickTarget"] =
-            json!({"backendNodeId":backend,"approvedBackendNodeId":backend,"rowAncestors":[]});
-        invoke(
-            bridge,
-            json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
-            "interaction_epoch":reading["interaction_epoch"],"observer_continuity":reading["observer_continuity"],"commands":[
-                scope("Emulation.setFocusEmulationEnabled", json!({"enabled":true})),
-                scope("Input.dispatchMouseEvent", press),
-                scope("Input.dispatchMouseEvent", mouse("mouseReleased", y)),
-            ]}),
-        )
+    // A busy computer can take seconds to draw the new tab, and the extension
+    // presses nothing before that. So read and press again until it has.
+    let click = async |y| {
+        let end = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (reading, _) = read_control(bridge, &tab, "BUTTON").await;
+            let mut press = mouse("mousePressed", y);
+            press["clickTarget"] =
+                json!({"backendNodeId":backend,"approvedBackendNodeId":backend,"rowAncestors":[]});
+            let reply = invoke(
+                bridge,
+                json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+                "interaction_epoch":reading["interaction_epoch"],"observer_continuity":reading["observer_continuity"],"commands":[
+                    scope("Emulation.setFocusEmulationEnabled", json!({"enabled":true})),
+                    scope("Input.dispatchMouseEvent", press),
+                    scope("Input.dispatchMouseEvent", mouse("mouseReleased", y)),
+                ]}),
+            )
+            .await;
+            let undrawn = reply
+                .extension_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("\"viewport_not_ready\""));
+            if !undrawn || tokio::time::Instant::now() >= end {
+                return reply;
+            }
+        }
     };
-    let stopped = click(23, &fresh).await;
+    let stopped = click(23).await;
     assert_eq!(stopped.terminal, Terminal::Refused, "{stopped:?}");
     assert_eq!(stopped.input_dispatched, Some(false), "{stopped:?}");
     let refusal: Value =
         serde_json::from_str(stopped.extension_reason.as_deref().unwrap()).unwrap();
     assert_eq!(refusal["reason"], "target_moved", "{refusal}");
 
-    let (after, _) = read_control(bridge, &tab, "BUTTON").await;
-    let second = click(63, &after).await;
+    let second = click(63).await;
     assert_eq!(second.terminal, Terminal::Completed, "{second:?}");
     let (after, _) = read_control(bridge, &tab, "BUTTON").await;
     let nodes = after["results"][3]["result"]["nodes"].as_array().unwrap();
@@ -471,7 +484,9 @@ async fn press_guard_stops_a_row_inserted_after_the_last_look(
             .filter_map(|node| node["attributes"].as_array())
             .find(|attrs| {
                 attrs
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .any(|pair| pair[0] == "id" && pair[1] == id)
             })
             .unwrap()
