@@ -406,7 +406,7 @@ fn sources() -> BTreeMap<String, String> {
 
 /// The translators work on each entry, so none stands there for nothing.
 #[test]
-fn every_phrase_of_the_list_is_used_on_a_card() {
+fn every_phrase_of_the_list_is_used_on_a_card_or_permission_row() {
     let mut sources = sources();
     // The type itself uses one of them. In the list the names stand without `Phrase::`.
     let own = include_str!("../words.rs");

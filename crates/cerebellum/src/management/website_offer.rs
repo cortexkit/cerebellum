@@ -403,10 +403,6 @@ impl From<WebsiteAccessOffer> for SiteAccess {
     }
 }
 
-pub(crate) fn access_name(offer: WebsiteAccessOffer) -> &'static str {
-    SiteAccess::from(offer).name()
-}
-
 /// The card's first line and the facts that explain its access levels.
 ///
 /// The first line names the browser and the level offered on the listed

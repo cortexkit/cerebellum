@@ -1,7 +1,7 @@
 use super::*;
 use crate::agent_grants::{
-    AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, GrantDemand,
-    InMemoryAgentGrantStorage, LegacyGrantSource,
+    AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, BrowserTarget,
+    GrantDemand, InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 use crate::browser_standing_grants::WallClock;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
@@ -23,6 +23,7 @@ mod labels;
 mod mail_withdrawals;
 mod retained;
 mod routes;
+mod samples;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
 
@@ -306,31 +307,29 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
     ))
     .unwrap();
     if name.starts_with("provider-list") {
-        // The frozen contract examples omit allowed actions in site labels.
-        // Keep their shape, lifetimes and provenance pinned, but compare the
-        // display text against a literal served-reply golden instead.
-        //
-        // The frozen examples also use the former scope labels in the site and
-        // app rows. Only those scope labels are swapped, and only
-        // after checking the frozen row holds exactly the former text and the
-        // served golden exactly the current text; every other byte still
-        // comes from the frozen example.
-        const RENAMED_SCOPES: [(&str, &str, &str); 4] = [
+        // Take only the display fields from the served-reply golden. The frozen
+        // examples still pin every other field, including lifetimes and provenance.
+        const RENAMED_SCOPES: [(&str, &str, &str); 5] = [
             (
                 "grt_01",
                 "the app TextEdit",
-                "the app com.apple.TextEdit",
+                "The app com.apple.TextEdit",
             ),
-            ("grt_05", "the app Preview", "the app com.apple.Preview"),
+            (
+                "grt_02",
+                "the whole computer, including your mouse and keyboard",
+                "The whole computer, including your mouse and keyboard",
+            ),
+            ("grt_05", "the app Preview", "The app com.apple.Preview"),
             (
                 "grt_03",
                 "the site github.com in the agent browser",
-                "github.com and its subdomains in the Fonso browser. Only over HTTPS on the standard port (443).",
+                "github.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
             ),
             (
                 "grt_04",
                 "every site in the agent browser",
-                "eligible public sites in the Fonso browser. Ends early if Browser and Computer Use restarts.",
+                "All public websites, in the Fonso's own browser. Ends early if Browser and Computer Use restarts.",
             ),
         ];
         let mut original: Value = serde_json::from_slice(&canonical).unwrap();
@@ -343,6 +342,7 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
                 .find(|rendered| rendered["id"] == row["id"])
                 .unwrap();
             row["subject_label"] = rendered["subject_label"].clone();
+            row["words"] = rendered["words"].clone();
             if let Some((_, frozen, current)) =
                 RENAMED_SCOPES.iter().find(|(id, ..)| row["id"] == *id)
             {
@@ -536,11 +536,11 @@ async fn provider_filters_agent_machine_and_target_labels_without_leaking_worker
     let user = reply["grants"].as_array().unwrap().last().unwrap();
     assert_eq!(
         user["subject_label"],
-        "github.com and its subdomains: Edit in the person's Chrome"
+        "github.com and its subdomains: Edit · Your Chrome"
     );
     assert_eq!(
         user["scope_label"],
-        "github.com and its subdomains in the person's Chrome. Only over HTTPS on the standard port (443). Ends early if Browser and Computer Use restarts."
+        "github.com and its subdomains, in your Chrome. Only over HTTPS on the standard port (443). Ends early if Browser and Computer Use restarts."
     );
     assert_eq!(
         call(&planes, aggregator(), REVOKE, json!({"id":"foreign"}))
