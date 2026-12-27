@@ -599,14 +599,21 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
     // Every front is bound to the admitted process generation, whatever the
     // unit: a picture or a keystroke is never fronted for a process that has
     // since taken over the pid.
-    fn request_front(&mut self, pid: u32) -> bool {
-        self.request_front_while(pid, &mut || true)
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
+        let mut leave = Some(leave);
+        self.request_front_while(pid, &mut || leave.take())
     }
 
-    fn request_front_while(&mut self, pid: u32, permitted: &mut dyn FnMut() -> bool) -> bool {
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         self.request_front_with(pid, |still_ours| {
-            cerebellum_macos::request_frontmost_while(pid, &mut || still_ours() && permitted())
-                .is_ok()
+            cerebellum_macos::request_frontmost_while(pid, &mut || {
+                still_ours() && permitted().is_some()
+            })
+            .is_ok()
         })
     }
 
@@ -1039,11 +1046,23 @@ impl FrontingSession for MacFrontingSession {
         cerebellum_macos::frontmost_process_id().and_then(|pid| u32::try_from(pid).ok())
     }
 
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
         cerebellum_macos::request_frontmost(pid).is_ok()
     }
 
-    fn request_granted_front(&mut self, grant: &ProcessGrant) -> bool {
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
+        cerebellum_macos::request_frontmost_while(pid, &mut || permitted().is_some()).is_ok()
+    }
+
+    fn request_granted_front(
+        &mut self,
+        grant: &ProcessGrant,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         use super::process_event::mac_process_generation;
         let Ok(start_time_micros) = grant.process_generation_evidence.parse() else {
             return false;
@@ -1056,7 +1075,12 @@ impl FrontingSession for MacFrontingSession {
             }),
             pid,
             || mac_process_generation(pid),
-            |still_ours| cerebellum_macos::request_frontmost_while(pid, still_ours).is_ok(),
+            |still_ours| {
+                cerebellum_macos::request_frontmost_while(pid, &mut || {
+                    still_ours() && permitted().is_some()
+                })
+                .is_ok()
+            },
         )
     }
 

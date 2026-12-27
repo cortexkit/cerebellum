@@ -1,12 +1,12 @@
-use super::{ElementJournal, JournalStorage, Redactor, SeverityTaxonomy, Value};
+use super::Value;
 use crate::computer_capability::fronting::Fronting;
 use cerebellum_computer::platform::{windows::fronting::BackgroundForeground, ProcessGrant};
 
 pub(super) fn sample_mutation<T>(
     target: &ProcessGrant,
     admitted: bool,
-    mutate: impl FnOnce() -> T,
-) -> (T, Option<Fronting>) {
+    mutate: impl FnOnce() -> Result<T, Value>,
+) -> Result<(T, Option<Fronting>), Value> {
     sample_with(BackgroundForeground::sample(), mutate, |before| {
         before
             .after_mutation(admitted, target)
@@ -16,24 +16,15 @@ pub(super) fn sample_mutation<T>(
 
 fn sample_with<T, S>(
     before: S,
-    mutate: impl FnOnce() -> T,
+    mutate: impl FnOnce() -> Result<T, Value>,
     finish: impl FnOnce(S) -> Option<Fronting>,
-) -> (T, Option<Fronting>) {
-    let result = mutate();
-    (result, finish(before))
+) -> Result<(T, Option<Fronting>), Value> {
+    let result = mutate()?;
+    Ok((result, finish(before)))
 }
 
-pub(super) fn apply<
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
->(
-    change: Option<Fronting>,
-    journal: &mut ElementJournal<'_, R, T, S>,
-    mut reply: Value,
-) -> Value {
+pub(super) fn apply(change: Option<Fronting>, mut reply: Value) -> Value {
     if let Some(change) = change {
-        journal.set_fronting(change.record());
         change.apply(&mut reply);
     }
     reply
@@ -63,13 +54,14 @@ mod tests {
                 (),
                 || {
                     mutated.set(true);
-                    Err::<(), _>("provider returned an error")
+                    Ok(Err::<(), _>("provider returned an error"))
                 },
                 |_| {
                     assert!(mutated.get());
                     Some(Fronting::windows_background(status))
                 },
-            );
+            )
+            .unwrap();
             assert_eq!(result, Err("provider returned an error"));
             let mut reply = json!({"outcome":"no_press_action"});
             change.unwrap().apply(&mut reply);
@@ -79,6 +71,12 @@ mod tests {
             assert_eq!(reply["fronting"]["purpose"], "none");
             assert_eq!(reply["fronting"]["restore"], expected);
         }
-        assert!(sample_with((), || Ok::<_, ()>(()), |_| None).1.is_none());
+        assert!(sample_with((), || Ok(()), |_| None).unwrap().1.is_none());
+        assert!(sample_with(
+            (),
+            || Err::<(), _>(json!("stopped")),
+            |_| panic!("nothing to restore")
+        )
+        .is_err());
     }
 }

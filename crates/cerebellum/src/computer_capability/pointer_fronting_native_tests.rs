@@ -229,7 +229,7 @@ async fn native_move_and_scroll_stalled_posts_quarantine_before_terminal_restore
 }
 
 #[tokio::test(start_paused = true)]
-async fn native_move_and_scroll_success_then_failed_restore_reply_and_journal() {
+async fn native_move_and_scroll_success_then_failed_restore_remain_separate() {
     for scroll in [false, true] {
         let (rig, name, arguments) = native_fixture(scroll).await;
         let screen = rig.screen.clone();
@@ -253,13 +253,5 @@ async fn native_move_and_scroll_success_then_failed_restore_reply_and_journal() 
         assert!(!rig.plane.held_input.unconfirmed());
         assert!(!rig.plane.held_input.global_send_outstanding());
         assert!(!rig.lock.held());
-        let rows = journal_results(&rig);
-        let actuation: Vec<_> = rows
-            .iter()
-            .filter(|row| row["outcome"] == "handler_returned")
-            .collect();
-        assert_eq!(actuation.len(), 1, "{rows:?}");
-        assert_eq!(actuation[0]["fronting"]["fronted"], true);
-        assert_eq!(actuation[0]["fronting"]["restore"], "failed", "{rows:?}");
     }
 }

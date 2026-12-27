@@ -133,7 +133,10 @@ impl FrontingBracketHost for ShortcutHost {
     fn frontmost_pid(&mut self) -> Option<u32> {
         desk(&self.shared).frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
         desk(&self.shared).frontmost = Some(pid);
         true
     }
@@ -275,8 +278,20 @@ impl FrontedDispatchHooks for Hooks {
         decision.host = Some(host);
         true
     }
-    fn begin_front_attempt(&mut self, _front_instant_ms: u64) -> bool {
-        true
+    fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
+        crate::dispatch::may_act(
+            &crate::dispatch::OpenGate,
+            || true,
+            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+        )
+        .ok()
+    }
+    fn begin_front_attempt(
+        &mut self,
+        _front_instant_ms: u64,
+        leave: crate::dispatch::MayAct,
+    ) -> Option<crate::dispatch::MayAct> {
+        (true).then_some(leave)
     }
     fn front_attempt_returned(&mut self) {}
     fn decide_restore(&mut self) -> HookedRestore {
@@ -447,9 +462,21 @@ impl FrontedDispatchHooks for GoesOn {
         desk(&self.shared).frontmost = Some(THIRD);
         true
     }
-    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool {
+    fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
+        crate::dispatch::may_act(
+            &crate::dispatch::OpenGate,
+            || true,
+            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+        )
+        .ok()
+    }
+    fn begin_front_attempt(
+        &mut self,
+        front_instant_ms: u64,
+        leave: crate::dispatch::MayAct,
+    ) -> Option<crate::dispatch::MayAct> {
         let (_, gate) = self.registered.last().unwrap();
-        gate.begin_front_attempt(front_instant_ms)
+        (gate.begin_front_attempt(front_instant_ms)).then_some(leave)
     }
     fn front_attempt_returned(&mut self) {}
     fn decide_restore(&mut self) -> HookedRestore {

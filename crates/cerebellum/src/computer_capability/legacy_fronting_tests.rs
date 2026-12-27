@@ -70,19 +70,13 @@ impl Caller {
     }
 }
 
-fn recorder(terminal: &crate::TerminalArbiter) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    terminal.set_late_fronting_recorder(Arc::new(move |record| {
-        tx.send(record).unwrap();
-    }));
-    rx
-}
-
-async fn cleanup(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Value {
-    tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+async fn cleanup(
+    finished: tokio::sync::oneshot::Receiver<cerebellum_computer::dispatch::LateWatchEnd>,
+) -> cerebellum_computer::dispatch::LateWatchEnd {
+    tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
         .await
         .expect("the caller must hand its pending activation to late cleanup")
-        .expect("the cleanup recorder must stay connected")
+        .expect("the late watch must finish")
 }
 
 async fn landing_after_reply(caller: Caller) {
@@ -105,7 +99,7 @@ async fn landing_after_reply(caller: Caller) {
         let reply = caller.call(&rig, &terminal).await;
         caller.assert_failed(&reply);
         assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
-        let mut rx = recorder(&terminal);
+        let finished = terminal.observe_late_watch_for_test();
         {
             let mut state = rig.screen.state();
             // The OS lands independently after the reply, not as an action retry.
@@ -125,27 +119,25 @@ async fn landing_after_reply(caller: Caller) {
         }
         terminal.start_late_fronting(None);
         gate.store(true, Ordering::Release);
-        let record = cleanup(&mut rx).await;
+        let record = cleanup(finished).await;
         assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
-        assert_eq!(record["cleanup"], "restore");
-        assert_eq!(record["previous_pid"], PREVIOUS);
-        assert_eq!(record["target_pid"], TARGET);
-        assert_eq!(record["person_input_during_fronting"], evidence == "input");
+        assert_eq!(record.person_input, evidence == "input");
         if evidence == "quiet" {
-            assert_eq!(record["restore"], "restored");
-            assert_eq!(record["activation_latency_ms"], 800);
+            assert_eq!(record.restore, RestoreStatus::Restored);
+            assert_eq!(record.first_landing_ms, Some(800));
             assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
             assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
         } else {
             // A third app or unknown focus invalidates the restore; neither
             // is evidence that the person used the mouse or keyboard.
-            let word = match evidence {
-                "unreadable" | "gap" => "skipped_coverage",
-                "input" => "skipped_person",
-                "third_app" | "unknown" => "skipped_stale",
-                _ => unreachable!("unexpected evidence {evidence}"),
-            };
-            assert_eq!(record["restore"], word, "{evidence}: {record}");
+            assert!(
+                matches!(record.restore, RestoreStatus::SkippedPerson { .. }),
+                "{evidence}: {record:?}"
+            );
+            assert_eq!(
+                record.coverage_lost,
+                matches!(evidence, "gap" | "unreadable")
+            );
             assert_eq!(rig.screen.log(), ["front:4242"]);
         }
         // Neither capture nor posting may run after the action's frontmost-
@@ -157,7 +149,6 @@ async fn landing_after_reply(caller: Caller) {
             .any(|event| event == "post" || event == "read"));
         caller.assert_failed(&reply);
         assert!(!rig.lock.held());
-        assert!(rx.try_recv().is_err(), "one cleanup row per activation");
     }
 }
 
@@ -351,7 +342,7 @@ async fn legacy_cleanup_cannot_race_a_new_front_on_another_target() {
     Caller::Chord.assert_failed(&reply);
     let gate = Arc::new(AtomicBool::new(false));
     rig.screen.state().late_watch_gate = Some(gate.clone());
-    let mut rx = recorder(&terminal);
+    let finished = terminal.observe_late_watch_for_test();
     terminal.start_late_fronting(None);
     let other = rig
         .call_under(
@@ -366,7 +357,7 @@ async fn legacy_cleanup_cannot_race_a_new_front_on_another_target() {
     );
     assert_eq!(rig.screen.log(), ["front:4242"]);
     gate.store(true, Ordering::Release);
-    assert_eq!(cleanup(&mut rx).await["restore"], "restored");
+    assert_eq!(cleanup(finished).await.restore, RestoreStatus::Restored);
     assert!(!rig.lock.held());
 }
 
@@ -397,9 +388,12 @@ async fn legacy_pending_cancel_and_new_call_outrank_route_close() {
                 state.pending_front_at = None;
             }
             rig.desk.state().frontmost = Some(TARGET);
-            let mut rx = recorder(&terminal);
+            let finished = terminal.observe_late_watch_for_test();
             terminal.start_late_fronting(None);
-            assert_eq!(cleanup(&mut rx).await["restore"], "failed");
+            assert!(matches!(
+                cleanup(finished).await.restore,
+                RestoreStatus::Failed { .. }
+            ));
             assert_eq!(rig.screen.log(), ["front:4242"], "{caller:?}/{stop}");
             assert!(!rig.lock.held());
         }
@@ -429,11 +423,11 @@ async fn legacy_route_close_only_restores_an_already_landed_quiet_target() {
                     Some(if evidence == "third_app" { 999 } else { TARGET });
             }
             crate::terminal_arbiter::cancel_late_fronting_route(namespace(&terminal), 1, 1);
-            let mut rx = recorder(&terminal);
+            let finished = terminal.observe_late_watch_for_test();
             terminal.start_late_fronting(None);
-            let record = cleanup(&mut rx).await;
+            let record = cleanup(finished).await;
             if evidence == "quiet" {
-                assert_eq!(record["restore"], "restored");
+                assert_eq!(record.restore, RestoreStatus::Restored);
                 assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
             } else {
                 assert_eq!(rig.screen.log(), ["front:4242"], "{caller:?}/{evidence}");
@@ -452,7 +446,7 @@ async fn legacy_route_close_only_restores_an_already_landed_quiet_target() {
 }
 
 #[tokio::test]
-async fn legacy_late_cleanup_has_one_absolute_end_and_releases_before_journaling() {
+async fn legacy_late_cleanup_has_one_absolute_end_and_releases_its_lock() {
     for caller in CALLERS {
         let rig = caller.rig().await;
         rig.screen.state().front_delay_ms = Some(6000);
@@ -460,38 +454,15 @@ async fn legacy_late_cleanup_has_one_absolute_end_and_releases_before_journaling
         let reply = caller.call(&rig, &terminal).await;
         caller.assert_failed(&reply);
         rig.screen.state().now = 4900;
-        let (entered, seen) = tokio::sync::oneshot::channel();
-        let entered = StdMutex::new(Some(entered));
-        let gate = Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
-        let wait_gate = gate.clone();
-        terminal.set_late_fronting_recorder(Arc::new(move |_| {
-            entered.lock().unwrap().take().unwrap().send(()).unwrap();
-            let (lock, changed) = &*wait_gate;
-            let (_guard, result) = changed
-                .wait_timeout_while(
-                    lock.lock().unwrap(),
-                    crate::test_support::HANG_GUARD,
-                    |done| !*done,
-                )
-                .unwrap();
-            assert!(!result.timed_out(), "journal gate timed out");
-        }));
+        let finished = terminal.observe_late_watch_for_test();
         terminal.start_late_fronting(None);
-        tokio::time::timeout(crate::test_support::HANG_GUARD, seen)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(matches!(
+            cleanup(finished).await.restore,
+            RestoreStatus::Failed { .. }
+        ));
         assert_eq!(rig.screen.state().now, 5000);
         assert_eq!(rig.screen.log(), ["front:4242"]);
-        assert!(
-            !rig.lock.held(),
-            "slow persistence must not retain focus ownership"
-        );
-        {
-            let (lock, changed) = &*gate;
-            *lock.lock().unwrap() = true;
-            changed.notify_all();
-        }
+        assert!(!rig.lock.held(), "the ended watch released focus ownership");
     }
 }
 
@@ -534,7 +505,7 @@ async fn legacy_running_watch_cancel_and_route_close_reach_the_same_obligation()
             let terminal = under_terminal();
             let reply = caller.call(&rig, &terminal).await;
             caller.assert_failed(&reply);
-            let mut rx = recorder(&terminal);
+            let finished = terminal.observe_late_watch_for_test();
             terminal.start_late_fronting(None);
             if stop == "cancel" {
                 crate::terminal_arbiter::cancel_late_fronting_request(
@@ -545,7 +516,10 @@ async fn legacy_running_watch_cancel_and_route_close_reach_the_same_obligation()
                 crate::terminal_arbiter::cancel_late_fronting_route(namespace(&terminal), 1, 1);
             }
             gate.store(true, Ordering::Release);
-            assert_eq!(cleanup(&mut rx).await["restore"], "failed");
+            assert!(matches!(
+                cleanup(finished).await.restore,
+                RestoreStatus::Failed { .. }
+            ));
             assert_eq!(rig.screen.log(), ["front:4242"]);
             assert!(!rig.lock.held());
         }
@@ -567,7 +541,7 @@ async fn legacy_new_call_waits_for_an_in_flight_restore_without_blocking_tokio()
             state.restore_started = Some(started.clone());
             state.restore_until = Some(release.clone());
         }
-        let mut rx = recorder(&terminal);
+        let finished = terminal.observe_late_watch_for_test();
         terminal.start_late_fronting(None);
         tokio::time::timeout(crate::test_support::HANG_GUARD, started.notified())
             .await
@@ -590,111 +564,8 @@ async fn legacy_new_call_waits_for_an_in_flight_restore_without_blocking_tokio()
             "new dispatch overtook the restore: {premature:?}"
         );
         assert_eq!(next.await["outcome"], "completed");
-        assert_eq!(cleanup(&mut rx).await["restore"], "restored");
+        assert_eq!(cleanup(finished).await.restore, RestoreStatus::Restored);
         assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
-        assert!(!rig.lock.held());
-    }
-}
-
-#[tokio::test]
-async fn legacy_late_cleanup_round_trips_through_the_existing_journal_reader() {
-    use cerebellum_computer::audit::ComputerJournalCodec;
-    use cerebellum_core::journal::storage::JournalStorage;
-
-    for caller in CALLERS {
-        let rig = caller.rig().await;
-        let storage = InMemoryJournalStorage::new();
-        let mut plane = Arc::try_unwrap(rig.plane)
-            .ok()
-            .expect("fixture plane is unshared");
-        plane.audit = AuditWriter::start(support::audit_with_storage(storage.clone()));
-        let rig = Rig {
-            plane: Arc::new(plane),
-            ..rig
-        };
-        rig.screen.state().front_delay_ms = Some(800);
-        let terminal = under_terminal();
-        let reply = caller.call(&rig, &terminal).await;
-        caller.assert_failed(&reply);
-        // Keep the recorder installed by ComputerPlane::serve: this tests the
-        // actual route-to-audit binding, not a parallel test journal callback.
-        terminal.start_late_fronting(None);
-        tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-            loop {
-                if journal_results(&rig)
-                    .iter()
-                    .any(|row| row["cleanup"] == "restore")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("cleanup must reach the existing journal");
-
-        let bytes = serde_json::to_vec(&storage.load().unwrap()).unwrap();
-        let durable: cerebellum_core::journal::DurableState =
-            serde_json::from_slice(&bytes).unwrap();
-        let durable = serde_json::to_value(durable).unwrap();
-        let export = rig
-            .plane
-            .audit
-            .request(|audit| Ok(audit.journal().export_bytes()))
-            .receive()
-            .await
-            .unwrap();
-        let mut cleanups = 0;
-        for row in serde_json::Deserializer::from_slice(&export).into_iter::<Value>() {
-            let row =
-                ComputerJournalCodec::decode_entry(row.unwrap().to_string().as_bytes()).unwrap();
-            let Some(result) = row.get("completed_result") else {
-                continue;
-            };
-            let result: Vec<u8> = serde_json::from_value(result.clone()).unwrap();
-            let result: Value = serde_json::from_slice(&result).unwrap();
-            if result["cleanup"] != "restore" {
-                continue;
-            }
-            cleanups += 1;
-            assert_eq!(row["phase"], "finalized");
-            let sequence = row["sequence"].as_u64().unwrap();
-            let obligation = rig
-                .plane
-                .audit
-                .request(move |audit| audit.read_obligation_audit(sequence).map_err(Into::into))
-                .receive()
-                .await
-                .unwrap();
-            let descriptor: cerebellum_computer::audit::ComputerPlaneDescriptor =
-                serde_json::from_slice(&obligation.descriptor_bytes).unwrap();
-            assert_eq!(
-                descriptor.capability,
-                cerebellum_computer::audit::ComputerCapability::Keys
-            );
-            let sequence = row["sequence"].as_u64().unwrap().to_string();
-            assert_eq!(durable["entries"][&sequence]["kind"], "finalized_committed");
-            let identity = support::identity();
-            assert_eq!(row["identity"]["principal"], identity.principal);
-            assert_eq!(
-                row["identity"]["conversation_key"],
-                identity.conversation_key
-            );
-            assert_eq!(
-                row["identity"]["agent_project_id"],
-                identity.agent_project_id
-            );
-            assert_eq!(
-                result,
-                json!({"cleanup":"restore", "restore":"restored",
-                "previous_pid":100, "target_pid":4242, "activation_latency_ms":800,
-                "person_input_during_fronting":false,
-                "auth":"not_applicable", "routes":{"public":0,"skylight":0},
-                "release_routes":{"public":0,"skylight":0}})
-            );
-        }
-        assert_eq!(cleanups, 1);
-        caller.assert_failed(&reply);
         assert!(!rig.lock.held());
     }
 }

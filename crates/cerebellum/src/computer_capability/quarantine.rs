@@ -340,6 +340,11 @@ impl CallWork {
         may_act(&*gate, || the_gate_asks || check_permission(), witness).ok()
     }
 
+    /// The call's budget and cancellation also apply when there is no route arbiter.
+    pub(super) fn dispatch_expired(&self) -> bool {
+        self.cancel.is_cancelled() || Instant::now() >= self.dispatch_deadline()
+    }
+
     /// Close this call's gates once `screen` finds the screen locked.
     pub(super) fn with_screen(mut self, screen: ScreenWatch) -> Self {
         self.screen = screen;
@@ -396,12 +401,6 @@ impl CallWork {
         self.process_check =
             super::ability_reach::ProcessCheck::new(&context.consent, context.management);
         self
-    }
-
-    // Fronting calls begin_mutation before starting the blocking worker.
-    // The worker checks the process before it brings the window forward.
-    pub(super) fn begin_fronting_work(&self) -> bool {
-        !self.screen_locked() && self.gate.begin_mutation()
     }
 
     pub(super) fn process_live(&self, process: &ProcessGrant) -> bool {

@@ -1,9 +1,9 @@
 //! Web editors receive real input, never AXValue or AXSelectedText writes.
 
-use super::element_actions::{web_ancestry, ElementJournal};
+use super::element_actions::{activity_role, select_range, web_ancestry, ElementEffects};
 use cerebellum_computer::app_state::source::{AppStateSource, ElementHandle};
 use cerebellum_computer::platform::ProcessGrant;
-use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
+use cerebellum_core::activity::Detail;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -70,7 +70,6 @@ pub(super) fn write_reply(mut reply: Value) -> Value {
 
 #[derive(Clone)]
 pub(super) struct WebReplacement {
-    pub element_id: String,
     pub handle: ElementHandle,
     pub grant: ProcessGrant,
     pub text: String,
@@ -88,15 +87,11 @@ fn refused() -> Value {
 impl WebReplacement {
     /// Check the addressed field again at the posting boundary. Selection alone
     /// does not prove where keys will land: the target must also retain focus.
-    pub(super) fn select<
-        R: Redactor + Send + 'static,
-        T: SeverityTaxonomy + Send + 'static,
-        S: JournalStorage + Send + 'static,
-    >(
+    pub(super) fn select(
         &self,
         source: &dyn AppStateSource,
         grant: &ProcessGrant,
-        journal: &mut ElementJournal<'_, R, T, S>,
+        effects: &ElementEffects,
     ) -> Result<(), Value> {
         if grant != &self.grant || web_ancestry(source, grant, &self.handle) != Some(true) {
             return Err(refused());
@@ -120,23 +115,13 @@ impl WebReplacement {
             .flatten()
             .ok_or_else(refused)?;
         let range = (0, before.encode_utf16().count());
-        let token = journal
-            .intent(grant, &self.element_id, "AXSelectedTextRange", "text")
-            .map_err(|refusal| refusal.reply())?;
-        let confirmed = source.select_range(&self.handle, range).is_ok()
+        let selected = effects.run(Detail::Element(activity_role(&facts)), |leave| {
+            select_range(leave, source, &self.handle, range)
+        })?;
+        let confirmed = selected.is_ok()
             && source.selected_range(&self.handle).ok().flatten() == Some(range)
             && source.text_value(&self.handle).ok().flatten().as_ref() == Some(&before)
             && focused();
-        journal
-            .outcome(
-                token,
-                if confirmed {
-                    "completed"
-                } else {
-                    "delivery_unconfirmed"
-                },
-            )
-            .map_err(|_| refused())?;
         if confirmed {
             Ok(())
         } else {

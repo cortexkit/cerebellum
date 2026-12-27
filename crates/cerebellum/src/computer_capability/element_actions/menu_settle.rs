@@ -23,7 +23,7 @@ pub(super) struct MenuSettle<'a> {
     pub(super) conversation_key: &'a str,
     pub(super) grant: &'a ProcessGrant,
     pub(super) deadline: Instant,
-    pub(super) expand_menus: bool,
+    pub(super) expanding_menus: Option<&'a ElementEffects>,
     /// The application was brought to the front for this press. Every menu
     /// opened there is closed again before the front ends, a submenu the press
     /// opened included. No read may outlast the wait.
@@ -119,7 +119,7 @@ pub(super) fn settle(
         let raw = settle_read(
             source,
             grant,
-            settle.expand_menus,
+            settle.expanding_menus,
             settle.fronted.then_some(deadline),
         );
         if person_acted() {
@@ -318,7 +318,7 @@ pub(super) fn go_on_after_return(
     conversation_key: &str,
     grant: &ProcessGrant,
     call_ends: Instant,
-    expand_menus: bool,
+    expanding_menus: Option<&ElementEffects>,
     must_end: &dyn Fn() -> bool,
     pressed: PressedElement<'_>,
     open_wait: OpenWait,
@@ -338,7 +338,7 @@ pub(super) fn go_on_after_return(
             conversation_key,
             grant,
             deadline: call_ends.min(Instant::now() + AFTER_RETURN),
-            expand_menus,
+            expanding_menus,
             fronted: true,
             pressed,
             menu: open_wait.menu,

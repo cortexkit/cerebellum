@@ -87,12 +87,15 @@ const WORDED_ELSEWHERE: &[(&str, &str)] = &[
         "fronting_unavailable",
         "plain::image_unavailable_line, beside a read that worked",
     ),
+    (
+        "capture_failed",
+        "plain::image_unavailable_line, beside a read that worked",
+    ),
     ("polling_task_unavailable", "plain::wait_reason_words"),
     (
         "scoped_accessibility_read_unsupported",
         "plain::wait_reason_words",
     ),
-    ("fronted", "a journal row, never a reply"),
     (
         "would_revoke",
         "an answer to the person's own settings, not to an agent",

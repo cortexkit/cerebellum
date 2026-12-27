@@ -1001,60 +1001,6 @@ fn audit_token(
 }
 
 #[test]
-fn element_intent_timeout_settles_the_reserved_row_without_sending_input() {
-    use super::super::element_actions::{ElementJournal, IntentRefused};
-    use cerebellum_computer::dispatch::MutationGate;
-    use cerebellum_core::journal::LifecycleState;
-    use std::sync::{mpsc, Mutex};
-
-    struct PausedCommit(Mutex<Option<Box<dyn FnOnce() + Send>>>);
-    impl MutationGate for PausedCommit {
-        fn begin_mutation(&self) -> bool {
-            self.0.lock().unwrap().take().unwrap()();
-            true
-        }
-        fn stopped(&self) -> bool {
-            false
-        }
-    }
-
-    let (plane, _) = rig();
-    let audit = plane.audit.clone();
-    let (release, stalled) = mpsc::channel::<()>();
-    let gate = Arc::new(PausedCommit(Mutex::new(Some(Box::new(move || {
-        audit.request(move |_| {
-            stalled
-                .recv_timeout(crate::test_support::HANG_GUARD)
-                .unwrap();
-            Ok(())
-        });
-    })))));
-    let deadline = std::time::Instant::now() + Duration::from_millis(250);
-    let token = super::super::audit_thread::token(plane.audit.clone(), gate, deadline);
-    let grant = desk::grant();
-    let mut journal = ElementJournal::new(
-        token,
-        desk::identity(),
-        ComputerCapability::PressElement,
-        &grant,
-    );
-    let result = journal.intent(&grant, "e1", "AXPress", "button");
-    release.send(()).unwrap();
-    assert!(matches!(result, Err(IntentRefused::AuditUnavailable)));
-    let lifecycle = || {
-        plane
-            .audit
-            .request(|audit| Ok(audit.read_obligation_audit(1)?.lifecycle))
-            .wait(None)
-            .unwrap()
-    };
-    // The writer skips the timed-out commit, then puts its release at the
-    // back of the queue, possibly after the first lifecycle read.
-    let _ = lifecycle();
-    assert_eq!(lifecycle(), LifecycleState::Rejected);
-}
-
-#[test]
 fn image_custody_final_survives_a_stalled_writer_without_authorizing_release() {
     use cerebellum_computer::app_state::image::{ImageCustody, WindowImageCapture};
     use cerebellum_computer::app_state::{AuditImageCustody, ReadStateSummary};
@@ -1121,41 +1067,6 @@ fn image_custody_final_survives_a_stalled_writer_without_authorizing_release() {
     let result = serde_json::from_slice::<Value>(&material).unwrap();
     assert_eq!(result["image_returned"], false);
     assert_eq!(result["element_count"], 7);
-}
-
-#[test]
-fn accepted_late_cleanup_is_written_after_shutdown_stops_waiters() {
-    use cerebellum_computer::audit::{AuditShutdown, AuditWriter};
-
-    let shutdown = Arc::new(AuditShutdown::default());
-    let writer = AuditWriter::with_shutdown(desk::audit(), shutdown.clone());
-    let (release, stalled) = std::sync::mpsc::channel::<()>();
-    let barrier = writer.request(move |_| {
-        stalled
-            .recv_timeout(crate::test_support::HANG_GUARD)
-            .unwrap();
-        Ok(())
-    });
-    let report = audit_thread::queue_late_cleanup(
-        &writer,
-        desk::identity(),
-        ComputerCapability::ReadState,
-        json!({"cleanup":"restore", "restore":"restored"}),
-    );
-    shutdown.stop_waiting();
-    assert!(!shutdown.drain(Duration::ZERO));
-    release.send(()).unwrap();
-    barrier.wait_for_completion().unwrap();
-    report.wait_for_completion().unwrap();
-    let row = writer
-        .request(|audit| Ok(audit.journal().export_bytes()))
-        .wait_for_completion()
-        .unwrap();
-    let row: Value = serde_json::from_slice(&row).unwrap();
-    assert_eq!(row["phase"], "finalized");
-    let material: Vec<u8> = serde_json::from_value(row["completed_result"].clone()).unwrap();
-    let material: Value = serde_json::from_slice(&material).unwrap();
-    assert_eq!(material["restore"], "restored");
 }
 
 fn action_descriptor() -> cerebellum_computer::audit::ComputerPlaneDescriptor {

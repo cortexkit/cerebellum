@@ -175,8 +175,14 @@ impl DeskProbeCalls {
         self.serve("computer.read_state", move |cancel| async move {
             let terminal = TerminalArbiter::current().expect("desk route has a terminal");
             if let Some(late_restore) = late_restore {
-                terminal.set_late_fronting_recorder(Arc::new(move |result| {
-                    let _ = late_restore.try_send(result);
+                terminal.observe_late_watch(Box::new(move |result| {
+                    let Some(result) = result else { return };
+                    let _ = late_restore.try_send(json!({
+                        "restore": format!("{:?}", result.restore),
+                        "activation_latency_ms": result.first_landing_ms,
+                        "person_input_during_fronting": result.person_input,
+                        "coverage_lost": result.coverage_lost,
+                    }));
                 }));
             }
             let lock = match FrontingLock::process_wide().take(&cancel).await {
@@ -191,6 +197,7 @@ impl DeskProbeCalls {
                     mode: FrontingMode::Background,
                     purpose: FrontingPurpose::NeedsFront,
                     restore_fallback: true,
+                    front_effects: None,
                 });
                 let mut driver = WindowsPlatformDriver::default();
                 if !driver.accept_fronted_dispatch_hooks(Box::new(hooks.clone())) {

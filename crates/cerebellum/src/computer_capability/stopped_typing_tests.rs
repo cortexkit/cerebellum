@@ -1,4 +1,4 @@
-//! A background typing call stopped part-way, from the wire to the journal: the
+//! A background typing call stopped part-way, from the wire to the log: the
 //! scripted platform posts no real input.
 
 use super::{turn_stop_driver, *};
@@ -60,34 +60,13 @@ async fn next_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> Frame {
         .unwrap()
 }
 
-/// The dispatcher's own cancellation row, as the journal keeps it.
-fn journaled_cancellation(plane: &ScriptedComputerPlane) -> Value {
-    let bytes = plane
-        .audit
-        .request(|audit| Ok(audit.journal().export_bytes()))
-        .wait(None)
-        .unwrap();
-    serde_json::Deserializer::from_slice(&bytes)
-        .into_iter::<Value>()
-        .filter_map(|entry| {
-            let material = entry.unwrap().get("completed_result")?.clone();
-            let material: Vec<u8> = serde_json::from_value(material).unwrap();
-            let result: Value = serde_json::from_slice(&material).unwrap();
-            result
-                .to_string()
-                .contains("posts_returned")
-                .then_some(result)
-        })
-        .last()
-        .expect("the stopped typing has a finalized row")
-}
-
 #[tokio::test]
 async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
     let mut planes = crate::computer_consent_wire_tests::planes();
     Arc::make_mut(&mut planes.computer_admitted).insert("computer.type".into());
     let sequence = Arc::new(turn_stop_driver::Sequence::default());
     let script = sequence.clone();
+    let activity = cerebellum_core::activity::ActivityLog::in_memory();
     let plane = Arc::new(
         ComputerPlane::with_synthetic_driver(
             computer_audit(crate::JournalPersistence::Isolated).unwrap(),
@@ -95,7 +74,8 @@ async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
         )
         .with_permission_liveness(live_for_test())
         .with_session_lock_for_test(Some(false))
-        .with_app_state_source(Arc::new(NoFocusedField)),
+        .with_app_state_source(Arc::new(NoFocusedField))
+        .with_activity(activity.clone()),
     );
     planes.computer_for_test = Some(plane.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -139,9 +119,16 @@ async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
         "nothing is posted after the stop"
     );
 
-    let row = journaled_cancellation(&plane).to_string();
-    assert!(row.contains(r#""posts_returned":2"#), "{row}");
-    assert!(row.to_lowercase().contains("cancelled"), "{row}");
+    assert!(activity.flush(HANG_GUARD));
+    let log = activity.lines();
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert_eq!(lines[0]["what"], "computer.type", "{log}");
+    assert_eq!(lines[1]["id"], lines[0]["id"], "{log}");
+    assert_eq!(lines[1]["how"], "cancelled", "{log}");
 
     // The same call sent again is answered from its record, not typed again.
     crate::handle_frame_for_test(typing_request(812), &tx, &planes)

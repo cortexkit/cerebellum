@@ -2,8 +2,8 @@
 
 use super::*;
 use cerebellum_computer::app_state::source::ElementActionError;
-use cerebellum_computer::audit::AccessibilityReadScope;
 use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_core::activity::Detail;
 use cerebellum_core::config::AppUse;
 
 impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
@@ -38,10 +38,13 @@ where
         let sessions = management.app_state_sessions().clone();
         let name = management.application_name(&grant);
         let work = work.clone();
-        let audit = audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
+        let effects = element_actions::ElementEffects::new(
+            work.clone(),
+            work.gate_for(&grant),
+            identity.witness.clone(),
+        );
         tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
-            let _scope = AccessibilityReadScope::new(grant.pid, None);
             let focus = match keystrokes::read_target_focus(source.as_ref(), &grant) {
                 Ok(Some(focus)) => focus,
                 Ok(None) => return None,
@@ -63,17 +66,15 @@ where
             }
             let mut seen = SeenMarks::read(source.as_ref(), &grant);
             seen.after_agent_input = true;
-            let element_id = match element_actions::adopt(source.as_ref(), &sessions, &identity.conversation_key, &grant, &focus.handle) {
-                Ok(id) => id,
+            if let Err(reply) = element_actions::adopt(source.as_ref(), &sessions, &identity.conversation_key, &grant, &focus.handle) {
+                return Some(keystrokes::refused_before_posting(reply));
+            }
+            let selection = match effects.run(Detail::Element(element_actions::activity_role(&facts)), |leave| {
+                element_actions::select_range(leave, source.as_ref(), &focus.handle, (0, length))
+            }) {
+                Ok(selection) => selection,
                 Err(reply) => return Some(keystrokes::refused_before_posting(reply)),
             };
-            let mut journal = element_actions::ElementJournal::new(audit, identity.clone(), ComputerCapability::Keys, &grant);
-            let role = facts.role.as_deref().unwrap_or("unknown");
-            let token = match journal.intent(&grant, &element_id, "SelectRange", role) {
-                Ok(token) => token,
-                Err(refusal) => return Some(keystrokes::refused_before_posting(refusal.reply())),
-            };
-            let selection = source.select_range(&focus.handle, (0, length));
             // The setter checks the range attribute's own settability. An
             // accepted setter with an unreadable result must never fall through
             // to a chord that would bring the application forward.
@@ -91,10 +92,6 @@ where
                 Err(_) => Some(false),
             };
             let outcome = match result { Some(true) => "completed", Some(false) => "delivery_unconfirmed", None => "dispatch_failed" };
-            let _ = journal.outcome(token, outcome);
-            if journal.finish().is_err() {
-                return Some(json!({"outcome":"audit_unavailable","effect_status":"effect_indeterminate","target_fronted":false,"containment_rung":"semantic_element","posts_returned":0,"remedy":"The selection may have changed, but its result could not be recorded. The app stayed in the background. Call read_state to see what is selected before you try again."}));
-            }
             result.map(|confirmed| {
                 if confirmed { sessions.remember_seen(&identity.conversation_key, &grant, seen); }
                 let mut reply = json!({"outcome":outcome,"effect_status":if confirmed {"effect_observed"} else {"effect_indeterminate"},"target_fronted":false,"containment_rung":"semantic_element","posts_returned":0});

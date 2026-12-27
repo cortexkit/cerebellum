@@ -380,7 +380,7 @@ where
         let launch_started = attempted.clone();
         let launch_work = work.clone();
         let launch_latch = latch.clone();
-        let launch_check = check.clone();
+        let launch_check = check;
         let expected = context.consent.expected_app.clone();
         let refusals = crate::ability_runtime::CommitRefusals::current();
         let launch_cancel = context.cancel.clone();
@@ -666,7 +666,7 @@ where
             if opened.already_running || opened.has_window {
                 if let Some(grant) = context.management.process_for_pid(opened.pid) {
                     let front = self
-                        .front_for_open_app(
+                        .front_for_foreground_with_latch(
                             super::fronting::FrontCall {
                                 grant: &grant,
                                 consent: &context.consent,
@@ -675,8 +675,8 @@ where
                                 conversation_key: &conversation_key,
                                 input_follows: false,
                             },
-                            latch,
-                            check,
+                            Some(latch),
+                            &context.identity.witness,
                         )
                         .await;
                     if let Some(front) = front {

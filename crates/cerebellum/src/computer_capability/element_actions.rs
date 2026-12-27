@@ -34,25 +34,21 @@ use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementHandle,
     RawAppState, RawElement, ReadBounds, TextAttribute,
 };
-use cerebellum_computer::audit::{
-    AccessibilityReadScope, ActuationElementIdentity, ActuationIntent, AuditToken,
-    ComputerCapability, ComputerPlaneDescriptor, FrontingRecord, ObservationState,
-};
-use cerebellum_computer::dispatch::MutationGate;
-use cerebellum_computer::grounding::ContainmentRung;
+use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::dispatch::{may_act, MayAct, MutationGate};
 use cerebellum_computer::platform::vocabulary::{
     frozen_row_bound_ms, frozen_row_effect_deadline_ms,
 };
-use cerebellum_computer::platform::{AccessibilityElementName, ProcessGrant};
-use cerebellum_core::journal::{
-    DispatchCommitmentToken, JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy,
-};
+use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_core::activity::Detail;
+use cerebellum_core::dispatch_witness::DispatchWitness;
+use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
 use serde_json::{json, Value};
 
 use super::action_effects::{append_lines, ActionEffects};
-use super::audit_thread;
 use super::cursor::{Arrival, BadgeWatch, Landing};
 use super::press_reply_windows::{certify_press_reply_windows, quiet_reply_window_change};
+use super::quarantine::CallWork;
 #[cfg(target_os = "linux")]
 use super::APP_UPDATED;
 use crate::action_result_line::Line;
@@ -256,6 +252,10 @@ impl MutationGate for BadgeGate {
     }
 
     fn stopped(&self) -> bool {
+        if self.watch.as_ref().is_some_and(BadgeWatch::ended) {
+            self.ended.store(true, Ordering::SeqCst);
+            return true;
+        }
         self.call.stopped()
     }
 }
@@ -547,22 +547,6 @@ pub(crate) fn element_disabled_reply(
     })
 }
 
-fn audit_unavailable_reply(acted: bool) -> Value {
-    if acted {
-        json!({
-            "outcome": "audit_unavailable",
-            "reason": "outcome_not_recorded",
-            "remedy": "The action was sent, but its result couldn't be recorded. Don't repeat \
-                       it yet. Call read_state to see what happened first.",
-        })
-    } else {
-        json!({
-            "outcome": "audit_unavailable",
-            "remedy": "The action couldn't be recorded, so it wasn't sent. Call again once. If it's refused again, tell the person.",
-        })
-    }
-}
-
 /// Fields a request may carry, refusing any other. Which of them are
 /// required is each parser's own check.
 fn object_with_fields<'a>(
@@ -842,42 +826,19 @@ pub(crate) async fn admit_session_app(
 }
 
 #[cfg(target_os = "linux")]
-fn addressed_floor<
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
->(
+fn addressed_floor(
     source: &dyn AppStateSource,
-    journal: &mut ElementJournal<'_, R, T, S>,
     handle: &ElementHandle,
     writing: bool,
 ) -> Option<Value> {
     let reason = source.semantic_action_floor(handle, writing).err()?;
-    let reply = super::linux::semantic_element_refusal(reason);
-    Some(
-        if journal
-            .refused(
-                journal_role(None),
-                reply["outcome"].as_str().expect("refusal outcome"),
-            )
-            .is_ok()
-        {
-            reply
-        } else {
-            audit_unavailable_reply(false)
-        },
-    )
+    Some(super::linux::semantic_element_refusal(reason))
 }
 
 #[cfg(target_os = "linux")]
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
-fn check_linux_semantic_state<
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
->(
+fn check_linux_semantic_state(
     source: &dyn AppStateSource,
-    journal: &mut ElementJournal<'_, R, T, S>,
     sessions: &AppStateSessions,
     conversation: &str,
     grant: &ProcessGrant,
@@ -889,7 +850,7 @@ fn check_linux_semantic_state<
     use sha2::{Digest, Sha256};
 
     Source::token_grant(handle)?;
-    if let Some(reply) = addressed_floor(source, journal, handle, writing) {
+    if let Some(reply) = addressed_floor(source, handle, writing) {
         return Some(reply);
     }
     #[cfg(test)]
@@ -918,29 +879,12 @@ fn check_linux_semantic_state<
     } else {
         return None;
     };
-    Some(
-        if journal
-            .refused(
-                journal_role(None),
-                reply["outcome"].as_str().expect("refusal outcome"),
-            )
-            .is_ok()
-        {
-            reply
-        } else {
-            audit_unavailable_reply(false)
-        },
-    )
+    Some(reply)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn check_linux_semantic_state<
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
->(
+fn check_linux_semantic_state(
     _source: &dyn AppStateSource,
-    _journal: &mut ElementJournal<'_, R, T, S>,
     _sessions: &AppStateSessions,
     _conversation: &str,
     _grant: &ProcessGrant,
@@ -950,10 +894,10 @@ fn check_linux_semantic_state<
     None
 }
 
-/// The role as the journal may record it: an accessibility role constant, or
-/// `AXUnknown`. A role is a string the application supplies, and the journal
+/// The role as the log may record it: an accessibility role constant, or
+/// `AXUnknown`. A role is a string the application supplies, and the log
 /// never records application text.
-fn journal_role(facts: Option<&ElementFacts>) -> &'static str {
+pub(super) fn activity_role(facts: &ElementFacts) -> &'static str {
     const KNOWN_ROLES: &[&str] = &[
         "AXApplication",
         "AXBrowser",
@@ -1012,7 +956,7 @@ fn journal_role(facts: Option<&ElementFacts>) -> &'static str {
         "AXWebArea",
         "AXWindow",
     ];
-    let role = facts.and_then(|facts| facts.role.as_deref());
+    let role = facts.role.as_deref();
     KNOWN_ROLES
         .iter()
         .copied()
@@ -1020,218 +964,87 @@ fn journal_role(facts: Option<&ElementFacts>) -> &'static str {
         .unwrap_or("AXUnknown")
 }
 
-fn descriptor(capability: ComputerCapability) -> ComputerPlaneDescriptor {
-    ComputerPlaneDescriptor::new(
-        capability,
-        ContainmentRung::SemanticElement,
-        ObservationState::HumanUnobserved,
-    )
+/// A blocking worker must be able to check for a stop or a withdrawn grant
+/// and mark the call as unsafe to replay, without the serving task's context.
+#[derive(Clone)]
+pub(crate) struct ElementEffects {
+    work: CallWork,
+    gate: Arc<dyn MutationGate>,
+    witness: DispatchWitness,
+    permitted: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// The journal side of one element action: which capability, which element
-/// by its session id, the element's role and how it ended. Never the text
-/// written, never a label or value.
-pub(crate) struct ElementJournal<'a, R, T, S>
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
-    /// The call's handle for submitting work to the journal writer.
-    /// The intent's commit first asks the call's dispatch gate, so a call
-    /// already answered sends nothing.
-    pub audit: AuditToken<R, T, S>,
-    pub identity: JournalIdentity,
-    pub capability: ComputerCapability,
-    grant: &'a ProcessGrant,
-    pending: Option<(DispatchCommitmentToken, String)>,
-    recorded: bool,
-    /// How the action used the front of the screen, written under
-    /// `fronting` in the rows this journal finalizes or rejects.
-    fronting: Option<FrontingRecord>,
-    /// A refusal held back until [`ElementJournal::finish`], for a press made
-    /// while its application was brought forward: the row then records how
-    /// that front ended, which is known only after the restore decision.
-    held_refusal: Option<(String, String)>,
-    hold_refusals: bool,
+impl ElementEffects {
+    pub(in crate::computer_capability) fn new(
+        work: CallWork,
+        gate: Arc<dyn MutationGate>,
+        witness: DispatchWitness,
+    ) -> Self {
+        Self {
+            work,
+            gate,
+            witness,
+            permitted: Arc::new(crate::grant_enforcement::commit_checker()),
+        }
+    }
+
+    /// Whether an effect would be allowed now. Unlike [`Self::permit`], asking changes
+    /// nothing, so it can be asked before the app is read for the effect.
+    pub(super) fn may_go_on(&self) -> bool {
+        !self.work.dispatch_expired() && !self.gate.stopped() && (self.permitted)()
+    }
+
+    pub(super) fn permit(&self) -> Option<MayAct> {
+        if self.work.dispatch_expired() {
+            return None;
+        }
+        let leave = may_act(&*self.gate, &*self.permitted, &self.witness).ok()?;
+        if self.work.dispatch_expired() || self.gate.stopped() {
+            return None;
+        }
+        Some(leave)
+    }
+
+    pub(super) fn run<T>(
+        &self,
+        detail: Detail,
+        effect: impl FnOnce(MayAct) -> T,
+    ) -> Result<T, Value> {
+        let leave = self
+            .permit()
+            .ok_or_else(super::quarantine::stopped_before_dispatch_reply)?;
+        Ok(self.run_permitted(leave, detail, effect))
+    }
+
+    fn run_permitted<T>(
+        &self,
+        leave: MayAct,
+        detail: Detail,
+        effect: impl FnOnce(MayAct) -> T,
+    ) -> T {
+        let began = self.begin(detail);
+        let result = effect(leave);
+        self.returned(began);
+        result
+    }
+
+    pub(super) fn begin(&self, detail: Detail) -> Option<cerebellum_core::activity::Begun> {
+        let mut began = self.work.begin_effect()?;
+        began.with(detail);
+        Some(began)
+    }
+
+    pub(super) fn returned(&self, began: Option<cerebellum_core::activity::Begun>) {
+        self.work.effect_returned(began);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ElementReadback {
     pub(super) effects: ActionEffects,
     toggle: Option<ToggleReadback>,
     #[cfg(windows)]
     windows_background_restore_admitted: bool,
-}
-
-impl<'a, R, T, S> ElementJournal<'a, R, T, S>
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
-    pub(crate) fn new(
-        audit: AuditToken<R, T, S>,
-        identity: JournalIdentity,
-        capability: ComputerCapability,
-        grant: &'a ProcessGrant,
-    ) -> Self {
-        Self {
-            audit,
-            identity,
-            capability,
-            grant,
-            pending: None,
-            recorded: false,
-            fronting: None,
-            held_refusal: None,
-            hold_refusals: false,
-            effects: ActionEffects::default(),
-            toggle: None,
-            #[cfg(windows)]
-            windows_background_restore_admitted: false,
-        }
-    }
-
-    /// Record `fronting` on the rows written from now on.
-    pub(crate) fn set_fronting(&mut self, fronting: FrontingRecord) {
-        self.fronting = Some(fronting);
-    }
-
-    /// Hold a refusal back until `finish`, so its row carries the fronting
-    /// set by then.
-    pub(crate) fn hold_refusals(&mut self) {
-        self.hold_refusals = true;
-    }
-
-    fn with_fronting(&self, mut row: Value) -> Vec<u8> {
-        if let Some(fronting) = &self.fronting {
-            row["fronting"] = json!(fronting);
-        }
-        row.to_string().into_bytes()
-    }
-
-    /// Record a refusal decided after the element was found, before anything
-    /// was sent to it.
-    fn refused(&mut self, role: &str, outcome: &str) -> Result<(), ()> {
-        self.recorded = true;
-        if self.hold_refusals {
-            self.held_refusal = Some((role.to_owned(), outcome.to_owned()));
-            return Ok(());
-        }
-        self.write_refusal(role, outcome)
-    }
-
-    fn write_refusal(&mut self, role: &str, outcome: &str) -> Result<(), ()> {
-        let material = self
-            .with_fronting(json!({"outcome": outcome, "role": role, "grant_identity": self.grant}));
-        self.audit
-            .reject(self.identity.clone(), descriptor(self.capability), material)
-            .map_err(|_| ())
-    }
-
-    /// Record what is about to be sent, before it is sent.
-    pub(super) fn intent(
-        &mut self,
-        grant: &ProcessGrant,
-        element_id: &str,
-        action: &str,
-        role: &str,
-    ) -> Result<DispatchCommitmentToken, IntentRefused> {
-        let descriptor = descriptor(self.capability);
-        let identity = self.identity.clone();
-        let stopped = self.with_fronting(
-            json!({"outcome": "dispatch_stopped", "role": role, "grant_identity": grant}),
-        );
-        let handle = self
-            .audit
-            .reserve(identity, descriptor.clone())
-            .map_err(|_| IntentRefused::AuditUnavailable)?;
-        // Ask the call's dispatch gate before committing the intent: the call
-        // may have been answered (deadline, cancel, drain) while this worker
-        // ran, and then nothing more is sent.
-        if !self.audit.gate().begin_mutation() {
-            self.recorded = true;
-            self.audit
-                .finalize_rejected(handle, stopped)
-                .map_err(|_| IntentRefused::AuditUnavailable)?;
-            return Err(IntentRefused::Stopped);
-        }
-        let token = self
-            .audit
-            .commit_with_stopped_material(
-                handle,
-                descriptor,
-                ActuationIntent {
-                    element: Some(ActuationElementIdentity {
-                        matched_by: AccessibilityElementName::Identifier(element_id.to_string()),
-                        alternate_name: None,
-                    }),
-                    action: format!("{action} {role}"),
-                    grant_identity: grant.clone(),
-                },
-                stopped.clone(),
-            )
-            .map_err(|_| IntentRefused::AuditUnavailable)?;
-        // The commit can wait for another writer; a stop during that wait
-        // must not let the already-journaled intent reach the application.
-        if self.audit.gate().stopped() {
-            self.recorded = true;
-            self.audit
-                .finalize_dispatched(token, stopped, Vec::new())
-                .map_err(|_| IntentRefused::AuditUnavailable)?;
-            return Err(IntentRefused::Stopped);
-        }
-        Ok(token)
-    }
-
-    pub(super) fn outcome(
-        &mut self,
-        token: DispatchCommitmentToken,
-        outcome: &str,
-    ) -> Result<(), ()> {
-        // The post-action diff also reads the tree and may re-enable a renderer.
-        // Finalize after that read so its state change stays on this action's row.
-        self.pending = Some((token, outcome.to_string()));
-        Ok(())
-    }
-
-    pub(super) fn finish(&mut self) -> Result<(), ()> {
-        if let Some((role, outcome)) = self.held_refusal.take() {
-            self.write_refusal(&role, &outcome)
-        } else if let Some((token, outcome)) = self.pending.take() {
-            let result = self.with_fronting(json!({"outcome": outcome}));
-            self.audit
-                .finalize_dispatched(token, result, Vec::new())
-                .map_err(|_| ())
-        } else if !self.recorded
-            && cerebellum_computer::audit::AccessibilityReadScope::current().is_some()
-        {
-            self.audit
-                .record_accessibility_read(
-                    self.identity.clone(),
-                    self.capability,
-                    self.grant,
-                    || (),
-                )
-                .map_err(|_| ())
-        } else {
-            Ok(())
-        }
-    }
-}
-
-/// Why an element action was not sent.
-pub(super) enum IntentRefused {
-    /// The journal could not record the intent, so nothing is sent.
-    AuditUnavailable,
-    /// The call was answered before the action could start.
-    Stopped,
-}
-
-impl IntentRefused {
-    pub(super) fn reply(self) -> Value {
-        match self {
-            Self::AuditUnavailable => audit_unavailable_reply(false),
-            Self::Stopped => super::quarantine::stopped_before_dispatch_reply(),
-        }
-    }
 }
 
 /// The actions an element advertises, as a refusal may name them: only the
@@ -1307,42 +1120,44 @@ fn press_available(
     Ok(action)
 }
 
-/// Activate one element, preferring a press to opening its menu, and journal
-/// the action sent. The caller adds the observed diff to a completed reply.
-pub(crate) fn press_blocking<R, T, S>(
+fn send_press(
+    _leave: MayAct,
     source: &dyn AppStateSource,
-    journal: &mut ElementJournal<'_, R, T, S>,
+    handle: &ElementHandle,
+    action: &str,
+) -> Result<(), ElementActionError> {
+    if action == "AXShowMenu" {
+        source.show_menu(handle)
+    } else {
+        source.press(handle)
+    }
+}
+
+/// Activate one element, preferring a press to opening its menu.
+/// The caller adds any observed changes in the app to a completed reply.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn press_blocking(
+    source: &dyn AppStateSource,
+    effects: &ElementEffects,
+    readback: &mut ElementReadback,
+    capability: ComputerCapability,
     grant: &ProcessGrant,
     element_id: &str,
     handle: &ElementHandle,
     imaged_window: Option<ImagedWindow>,
     fronted_baseline: Option<&dyn Fn() -> Option<bool>>,
-) -> Value
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
+) -> Value {
     #[cfg(target_os = "linux")]
-    if let Some(reply) = addressed_floor(source, journal, handle, false) {
+    if let Some(reply) = addressed_floor(source, handle, false) {
         return reply;
     }
     let facts = match source.element_facts(handle) {
         Ok(facts) if facts.pid.is_none_or(|pid| pid == grant.pid) => facts,
         _ => return stale_element_reply(),
     };
-    let role = journal_role(Some(&facts));
-    let action = match press_available(source, &facts, handle, journal.capability) {
+    let action = match press_available(source, &facts, handle, capability) {
         Ok(action) => action,
-        Err(reply) => {
-            if journal
-                .refused(role, reply["outcome"].as_str().expect("refusal outcome"))
-                .is_err()
-            {
-                return audit_unavailable_reply(false);
-            }
-            return reply;
-        }
+        Err(reply) => return reply,
     };
     let toggle = (action != "AXShowMenu" && is_toggle(&facts)).then(|| {
         if let Some(baseline) = fronted_baseline {
@@ -1362,9 +1177,6 @@ where
     // better than a completed reply with no effect. An unreadable state is
     // unknown, not disabled, so dispatch is still allowed.
     if source.element_enabled(handle) == Some(false) {
-        if journal.refused(role, "element_disabled").is_err() {
-            return audit_unavailable_reply(false);
-        }
         let background = source
             .frontmost_pid()
             .is_some_and(|frontmost| frontmost != grant.pid);
@@ -1375,75 +1187,64 @@ where
         !hit_is_in_imaged_window(source, handle, Some(window.number))
             || !window.matches_current(source, grant)
     }) {
-        if journal.refused(role, "state_changed_by_person").is_err() {
-            return audit_unavailable_reply(false);
-        }
         return imaged_window_changed_reply();
     }
-    let token = match journal.intent(grant, element_id, action, role) {
-        Ok(token) => token,
-        Err(refused) => return refused.reply(),
-    };
-    journal.effects = ActionEffects::before(source, grant);
-    let dispatch = || match action {
-        "AXShowMenu" => source.show_menu(handle),
-        _ => source.press(handle),
+    readback.effects = ActionEffects::before(source, grant);
+    let dispatch = || {
+        effects.run(Detail::Element(activity_role(&facts)), |leave| {
+            send_press(leave, source, handle, action)
+        })
     };
     #[cfg(windows)]
-    let (dispatched, background_change) = windows_background::sample_mutation(
+    let dispatched = windows_background::sample_mutation(
         grant,
-        journal.windows_background_restore_admitted,
+        readback.windows_background_restore_admitted,
         dispatch,
     );
     #[cfg(not(windows))]
     let dispatched = dispatch();
-    journal.effects.sample(source, grant);
-    let (outcome, reply) = match dispatched {
-        Ok(()) => ("completed", json!({"outcome": "completed"})),
+    #[cfg(windows)]
+    let (dispatched, background_change) = match dispatched {
+        Ok(result) => result,
+        Err(reply) => return reply,
+    };
+    #[cfg(not(windows))]
+    let dispatched = match dispatched {
+        Ok(result) => result,
+        Err(reply) => return reply,
+    };
+    readback.effects.sample(source, grant);
+    let reply = match dispatched {
+        Ok(()) => json!({"outcome": "completed"}),
         // The only error that can come from after the action was sent.
-        Err(ElementActionError::Indeterminate) => {
-            ("dispatch_outcome_unknown", maybe_sent_reply(action))
-        }
-        Err(ElementActionError::Gone) => ("stale_element", stale_element_reply()),
+        Err(ElementActionError::Indeterminate) => maybe_sent_reply(action),
+        Err(ElementActionError::Gone) => stale_element_reply(),
         #[cfg(target_os = "linux")]
         Err(ElementActionError::PlatformRefused(reason)) => {
-            let reply = super::linux::semantic_element_refusal(reason);
-            if journal
-                .outcome(token, reply["outcome"].as_str().expect("refusal outcome"))
-                .is_err()
-            {
-                return audit_unavailable_reply(true);
-            }
-            return reply;
+            super::linux::semantic_element_refusal(reason)
         }
         // The screen locked, or its state became unreadable, between the
         // admission and the action: nothing was sent.
         #[cfg(windows)]
         Err(ElementActionError::PlatformRefused(
             cerebellum_computer::platform::windows::app_state::SCREEN_LOCKED,
-        )) => ("screen_locked", super::screen_locked_reply()),
-        Err(_) => (
-            "no_press_action",
-            json!({
-                "outcome": "no_press_action",
-                "reason": "press_refused",
-                "remedy": if action == "AXShowMenu" {
-                    "the application refused to open the menu; read the state to see whether \
-                     anything changed before trying again"
-                } else {
-                    "the application refused the press; read the state to see whether \
-                     anything changed before trying again"
-                },
-            }),
-        ),
+        )) => super::screen_locked_reply(),
+        Err(_) => json!({
+            "outcome": "no_press_action",
+            "reason": "press_refused",
+            "remedy": if action == "AXShowMenu" {
+                "the application refused to open the menu; read the state to see whether \
+                 anything changed before trying again"
+            } else {
+                "the application refused the press; read the state to see whether \
+                 anything changed before trying again"
+            },
+        }),
     };
     #[cfg(windows)]
-    let reply = windows_background::apply(background_change, journal, reply);
-    if journal.outcome(token, outcome).is_err() {
-        return audit_unavailable_reply(true);
-    }
-    if outcome == "completed" {
-        journal.toggle = toggle;
+    let reply = windows_background::apply(background_change, reply);
+    if reply["outcome"] == "completed" {
+        readback.toggle = toggle;
     }
     reply
 }
@@ -1564,15 +1365,36 @@ pub(crate) fn expected_after_insert(
     Some(format!("{}{}{}", &before[..start], text, &before[end..]))
 }
 
-/// Write text into one element, journaling the attempt, and confirm it by
+fn send_text(
+    _leave: MayAct,
+    source: &dyn AppStateSource,
+    handle: &ElementHandle,
+    attribute: TextAttribute,
+    text: &str,
+) -> Result<(), ElementActionError> {
+    source.write_text(handle, attribute, text)
+}
+
+pub(super) fn select_range(
+    _leave: MayAct,
+    source: &dyn AppStateSource,
+    handle: &ElementHandle,
+    range: (usize, usize),
+) -> Result<(), ElementActionError> {
+    source.select_range(handle, range)
+}
+
+/// Write text into one element and confirm it by
 /// reading the value back until it matches or `readback_bound` passes.
 ///
 /// Native fields may update asynchronously, so confirmation polls their value.
 /// Web editors must never receive AXValue or AXSelectedText writes: those can
 /// bypass the editor's state and leave the visible text impossible to edit.
-pub(crate) fn write_blocking<R, T, S>(
+#[cfg_attr(all(test, target_os = "linux"), allow(clippy::too_many_arguments))]
+pub(super) fn write_blocking(
     source: &dyn AppStateSource,
-    journal: &mut ElementJournal<'_, R, T, S>,
+    effects: &ElementEffects,
+    readback: &mut ElementReadback,
     grant: &ProcessGrant,
     handle: &ElementHandle,
     request: &ParsedWriteText,
@@ -1580,34 +1402,20 @@ pub(crate) fn write_blocking<R, T, S>(
     #[cfg(all(test, target_os = "linux"))] timing: Option<
         &std::sync::Mutex<super::linux::WriteTimingForTest>,
     >,
-) -> Value
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
-    let ParsedWriteText {
-        element_id,
-        text,
-        mode,
-        target: _,
-    } = request;
-    let (element_id, text, mode) = (element_id.as_str(), text.as_str(), *mode);
+) -> Value {
+    let ParsedWriteText { text, mode, .. } = request;
+    let (text, mode) = (text.as_str(), *mode);
     #[cfg(target_os = "linux")]
-    if let Some(reply) = addressed_floor(source, journal, handle, true) {
+    if let Some(reply) = addressed_floor(source, handle, true) {
         return reply;
     }
     let facts = match source.element_facts(handle) {
         Ok(facts) if facts.pid.is_none_or(|pid| pid == grant.pid) => facts,
         _ => return stale_element_reply(),
     };
-    let role = journal_role(Some(&facts));
     // Decided before anything is written: a secure field is refused whatever
     // else about it would allow the write.
     if facts.is_secure() {
-        if journal.refused(role, "secure_field_refused").is_err() {
-            return audit_unavailable_reply(false);
-        }
         return json!({
             "outcome": "secure_field_refused",
             "remedy": "this is a secure text field; nothing was written. Ask the person to fill \
@@ -1616,9 +1424,6 @@ where
     }
     match web_ancestry(source, grant, handle) {
         Some(true) => {
-            if journal.refused(role, "web_content_needs_type").is_err() {
-                return audit_unavailable_reply(false);
-            }
             return json!({
                 "outcome": "web_content_needs_type",
                 "reason": "web_content_needs_type",
@@ -1637,9 +1442,6 @@ where
         ),
     };
     if !settable {
-        if journal.refused(role, "element_not_settable").is_err() {
-            return audit_unavailable_reply(false);
-        }
         return json!({
             "outcome": "element_not_settable",
             "remedy": "this element's text cannot be written through accessibility; nothing \
@@ -1657,40 +1459,43 @@ where
                     match expected_after_insert(&before, selection, text) {
                         Some(expected) => expected,
                         None => {
-                            return caret_unknown(journal, role);
+                            return caret_unknown();
                         }
                     }
                 }
-                _ => return caret_unknown(journal, role),
+                _ => return caret_unknown(),
             }
         }
     };
-    let token = match journal.intent(grant, element_id, action, role) {
-        Ok(token) => token,
-        Err(refused) => return refused.reply(),
-    };
     // One attempt. Whether the application accepted the message or not, the
     // value read back is what decides, and nothing is retried as keystrokes.
-    journal.effects = ActionEffects::before(source, grant);
-    let write = || source.write_text(handle, attribute, text);
+    readback.effects = ActionEffects::before(source, grant);
+    let write = || {
+        effects.run(Detail::Element(activity_role(&facts)), |leave| {
+            send_text(leave, source, handle, attribute, text)
+        })
+    };
     #[cfg(windows)]
-    let (written, background_change) = windows_background::sample_mutation(
+    let written = windows_background::sample_mutation(
         grant,
-        journal.windows_background_restore_admitted,
+        readback.windows_background_restore_admitted,
         write,
     );
     #[cfg(not(windows))]
     let written = write();
+    #[cfg(windows)]
+    let (written, background_change) = match written {
+        Ok(result) => result,
+        Err(reply) => return reply,
+    };
+    #[cfg(not(windows))]
+    let written = match written {
+        Ok(result) => result,
+        Err(reply) => return reply,
+    };
     #[cfg(target_os = "linux")]
     if let Err(ElementActionError::PlatformRefused(reason)) = written {
-        let reply = super::linux::semantic_element_refusal(reason);
-        if journal
-            .outcome(token, reply["outcome"].as_str().expect("refusal outcome"))
-            .is_err()
-        {
-            return audit_unavailable_reply(true);
-        }
-        return reply;
+        return super::linux::semantic_element_refusal(reason);
     }
     #[cfg(windows)]
     if written
@@ -1700,19 +1505,14 @@ where
     {
         // The screen locked, or its state became unreadable, between the
         // admission and the write: nothing was sent.
-        let reply =
-            windows_background::apply(background_change, journal, super::screen_locked_reply());
-        if journal.outcome(token, "screen_locked").is_err() {
-            return audit_unavailable_reply(true);
-        }
-        return reply;
+        return windows_background::apply(background_change, super::screen_locked_reply());
     }
-    journal.effects.sample(source, grant);
+    readback.effects.sample(source, grant);
     let settle_started = Instant::now();
     let deadline = settle_started + readback_bound;
     let confirmed = written.is_ok()
         && poll_readback(deadline, |_| {
-            journal.effects.sample(source, grant);
+            readback.effects.sample(source, grant);
             matches!(source.text_value(handle), Ok(Some(after)) if after == expected).then_some(())
         })
         .is_some();
@@ -1722,36 +1522,23 @@ where
     }
     #[cfg(windows)]
     if matches!(written, Err(ElementActionError::Gone)) {
-        let reply = windows_background::apply(background_change, journal, stale_element_reply());
-        if journal.outcome(token, "stale_element").is_err() {
-            return audit_unavailable_reply(true);
-        }
-        return reply;
+        return windows_background::apply(background_change, stale_element_reply());
     }
-    let (outcome, reply) = if confirmed {
-        (
-            "completed",
-            json!({"outcome": "completed", "effect_status": "effect_observed"}),
-        )
+    let reply = if confirmed {
+        json!({"outcome": "completed", "effect_status": "effect_observed"})
     } else if written == Err(ElementActionError::Indeterminate) {
-        ("dispatch_outcome_unknown", maybe_sent_reply(action))
+        maybe_sent_reply(action)
     } else {
-        (
-            "delivery_unconfirmed",
-            json!({
-                "outcome": "delivery_unconfirmed",
-                "effect_status": "effect_indeterminate",
-                "reason": if written.is_err() { "write_refused" } else { "readback_mismatch" },
-                "remedy": "the element's value did not read back as the write should have left \
-                           it; read the state before writing again, and do not retry by typing",
-            }),
-        )
+        json!({
+            "outcome": "delivery_unconfirmed",
+            "effect_status": "effect_indeterminate",
+            "reason": if written.is_err() { "write_refused" } else { "readback_mismatch" },
+            "remedy": "the element's value did not read back as the write should have left \
+                       it; read the state before writing again, and do not retry by typing",
+        })
     };
     #[cfg(windows)]
-    let reply = windows_background::apply(background_change, journal, reply);
-    if journal.outcome(token, outcome).is_err() {
-        return audit_unavailable_reply(true);
-    }
+    let reply = windows_background::apply(background_change, reply);
     reply
 }
 
@@ -1790,15 +1577,7 @@ pub(super) fn web_ancestry(
     None
 }
 
-fn caret_unknown<R, T, S>(journal: &mut ElementJournal<'_, R, T, S>, role: &str) -> Value
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
-    if journal.refused(role, "caret_position_unknown").is_err() {
-        return audit_unavailable_reply(false);
-    }
+fn caret_unknown() -> Value {
     json!({
         "outcome": "caret_position_unknown",
         "remedy": "the element's value or selection could not be read, so an insert could not be \
@@ -1950,7 +1729,7 @@ pub(crate) fn settle_and_observe_view(
     conversation_key: &str,
     grant: &ProcessGrant,
     bound: Duration,
-    expand_menus: bool,
+    expanding_menus: Option<&ElementEffects>,
     mut watch: PersonWatch<'_>,
     pressed: Option<PressedElement<'_>>,
     mut effects: Option<&mut ActionEffects>,
@@ -1974,7 +1753,7 @@ pub(crate) fn settle_and_observe_view(
                 conversation_key,
                 grant,
                 deadline,
-                expand_menus,
+                expanding_menus,
                 fronted: watched,
                 pressed,
                 menu,
@@ -2006,7 +1785,7 @@ pub(crate) fn settle_and_observe_view(
             })
         });
         let seen = SeenMarks::read(source, grant);
-        let raw = settle_read(source, grant, expand_menus, watched.then_some(deadline));
+        let raw = settle_read(source, grant, expanding_menus, watched.then_some(deadline));
         if let Some(effects) = effects.as_deref_mut() {
             effects.sample(source, grant);
         }
@@ -2086,18 +1865,31 @@ fn line_signature(
 fn settle_read(
     source: &dyn AppStateSource,
     grant: &ProcessGrant,
-    expand_menus: bool,
+    expanding_menus: Option<&ElementEffects>,
     fronted_until: Option<Instant>,
 ) -> Result<RawAppState, AppStateReadError> {
     let mut bounds = ReadBounds::default();
     if let Some(deadline) = fronted_until {
         bounds.timeout = deadline.saturating_duration_since(Instant::now());
     }
-    if expand_menus {
-        source.read_app_state_expanding_menus(grant, bounds)
+    if let Some(effects) = expanding_menus {
+        effects
+            .run(Detail::Element("AXMenuBar"), |leave| {
+                read_expanding_menus(leave, source, grant, bounds)
+            })
+            .unwrap_or(Err(AppStateReadError::Unreadable))
     } else {
         source.read_app_state(grant, bounds)
     }
+}
+
+fn read_expanding_menus(
+    _leave: MayAct,
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    bounds: ReadBounds,
+) -> Result<RawAppState, AppStateReadError> {
+    source.read_app_state_expanding_menus(grant, bounds)
 }
 
 /// Remember the marks taken with a settle's last read as what the
@@ -2971,7 +2763,6 @@ where
             .unwrap_or(None);
             if web == Some(true) {
                 let replacement = super::web_replace::WebReplacement {
-                    element_id: parsed.element_id.clone(),
                     handle,
                     grant: grant.clone(),
                     text: parsed.text.clone(),
@@ -3013,8 +2804,8 @@ where
                 return super::web_replace::write_reply(reply);
             }
         }
-        let foreground = match self
-            .front_for_foreground_audited(
+        let foreground = self
+            .front_for_foreground(
                 super::fronting::FrontCall {
                     grant: &grant,
                     consent: &consent,
@@ -3023,18 +2814,9 @@ where
                     conversation_key: &conversation_key,
                     input_follows: true,
                 },
-                ComputerCapability::WriteText,
-                identity.clone(),
+                &identity.witness,
             )
-            .await
-        {
-            Ok(front) => front,
-            Err(requested) => {
-                let mut reply = super::fronting::foreground_audit_unavailable_reply(requested);
-                admission.decorate(&mut reply);
-                return reply;
-            }
-        };
+            .await;
         if let Some(mut refusal) =
             foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
         {
@@ -3073,9 +2855,7 @@ where
             return refusal;
         }
         let gate = BadgeGate::new(work.gate_for(&grant), watch);
-        let audit = audit_thread::token(self.audit.clone(), gate.clone(), work.dispatch_deadline());
-        // The write's own row records any front this call made.
-        super::fronting::action_row_started();
+        let effects = ElementEffects::new(work.clone(), gate.clone(), identity.witness);
         #[cfg(all(test, target_os = "linux"))]
         let timing = self
             .linux_session
@@ -3085,16 +2865,13 @@ where
         let restore_admitted = self.windows_background_restore_admitted;
         let mut reply = tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
-            let _scope = AccessibilityReadScope::new(grant.pid, None);
-            let mut journal =
-                ElementJournal::new(audit, identity, ComputerCapability::WriteText, &grant);
-            #[cfg(windows)]
-            {
-                journal.windows_background_restore_admitted = restore_admitted;
-            }
+            let mut readback = ElementReadback {
+                #[cfg(windows)]
+                windows_background_restore_admitted: restore_admitted,
+                ..ElementReadback::default()
+            };
             let refusal = check_linux_semantic_state(
                 source.as_ref(),
-                &mut journal,
                 &sessions,
                 &conversation_key,
                 &grant,
@@ -3106,7 +2883,8 @@ where
             let written = refusal.unwrap_or_else(|| {
                 write_blocking(
                     source.as_ref(),
-                    &mut journal,
+                    &effects,
+                    &mut readback,
                     &grant,
                     &handle,
                     &parsed,
@@ -3130,21 +2908,20 @@ where
                     &conversation_key,
                     &grant,
                     settle,
-                    sessions.zoom_expands_menus(&conversation_key, &grant, view.zoom.as_deref()),
+                    sessions
+                        .zoom_expands_menus(&conversation_key, &grant, view.zoom.as_deref())
+                        .then_some(&effects),
                     PersonWatch::StopWhen(&|| work.screen_locked()),
                     None,
-                    Some(&mut journal.effects),
+                    Some(&mut readback.effects),
                 );
                 add_diff_view(&mut reply, observed.as_ref(), &view);
             }
-            append_lines(&mut reply, &journal.effects.lines);
-            if journal.finish().is_err() {
-                return audit_unavailable_reply(true);
-            }
+            append_lines(&mut reply, &readback.effects.lines);
             reply
         })
         .await
-        .unwrap_or_else(|_| audit_unavailable_reply(true));
+        .unwrap_or_else(|_| maybe_sent_reply("write_text"));
         if let Some(front) = foreground {
             front.fronting.apply(&mut reply);
         }
@@ -3394,18 +3171,14 @@ where
         let cursor_identity = super::cursor::Identity::current(identity.agent_project_id.clone());
         let conversation_key = identity.conversation_key.clone();
         // A point names no element, so the element under it is found first.
-        // `reads` carries what that hit test's accessibility reads found on to
-        // the press's own journal row.
-        let (element_id, handle, point, reads, imaged_window) = match target {
-            PressTarget::Element { element_id, handle } => (element_id, handle, None, None, None),
+        let (element_id, handle, point, imaged_window) = match target {
+            PressTarget::Element { element_id, handle } => (element_id, handle, None, None),
             PressTarget::Point {
                 point,
                 window_number,
                 imaged_window,
                 application_name,
             } => {
-                let mut audit =
-                    audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
                 let (source, sessions, grant, identity, work) = (
                     source.clone(),
                     sessions.clone(),
@@ -3415,14 +3188,13 @@ where
                 );
                 let found = tokio::task::spawn_blocking(move || {
                     let _ax = work.bound_ax();
-                    let _scope = AccessibilityReadScope::new(grant.pid, None);
                     let another_window = || {
                         point_in_another_window_reply(
                             &application_name,
                             "nothing was pressed and the pointer was not used",
                         )
                     };
-                    let resolve = || {
+                    {
                         if window_number.is_none() {
                             return Err(another_window());
                         }
@@ -3448,30 +3220,13 @@ where
                                            and the pointer was not used. Read the state again and choose an element",
                             })),
                         }
-                    };
-                    match resolve() {
-                        Ok((id, handle)) => Ok((id, handle, AccessibilityReadScope::current())),
-                        Err(reply) => {
-                            if audit
-                                .record_accessibility_read(identity, capability, &grant, || ())
-                                .is_err()
-                            {
-                                return Err(audit_unavailable_reply(false));
-                            }
-                            Err(reply)
-                        }
                     }
                 })
                 .await
-                .unwrap_or_else(|_| Err(audit_unavailable_reply(false)));
+                .unwrap_or_else(|_| Err(person_change_unreadable_reply()));
                 match found {
-                    Ok((id, handle, reads)) => {
-                        (id, handle, Some([point.0, point.1]), reads, imaged_window)
-                    }
-                    Err(reply) => {
-                        super::fronting::action_row_started();
-                        return PressDone::alone(reply);
-                    }
+                    Ok((id, handle)) => (id, handle, Some([point.0, point.1]), imaged_window),
+                    Err(reply) => return PressDone::alone(reply),
                 }
             }
         };
@@ -3483,56 +3238,27 @@ where
             let grant = grant.clone();
             let handle = handle.clone();
             let work = work.clone();
-            let identity = identity.clone();
-            let audit =
-                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
             tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
-                let _scope = AccessibilityReadScope::new(grant.pid, None);
-                let mut journal = ElementJournal::new(audit, identity, capability, &grant);
                 #[cfg(target_os = "linux")]
-                if let Some(reply) = addressed_floor(source.as_ref(), &mut journal, &handle, false)
-                {
-                    return Some(if journal.finish().is_ok() {
-                        reply
-                    } else {
-                        audit_unavailable_reply(false)
-                    });
+                if let Some(reply) = addressed_floor(source.as_ref(), &handle, false) {
+                    return Some(reply);
                 }
-                let refusal = match source.element_facts(&handle) {
+                match source.element_facts(&handle) {
                     Ok(facts) if facts.pid.is_none_or(|pid| pid == grant.pid) => {
-                        press_available(source.as_ref(), &facts, &handle, capability)
-                            .err()
-                            .map(|reply| {
-                                let role = journal_role(Some(&facts));
-                                if journal
-                                    .refused(
-                                        role,
-                                        reply["outcome"].as_str().expect("refusal outcome"),
-                                    )
-                                    .is_err()
-                                {
-                                    audit_unavailable_reply(false)
-                                } else {
-                                    reply
-                                }
-                            })
+                        press_available(source.as_ref(), &facts, &handle, capability).err()
                     }
                     _ => Some(stale_element_reply()),
-                };
-                if journal.finish().is_err() {
-                    return Some(audit_unavailable_reply(false));
                 }
-                refusal
             })
             .await
-            .unwrap_or_else(|_| Some(audit_unavailable_reply(false)))
+            .unwrap_or_else(|_| Some(stale_element_reply()))
         };
         if let Some(refusal) = preflight {
             return PressDone::alone(refusal);
         }
-        let foreground = match self
-            .front_for_foreground_audited(
+        let foreground = self
+            .front_for_foreground(
                 super::fronting::FrontCall {
                     grant: &grant,
                     consent,
@@ -3541,18 +3267,9 @@ where
                     conversation_key: &identity.conversation_key,
                     input_follows: true,
                 },
-                capability,
-                identity.clone(),
+                &identity.witness,
             )
-            .await
-        {
-            Ok(front) => front,
-            Err(requested) => {
-                return PressDone::alone(super::fronting::foreground_audit_unavailable_reply(
-                    requested,
-                ))
-            }
-        };
+            .await;
         if let Some(refusal) =
             foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
         {
@@ -3561,39 +3278,22 @@ where
         // A press can bring its application forward only when the element
         // reads disabled while the application is in the background, and
         // only in background mode: foreground mode has already brought it
-        // forward. The pre-read is one blocking hop, before any lock, and is
-        // journaled as an accessibility read; no `element_disabled` refusal
-        // is recorded for it.
+        // forward. The pre-read is one blocking hop, before any lock.
         let mut needs_front = false;
         let admission = self.fronting_admission(consent, false);
         if admission.mode == AppUse::Background && admission.may_front().is_ok() {
-            let mut audit =
-                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
-            let (source, read_grant, identity, work, handle) = (
-                source.clone(),
-                grant.clone(),
-                identity.clone(),
-                work.clone(),
-                handle.clone(),
-            );
+            let (source, work, handle) = (source.clone(), work.clone(), handle.clone());
             let pre_read = tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
-                let grant = read_grant;
-                let _scope = AccessibilityReadScope::new(grant.pid, None);
-                let pre_read = cerebellum_computer::dispatch::PressPreRead {
+                cerebellum_computer::dispatch::PressPreRead {
                     enabled: source.element_enabled(&handle),
                     frontmost: source.frontmost_pid(),
-                };
-                audit
-                    .record_accessibility_read(identity, capability, &grant, || ())
-                    .map(|_| pre_read)
-                    .map_err(|_| audit_unavailable_reply(false))
+                }
             })
-            .await
-            .unwrap_or_else(|_| Err(audit_unavailable_reply(false)));
+            .await;
             match pre_read {
                 Ok(pre_read) => needs_front = pre_read.needs_front(grant.pid),
-                Err(reply) => return PressDone::alone(reply),
+                Err(_) => return PressDone::alone(stale_element_reply()),
             }
         }
         // The preview shows the pressed element's own window: for a point
@@ -3622,34 +3322,10 @@ where
             )
             .await
         {
-            let reply = held.reply();
-            if point.is_none() {
-                return PressDone::alone(reply);
-            }
-            // The hit test read the application; journal that read, as a
-            // refused hit test does. That row is this action's own.
-            super::fronting::action_row_started();
-            let mut audit =
-                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
-            return PressDone::alone(
-                tokio::task::spawn_blocking(move || {
-                    let _ax = work.bound_ax();
-                    let _scope = AccessibilityReadScope::new(grant.pid, reads);
-                    if audit
-                        .record_accessibility_read(identity, capability, &grant, || ())
-                        .is_err()
-                    {
-                        return audit_unavailable_reply(false);
-                    }
-                    reply
-                })
-                .await
-                .unwrap_or_else(|_| audit_unavailable_reply(false)),
-            );
+            return PressDone::alone(held.reply());
         }
         let gate = BadgeGate::new(work.gate_for(&grant), watch);
-        // The press's own row records any front this call made.
-        super::fronting::action_row_started();
+        let effects = ElementEffects::new(work.clone(), gate.clone(), identity.witness.clone());
         if needs_front {
             let later = (!later.is_empty()).then(|| {
                 fronted_press::later_steps(
@@ -3674,7 +3350,7 @@ where
                     element_id,
                     handle,
                     imaged_window,
-                    reads,
+                    effects,
                     gate,
                     work,
                     settle,
@@ -3683,28 +3359,18 @@ where
                 })
                 .await;
         }
-        let audit = audit_thread::token(self.audit.clone(), gate.clone(), work.dispatch_deadline());
-        let fronting = foreground.map_or_else(
-            || super::fronting::Fronting::untouched(admission.mode),
-            |front| front.fronting,
-        );
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
         let (mut reply, effects, line) = tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
-            let _scope = AccessibilityReadScope::new(grant.pid, reads);
-            let mut journal = ElementJournal::new(audit, identity.clone(), capability, &grant);
-            #[cfg(windows)]
-            {
-                journal.windows_background_restore_admitted = restore_admitted;
-            }
-            if let Some(record) = fronting.row_record() {
-                journal.set_fronting(record);
-            }
+            let mut readback = ElementReadback {
+                #[cfg(windows)]
+                windows_background_restore_admitted: restore_admitted,
+                ..ElementReadback::default()
+            };
             let press_at = Instant::now();
             let refusal = check_linux_semantic_state(
                 source.as_ref(),
-                &mut journal,
                 &sessions,
                 &identity.conversation_key,
                 &grant,
@@ -3716,7 +3382,9 @@ where
             let mut reply = refusal.unwrap_or_else(|| {
                 press_blocking(
                     source.as_ref(),
-                    &mut journal,
+                    &effects,
+                    &mut readback,
+                    capability,
                     &grant,
                     &element_id,
                     &handle,
@@ -3729,7 +3397,7 @@ where
             }
             let mut line = None;
             let observed = if reply["outcome"] == "completed" {
-                if let Some(toggle) = journal.toggle.as_mut() {
+                if let Some(toggle) = readback.toggle.as_mut() {
                     toggle.confirm(source.as_ref(), &grant, &handle, Duration::MAX, || {
                         work.must_end()
                     });
@@ -3740,21 +3408,23 @@ where
                     &identity.conversation_key,
                     &grant,
                     settle,
-                    sessions.zoom_expands_menus(
-                        &identity.conversation_key,
-                        &grant,
-                        view.zoom.as_deref(),
-                    ),
+                    sessions
+                        .zoom_expands_menus(
+                            &identity.conversation_key,
+                            &grant,
+                            view.zoom.as_deref(),
+                        )
+                        .then_some(&effects),
                     PersonWatch::StopWhen(&|| work.screen_locked()),
                     Some(PressedElement {
                         element_id: &element_id,
                         handle: &handle,
                     }),
-                    Some(&mut journal.effects),
+                    Some(&mut readback.effects),
                 );
                 let diff_line = add_diff_view(&mut reply, observed.as_ref(), &view);
                 line = Some(
-                    journal
+                    readback
                         .toggle
                         .as_ref()
                         .map_or(diff_line, |toggle| toggle.result),
@@ -3763,10 +3433,7 @@ where
             } else {
                 None
             };
-            if journal.finish().is_err() {
-                reply = audit_unavailable_reply(true);
-                line = None;
-            } else if view.zoom.is_none() && view.roles.is_empty() && view.text.is_none() {
+            if view.zoom.is_none() && view.roles.is_empty() && view.text.is_none() {
                 if let Some(observed) = &observed {
                     certify_press_reply_windows(
                         source.as_ref(),
@@ -3779,10 +3446,10 @@ where
                     );
                 }
             }
-            (reply, journal.effects.lines, line)
+            (reply, readback.effects.lines, line)
         })
         .await
-        .unwrap_or_else(|_| (audit_unavailable_reply(true), Vec::new(), None));
+        .unwrap_or_else(|_| (maybe_sent_reply("press"), Vec::new(), None));
         if let Some(front) = foreground {
             front.fronting.apply(&mut reply);
         }
@@ -3882,12 +3549,7 @@ mod tests {
     use cerebellum_computer::app_state::source::{
         AppStateReadError, FixtureElementToken, RawAppState,
     };
-    use cerebellum_computer::audit::redaction::ExcludeApplicationText;
-    use cerebellum_computer::audit::ComputerAudit;
-    use cerebellum_computer::capture_custody::{
-        CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-    };
-    use cerebellum_core::journal::{InMemoryJournalStorage, JournalConfig};
+    use cerebellum_core::activity::ActivityLog;
     use std::sync::Mutex;
 
     struct MenuSource {
@@ -3896,6 +3558,8 @@ mod tests {
         calls: Mutex<Vec<&'static str>>,
         enabled: bool,
         indeterminate: bool,
+        title: Option<String>,
+        value: Mutex<String>,
     }
 
     impl MenuSource {
@@ -3906,6 +3570,8 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 enabled: true,
                 indeterminate: false,
+                title: None,
+                value: Mutex::new(String::new()),
             }
         }
     }
@@ -3928,12 +3594,44 @@ mod tests {
             unreachable!("dispatch does not read the state tree")
         }
 
-        fn element_facts(&self, _: &ElementHandle) -> Result<ElementFacts, ElementActionError> {
+        fn element_facts(
+            &self,
+            handle: &ElementHandle,
+        ) -> Result<ElementFacts, ElementActionError> {
+            let parent = handle.same_element(&FixtureElementToken(2));
             Ok(ElementFacts {
-                role: self.role.map(str::to_owned),
+                role: if parent {
+                    Some("AXApplication")
+                } else {
+                    self.role
+                }
+                .map(str::to_owned),
                 actions: self.actions.clone(),
+                title: self.title.clone(),
+                value_settable: true,
                 ..Default::default()
             })
+        }
+
+        fn element_parent(
+            &self,
+            _: &ElementHandle,
+        ) -> Result<Option<ElementHandle>, ElementActionError> {
+            Ok(Some(Arc::new(FixtureElementToken(2))))
+        }
+
+        fn write_text(
+            &self,
+            _: &ElementHandle,
+            _: TextAttribute,
+            text: &str,
+        ) -> Result<(), ElementActionError> {
+            *self.value.lock().unwrap() = text.into();
+            Ok(())
+        }
+
+        fn text_value(&self, _: &ElementHandle) -> Result<Option<String>, ElementActionError> {
+            Ok(Some(self.value.lock().unwrap().clone()))
         }
 
         fn element_enabled(&self, _: &ElementHandle) -> Option<bool> {
@@ -3955,52 +3653,189 @@ mod tests {
         }
     }
 
-    fn press_fixture(source: &MenuSource) -> Value {
-        let custody = CaptureCustody::new(
-            CustodyBounds {
-                maximum_verification_duration_ms: 100,
-                maximum_pin_lifetime_ms: 100,
-                maximum_concurrently_pinned_artifacts: 2,
-                maximum_total_pinned_artifact_bytes: 1000,
-                maximum_custody_attachment_bytes: 1000,
-            },
-            InMemoryGrantAuthority::default(),
-            InMemoryCustodyStorage::new(),
-        )
-        .unwrap();
-        let audit = ComputerAudit::new(
-            ExcludeApplicationText,
-            cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-            JournalConfig {
-                journal_retention_bytes: 20000,
-                journal_max_entry_bytes: 4000,
-            },
-            InMemoryJournalStorage::default(),
-            custody,
-        )
-        .unwrap();
-        let grant = ProcessGrant {
+    fn fixture_grant() -> ProcessGrant {
+        ProcessGrant {
             pid: 42,
             bundle_identity: "com.example.Editor".into(),
             process_generation_evidence: "generation-42".into(),
-        };
-        let mut identity = cerebellum_computer::audit::journal_identity(
-            "direct:agent",
-            "conversation",
-            "project",
+        }
+    }
+
+    fn press_fixture(source: &MenuSource) -> Value {
+        let effects = ElementEffects::new(
+            CallWork::current(),
+            Arc::new(cerebellum_computer::dispatch::OpenGate),
+            crate::fixture_dispatch_witness(),
+        );
+        fixture_press(source, &effects)
+    }
+
+    fn fixture_press(source: &MenuSource, effects: &ElementEffects) -> Value {
+        let handle: ElementHandle = Arc::new(FixtureElementToken(1));
+        press_blocking(
+            source,
+            effects,
+            &mut ElementReadback::default(),
+            ComputerCapability::PressElement,
+            &fixture_grant(),
+            "e1",
+            &handle,
+            None,
+            None,
+        )
+    }
+
+    fn activity_fixture(
+        log: &ActivityLog,
+        capability: &str,
+    ) -> (Arc<super::super::activity::Activity>, ElementEffects) {
+        let identity = cerebellum_computer::audit::journal_identity(
+            "prefrontal",
+            "desktop-test",
+            "test-agent",
             cerebellum_core::identity::SessionKind::Primary,
         );
-        identity.witness = crate::fixture_dispatch_witness();
-        let token = AuditToken::new(
-            cerebellum_computer::audit::AuditWriter::start(audit),
-            Arc::new(super::super::quarantine::ArbiterGate(None)),
+        let activity = Arc::new(super::super::activity::Activity::new(
+            log, &identity, capability,
+        ));
+        let work = CallWork::current().with_activity(Some(activity.clone()));
+        work.note_app(&fixture_grant().bundle_identity);
+        (
+            activity,
+            ElementEffects::new(
+                work,
+                Arc::new(cerebellum_computer::dispatch::OpenGate),
+                crate::fixture_dispatch_witness(),
+            ),
+        )
+    }
+
+    #[test]
+    fn an_element_press_does_not_wait_for_a_blocked_log_writer() {
+        use std::{io, sync::mpsc};
+
+        struct BlockedWriter(mpsc::SyncSender<()>, mpsc::Receiver<()>);
+        impl io::Write for BlockedWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let _ = self.0.try_send(());
+                let _ = self.1.recv();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (entered, blocked) = mpsc::sync_channel(1);
+        let (release, blocker) = mpsc::channel::<()>();
+        let log = ActivityLog::with_test_writer(BlockedWriter(entered, blocker));
+        let (activity, _) = activity_fixture(&log, "computer.press_element");
+        activity.end("completed");
+        blocked
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        let mut source = MenuSource::new(&["AXPress"]);
+        source.role = Some("AXButton");
+        let (activity, effects) = activity_fixture(&log, "computer.press_element");
+        let (done, reply) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = fixture_press(&source, &effects);
+            activity.end(result["outcome"].as_str().unwrap());
+            done.send((result, source.calls.into_inner().unwrap()))
+                .unwrap();
+        });
+        let result = reply.recv_timeout(Duration::from_secs(1));
+        drop(release);
+        worker.join().unwrap();
+        let (reply, calls) = result.expect("press finished while the writer was blocked");
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(calls, ["AXPress"]);
+    }
+
+    #[test]
+    fn element_activity_contains_no_typed_text_title_path_or_filename() {
+        let marks = [
+            "typed_9762",
+            "title_9762",
+            "/home/private_9762/",
+            "filename_9762.txt",
+        ];
+        let matches = |lines: &str| {
+            marks
+                .into_iter()
+                .filter(|mark| lines.contains(mark))
+                .count()
+        };
+        assert_eq!(
+            matches(&json!({"text": marks.join(" ")}).to_string()),
+            marks.len()
         );
-        let mut journal =
-            ElementJournal::new(token, identity, ComputerCapability::PressElement, &grant);
+
+        let log = ActivityLog::in_memory();
+        let (activity, effects) = activity_fixture(&log, "computer.write_text");
         let handle: ElementHandle = Arc::new(FixtureElementToken(1));
-        let reply = press_blocking(source, &mut journal, &grant, "e1", &handle, None, None);
-        journal.finish().unwrap();
-        reply
+        let mut source = MenuSource::new(&[]);
+        source.role = Some("AXTextField");
+        source.title = Some(marks[1].into());
+        let text = format!("{} {}{}", marks[0], marks[2], marks[3]);
+        let reply = write_blocking(
+            &source,
+            &effects,
+            &mut ElementReadback::default(),
+            &fixture_grant(),
+            &handle,
+            &ParsedWriteText {
+                element_id: "e1".into(),
+                target: None,
+                text: text.clone(),
+                mode: WriteMode::ReplaceValue,
+            },
+            Duration::from_secs(1),
+            #[cfg(target_os = "linux")]
+            None,
+        );
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(*source.value.lock().unwrap(), text);
+        activity.end("completed");
+        assert!(log.flush(Duration::from_secs(1)));
+        let lines = log.lines();
+        assert!(
+            lines.contains("computer.write_text") && lines.contains("AXTextField"),
+            "{lines}"
+        );
+        assert_eq!(matches(&lines), 0, "{lines}");
+    }
+
+    #[test]
+    fn withdrawn_permission_at_the_element_boundary_sends_nothing() {
+        struct Gate(Arc<AtomicBool>);
+        impl MutationGate for Gate {
+            fn begin_mutation(&self) -> bool {
+                self.0.store(true, Ordering::SeqCst);
+                true
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+        }
+        let log = ActivityLog::in_memory();
+        let (activity, mut effects) = activity_fixture(&log, "computer.press_element");
+        let gate_asked = Arc::new(AtomicBool::new(false));
+        effects.gate = Arc::new(Gate(gate_asked.clone()));
+        let witness = effects.witness.clone();
+        effects.permitted = Arc::new(move || {
+            assert!(gate_asked.load(Ordering::SeqCst));
+            assert!(!witness.committed());
+            false
+        });
+        let source = MenuSource::new(&["AXPress"]);
+        let reply = fixture_press(&source, &effects);
+        assert_eq!(reply["outcome"], "action_deadline_exceeded", "{reply}");
+        assert!(source.calls.lock().unwrap().is_empty());
+        assert!(!effects.witness.committed());
+        activity.end(reply["outcome"].as_str().unwrap());
+        assert!(log.flush(Duration::from_secs(1)));
+        let note: Value = serde_json::from_str(log.lines().trim()).unwrap();
+        assert_eq!(note["do"], "note");
     }
 
     #[test]

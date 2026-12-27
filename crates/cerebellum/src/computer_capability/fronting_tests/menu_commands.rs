@@ -291,7 +291,7 @@ async fn a_panic_while_the_menu_is_open_closes_it() {
             json!({"element_id": ids[0]}),
         )
         .await;
-    assert_eq!(reply["outcome"], "audit_unavailable", "{reply}");
+    assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
     // The panicking worker doesn't wait for the close it started.
     let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
     while !rig.desk.state().menus.open.is_empty() {

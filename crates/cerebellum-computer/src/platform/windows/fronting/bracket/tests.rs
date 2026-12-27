@@ -167,8 +167,20 @@ impl FrontedDispatchHooks for Hooks {
     fn restore_reserve_ms(&self) -> Option<u64> {
         Some(50)
     }
-    fn begin_front_attempt(&mut self, _: u64) -> bool {
-        true
+    fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
+        crate::dispatch::may_act(
+            &crate::dispatch::OpenGate,
+            || true,
+            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+        )
+        .ok()
+    }
+    fn begin_front_attempt(
+        &mut self,
+        _: u64,
+        leave: crate::dispatch::MayAct,
+    ) -> Option<crate::dispatch::MayAct> {
+        (true).then_some(leave)
     }
     fn front_attempt_returned(&mut self) {}
     fn front_attempt_denied(&mut self) {

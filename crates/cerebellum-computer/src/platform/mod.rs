@@ -2139,11 +2139,22 @@ pub trait FrontingSession {
     fn now_ms(&mut self) -> u64;
     fn pause_ms(&mut self, milliseconds: u64);
     fn frontmost_pid(&mut self) -> Option<u32>;
-    fn request_front(&mut self, pid: u32) -> bool;
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool;
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
+        permitted().is_some_and(|leave| self.request_front(pid, leave))
+    }
     /// Request a one-way front only while the granted process (PID plus start
     /// time) still holds this PID. A platform that cannot recheck that, right
     /// before the native call that makes the app frontmost, refuses.
-    fn request_granted_front(&mut self, _grant: &ProcessGrant) -> bool {
+    fn request_granted_front(
+        &mut self,
+        _grant: &ProcessGrant,
+        _permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         false
     }
     fn our_pid(&self) -> i64;
@@ -2188,8 +2199,8 @@ impl crate::dispatch::FrontingBracketHost for Box<dyn FrontingSession> {
     fn frontmost_pid(&mut self) -> Option<u32> {
         (**self).frontmost_pid()
     }
-    fn request_front(&mut self, pid: u32) -> bool {
-        (**self).request_front(pid)
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
+        (**self).request_front(pid, leave)
     }
     fn our_pid(&self) -> i64 {
         (**self).our_pid()
@@ -2305,9 +2316,15 @@ pub trait FrontedDispatchHooks: Send {
     fn prepare_second_front(&mut self) -> bool {
         false
     }
-    /// The front request is about to be made at `front_instant_ms` on the
-    /// bracket's clock. `false` when cleanup already stopped the front.
-    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool;
+    /// Ask for one front, after all preparation and before the native write.
+    fn front_permission(&self) -> Option<crate::dispatch::MayAct>;
+    /// Claim the prepared front and pass its permission on to the native host.
+    /// `None` when cleanup already stopped the front.
+    fn begin_front_attempt(
+        &mut self,
+        front_instant_ms: u64,
+        leave: crate::dispatch::MayAct,
+    ) -> Option<crate::dispatch::MayAct>;
     /// Whether cleanup has not stopped the front, asked at the target write.
     fn target_front_permitted(&self) -> bool {
         true
@@ -2460,7 +2477,11 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
         }
         frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
+        self.inner.request_front(pid, leave)
+    }
+
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
         if pid == self.target {
             // The bound is stamped first, as the bracket stamps the start of
             // the bounded interval just before this request: registration
@@ -2504,13 +2525,6 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
                 self.registration = Registration::Registered { prevented: true };
                 return false;
             }
-            let front_instant_ms = self.inner.now_ms();
-            if !self.hooks.begin_front_attempt(front_instant_ms) {
-                self.registration = Registration::Registered { prevented: true };
-                return false;
-            }
-            self.registration = Registration::Registered { prevented: false };
-            self.dispatching = true;
             // From here a hung target costs at most the time left before the
             // reserve: its accessibility messages, the front write's among
             // them, and every callback wait end by then.
@@ -2519,10 +2533,25 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
             }
             let started = crate::fronting_clock::now();
             let cutoff = std::sync::Arc::clone(&self.cutoff);
-            let hooks = &*self.hooks;
+            let front_instant_ms = self.inner.now_ms();
+            let hooks = &mut *self.hooks;
+            self.registration = Registration::Registered { prevented: true };
+            let registration = &mut self.registration;
+            let dispatching = &mut self.dispatching;
             // The write itself starts only before the reserve does.
             let requested = self.inner.request_front_while(pid, &mut || {
-                hooks.target_front_permitted() && !cutoff.closed()
+                if *dispatching || stopped() || cutoff.closed() || !hooks.target_front_permitted() {
+                    return None;
+                }
+                let leave = hooks.front_permission()?;
+                if stopped() || cutoff.closed() {
+                    return None;
+                }
+                let leave = hooks.begin_front_attempt(front_instant_ms, leave)?;
+                // An unwinding native request still has a restore owner.
+                *registration = Registration::Registered { prevented: false };
+                *dispatching = true;
+                Some(leave)
             });
             self.cutoff
                 .native_call(started, crate::fronting_clock::now());
@@ -2531,7 +2560,7 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
             if requested && self.inner.frontmost_pid() == Some(pid) {
                 self.hooks.front_confirmed();
             }
-            if !requested {
+            if self.dispatching && !requested {
                 if self.inner.front_request_definitively_denied() {
                     self.hooks.front_attempt_denied();
                 }
@@ -2539,6 +2568,10 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
             }
             return requested;
         }
+        false
+    }
+
+    fn return_to_previous(&mut self, _previous: u32) -> bool {
         // The bracket asks for the previous application back: the hooks'
         // decision does that, or decides not to. Nothing was fronted when
         // registration was refused, so there is nothing to ask for.
@@ -3413,7 +3446,10 @@ mod hooked_fronted_tests {
         fn frontmost_pid(&mut self) -> Option<u32> {
             self.0.lock().unwrap().frontmost
         }
-        fn request_front(&mut self, pid: u32) -> bool {
+        fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
+            self.return_to_previous(pid)
+        }
+        fn return_to_previous(&mut self, pid: u32) -> bool {
             let mut screen = self.0.lock().unwrap();
             screen.requests.push(("bracket", pid));
             screen.frontmost = Some(pid);
@@ -3489,9 +3525,21 @@ mod hooked_fronted_tests {
             self.host = Some(host);
             self.register
         }
-        fn begin_front_attempt(&mut self, _front_instant_ms: u64) -> bool {
+        fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || true,
+                &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+            )
+            .ok()
+        }
+        fn begin_front_attempt(
+            &mut self,
+            _front_instant_ms: u64,
+            leave: crate::dispatch::MayAct,
+        ) -> Option<crate::dispatch::MayAct> {
             self.screen.lock().unwrap().hooks.push("begin");
-            self.begin
+            (self.begin).then_some(leave)
         }
         fn front_attempt_returned(&mut self) {
             self.screen.lock().unwrap().hooks.push("returned");

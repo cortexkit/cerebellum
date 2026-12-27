@@ -502,13 +502,11 @@ impl cerebellum_computer::app_state::source::AppStateSource for CountingPresses 
 
 #[cfg(target_os = "macos")]
 #[test]
-fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
-    use cerebellum_computer::audit::{AuditToken, AuditWriter, ComputerCapability};
-    let audit =
-        AuditWriter::start(super::computer_audit(crate::JournalPersistence::Isolated).unwrap());
+fn an_element_press_after_the_stop_is_never_sent_or_begun() {
+    use super::element_actions::{ElementEffects, ElementReadback};
+    use cerebellum_computer::audit::ComputerCapability;
     let call = terminal();
     call.stop(TerminalCause::Deadline);
-    let token = AuditToken::new(audit.clone(), Arc::new(quarantine::ArbiterGate(Some(call))));
     let target = grant(42, EDITOR);
     let identity = cerebellum_computer::audit::journal_identity(
         "direct:agent",
@@ -516,11 +514,16 @@ fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
         "project",
         cerebellum_core::identity::SessionKind::Primary,
     );
-    let mut journal = super::element_actions::ElementJournal::new(
-        token,
-        identity,
-        ComputerCapability::PressElement,
-        &target,
+    let log = cerebellum_core::activity::ActivityLog::in_memory();
+    let activity = Arc::new(super::activity::Activity::new(
+        &log,
+        &identity,
+        "computer.press_element",
+    ));
+    let effects = ElementEffects::new(
+        quarantine::CallWork::current().with_activity(Some(activity.clone())),
+        Arc::new(quarantine::ArbiterGate(Some(call))),
+        identity.witness,
     );
     let source = CountingPresses(AtomicUsize::new(0));
     let handle: cerebellum_computer::app_state::source::ElementHandle = Arc::new(
@@ -528,7 +531,9 @@ fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
     );
     let reply = super::element_actions::press_blocking(
         &source,
-        &mut journal,
+        &effects,
+        &mut ElementReadback::default(),
+        ComputerCapability::PressElement,
         &target,
         "e1",
         &handle,
@@ -541,14 +546,11 @@ fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
         0,
         "no press after the stop"
     );
-    assert_eq!(
-        audit
-            .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
-            .wait(None)
-            .unwrap(),
-        0,
-        "the reserved entry was closed, not left open"
-    );
+    activity.end(reply["outcome"].as_str().unwrap());
+    assert!(log.flush(Duration::from_secs(1)));
+    let note: serde_json::Value = serde_json::from_str(log.lines().trim()).unwrap();
+    assert_eq!(note["do"], "note");
+    assert_eq!(note["how"], reply["outcome"]);
 }
 
 /// A driver whose every method is unreachable: releasing global input must
@@ -984,7 +986,7 @@ fn the_keystroke_settle_reads_nothing_once_the_call_is_answered() {
             "conversation",
             &target,
             Duration::from_secs(3),
-            false,
+            None,
             PersonWatch::StopWhen(&stopped),
             None,
             None,
