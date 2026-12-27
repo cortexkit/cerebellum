@@ -120,8 +120,7 @@ async fn an_extension_that_cannot_leave_a_page_is_answered_as_before() {
     // cancelled when an extension of revision 42 answers its Attach.
     foreign_frame(&fixture, true);
     let (reply, _) = fixture.call(1, navigate_args(&tab), "allow_30m").await;
-    assert_outdated(&reply, json!(42));
-    assert_eq!(reply["detail"]["required_revision"], 43, "{reply}");
+    assert_outdated_for(&reply, json!(42), 43);
     assert!(navigations(&fixture).is_empty());
 }
 

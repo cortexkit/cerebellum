@@ -137,7 +137,7 @@ causes! {
     FonsoBrowserMoved = "fonso_browser_moved", OTHER:
         "The folder of the Fonso browser was moved or restored, so the browser won't open it. When a Fonso next wants to use its browser, the person gets a card where they can say that the folder is right.",
     FonsoChromeLeftOpen = "fonso_chrome_left_open", OTHER:
-        "Windows only: a Chrome window that was started for a Fonso may still be open. The person can close it, or restart Browser and Computer Use.",
+        "Windows only: a Chrome window that was started for a Fonso may still be open. The person can close it. Restarting Browser and Computer Use closes it, too.",
     FonsoChromeNotChecked = "fonso_chrome_not_checked", OTHER:
         "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. There's nothing to do unless it lasts.",
     MailMayStillFinish = "mail_may_still_finish", WAIT:
@@ -167,7 +167,7 @@ causes! {
     PermissionFilesUnsafe = "permission_files_unsafe", PERMISSION:
         "The saved permissions don't count, because other accounts on this computer could change their files. `ck doctor` says what to do.",
     PermissionFolderUnsafe = "permission_folder_unsafe", PERMISSION:
-        "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it, and restart Browser and Computer Use.",
+        "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it. After that, restarting Browser and Computer Use makes them count again.",
     PermissionGone = "permission_gone", NOT_FOUND:
         "The permission that the person wanted to confirm isn't there any more, or it doesn't count on several computers. They can look at the list of permissions again.",
     PermissionNotRemoved = "permission_not_removed", DISK:

@@ -220,7 +220,7 @@
     {
       "code": "fonso_chrome_left_open",
       "group": "other",
-      "about": "Windows only: a Chrome window that was started for a Fonso may still be open. The person can close it, or restart Browser and Computer Use."
+      "about": "Windows only: a Chrome window that was started for a Fonso may still be open. The person can close it. Restarting Browser and Computer Use closes it, too."
     },
     {
       "code": "fonso_chrome_not_checked",
@@ -295,7 +295,7 @@
     {
       "code": "permission_folder_unsafe",
       "group": "permission",
-      "about": "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it, and restart Browser and Computer Use."
+      "about": "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it. After that, restarting Browser and Computer Use makes them count again."
     },
     {
       "code": "permission_gone",

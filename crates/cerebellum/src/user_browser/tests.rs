@@ -5012,6 +5012,11 @@ fn sent(fixture: &Fixture, name: &str) -> Vec<Value> {
 }
 
 fn assert_outdated(reply: &Value, found: Value) {
+    assert_outdated_for(reply, found, EXTENSION_REVISION);
+}
+
+/// The same for an operation that has a minimum of its own.
+fn assert_outdated_for(reply: &Value, found: Value, required: u64) {
     assert_eq!(reply["outcome"], "refused", "{reply}");
     assert_eq!(reply["reason"], "extension_outdated", "{reply}");
     assert!(
@@ -5022,10 +5027,7 @@ fn assert_outdated(reply: &Value, found: Value) {
         "{reply}"
     );
     assert_eq!(reply["detail"]["extension_revision"], found, "{reply}");
-    assert_eq!(
-        reply["detail"]["required_revision"], EXTENSION_REVISION,
-        "{reply}"
-    );
+    assert_eq!(reply["detail"]["required_revision"], required, "{reply}");
     assert!(crate::browser::validate_user_browser_result("snapshot", reply).is_ok());
 }
 
