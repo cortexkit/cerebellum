@@ -584,7 +584,7 @@ fn the_latest_withdrawal_owes_the_off_notice_until_it_is_claimed_or_access_is_gr
                     || Lookup::<_, ()>::Available(()),
                     |_| Default::default(),
                     |change| panic!("published before it settled: {change:?}"),
-                    || (),
+                    |_| (),
                 )
                 .unwrap()
                 .0
@@ -634,7 +634,7 @@ fn a_newer_grant_cannot_queue_its_notice_before_the_off_notice() {
             || Lookup::<_, ()>::Available(()),
             |_| Default::default(),
             |_| {},
-            || (),
+            |_| (),
         )
         .unwrap();
     let queue = std::sync::Mutex::new(Vec::new());

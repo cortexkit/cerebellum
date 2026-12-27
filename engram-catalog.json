@@ -58,6 +58,13 @@
       "reason": "The log of the last 10 MB of actions helps to find faults on this computer and names the sites and apps that were used. Nothing reads it back.",
       "mechanism": "filetree",
       "path": "activity"
+    },
+    {
+      "entry_id": "cerebellum/removal-reports",
+      "class": "device-local",
+      "reason": "Unsent history reports describe permissions removed on this computer and must not be sent from a different one after a restore.",
+      "mechanism": "filetree",
+      "path": "removal-reports"
     }
   ]
 }

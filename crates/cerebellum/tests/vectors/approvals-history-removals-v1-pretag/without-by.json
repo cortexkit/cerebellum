@@ -1,0 +1,87 @@
+{
+  "history": {
+    "call": {
+      "method": "consent.history",
+      "params": {}
+    },
+    "reply": {
+      "result": {
+        "entries": [
+          {
+            "answeredAtMs": 1798355470000,
+            "answeredBy": {
+              "kind": "person"
+            },
+            "choice": {
+              "answer": "Removed",
+              "effect": "remove",
+              "id": "this_computer",
+              "label": "Removed"
+            },
+            "details": [
+              {
+                "label": "Removed with",
+                "value": "Switching the ability off"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Maps"
+              },
+              {
+                "label": "Kept by",
+                "value": "Browser and Computer Use"
+              },
+              {
+                "label": "Removed on",
+                "value": "This computer"
+              }
+            ],
+            "id": "rm_report_cerebellum:ability-off",
+            "kind": "permission_removed",
+            "subject": {
+              "agentId": "agent-birch",
+              "headAgentId": "agent-birch",
+              "label": "agent-birch"
+            },
+            "summary": "Removed: Birch may use Maps"
+          }
+        ],
+        "names": {},
+        "servedAtMs": 1798355500000
+      }
+    }
+  },
+  "reporter": {
+    "harness": "",
+    "principal": "reserved:cerebellum",
+    "scoped": false
+  },
+  "reports": [
+    {
+      "call": {
+        "method": "permissions.report_removed",
+        "params": {
+          "id": "ability-off",
+          "pressed": "ability_off",
+          "removed_at_ms": 1798355470000,
+          "rows": [
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "maps",
+              "scope_label": "Birch may use Maps"
+            }
+          ],
+          "scope": "this_computer"
+        }
+      },
+      "reply": {
+        "result": {
+          "recorded": true
+        }
+      }
+    }
+  ]
+}

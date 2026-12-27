@@ -1161,6 +1161,18 @@ impl ConsentDesk {
         features
     }
 
+    /// The history sender does not change which route reads card answers.
+    pub(crate) async fn history_offer(&self) -> Option<bool> {
+        self.opener.features().await?.history_removals
+    }
+
+    /// History needs a module route, but does not read or write the card registry.
+    pub(crate) async fn open_history_route(
+        &self,
+    ) -> Result<Box<dyn super::route::CingulateRoute>, CallError> {
+        self.opener.open_own().await
+    }
+
     /// The card cerebellum raised under `elicitation_id`, if it still holds it.
     pub fn raised(&self, elicitation_id: &str) -> Option<RaisedCard> {
         lock(&self.registry).get(elicitation_id).cloned()

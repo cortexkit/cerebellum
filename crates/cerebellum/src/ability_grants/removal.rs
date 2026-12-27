@@ -100,7 +100,7 @@ impl AbilityGrants {
             resolve,
             invalidate_offers,
             &mut publish,
-            || (),
+            |_| (),
         )?;
         if let Some(owed) = owed {
             self.publish_notice(owed, publish)?;
@@ -143,7 +143,7 @@ impl AbilityGrants {
         resolve: impl FnOnce() -> Lookup<T, E>,
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
         publish: impl FnMut(CommittedChange),
-        capture: impl FnOnce() -> D,
+        capture: impl FnOnce(bool) -> D,
     ) -> Result<(Option<OwedNotice>, D), StoreError> {
         let (changes, revoked) = {
             let mut state = self.lock()?;
@@ -158,19 +158,19 @@ impl AbilityGrants {
                 if self.machine_uuid.is_none() && resolved.stored.contains_key(&pair) {
                     Err(StoreError::MachineUnknown)
                 } else {
-                    Ok(None)
+                    Ok((None, false))
                 }
             } else {
                 self.revoke_locked(&mut state, &mut resolved.stored, pair.clone())
             };
-            let revoked = revoked.map(|change| {
+            let revoked = revoked.map(|(change, removed)| {
                 let owed = change
                     .filter(|change| change.row_removed)
                     .map(|change| OwedNotice {
                         change,
                         generation: state.owe_notice(pair),
                     });
-                (owed, capture())
+                (owed, capture(removed))
             });
             (resolved.changes, revoked)
         };

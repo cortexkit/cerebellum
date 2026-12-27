@@ -467,6 +467,7 @@ pub(super) async fn handle_control_request(
                 accepted_facts.peer_build = peer.peer_build;
             }
             accepted_facts.paired_device = paired.device();
+            accepted_facts.history_device = paired.history_device();
             accepted_facts.record_carrier = paired == PairedBind::RecordCarrier;
             accepted_facts.call_mode =
                 call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic);

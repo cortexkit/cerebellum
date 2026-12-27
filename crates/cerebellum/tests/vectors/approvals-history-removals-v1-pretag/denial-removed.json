@@ -1,0 +1,88 @@
+{
+  "history": {
+    "call": {
+      "method": "consent.history",
+      "params": {}
+    },
+    "reply": {
+      "result": {
+        "entries": [
+          {
+            "answeredAtMs": 1798355470000,
+            "answeredBy": {
+              "kind": "person"
+            },
+            "choice": {
+              "answer": "Removed",
+              "effect": "remove",
+              "id": "this_computer",
+              "label": "Removed"
+            },
+            "details": [
+              {
+                "label": "Removed with",
+                "value": "Using the command line"
+              },
+              {
+                "label": "Permission",
+                "value": "Mail to example.test"
+              },
+              {
+                "label": "Kept by",
+                "value": "Service Connections"
+              },
+              {
+                "label": "Removed on",
+                "value": "This computer"
+              }
+            ],
+            "id": "rm_report_plexus:denial-removed",
+            "kind": "permission_removed",
+            "subject": {
+              "agentId": "agent-cedar",
+              "headAgentId": "agent-cedar",
+              "label": "agent-cedar"
+            },
+            "summary": "Removed a \"Don't allow\": Mail to example.test"
+          }
+        ],
+        "names": {},
+        "servedAtMs": 1798355500000
+      }
+    }
+  },
+  "reporter": {
+    "harness": "",
+    "principal": "reserved:plexus",
+    "scoped": false
+  },
+  "reports": [
+    {
+      "call": {
+        "method": "permissions.report_removed",
+        "params": {
+          "id": "denial-removed",
+          "pressed": "command_line",
+          "removed_at_ms": 1798355470000,
+          "rows": [
+            {
+              "effect": "deny",
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "mail-denial",
+              "scope_label": "Mail to example.test"
+            }
+          ],
+          "scope": "this_computer"
+        }
+      },
+      "reply": {
+        "result": {
+          "recorded": true
+        }
+      }
+    }
+  ]
+}

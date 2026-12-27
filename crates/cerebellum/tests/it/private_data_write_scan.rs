@@ -11,6 +11,7 @@ const STORE_FILES: &[&str] = &[
     "crates/cerebellum/src/browser_standing_grants.rs",
     "crates/cerebellum/src/journal/call_records.rs",
     "crates/cerebellum/src/profile_custody/holder_lock.rs",
+    "crates/cerebellum/src/removal_reports/store.rs",
 ];
 
 #[test]

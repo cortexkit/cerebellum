@@ -415,7 +415,7 @@ fn an_owed_off_notice_is_not_published_once_an_unconfirmed_batch_is_visible() {
                 || Lookup::<_, ()>::Available(()),
                 |_| Default::default(),
                 |change| panic!("published before it settled: {change:?}"),
-                || (),
+                |_| (),
             )
             .unwrap();
         let unsynced = visible.then(|| UnsyncedSaves::new(&home));

@@ -121,6 +121,7 @@ impl ConsentEffects for SingleUseEffects {
 pub struct ConsentDrain {
     effects: Mutex<HashMap<CardKind, Arc<dyn ConsentEffects>>>,
     own: own_cards::Reader,
+    pub(crate) history: crate::removal_reports::Reports,
 }
 
 impl Default for ConsentDrain {
@@ -132,11 +133,19 @@ impl Default for ConsentDrain {
                 (CardKind::LoginCapture, login),
             ])),
             own: own_cards::Reader::default(),
+            history: Default::default(),
         }
     }
 }
 
 impl ConsentDrain {
+    pub(crate) fn production() -> Self {
+        Self {
+            history: crate::removal_reports::Reports::production(),
+            ..Self::default()
+        }
+    }
+
     /// Register the flow's adapter before it can raise cards of this kind.
     /// Unregistered kinds are left unapplied and unacknowledged, so a flow wired
     /// later can still receive their answers.
@@ -167,6 +176,7 @@ impl ConsentDrain {
         calls: Option<&CallRecords>,
         ability: Option<&dyn AbilityAnswers>,
     ) -> Result<DrainReport, Ending> {
+        self.history.look();
         if desk.reads_own_cards() && has_work(desk, live, calls, ability.is_some()) {
             // Approvals can have gone back a version. Then this session reads for
             // itself, below.

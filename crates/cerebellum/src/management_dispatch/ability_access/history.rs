@@ -1,0 +1,258 @@
+use cerebellum_ability::{
+    app_command::AppCommand,
+    label::{clean_app_description, cut_label},
+    Token,
+};
+use cerebellum_core::identity::PairedDevice;
+
+use crate::{
+    ability_grants::{
+        card_picks::{OfferedPicks, Target},
+        card_text::SectionKind,
+        GrantRow, Picks,
+    },
+    removal_reports::{By, Place, Pressed, Report},
+    AcceptedBindFacts, Planes,
+};
+
+const SCOPE_LABEL_BYTES: usize = 200;
+
+pub(super) fn by(facts: &AcceptedBindFacts, verified: bool) -> By {
+    let place = match facts.paired_device {
+        Some(PairedDevice::ProductionPhone | PairedDevice::UnprovenPhone) => Some(Place::Phone),
+        Some(PairedDevice::App) => Some(Place::PairedComputer),
+        None if super::desktop_operator(facts) => Some(Place::ThisComputer),
+        None => None,
+    };
+    By {
+        place,
+        device: facts.history_device.map(|device| device.as_str().into()),
+        verified,
+    }
+}
+
+fn clean(value: &str) -> Option<String> {
+    // Keep readable words on one line without letting a name reorder the
+    // title or the separators around it.
+    let visible = value.replace(
+        |c| matches!(c, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}'),
+        "",
+    );
+    clean_app_description(&visible)
+}
+
+fn truncate(value: &str, bytes: usize) -> String {
+    const ELLIPSIS: &str = "…";
+    if value.len() <= bytes {
+        return value.into();
+    }
+    format!("{}{ELLIPSIS}", cut_label(value, bytes - ELLIPSIS.len()))
+}
+
+pub(super) fn off_title(title: Option<&str>, ability: &str) -> String {
+    let title = title.and_then(clean).unwrap_or_else(|| ability.into());
+    truncate(&title, SCOPE_LABEL_BYTES)
+}
+
+pub(super) fn report_off(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    pair: (&str, &str),
+    title: Option<&str>,
+    pressed_at: u64,
+) {
+    planes.consent_drain.history.append(Report::new(
+        pair,
+        off_title(title, pair.1),
+        Pressed::AbilityOff,
+        by(facts, false),
+        pressed_at,
+    ));
+}
+
+#[derive(Default)]
+struct Removed {
+    names: Vec<String>,
+    unnamed: Vec<(&'static str, usize)>,
+}
+
+impl Removed {
+    fn add(&mut self, label: Option<String>, noun: &'static str) {
+        if let Some(label) = label {
+            self.names.push(label);
+        } else if let Some((_, count)) = self.unnamed.iter_mut().find(|(kind, _)| *kind == noun) {
+            *count += 1;
+        } else {
+            self.unnamed.push((noun, 1));
+        }
+    }
+
+    fn line(mut self, title: &str) -> Option<String> {
+        let unnamed: usize = self.unnamed.iter().map(|(_, n)| *n).sum();
+        if self.names.is_empty() {
+            self.names = self
+                .unnamed
+                .into_iter()
+                .map(|(noun, n)| super::chosen::number(noun, n))
+                .collect();
+            return bounded(title, &self.names, 0);
+        }
+        bounded(title, &self.names, unnamed)
+    }
+}
+
+fn bounded(title: &str, names: &[String], unnamed: usize) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let title = clean(title).unwrap_or_else(|| "Ability".into());
+    if let ([name], 0) = (names, unnamed) {
+        let title = truncate(&title, SCOPE_LABEL_BYTES - ": …".len());
+        let name = truncate(name, SCOPE_LABEL_BYTES - title.len() - 2);
+        return Some(format!("{title}: {name}"));
+    }
+    let count = |n, more| {
+        if more {
+            format!("{n} more")
+        } else {
+            format!("{n} choices")
+        }
+    };
+    let fallback = count(names.len() + unnamed, false);
+    let title = truncate(&title, SCOPE_LABEL_BYTES - fallback.len() - 2);
+    let room = SCOPE_LABEL_BYTES - title.len() - 2;
+    for keep in (1..=names.len()).rev() {
+        let more = names.len() - keep + unnamed;
+        let mut pieces = names[..keep].to_vec();
+        if more > 0 {
+            pieces.push(count(more, true));
+        }
+        let names = super::chosen::listed(pieces);
+        if names.len() <= room {
+            return Some(format!("{title}: {names}"));
+        }
+    }
+    Some(format!("{title}: {fallback}"))
+}
+
+/// Compare against the row that the checked save would replace. The offer is
+/// only a source of labels; a missing option still counts as a removed pick.
+pub(super) fn reduction(
+    title: &str,
+    saved: &GrantRow,
+    next: &super::AbilityVersion,
+    picks: &Picks,
+    offer: Option<&OfferedPicks>,
+) -> Option<String> {
+    let options = offer.map_or_else(Vec::new, OfferedPicks::choice_sections);
+    let option = |target: &Target| {
+        let offer = offer?;
+        options.iter().find_map(|section| {
+            section
+                .options
+                .iter()
+                .find(|option| offer.target(section.key, &option.id) == Some(target))
+                .map(|option| (offer, section.key, option))
+        })
+    };
+    let label = |target: &Target| option(target).and_then(|(_, _, item)| clean(&item.label));
+    let mut removed = Removed::default();
+    for (before, after, range, target) in [
+        (
+            &saved.picks.apps,
+            &picks.apps,
+            SectionKind::Apps,
+            Target::App as fn(String) -> Target,
+        ),
+        (
+            &saved.picks.sites,
+            &picks.sites,
+            SectionKind::Sites,
+            Target::Site,
+        ),
+    ] {
+        for id in before.iter().filter(|id| !after.contains(id)) {
+            removed.add(label(&target(id.clone())), range.text().item_noun);
+        }
+    }
+    for (key, before) in &saved.picks.stores {
+        let after = picks.stores.get(key).map_or(&[][..], Vec::as_slice);
+        let Some(token) = Token::parse(key) else {
+            for _ in before.iter().filter(|id| !after.contains(id)) {
+                removed.add(None, "choice");
+            }
+            continue;
+        };
+        let info = token.info();
+        if info
+            .scope_check
+            .covering_id()
+            .is_some_and(|all| after.iter().any(|id| id == all))
+        {
+            continue;
+        }
+        for id in before.iter().filter(|id| !after.contains(id)) {
+            let target = Target::Store {
+                token,
+                id: id.clone(),
+            };
+            let covered = option(&target).is_some_and(|(offer, section, item)| {
+                offer.covered_by(section, &item.id).is_some_and(|parent| {
+                    matches!(offer.target(section, parent), Some(Target::Store { id, .. }) if after.contains(id))
+                })
+            });
+            if !covered {
+                removed.add(label(&target), SectionKind::Store(token).text().item_noun);
+            }
+        }
+    }
+    if let Some(address) = &saved.picks.mail_address {
+        if !picks
+            .mail_address
+            .as_ref()
+            .is_some_and(|after| address.eq_ignore_ascii_case(after))
+        {
+            removed.add(None, "email address");
+        }
+    }
+    let mut commands_removed = false;
+    for command in &saved.reach.app_commands {
+        if !next.acts || !next.reach.app_commands.contains(command) {
+            commands_removed = true;
+            let label = if command.matches(AppCommand::MailSend) {
+                Some("Send email".into())
+            } else if command.matches(AppCommand::MailCreateDraft) {
+                Some("Create email drafts".into())
+            } else {
+                None
+            };
+            removed.add(label, SectionKind::AppCommands.text().item_noun);
+        }
+    }
+    if saved.acts_allowed && !next.acts && !commands_removed {
+        removed.add(Some("Press, fill and type".into()), "action");
+    }
+    removed.line(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_labels_clean_controls_and_cut_at_utf8_or_name_boundaries() {
+        assert_eq!(off_title(Some(" Cal\u{202e}endar\n "), "id"), "Calendar");
+        assert_eq!(
+            off_title(Some("\u{2066}"), "@example/ability-notes"),
+            "@example/ability-notes"
+        );
+        let oversized = "夏".repeat(80);
+        let single = bounded("Calendar", std::slice::from_ref(&oversized), 0).unwrap();
+        assert!(single.starts_with("Calendar: 夏"));
+        assert!(single.ends_with('…'));
+        assert!(single.len() <= SCOPE_LABEL_BYTES);
+        let multiple =
+            bounded("Calendar", &["Work".into(), oversized, "Family".into()], 1).unwrap();
+        assert_eq!(multiple, "Calendar: Work and 3 more");
+    }
+}

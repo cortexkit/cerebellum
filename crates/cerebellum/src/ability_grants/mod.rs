@@ -523,7 +523,7 @@ impl AbilityGrants {
         agent_id: &str,
         ability: &str,
     ) -> Result<Option<CommittedChange>, StoreError> {
-        self.revoke_then(agent_id, ability, || ())
+        self.revoke_then(agent_id, ability, |_| ())
             .map(|(change, ())| change)
     }
 
@@ -532,13 +532,13 @@ impl AbilityGrants {
         &self,
         agent_id: &str,
         ability: &str,
-        capture: impl FnOnce() -> T,
+        capture: impl FnOnce(bool) -> T,
     ) -> Result<(Option<CommittedChange>, T), StoreError> {
         let mut state = self.lock()?;
         let mut stored = self.load_locked(&mut state)?;
         let pair = Pair::new(agent_id, ability);
-        let change = self.revoke_locked(&mut state, &mut stored, pair)?;
-        Ok((change, capture()))
+        let (change, removed) = self.revoke_locked(&mut state, &mut stored, pair)?;
+        Ok((change, capture(removed)))
     }
 
     fn revoke_locked(
@@ -546,7 +546,7 @@ impl AbilityGrants {
         state: &mut ProcessState,
         stored: &mut Rows,
         pair: Pair,
-    ) -> Result<Option<CommittedChange>, StoreError> {
+    ) -> Result<(Option<CommittedChange>, bool), StoreError> {
         if state.removal_owed(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
@@ -582,13 +582,18 @@ impl AbilityGrants {
         }
         let was_unconfirmed = publishing.unconfirmed_revokes.remove(&pair).is_some();
         if !removed && stored.contains_key(&pair) {
-            return Ok(None);
+            return Ok((None, false));
         }
-        Ok(Some(CommittedChange::new(
-            pair,
-            AccessState::None,
-            removed || was_unconfirmed,
-        )))
+        // A pending notice can survive an earlier withdrawal of this row.
+        // Only a fresh removal belongs to the press that made this call.
+        Ok((
+            Some(CommittedChange::new(
+                pair,
+                AccessState::None,
+                removed || was_unconfirmed,
+            )),
+            removed,
+        ))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
