@@ -266,8 +266,9 @@ async fn install_check_package_reads_title_in_its_own_browser() {
     let frame = outgoing.try_recv().unwrap();
     assert_eq!(frame.header.ty, FrameType::Response);
     let result: Value = serde_json::from_slice(&frame.body).unwrap();
-    // The first line of a page sets its title in quotes, so that page text can't pass for
-    // our own words. The published 1.1.0 hands on whatever stands before the address.
+    // `state_text` starts with `"<title>" · <url> · snapshot <id>`; the quotes keep page text
+    // from passing for our own words. Version 1.1.0 of the test ability returns everything
+    // before the url as the title, so its answer holds the quotes and escapes, too.
     let quoted = json!(TITLE).to_string();
     assert_eq!(
         result,

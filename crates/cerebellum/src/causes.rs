@@ -276,6 +276,13 @@ impl Code {
     }
 
     /// The cause with this code, about a folder on this computer.
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "only the folder check on macOS and Linux names a folder"
+        )
+    )]
     pub(crate) fn in_folder(self, folder: &std::path::Path) -> Cause {
         let named = CauseValue::name(folder.to_string_lossy());
         let cause = self.cause().with_value("folder", named);
