@@ -1579,6 +1579,9 @@ async fn present_browser_handoff_inner(
         Err(browser_session::PresentRefusal::NoSession) => {
             return json!({"outcome":"no_session","remedy":"No Fonso browser is open. Call navigate with the page's address: it starts the browser."})
         }
+        Err(browser_session::PresentRefusal::WindowClosed) => {
+            return json!({"outcome":"no_session","detail":{"reason_code":"window_closed"},"remedy":crate::tool_result::refusal_text::WINDOW_CLOSED})
+        }
         Err(browser_session::PresentRefusal::OriginMismatch { current_origin }) => {
             return json!({
                 "outcome":"origin_mismatch",
@@ -1680,6 +1683,7 @@ pub(super) fn handoff_ending(
         browser_session::HandoffOutcome::LoginObserved => HandoffEnding::LoginObserved,
         browser_session::HandoffOutcome::Expired => HandoffEnding::HandoffExpired,
         browser_session::HandoffOutcome::ClosedByCaller => HandoffEnding::ClosedByCaller,
+        browser_session::HandoffOutcome::WindowClosed => HandoffEnding::HandoffInterrupted,
     }
 }
 

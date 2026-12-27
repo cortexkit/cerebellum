@@ -173,151 +173,8 @@ pub enum SnapshotRefusalReason {
     PageNavigatedDuringRead,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum BrowserError {
-    InvalidRequest {
-        field: String,
-        reason_code: &'static str,
-    },
-    TypeField {
-        reason_code: &'static str,
-        input_type: String,
-    },
-    NoSession,
-    BrowserLaunchPending,
-    HumanInControl {
-        origin: String,
-        expires_in_ms: u64,
-    },
-    StaleSnapshot {
-        reason_code: &'static str,
-    },
-    /// The page no longer shows the document the addressed snapshot or
-    /// screenshot was taken from, so its refs or pixels name nothing there.
-    PageChangedSinceSnapshot {
-        snapshot_origin: String,
-        live_origin: String,
-    },
-    RefNotFound {
-        reference: String,
-    },
-    RefAmbiguous {
-        candidate_count: usize,
-    },
-    ElementIntercepted,
-    TargetMoved,
-    ClickUnconfirmed,
-    Intercepted(Value),
-    ClassificationUnavailable(ClassificationUnavailable),
-    OutsideViewportAfterScroll {
-        refusal: crate::browser_session::ViewportRefusal,
-    },
-    PointOutsideViewport {
-        refusal: crate::browser_session::ViewportRefusal,
-    },
-    InvalidCoordinates {
-        reason: InvalidCoordinatesReason,
-    },
-    ImageTooLarge {
-        bytes: usize,
-        bound_bytes: usize,
-    },
-    AuthorizationDenied {
-        reason: &'static str,
-    },
-    /// Grants reach the severity but none names the attempted origin.
-    /// `required` and `required_hazards` are what a grant for that origin
-    /// must cover, so the reply can name the grant that admits the retry.
-    AuthorizationOriginScope {
-        attempted_origin: String,
-        granted_origins: Vec<String>,
-        required: crate::authorization::Severity,
-        required_hazards: std::collections::BTreeSet<HazardClass>,
-    },
-    /// The conversation holds no grant. Reported as `no_grant`, with the
-    /// origin and severity a grant must cover to admit this action.
-    AuthorizationNoGrantForAction {
-        attempted_origin: String,
-        required: crate::authorization::Severity,
-    },
-    /// A picture would show an embedded page of the local network, and what allows
-    /// reading the page itself doesn't cover that.
-    EmbeddedLocalPage {
-        attempted_origin: String,
-        required: crate::authorization::Severity,
-    },
-    /// The page's visible area changed during a picture, or embedded frames appeared
-    /// during the last one and nobody knows what they showed, so no picture is used.
-    PageKeptChanging,
-    /// The conversation holds grants, but no ceiling reaches the severity this
-    /// action needs.
-    AuthorizationSeverityInsufficient {
-        attempted_origin: String,
-        required: crate::authorization::Severity,
-        granted_ceilings: Vec<crate::authorization::Severity>,
-    },
-    HazardNotDisclosed {
-        missing: HazardClass,
-        /// Why the target had no classification, when that is what made the
-        /// hazard unverified. `None` for a classified target.
-        classification_unavailable: Option<ClassificationUnavailable>,
-        /// The origin, severity and every hazard a grant must cover to admit
-        /// this action; `missing` alone can leave another one uncovered.
-        attempted_origin: String,
-        required: crate::authorization::Severity,
-        required_hazards: std::collections::BTreeSet<HazardClass>,
-    },
-    /// The requested severity is under the action's floor. `required` is the
-    /// value the authorization check computed for this target.
-    SeverityBelowFloor {
-        required: crate::authorization::Severity,
-        classification_unavailable: Option<ClassificationUnavailable>,
-    },
-    NavigationPolicyRejected {
-        reason_code: &'static str,
-    },
-    NavigationFailed {
-        error_text: String,
-    },
-    /// A page read was authorized for `authorized_origin`, and by the time the
-    /// capture returned the page showed a document from `live_origin`. The
-    /// captured content is withheld because no grant was consulted for it.
-    PageNavigatedDuringRead {
-        authorized_origin: String,
-        live_origin: String,
-    },
-    NotSettled {
-        url_final: Option<String>,
-        lifecycle: Vec<String>,
-        inflight_count: u64,
-        deadline_ms: u64,
-    },
-    NavigateNotReady {
-        reason_code: &'static str,
-        navigation_sent: bool,
-    },
-    TypeNotReady(&'static str, Option<bool>),
-    CommandTimeout {
-        step: String,
-        command_sent: bool,
-    },
-    CdpStepFailure {
-        step: String,
-    },
-    ZoomStepFailure {
-        step: String,
-    },
-    BrowserCrashed,
-    Internal {
-        reason_code: FailureCode,
-    },
-    /// The browser session table's lock is poisoned, so whether a session
-    /// exists is unknown and no browser action can be admitted.
-    SessionStateUnavailable,
-    /// A refusal of `browser.fill_login`, or of a read of a tab holding a
-    /// filled login.
-    FillRefused(fill::FillRefusal),
-}
+mod error;
+pub use error::BrowserError;
 
 impl BrowserError {
     fn outcome(&self) -> &'static str {
@@ -325,7 +182,7 @@ impl BrowserError {
             Self::InvalidRequest { .. }
             | Self::TypeField { .. }
             | Self::SeverityBelowFloor { .. } => "invalid_request",
-            Self::NoSession => "no_session",
+            Self::NoSession | Self::WindowClosed => "no_session",
             Self::BrowserLaunchPending => "browser_launch_pending",
             Self::HumanInControl { .. } => "human_in_control",
             Self::StaleSnapshot { .. } | Self::PageChangedSinceSnapshot { .. } => "stale_snapshot",
@@ -385,6 +242,7 @@ impl BrowserError {
                 "The severity you gave is too low for this action. Call again with detail.required as the severity. The person's permission must cover it."
             }
             Self::NoSession => "No Fonso browser is open. Call navigate with the page's address: it starts the browser.",
+            Self::WindowClosed => refusal_text::WINDOW_CLOSED,
             Self::BrowserLaunchPending => {
                 "The Fonso browser is still starting. Call status until it says ready, then call again."
             }
@@ -638,6 +496,7 @@ impl BrowserError {
             Self::NoSession => {
                 json!({"reason_code":"no_session","reason":"no browser session is open"})
             }
+            Self::WindowClosed => json!({"reason_code":"window_closed"}),
             Self::BrowserLaunchPending => json!({"reason_code":"browser_launch_pending"}),
             Self::HumanInControl { .. }
             | Self::SessionStateUnavailable
@@ -3045,7 +2904,8 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
             result_schema: json!({"type":"object","required":["outcome"],"additionalProperties":false,"properties":{
                 "outcome":{"type":"string","enum":["presented","login_pending","login_observed","handoff_expired","handoff_interrupted","closed_by_caller","no_session","origin_mismatch","handoff_open","present_failed","internal_failure"]},
                 "origin":{"type":"string"},"expires_in_ms":{"type":"integer"},
-                "current_origin":{"type":"string"},"remedy":{"type":"string"},"error_text":{"type":"string"}
+                "current_origin":{"type":"string"},"remedy":{"type":"string"},"error_text":{"type":"string"},
+                "detail":{"type":"object","required":["reason_code"],"additionalProperties":false,"properties":{"reason_code":{"type":"string","enum":["window_closed"]}}}
             }}),
         },
         BrowserToolDefinition {
@@ -3054,7 +2914,7 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
             request_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             result_schema: json!({"type":"object","required":["outcome"],"additionalProperties":false,"properties":{
                 "outcome":{"type":"string","enum":["resumed","no_handoff","internal_failure"]},
-                "handoff":{"type":"string","enum":["login_observed","expired","closed_by_caller"]},
+                "handoff":{"type":"string","enum":["login_observed","expired","closed_by_caller","window_closed"]},
                 "origin":{"type":"string"},"remedy":{"type":"string"}
             }}),
         },
@@ -4462,6 +4322,7 @@ fn map_point_drive_error(error: crate::browser_session::NavigationDriveError) ->
 
 fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveError) -> BrowserError {
     match error {
+        crate::browser_session::NavigationDriveError::WindowClosed => BrowserError::WindowClosed,
         crate::browser_session::NavigationDriveError::TargetMoved => BrowserError::TargetMoved,
         crate::browser_session::NavigationDriveError::ClickUnconfirmed => {
             BrowserError::ClickUnconfirmed
@@ -5833,6 +5694,7 @@ mod tests {
             BrowserError::InvalidRequest { .. } => "InvalidRequest",
             BrowserError::TypeField { .. } => "TypeField",
             BrowserError::NoSession => "NoSession",
+            BrowserError::WindowClosed => "WindowClosed",
             BrowserError::BrowserLaunchPending => "BrowserLaunchPending",
             BrowserError::HumanInControl { .. } => "HumanInControl",
             BrowserError::StaleSnapshot { .. } => "StaleSnapshot",
@@ -5874,7 +5736,7 @@ mod tests {
         }
     }
 
-    const BROWSER_ERROR_VARIANTS: usize = 36;
+    const BROWSER_ERROR_VARIANTS: usize = 37;
 
     /// A sample of every `BrowserError` variant, with one more sample for
     /// each case `remedy` words differently (a reason code, a sent flag, a
@@ -5908,6 +5770,7 @@ mod tests {
                 reason_code: "credential_input_unsupported",
             },
             BrowserError::NoSession,
+            BrowserError::WindowClosed,
             BrowserError::BrowserLaunchPending,
             BrowserError::HumanInControl {
                 origin: origin(),
@@ -6488,6 +6351,19 @@ mod tests {
                 json!({"vendor":"cloudflare","evidence":"cf-mitigated: challenge"}),
             );
         assert!(validate_browser_result(NAVIGATE, &present).is_ok());
+    }
+
+    #[test]
+    fn browser_handoff_schemas_accept_the_window_closed_replies() {
+        assert!(validate_browser_result(
+            crate::management::PRESENT,
+            &json!({"outcome":"no_session","detail":{"reason_code":"window_closed"}}),
+        )
+        .is_ok());
+        assert!(validate_browser_result(
+            crate::management::RESUME,
+            &json!({"outcome":"resumed","handoff":"window_closed","origin":"https://login.example"}),
+        ).is_ok());
     }
 
     #[test]

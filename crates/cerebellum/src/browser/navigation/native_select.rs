@@ -169,12 +169,22 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             ));
         }
         let mut dialogs = Vec::new();
-        let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"arguments":[{"objectId":select}],"functionDeclaration":crate::user_browser::functions::CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, None, &mut dialogs, (context_key, &mut tracker), clock)
-            .map_err(ClickDriveError::Navigation)?;
+        let mut sent = false;
+        let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"arguments":[{"objectId":select}],"functionDeclaration":crate::user_browser::functions::CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, Some(&mut || sent = true), &mut dialogs, (context_key, &mut tracker), clock)
+            .map_err(|error| ClickDriveError::Navigation(if error == NavigationDriveError::WindowClosed && sent {
+                NavigationDriveError::ClickUnconfirmed
+            } else {
+                error
+            }))?;
         let selection = response.result
             .and_then(|result| selection_result(&Value::Object(result)))
             .ok_or_else(|| ClickDriveError::Intercepted(serde_json::json!({"reason_code":"target_not_interactive","problem":"option or select is disabled or unavailable; selection could not be verified"})))?;
         let navigation = self.observe_click_navigation(context_key, tracker, deadline_ms, clock);
+        if matches!(navigation, Err(NavigationDriveError::WindowClosed)) {
+            return Err(ClickDriveError::Navigation(
+                NavigationDriveError::ClickUnconfirmed,
+            ));
+        }
         // Even when a handler undoes the choice, it may have also changed the
         // document. Observe navigation without discarding the dispatch result.
         let (selection, navigation) = match selection {

@@ -1,5 +1,33 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffOutcome {
+    LoginObserved,
+    Expired,
+    ClosedByCaller,
+    WindowClosed,
+}
+
+impl HandoffOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LoginObserved => "login_observed",
+            Self::Expired => "expired",
+            Self::ClosedByCaller => "closed_by_caller",
+            Self::WindowClosed => "window_closed",
+        }
+    }
+}
+
+fn present_refusal(error: NavigationDriveError) -> PresentRefusal {
+    match error {
+        NavigationDriveError::WindowClosed => PresentRefusal::WindowClosed,
+        other => PresentRefusal::PresentFailed {
+            error_text: navigation_drive_error_text(other),
+        },
+    }
+}
+
 fn present_window(
     process: &mut dyn OwnedBrowserProcess,
     route: &str,
@@ -155,9 +183,7 @@ impl BrowserSessions {
                 let origin = job_origin.as_str();
                 let current_url = time_left(deadline)
                     .and_then(|left| process.main_frame_url(route_key, left))
-                    .map_err(|error| PresentRefusal::PresentFailed {
-                        error_text: navigation_drive_error_text(error),
-                    })?;
+                    .map_err(present_refusal)?;
                 let current_origin = main_frame_origin(&current_url);
                 if current_origin != origin {
                     return Err(PresentRefusal::OriginMismatch { current_origin });
@@ -189,7 +215,10 @@ impl BrowserSessions {
                     // It need not recognize a login for the privacy record to hold.
                     let credential_field = time_left(deadline)
                         .and_then(|left| process.has_credential_field(route_key, left))
-                        .unwrap_or(false);
+                        .or_else(|error| match error {
+                            NavigationDriveError::WindowClosed => Err(error),
+                            _ => Ok(false),
+                        })?;
                     Ok::<_, NavigationDriveError>((cookie_names, credential_field))
                 })();
                 match opened {
@@ -200,15 +229,11 @@ impl BrowserSessions {
                                 .finish_handoff_evidence(deadline.min(handoff_close_deadline()));
                             signed_in.finish_handoff(mark, None);
                         }
-                        Err(PresentRefusal::PresentFailed {
-                            error_text: navigation_drive_error_text(error),
-                        })
+                        Err(present_refusal(error))
                     }
                 }
             })
-            .map_err(|error| PresentRefusal::PresentFailed {
-                error_text: navigation_drive_error_text(error),
-            })??;
+            .map_err(present_refusal)??;
 
         let mut meta = cell.meta().map_err(|_| PresentRefusal::NoSession)?;
         if !meta.admits_calls() {
@@ -475,7 +500,9 @@ impl BrowserSessions {
                 // This read is independent of the quick login check. The
                 // tracker remembers failures so even a later reply cannot
                 // narrow a record made from incomplete evidence.
-                let _ = process.sample_handoff_evidence(deadline);
+                if let Err(NavigationDriveError::WindowClosed) = process.sample_handoff_evidence(deadline) {
+                    return Err(NavigationDriveError::WindowClosed);
+                }
             }
             Ok::<_, NavigationDriveError>((names, url, fields))
         });
@@ -500,13 +527,20 @@ impl BrowserSessions {
                 _ => HandoffPollResult::Gone,
             };
         }
-        if matches!(meta.handoff.as_ref(), Some(HandoffState::Open(handoff)) if clock.now() >= handoff.expires_at)
+        let ending = if matches!(polled, Ok(Err(NavigationDriveError::WindowClosed))) {
+            Some(HandoffOutcome::WindowClosed)
+        } else if matches!(meta.handoff.as_ref(), Some(HandoffState::Open(handoff)) if clock.now() >= handoff.expires_at)
         {
+            Some(HandoffOutcome::Expired)
+        } else {
+            None
+        };
+        if let Some(ending) = ending {
             admission.release_locked(&mut meta);
             return HandoffPollResult::Closed(self.finish_open_handoff(
                 &cell,
                 meta,
-                HandoffOutcome::Expired,
+                ending,
                 handoff_close_deadline(),
             ));
         }

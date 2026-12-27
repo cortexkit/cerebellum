@@ -40,7 +40,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline,
             None,
             &mut clock,
-        )?;
+        );
+        self.check_window_open()?;
+        let window = window?;
         let invalid = || NavigationDriveError::CdpFailure.at_step("Browser.getWindowForTarget");
         let id = window
             .get("windowId")
@@ -52,7 +54,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .and_then(Value::as_str)
             .ok_or_else(invalid)?;
         if state != "normal" {
-            self.command(
+            let bounds = self.command(
                 "Browser.setWindowBounds",
                 Some(Map::from_iter([
                     ("windowId".into(), json!(id)),
@@ -62,7 +64,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 deadline,
                 None,
                 &mut clock,
-            )?;
+            );
+            self.check_window_open()?;
+            bounds?;
         }
         self.activate_page(attachment, deadline, &mut clock)
     }
@@ -113,7 +117,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             None,
             None,
             clock,
-        )?;
+        );
+        self.check_window_open()?;
+        let activated = activated?;
         if let Some(error) = activated.error {
             return Err(NavigationDriveError::CommandFailed {
                 error_text: cdp_error_text(error),

@@ -19,6 +19,8 @@ use crate::browser_session::NavigationDriveError;
 pub enum CaptureDriveError {
     /// The browser ended, or its connection closed.
     BrowserEnded,
+    /// The sign-in page's window closed while the browser was running.
+    WindowClosed,
     /// The browser didn't answer in time.
     NoAnswer,
     /// Chrome gave up on a page. `None` when it named no network error.
@@ -36,6 +38,7 @@ impl From<NavigationDriveError> for CaptureDriveError {
             }
             Drive::CommandDeadline { .. } | Drive::NavigateNotReady { .. } => Self::NoAnswer,
             Drive::ConnectorFailure | Drive::Unavailable => Self::BrowserEnded,
+            Drive::WindowClosed => Self::WindowClosed,
             Drive::StateUnavailable
             | Drive::CdpFailure
             | Drive::CdpStepFailure { .. }
@@ -78,6 +81,9 @@ impl Trouble {
         {
             return Self::BrowserEnded;
         }
+        if *error == CaptureDriveError::WindowClosed {
+            return Self::WindowClosed;
+        }
         // Chrome answers this question for every open page, whatever the page
         // does. A refusal therefore means the page isn't there any more.
         match browser.main_frame_url(deadline_ms.min(ANSWER_CHECK_MS)) {
@@ -85,9 +91,11 @@ impl Trouble {
             Ok(_) => Self::StepRefused,
             Err(CaptureDriveError::BrowserEnded) => Self::BrowserEnded,
             Err(CaptureDriveError::NoAnswer) => Self::BrowserHung,
-            Err(CaptureDriveError::PageFailed(_) | CaptureDriveError::StepFailed) => {
-                Self::WindowClosed
-            }
+            Err(
+                CaptureDriveError::WindowClosed
+                | CaptureDriveError::PageFailed(_)
+                | CaptureDriveError::StepFailed,
+            ) => Self::WindowClosed,
         }
     }
 

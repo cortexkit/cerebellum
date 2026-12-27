@@ -24,6 +24,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .ensure_attached(context_key, deadline, &mut clock)
             .is_err()
         {
+            self.check_window_open()?;
             return Ok(BrowserTypeResult::NotReady {
                 reason_code: "type_attachment_not_ready".into(),
                 command_sent: None,
@@ -40,10 +41,14 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             clear_key_attempted: false,
             text_missed: false,
             runtime_enabled: false,
+            input_sent: false,
         };
         let snapshot = match adapter.observe_type_target() {
             Ok(snapshot) => snapshot,
-            Err(error) => return Ok(crate::browser_type::observation_failure(&error)),
+            Err(error) => {
+                adapter.driver.check_window_open()?;
+                return Ok(crate::browser_type::observation_failure(&error));
+            }
         };
         let mut request = BrowserTypeRequest::new("ref", "snapshot", text);
         request.replace = clear_first;
@@ -69,6 +74,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             &snapshot,
             &request,
         );
+        if let Err(closed) = adapter.driver.check_window_open() {
+            return Err(if adapter.input_sent {
+                NavigationDriveError::ClickUnconfirmed
+            } else {
+                closed
+            });
+        }
         match &mut result {
             BrowserTypeResult::NotReady {
                 reason_code,
@@ -97,6 +109,7 @@ struct TypeAdapter<'a, IO: CdpPipeIo> {
     /// The text was sent, but the field's document never saw it.
     text_missed: bool,
     runtime_enabled: bool,
+    input_sent: bool,
 }
 
 impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
@@ -176,6 +189,8 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
             }
             _ => "type_focus_not_ready",
         };
+        let input_sent = &mut self.input_sent;
+        let mut dispatched = || *input_sent |= method.starts_with("Input.");
         let response = self
             .driver
             .command_response(
@@ -184,7 +199,7 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
                 Some(attachment.session_id),
                 self.deadline,
                 None,
-                None,
+                Some(&mut dispatched),
                 &mut self.clock,
             )
             .map_err(|_| {

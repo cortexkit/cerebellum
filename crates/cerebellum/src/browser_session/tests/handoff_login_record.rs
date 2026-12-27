@@ -129,6 +129,56 @@ fn an_orderly_handoff_keeps_the_sites_read_at_the_end_but_an_incomplete_one_keep
 }
 
 #[test]
+fn a_closed_window_ends_the_next_handoff_poll_and_frees_the_tools_before_resume() {
+    for read_succeeded in [false, true] {
+        let sessions = BrowserSessions::default();
+        let mut clock = FakeClock::new();
+        let process = handoff_session(&sessions, &clock);
+        fresh_profile(&sessions);
+        // Keep the idle lease live so tool admission depends only on the handoff.
+        let cell = sessions.active_cell("route").unwrap().unwrap();
+        cell.meta()
+            .unwrap_or_else(|_| panic!("handoff metadata lock is poisoned"))
+            .lease = BrowserLease::established(HANDOFF_DURATION_MS, &clock);
+        let presented = sessions
+            .present("route", SITE, PRESENT_BUDGET_MS, &clock)
+            .unwrap();
+        assert!(matches!(
+            sessions.accept_dispatch("route", &clock),
+            DispatchAdmission::Handoff(_)
+        ));
+        *process.end_evidence.lock().unwrap() = read_succeeded.then(BTreeSet::new);
+        process.window_closed.store(true, Ordering::Release);
+        clock.advance(Duration::from_millis(HANDOFF_POLL_INTERVAL_MS));
+        let HandoffPollResult::Closed(closed) =
+            sessions.poll_handoff("route", presented.generation, PRESENT_BUDGET_MS, &clock)
+        else {
+            panic!("the first poll after closure must end the handoff");
+        };
+        assert_eq!(closed.outcome, HandoffOutcome::WindowClosed);
+        assert_eq!(
+            crate::handoff_ending(closed.outcome),
+            crate::journal::call_records::HandoffEnding::HandoffInterrupted
+        );
+        assert_eq!(
+            sessions
+                .signed_in
+                .is_signed_in("route", "default", OTHER_SITE),
+            !read_succeeded
+        );
+        assert!(sessions.human_in_control("route", &clock).is_none());
+        assert!(matches!(
+            sessions.accept_dispatch("route", &clock),
+            DispatchAdmission::Accepted(_)
+        ));
+        assert_eq!(
+            sessions.resume("route", &clock).unwrap().outcome.as_str(),
+            "window_closed"
+        );
+    }
+}
+
+#[test]
 fn the_fonso_is_fenced_during_the_final_read_and_the_last_sites_are_saved() {
     let scratch = cortexkit_test_support::ScratchDir::new("handoff-final-read");
     let path = scratch.join("signed-in-domains.json");

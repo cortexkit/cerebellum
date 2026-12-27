@@ -307,6 +307,17 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     }
 
     pub(super) fn observe_frame_session(&mut self, event: &CdpEvent) {
+        if event.session_id.is_none() && event.method == "Target.detachedFromTarget" {
+            if let Some(session) = event
+                .params
+                .as_ref()
+                .and_then(|params| params.get("sessionId"))
+                .and_then(Value::as_str)
+            {
+                self.observe_page_detach(session);
+            }
+            return;
+        }
         let owned = event.session_id.as_ref().is_some_and(|s| {
             self.attachment.as_ref().is_some_and(|a| &a.session_id == s)
                 || self.frame_sessions.values().any(|v| v == s)
@@ -823,6 +834,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             Ok(observation)
         })();
         self.active_frame = None;
+        self.check_window_open()?;
         self.read_frames = Some(allowed);
         result
     }

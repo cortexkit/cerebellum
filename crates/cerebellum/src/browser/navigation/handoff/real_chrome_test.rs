@@ -53,13 +53,37 @@ fn answer(mut connection: TcpStream) {
     connection
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut request = [0_u8; 2048];
-    let Ok(count @ 1..) = connection.read(&mut request) else {
-        return;
-    };
+    let mut request = [0_u8; 4096];
+    let mut count = 0;
+    loop {
+        let Ok(next @ 1..) = connection.read(&mut request[count..]) else {
+            return;
+        };
+        count += next;
+        if request[..count]
+            .windows(4)
+            .any(|bytes| bytes == b"\r\n\r\n")
+        {
+            break;
+        }
+    }
     let request = String::from_utf8_lossy(&request[..count]);
     let path = request.split(' ').nth(1).unwrap_or_default();
     let body = match path.split_once('?') {
+        None if path == "/set-session-cookie" => "<title>cookie set</title>".into(),
+        None if path == "/check-session-cookie" => {
+            let cookie_sent = request.lines().any(|line| {
+                line.split_once(':').is_some_and(|(header, value)| {
+                    header.eq_ignore_ascii_case("cookie") && value.trim() == "fixture=synthetic"
+                })
+            });
+            if cookie_sent {
+                "<title>cookie sent</title>"
+            } else {
+                "<title>no cookie sent</title>"
+            }
+            .into()
+        }
         None if path == "/token" => "<script>localStorage.setItem('token', 'synthetic');\
             parent.postMessage(localStorage.getItem('token'), '*')</script>"
             .to_owned(),
@@ -74,9 +98,14 @@ fn answer(mut connection: TcpStream) {
         None => String::new(),
     };
     let body = format!("<!doctype html>{body}");
+    let cookie = if path == "/set-session-cookie" {
+        "Set-Cookie: fixture=synthetic; Path=/\r\n"
+    } else {
+        ""
+    };
     let _ = connection.write_all(
         format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .as_bytes(),
@@ -160,11 +189,13 @@ fn embed(driver: &mut CdpNavigationDriver<UnixCdpPipe>, tab: &str, session: &str
 #[ignore = "ci: the hosted browser job supplies headless Chrome in CK_HANDOFF_TEST_CHROME"]
 fn real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes() {
     for isolated in [true, false] {
-        hand_over_and_back(isolated);
+        with_chrome(isolated, |driver, site| {
+            hand_over_and_back(driver, site, isolated)
+        });
     }
 }
 
-fn hand_over_and_back(isolated: bool) {
+fn with_chrome(isolated: bool, test: impl FnOnce(CdpNavigationDriver<UnixCdpPipe>, &Site)) {
     let executable = std::env::var_os("CK_HANDOFF_TEST_CHROME").expect("headless Chrome binary");
     let scratch = cortexkit_test_support::ScratchDir::new("handoff-chrome-profile");
     let profile = scratch.join("profile");
@@ -201,8 +232,13 @@ fn hand_over_and_back(isolated: bool) {
     drop(commands);
     drop(responses);
     let pipe = UnixCdpPipe::new(writer, reader).unwrap();
-    let mut driver =
-        CdpNavigationDriver::new(pipe, CdpTransport::new(), CdpFrameDecoder::default());
+    test(
+        CdpNavigationDriver::new(pipe, CdpTransport::new(), CdpFrameDecoder::default()),
+        &site,
+    );
+}
+
+fn hand_over_and_back(mut driver: CdpNavigationDriver<UnixCdpPipe>, site: &Site, isolated: bool) {
     let mut cap = (
         Instant::now() + Duration::from_secs(30),
         SystemNavigationClock,
@@ -351,4 +387,64 @@ fn hand_over_and_back(isolated: bool) {
         ),
         "isolated: {isolated}"
     );
+}
+
+#[test]
+#[ignore = "ci: the hosted browser job supplies headless Chrome in CK_HANDOFF_TEST_CHROME"]
+fn real_chrome_closed_window_keeps_the_session_cookie_for_the_next_navigate() {
+    with_chrome(true, |mut driver, site| {
+        let url = site.url("cookie.test");
+        driver
+            .navigate(
+                "route",
+                &format!("{url}set-session-cookie"),
+                NavigationWait::Settle,
+                10_000,
+                &mut Tracker::default(),
+            )
+            .unwrap();
+        assert!(targets(&mut driver)
+            .iter()
+            .any(|info| info["title"] == "cookie set"));
+
+        let old_tab = driver.attachment.as_ref().unwrap().target_id.clone();
+        let mut cap = (
+            Instant::now() + Duration::from_secs(8),
+            SystemNavigationClock,
+        );
+        driver
+            .handoff_read(
+                "Target.closeTarget",
+                Some(json!({"targetId":old_tab})),
+                None,
+                &mut cap,
+            )
+            .unwrap();
+        while driver.has_open_tab(1_000).unwrap() {
+            assert!(Instant::now() < cap.0, "the fixture tab did not close");
+        }
+        assert_eq!(
+            driver.main_frame_url("route", 8_000),
+            Err(NavigationDriveError::WindowClosed)
+        );
+        assert!(!driver.has_open_tab(8_000).unwrap());
+
+        let next = format!("{url}check-session-cookie");
+        driver
+            .navigate(
+                "route",
+                &next,
+                NavigationWait::Settle,
+                10_000,
+                &mut Tracker::default(),
+            )
+            .unwrap();
+        assert_eq!(driver.main_frame_url("route", 8_000).unwrap(), next);
+        let pages: Vec<_> = targets(&mut driver)
+            .into_iter()
+            .filter(|info| info["type"] == "page")
+            .collect();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0]["title"], "cookie sent");
+    });
 }
