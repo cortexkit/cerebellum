@@ -3149,6 +3149,7 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event, Event::XinputRawKeyPress(e) if e.sourceid == devices.keyboard && e.detail == u32::from(shift))));
     }
 
+    #[cfg(feature = "x11-test-support")]
     #[test]
     #[ignore = "ci: x11"]
     fn drawing_that_the_server_put_off_comes_before_the_returned_number() {
