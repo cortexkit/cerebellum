@@ -3,8 +3,8 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { DECLARATIONS } from "./functions-fixture.mjs";
 import { classifyCommand, verifyRuntime } from "../commands.mjs";
-import { CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "../runtime-functions.mjs";
-import { setup } from "./harness.mjs";
+import { CHOOSE_OPTION, LABELLED_CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "../runtime-functions.mjs";
+import { route, setup } from "./harness.mjs";
 
 function fixture({ multiple = false, disabled = "" } = {}) {
   const events = [];
@@ -25,6 +25,7 @@ function fixture({ multiple = false, disabled = "" } = {}) {
     #selected;
     constructor(value, selected) { this.value = value; this.#selected = selected; this.disabled = disabled === "option"; }
     get selected() { return this.#selected; }
+    getAttribute(name) { return name === "label" ? this.label ?? null : null; }
     set selected(selected) {
       if (selected && !multiple) {
         for (const option of select.options) option.#selected = false;
@@ -40,11 +41,12 @@ function fixture({ multiple = false, disabled = "" } = {}) {
   const option = new HTMLOptionElement("mac", false);
   select.options = [first, option];
   const choose = runInNewContext(`(${CHOOSE_OPTION})`, { HTMLSelectElement, HTMLOptionElement, Event });
-  return { choose, option, first, select, events };
+  const chooseLabelled = runInNewContext(`(${LABELLED_CHOOSE_OPTION})`, { HTMLSelectElement, HTMLOptionElement, Event });
+  return { choose, chooseLabelled, option, first, select, events };
 }
 
 test("caller Runtime plans cannot invoke native option selection in the page world", async () => {
-  for (const functionDeclaration of [DECLARATIONS.CHOOSE_OPTION, LEGACY_CHOOSE_OPTION]) {
+  for (const functionDeclaration of [DECLARATIONS.CHOOSE_OPTION, LEGACY_CHOOSE_OPTION, LABELLED_CHOOSE_OPTION]) {
     const command = { method: "Runtime.callFunctionOn", params: { objectId: "option", functionDeclaration, returnByValue: true } };
     await assert.rejects(verifyRuntime(command), { reason: "unsupported_cdp_method" });
   }
@@ -54,16 +56,17 @@ const selectionCommand = {
   method: "Extension.chooseNativeOption", frame_id: "root", session_id: "root", loader_id: "loader",
   params: { backendNodeId: 31, selectBackendNodeId: 30 },
 };
+const labelledCommand = { ...selectionCommand, params: { ...selectionCommand.params, optionLabel: "Size 42" } };
 
 test("native option commands are input and require both scoped backend node ids", () => {
-  assert.equal(classifyCommand(selectionCommand), "input");
+  assert.equal(classifyCommand(labelledCommand), "input");
   for (const command of [
-    { ...selectionCommand, frame_id: undefined },
-    { ...selectionCommand, params: { backendNodeId: 31 } },
-    { ...selectionCommand, params: { ...selectionCommand.params, backendNodeId: 0 } },
-    { ...selectionCommand, params: { ...selectionCommand.params, selectBackendNodeId: 31 } },
-    { ...selectionCommand, params: { ...selectionCommand.params, executionContextId: 1 } },
-    { ...selectionCommand, params: { ...selectionCommand.params, functionDeclaration: CHOOSE_OPTION } },
+    { ...labelledCommand, frame_id: undefined },
+    selectionCommand,
+    { ...labelledCommand, params: { ...labelledCommand.params, backendNodeId: 0 } },
+    { ...labelledCommand, params: { ...labelledCommand.params, selectBackendNodeId: 31 } },
+    { ...labelledCommand, params: { ...labelledCommand.params, executionContextId: 1 } },
+    { ...labelledCommand, params: { ...labelledCommand.params, functionDeclaration: CHOOSE_OPTION } },
   ]) assert.throws(() => classifyCommand(command), { reason: "invalid_command" });
 });
 
@@ -72,6 +75,57 @@ test("only an older negotiated contract accepts the legacy option command", () =
   assert.equal(classifyCommand(legacy, false), "input");
   assert.throws(() => classifyCommand(legacy, true), { reason: "invalid_command" });
   assert.throws(() => classifyCommand(selectionCommand, false), { reason: "invalid_command" });
+  assert.equal(classifyCommand(selectionCommand, true, false), "input");
+  assert.throws(() => classifyCommand(labelledCommand, true, false), { reason: "invalid_command" });
+});
+
+test("revision 45 confirms the option's label in the selection step before any event", async () => {
+  const browser = await setup();
+  browser.agent.contract.named(45);
+  const url = "https://example.com/";
+  browser.chrome.tabData.get(2).url = url;
+  browser.chrome.webNavigation.getAllFrames = async () => [{ frameId: 0, parentFrameId: -1, url }];
+  const fresh = await browser.fresh();
+  const f = fixture();
+  f.first.selected = true;
+  f.option.text = "Size 42";
+  const send = browser.chrome.debugger.sendCommand;
+  browser.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 42 };
+    if (method === "DOM.resolveNode") {
+      assert.equal(params.executionContextId, 42);
+      return { object: { objectId: params.backendNodeId === 31 ? "option" : "select" } };
+    }
+    if (method === "Runtime.callFunctionOn") {
+      assert.equal(params.functionDeclaration, LABELLED_CHOOSE_OPTION);
+      assert.deepEqual(params.arguments, [{ objectId: "select" }, { value: "Size 42" }]);
+      f.option.text = "Size 43";
+      return { result: { value: f.chooseLabelled.call(f.option, f.select, params.arguments[1].value) } };
+    }
+    return send(target, method, params);
+  };
+  const plan = { ...browser.cdp([labelledCommand]), interaction_epoch: fresh.interaction_epoch };
+  const state = await browser.agent.prepare(route, plan, browser.agent.connectionEpoch);
+  let reply;
+  try {
+    reply = await browser.agent.execute(state);
+    assert.equal(state.input, false);
+  } finally {
+    await browser.agent.finish(state);
+  }
+  assert.equal(reply.results[0].result.result.value.optionLabelChanged, true);
+  assert.equal(reply.results[0].result.result.value.optionLabel, "Size 43");
+  assert.equal(f.select.value, "ios");
+  assert.deepEqual(f.events, []);
+});
+
+test("native option ignores only HTML whitespace, not the number in its label", () => {
+  const f = fixture();
+  f.option.text = "Unlabelled option text";
+  f.option.label = " Size\t42\n";
+  assert.equal(f.chooseLabelled.call(f.option, f.select, "Size 41").optionLabelChanged, true);
+  assert.equal(f.chooseLabelled.call(f.option, f.select, "Size 42").selectionConfirmed, true);
+  assert.deepEqual(f.events, [["input", true], ["change", true]]);
 });
 
 test("native option helper reports the selected value after input then change", () => {

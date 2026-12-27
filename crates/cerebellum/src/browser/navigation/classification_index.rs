@@ -250,9 +250,11 @@ pub(super) fn classify_refs(
     origin: &str,
 ) {
     let batch = DomClassificationBatch::new(nodes);
+    let words = shown::Index::new(nodes);
     for reference in refs {
         if let Some(identity) = &reference.backend_identity {
             reference.classification = batch.classify(identity, epoch, origin).map(Box::new);
+            reference.shown = words.shown(identity.backend_node_id);
         }
     }
 }
@@ -326,6 +328,7 @@ pub(super) fn test_refs(nodes: &[RawDomNode], target: &str, frame: &str) -> Vec<
             ),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         })
         .collect()
@@ -782,6 +785,7 @@ mod tests {
         (1..=depth + leaves)
             .rev()
             .map(|id| RawDomNode {
+                text: None,
                 node_id: id,
                 parent_id: (id > 1).then_some((id - 1).min(depth)),
                 backend_node_id: id,

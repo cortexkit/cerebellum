@@ -50,7 +50,8 @@ pub(super) fn configure_select(fixture: &Fixture) {
         {"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":""},
         {"nodeId":2,"parentId":1,"backendNodeId":2,"nodeType":1,"nodeName":"FORM","localName":"form","attributes":[]},
         {"nodeId":3,"parentId":2,"backendNodeId":3,"nodeType":1,"nodeName":"SELECT","localName":"select","attributes":[]},
-        {"nodeId":4,"parentId":3,"backendNodeId":4,"nodeType":1,"nodeName":"OPTION","localName":"option","attributes":["value","mac"]}
+        {"nodeId":4,"parentId":3,"backendNodeId":4,"nodeType":1,"nodeName":"OPTION","localName":"option","attributes":["value","mac"]},
+        {"nodeId":6,"parentId":4,"backendNodeId":6,"nodeType":3,"nodeName":"#text","nodeValue":"macOS"}
     ]}));
     state.ax_override = Some(json!({"nodes":[
         {"nodeId":"root","ignored":false,"role":{"value":"RootWebArea"},"name":{"value":"Page"},"backendDOMNodeId":1,"frameId":"main","childIds":["select"]},
@@ -86,7 +87,7 @@ async fn native_option_uses_pinned_runtime_and_reports_value_without_geometry() 
     assert_eq!(selection["frame_id"], "main");
     assert_eq!(
         selection["params"],
-        json!({"backendNodeId":4,"selectBackendNodeId":3})
+        json!({"backendNodeId":4,"selectBackendNodeId":3,"optionLabel":"macOS"})
     );
     assert!(!state
         .commands

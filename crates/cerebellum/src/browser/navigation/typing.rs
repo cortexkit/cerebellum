@@ -42,11 +42,16 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             text_missed: false,
             runtime_enabled: false,
             input_sent: false,
+            focused: false,
+            words_changed: None,
         };
         let snapshot = match adapter.observe_type_target() {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 adapter.driver.check_window_open()?;
+                if let Some(result) = adapter.words_changed() {
+                    return Ok(result);
+                }
                 return Ok(crate::browser_type::observation_failure(&error));
             }
         };
@@ -93,11 +98,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             }
             _ => {}
         }
-        Ok(result)
+        Ok(adapter.words_changed().unwrap_or(result))
     }
 }
 
 struct TypeAdapter<'a, IO: CdpPipeIo> {
+    focused: bool,
+    words_changed: Option<shown::Changed>,
     driver: &'a mut CdpNavigationDriver<IO>,
     context_key: &'a str,
     target: &'a TypeDispatch,
@@ -113,6 +120,17 @@ struct TypeAdapter<'a, IO: CdpPipeIo> {
 }
 
 impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
+    fn words_changed(&mut self) -> Option<BrowserTypeResult> {
+        let change = self.words_changed.take()?;
+        Some(BrowserTypeResult::TargetChanged {
+            remedy: if self.focused {
+                change.after_focus()
+            } else {
+                change.remedy()
+            },
+            focused: self.focused,
+        })
+    }
     fn type_clear_state(&mut self, object_id: &str, mode: &str) -> Result<Value, TypeDriverError> {
         let declaration = TYPE_CLEAR_SOURCE.trim_start_matches("export default ");
         let reply = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":declaration,"returnByValue":true,"arguments":[{"value":mode}]}))?;
@@ -261,6 +279,14 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
         {
             return Err(TypeDriverError::new("classification_changed"));
         }
+        if let Err(change) = shown::check(
+            &nodes,
+            self.target.identity.backend_node_id,
+            self.target.shown.as_ref(),
+        ) {
+            self.words_changed = Some(change);
+            return Err(TypeDriverError::new("classification_changed"));
+        }
         let node = nodes
             .iter()
             .find(|node| node.backend_node_id == self.target.identity.backend_node_id)
@@ -335,6 +361,7 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
             "DOM.focus",
             serde_json::json!({"backendNodeId":self.target.identity.backend_node_id}),
         )?;
+        self.focused = true;
         Ok(())
     }
 

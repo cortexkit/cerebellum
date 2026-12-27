@@ -148,6 +148,7 @@ impl BrowserPlane {
                 }
                 Ok((
                     TypeDispatch {
+                        shown: record.shown.clone(),
                         identity: record
                             .backend_identity
                             .clone()
@@ -311,6 +312,9 @@ impl BrowserPlane {
             BrowserTypeResult::StaleSnapshot { .. } => BrowserError::StaleSnapshot {
                 reason_code: "document_or_target_changed",
             },
+            BrowserTypeResult::TargetChanged { remedy, focused } => {
+                BrowserError::TargetChanged { remedy, focused }
+            }
             BrowserTypeResult::NotReady {
                 reason_code,
                 command_sent,

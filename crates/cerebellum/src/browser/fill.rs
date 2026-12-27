@@ -2297,6 +2297,7 @@ mod tests {
             frame_path: vec![],
             raw_role: None,
             raw_name: Some("retained-secret".into()),
+            shown: None,
             classification: Err(crate::classification::ClassificationUnavailable::NotCaptured),
         }];
         let reply = plane
@@ -2401,6 +2402,7 @@ mod tests {
                 frame_path: vec![],
                 raw_role: None,
                 raw_name: Some("new page value".into()),
+                shown: None,
                 classification: Err(crate::classification::ClassificationUnavailable::NotCaptured),
             }],
             facts: Default::default(),

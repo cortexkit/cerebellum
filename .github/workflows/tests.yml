@@ -628,6 +628,7 @@ jobs:
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_press_guard_stops_a_row_inserted_after_the_last_look
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_press_guard_lets_ordinary_controls_be_pressed
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_ordinary_fields_take_text_and_keys
+            browser::navigation::input_focus_tests::real_chrome::linux_browser_real_click_binds_the_words_that_were_read
             browser::navigation::handoff::real_chrome_test::real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes
             browser::navigation::handoff::real_chrome_test::real_chrome_closed_window_keeps_the_session_cookie_for_the_next_navigate
           )

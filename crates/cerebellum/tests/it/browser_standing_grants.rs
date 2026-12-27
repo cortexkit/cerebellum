@@ -290,6 +290,7 @@ impl OwnedBrowserProcess for Process {
                 ),
                 raw_role: Some(role.into()),
                 raw_name: Some(name.into()),
+                shown: None,
                 classification: Ok(Box::new(classification)),
             });
         }
@@ -339,6 +340,7 @@ impl OwnedBrowserProcess for Process {
                 ),
                 raw_role: Some("button".into()),
                 raw_name: Some(name.into()),
+                shown: None,
                 classification: Ok(Box::new(record)),
             });
             observation
@@ -356,7 +358,7 @@ impl OwnedBrowserProcess for Process {
         _: &BackendNodeIdentity,
         _: u64,
         _: &str,
-        _: Option<&NonTypeClassificationRecord>,
+        _: cerebellum::browser_session::ClickExpectation<'_>,
         _: u64,
         input: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {

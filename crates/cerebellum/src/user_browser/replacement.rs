@@ -18,11 +18,9 @@
 use super::*;
 use crate::browser::keys::Key;
 use crate::browser::navigation::new_tab_link_from_capture;
+use crate::browser::navigation::shown::{ENTRY_ROLES, ENTRY_TAGS};
 use sha2::{Digest, Sha256};
 
-/// Elements that stand for one entry of a list.
-const ENTRY_TAGS: [&str; 3] = ["tr", "li", "article"];
-const ENTRY_ROLES: [&str; 5] = ["row", "listitem", "treeitem", "option", "article"];
 /// The part of a page that a control belongs to.
 const MAIN_TAGS: [&str; 3] = ["dialog", "main", "body"];
 const MAIN_ROLES: [&str; 3] = ["dialog", "alertdialog", "main"];
@@ -220,7 +218,7 @@ impl<'a> Tree<'a> {
     }
 
     fn is_entry(&self, id: u64) -> bool {
-        self.is_one_of(id, &ENTRY_TAGS, &ENTRY_ROLES)
+        self.is_one_of(id, ENTRY_TAGS, ENTRY_ROLES)
     }
 
     /// The way from this node up to its document.

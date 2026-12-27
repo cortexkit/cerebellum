@@ -1,4 +1,4 @@
-Password and authentication · github.com/settings/security · snapshot 0123456789abcdef0123456789abcdef
+"Password and authentication" · github.com/settings/security · snapshot 0123456789abcdef0123456789abcdef
 e24 main · 20 lines, 866 B
   e25 heading Password and authentication
   e26 form Change password

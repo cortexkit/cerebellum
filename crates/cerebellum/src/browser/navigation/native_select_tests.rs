@@ -219,7 +219,7 @@ impl OwnedBrowserProcess for Process {
         identity: &BackendNodeIdentity,
         epoch: u64,
         origin: &str,
-        expected: Option<&NonTypeClassificationRecord>,
+        expected: crate::browser_session::ClickExpectation<'_>,
         deadline: u64,
         dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {

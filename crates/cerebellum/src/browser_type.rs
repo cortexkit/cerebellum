@@ -298,6 +298,7 @@ impl fmt::Debug for ClassificationFingerprint {
 /// frame and page documents, but never the text to be typed.
 #[derive(Clone)]
 pub struct TypeDispatch {
+    pub shown: Option<crate::browser::navigation::shown::Shown>,
     pub identity: crate::snapshot_store::BackendNodeIdentity,
     pub classification: crate::classification::NonTypeClassificationRecord,
     pub frame: Option<crate::snapshot_store::FrameDocument>,
@@ -347,6 +348,10 @@ pub enum BrowserTypeResult {
     StaleSnapshot {
         reason: StaleReason,
     },
+    TargetChanged {
+        remedy: String,
+        focused: bool,
+    },
     AuthorizationDenied,
     NotReady {
         reason_code: String,
@@ -371,6 +376,10 @@ impl BrowserTypeResult {
                     StaleReason::DocumentEpochChanged => "document_epoch_changed",
                     StaleReason::ResolvedNodeChanged => "resolved_node_changed",
                 }}
+            }),
+            Self::TargetChanged { remedy, focused } => json!({
+                "outcome": if *focused { "dispatch_outcome_unknown" } else { "target_changed" },
+                "remedy": remedy,
             }),
             Self::AuthorizationDenied => json!({
                 "outcome": "authorization_denied",
@@ -1194,6 +1203,7 @@ mod tests {
                 backend_identity: Some(identity),
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Ok(Box::new(record)),
                 frame_document: Some(FrameDocument {
                     network: Default::default(),

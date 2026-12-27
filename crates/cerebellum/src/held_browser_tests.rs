@@ -158,7 +158,7 @@ impl OwnedBrowserProcess for Browser {
         _: &BackendNodeIdentity,
         _: u64,
         _: &str,
-        _: Option<&crate::classification::NonTypeClassificationRecord>,
+        _: crate::browser_session::ClickExpectation<'_>,
         _: u64,
         _: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -1062,6 +1062,7 @@ async fn stale_ref_after_held_approval_names_stale_snapshot_without_input() {
                 backend_identity: Some(BackendNodeIdentity::new("target", "frame", 42).unwrap()),
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Ok(Box::new(classification(0))),
             }],
             4096,

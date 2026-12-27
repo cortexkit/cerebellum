@@ -6,7 +6,7 @@
 //! <ref> <role> [(<states>)] <name>[, Value: <value>][, Placeholder: <text>]
 //! ```
 //!
-//! The first line names the page: `<title> · <url> · snapshot <id>`.
+//! The first line names the page: `"<title>" · <url> · snapshot <id>`.
 //!
 //! A plain snapshot returns an outline: one line per landmark (main, a feed,
 //! an article, navigation, a sidebar, a form, a dialog, a list, ...) with its
@@ -310,7 +310,7 @@ fn render_with_presentation(
     let mut header = String::new();
     let title = cap_chars(one_line(&tree.names[0]), NAME_CHARS);
     if tree.records[0].is_some_and(|record| record.role == "RootWebArea") && !title.is_empty() {
-        header.push_str(&title);
+        header.push_str(&serde_json::Value::String(title).to_string());
         header.push_str(" · ");
     }
     header.push_str(&short_url(input.page_url).unwrap_or_else(|| input.page_url.to_string()));
@@ -3155,7 +3155,7 @@ mod tests {
         ]);
         assert_eq!(
             render_plain(&records, &facts).text,
-            "Example · example.com/page · snapshot s1\n\
+            "\"Example\" · example.com/page · snapshot s1\n\
              e2 link (focused) Home page, Value: example.com/home\n\
              e3 textbox Search, Value: rust lang, Placeholder: Search the docs\n\
              e4 slider Volume, Value: 40\n"
@@ -3191,7 +3191,7 @@ mod tests {
         let text = render_plain(&records, &HashMap::new()).text;
         assert_eq!(
             text,
-            "Page · example.com/page · snapshot s1\n\
+            "\"Page\" · example.com/page · snapshot s1\n\
              e4 button Save\n\
              e8 group\n  e9 link One\n  e10 link Two\n\
              e13 button\n"
@@ -3556,7 +3556,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Bad \u{FFFD} title · example.com/page · snapshot s1\n\
+                "\"Bad \u{FFFD} title\" · example.com/page · snapshot s1\n\
                  e2 button Send \u{FFFD}\n\
                  e3 link {expected_link}\n"
             )

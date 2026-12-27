@@ -257,6 +257,7 @@ fn slow_dom_classification_uses_remaining_call_time_before_ax_children() {
             frame_document: None,
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let observation = driver

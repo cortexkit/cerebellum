@@ -274,6 +274,7 @@ impl BrowserPlane {
             source_origin,
             source_document,
             frame_document,
+            shown,
         ) = {
             let mut state = self.state.lock().await;
             let context = state
@@ -319,6 +320,7 @@ impl BrowserPlane {
                 origin,
                 snapshot.source_document.clone(),
                 record.frame_document.clone(),
+                record.shown.clone(),
             )
         };
 
@@ -545,6 +547,7 @@ impl BrowserPlane {
             }
             let result = if let Some(key) = key {
                 let target = keys::KeyTarget {
+                    shown,
                     key,
                     node: backend_identity,
                     origin,
@@ -572,7 +575,7 @@ impl BrowserPlane {
                         &backend_identity,
                         document_epoch,
                         &origin,
-                        expected_classification.as_ref(),
+                        (expected_classification.as_ref(), shown.as_ref()),
                         deadline_ms,
                         &mut input_dispatched,
                     )
@@ -609,6 +612,9 @@ impl BrowserPlane {
                 return Err(BrowserError::StaleSnapshot {
                     reason_code: "classification_changed",
                 });
+            }
+            Err(crate::browser_session::ClickDriveError::TargetChanged { remedy, focused }) => {
+                return Err(BrowserError::TargetChanged { remedy, focused });
             }
             Err(crate::browser_session::ClickDriveError::OutsideViewportAfterScroll(refusal)) => {
                 return Err(BrowserError::OutsideViewportAfterScroll { refusal });

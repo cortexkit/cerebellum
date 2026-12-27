@@ -524,13 +524,24 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope. Under negotiated
-contract 43 and later, it takes exactly `params:{backendNodeId:<positive integer>,
+contracts 43 and 44, it takes exactly `params:{backendNodeId:<positive integer>,
 selectBackendNodeId:<positive integer>}` and resolves both nodes in the same
 isolated world. It checks that the person's interaction with the tab has not
 changed since the input baseline, then runs `CHOOSE_OPTION`, which verifies that
 the option still belongs to that select before writing and returns the CDP
 function result. Older contracts take only `backendNodeId` and use the option's
 current select. The caller cannot supply a world, object ID or function.
+
+Contract 45 adds a required string `optionLabel` to those two backend node IDs.
+The label comes from the last DOM read. `LABELLED_CHOOSE_OPTION` compares that
+string (including numbers) with the option's current label in the isolated
+world just before selection. HTML whitespace is collapsed. For example,
+`params:{backendNodeId:31,selectBackendNodeId:30,optionLabel:"Size 42"}` refuses a
+label that now says `Size 43`. The CDP result has
+`value:{optionLabelChanged:true,optionLabel:"Size 43"}`; the new label is capped
+for display, neither selection nor events occur, and that step does not count
+as dispatched input. Contracts before 45 keep their prior parameters and
+result shapes.
 
 `Extension.hasFocus` requires the same verified frame scope and backend node
 parameter. It checks the input baseline and frame identity before sampling, then
@@ -785,6 +796,7 @@ conservatively modifying steps and require a fresh input baseline.
 | APPEND_CARET | `ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7` |
 | HAS_FOCUS | `2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe` |
 | CHOOSE_OPTION | `3279e7cf210068d4788752c43e025784258a6347a98fa59697e5ec4d6957be0f` |
+| LABELLED_CHOOSE_OPTION | `f6f2cf6bc6491595472d1fedbeb0ddff9773aa3eac50bbd671d59d6f418341de` |
 
 <!-- runtime-function-sha256 -->
 ```json

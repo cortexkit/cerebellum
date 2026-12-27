@@ -1,0 +1,88 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>What was read</title>
+<style>
+  body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  #virtual-window { height: 110px; overflow: auto; }
+  #virtual { position: sticky; top: 0; background: white; margin: 0; }
+</style>
+<ul id="indexed" aria-label="Invoices by index"></ul>
+<section id="virtual-window" aria-label="Virtual invoices">
+  <ul id="virtual"></ul><div style="height: 12000px"></div>
+</section>
+<ul id="changing" aria-label="Recent invoices"></ul>
+<ul id="products" aria-label="Products"></ul>
+<section>
+  <button id="follow">Follow</button>
+  <button id="cart">Cart (1)</button>
+  <select id="sizes" aria-label="Sizes">
+    <option selected>Size 41</option><option id="size">Size 42</option>
+  </select>
+</section>
+<script>
+const named = id => document.getElementById(id);
+const report = event => fetch(`/shown-${event}`, {cache: 'no-store'});
+const row = (list, description, label, event) => {
+  const li = document.createElement('li');
+  const text = document.createElement('span');
+  text.textContent = description;
+  const button = document.createElement('button');
+  button.textContent = label;
+  li.append(text, button);
+  named(list).append(li);
+  if (event) button.addEventListener('click', () => report(event));
+  return text;
+};
+const indexedNames = ['Alder 201 € Pine', 'Birch 302 € Oak', 'Cherry 403 € Ash',
+  'Dogwood 504 € Poplar', 'Elm 605 € Cedar', 'Fir 706 € Holly', 'Gum 807 € Palm',
+  'Hazel 908 € Larch', 'Ivy 104 € Lilac', 'Juniper 315 € Laurel'];
+const indexedRows = indexedNames.map((name, i) => row('indexed', name,
+  i === 0 ? 'Delete indexed' : 'Delete', i === 0 ? 'indexed-deleted' : null));
+const invoice = i => `Client${i} Ref${1000+i} ${745+i} €`;
+const virtualRows = Array.from({length: 20}, (_, i) => row('virtual', invoice(i),
+  i === 0 ? 'Delete virtual' : 'Delete', i === 0 ? 'virtual-deleted' : null));
+const virtualWindow = named('virtual-window');
+const renderVirtual = () => {
+  const first = Math.min(980, Math.floor(virtualWindow.scrollTop / 12));
+  virtualRows.forEach((text, i) => {
+    const next = invoice(first + i);
+    if (text.textContent !== next) text.textContent = next;
+  });
+};
+virtualWindow.addEventListener('scroll', renderVirtual, {passive: true});
+const counter = row('changing', 'Capybara Lakeshore Violet 502 3 minutes ago 5', 'Check invoice', 'counter-pressed');
+row('changing', 'Dingo Hill Green 203 4 minutes ago 8', 'Check');
+row('changing', 'Emu Park Red 742 5 minutes ago 9', 'Check');
+const product = row('products', 'Porcelain Alder Coffee G-24 Add to cart', 'Save for later', 'saved');
+row('products', 'Pottery Birch Tea H-43 Add to cart', 'Save');
+row('products', 'Stone Cherry Water K-32 Add to cart', 'Save');
+named('follow').onclick = () => report('follow-pressed');
+named('cart').onclick = () => report('cart-pressed');
+named('sizes').oninput = () => report('option-input');
+named('sizes').onchange = () => report('option-change');
+
+fetch('/when-told').then(() => {
+  indexedNames.unshift('Kestrel 965 € Spruce');
+  indexedRows.forEach((text, i) => { text.textContent = indexedNames[i]; });
+  virtualWindow.scrollTop = 7200;
+  // A background handed tab need not schedule an animation frame or a scroll
+  // event before it can report the new contents of the virtual window.
+  renderVirtual();
+  let count = 10;
+  const tick = () => {
+    counter.textContent = `Capybara Lakeshore Violet 502 ${count} minutes ago ${++count}`;
+  };
+  tick();
+  setInterval(tick, 100);
+  product.textContent = 'Porcelain Alder Coffee G-24 In cart';
+  named('follow').textContent = 'Following';
+  named('cart').textContent = 'Cart (2)';
+  report('ready');
+});
+
+window.changeOptionLabel = () => { named('size').textContent = 'Size 43'; };
+report('loaded');
+if (location.pathname === '/page') {
+  fetch('/when-option').then(() => { changeOptionLabel(); report('option-label-changed'); });
+}
+</script>

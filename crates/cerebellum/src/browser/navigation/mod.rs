@@ -30,6 +30,9 @@ pub(crate) use hit::{
 mod implicit_submit;
 mod input_focus;
 pub(crate) mod native_select;
+mod raw_dom;
+pub(crate) mod shown;
+use raw_dom::{parse_flattened_dom_nodes, RawDomNode};
 mod peers;
 mod point_view;
 mod present;
@@ -193,21 +196,6 @@ pub fn committed_document_from(
         current_index,
         loader_id,
     })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RawDomNode {
-    node_id: u64,
-    parent_id: Option<u64>,
-    backend_node_id: u64,
-    local_name: String,
-    attributes: HashMap<String, String>,
-    assigned_slot_backend_node_id: Option<u64>,
-    /// Backend ids of its `::before`, `::after` and the like. Chrome names one of
-    /// these as what lies at a point, but lists it only here.
-    pseudo_backend_node_ids: Vec<u64>,
-    has_closed_shadow_root: bool,
-    has_open_shadow_root: bool,
 }
 
 /// A page can stretch a link over a whole card with its `::after`. A press there
@@ -640,7 +628,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         identity: &BackendNodeIdentity,
         document_epoch: u64,
         current_origin: &str,
-        expected: Option<&NonTypeClassificationRecord>,
+        expected: crate::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -650,7 +638,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             identity,
             deadline_ms,
             input_dispatched,
-            Some((document_epoch, current_origin, expected)),
+            Some((document_epoch, current_origin, expected.0, expected.1)),
             &mut clock,
         )
     }
@@ -1006,7 +994,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     ) -> Result<Map<String, Value>, NavigationDriveError> {
         self.command(
             "DOM.enable",
-            None,
+            Some(
+                serde_json::json!({"includeWhitespace":"all"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
             Some(attachment.session_id.clone()),
             deadline,
             None,
@@ -1035,7 +1028,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     ) -> Result<Result<Vec<RawDomNode>, ClassificationUnavailable>, NavigationDriveError> {
         let enabled = self.command_response(
             "DOM.enable",
-            None,
+            Some(
+                serde_json::json!({"includeWhitespace":"all"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
             Some(attachment.session_id.clone()),
             deadline,
             None,
@@ -1073,7 +1071,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         identity: &BackendNodeIdentity,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-        revalidation: Option<(u64, &str, Option<&NonTypeClassificationRecord>)>,
+        revalidation: Option<(
+            u64,
+            &str,
+            Option<&NonTypeClassificationRecord>,
+            Option<&shown::Shown>,
+        )>,
         clock: &mut C,
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
         let deadline = clock
@@ -1103,7 +1106,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let mut candidates = vec![(identity.clone(), "activation_content_quads")];
         let mut label_geometry = false;
         let mut text_geometry = false;
-        if let Some((epoch, origin, expected)) = revalidation {
+        if let Some((epoch, origin, expected, shown)) = revalidation {
             let origin =
                 document_origin(origin).map_err(|_| ClickDriveError::ClassificationChanged)?;
             let origin = origin.as_str();
@@ -1124,7 +1127,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                         context_key,
                         identity,
                         &attachment,
-                        (epoch, origin, &actual),
+                        (epoch, origin, &actual, shown),
                         deadline,
                         deadline_ms,
                         clock,
@@ -1261,7 +1264,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             }
         }
         if selected.is_none() {
-            if let Some((epoch, origin, expected)) = revalidation {
+            if let Some((epoch, origin, expected, _)) = revalidation {
                 let actual = self
                     .classify_click_before(
                         context_key,
@@ -1387,7 +1390,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         }
 
         if label_geometry || text_geometry {
-            let (epoch, origin, expected) =
+            let (epoch, origin, expected, _) =
                 revalidation.ok_or(ClickDriveError::ClassificationChanged)?;
             let hit_identity = BackendNodeIdentity {
                 backend_node_id: hit_backend_node_id,
@@ -3473,121 +3476,6 @@ pub(crate) fn new_tab_link_from_capture(
     }
 }
 
-fn parse_flattened_dom_nodes(
-    result: &Map<String, Value>,
-) -> Result<Vec<RawDomNode>, ClassificationUnavailable> {
-    let values = result
-        .get("nodes")
-        .and_then(Value::as_array)
-        .ok_or(ClassificationUnavailable::FlattenedNodesMissing)?;
-    let mut pierced_parents = HashMap::new();
-    for value in values {
-        if let Some(parent) = value.get("nodeId").and_then(Value::as_u64) {
-            for key in ["shadowRoots", "pseudoElements"] {
-                if let Some(roots) = value.get(key).and_then(Value::as_array) {
-                    for root in roots {
-                        if let Some(id) = root.get("nodeId").and_then(Value::as_u64) {
-                            pierced_parents.insert(id, parent);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut nodes = Vec::with_capacity(values.len());
-    for (index, value) in values.iter().enumerate() {
-        let field_invalid = |field| ClassificationUnavailable::NodeFieldInvalid { index, field };
-        let object = value
-            .as_object()
-            .ok_or(ClassificationUnavailable::NodeNotObject { index })?;
-        let node_type = object
-            .get("nodeType")
-            .and_then(Value::as_u64)
-            .ok_or(field_invalid("nodeType"))?;
-        if !matches!(node_type, 1 | 3 | 9 | 11) {
-            continue;
-        }
-        let node_id = object
-            .get("nodeId")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .ok_or(field_invalid("nodeId"))?;
-        let backend_node_id = object
-            .get("backendNodeId")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .ok_or(field_invalid("backendNodeId"))?;
-        let local_name = object
-            .get("localName")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .or_else(|| object.get("nodeName").and_then(Value::as_str))
-            .ok_or(field_invalid("localName"))?
-            .to_ascii_lowercase();
-        // DOM.getFlattenedDocument supplies the complete attribute array for
-        // element nodes. Missing it makes security-relevant facts unavailable,
-        // so the entire projection becomes an unknown classification.
-        // Text nodes carry backend identities in AX snapshots but have no attributes.
-        // Retain them so their parent chain can identify the activated element.
-        let empty_attributes = Vec::new();
-        let attribute_values = if node_type != 1 {
-            &empty_attributes
-        } else {
-            object
-                .get("attributes")
-                .and_then(Value::as_array)
-                .ok_or(ClassificationUnavailable::AttributesMissing { node_id })?
-        };
-        if attribute_values.len() % 2 != 0 {
-            return Err(ClassificationUnavailable::AttributesOddLength {
-                node_id,
-                length: attribute_values.len(),
-            });
-        }
-        let attribute_text = |position: usize| {
-            attribute_values[position]
-                .as_str()
-                .ok_or(ClassificationUnavailable::AttributeNotString { node_id, position })
-        };
-        let mut attributes = HashMap::new();
-        for pair in 0..attribute_values.len() / 2 {
-            let name = attribute_text(pair * 2)?.to_ascii_lowercase();
-            let value = attribute_text(pair * 2 + 1)?.to_string();
-            if attributes.insert(name, value).is_some() {
-                return Err(ClassificationUnavailable::DuplicateAttribute { node_id });
-            }
-        }
-        let assigned_slot_backend_node_id = object
-            .get("assignedSlot")
-            .and_then(Value::as_object)
-            .and_then(|slot| slot.get("backendNodeId"))
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0);
-        nodes.push(RawDomNode {
-            node_id,
-            parent_id: object
-                .get("parentId")
-                .and_then(Value::as_u64)
-                .filter(|id| *id > 0)
-                .or_else(|| pierced_parents.get(&node_id).copied()),
-            backend_node_id,
-            local_name,
-            attributes,
-            assigned_slot_backend_node_id,
-            pseudo_backend_node_ids: object
-                .get("pseudoElements")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|pseudo| pseudo["backendNodeId"].as_u64())
-                .collect(),
-            has_closed_shadow_root: hit::has_closed_shadow_root(value),
-            has_open_shadow_root: hit::has_open_shadow_root(value),
-        });
-    }
-    Ok(nodes)
-}
-
 /// The origin the classifier compares activation destinations against.
 ///
 /// Callers hold the document's URL (`https://example.com/`), and the
@@ -4470,6 +4358,7 @@ mod tests {
             frame_document: None,
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let mut driver = attached_driver([]);
@@ -4773,7 +4662,7 @@ mod tests {
                 reference.backend_identity.as_ref().unwrap(),
                 1000,
                 &mut |event| events.push(event),
-                Some((7, "https://example.com/", Some(classified))),
+                Some((7, "https://example.com/", Some(classified), None)),
                 &mut clock,
             )
             .unwrap();
@@ -6367,7 +6256,7 @@ mod tests {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, "https://login.example", Some(&initial))),
+            Some((7, "https://login.example", Some(&initial), None)),
             &mut FakeClock::new(),
         );
         assert_eq!(result, Err(ClickDriveError::ClassificationChanged));
@@ -6430,7 +6319,7 @@ mod tests {
             &identity,
             1_000,
             &mut |event| input_events.push(event),
-            Some((7, "https://login.example", Some(&initial))),
+            Some((7, "https://login.example", Some(&initial), None)),
             &mut clock,
         );
 
@@ -6539,7 +6428,7 @@ mod tests {
                 &BackendNodeIdentity::new("target-own", "frame-main", backend).unwrap(),
                 1000,
                 &mut |event| events.push(event),
-                Some((7, "https://github.com", Some(&record))),
+                Some((7, "https://github.com", Some(&record), None)),
                 &mut FakeClock::new(),
             )
             .unwrap();
@@ -6763,7 +6652,7 @@ mod tests {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, PAGE_URL, Some(&record))),
+            Some((7, PAGE_URL, Some(&record), None)),
             &mut FakeClock::new(),
         );
         let geometry = driver
@@ -6794,7 +6683,7 @@ mod tests {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, PAGE_URL, Some(&record))),
+            Some((7, PAGE_URL, Some(&record), None)),
             &mut FakeClock::new(),
         );
         assert_eq!(result, Err(ClickDriveError::ClassificationChanged));
@@ -6873,7 +6762,7 @@ mod tests {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, PAGE_URL, Some(&record))),
+            Some((7, PAGE_URL, Some(&record), None)),
             &mut FakeClock::new(),
         );
         let Err(ClickDriveError::Intercepted(detail)) = result else {
@@ -8070,6 +7959,7 @@ mod tests {
             frame_document: None,
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let mut driver = attached_driver([

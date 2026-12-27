@@ -642,18 +642,23 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         &mut self,
         identity: &BackendNodeIdentity,
         attachment: &AttachedTarget,
-        revalidation: Option<(u64, &str, Option<&NonTypeClassificationRecord>)>,
+        revalidation: Option<(
+            u64,
+            &str,
+            Option<&NonTypeClassificationRecord>,
+            Option<&shown::Shown>,
+        )>,
         interceptor: Option<u64>,
         deadline: Instant,
         clock: &mut C,
     ) -> Result<(), ClickDriveError> {
-        let Some((epoch, url, expected)) = revalidation else {
+        let Some((epoch, url, expected, words)) = revalidation else {
             return Ok(());
         };
+        let nodes = self
+            .flattened_dom_nodes_before(attachment, deadline, clock)
+            .map_err(ClickDriveError::Navigation)?;
         if let Some(backend) = interceptor {
-            let nodes = self
-                .flattened_dom_nodes_before(attachment, deadline, clock)
-                .map_err(ClickDriveError::Navigation)?;
             let hit = BackendNodeIdentity {
                 backend_node_id: backend,
                 ..identity.clone()
@@ -661,7 +666,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             if nodes.as_ref().is_ok_and(|nodes| {
                 expected.is_some_and(|expected| single_control_hit(nodes, &hit, expected).is_some())
             }) {
-                return Ok(());
+                return shown::check(nodes.as_ref().unwrap(), identity.backend_node_id, words)
+                    .map(|_| ())
+                    .map_err(|change| ClickDriveError::words_changed(change, false));
             }
             let opens_with_enter = nodes
                 .as_ref()
@@ -680,20 +687,21 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 clock,
             ));
         }
-        let actual = self
-            .classify_click_before(
-                &attachment.context_key,
-                identity,
-                epoch,
-                url,
-                deadline,
-                clock,
-            )
-            .map_err(ClickDriveError::Navigation)?;
+        let actual = nodes.as_ref().map_err(Clone::clone).and_then(|nodes| {
+            let identity = BackendNodeIdentity {
+                backend_node_id: element_of_pseudo(nodes, identity.backend_node_id),
+                ..identity.clone()
+            };
+            build_non_type_classification(nodes, &identity, epoch, &document_origin(url)?)
+        });
         // Authorization binds the complete original record, including its
         // source node and activated ancestor, rather than just its severity.
         match (expected, &actual) {
-            (Some(expected), Ok(actual)) if expected.still_holds(actual) => Ok(()),
+            (Some(expected), Ok(actual)) if expected.still_holds(actual) => {
+                shown::check(nodes.as_ref().unwrap(), identity.backend_node_id, words)
+                    .map(|_| ())
+                    .map_err(|change| ClickDriveError::words_changed(change, false))
+            }
             (None, Err(_)) => Ok(()),
             _ => Err(ClickDriveError::ClassificationChanged),
         }

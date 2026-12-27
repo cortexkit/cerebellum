@@ -750,7 +750,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
         identity: &BackendNodeIdentity,
         epoch: u64,
         origin: &str,
-        expected: Option<&crate::classification::NonTypeClassificationRecord>,
+        expected: crate::browser_session::ClickExpectation<'_>,
         deadline: u64,
         callback: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -758,7 +758,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
             context.to_owned(),
             identity.clone(),
             origin.to_owned(),
-            expected.cloned(),
+            (expected.0.cloned(), expected.1.cloned()),
         );
         self.input(callback, move |p, callback| {
             p.click_classified(
@@ -766,7 +766,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
                 &identity,
                 epoch,
                 &origin,
-                expected.as_ref(),
+                (expected.0.as_ref(), expected.1.as_ref()),
                 deadline,
                 callback,
             )

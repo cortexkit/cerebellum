@@ -1114,6 +1114,11 @@ console.info = (message, ...args) => {
 };
 const send = chrome.debugger.sendCommand.bind(chrome.debugger);
 chrome.debugger.sendCommand = async (target, method, params) => {
+  if (method === 'Runtime.callFunctionOn' && params.functionDeclaration?.includes('expectedLabel')) {
+    // Let Chrome change the label only after the service's last DOM read.
+    await send(target, 'Runtime.evaluate', {expression: `
+      if (location.pathname === '/shown-words') changeOptionLabel();`});
+  }
   if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed' && params.x === 47 && params.y === 23) {
     // This is on the disposable extension's transport, after the last hit
     // and before the browser actually receives the press.

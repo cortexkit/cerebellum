@@ -282,6 +282,7 @@ where
                         backend_identity: Some(backend_identity),
                         raw_role: Some(role.clone()),
                         raw_name: Some(name.clone()),
+                        shown: None,
                         classification: Err(ClassificationUnavailable::NotCaptured),
                     });
                     *nth = nth.saturating_add(1);

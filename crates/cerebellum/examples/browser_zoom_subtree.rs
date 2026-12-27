@@ -229,7 +229,7 @@ function grow() {{
                     button.backend_identity.as_ref().unwrap(),
                     1,
                     &frame.origin,
-                    button.classification.as_deref().ok(),
+                    (button.classification.as_deref().ok(), button.shown.as_ref()),
                     DEADLINE,
                     &mut |_| {},
                 )

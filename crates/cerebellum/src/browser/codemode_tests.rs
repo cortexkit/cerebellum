@@ -26,6 +26,7 @@ async fn run_resolves_head_browser_snapshot_and_ref_not_run_bind_context() {
         backend_identity: None,
         raw_role: Some("button".into()),
         raw_name: Some("Save".into()),
+        shown: None,
         classification: Err(crate::classification::ClassificationUnavailable::NotCaptured),
     };
     let minted = planes

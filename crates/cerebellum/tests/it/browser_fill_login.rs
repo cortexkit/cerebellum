@@ -778,6 +778,7 @@ impl OwnedBrowserProcess for Process {
                     backend_identity: Some(identity),
                     raw_role: Some("textbox".into()),
                     raw_name: Some(name.into()),
+                    shown: None,
                     classification: Ok(Box::new(classification)),
                 });
             }
@@ -814,6 +815,7 @@ impl OwnedBrowserProcess for Process {
                     backend_identity: Some(identity),
                     raw_role: Some(role.into()),
                     raw_name: Some(element.name.into()),
+                    shown: None,
                     frame_document: frame,
                 });
             }
@@ -906,7 +908,7 @@ impl OwnedBrowserProcess for Process {
         identity: &BackendNodeIdentity,
         document_epoch: u64,
         current_origin: &str,
-        expected: Option<&NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {

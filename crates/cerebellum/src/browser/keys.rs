@@ -173,6 +173,7 @@ pub(crate) struct KeyPolicy<'a> {
 
 #[derive(Clone)]
 pub struct KeyTarget {
+    pub shown: Option<crate::browser::navigation::shown::Shown>,
     pub(crate) key: Key,
     pub(crate) node: crate::snapshot_store::BackendNodeIdentity,
     pub(crate) origin: String,

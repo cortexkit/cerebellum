@@ -4,6 +4,42 @@ use crate::action_result_line::Line;
 use crate::browser::keys::Key;
 
 pub(super) const NATIVE_SELECT_METHOD: &str = "Extension.chooseNativeOption";
+const WORDS_AFTER_FOCUS: &str = "input.words_after_focus";
+
+fn words_refusal(change: crate::browser::navigation::shown::Changed, focused: bool) -> Value {
+    if focused {
+        let mut reply = prior_input(refusal("classification_changed"), true);
+        reply["detail"] = json!({"step": WORDS_AFTER_FOCUS});
+        reply["remedy"] = json!(change.after_focus());
+        return reply;
+    }
+    let mut reply = refusal("target_changed");
+    reply["input_dispatched"] = json!(false);
+    reply["effect_status"] = json!("not_dispatched");
+    reply["remedy"] = json!(change.remedy());
+    reply
+}
+
+pub(super) fn compare_words(
+    capture: &serde_json::Map<String, Value>,
+    identity: &BackendNodeIdentity,
+    expected: Option<&crate::browser::navigation::shown::Shown>,
+    focused: bool,
+) -> Result<Option<Box<str>>, Value> {
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
+    let Some(actual) =
+        crate::browser::navigation::shown::one_from_capture(capture, identity.backend_node_id)
+    else {
+        // The effect and hit checks already own the refusal for a missing node.
+        return Ok(None);
+    };
+    expected
+        .compare(&actual)
+        .map_err(|change| words_refusal(change, focused))?;
+    Ok(actual.option_label)
+}
 const TYPING_BATCH_LIMIT: usize = 255; // One slot in the 256-command plan is for focus emulation.
 
 pub(super) type Destinations = [Option<String>; 2];
@@ -164,7 +200,14 @@ fn word_failure(action: &str, mut reply: Value, attempt: &Attempt) -> Unconfirme
     } = attempt;
     let mut remedy_with_page = PAGE_READ_REMEDY.to_owned();
     let mut result_line = false;
-    if reply["reason"] == "type_clear_not_ready" && reply["input_dispatched"] == false {
+    if reply["detail"]["step"] == WORDS_AFTER_FOCUS {
+        remedy_with_page = reply["remedy"]
+            .as_str()
+            .unwrap_or(PAGE_READ_REMEDY)
+            .to_owned();
+        reply = dispatched_outcome(reply);
+        reply["remedy"] = json!(remedy_with_page);
+    } else if reply["reason"] == "type_clear_not_ready" && reply["input_dispatched"] == false {
         reply["remedy"] = json!(crate::browser_type::CLEAR_NOT_SENT_REMEDY);
     } else if reply["reason"] == "type_clear_not_ready"
         || clear_attempted && !text_attempted && !navigation_guard::is_blocked(&reply)
@@ -275,6 +318,14 @@ async fn input_inner(
     if snapshot.document != current.committed || snapshot.interaction != current.interaction {
         return Err(read_again(false));
     }
+    let read_ref = args["ref"]
+        .as_str()
+        .and_then(|name| snapshot.refs.get(name));
+    let words_for = |identity: &BackendNodeIdentity| {
+        read_ref
+            .filter(|reference| reference.identity == *identity)
+            .and_then(|reference| reference.shown.as_ref())
+    };
     let mut verified_extension = None;
     let (mut identity, frame, position) = if action == "click_point" {
         verified_extension =
@@ -477,6 +528,7 @@ async fn input_inner(
             return Err(refusal("classification_changed"));
         }
     }
+    compare_words(dom_object, &identity, words_for(&identity), false)?;
     if key.is_some_and(|key| key.field_refusal(&classification).is_some()) {
         let mut reply = type_field_refusal(&classification).expect("sensitive field refusal");
         if let Some(person) = prompts::probe(context, tab, current, Some(&read_grant)).await {
@@ -642,7 +694,11 @@ async fn input_inner(
                 &snapshot,
                 &frame,
                 &identity,
-                (&mut classification, &destinations_before),
+                (
+                    &mut classification,
+                    &destinations_before,
+                    words_for(&identity),
+                ),
                 InputCheck::PreDispatch,
             )
             .await?;
@@ -890,7 +946,11 @@ async fn input_inner(
             &snapshot,
             &frame,
             &identity,
-            (&mut classification, &destinations_before),
+            (
+                &mut classification,
+                &destinations_before,
+                words_for(&identity),
+            ),
             if just_focused {
                 InputCheck::PostFocus
             } else if dispatched {
@@ -900,35 +960,49 @@ async fn input_inner(
             },
         )
         .await;
-        if let Err(reply) = verification {
-            if !dispatched {
-                failed = Some(reply);
-                continue;
+        let option_label = match verification {
+            Ok(label) => label,
+            Err(reply) => {
+                if !dispatched {
+                    failed = Some(reply);
+                    continue;
+                }
+                if !just_focused || key.is_some() || reply["detail"]["step"] == WORDS_AFTER_FOCUS {
+                    return Err(prior_input(reply, dispatched));
+                }
+                let original = snapshot.refs.get(args["ref"].as_str().unwrap()).unwrap();
+                let Some(replacement) =
+                    typing::after_focus(context, tab, &snapshot, original, &policy())
+                        .await
+                        .map_err(|reply| prior_input(reply, dispatched))?
+                else {
+                    return Err(prior_input(reply, dispatched));
+                };
+                identity = replacement.identity;
+                classification = replacement.classification.expect("classified replacement");
+                verify_input(
+                    context,
+                    tab,
+                    &snapshot,
+                    &frame,
+                    &identity,
+                    (
+                        &mut classification,
+                        &destinations_before,
+                        words_for(&identity),
+                    ),
+                    InputCheck::PostFocus,
+                )
+                .await
+                .map_err(|reply| prior_input(reply, dispatched))?;
+                None
             }
-            if !just_focused || key.is_some() {
-                return Err(prior_input(reply, dispatched));
-            }
-            let original = snapshot.refs.get(args["ref"].as_str().unwrap()).unwrap();
-            let Some(replacement) =
-                typing::after_focus(context, tab, &snapshot, original, &policy())
-                    .await
-                    .map_err(|reply| prior_input(reply, dispatched))?
-            else {
-                return Err(prior_input(reply, dispatched));
-            };
-            identity = replacement.identity;
-            classification = replacement.classification.expect("classified replacement");
-            verify_input(
-                context,
-                tab,
-                &snapshot,
-                &frame,
-                &identity,
-                (&mut classification, &destinations_before),
-                InputCheck::PostFocus,
-            )
-            .await
-            .map_err(|reply| prior_input(reply, dispatched))?;
+        };
+        if native_option && extension >= revision::LABELLED_NATIVE_SELECT_MIN_REVISION {
+            let label = option_label
+                .as_deref()
+                .ok_or_else(|| refusal("classification_unavailable"))?;
+            step["params"]["optionLabel"] = json!(label);
         }
         if let Some((x, y)) = position {
             let hit = verify_click_position(
@@ -937,7 +1011,11 @@ async fn input_inner(
                 &snapshot,
                 &frame,
                 &identity,
-                (&classification, click_destination.as_deref()),
+                (
+                    &classification,
+                    click_destination.as_deref(),
+                    words_for(&identity),
+                ),
                 (x, y),
             )
             .await;
@@ -1003,7 +1081,7 @@ async fn input_inner(
                     &snapshot,
                     &frame,
                     &identity,
-                    (&mut classification, &destinations_before),
+                    (&mut classification, &destinations_before, None),
                     InputCheck::PreInsertion,
                 )
                 .await
@@ -1137,6 +1215,15 @@ async fn input_inner(
                                 "input_dispatched":true,
                                 "remedy":"The choice was sent, but it couldn't be confirmed. Don't repeat it. Take a snapshot to see what is selected."
                             }));
+                        }
+                        Some(SelectionResult::LabelChanged(now)) => {
+                            let Some(label) = option_label.as_deref() else {
+                                return Err(prior_input(refusal("runtime_exception"), true));
+                            };
+                            return Err(words_refusal(
+                                crate::browser::navigation::shown::Changed::option(label, &now),
+                                false,
+                            ));
                         }
                         None => return Err(prior_input(refusal("runtime_exception"), true)),
                     }

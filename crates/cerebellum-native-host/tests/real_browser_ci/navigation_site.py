@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
+import time
 
 
 POPUP_CASES = ("direct", "hop", "meta", "script", "earlier", "delayed")
@@ -41,6 +42,26 @@ def navigation_site(root):
 
         class Allowed(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path == "/shown-words":
+                    fixture = Path(__file__).resolve().parents[3] / "cerebellum/tests/fixtures/browser_shown_words.html"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(fixture.read_bytes())
+                    return
+                if self.path == "/when-told":
+                    deadline = time.monotonic() + 40
+                    while not (root / "change-shown-words").exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path in {f"/shown-{event}" for event in ("loaded", "ready", "indexed-deleted", "virtual-deleted",
+                        "counter-pressed", "saved", "cart-pressed", "follow-pressed", "option-input", "option-change")}:
+                    (root / self.path[1:]).touch()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 if self.path in ("/ready-person", "/attempted-popup-earlier") or self.path in {f"/opened-popup-{case}" for case in POPUP_CASES}:
                     (root / self.path[1:]).touch()
                     self.send_response(204)
