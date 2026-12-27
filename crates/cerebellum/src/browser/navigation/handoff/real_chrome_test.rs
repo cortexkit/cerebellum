@@ -70,17 +70,19 @@ fn answer(mut connection: TcpStream) {
     let request = String::from_utf8_lossy(&request[..count]);
     let path = request.split(' ').nth(1).unwrap_or_default();
     let body = match path.split_once('?') {
-        None if path == "/set-session-cookie" => "<title>cookie set</title>".into(),
-        None if path == "/check-session-cookie" => {
-            let cookie_sent = request.lines().any(|line| {
-                line.split_once(':').is_some_and(|(header, value)| {
-                    header.eq_ignore_ascii_case("cookie") && value.trim() == "fixture=synthetic"
-                })
-            });
-            if cookie_sent {
-                "<title>cookie sent</title>"
-            } else {
-                "<title>no cookie sent</title>"
+        None if path == "/set-cookies" => "<title>cookie set</title>".into(),
+        None if path == "/check-cookies" => {
+            let sent = |cookie: &str| {
+                request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(header, _)| header.eq_ignore_ascii_case("cookie"))
+                    .any(|(_, sent)| sent.split(';').any(|one| one.trim() == cookie))
+            };
+            match (sent("lasting=synthetic"), sent("session=synthetic")) {
+                (true, true) => "<title>both cookies</title>",
+                (true, false) => "<title>lasting cookie</title>",
+                (false, _) => "<title>no lasting cookie</title>",
             }
             .into()
         }
@@ -98,8 +100,9 @@ fn answer(mut connection: TcpStream) {
         None => String::new(),
     };
     let body = format!("<!doctype html>{body}");
-    let cookie = if path == "/set-session-cookie" {
-        "Set-Cookie: fixture=synthetic; Path=/\r\n"
+    let cookie = if path == "/set-cookies" {
+        "Set-Cookie: session=synthetic; Path=/\r\n\
+         Set-Cookie: lasting=synthetic; Path=/; Max-Age=86400\r\n"
     } else {
         ""
     };
@@ -391,13 +394,13 @@ fn hand_over_and_back(mut driver: CdpNavigationDriver<UnixCdpPipe>, site: &Site,
 
 #[test]
 #[ignore = "ci: the hosted browser job supplies headless Chrome in CK_HANDOFF_TEST_CHROME"]
-fn real_chrome_closed_window_keeps_the_session_cookie_for_the_next_navigate() {
+fn real_chrome_closed_window_keeps_the_lasting_cookies_for_the_next_navigate() {
     with_chrome(true, |mut driver, site| {
         let url = site.url("cookie.test");
         driver
             .navigate(
                 "route",
-                &format!("{url}set-session-cookie"),
+                &format!("{url}set-cookies"),
                 NavigationWait::Settle,
                 10_000,
                 &mut Tracker::default(),
@@ -429,7 +432,7 @@ fn real_chrome_closed_window_keeps_the_session_cookie_for_the_next_navigate() {
         );
         assert!(!driver.has_open_tab(8_000).unwrap());
 
-        let next = format!("{url}check-session-cookie");
+        let next = format!("{url}check-cookies");
         driver
             .navigate(
                 "route",
@@ -445,6 +448,13 @@ fn real_chrome_closed_window_keeps_the_session_cookie_for_the_next_navigate() {
             .filter(|info| info["type"] == "page")
             .collect();
         assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0]["title"], "cookie sent");
+        // With the last window, Chrome deletes the cookies without a date on Linux and
+        // Windows, but not on a Mac.
+        let kept = if cfg!(target_os = "macos") {
+            "both cookies"
+        } else {
+            "lasting cookie"
+        };
+        assert_eq!(pages[0]["title"], kept);
     });
 }

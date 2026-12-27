@@ -42,7 +42,7 @@ const MESSAGE_TOO_LARGE: &str = "This call was too large to send to Chrome. Spli
 
 const BROWSER_NOT_VERIFIED: &str = "Google Chrome on this computer couldn't be verified, so it wasn't started. Repeating the call won't help. Tell the person to check the Chrome installation.";
 pub(crate) const TARGET_MOVED: &str = "The press was stopped before any button, link or field got it: the page changed at the last moment, and something else was in that place. Read the page and click again.";
-pub(crate) const WINDOW_CLOSED: &str = "The window of the Fonso's browser was closed. Call navigate with the page's address: it opens a new one. Sign-ins in this browser are kept.";
+pub(crate) const WINDOW_CLOSED: &str = "The window of the Fonso's browser was closed. Call navigate with the page's address: it opens a new one. Most sign-ins in this browser are kept.";
 
 const PROFILE_UNAVAILABLE: &str = "The browser's own profile folder can't be used now, so the browser wasn't started. Repeating the call won't help. Tell the person.";
 

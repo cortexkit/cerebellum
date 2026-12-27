@@ -66,7 +66,7 @@ fn a_read_after_idle_detach_is_refused_without_opening_a_page() {
     let refusal = crate::browser::map_navigation_drive_error(error);
     assert_eq!(refusal.outcome(), "no_session");
     assert_eq!(refusal.detail().unwrap()["reason_code"], "window_closed");
-    assert_eq!(refusal.remedy(), "The window of the Fonso's browser was closed. Call navigate with the page's address: it opens a new one. Sign-ins in this browser are kept.");
+    assert_eq!(refusal.remedy(), "The window of the Fonso's browser was closed. Call navigate with the page's address: it opens a new one. Most sign-ins in this browser are kept.");
     assert!(driver.pipe.writes.is_empty());
 }
 
