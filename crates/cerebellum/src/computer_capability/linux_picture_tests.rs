@@ -25,8 +25,12 @@ async fn picture(planes: &crate::Planes, image: bool, front: bool) -> Value {
     reply
 }
 
+#[track_caller]
 fn missing(reply: &Value, reason: &str) {
-    assert!(reply.get("image").is_none(), "unexpected image");
+    assert!(
+        reply.get("image").is_none(),
+        "a picture instead of {reason}"
+    );
     assert_eq!(reply["image_unavailable"]["reason"], reason, "{reply}");
 }
 
