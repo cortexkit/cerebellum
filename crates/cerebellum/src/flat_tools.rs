@@ -838,6 +838,46 @@ pub fn translate_computer(arguments: &Value) -> Result<FlatDispatch, InvalidFlat
     })
 }
 
+/// How `severity` has to look. A caller that leaves it out has usually not seen
+/// that it's an object, and would need one more call to find out.
+const SEVERITY_MISSING: &str = r#"The arguments named here are required but missing, so nothing was done. severity is an object: {"tier": 1 to 5, "credential": true or false, "financial": true or false}. Add them, then call again."#;
+const SEVERITY_NO_OBJECT: &str = r#"severity is an object: {"tier": 1 to 5, "credential": true or false, "financial": true or false}. Nothing was done. Correct it, then call again."#;
+const SEVERAL_MISSING: &str =
+    "The arguments named here are required but missing, so nothing was done. Add them, then call again.";
+
+/// Name everything that a page action lacks at once. A single missing argument
+/// is refused where it's read, with the text for that argument.
+fn refuse_all_missing(action: &str, source: &Map<String, Value>) -> Result<(), InvalidFlatRequest> {
+    if browser_capability(action).is_none() {
+        return Ok(());
+    }
+    let required = browser_required_fields(action);
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|field| !source.contains_key(*field))
+        .collect();
+    if missing.len() > 1 || missing == ["severity"] {
+        return Err(InvalidFlatRequest {
+            field: missing.join(", "),
+            reason: "missing_field",
+            remedy: Some(if missing.contains(&"severity") {
+                SEVERITY_MISSING
+            } else {
+                SEVERAL_MISSING
+            }),
+        });
+    }
+    if required.contains(&"severity") && !source.get("severity").is_some_and(Value::is_object) {
+        return Err(InvalidFlatRequest {
+            field: "severity".into(),
+            reason: "wrong_type",
+            remedy: Some(SEVERITY_NO_OBJECT),
+        });
+    }
+    Ok(())
+}
+
 pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatRequest> {
     let source = request_object(arguments)?;
     let action = source
@@ -896,6 +936,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             remedy: None,
         });
     }
+    refuse_all_missing(action, source)?;
     if target == "user" {
         let capability = browser_capability(action).map(str::to_owned);
         if capability.is_none()
@@ -1959,6 +2000,36 @@ mod tests {
                 remedy: None,
             }
         );
+    }
+
+    /// Naming one missing argument per refusal cost a caller three calls for one
+    /// click.
+    #[test]
+    fn everything_that_a_page_action_lacks_is_named_at_once() {
+        for browser in ["own", "user"] {
+            let refused = |mut call: Value| {
+                call["browser"] = json!(browser);
+                translate_browser(&call).unwrap_err()
+            };
+            let error = refused(json!({"action": "click", "ref": "e1"}));
+            assert_eq!(error.field, "snapshot_id, intent, severity");
+            assert_eq!(error.reason, "missing_field");
+            assert!(error.remedy.unwrap().contains(r#"{"tier": 1 to 5"#));
+            let error = refused(json!({"action": "type"}));
+            assert_eq!(error.field, "ref, text");
+            assert!(!error.remedy.unwrap().contains("severity"));
+
+            let mut call =
+                json!({"action": "navigate", "url": "https://example.com/", "intent": "read"});
+            assert_eq!(refused(call.clone()).field, "severity");
+            call["severity"] = json!(1);
+            let error = refused(call);
+            assert_eq!(
+                (error.field.as_str(), error.reason),
+                ("severity", "wrong_type")
+            );
+            assert!(error.remedy.unwrap().starts_with("severity is an object"));
+        }
     }
 
     #[test]

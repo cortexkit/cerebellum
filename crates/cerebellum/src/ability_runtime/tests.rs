@@ -508,7 +508,8 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
         &planes,
         &facts,
         Kind::OwnBrowser,
-        &json!({"action":"click"}),
+        &json!({"action":"click","ref":"e1","snapshot_id":"none","intent":"press it",
+            "severity":{"tier":1,"credential":false,"financial":false}}),
     )
     .unwrap();
     let cancel = crate::CancelHandle::pending();

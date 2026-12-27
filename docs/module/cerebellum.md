@@ -88,7 +88,7 @@ Approval cards appear in the Alfonso apps. A site card names the access level. T
 
 A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.
 
-With **Ask by level**, the card asks for the level the action needs. If a later action needs more access, the Fonso asks again. With **Full site access**, the card offers all three levels on the named sites, even for a read that needs approval. Check the sites and level under each choice:
+With **Ask by level**, the card asks for the level the action needs. If a later action needs more access, the Fonso asks again. With **Full site access**, the default, the card asks once for everything on the named sites, also when the Fonso only wants to read. To be asked for Browse first, choose **Ask by level**. Check the sites and level under each choice:
 
 - **Up to 30 minutes** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
 - **Always** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443. For public sites in the Fonso's own browser, it counts on every computer that was paired with this one when the card was made. Where it counts on one computer only although you have several, the choice says **on this computer**.
@@ -359,7 +359,7 @@ Withdrawing an approval stops every action that hasn't started yet. An action th
 
 ### `/approvals/website_access`
 
-**Website access per approval.** **Full site access** (`full_site`, the default) offers one approval for all three levels on named sites. **Ask by level** (`by_level`) offers Browse, Edit or Full site access as needed. Until version 0.2.0, Ask by level was the default. With Settings protection on, a computer that had CortexKit before keeps that until you change it. Changing this setting doesn't grant access or change open cards or existing approvals. The safety level you choose in Settings can change this value, too.
+**Website access per approval.** **Full site access** (`full_site`, the default) asks once for everything on the named sites: Browse, Edit and Full site access in one approval. **Ask by level** (`by_level`) offers Browse, Edit or Full site access as needed. Until version 0.2.0, Ask by level was the default. With Settings protection on, a computer that had CortexKit before keeps that until you change it. Changing this setting doesn't grant access or change open cards or existing approvals. The safety level you choose in Settings can change this value, too.
 
 ### `/approvals/device_check`
 

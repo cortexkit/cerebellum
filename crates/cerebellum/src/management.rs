@@ -1098,7 +1098,9 @@ impl ManagementPlane {
             pending_browser_grants: SyncMutex::new(BTreeMap::new()),
             agent_website_order: SyncMutex::default(),
             profile_lifecycle: None,
-            isolated_storage: false,
+            // Only `Planes` opens the real profiles of this computer. A plane made
+            // by a test once listed the Fonsos of the person who ran it.
+            isolated_storage: true,
             pending_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
             launch_recovery: Arc::new(LaunchRecoveryRegistry::new()),
             pending_launch_recovery_clears: SyncMutex::new(BTreeMap::new()),
