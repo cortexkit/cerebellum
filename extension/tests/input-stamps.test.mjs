@@ -50,6 +50,44 @@ test("stamp tolerance includes two milliseconds but rejects a wider error", () =
   assert.deepEqual(tags(), ["one", undefined, "one"]);
 });
 
+function wheelMark(s, timestamp, fields) {
+  return s.send("mark", { documentId: s.send("sample").documentId, timestamp, mark: "wheel",
+    expectations: [{ kind: "wheel", x: 10, y: 20 }], ...fields });
+}
+
+test("the Windows window credits a stamp 20 ms off, but not a person's event at the same point", () => {
+  for (const [label, fields, credited] of [
+    ["Windows", { stampWindowMs: 32 }, true], ["other platforms", { stampWindowMs: 2 }, false],
+    ["missing", {}, false], ["too wide", { stampWindowMs: 33 }, false],
+    ["too narrow", { stampWindowMs: 1 }, false], ["infinite", { stampWindowMs: Infinity }, false],
+    ["not a number", { stampWindowMs: NaN }, false], ["string", { stampWindowMs: "32" }, false],
+  ]) {
+    const s = sentinel();
+    const timestamp = (Date.now() - 1500) / 1000;
+    assert.equal(wheelMark(s, timestamp, fields).stampAccepted, true, label);
+    s.event({ type: "wheel", isTrusted: true, ...point });
+    s.event({ type: "wheel", isTrusted: true, ...point, timeStamp: s.eventTimestamp(timestamp) + 20 });
+    s.event({ type: "wheel", isTrusted: true, ...point, timeStamp: s.eventTimestamp(timestamp) + 1.5 });
+    assert.deepEqual(s.send("sample").interactions.map(row => row.agent),
+      credited ? [undefined, "wheel", undefined] : [undefined, undefined, "wheel"], label);
+  }
+});
+
+test("Windows stamps 65 ms apart credit each own event without reusing the previous mark", () => {
+  const s = sentinel();
+  const wall = Date.now() - 1500;
+  const mark = (id, delta) => wheelMark(s, (wall + delta) / 1000, { mark: id, stampWindowMs: 32 });
+  const event = (delta, error) => s.event({ type: "wheel", isTrusted: true, ...point,
+    timeStamp: s.eventTimestamp((wall + delta) / 1000) + error });
+  assert.equal(mark("first", 0).stampAccepted, true);
+  event(0, 20);
+  assert.equal(mark("overlap", 64).stampAccepted, false);
+  assert.equal(mark("next", 65).stampAccepted, true);
+  event(0, 31);
+  event(65, -20);
+  assert.deepEqual(s.send("sample").interactions.map(row => row.agent), ["first", undefined, "next"]);
+});
+
 test("the sentinel admits a stamp at 1000 ms but rejects an exact match under that floor", t => {
   const wall = 1_800_000_000_000;
   t.mock.method(Date, "now", () => wall);
@@ -243,6 +281,54 @@ test("a two-second frame attributes a press with about 1.8 seconds of backdate",
   assert.ok(stamps[1].stamp - stamps[0].stamp >= 4.999);
 });
 
+test("Windows waits for stamp spacing and finishes 200 characters on a two-second page", async t => {
+  let wall = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => wall);
+  const f = await setup({ documentAgeMs: 2000, os: "win", wallFractionMs: -30 });
+  const epoch = (await f.fresh()).interaction_epoch;
+  const target = { localName: "textarea" };
+  const observer = f.chrome.sentinels.get("2:0");
+  observer.focus(target);
+  const stamps = [];
+  const waits = [];
+  f.agent.wait = async (_, delay) => {
+    waits.push(stamps.length);
+    wall += delay;
+  };
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = async (targetId, method, params) => {
+    const reply = await send(targetId, method, params);
+    if (method === "Input.dispatchKeyEvent") {
+      stamps.push(Math.round(params.timestamp * 1000));
+      f.chrome.inputFromCommand(2, params, { type: "keypress", target, timeStamp: observer.eventTimestamp(params.timestamp) + 20 });
+      for (const type of ["beforeinput", "input"]) f.chrome.input(2, { type, target, inputType: "insertText" });
+    }
+    return reply;
+  };
+  const char = { method: "Input.dispatchKeyEvent", params: { type: "char", text: "x" } };
+  const result = await f.run({ ...f.cdp(Array(200).fill(char)), interaction_epoch: epoch });
+  assert.equal(result.interaction_epoch, epoch);
+  assert.equal(stamps.length, 200);
+  assert.ok(waits[0] > 0 && waits[0] < stamps.length, "the fast batch must reach and wait at the floor");
+  assert.ok(stamps.every((stamp, i) => i === 0 || stamp - stamps[i - 1] === 65));
+  assert.ok(wall - 1_800_000_000_000 < 30_000, "pacing fits inside the reply deadline");
+  assert.equal(f.chrome.calls.filter(([name]) => name === "platformInfo").length, 1);
+});
+
+test("Windows keeps different frames and unmarked cleanup releases apart", async t => {
+  t.mock.method(Date, "now", () => 1_800_000_000_000);
+  const { epochs, fresh } = await setup({ os: "win" });
+  await fresh();
+  const record = epochs.record(2);
+  record.documents.set(1, record.documents.get(0));
+  const { stamp } = await epochs.inputStamp(2, 0);
+  epochs.recentInputStamps.set(stamp, performance.now());
+  assert.equal((await epochs.inputStamp(2, 1)).stamp - stamp, 65);
+  const firstCleanup = await epochs.cleanupTimestamp(2, 0);
+  const secondCleanup = await epochs.cleanupTimestamp(2, 1);
+  assert.equal(Math.round((firstCleanup - secondCleanup) * 1000), 65);
+});
+
 test("a half-second frame waits and samples its age again before an attributable press", async () => {
   const { f, epoch, waits, stamps } = await youngFrame(500);
   assert.equal((await f.run(f.input(epoch))).interaction_epoch, epoch);
@@ -265,7 +351,7 @@ test("1.19 seconds cannot send before the deadline, but 1.2 seconds permits the 
     assert.deepEqual(stamps, []);
   } finally { await f.agent.finish(state); }
   const atFloor = await youngFrame(1200, { fixedSampleAge: 1200 });
-  const proposal = atFloor.f.epochs.inputStamp(2, 0);
+  const proposal = await atFloor.f.epochs.inputStamp(2, 0);
   assert.equal(proposal.sentAt - proposal.stamp, 1000);
   assert.equal(proposal.delay, 0);
 });
