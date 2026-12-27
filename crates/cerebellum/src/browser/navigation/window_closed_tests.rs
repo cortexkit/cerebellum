@@ -136,10 +136,41 @@ fn navigate_does_not_replace_a_window_closed_while_its_page_loads() {
             &mut Tracker::default(),
             &mut clock
         ),
-        Err(NavigationDriveError::WindowClosed)
+        Err(NavigationDriveError::ClosedDuringNavigation)
     );
     assert_eq!(driver.pipe.writes.len(), 1);
     assert_eq!(driver.pipe.writes[0]["method"], "Page.navigate");
+}
+
+/// Chrome can end the tab before it answers whether it took the navigation. The site may
+/// have got the request, so the reply must not say that nothing was opened.
+#[test]
+fn a_window_closed_after_navigate_was_sent_leaves_the_outcome_open() {
+    let mut driver = attached_driver([detached("session-own")]);
+    driver
+        .configured_frame_sessions
+        .insert("session-own".into());
+    let mut clock = FakeClock::new();
+    let error = driver
+        .navigate_for_test(
+            "route-own",
+            "https://next.example/",
+            NavigationWait::None,
+            100,
+            &mut Tracker::default(),
+            &mut clock,
+        )
+        .unwrap_err();
+    assert_eq!(driver.pipe.writes.len(), 1);
+    assert_eq!(driver.pipe.writes[0]["method"], "Page.navigate");
+    let refusal = crate::browser::map_navigation_drive_error(error);
+    assert_eq!(refusal.outcome(), "dispatch_outcome_unknown");
+    assert_eq!(
+        refusal.detail().unwrap(),
+        json!({"dispatched":true,"step":"navigate"})
+    );
+    let remedy = refusal.remedy();
+    assert!(remedy.contains("may have got the request"), "{remedy}");
 }
 
 #[test]

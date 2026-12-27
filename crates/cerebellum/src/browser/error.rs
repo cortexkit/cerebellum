@@ -17,7 +17,7 @@ impl BrowserError {
             Self::TargetMoved => "target_moved",
             Self::TargetChanged { focused: false, .. } => "target_changed",
             Self::TargetChanged { focused: true, .. } => "dispatch_outcome_unknown",
-            Self::ClickUnconfirmed => "dispatch_outcome_unknown",
+            Self::ClickUnconfirmed | Self::ClosedDuringNavigation => "dispatch_outcome_unknown",
             Self::OutsideViewportAfterScroll { .. } => "outside_viewport_after_scroll",
             Self::PointOutsideViewport { .. } => "point_outside_viewport",
             Self::InvalidCoordinates { .. } => "invalid_coordinates",
@@ -48,6 +48,7 @@ impl BrowserError {
             Self::TargetMoved => refusal_text::TARGET_MOVED,
             Self::TargetChanged { remedy, .. } => return remedy.clone(),
             Self::ClickUnconfirmed => crate::user_browser::UNKNOWN_DISPATCH_REMEDY,
+            Self::ClosedDuringNavigation => refusal_text::CLOSED_DURING_NAVIGATION,
             Self::TypeField { reason_code, input_type } => return crate::classification::type_field_remedy(reason_code, input_type, false),
             Self::InvalidRequest { reason_code, .. } if *reason_code == "path_abandons_custody" => {
                 "omit path; authenticated-session pixels stay inside this module's retention machinery"
@@ -175,6 +176,7 @@ impl BrowserError {
                 json!({"dispatched":true,"step":"dispatch"})
             }
             Self::ClickUnconfirmed => json!({"dispatched":true,"step":"dispatch"}),
+            Self::ClosedDuringNavigation => json!({"dispatched":true,"step":"navigate"}),
             Self::InvalidRequest { field, reason_code }
                 if *reason_code == "path_abandons_custody" =>
             {
@@ -390,6 +392,7 @@ pub enum BrowserError {
         focused: bool,
     },
     ClickUnconfirmed,
+    ClosedDuringNavigation,
     Intercepted(Value),
     ClassificationUnavailable(ClassificationUnavailable),
     OutsideViewportAfterScroll {

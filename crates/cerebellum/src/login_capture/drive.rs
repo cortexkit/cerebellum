@@ -38,7 +38,7 @@ impl From<NavigationDriveError> for CaptureDriveError {
             }
             Drive::CommandDeadline { .. } | Drive::NavigateNotReady { .. } => Self::NoAnswer,
             Drive::ConnectorFailure | Drive::Unavailable => Self::BrowserEnded,
-            Drive::WindowClosed => Self::WindowClosed,
+            Drive::WindowClosed | Drive::ClosedDuringNavigation => Self::WindowClosed,
             Drive::StateUnavailable
             | Drive::CdpFailure
             | Drive::CdpStepFailure { .. }
