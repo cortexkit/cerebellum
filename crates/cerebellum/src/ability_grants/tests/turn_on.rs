@@ -98,6 +98,7 @@ fn cingulate_with(card_check_setting: bool) -> Arc<ScriptedCingulate> {
         option_grant: false,
         own_cards: false,
         history_removals: None,
+        card_words: false,
     }));
     service
 }

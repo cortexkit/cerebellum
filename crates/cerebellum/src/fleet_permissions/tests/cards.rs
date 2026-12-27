@@ -46,6 +46,7 @@ fn approvals() -> CingulateFeatures {
         card_check_setting: true,
         option_grant: true,
         own_cards: false,
+        card_words: false,
         ..Default::default()
     }
 }

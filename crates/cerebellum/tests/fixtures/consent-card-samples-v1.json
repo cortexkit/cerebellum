@@ -1,0 +1,1555 @@
+{
+  "app": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Editor for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow Editor"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Editor?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "app-changed": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Application changed",
+        "value": "This application's code signature has changed since it was approved, so it may not be the application you approved"
+      },
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Editor for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Editor?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "app-for-a-named-fonso": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Editor for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow Editor"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, Cedar can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Editor?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "app-of-an-unknown-publisher": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "unknown"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use com.example.Editor for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow com.example.Editor"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, Cedar can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to com.example.Editor?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "com.example.Editor"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "app-once": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_once",
+        "label": "Allow this call once"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Editor?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "app-with-a-hostile-name": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example (Publisher) Ltd…079ba6adbde381ca…"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Editor? Publisher Example OK for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow Editor? Publisher Example OK"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, Cedar OK can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Editor? Publisher Example OK?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor? Publisher Example OK"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "app-with-a-long-name": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito… for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito…"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito…?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito…"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "app-with-accessibility": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      },
+      {
+        "label": "Accessibility",
+        "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Editor for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Editor?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "browser-profiles-moved": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Location",
+        "value": "/home/ada/browser/profiles"
+      },
+      {
+        "label": "Profiles affected",
+        "value": "3"
+      },
+      {
+        "label": "Limit",
+        "value": "Only Fonso browser profiles are affected."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Use them here"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Use the Fonso browser profiles at their new location?",
+    "scope": {
+      "generation": 7,
+      "new_identity": {
+        "formula": 2,
+        "inode": 42
+      },
+      "old_identity": {
+        "digest": "a1b2c3"
+      }
+    },
+    "target": {
+      "kind": "machine",
+      "label": "the Fonso browser profiles"
+    },
+    "title": "Browser profiles moved",
+    "urgency": "normal"
+  },
+  "browser-profiles-moved-on-windows": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Location",
+        "value": "C:\\ada\\browser\\profiles"
+      },
+      {
+        "label": "Profiles affected",
+        "value": "1"
+      },
+      {
+        "label": "Limit",
+        "value": "Only Fonso browser profiles are affected."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Use them here"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Use the Fonso browser profiles at their new location?\nKeeps 1 browser profile.",
+    "scope": {
+      "generation": 7,
+      "new_identity": {
+        "formula": 2,
+        "inode": 42
+      },
+      "old_identity": {
+        "digest": "a1b2c3"
+      }
+    },
+    "target": {
+      "kind": "machine",
+      "label": "the Fonso browser profiles"
+    },
+    "title": "Browser profiles moved",
+    "urgency": "normal"
+  },
+  "login-capture": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Account",
+        "value": "work"
+      },
+      {
+        "label": "Browser",
+        "value": "Sign in in a new, empty browser window; your own browser is not touched"
+      },
+      {
+        "label": "Storage",
+        "value": "Your CortexKit login store."
+      },
+      {
+        "label": "Other browsers",
+        "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Save your shop.example login in the Credential Vault?",
+    "scope": {
+      "account": "work",
+      "credential_domain": "shop.example"
+    },
+    "target": {
+      "kind": "site",
+      "label": "shop.example"
+    },
+    "title": "Save a login",
+    "urgency": "high"
+  },
+  "login-capture-with-other-pages": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Account",
+        "value": "work"
+      },
+      {
+        "label": "Sign-in page",
+        "value": "accounts.shop.example"
+      },
+      {
+        "label": "Opened after sign-in",
+        "value": "shop.example/orders?id=…"
+      },
+      {
+        "label": "Browser",
+        "value": "Sign in in a new, empty browser window; your own browser is not touched"
+      },
+      {
+        "label": "Storage",
+        "value": "Your CortexKit login store."
+      },
+      {
+        "label": "Other browsers",
+        "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Save your shop.example login in the Credential Vault?",
+    "scope": {
+      "account": "work",
+      "credential_domain": "shop.example"
+    },
+    "target": {
+      "kind": "site",
+      "label": "shop.example"
+    },
+    "title": "Save a login",
+    "urgency": "high"
+  },
+  "login-import-by-hand-only": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Safari",
+        "value": "can't be copied from Safari"
+      },
+      {
+        "label": "Privacy",
+        "value": "No cookie value is read by any Fonso or worker"
+      },
+      {
+        "label": "From",
+        "value": "A browser on this computer."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "hand_off",
+        "label": "I'll sign in myself"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Copy your shop.example login into the Fonso browser?",
+    "scope": {
+      "origin": "https://shop.example"
+    },
+    "target": {
+      "kind": "site",
+      "label": "shop.example"
+    },
+    "title": "Copy a login",
+    "urgency": "high"
+  },
+  "login-import-from-every-browser": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Google Chrome",
+        "value": "login available"
+      },
+      {
+        "label": "Brave",
+        "value": "login available"
+      },
+      {
+        "label": "Chrome Canary",
+        "value": "can't be copied (different keychain)"
+      },
+      {
+        "label": "Microsoft Edge",
+        "value": "only a temporary login is saved"
+      },
+      {
+        "label": "Chromium",
+        "value": "nothing saved"
+      },
+      {
+        "label": "Opera",
+        "value": "The operating system protects this browser's data"
+      },
+      {
+        "label": "Vivaldi",
+        "value": "can't read saved logins"
+      },
+      {
+        "label": "Safari",
+        "value": "can't be copied from Safari"
+      },
+      {
+        "label": "Arc",
+        "value": "can't be copied"
+      },
+      {
+        "label": "Privacy",
+        "value": "No cookie value is read by any Fonso or worker"
+      },
+      {
+        "label": "From",
+        "value": "A browser on this computer."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "transfer:google chrome",
+        "label": "Copy my login from Google Chrome"
+      },
+      {
+        "effect": "grant",
+        "id": "transfer:brave",
+        "label": "Copy my login from Brave"
+      },
+      {
+        "effect": "grant",
+        "id": "hand_off",
+        "label": "I'll sign in myself"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Copy your shop.example login into the Fonso browser?",
+    "scope": {
+      "origin": "https://shop.example"
+    },
+    "target": {
+      "kind": "site",
+      "label": "shop.example"
+    },
+    "title": "Copy a login",
+    "urgency": "high"
+  },
+  "mouse-and-keyboard": {
+    "default": "deny",
+    "expires_in_ms": 300000,
+    "facts": [
+      {
+        "label": "Covers",
+        "value": "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."
+      },
+      {
+        "label": "To stop",
+        "value": "Touch your mouse or keyboard."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_once",
+        "label": "Allow this takeover once"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow control of your mouse and keyboard?",
+    "scope": {
+      "takeover": "machine"
+    },
+    "target": {
+      "kind": "machine",
+      "label": "your mouse and keyboard"
+    },
+    "title": "Allow mouse and keyboard control",
+    "urgency": "high"
+  },
+  "mouse-and-keyboard-for-a-named-fonso": {
+    "default": "deny",
+    "expires_in_ms": 300000,
+    "facts": [
+      {
+        "label": "Covers",
+        "value": "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."
+      },
+      {
+        "label": "To stop",
+        "value": "Touch your mouse or keyboard."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_once",
+        "label": "Allow this takeover once"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, Cedar can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow control of your mouse and keyboard?",
+    "scope": {
+      "takeover": "machine"
+    },
+    "target": {
+      "kind": "machine",
+      "label": "your mouse and keyboard"
+    },
+    "title": "Allow mouse and keyboard control",
+    "urgency": "high"
+  },
+  "mouse-in-one-app": {
+    "default": "deny",
+    "expires_in_ms": 300000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Fixture Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "This covers the use of your mouse in Editor for the next 30 minutes. Editor may come to the front during that time."
+      },
+      {
+        "label": "To stop",
+        "value": "Touch your mouse or keyboard."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_once",
+        "label": "Allow in Editor for 30 minutes"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow use of your mouse in Editor for 30 minutes?",
+    "scope": {
+      "app": "com.example.Editor",
+      "duration_ms": 1800000,
+      "takeover": "mouse"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor"
+    },
+    "title": "Allow mouse control in Editor for 30 minutes",
+    "urgency": "high"
+  },
+  "running-app": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Other programs can change this app's files",
+        "effect": "grant",
+        "id": "allow_running_app",
+        "label": "Allow until the app closes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Editor?",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "running-shared-runtime": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.apple.python3"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Different apps can run in this program",
+        "effect": "grant",
+        "id": "allow_running_app",
+        "label": "Allow until the app closes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Python?",
+    "scope": {
+      "app": "com.apple.python3"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Python"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "running-terminal": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.mitchellh.ghostty"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      },
+      {
+        "label": "Commands",
+        "value": "In a terminal, Cedar can run any command as you."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Other programs can change this app's files",
+        "effect": "grant",
+        "id": "allow_running_app",
+        "label": "Use Ghostty for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Ghostty?",
+    "scope": {
+      "app": "com.mitchellh.ghostty"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Ghostty"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "shared-runtime": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.apple.python3"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Different apps can run in this program",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Python for 30 minutes"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Python?",
+    "scope": {
+      "app": "com.apple.python3"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Python"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "stuck-browser": {
+    "default": "keep",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Browser launched",
+        "value": "2023-11-14 22:13 UTC"
+      },
+      {
+        "label": "Checked",
+        "value": "No running program is using the Fonso browser profile; The browser's lock file is gone"
+      },
+      {
+        "label": "Why",
+        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
+      },
+      {
+        "label": "Before clearing",
+        "value": "These checks run again."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "clear",
+        "label": "Clear it"
+      },
+      {
+        "effect": "decline",
+        "id": "keep",
+        "label": "Keep it locked"
+      }
+    ],
+    "prompt": "Clear the stuck record so the Fonso browser can open again?",
+    "scope": {
+      "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
+      "sequence": 12
+    },
+    "target": {
+      "kind": "machine",
+      "label": "the Fonso browser profile"
+    },
+    "title": "Fix the Fonso browser",
+    "urgency": "normal"
+  },
+  "stuck-browser-in-use": {
+    "default": "keep",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Browser launched",
+        "value": "2023-11-14 22:13 UTC"
+      },
+      {
+        "label": "Checked",
+        "value": "A running program is using the Fonso browser profile; The browser's lock points to a running browser"
+      },
+      {
+        "label": "Why",
+        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
+      },
+      {
+        "label": "Before clearing",
+        "value": "These checks run again."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "clear",
+        "label": "Clear it"
+      },
+      {
+        "effect": "decline",
+        "id": "keep",
+        "label": "Keep it locked"
+      }
+    ],
+    "prompt": "Clear the stuck record so the Fonso browser can open again?",
+    "scope": {
+      "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
+      "sequence": 12
+    },
+    "target": {
+      "kind": "machine",
+      "label": "the Fonso browser profile"
+    },
+    "title": "Fix the Fonso browser",
+    "urgency": "normal"
+  },
+  "stuck-browser-of-another-computer": {
+    "default": "keep",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Browser launched",
+        "value": "2023-11-14 22:13 UTC"
+      },
+      {
+        "label": "Checked",
+        "value": "The running programs could not all be checked; The browser's lock was created on another computer"
+      },
+      {
+        "label": "Why",
+        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
+      },
+      {
+        "label": "Before clearing",
+        "value": "These checks run again."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "clear",
+        "label": "Clear it"
+      },
+      {
+        "effect": "decline",
+        "id": "keep",
+        "label": "Keep it locked"
+      }
+    ],
+    "prompt": "Clear the stuck record so the Fonso browser can open again?",
+    "scope": {
+      "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
+      "sequence": 12
+    },
+    "target": {
+      "kind": "machine",
+      "label": "the Fonso browser profile"
+    },
+    "title": "Fix the Fonso browser",
+    "urgency": "normal"
+  },
+  "stuck-browser-with-a-reused-lock": {
+    "default": "keep",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Browser launched",
+        "value": "2023-11-14 22:13 UTC"
+      },
+      {
+        "label": "Checked",
+        "value": "No running program is using the Fonso browser profile; The browser's lock points to a program that isn't a browser"
+      },
+      {
+        "label": "Why",
+        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
+      },
+      {
+        "label": "Before clearing",
+        "value": "These checks run again."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "clear",
+        "label": "Clear it"
+      },
+      {
+        "effect": "decline",
+        "id": "keep",
+        "label": "Keep it locked"
+      }
+    ],
+    "prompt": "Clear the stuck record so the Fonso browser can open again?",
+    "scope": {
+      "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
+      "sequence": 12
+    },
+    "target": {
+      "kind": "machine",
+      "label": "the Fonso browser profile"
+    },
+    "title": "Fix the Fonso browser",
+    "urgency": "normal"
+  },
+  "stuck-browser-with-an-old-lock": {
+    "default": "keep",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Browser launched",
+        "value": "Time not recorded"
+      },
+      {
+        "label": "Checked",
+        "value": "No running program is using the Fonso browser profile; The browser's lock points to a program that has closed"
+      },
+      {
+        "label": "Why",
+        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
+      },
+      {
+        "label": "Before clearing",
+        "value": "These checks run again."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "clear",
+        "label": "Clear it"
+      },
+      {
+        "effect": "decline",
+        "id": "keep",
+        "label": "Keep it locked"
+      }
+    ],
+    "prompt": "Clear the stuck record so the Fonso browser can open again?",
+    "scope": {
+      "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
+      "sequence": 12
+    },
+    "target": {
+      "kind": "machine",
+      "label": "the Fonso browser profile"
+    },
+    "title": "Fix the Fonso browser",
+    "urgency": "normal"
+  },
+  "stuck-browser-with-an-unreadable-lock": {
+    "default": "keep",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Browser launched",
+        "value": "2023-11-14 22:13 UTC"
+      },
+      {
+        "label": "Checked",
+        "value": "The running programs could not all be checked; The browser's lock could not be read"
+      },
+      {
+        "label": "Why",
+        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
+      },
+      {
+        "label": "Before clearing",
+        "value": "These checks run again."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "clear",
+        "label": "Clear it"
+      },
+      {
+        "effect": "decline",
+        "id": "keep",
+        "label": "Keep it locked"
+      }
+    ],
+    "prompt": "Clear the stuck record so the Fonso browser can open again?",
+    "scope": {
+      "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
+      "sequence": 12
+    },
+    "target": {
+      "kind": "machine",
+      "label": "the Fonso browser profile"
+    },
+    "title": "Fix the Fonso browser",
+    "urgency": "normal"
+  },
+  "terminal": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.mitchellh.ghostty"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      },
+      {
+        "label": "Commands",
+        "value": "In a terminal, a Fonso can run any command as you."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Ghostty for 30 minutes"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Ghostty?",
+    "scope": {
+      "app": "com.mitchellh.ghostty"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Ghostty"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
+  "terminal-for-a-named-fonso": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.mitchellh.ghostty"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      },
+      {
+        "label": "Commands",
+        "value": "In a terminal, Cedar can run any command as you."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use Ghostty for 30 minutes"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to Ghostty?",
+    "scope": {
+      "app": "com.mitchellh.ghostty"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Ghostty"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  }
+}

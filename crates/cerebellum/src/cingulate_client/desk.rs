@@ -1943,7 +1943,7 @@ impl DeskSession<'_> {
         };
         let features = super::features::negotiated(self.route.features());
         let secret_use = card.kind == CardKind::SecretUse;
-        let card = card.for_features(features);
+        let mut card = card.for_features(features);
         if card.kind == CardKind::AbilityTurnOn {
             check_ability_turn_on(features).map_err(Ending::NoCard)?;
             if !card.requires_device_check()
@@ -1974,28 +1974,37 @@ impl DeskSession<'_> {
             }
         }
         let _filing = self.desk.begin_filing();
-        let result = self
+        let mut filed = self
             .route
             .call(wire::CONSENT_REQUEST, card.params.clone())
-            .await
-            .map_err(|error| match &error {
-                CallError::Refused(refusal)
-                    if secret_use && refusal.code == RefusalCode::InvalidRequest =>
-                {
-                    Ending::NoCard(NoCard::SecretUseRefused(SecretUseRefusal::InvalidRequest))
-                }
-                CallError::Refused(refusal)
-                    if secret_use && refusal.code == RefusalCode::RequestConflict =>
-                {
-                    Ending::NoCard(NoCard::SecretUseRefused(SecretUseRefusal::RequestConflict))
-                }
-                CallError::Refused(refusal)
-                    if secret_use && refusal.code == RefusalCode::RequesterRefused =>
-                {
-                    Ending::NoCard(NoCard::SecretUseRefused(SecretUseRefusal::RequesterRefused))
-                }
-                _ => Ending::of_refusal(&error),
-            })?;
+            .await;
+        // A card in English is better for the person than none.
+        if matches!(&filed, Err(CallError::Refused(refusal)) if refusal.words_incomplete())
+            && card.drop_words()
+        {
+            filed = self
+                .route
+                .call(wire::CONSENT_REQUEST, card.params.clone())
+                .await;
+        }
+        let result = filed.map_err(|error| match &error {
+            CallError::Refused(refusal)
+                if secret_use && refusal.code == RefusalCode::InvalidRequest =>
+            {
+                Ending::NoCard(NoCard::SecretUseRefused(SecretUseRefusal::InvalidRequest))
+            }
+            CallError::Refused(refusal)
+                if secret_use && refusal.code == RefusalCode::RequestConflict =>
+            {
+                Ending::NoCard(NoCard::SecretUseRefused(SecretUseRefusal::RequestConflict))
+            }
+            CallError::Refused(refusal)
+                if secret_use && refusal.code == RefusalCode::RequesterRefused =>
+            {
+                Ending::NoCard(NoCard::SecretUseRefused(SecretUseRefusal::RequesterRefused))
+            }
+            _ => Ending::of_refusal(&error),
+        })?;
         let elicitation_id = result
             .get("elicitation_id")
             .and_then(Value::as_str)

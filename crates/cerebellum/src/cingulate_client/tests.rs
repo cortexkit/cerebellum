@@ -475,6 +475,7 @@ fn single_use_is_negotiated_only_for_login_cards_across_all_kinds() {
                     option_grant: false,
                     own_cards: false,
                     history_removals: None,
+                    card_words: false,
                 },
             ] {
                 let card = request_for(kind, &body, deadline).for_features(features);
@@ -964,6 +965,7 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
         option_grant: false,
         own_cards: false,
         history_removals: None,
+        card_words: false,
     });
 
     let cingulate = ScriptedCingulate::new();
@@ -2744,6 +2746,7 @@ fn every_kind_has_one_subject_and_kinds_never_collide() {
 
 mod agent_permission_cards;
 mod answer_uptime_samples;
+mod card_words;
 mod family_checks;
 mod features;
 mod no_expiry;

@@ -11,7 +11,7 @@ use crate::{
         route::{CallError, CingulateRoute},
         wire::{self, CardState, Record, RefusalCode},
     },
-    consent_card::MAX_OPTION_LABEL_CHARS,
+    consent_card::{Fact, Said, MAX_OPTION_LABEL_CHARS},
     fleet_permissions::MailChoice,
     management::website_offer::HERE,
 };
@@ -124,37 +124,41 @@ pub(super) struct Preview {
 impl Preview {
     fn render(&self, card: &Card, expires_in_ms: u64) -> Value {
         let mut options = vec![json!({
-            "id": APPROVE, "label": card.send, "effect": "grant", "once": true
+            "id": APPROVE, "label": Said::no_phrase_yet(card.send), "effect": "grant", "once": true
         })];
         if let Some(always) = &self.always {
             // A signature with the device's first key is that check, so nobody is asked
             // twice.
             let mut option = json!({
-                "id": ALWAYS, "label": always.label, "effect": "grant", "require_presence": true
+                "id": ALWAYS, "label": Said::no_phrase_yet(&always.label), "effect": "grant", "require_presence": true
             });
             if let Some(everywhere) = &always.everywhere {
-                option["local_label"] = json!(everywhere.local_label);
+                option["local_label"] = json!(Said::no_phrase_yet(&everywhere.local_label));
                 option["grant"] = everywhere.grant.clone();
             }
             options.push(option);
         }
-        options.push(json!({"id": "deny", "label": card.decline, "effect": "decline"}));
+        options.push(
+            json!({"id": "deny", "label": Said::no_phrase_yet(card.decline), "effect": "decline"}),
+        );
         let mut request = json!({
             "kind": "consent",
-            "title": card.title,
-            "prompt": card.prompt,
-            "target": {"kind": "app", "label": "Apple Mail"},
+            "title": Said::no_phrase_yet(card.title),
+            "prompt": Said::no_phrase_yet(card.prompt),
+            "target": {"kind": "app", "label": Said::as_written("Apple Mail")},
             "scope": {"operation": card.operation},
             "options": options,
             "default": "deny", "on_expiry": "deny", "urgency": "high",
             "material_damage": true, "late_execution": "notify_only",
             "requester_ref": self.review_id, "expires_in_ms": expires_in_ms,
-            "transient_preview": {"label": "Email", "complete": true, "text": self.text},
+            "transient_preview": {"label": Said::no_phrase_yet("Email"), "complete": true, "text": self.text},
         });
         let mut facts: Vec<_> = card
             .facts
             .iter()
-            .map(|(label, value)| json!({"label": label, "value": value}))
+            .map(|(label, value)| {
+                Fact::new(Said::no_phrase_yet(*label), Said::no_phrase_yet(*value))
+            })
             .collect();
         if let Some(first) = card.note.first() {
             let value = card
@@ -163,7 +167,10 @@ impl Preview {
                 .map(|note| note.text)
                 .collect::<Vec<_>>()
                 .join(" ");
-            facts.insert(0, json!({"label": first.label, "value": value}));
+            facts.insert(
+                0,
+                Fact::new(Said::no_phrase_yet(first.label), Said::no_phrase_yet(value)),
+            );
         }
         if !facts.is_empty() {
             request["facts"] = json!(facts);

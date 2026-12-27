@@ -241,6 +241,7 @@ async fn direct_block_revoke_keeps_the_rule_when_approvals_does_not_promise_the_
             option_grant: false,
             own_cards: false,
             history_removals: None,
+            card_words: false,
         },
     )))
     .await;

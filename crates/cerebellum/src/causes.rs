@@ -11,10 +11,12 @@
 
 use cerebellum_ability::Token;
 use cortexkit_causes::{
-    Cause, Causes, Group, StaticCauseDefinition, StaticCauseList, StaticValueSpec,
+    Cause, CauseList, Causes, Group, StaticCauseDefinition, StaticCauseList, StaticValueSpec,
     Value as CauseValue, ValueType, MAX_CAUSES,
 };
 use serde_json::{json, Value};
+
+use crate::consent_card::words::definitions as phrases;
 use subc_protocol::ErrorBody;
 
 /// Which of the person's stores the cause is about. The apps have a word for each.
@@ -242,9 +244,14 @@ causes! {
 
 const LIST: StaticCauseList = StaticCauseList::new("cerebellum", DEFINITIONS);
 
+/// Every cause, and every other text of ours that an app makes from facts.
+fn list() -> CauseList {
+    LIST.to_list().with_phrases(phrases())
+}
+
 /// What `ck-cerebellum --causes` prints, with its last line break.
 pub fn printed_list() -> String {
-    LIST.to_list().to_json()
+    list().to_json()
 }
 
 impl Code {

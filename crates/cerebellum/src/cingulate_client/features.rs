@@ -43,6 +43,9 @@ pub struct CingulateFeatures {
     pub own_cards: bool,
     /// `None` when Approvals has no entry, not when it has an older entry.
     pub history_removals: Option<bool>,
+    /// A card can carry the facts of its texts beside the English, from which the
+    /// apps make the sentences in the person's language.
+    pub card_words: bool,
 }
 
 impl CingulateFeatures {
@@ -64,6 +67,7 @@ pub(crate) fn negotiated(reported: Option<CingulateFeatures>) -> CingulateFeatur
 pub(crate) fn test_answer_uptime() -> Option<CingulateFeatures> {
     Some(CingulateFeatures {
         answer_uptime: true,
+        history_removals: Some(false),
         ..Default::default()
     })
 }
@@ -95,6 +99,7 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
             .iter()
             .any(|entry| entry.module_id == "cingulate")
             .then(|| provides("history-removals/v1")),
+        card_words: provides("card-words/v1"),
     })
 }
 
@@ -215,6 +220,17 @@ impl super::card::CardDetails {
                 .retain(|id| options.iter().any(|option| option["id"] == *id));
             self.next_steps
                 .retain(|id, _| options.iter().any(|option| option["id"] == *id));
+            // The facts must cover the texts on the card and no others.
+            let texts = self
+                .words
+                .as_mut()
+                .and_then(|words| words.get_mut("options"));
+            if let Some(texts) = texts.and_then(serde_json::Value::as_object_mut) {
+                texts.retain(|id, _| options.iter().any(|option| option["id"] == *id));
+            }
+        }
+        if let Some(words) = self.words.take().filter(|_| features.card_words) {
+            params.insert("words".into(), words);
         }
         self
     }
@@ -304,6 +320,17 @@ mod tests {
         assert!(!read("cingulate", &["consent-own-cards/v10"]));
         assert!(!read("cingulate", &[]));
         assert!(!read("unrelated", &["consent-own-cards/v1"]));
+    }
+
+    #[test]
+    fn only_cingulate_advertising_exactly_v1_takes_the_facts_of_a_cards_texts() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides)).unwrap().card_words
+        };
+        assert!(read("cingulate", &["other/v1", "card-words/v1"]));
+        assert!(!read("cingulate", &["card-words/v10"]));
+        assert!(!read("cingulate", &["consent-card-picks/v1"]));
+        assert!(!read("unrelated", &["card-words/v1"]));
     }
 
     #[test]

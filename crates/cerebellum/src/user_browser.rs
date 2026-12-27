@@ -1123,21 +1123,28 @@ pub(crate) fn site_question_with_choices(
     let hazard_names: Vec<&str> = hazards.iter().map(|hazard| hazard.as_str()).collect();
     let hazard_detail = site_hazard_detail(tier, hazards);
     let mut facts = vec![
-        Fact::new("Browser", "Your own Chrome, signed in as you"),
-        Fact::new("Site", origin),
         Fact::new(
-            "Can",
-            crate::management::browser_grant_capabilities(tier, false).trim_end_matches('.'),
+            Phrase::Browser,
+            Said::no_phrase_yet("Your own Chrome, signed in as you"),
+        ),
+        Fact::new(Said::no_phrase_yet("Site"), Said::as_written(origin)),
+        Fact::new(
+            Said::no_phrase_yet("Can"),
+            Said::no_phrase_yet(
+                crate::management::browser_grant_capabilities(tier, false).trim_end_matches('.'),
+            ),
         ),
     ];
     if !hazard_names.is_empty() {
         facts.push(Fact::new(
-            "Includes",
-            hazard_names
-                .iter()
-                .map(|name| site_hazard_words(name))
-                .collect::<Vec<_>>()
-                .join("; "),
+            Said::no_phrase_yet("Includes"),
+            Said::no_phrase_yet(
+                hazard_names
+                    .iter()
+                    .map(|name| site_hazard_words(name))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
         ));
     }
     let host = crate::login_import::origin_host(origin).unwrap_or_else(|| origin.into());
@@ -1161,22 +1168,22 @@ pub(crate) fn site_question_with_choices(
                 Severity::new(tier, false, false),
             );
             if let Some(detail) = &hazard_detail {
-                option.with_detail(detail)
+                option.with_detail(Said::no_phrase_yet(detail))
             } else {
                 option
             }
         })
         .collect();
     ConsentCard {
-        title: "Allow access in your Chrome".into(),
-        prompt: format!("Allow use of {origin} in your Chrome?"),
+        title: Said::no_phrase_yet("Allow access in your Chrome"),
+        prompt: Said::no_phrase_yet(format!("Allow use of {origin} in your Chrome?")),
         target: Target {
             kind: TargetKind::Site,
-            label: origin.into(),
+            label: Said::as_written(origin),
         },
         facts,
         grants: options,
-        decline: ConsentOption::decline(SITE_DENY, "Don't allow"),
+        decline: ConsentOption::decline(SITE_DENY, Phrase::DontAllow),
         expires_in: CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,

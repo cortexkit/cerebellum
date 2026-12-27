@@ -10,7 +10,7 @@ use crate::browser_standing_grants::origin_is_public;
 use crate::cingulate_client::desk::{DeskSession, Ending};
 use crate::cingulate_client::features::CingulateFeatures;
 use crate::consent_card::{
-    ConsentCard, ConsentOption, Fact, LateExecution, Target, TargetKind, Urgency,
+    ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Target, TargetKind, Urgency,
     MAX_OPTION_LABEL_CHARS,
 };
 use crate::permission_cards::website_subject::{encode, with_local_page, WebsiteGrantTerms};
@@ -406,7 +406,7 @@ pub(crate) fn website_access_copy(
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,
     escalation: bool,
-) -> (String, Vec<Fact>) {
+) -> (Said, Vec<Fact>) {
     let site_name = access_name(site);
     let mut prompt = format!(
         "{browser}: {}",
@@ -425,22 +425,25 @@ pub(crate) fn website_access_copy(
         prompt.push_str(", including sign-in and payment forms");
     }
     let mut facts = vec![Fact::new(
-        format!("{site_name} on the listed sites"),
-        access_detail(site),
+        Said::no_phrase_yet(format!("{site_name} on the listed sites")),
+        Said::no_phrase_yet(access_detail(site)),
     )];
     if let Some(public) = public {
         let name = access_name(public);
         prompt.push_str(&format!(", or {name} on eligible public sites"));
         facts.push(Fact::new(
-            format!("{name} on eligible public sites"),
-            format!("{} {PUBLIC_LIMITS}", access_detail(public)),
+            Said::no_phrase_yet(format!("{name} on eligible public sites")),
+            Said::no_phrase_yet(format!("{} {PUBLIC_LIMITS}", access_detail(public))),
         ));
     }
     prompt.push('?');
     if site != WebsiteAccessOffer::Full || public.is_some() {
-        facts.push(Fact::new("Warning", SITE_RESPONSE_WARNING));
+        facts.push(Fact::new(
+            Said::no_phrase_yet("Warning"),
+            Said::no_phrase_yet(SITE_RESPONSE_WARNING),
+        ));
     }
-    (prompt, facts)
+    (Said::no_phrase_yet(prompt), facts)
 }
 
 /// One granting choice of a website card. `scopes` names the sites the
@@ -505,7 +508,8 @@ pub(crate) fn website_option(
         detail.push_str("\nSites: ");
         detail.push_str(scopes);
     }
-    let here = format!("{label}{HERE}");
+    let here = Said::no_phrase_yet(format!("{label}{HERE}"));
+    let label = Said::no_phrase_yet(label);
     let option = match counts {
         Counts::Unsaid => ConsentOption::grant(choice.option_id(), label),
         Counts::ThisComputer => ConsentOption::grant(choice.option_id(), here),
@@ -513,7 +517,7 @@ pub(crate) fn website_option(
             ConsentOption::grant(choice.option_id(), label).signed(grant, here)
         }
     };
-    let option = option.with_detail(detail);
+    let option = option.with_detail(Said::no_phrase_yet(detail));
     if choice.all_sites() {
         option.danger()
     } else {
@@ -549,14 +553,20 @@ fn render_question(
     let subdomains = Subdomains::of(&pending.authorized_origins);
     let (prompt, mut facts) = website_access_copy("Fonso's own browser", site, public, escalation);
     if pending.embedded_local_page {
-        facts.insert(0, Fact::new(LOCAL_PAGE_LABEL, LOCAL_PAGE_FACT));
+        facts.insert(
+            0,
+            Fact::new(
+                Said::no_phrase_yet(LOCAL_PAGE_LABEL),
+                Said::no_phrase_yet(LOCAL_PAGE_FACT),
+            ),
+        );
     }
     ConsentCard {
-        title: "Allow browser access".into(),
+        title: Said::no_phrase_yet("Allow browser access"),
         prompt,
         target: Target {
             kind: TargetKind::Site,
-            label: exact_scopes.clone(),
+            label: Said::no_phrase_yet(&exact_scopes),
         },
         facts,
         grants: pending
@@ -583,7 +593,7 @@ fn render_question(
                 }
             })
             .collect(),
-        decline: ConsentOption::decline(super::BROWSER_GRANT_DECLINE, "Don't allow"),
+        decline: ConsentOption::decline(super::BROWSER_GRANT_DECLINE, Phrase::DontAllow),
         expires_in: super::PHONE_CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,

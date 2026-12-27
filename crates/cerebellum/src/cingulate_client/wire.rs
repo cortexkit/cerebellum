@@ -189,9 +189,18 @@ impl RefusalCode {
 pub struct Refusal {
     pub code: RefusalCode,
     pub message: String,
+    /// The word in the refusal's `detail` that tells apart refusals with one code.
+    pub reason: Option<String>,
 }
 
 impl Refusal {
+    /// Whether the card's facts don't cover exactly its texts. Nothing was filed, and
+    /// the same card without the facts is one that Cingulate takes.
+    pub fn words_incomplete(&self) -> bool {
+        self.code == RefusalCode::InvalidRequest
+            && self.reason.as_deref() == Some("words_incomplete")
+    }
+
     /// The refusal in an Error frame body, or `None` when the body is not
     /// shaped like one.
     pub fn from_error_body(body: &[u8]) -> Option<Self> {
@@ -203,6 +212,10 @@ impl Refusal {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            reason: value
+                .pointer("/detail/reason")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         })
     }
 }

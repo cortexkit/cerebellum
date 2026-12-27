@@ -31,6 +31,7 @@ use cerebellum_ability::package::Package;
 use serde_json::{json, Map, Value};
 
 use crate::ability_grants::{card_picks::OfferedPicks, card_text};
+use crate::consent_card::{words::no_phrase_yet_in, Said};
 
 use super::{subject, wire};
 
@@ -142,6 +143,10 @@ pub struct CardDetails {
     /// setting, which is used with an approval service that can't decide.
     /// `for_features` turns this into request members right before sending.
     pub(super) everyday: Option<bool>,
+    /// The facts of the card's texts, from which the apps make the sentences in
+    /// the person's language. `for_features` puts them into the request if the
+    /// approval service takes them.
+    pub(super) words: Option<Value>,
 }
 
 impl CardDetails {
@@ -149,6 +154,14 @@ impl CardDetails {
     /// is known only after `for_features`.
     pub(crate) fn requires_device_check(&self) -> bool {
         self.params["require_presence"] == Value::Bool(true)
+    }
+
+    /// Take the facts of the texts out of the request, so that the card is shown
+    /// in English. Says whether there were any.
+    pub(super) fn drop_words(&mut self) -> bool {
+        self.params
+            .as_object_mut()
+            .is_some_and(|params| params.remove("words").is_some())
     }
 }
 
@@ -239,13 +252,13 @@ pub fn ability_turn_on(
         kind: CardKind::AbilityTurnOn,
         params: json!({
             "kind": wire::KIND_CONSENT,
-            "title": card_text::title(title, alfonso_name),
-            "prompt": prompt.join("\n"),
+            "title": Said::no_phrase_yet(card_text::title(title, alfonso_name)),
+            "prompt": Said::no_phrase_yet(prompt.join("\n")),
             "scope": {"ability": ability},
-            "target": {"kind": "ability", "label": title},
+            "target": {"kind": "ability", "label": Said::no_phrase_yet(title)},
             "options": [
-                {"id": "allow", "effect": "grant", "label": card_text::ALLOW},
-                {"id": "decline", "effect": "decline", "label": card_text::DECLINE},
+                {"id": "allow", "effect": "grant", "label": Said::no_phrase_yet(card_text::ALLOW)},
+                {"id": "decline", "effect": "decline", "label": Said::no_phrase_yet(card_text::DECLINE)},
             ],
             "default": "decline",
             "on_expiry": "deny",
@@ -254,13 +267,14 @@ pub fn ability_turn_on(
             "urgency": "normal",
             "late_execution": "notify_only",
             "dedup_key": &subject,
-            "card_picks": offer.card_picks,
+            "card_picks": no_phrase_yet_in(&offer.card_picks),
             "picks_digest": offer.picks_digest,
         }),
         grant_ids: vec!["allow".into()],
         decline_id: "decline".into(),
         next_steps: BTreeMap::new(),
         everyday: None,
+        words: None,
     })
     .with_device_check();
     (subject, card)
@@ -568,6 +582,7 @@ impl CardRequest {
             decline_id: "decline".into(),
             next_steps: BTreeMap::new(),
             everyday: None,
+            words: None,
         }))
     }
 }
@@ -582,7 +597,9 @@ fn map_consent(
 ) -> Result<CardDetails, NotACard> {
     let params = body_params(body)?;
     validate_family(kind, &params)?;
-    map_consent_params(kind, params, deadline, requester_ref, dedup_key)
+    let mut card = map_consent_params(kind, params, deadline, requester_ref, dedup_key)?;
+    card.words = body.get("words").cloned();
+    Ok(card)
 }
 
 /// Adapt a Cingulate wire vector for desk lifecycle tests. Those tests reuse
@@ -682,6 +699,7 @@ fn map_consent_params(
         decline_id,
         next_steps,
         everyday: None,
+        words: None,
     })
 }
 
