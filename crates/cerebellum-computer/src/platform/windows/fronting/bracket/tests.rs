@@ -1,6 +1,6 @@
 use super::*;
 use crate::dispatch::{BracketOutcome, CutoffGate, HeartbeatMarker, OBSERVED_DISPATCH_IDLE_MS};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const ORIGINAL: u32 = 1;
@@ -117,9 +117,12 @@ impl Desktop for Desk {
 }
 
 #[derive(Default)]
-struct Echo(AtomicUsize);
+struct Echo(AtomicUsize, Arc<AtomicBool>);
 
 impl Observer for Echo {
+    fn may_front(&self) -> bool {
+        !self.1.load(Ordering::Relaxed)
+    }
     fn idle(&self) -> IdleReading {
         IdleReading::Milliseconds(OBSERVED_DISPATCH_IDLE_MS + 1)
     }
@@ -154,6 +157,8 @@ struct Hooks {
     restore: Option<(u32, u32, Box<dyn FrontingRestoreHost>)>,
     finished: Option<BracketReport>,
     denied: bool,
+    /// Set when the permission to bring the app forward is asked for.
+    asked: Arc<AtomicBool>,
 }
 
 impl FrontedDispatchHooks for Hooks {
@@ -180,6 +185,7 @@ impl FrontedDispatchHooks for Hooks {
         Some(50)
     }
     fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
+        self.asked.store(true, Ordering::Relaxed);
         crate::dispatch::may_act(
             &crate::dispatch::OpenGate,
             || true,
@@ -336,6 +342,46 @@ fn windows_each_piece_fronts_only_after_the_previous_piece_restored() {
     );
     assert_eq!(report.units_posted, 3);
     assert_eq!(report.stop, None);
+}
+
+/// The look at the person's input before the permission is too old after it.
+#[test]
+fn windows_a_person_who_types_during_the_permission_keeps_their_window() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let desk = Arc::new(Desk {
+            screen: Mutex::new(Screen::default()),
+            start: crate::fronting_clock::now(),
+        });
+        let typing = Arc::new(AtomicBool::new(false));
+        let mut hooks = Hooks {
+            asked: Arc::clone(&typing),
+            ..Hooks::default()
+        };
+        let report = run(
+            Arc::clone(&desk),
+            || Ok(TARGET),
+            Some(Arc::new(Echo(AtomicUsize::new(0), Arc::clone(&typing)))),
+            BracketPlan {
+                target_pid: desk.pid(&TARGET),
+                units: 1,
+                maximum_interval_ms: 300,
+                maximum_seize_detection_latency_ms: 50,
+            },
+            &mut hooks,
+            &|| false,
+            Work::Dispatch(&mut |_, _| panic!("nothing is sent")),
+        )
+        .unwrap();
+        assert!(
+            typing.load(Ordering::Relaxed),
+            "the permission was asked for"
+        );
+        assert_eq!(report.units_posted, 0);
+        assert!(report.stop.is_some());
+        let screen = desk.screen.lock().unwrap();
+        assert_eq!(screen.front, Some(ORIGINAL));
+        assert!(!screen.writes.contains(&TARGET), "{:?}", screen.writes);
+    });
 }
 
 /// Every reason for which the focus found in front stops the input.
