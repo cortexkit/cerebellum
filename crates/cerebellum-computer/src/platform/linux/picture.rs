@@ -533,9 +533,12 @@ impl Acquisition<'_> {
             if !before.is_empty() {
                 decision = ImageDecision::CoveredByWindow;
                 // The server itself damages the client while it initializes
-                // the redirected backing store, including during the round
-                // trip that checks RedirectWindow. Start counting only at
-                // a subsequent round trip, not at the redirect's sequence.
+                // the redirected backing store: once in the redirect, and once
+                // more for the whole window when it next has no request to
+                // serve. That's usually before it reads our next request, but
+                // a server that was interrupted at that moment reads on first.
+                // So start counting at the second round trip after the redirect.
+                x.sync_sequence()?;
                 let redirected = x.sync_sequence()?;
                 wait_repaint(
                     x,
