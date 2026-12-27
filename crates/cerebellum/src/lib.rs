@@ -205,6 +205,7 @@ mod registration;
 mod release_inputs;
 mod request_cancellations;
 pub use release_inputs::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
+mod restored;
 #[cfg(test)]
 mod result_negotiation_tests;
 #[cfg(test)]
@@ -4505,17 +4506,15 @@ fn record_engram_catalog_write() {
     }
 }
 
-/// After a restore from a backup, put the earlier notes about private content and the
-/// restored ones together. Nothing else is to do: the service puts back only what may
-/// come back on this computer, and every store that comes back is checked when it's
-/// opened.
+/// After a restore from a backup: see [`restored`]. The service puts back only what may
+/// come back on this computer, and every store is checked when it's opened.
 ///
 /// Called only from the production entry point, like the writer above.
 fn take_over_restored_data() {
     if let Some(home) = cerebellum_core::platform_dirs::data_home() {
         let root = cerebellum_core::format_floor::module_directory(&home);
         // After a failure the service's note stays, and the next start tries again.
-        let _ = private_content::take_over_restored(&root, wall_clock_ms());
+        let _ = restored::take_over(&root, wall_clock_ms());
     }
 }
 

@@ -231,6 +231,7 @@ const TEXTS: &[(&str, &str)] = &[
 
     // The Fonso browser.
     ("browser_launch_pending", "The Fonso browser is still starting. Call status until it says ready, then call again."),
+    ("window_closed", WINDOW_CLOSED),
     ("no_session", "No Fonso browser is open. Call navigate with the page's address: it starts the browser."),
     ("browser_session_not_found", "There is no browser session with this id. It may have ended already. Call status to see the current one."),
     ("browser_session_exists", "A Fonso browser is already open for this conversation. Use the browser_session_id below instead of starting another one."),

@@ -168,7 +168,8 @@ struct Records {
     mark: Option<Mark>,
     /// Whether the mark or the email rules said at the start that something was shared.
     something_was_shared: bool,
-    /// The service's restore notice. The backed-up records may lack later removals or refusals.
+    /// The person brought the permissions back from a backup, which may lack later
+    /// removals or refusals. The file says so until the pause for it is saved.
     restore_note: Option<std::path::PathBuf>,
     /// Answers that Connected Devices hasn't taken over, by record.
     answers: BTreeMap<String, Answer>,
@@ -235,7 +236,7 @@ impl Records {
 
     fn acknowledge_restore(&mut self) {
         if let Some(note) = self.restore_note.take() {
-            // If deletion fails, the next start treats the notice as new and pauses again.
+            // If deletion fails, the next start treats the note as new and pauses again.
             let _ = std::fs::remove_file(note);
         }
     }
@@ -326,6 +327,22 @@ impl Problem {
     }
 }
 
+/// It stands beside the permissions, so an undo of the restore takes it away with them.
+pub(crate) const RESTORED: &str = "permissions-restored.json";
+
+/// Write down that the permissions in `module` come from a backup. They pause until
+/// Connected Devices has delivered what was removed since, however long that takes.
+pub(crate) fn note_restore(module: &Path) -> std::io::Result<()> {
+    let note = module.join("journal").join(RESTORED);
+    crate::agent_grants::save_private_atomic(&note, br#"{"version":1}"#)
+}
+
+/// If that can't be said, they count as restored.
+pub(crate) fn restore_noted(module: &Path) -> bool {
+    let note = module.join("journal").join(RESTORED);
+    note.try_exists().unwrap_or(true)
+}
+
 impl Fleet {
     /// The person's own file and mark. `machine` is the id of this computer's hardware that
     /// the other permission stores use.
@@ -351,8 +368,9 @@ impl Fleet {
     ) -> Self {
         let place = Place::new(module, exclusion, machine);
         let mark = place.load_mark();
-        let note = module.join("restored.json");
-        let restore_note = note.try_exists().unwrap_or(true).then_some(note);
+        // If the service's own note is still there, the start couldn't take it over.
+        let restore_note = (restore_noted(module) || crate::restored::waits(module))
+            .then(|| module.join("journal").join(RESTORED));
         let mut records = Records {
             something_was_shared: mark.is_some(),
             mark: if restore_note.is_some() { None } else { mark },

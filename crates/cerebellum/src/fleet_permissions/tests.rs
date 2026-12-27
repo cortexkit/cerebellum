@@ -512,6 +512,15 @@ impl Desk {
         (removed, signed_by_this_computer(unsigned))
     }
 
+    /// `ck restore` has put a backup in place, and the next start has taken its note over.
+    /// Returns our own note, which stays until the pause is saved.
+    pub(super) fn restored(&self) -> std::path::PathBuf {
+        std::fs::write(self.module.join("restored.json"), b"{}").unwrap();
+        crate::restored::take_over(&self.module, 0).unwrap();
+        assert!(!crate::restored::waits(&self.module));
+        self.module.join("journal").join(RESTORED)
+    }
+
     /// The module ends and starts again on the same files.
     pub(super) fn restart(&mut self) {
         self.reopen(|_| Box::new(|| {}));

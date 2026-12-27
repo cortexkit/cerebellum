@@ -1,65 +1,40 @@
 //! The notes of this computer and those of a restored backup, put together.
 //!
-//! `ck restore` exchanges the folder of the notes for the one in the backup and leaves
-//! `restored.json` in the data folder. Quick sessions that were made on this computer
-//! stay beside the restored chats. If one of them has read private content, only the
-//! notes that were here before say so, and they stand in the folder that `undo` names.
-//! `ck` takes the deleted `restored.json` as the word that everything is taken over.
+//! Quick sessions that were made on this computer stay beside the restored chats. If one
+//! of them has read private content, only the notes that were here before say so.
 
-use std::fs::{self, File};
-use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
-
-use serde::Deserialize;
+use std::io;
+use std::path::Path;
 
 use super::{format, load, write_atomically, write_marker, Document, FILE_NAME, MARKER_NAME};
 use super::{DurableFormat, FormatFloor, MAX_BYTES, PRIVATE_CONTENT_FORMAT, RETENTION_MS};
 
-const NOTE: &str = "restored.json";
 const FOLDER: &str = "private-content";
-/// Far more than the note of one module can hold.
-const MAX_NOTE_BYTES: u64 = 1024 * 1024;
 
-#[derive(Deserialize)]
-struct Note {
-    undo: Option<PathBuf>,
-}
-
-/// Call this at the start, before the notes are opened. `data` is this module's data
-/// folder. An error leaves `restored.json` where it is, so the next start tries again.
-pub(crate) fn take_over(data: &Path, now: u64) -> io::Result<()> {
-    let note = data.join(NOTE);
-    let file = match File::open(&note) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
+/// `data` is this module's data folder with the restored notes in it, `earlier` the
+/// folder with what was there before, `None` if nobody knows it. Called before the notes
+/// are opened.
+pub(crate) fn take_over(data: &Path, earlier: Option<&Path>, now: u64) -> io::Result<()> {
     let folder = data.join(FOLDER);
-    let merged = earlier_notes(file).and_then(|earlier| match earlier {
+    let earlier = earlier
+        .ok_or_else(|| io::Error::other("the earlier notes are unknown"))
+        .and_then(|earlier| load(&earlier.join(FOLDER).join(FILE_NAME)));
+    let merged = earlier.and_then(|earlier| match earlier {
         Some(earlier) => add(&folder, &earlier),
+        // There were no notes on this computer.
         None => Ok(()),
     });
-    if merged.is_err() {
-        // Nobody knows what the earlier notes said. As after a crash, every chat counts
-        // as one that has read private content for a day.
-        write_marker(
-            &folder.join(MARKER_NAME),
-            now,
-            now.saturating_add(RETENTION_MS),
-            false,
-        )?;
+    if merged.is_ok() {
+        return Ok(());
     }
-    fs::remove_file(note)
-}
-
-/// `Ok(None)` if there were no notes on this computer.
-fn earlier_notes(note: File) -> io::Result<Option<Document>> {
-    let mut text = Vec::new();
-    note.take(MAX_NOTE_BYTES).read_to_end(&mut text)?;
-    let undo = serde_json::from_slice::<Note>(&text)?.undo;
-    let undo = undo.filter(|undo| undo.is_absolute() && undo.is_dir());
-    let undo = undo.ok_or_else(|| io::Error::other("no folder with the earlier data"))?;
-    load(&undo.join(FOLDER).join(FILE_NAME))
+    // Nobody knows what the earlier notes said. As after a crash, every chat counts as
+    // one that has read private content for a day.
+    write_marker(
+        &folder.join(MARKER_NAME),
+        now,
+        now.saturating_add(RETENTION_MS),
+        false,
+    )
 }
 
 fn add(folder: &Path, earlier: &Document) -> io::Result<()> {
@@ -85,9 +60,13 @@ fn add(folder: &Path, earlier: &Document) -> io::Result<()> {
 mod tests {
     use super::super::{PrivateContent, Retention, Source};
     use super::*;
+    use crate::restored::take_over;
     use cortexkit_test_support::ScratchDir;
     use serde_json::json;
+    use std::fs;
+    use std::path::PathBuf;
 
+    const NOTE: &str = "restored.json";
     const NOW: u64 = 1_800_000_000_000;
     const DAY: u64 = RETENTION_MS;
 

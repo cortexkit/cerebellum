@@ -356,7 +356,11 @@ async fn own_replies_are_byte_identical_to_the_pre_user_build() {
     let cases = [
         (json!({"action":"status"}), false),
         (json!({"action":"snapshot"}), true),
-        (json!({"action":"navigate"}), false),
+        // Only the address is missing. Today a call that lacks several is told all of them.
+        (
+            json!({"action":"navigate","intent":"read","severity":1}),
+            false,
+        ),
         (json!({"action":"snapshot","unexpected":true}), false),
         (json!({"action":"close"}), false),
     ];
