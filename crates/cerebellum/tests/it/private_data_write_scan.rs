@@ -7,7 +7,6 @@ const STORE_FILES: &[&str] = &[
     "crates/cerebellum-core/src/format_floor.rs",
     "crates/cerebellum-core/src/engram_catalog.rs",
     "crates/cerebellum-core/src/journal/storage.rs",
-    "crates/cerebellum-core/src/journal/refusal_ring.rs",
     "crates/cerebellum/src/computer_grants.rs",
     "crates/cerebellum/src/browser_standing_grants.rs",
     "crates/cerebellum/src/journal/call_records.rs",
