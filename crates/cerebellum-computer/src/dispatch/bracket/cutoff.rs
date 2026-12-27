@@ -30,6 +30,9 @@
 //!   after the owner gives up the obligation. When a reply is queued, the
 //!   watch waits for its flush; if that window closes first, cleanup may
 //!   make a short restore attempt instead.
+//! - Windows may move the restore reserve and write deadline later after the
+//!   hook sees a whole batch. That leaves time for the app to show the input
+//!   without allowing another post in the same front.
 //!
 //! Terminal cleanup does not perform the owner's timed restore. It may stop
 //! a front that has not been requested yet, which then never happens, and
@@ -144,6 +147,9 @@ struct GateState {
     reserve_start: Option<Instant>,
     /// The absolute deadline for the first restore request.
     deadline: Option<Instant>,
+    /// Extra time to confirm a Windows batch that already reached the hook.
+    /// Posting stays closed once the front starts spending this time.
+    windows_confirmation: Option<Duration>,
     /// The span of the owner's native call that was still running at the
     /// deadline, if any.
     native_overrun: Option<(Instant, Instant)>,
@@ -159,6 +165,7 @@ impl Default for GateState {
             held_past_deadline: false,
             reserve_start: None,
             deadline: None,
+            windows_confirmation: None,
             native_overrun: None,
         }
     }
@@ -166,7 +173,15 @@ impl Default for GateState {
 
 impl GateState {
     fn closed(&self, now: Instant) -> bool {
-        self.stopped || self.ended_at.is_some() || self.reserve_start.is_some_and(|at| now >= at)
+        self.stopped
+            || self.ended_at.is_some()
+            || self.windows_confirmation.is_some()
+            || self.reserve_start.is_some_and(|at| now >= at)
+    }
+
+    fn restore_deadline(&self) -> Option<Instant> {
+        self.deadline
+            .map(|at| at + self.windows_confirmation.unwrap_or_default())
     }
 }
 
@@ -205,7 +220,34 @@ impl CutoffGate {
     /// The absolute deadline for the first restore request, when the front
     /// has one.
     pub fn deadline(&self) -> Option<Instant> {
-        self.state().deadline
+        self.state().restore_deadline()
+    }
+
+    /// The reserve for the restore itself. Windows may move it later without
+    /// moving the posting cutoff returned by [`Self::reserve_start`].
+    pub fn restore_reserve_start(&self) -> Option<Instant> {
+        let state = self.state();
+        state
+            .reserve_start
+            .map(|at| at + state.windows_confirmation.unwrap_or_default())
+    }
+
+    /// Start waiting only for already-posted Windows input. The caller has
+    /// seen the complete batch at its hook and confirmed its releases.
+    #[cfg(any(windows, test))]
+    pub(crate) fn begin_windows_confirmation(&self, extra: Duration) -> bool {
+        let mut state = self.state();
+        if extra.is_zero()
+            || state.stopped
+            || state.ended_at.is_some()
+            || state.windows_confirmation.is_some()
+            || state.input != (InputHold::Held { press: true })
+        {
+            return false;
+        }
+        state.input = InputHold::Released;
+        state.windows_confirmation = Some(extra);
+        true
     }
 
     /// How long a wait may still last before the restore reserve starts:
@@ -245,7 +287,9 @@ impl CutoffGate {
         let mut state = self.state();
         let now = now();
         if state.input == (InputHold::Held { press: true })
-            && state.deadline.is_some_and(|deadline| now >= deadline)
+            && state
+                .restore_deadline()
+                .is_some_and(|deadline| now >= deadline)
         {
             state.held_past_deadline = true;
         }
@@ -325,7 +369,7 @@ impl CutoffGate {
     pub fn native_call(&self, started: Instant, finished: Instant) {
         let mut state = self.state();
         if state
-            .deadline
+            .restore_deadline()
             .is_some_and(|deadline| started <= deadline && finished > deadline)
         {
             state.native_overrun = Some((started, finished));

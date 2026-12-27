@@ -180,6 +180,9 @@ pub struct ObservedUnit<'a, T> {
     pub heartbeat: HeartbeatObservation,
     pub cancelled: &'a dyn Fn() -> bool,
     pub deadline_ms: u64,
+    /// Time spent confirming already-posted input when confirmation ran past
+    /// the posting deadline. Leave at zero for units that cannot wait longer.
+    pub confirmation_wait_ms: &'a std::cell::Cell<u64>,
     /// The bracket's cutoff gate, when its host keeps one. A unit that
     /// checks it itself ([`FrontingBracketHost::unit_checks_cutoff`]) must
     /// call [`CutoffGate::begin_post`] before each post.
@@ -876,6 +879,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
 
         let front_latency = host.borrow_mut().now_ms().saturating_sub(fronted_at);
         let mut chunk_units = 0;
+        let mut chunk_confirmation_wait_ms = 0;
         let mut stop = None;
         // The unit did not fit only because the full allowance stood in for
         // a restore nobody had measured yet.
@@ -981,6 +985,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             }
             let index = next_unit;
             debug_assert!(!checks_focus || focus_checked == Some(index));
+            let confirmation_wait_ms = std::cell::Cell::new(0);
             let posted = dispatch_observed_post_in_order(
                 &mut watcher,
                 index,
@@ -1000,6 +1005,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
                         heartbeat,
                         cancelled,
                         deadline_ms: fronted_at.saturating_add(bound),
+                        confirmation_wait_ms: &confirmation_wait_ms,
                         cutoff: cutoff.as_deref(),
                     },
                 );
@@ -1027,7 +1033,9 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
                     report.posts_returned += unit.posts_returned;
                     report.generation_verifications += unit.generation_verifications;
                     let after = host.borrow_mut().now_ms();
-                    let unit_cost = after.saturating_sub(now);
+                    let elapsed = after.saturating_sub(now);
+                    chunk_confirmation_wait_ms = confirmation_wait_ms.get().min(elapsed);
+                    let unit_cost = elapsed - chunk_confirmation_wait_ms;
                     report.slowest_unit_ms = report.slowest_unit_ms.max(unit_cost);
                     host.borrow_mut().record_unit_post_cost_ms(unit_cost);
                     chunk_units += 1;
@@ -1050,6 +1058,11 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             observe_drained_events(&mut watcher, drained, our_pid, next_unit);
             if let Some(abort) = watcher.abort_decision() {
                 stop = Some(BracketStop::Aborted(abort));
+                break;
+            }
+            // The posting deadline has passed. Restore before another unit,
+            // even though the last one eventually confirmed.
+            if chunk_confirmation_wait_ms != 0 {
                 break;
             }
         }
@@ -1144,7 +1157,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             }
             break;
         }
-        if interval > bound {
+        if interval.saturating_sub(chunk_confirmation_wait_ms) > bound {
             // Past the bound with units still to post: stop, so the target is
             // not fronted again. Once every unit is posted the keystrokes have
             // landed, and the overrun is reported through the interval rather

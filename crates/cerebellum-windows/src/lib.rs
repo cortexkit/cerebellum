@@ -189,7 +189,9 @@ mod windows;
 pub mod writability;
 
 #[cfg(windows)]
-pub use accessibility::scoped::{with_scoped_uia, ScopedUia, UiaElementRef, UiaPatterns};
+pub use accessibility::scoped::{
+    with_scoped_uia, with_scoped_uia_while, ScopedUia, UiaElementRef, UiaPatterns,
+};
 #[cfg(target_os = "windows")]
 pub use accessibility::{
     invoke_accessibility_element, read_accessibility_tree, AccessibilityInvokeBounds,

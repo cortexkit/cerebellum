@@ -73,6 +73,7 @@ impl PointerHost {
                 heartbeat: observation.heartbeat,
                 cancelled: observation.cancelled,
                 deadline_ms: observation.deadline_ms,
+                confirmation_wait_ms: observation.confirmation_wait_ms,
                 cutoff: observation.cutoff,
             },
         );
