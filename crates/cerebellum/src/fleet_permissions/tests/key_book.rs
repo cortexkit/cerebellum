@@ -188,8 +188,8 @@ fn recorded() -> Vec<Value> {
 }
 
 /// The person removed the computer and signed in again while this module heard nothing:
-/// it was stopped, or the watch was gone. The group is the same as before. Only the other
-/// `membership` says that removals may be missing.
+/// it was stopped, or the watch was gone. The group is the same as before. Only the
+/// changed `membership` says that removals may be missing.
 #[tokio::test(start_paused = true)]
 async fn a_return_that_nobody_saw_pauses_the_shared_permissions() {
     let recorded = recorded();
