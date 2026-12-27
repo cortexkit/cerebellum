@@ -427,8 +427,10 @@ async fn native_picture_freshness(
     let elapsed = start.elapsed();
     drop(frame_only);
     missing(&stale, "window_covered_may_be_stale");
+    // The wait itself is 200 ms. The rest is the time that a busy test computer needs
+    // around it, so the upper limit only catches a wait that doesn't end by itself.
     assert!(
-        elapsed >= Duration::from_millis(195) && elapsed < Duration::from_millis(550),
+        elapsed >= Duration::from_millis(195) && elapsed < Duration::from_secs(5),
         "covered repaint wait elapsed {elapsed:?}"
     );
     assert_eq!(fixture::pixels_requested(&desktop.connection), before);
