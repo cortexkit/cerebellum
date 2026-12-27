@@ -29,7 +29,7 @@ function fixture() {
     },
   };
   const document = { defaultView, activeElement: null };
-  const node = (root = document) => ({ isConnected: true, ownerDocument: document, getRootNode: () => root });
+  const node = (root = document) => ({ nodeType: 1, isConnected: true, ownerDocument: document, getRootNode: () => root });
   const arm = runInNewContext(`(${PRESS_GUARD})`);
   const target = node();
   return {
@@ -209,7 +209,6 @@ test("an opaque host matches only a last look retargeted to that host", () => {
 test("a hit on a pseudo-element stands for the element that has it", () => {
   const f = fixture();
   f.target.matches = selector => selector.split(", ").includes("a[href]");
-  f.target.nodeType = 1;
   assert.ok(f.arm(null, { type: "::after", element: f.target }));
   for (const type of click) assert.deepEqual(f.fire(type, [f.target]), delivered);
   assert.equal(f.read(), "reached");
@@ -219,13 +218,13 @@ test("the text of a web component may press only the component's button that sho
   const f = fixture();
   const isButton = selector => selector.split(", ").includes("button");
   const shadow = { mode: "open", host: f.target };
-  const button = Object.assign(f.node(shadow), { nodeType: 1, parentNode: shadow, matches: isButton });
-  const slot = Object.assign(f.node(shadow), { nodeType: 1, parentNode: button });
-  Object.assign(f.target, { nodeType: 1, childNodes: [{ nodeType: 3, assignedSlot: slot }] });
+  const button = Object.assign(f.node(shadow), { parentNode: shadow, matches: isButton });
+  const slot = Object.assign(f.node(shadow), { parentNode: button });
+  Object.assign(f.target, { childNodes: [{ nodeType: 3, assignedSlot: slot }] });
   assert.ok(f.arm(null, f.target));
   for (const type of click) assert.deepEqual(f.fire(type, [slot, button, shadow, f.target]), delivered);
   assert.equal(f.read(), "reached");
-  const other = Object.assign(f.node(shadow), { nodeType: 1, parentNode: shadow, matches: isButton });
+  const other = Object.assign(f.node(shadow), { parentNode: shadow, matches: isButton });
   assert.ok(f.arm(null, f.target));
   for (const type of click) assert.deepEqual(f.fire(type, [other, shadow, f.target]), blocked);
   assert.equal(f.read(), "stopped");
@@ -233,7 +232,7 @@ test("the text of a web component may press only the component's button that sho
 
 test("a press on Chrome's own video controls isn't unclear, although the page never sees it", () => {
   const f = fixture();
-  Object.assign(f.target, { nodeType: 1, matches: selector => selector.split(", ").includes("video[controls]") });
+  Object.assign(f.target, { matches: selector => selector.split(", ").includes("video[controls]") });
   assert.ok(f.arm(null, f.target));
   assert.equal(f.read(), "reached");
   assert.ok(f.arm(null, f.target));
