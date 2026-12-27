@@ -287,8 +287,8 @@ fn a_reason_of_this_crate_takes_the_place_of_a_slow_action() {
     assert_eq!(summary.as_deref(), Some(Sentence::BrowserLeft.text()));
 }
 
-/// What the service gets on the wire. One that doesn't know the causes reads the same report
-/// as before.
+/// What the service gets on the wire. One that doesn't know the causes still reads the state,
+/// the note and the sentence.
 #[tokio::test]
 async fn the_health_reply_has_the_causes_beside_the_sentence() {
     let (writer, mut replies) = tokio::sync::mpsc::channel(1);

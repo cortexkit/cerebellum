@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# The release build refuses every CEREBELLUM_ variable that it doesn't read. A gate may
-# have set these two for its desk tests.
+# The release build refuses every CEREBELLUM_ variable that it doesn't read. These two are
+# often set where all tests of the repository run: they are for tests that need a screen.
 unset CEREBELLUM_DESK_TESTS CEREBELLUM_DESK_TEST_SKIP_OK
 
 here=$(cd "$(dirname "$0")" && pwd)
