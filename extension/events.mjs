@@ -187,6 +187,7 @@ export class BrowserEvents {
       if (method === "Page.downloadWillBegin") this.agent.noteClickDownload(source, params);
     });
     this.chrome.debugger.onDetach.addListener((source, reason) => {
+      this.agent.sessionOver(source.tabId);
       for (const state of this.agent.active) {
         if (state.tabId !== source.tabId || state.plan.action === "release_tab") continue;
         state.attached = false;

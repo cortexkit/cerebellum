@@ -474,7 +474,7 @@ budget!(
     [
         ("preflight", PREFLIGHT_MS, 1),
         ("launch", BROWSER_LAUNCH_MS, 1),
-        ("journal", STORE_MS, 1),
+        ("sign_in_record", STORE_MS, 1),
     ]
 );
 budget!(BROWSER_STATUS, "status", [("metadata", GRANT_LOOKUP_MS, 1)]);
@@ -489,7 +489,6 @@ budget!(
     [
         ("preflight", PREFLIGHT_MS, 1),
         ("bridge_turn", BRIDGE_TURN_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -498,7 +497,6 @@ budget!(
     [
         ("preflight", PREFLIGHT_MS, 1),
         ("bridge_turn", BRIDGE_TURN_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -507,17 +505,13 @@ budget!(
     [
         ("preflight", PREFLIGHT_MS, 1),
         ("bridge_turn", BRIDGE_TURN_MS, 2),
-        ("journal", STORE_MS, 2),
+        ("store", STORE_MS, 1),
     ]
 );
 budget!(
     BROWSER_CLOSE,
     "close",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("teardown", TEARDOWN_MS, 1),
-        ("journal", STORE_MS, 1),
-    ]
+    [("preflight", PREFLIGHT_MS, 1), ("teardown", TEARDOWN_MS, 1),]
 );
 // Cold attachment: deny downloads, create target, attach to target.
 pub const ATTACHMENT_MS: u64 = 3 * CDP_STEP_MS;
@@ -543,7 +537,6 @@ budget!(
         ("DOM.querySelector", CDP_STEP_MS, 1),
         ("DOM.getOuterHTML", CDP_STEP_MS, 1),
         ("frame_snapshots", FRAME_SNAPSHOT_PHASE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -557,7 +550,6 @@ budget!(
         ("Page.navigate", CDP_STEP_MS, 1),
         ("settle", NAVIGATION_SETTLE_MS, 1),
         ("dialogs", DIALOG_DISMISS_PHASE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 // browser_use permits navigate with read_page=true, so its maximum includes
@@ -580,7 +572,6 @@ budget!(
         ("Page.getLayoutMetrics", CDP_STEP_MS, 2),
         ("Runtime.evaluate", CDP_STEP_MS, 2),
         ("Page.captureScreenshot", CDP_STEP_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -606,7 +597,6 @@ budget!(
         ("Input.mouseReleased", CDP_STEP_MS, 1),
         ("settle", NAVIGATION_SETTLE_MS, 1),
         ("dialogs", DIALOG_DISMISS_PHASE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 // Each of the two typing observations reads the document, resolves the
@@ -633,7 +623,6 @@ budget!(
         ("Input.BackspaceUp", CDP_STEP_MS, 1),
         ("Runtime.empty_check", CDP_STEP_MS, 1),
         ("Input.insertText", CDP_STEP_MS, 1),
-        ("journal", STORE_MS, 2),
     ]
 );
 // Coordinate classification runs twice (admission and dispatch recheck).
@@ -656,7 +645,6 @@ budget!(
         ("Input.mouseReleased", CDP_STEP_MS, 1),
         ("settle", NAVIGATION_SETTLE_MS, 1),
         ("dialogs", DIALOG_DISMISS_PHASE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -669,7 +657,6 @@ budget!(
         ("prepare_frame", FRAME_DISCOVERY_PHASE_MS, 1),
         ("scroll", CDP_STEP_MS, 3),
         ("draw", 2_000, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 pub const BROWSER_ACTIONS: [ActionBudget; 13] = [
@@ -727,7 +714,7 @@ pub const USER_REPLY_MS: u64 = crate::user_browser_bridge::REPLY_DEADLINE.as_mil
 pub const USER_CONSENT_MS: u64 = crate::user_browser::CONSENT_DEADLINE.as_millis() as u64;
 
 macro_rules! user_budget {
-    ($id:ident, $action:literal, $plans:expr, $journals:expr, $poll:expr) => {
+    ($id:ident, $action:literal, $plans:expr, $poll:expr) => {
         budget!(
             $id,
             $action,
@@ -736,37 +723,37 @@ macro_rules! user_budget {
                 ("plan_acknowledgements", USER_PLAN_ALLOWANCE_MS, $plans),
                 ("reply_transfer", USER_REPLY_MS, 1),
                 ("commit_poll", USER_NAVIGATION_READ_MS, $poll),
-                ("journal", STORE_MS, $journals),
+                // What the call itself has to keep: a claimed tab, or the
+                // person's answer on a card.
+                ("store", STORE_MS, 1),
             ]
         );
     };
 }
-user_budget!(USER_OPEN_TAB, "open_tab", 1, 2, 0);
-user_budget!(USER_CLAIM_TAB, "claim_tab", 1, 2, 0);
-user_budget!(USER_STATUS, "status", 1, 1, 0);
-user_budget!(USER_CLOSE, "close", 1, 1, 0);
-user_budget!(USER_PRESENT, "present", 1, 2, 0);
-budget!(USER_RESUME, "resume", [("journal", STORE_MS, 1)]);
-user_budget!(USER_SNAPSHOT, "snapshot", USER_SNAPSHOT_PLANS, 3, 0);
-user_budget!(USER_SCREENSHOT, "screenshot", USER_SCREENSHOT_PLANS, 2, 0);
-user_budget!(USER_NAVIGATE, "navigate", USER_NAVIGATE_PLANS, 3, 1);
-user_budget!(USER_SCROLL, "scroll", USER_SCROLL_PLANS, 3, 0);
-user_budget!(USER_CLICK, "click", USER_CLICK_PLANS, 7, 0);
-user_budget!(
-    USER_CLICK_POINT,
-    "click_point",
-    USER_CLICK_POINT_PLANS,
-    8,
-    0
-);
-user_budget!(USER_TYPE, "type", USER_TYPE_PLANS, 10, 0);
+user_budget!(USER_OPEN_TAB, "open_tab", 1, 0);
+user_budget!(USER_CLAIM_TAB, "claim_tab", 1, 0);
+user_budget!(USER_STATUS, "status", 1, 0);
+user_budget!(USER_CLOSE, "close", 1, 0);
+user_budget!(USER_PRESENT, "present", 1, 0);
+budget!(USER_RESUME, "resume", [("metadata", GRANT_LOOKUP_MS, 1)]);
+user_budget!(USER_SNAPSHOT, "snapshot", USER_SNAPSHOT_PLANS, 0);
+user_budget!(USER_SCREENSHOT, "screenshot", USER_SCREENSHOT_PLANS, 0);
+user_budget!(USER_NAVIGATE, "navigate", USER_NAVIGATE_PLANS, 1);
+user_budget!(USER_SCROLL, "scroll", USER_SCROLL_PLANS, 0);
+user_budget!(USER_CLICK, "click", USER_CLICK_PLANS, 0);
+user_budget!(USER_CLICK_POINT, "click_point", USER_CLICK_POINT_PLANS, 0);
+user_budget!(USER_TYPE, "type", USER_TYPE_PLANS, 0);
 budget!(USER_OPEN_GRANT, "open_grant", [("store", STORE_MS, 2)]);
 budget!(
     USER_REVOKE_ACCESS,
     "revoke_access",
     [("store", STORE_MS, 2)]
 );
-budget!(USER_UNSUPPORTED, "unsupported", [("journal", STORE_MS, 1)]);
+budget!(
+    USER_UNSUPPORTED,
+    "unsupported",
+    [("metadata", GRANT_LOOKUP_MS, 1)]
+);
 pub const USER_BROWSER_ACTIONS: [ActionBudget; 16] = [
     USER_OPEN_TAB,
     USER_CLAIM_TAB,
@@ -832,7 +819,7 @@ pub const fn user_consent_count(action: &str) -> u64 {
 budget!(
     MANAGEMENT_WOULD_ASK,
     management::WOULD_ASK,
-    [("grants", GRANT_LOOKUP_MS, 1), ("journal", STORE_MS, 1),]
+    [("grants", GRANT_LOOKUP_MS, 1)]
 );
 budget!(
     MANAGEMENT_OPEN_TARGET,
@@ -841,7 +828,6 @@ budget!(
         ("resolution", RESOLUTION_LIMIT_MS, 1),
         ("preflight", PREFLIGHT_MS, 1),
         ("revalidate", CODE_IDENTITY_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -851,7 +837,6 @@ budget!(
         ("preflight", PREFLIGHT_MS, 1),
         ("shared_computers", SHARED_COMPUTERS_MS, 1),
         ("store", STORE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -861,7 +846,6 @@ budget!(
         ("preflight", PREFLIGHT_MS, 1),
         ("browser", HANDOFF_PRESENT_MS, 1),
         ("sign_in_record", STORE_MS, 1),
-        ("journal", STORE_MS, 1),
         // A scope can end just before the keyed hold is saved. The store
         // then saves both the pending hold and its ending.
         ("held_call", STORE_MS, 2),
@@ -876,7 +860,6 @@ budget!(
         ("browser", HANDOFF_CLOSE_MS, 1),
         ("sign_in_record", STORE_MS, 1),
         ("held_call", STORE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -891,7 +874,7 @@ budget!(
         ("transfer", IMPORT_TRANSFER_MS, 1),
         ("relaunch", BROWSER_LAUNCH_MS, 1),
         ("restore_navigation", BROWSER_NAVIGATE_ONLY.work_ms, 1),
-        ("journal", STORE_MS, 1),
+        ("sign_in_record", STORE_MS, 1),
     ]
 );
 budget!(
@@ -909,7 +892,7 @@ budget!(
         ("cookie_header", CDP_STEP_MS, 1),
         ("cleanup", TEARDOWN_MS, 1),
         ("deposit", VAULT_DEPOSIT_MS, 1),
-        ("journal", STORE_MS, 1),
+        ("held_call", STORE_MS, 1),
     ]
 );
 budget!(
@@ -918,7 +901,7 @@ budget!(
     [
         ("preflight", PREFLIGHT_MS, 1),
         ("preview", STORE_MS, 1),
-        ("journal", STORE_MS, 1),
+        ("commit", STORE_MS, 1),
     ]
 );
 budget!(
@@ -927,17 +910,13 @@ budget!(
     [
         ("preflight", PREFLIGHT_MS, 1),
         ("preview", STORE_MS, 1),
-        ("journal", STORE_MS, 1),
+        ("launch_record", STORE_MS, 1),
     ]
 );
 budget!(
     MANAGEMENT_REVOKE_ACCESS,
     management::REVOKE_ACCESS,
-    [
-        ("store", STORE_MS, 1),
-        ("shared_store", SHARED_STORE_MS, 1),
-        ("journal", STORE_MS, 1),
-    ]
+    [("store", STORE_MS, 1), ("shared_store", SHARED_STORE_MS, 1),]
 );
 budget!(
     MANAGEMENT_PERMISSIONS_LIST,
@@ -1166,11 +1145,12 @@ const fn reply_max_ms(queue_ms: u64, park_ms: u64, work_ms: u64) -> u64 {
 
 // Both tool sums are admission + queue + park + work + release + settle + egress.
 // Admission counts the shared worker-wait and begin-write deadline only once.
-// computer_use: 6,000 + 276,300 + 120,000 + 143,300 + 6,000 + 6,000
-// + 130,001 = 687,601 ms. open_app's 120,000-ms launch ceiling dominates
-// work and queue; its 143,300 ms of work includes waiting up to 1,000 ms for
-// the fronting lock and 300 ms for the app to come to the front. Egress reserves 130,001 ms to write the current writer batch
-// plus the queued channel buffer at EGRESS_MIN_BYTES_PER_S, and flush twice.
+// computer_use: 6,000 + 264,300 + 120,000 + 131,300 + 6,000 + 6,000
+// + 130,001 = 663,601 ms. open_app's 120,000-ms launch ceiling dominates
+// work and queue; its 131,300 ms of work includes waiting up to 1,000 ms for
+// the fronting lock and 300 ms for the app to come to the front.
+// Egress covers the current writer batch, the queued channel buffer at
+// EGRESS_MIN_BYTES_PER_S, and two flushes.
 pub const COMPUTER_REPLY_MAX_MS: u64 = reply_max_ms(
     COMPUTER_QUEUE_WAIT_LIMIT_MS,
     COMPUTER_MAX_PARK_MS,
@@ -1313,7 +1293,7 @@ mod tests {
                     < 60_000
             );
         }
-        assert_eq!(COMPUTER_REPLY_MAX_MS, 687_601);
+        assert_eq!(COMPUTER_REPLY_MAX_MS, 663_601);
     }
 
     #[test]
@@ -1482,12 +1462,9 @@ mod tests {
     fn browser_phase_accounting_includes_helpers_and_read_page() {
         let expected = [
             (BROWSER_LAUNCH, PREFLIGHT_MS + BROWSER_LAUNCH_MS + STORE_MS),
-            (BROWSER_OPEN_TAB, PREFLIGHT_MS + 60_000 + STORE_MS),
-            (BROWSER_CLAIM_TAB, PREFLIGHT_MS + 60_000 + STORE_MS),
-            (
-                BROWSER_RELEASE_TAB,
-                PREFLIGHT_MS + 2 * 60_000 + 2 * STORE_MS,
-            ),
+            (BROWSER_OPEN_TAB, PREFLIGHT_MS + 60_000),
+            (BROWSER_CLAIM_TAB, PREFLIGHT_MS + 60_000),
+            (BROWSER_RELEASE_TAB, PREFLIGHT_MS + 2 * 60_000 + STORE_MS),
             (BROWSER_STATUS, GRANT_LOOKUP_MS),
             (
                 BROWSER_SCROLL,
@@ -1496,18 +1473,16 @@ mod tests {
                     + COMMITTED_DOCUMENT_MS
                     + FRAME_DISCOVERY_PHASE_MS
                     + 3 * CDP_STEP_MS
-                    + 2_000
-                    + STORE_MS,
+                    + 2_000,
             ),
-            (BROWSER_CLOSE, PREFLIGHT_MS + TEARDOWN_MS + STORE_MS),
+            (BROWSER_CLOSE, PREFLIGHT_MS + TEARDOWN_MS),
             (
                 BROWSER_NAVIGATE_ONLY,
                 PREFLIGHT_MS
                     + ATTACHMENT_MS
                     + 3 * CDP_STEP_MS
                     + NAVIGATION_SETTLE_MS
-                    + DIALOG_DISMISS_PHASE_MS
-                    + STORE_MS,
+                    + DIALOG_DISMISS_PHASE_MS,
             ),
             (
                 BROWSER_NAVIGATE,
@@ -1521,12 +1496,11 @@ mod tests {
                     + FRAME_DISCOVERY_PHASE_MS
                     + 8 * CDP_STEP_MS
                     + AX_CHILDREN_PHASE_MS
-                    + FRAME_SNAPSHOT_PHASE_MS
-                    + STORE_MS,
+                    + FRAME_SNAPSHOT_PHASE_MS,
             ),
             (
                 BROWSER_SCREENSHOT,
-                PREFLIGHT_MS + ATTACHMENT_MS + COMMITTED_DOCUMENT_MS + 5 * CDP_STEP_MS + STORE_MS,
+                PREFLIGHT_MS + ATTACHMENT_MS + COMMITTED_DOCUMENT_MS + 5 * CDP_STEP_MS,
             ),
             (
                 BROWSER_CLICK,
@@ -1537,16 +1511,11 @@ mod tests {
                     + 12 * CDP_STEP_MS
                     + CLICK_CANDIDATES_PHASE_MS
                     + NAVIGATION_SETTLE_MS
-                    + DIALOG_DISMISS_PHASE_MS
-                    + STORE_MS,
+                    + DIALOG_DISMISS_PHASE_MS,
             ),
             (
                 BROWSER_TYPE,
-                PREFLIGHT_MS
-                    + ATTACHMENT_MS
-                    + 21 * CDP_STEP_MS
-                    + 2 * FRAME_DISCOVERY_PHASE_MS
-                    + 2 * STORE_MS,
+                PREFLIGHT_MS + ATTACHMENT_MS + 21 * CDP_STEP_MS + 2 * FRAME_DISCOVERY_PHASE_MS,
             ),
             (
                 BROWSER_CLICK_POINT,
@@ -1556,8 +1525,7 @@ mod tests {
                     + 13 * CDP_STEP_MS
                     + 2 * FRAME_POINT_PHASE_MS
                     + NAVIGATION_SETTLE_MS
-                    + DIALOG_DISMISS_PHASE_MS
-                    + STORE_MS,
+                    + DIALOG_DISMISS_PHASE_MS,
             ),
         ];
         assert_eq!(expected.len(), BROWSER_ACTIONS.len() + 1);
@@ -1578,22 +1546,22 @@ mod tests {
     #[test]
     fn management_phase_accounting_matches_each_path() {
         let expected = [
-            (MANAGEMENT_WOULD_ASK, GRANT_LOOKUP_MS + STORE_MS),
+            (MANAGEMENT_WOULD_ASK, GRANT_LOOKUP_MS),
             (
                 MANAGEMENT_OPEN_TARGET,
-                RESOLUTION_LIMIT_MS + PREFLIGHT_MS + CODE_IDENTITY_MS + STORE_MS,
+                RESOLUTION_LIMIT_MS + PREFLIGHT_MS + CODE_IDENTITY_MS,
             ),
             (
                 MANAGEMENT_OPEN_GRANT,
-                PREFLIGHT_MS + SHARED_COMPUTERS_MS + 2 * STORE_MS,
+                PREFLIGHT_MS + SHARED_COMPUTERS_MS + STORE_MS,
             ),
             (
                 MANAGEMENT_PRESENT,
-                PREFLIGHT_MS + HANDOFF_PRESENT_MS + 5 * STORE_MS,
+                PREFLIGHT_MS + HANDOFF_PRESENT_MS + 4 * STORE_MS,
             ),
             (
                 MANAGEMENT_RESUME,
-                GRANT_LOOKUP_MS + HANDOFF_CLOSE_MS + 3 * STORE_MS,
+                GRANT_LOOKUP_MS + HANDOFF_CLOSE_MS + 2 * STORE_MS,
             ),
             (
                 MANAGEMENT_IMPORT_LOGIN,
@@ -1624,7 +1592,7 @@ mod tests {
                 MANAGEMENT_CLEAR_LAUNCH_RECOVERY,
                 PREFLIGHT_MS + 2 * STORE_MS,
             ),
-            (MANAGEMENT_REVOKE_ACCESS, 2 * STORE_MS + SHARED_STORE_MS),
+            (MANAGEMENT_REVOKE_ACCESS, STORE_MS + SHARED_STORE_MS),
             (MANAGEMENT_DETECT_BROWSER, 10_000),
             (MANAGEMENT_PERMISSIONS_LIST, STORE_MS + RESOLUTION_LIMIT_MS),
             (MANAGEMENT_PERMISSIONS_REVOKE, SHARED_STORE_MS),
@@ -1733,7 +1701,7 @@ mod tests {
         assert_eq!(BROWSER_MAX_PARK_MS, 3 * USER_CONSENT_MS);
         let key_work = user_browser("press_key").unwrap().work_ms;
         let key_consent = user_consent_count("press_key") * USER_CONSENT_MS;
-        assert_eq!(key_work, 208_000);
+        assert_eq!(key_work, 166_000);
         assert_eq!(key_consent, 3 * USER_CONSENT_MS);
         assert!(key_work + key_consent <= BROWSER_MAX_ACTION_MS);
         for (reply, queue, park, work, envelope) in [
@@ -1764,11 +1732,11 @@ mod tests {
             );
             assert_eq!(envelope, CALL_RECORD_BEGIN_MS + queue + park + work);
         }
-        assert_eq!(COMPUTER_MAX_WORK_MS, 143_300);
-        assert_eq!(COMPUTER_QUEUE_WAIT_LIMIT_MS, 276_300);
-        assert_eq!(COMPUTER_REPLY_MAX_MS, 687_601);
-        assert_eq!(COMPUTER_ENVELOPE_MS, 545_600);
-        assert_eq!(BROWSER_REPLY_MAX_MS, 1_139_001);
+        assert_eq!(COMPUTER_MAX_WORK_MS, 131_300);
+        assert_eq!(COMPUTER_QUEUE_WAIT_LIMIT_MS, 264_300);
+        assert_eq!(COMPUTER_REPLY_MAX_MS, 663_601);
+        assert_eq!(COMPUTER_ENVELOPE_MS, 521_600);
+        assert_eq!(BROWSER_REPLY_MAX_MS, 1_091_001);
     }
 
     #[test]
@@ -1785,7 +1753,7 @@ mod tests {
             IN_FLIGHT_AGE_STALE_MS,
             longest_work + RELEASE_BUDGET_MS + IN_FLIGHT_MARGIN_MS
         );
-        assert_eq!(IN_FLIGHT_AGE_STALE_MS, 303_000);
+        assert_eq!(IN_FLIGHT_AGE_STALE_MS, 297_000);
     }
 
     #[test]
@@ -2015,7 +1983,7 @@ mod tests {
     }
 }
 #[test]
-fn release_tab_funds_the_probe_dispatch_and_two_journal_commits_without_consent() {
+fn release_tab_funds_the_probe_and_dispatch_without_consent() {
     let args = serde_json::json!({"tab":"tab-1"});
     for budget in [
         browser("release_tab").unwrap(),
@@ -2028,7 +1996,7 @@ fn release_tab_funds_the_probe_dispatch_and_two_journal_commits_without_consent(
                 .iter()
                 .map(|phase| (phase.name, phase.count))
                 .collect::<Vec<_>>(),
-            [("preflight", 1), ("bridge_turn", 2), ("journal", 2)]
+            [("preflight", 1), ("bridge_turn", 2), ("store", 1)]
         );
     }
     assert_eq!(user_consent_count("release_tab"), 0);

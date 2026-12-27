@@ -15,7 +15,7 @@ use std::time::Duration;
 use cortexkit_fleet_guard::{Answer, AnswerState, CarrierBook, RecordToSign};
 use serde_json::{json, Value};
 
-use super::{carrier, random, Asked, Problem};
+use super::{carrier, random, Problem};
 use crate::agent_grants::AgentGrants;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -34,8 +34,8 @@ struct Todo {
     answers: Vec<Answer>,
     /// The removals of this computer that nobody has signed yet.
     own: Vec<RecordToSign>,
-    /// The group whose removals may be missing here, so that its permissions pause.
-    paused_in: Option<String>,
+    /// Removals of its group may be missing here, so the shared permissions pause.
+    paused: bool,
     /// When time alone changes something: a record that is dated ahead.
     due_at_ms: Option<u64>,
 }
@@ -157,16 +157,14 @@ impl AgentGrants {
         if !(taken.is_empty() && signed.is_empty()) {
             failed |= self.note_taken_over(&taken, &signed).await.is_err();
         }
-        if let Some(group) = todo.paused_in.as_ref() {
-            if self.fleet.may_ask_for_all() {
-                self.fleet.ask_for_all(group).await;
-            }
+        if todo.paused && self.fleet.may_ask_for_all() {
+            self.fleet.ask_for_all().await;
         }
         if unsaved {
             Rest::RetrySave
         } else if failed {
             Rest::Retry
-        } else if todo.paused_in.is_some() {
+        } else if todo.paused {
             Rest::For(PAUSED_RETRY)
         } else {
             todo.due_at_ms.map_or(Rest::UntilWoken, |due| {
@@ -211,10 +209,9 @@ impl AgentGrants {
             if let Ok(looked) = looked {
                 let (own, paused, due_at_ms) = looked.reply;
                 todo.own = own;
-                if paused {
-                    let saved = records.saved.as_ref();
-                    todo.paused_in = saved.and_then(|saved| saved.computer.fleet_id.clone());
-                }
+                let saved = records.saved.as_ref();
+                todo.paused =
+                    paused && saved.is_some_and(|saved| saved.computer.fleet_id.is_some());
                 todo.due_at_ms = due_at_ms;
                 // No permission that is taken in has an end, so only a record that is
                 // dated ahead has a time. The library doesn't say of which kind it is.
@@ -299,28 +296,24 @@ impl super::Fleet {
     /// Ask Connected Devices to deliver every record again. The answer comes as
     /// deliveries and a call of its own, and that call counts only if Connected
     /// Devices has taken this question over.
-    pub(super) async fn ask_for_all(&self, group: &str) {
-        let Some(named) = self.names_resync().await else {
-            // A question without a name could be answered by what a newer Connected Devices
-            // had sent before. The next step asks.
+    ///
+    /// It isn't asked if the name wouldn't come back with the answer: nobody could tell
+    /// such an answer from one that was sent before the question. Then the pause stays, and
+    /// the next step looks again.
+    pub(super) async fn ask_for_all(&self) {
+        if !self.names_resync().await {
+            return;
+        }
+        let asked_at = self.records().group_changes;
+        let Some(name) = self.name_of_question() else {
             return;
         };
-        let asked_at = self.records().group_changes;
-        let (asked, params) = if named {
-            let Some(name) = self.name_of_question() else {
-                return;
-            };
-            let params = json!({"request": name});
-            (Asked::Named(name), params)
-        } else {
-            (Asked::Unnamed(group.to_owned()), json!({}))
-        };
-        if !self.ask(carrier::RESYNC, params).await {
+        if !self.ask(carrier::RESYNC, json!({"request": name})).await {
             return;
         }
         let mut records = self.records();
         if records.group_changes == asked_at {
-            records.asked = Some(asked);
+            records.asked = Some(name);
         }
     }
 
@@ -338,10 +331,12 @@ impl super::Fleet {
         Some(name)
     }
 
-    /// Whether Connected Devices gives the name of a question back, as it says now. `None`
-    /// when nobody answers.
-    pub(super) async fn names_resync(&self) -> Option<bool> {
-        self.carrier.get()?.names_resync().await
+    /// Whether Connected Devices gives the name of a question back, as it says now.
+    async fn names_resync(&self) -> bool {
+        match self.carrier.get() {
+            Some(carrier) => carrier.names_resync().await,
+            None => false,
+        }
     }
 
     async fn ask(&self, method: &'static str, params: Value) -> bool {

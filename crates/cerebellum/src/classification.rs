@@ -310,6 +310,9 @@ pub struct NonTypeClassificationRecord {
     /// An option ref can change its select's value without a key event.
     #[serde(skip)]
     pub(crate) native_option: bool,
+    /// The select of the option in this DOM read, compared again before a choice.
+    #[serde(skip)]
+    pub(crate) native_option_select: Option<u64>,
     /// Native reset buttons have a null input type in the closed record.
     #[serde(skip)]
     pub(crate) native_reset: bool,
@@ -426,6 +429,7 @@ impl PartialEq for NonTypeClassificationRecord {
             && self.credential == other.credential
             && self.financial == other.financial
             && self.native_option == other.native_option
+            && self.native_option_select == other.native_option_select
             && self.native_reset == other.native_reset
             && self.native_multiline == other.native_multiline
     }
@@ -940,6 +944,7 @@ pub fn classify_non_type(
         implicit_submit: None,
         native_select: false,
         native_option: false,
+        native_option_select: None,
         native_reset: matches!(
             activation_target.target_kind,
             TargetKind::Button | TargetKind::Input

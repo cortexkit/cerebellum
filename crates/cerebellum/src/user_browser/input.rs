@@ -719,7 +719,7 @@ async fn input_inner(
         };
         revision::require_revision(context, required).await?
     } else if native_option {
-        0
+        revision::require_revision(context, revision::NAVIGATION_GUARD_MIN_REVISION).await?
     } else if let Some(found) = verified_extension {
         found
     } else {
@@ -787,13 +787,15 @@ async fn input_inner(
             }
         });
     }
+    let approved_select = classification.native_option_select;
     let build_steps = |identity: &BackendNodeIdentity, position: Option<(f64, f64)>| {
         let mut steps = Vec::new();
         if native_option {
-            steps.push(command(
-                NATIVE_SELECT_METHOD,
-                json!({"backendNodeId":identity.backend_node_id}),
-            ));
+            let mut params = json!({"backendNodeId":identity.backend_node_id});
+            if extension >= revision::BOUND_NATIVE_SELECT_MIN_REVISION {
+                params["selectBackendNodeId"] = json!(approved_select);
+            }
+            steps.push(command(NATIVE_SELECT_METHOD, params));
         } else if keyboard {
             steps.push(command(
                 "DOM.focus",
@@ -1113,7 +1115,7 @@ async fn input_inner(
                                 "browser":"user",
                                 "outcome":"outcome_unknown",
                                 "input_dispatched":true,
-                                "remedy":"The option was chosen, but it couldn't be confirmed. Don't repeat it. Take a snapshot to see what is selected."
+                                "remedy":"The choice was sent, but it couldn't be confirmed. Don't repeat it. Take a snapshot to see what is selected."
                             }));
                         }
                         None => return Err(prior_input(refusal("runtime_exception"), true)),

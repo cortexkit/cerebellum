@@ -93,7 +93,7 @@ pub(crate) use approvals::RunningApprovals;
 pub(crate) use carrier::ConnectedDevices;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) use email_card::{EnclosedMail, MailChoice};
-pub(crate) use health::{sentence_of, NOT_SAVED};
+pub(crate) use health::sentence_of;
 pub(crate) use offer::Enclosed;
 #[cfg(not(test))]
 pub(crate) use outbox::start;
@@ -162,10 +162,14 @@ struct Records {
     /// Whether the library has looked at the records in this start. Until then
     /// none of them counts.
     opened: bool,
+    #[cfg(test)]
+    stop_after_save: bool,
     /// What the mark file says.
     mark: Option<Mark>,
     /// Whether the mark or the email rules said at the start that something was shared.
     something_was_shared: bool,
+    /// The service's restore notice. The backed-up records may lack later removals or refusals.
+    restore_note: Option<std::path::PathBuf>,
     /// Answers that Connected Devices hasn't taken over, by record.
     answers: BTreeMap<String, Answer>,
     /// Which keys count and which group this computer is in, as Connected Devices last
@@ -211,29 +215,29 @@ struct Records {
     /// delivery after that came. Asking begins the delivery anew, so a slow one would
     /// never reach its end if the time counted from the question.
     asked_for_all: Option<tokio::time::Instant>,
-    /// The last question for everything that Connected Devices took over, in this start and
-    /// since this computer came into the group.
-    asked: Option<Asked>,
+    /// The name of the last question for everything that Connected Devices took over, in
+    /// this start and since this computer came into the group. It comes back with the answer.
+    asked: Option<String>,
     /// How often this computer left a group or came into one in this start.
     group_changes: u64,
     /// It did, and no step was saved since then.
     group_changed: bool,
 }
 
-/// How Connected Devices was asked to deliver everything again.
-enum Asked {
-    /// With this name, which comes back with the answer.
-    Named(String),
-    /// Without a name, for this group, because Connected Devices didn't say that it knows
-    /// names. An answer to it can't be told from an earlier one.
-    Unnamed(String),
-}
-
 impl Records {
     /// Whether there are records, or were some, that the library hasn't looked at
     /// yet in this start.
     fn unopened(&self) -> bool {
-        !self.opened && !self.nothing_shared && (self.saved.is_some() || self.something_was_shared)
+        !self.opened
+            && !self.nothing_shared
+            && (self.saved.is_some() || self.something_was_shared || self.restore_note.is_some())
+    }
+
+    fn acknowledge_restore(&mut self) {
+        if let Some(note) = self.restore_note.take() {
+            // If deletion fails, the next start treats the notice as new and pauses again.
+            let _ = std::fs::remove_file(note);
+        }
     }
 }
 
@@ -347,15 +351,21 @@ impl Fleet {
     ) -> Self {
         let place = Place::new(module, exclusion, machine);
         let mark = place.load_mark();
+        let note = module.join("restored.json");
+        let restore_note = note.try_exists().unwrap_or(true).then_some(note);
         let mut records = Records {
             something_was_shared: mark.is_some(),
-            mark,
+            mark: if restore_note.is_some() { None } else { mark },
+            restore_note,
             ..Records::default()
         };
         match place.load() {
             Ok(saved) => {
                 let group = saved.as_ref().map(|saved| saved.computer.fleet_id.clone());
-                records.group_known = group.is_some();
+                // A backup that predates joining a group doesn't prove there is no group now.
+                records.group_known = group.is_some()
+                    && (records.restore_note.is_none()
+                        || group.as_ref().is_some_and(Option::is_some));
                 records.book = Arc::new(CarrierBook::new(group.flatten()));
                 records.saved = saved;
             }
@@ -665,6 +675,15 @@ impl AgentGrants {
         self.fleet.show_health(&records);
         if let Some(unusable) = records.unusable {
             mail.hold_back(Problem::Unusable(unusable).no_email_leaves());
+        } else if records.restore_note.is_some() {
+            // Ask about each send even when the group isn't known or the pause can't be saved.
+            mail.pause_allows();
+            records.paused = true;
+            if records.computer().is_some() {
+                let stepped = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
+                records.look_again |= stepped.is_err();
+            }
+            self.fleet.show_health(&records);
         } else if records.saved.is_some() {
             mail.hold_back(Problem::NotSaved.no_email_leaves());
             // Works without asking anybody: what was proven once stays proven. If
@@ -713,6 +732,8 @@ impl AgentGrants {
             // So nothing is written either. The start may have held the emails back until
             // this was known.
             records.look_again = false;
+            records.paused = false;
+            records.acknowledge_restore();
             mail.publish(Shared::default());
             self.fleet.show_health(records);
             return Err(Refusal::NoCurrentFleet.into());
@@ -823,9 +844,15 @@ impl AgentGrants {
         // nothing that was removed comes back.
         let mut removed = std::mem::take(&mut work.removed_rows);
         removed.extend(work.removed_uncounted(&before.state));
-        let websites = removed.iter().filter_map(|key| rules::website_of_key(key));
-        self.note_removed(websites.map(removal::in_own_browser).collect())
-            .map_err(|_| Problem::NotSaved)?;
+        let websites = published.as_ref().map(|(rows, _)| rows.as_slice());
+        let mut notes = self.shared_taken_away(websites, &ended);
+        notes.extend(
+            removed
+                .iter()
+                .filter_map(|key| rules::website_of_key(key))
+                .map(removal::in_own_browser),
+        );
+        self.note_removed(notes).map_err(|_| Problem::NotSaved)?;
         let not_applied = work.in_effect.as_ref().map(|in_effect| {
             let unread = !in_effect.unread_denies.is_empty();
             (unread, mail::some_deny_has_no_effect(in_effect))
@@ -859,6 +886,11 @@ impl AgentGrants {
             next.forget_old_requests(self.now_ms());
             if let Some(place) = &records.place {
                 place.save(&next).map_err(|_| Problem::NotSaved)?;
+                #[cfg(test)]
+                if records.stop_after_save {
+                    panic!("stopped after saving fleet records");
+                }
+                records.acknowledge_restore();
             }
             records.saved = Some(next);
         }

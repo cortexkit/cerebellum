@@ -15,7 +15,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     email_rules,
-    fleet_permissions::{sentence_of, EverywhereRequest, Problem, RemovalRecord, NOT_SAVED},
+    fleet_permissions::{sentence_of, EverywhereRequest, Problem, RemovalRecord},
     health_sentences::Sentence,
     mail_handoffs::{Drain, Settlement},
     permissions, Planes,
@@ -51,8 +51,8 @@ tokio::task_local! {
     pub(crate) static BROWSER_GRANT_GATED: std::cell::Cell<bool>;
 }
 
-/// Only permissions.list grants given by a person's answer to a consent card
-/// wait for the durable reader to finish its startup drain.
+/// A consent-card answer that grants a permission waits until the removal queue is empty
+/// and no delivered removal remains unfinished.
 /// Ability access is withdrawn separately from Settings, not via permissions.revoke.
 pub(crate) struct FirstDrain {
     state: watch::Sender<DrainState>,
@@ -237,7 +237,7 @@ impl FirstDrain {
     fn finish_reading(&self, now: u64) -> BusResult<bool> {
         let mut marks = self.marks();
         marks.clear_after_reading(now).map_err(|_| ())?;
-        if marks.blocking() {
+        if marks.blocking() || self.held_by().is_some() {
             return Ok(false);
         }
         self.finish();
@@ -249,6 +249,9 @@ impl FirstDrain {
     }
 
     fn unfinished(&self, revoke_id: &str, why: Why) {
+        // A delivered removal still needs to take effect. A reader disconnect on its own
+        // doesn't tell us about any removal and doesn't close admission again.
+        self.begin();
         *self.held_by() = Some(Unfinished {
             revoke_id: revoke_id.to_owned(),
             why,
@@ -262,8 +265,7 @@ impl FirstDrain {
     }
 
     /// What health says, to operators and to the person, while no permission from a card is
-    /// used, because a removal that has to come first isn't finished. After that, only that
-    /// a removal of a shared permission couldn't be saved.
+    /// used, because a removal that has to come first isn't finished.
     pub(crate) fn health_message(&self) -> Option<(String, Sentence)> {
         let fallback = self
             .blocked_for_long()
@@ -275,10 +277,6 @@ impl FirstDrain {
         let Some(unfinished) = held_by.as_ref() else {
             return fallback;
         };
-        if !self.draining() {
-            return matches!(unfinished.why, Why::Shared(Problem::NotSaved))
-                .then(|| (NOT_SAVED.to_owned(), Sentence::ChangeNotSaved));
-        }
         Some(match &unfinished.why {
             Why::EmailOutstanding => ("What you allowed on cards doesn't count yet, because Apple Mail is still being handed an email under a permission that you have removed since. This ends by itself once Mail has answered. If it lasts longer than a few minutes, quit Mail and open it again.".to_owned(), Sentence::EmailStillHandedOver),
             Why::Shared(why) => (format!(

@@ -231,8 +231,6 @@ pub(super) struct Devices {
     pub(super) resync: Mutex<Value>,
     /// Whether it says that it gives the name of that question back with the answer.
     pub(super) names_resync: AtomicBool,
-    /// Whether nobody answers when it's asked whether it gives names back.
-    pub(super) names_unknown: AtomicBool,
     /// Whether it takes a second to answer.
     pub(super) slow: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
@@ -247,8 +245,7 @@ impl Devices {
             book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
             resync: Mutex::new(json!({})),
-            names_resync: AtomicBool::new(false),
-            names_unknown: AtomicBool::new(false),
+            names_resync: AtomicBool::new(true),
             slow: AtomicBool::new(false),
             calls: Mutex::default(),
             computers: Mutex::new(Some(json!({
@@ -256,6 +253,14 @@ impl Devices {
                 "computers": [{"machine_id": ELSEWHERE, "fingerprint": "f2", "name": "Laptop"}],
             }))),
         }
+    }
+
+    /// The name of the last question for everything, also if nobody took it over.
+    pub(super) fn last_question(&self) -> Option<String> {
+        let last = self.calls_of(carrier::RESYNC).pop()?;
+        let name = last["request"].as_str().expect("a question has a name");
+        assert_eq!(last, json!({"request": name}));
+        Some(name.to_owned())
     }
 
     pub(super) fn calls_of(&self, method: &str) -> Vec<Value> {
@@ -321,11 +326,8 @@ impl Carrier for Line {
         })
     }
 
-    fn names_resync(&self) -> Later<'_, Option<bool>> {
-        Box::pin(async {
-            let answers = !self.0.names_unknown.load(Ordering::SeqCst);
-            answers.then(|| self.0.names_resync.load(Ordering::SeqCst))
-        })
+    fn names_resync(&self) -> Later<'_, bool> {
+        Box::pin(async { self.0.names_resync.load(Ordering::SeqCst) })
     }
 
     fn watch_key_book(&self) -> Later<'_, Result<Box<dyn KeyBookWatch>, NoAnswer>> {
@@ -455,7 +457,7 @@ impl Desk {
             &devices,
             &ended,
             &time_machine,
-            || {},
+            |_| {},
         );
         let setting = Arc::new(Setting::default());
         let approvals = Arc::new(Settings(Arc::clone(&setting)));
@@ -525,7 +527,7 @@ impl Desk {
             &self.devices,
             &self.ended,
             &self.time_machine,
-            || after = between(&self.file()),
+            |_| after = between(&self.file()),
         );
         let approvals = Arc::new(Settings(Arc::clone(&self.setting)));
         self.grants.fleet.set_approvals(approvals);
@@ -558,14 +560,20 @@ impl Desk {
             .await
     }
 
-    /// Connected Devices has delivered everything, and this start has asked for it.
+    /// Connected Devices is asked for everything and has delivered it.
     pub(super) async fn caught_up(&self) {
         self.hear().await;
-        let asked = self.grants.fleet.records().asked.is_some();
-        if !asked {
-            self.grants.fleet.ask_for_all(FLEET).await;
-        }
-        let caught_up = self.grants.shared_caught_up(1, Some(FLEET), None);
+        self.grants.fleet.ask_for_all().await;
+        self.answered(FLEET).await;
+    }
+
+    /// Connected Devices says that everything was delivered, with the name of the last
+    /// question.
+    pub(super) async fn answered(&self, group: &str) {
+        let name = self.devices.last_question();
+        let caught_up = self
+            .grants
+            .shared_caught_up(1, Some(group), name.as_deref());
         caught_up.await.unwrap();
     }
 
@@ -613,7 +621,7 @@ fn start(
     devices: &Arc<Devices>,
     ended: &EndedAgents,
     time_machine: &Arc<TimeMachine>,
-    between: impl FnOnce(),
+    between: impl FnOnce(&Fleet),
 ) -> (Arc<AgentGrants>, Arc<EmailRules>) {
     let rules = EmailRules::isolated_disk(module.join("journal").join(crate::email_rules::FILE))
         .with_ended_agents(ended.clone());
@@ -622,7 +630,7 @@ fn start(
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
     let exclusion = Box::new(Tool(time_machine.clone()));
     let fleet = Fleet::open(module, Some(exclusion), Some(machine.to_owned()));
-    between();
+    between(&fleet);
     let grants = AgentGrants::open_filesystem(storage, Some(machine.to_owned()))
         .with_clock(clock.clone())
         .with_lease_clock(uptime.clone())

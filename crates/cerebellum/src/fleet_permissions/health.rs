@@ -8,7 +8,7 @@ use super::{Fleet, Problem, Records, Unusable};
 use crate::health_sentences::Sentence;
 
 /// What the person removed or refused, and what couldn't be saved.
-pub(crate) const NOT_SAVED: &str = "A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full.";
+const NOT_SAVED: &str = "A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full.";
 
 /// Connected Devices may restart or be updated. That's no reason to say anything.
 const SILENT_FOR: Duration = Duration::from_secs(5 * 60);
@@ -56,7 +56,9 @@ impl Trouble {
     }
 
     fn holds(self, records: &Records) -> bool {
-        let unopened = records.unusable.is_none() && records.unopened();
+        // A restore pause still lets the person approve each email on its card.
+        let unopened =
+            records.unusable.is_none() && records.restore_note.is_none() && records.unopened();
         match self {
             Self::Damaged => records.unusable == Some(Unusable::Damaged),
             Self::Newer => records.unusable == Some(Unusable::Newer),
@@ -69,7 +71,9 @@ impl Trouble {
             Self::DenyUnread => records.deny_unread,
             Self::KeyBookGone => {
                 let since = records.no_book_since;
-                since.is_some_and(|since| since.elapsed() >= SILENT_FOR) && something_kept(records)
+                let restore_waits = records.restore_note.is_some() && records.computer().is_none();
+                since.is_some_and(|since| since.elapsed() >= SILENT_FOR)
+                    && (restore_waits || something_kept(records))
             }
             Self::SignerUnread => records.signer_unread,
             Self::DenyOfAnotherGroup => records.deny_of_another_group,

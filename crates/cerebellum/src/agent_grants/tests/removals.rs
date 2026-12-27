@@ -371,8 +371,14 @@ fn a_removed_shared_permission_holds_back_older_answers_and_a_replaced_one_doesn
         let older = computer.next();
         computer.pass(MINUTE);
         store.publish_shared(Some(vec![shared("first", domain("example.com"))]), &[]);
-        let next = replaced.then(|| shared("second", GrantSubject::AllSites));
-        store.publish_shared(Some(next.into_iter().collect()), &[]);
+        let next: Vec<_> = replaced
+            .then(|| shared("second", GrantSubject::AllSites))
+            .into_iter()
+            .collect();
+        store
+            .note_removed(store.shared_taken_away(Some(&next), &[]))
+            .unwrap();
+        store.publish_shared(Some(next), &[]);
         let row = grant(OWN, &GrantSubject::AllSites, "older");
         let counted = answer(&store, row, older, Raised::AfterRemovals(0));
         assert_eq!(counted, replaced);

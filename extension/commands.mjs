@@ -22,7 +22,7 @@ export const HAS_FOCUS_METHOD = "Extension.hasFocus";
 export const TYPE_CLEAR_STATE_METHOD = "Extension.typeClearState";
 export const PREPARE_TYPE_CLEAR_METHOD = "Extension.prepareTypeClear";
 
-export function classifyCommand(command) {
+export function classifyCommand(command, boundNativeSelect = true) {
   if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command");
   if (command.method === "Extension.wait") {
     if (Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.ms) || command.params.ms < 0 || command.params.ms > 2000) throw new Refusal("invalid_command");
@@ -42,7 +42,11 @@ export function classifyCommand(command) {
   }
   if ([NATIVE_SELECT_METHOD, HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD].includes(command.method)) {
     const read = command.method === HAS_FOCUS_METHOD || command.method === TYPE_CLEAR_STATE_METHOD;
-    if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.backendNodeId) || command.params.backendNodeId <= 0) {
+    const needsSelect = boundNativeSelect && command.method === NATIVE_SELECT_METHOD;
+    const { backendNodeId, selectBackendNodeId } = command.params;
+    const nodeId = id => Number.isSafeInteger(id) && id > 0;
+    if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== (needsSelect ? 2 : 1)
+        || !nodeId(backendNodeId) || (needsSelect && (!nodeId(selectBackendNodeId) || backendNodeId === selectBackendNodeId))) {
       throw new Refusal("invalid_command");
     }
     return read ? "read" : "input";

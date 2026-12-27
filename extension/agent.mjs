@@ -3,7 +3,7 @@ import { ServiceContract } from "./contract.mjs";
 import { MARK_ACK_MS, observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, DETACH_MS, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
-import { CHOOSE_OPTION } from "./runtime-functions.mjs";
+import { CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
@@ -28,6 +28,10 @@ const HISTORY_LOAD_MS = 250;
 const LEAVE_MS = 5000;
 const COUNTERS_MS = 1000;
 const DETACH_RETRY_MS = 50;
+// How long Chrome gets to end a session itself that it doesn't let us end, and
+// how often we ask again after that (see letGoOfTab).
+const SELF_END_MS = 500;
+const LINGER_MS = [1000, 30000];
 const BLANK = "about:blank";
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -81,7 +85,7 @@ function isFocusTraversalPair(down, up) {
     && isTab(down.params) && isTab(up.params);
 }
 
-export function validatePlan(plan) {
+export function validatePlan(plan, boundNativeSelect = true) {
   if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold", "leave_extension_frame"]) || plan.version !== 2) throw new Refusal("invalid_plan");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
@@ -101,7 +105,7 @@ export function validatePlan(plan) {
       // Chrome can expose an empty loader before a document commits. Preserve
       // top-level reads; frame resolution still rejects such a scope for input.
       if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan");
-      classifyCommand(command);
+      classifyCommand(command, boundNativeSelect);
       const { method, params } = command;
       if (method === PREPARE_TYPE_CLEAR_METHOD && !plan.navigation_guard) throw new Refusal("invalid_command");
       const keyEvent = method === "Input.dispatchKeyEvent";
@@ -166,6 +170,8 @@ export class Agent {
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
     this.focusHolds = new Map();
+    // Tabs where a session of ours is over for us, but not yet for Chrome.
+    this.lingering = new Map();
   }
 
   connect(epoch, contract = new ServiceContract()) {
@@ -562,9 +568,10 @@ export class Agent {
   }
 
   async prepare(route, command, epoch) {
-    const plan = validatePlan(command);
+    const boundNativeSelect = this.contract.has(43);
+    const plan = validatePlan(command, boundNativeSelect);
     for (const item of plan.commands ?? []) await verifyRuntime(item);
-    const state = { plan, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
+    const state = { plan, boundNativeSelect, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
     this.active.add(state);
     try {
       this.alive(state);
@@ -822,22 +829,50 @@ export class Agent {
   }
 
   // Chrome refuses to end our session while the tab holds a document that we may not
-  // touch, for example another extension's frame. It ends the session itself then, and
-  // its notice can come after the refusal, or even before its answer to our attach. A
-  // failure here would cost every agent the connection, so ask again until the session
-  // is over.
+  // touch, for example another extension's frame. Mostly it ends the session itself then,
+  // and its notice can come after the refusal, or even before its answer to our attach.
+  //
+  // A session that began in the very moment the frame came can stay (seen in Chrome 156
+  // and 159). Chrome then refuses every command of ours for as long as it refuses to end
+  // the session, so nothing of ours can happen in that tab, and other tabs have sessions
+  // of their own. A failure here would cost every agent the connection. So the plan is
+  // over, and the session is ended as soon as Chrome allows it.
   async letGoOfTab(state) {
-    for (let left = DETACH_MS / DETACH_RETRY_MS; ; left--) {
+    for (let left = SELF_END_MS / DETACH_RETRY_MS; ; left--) {
       try { return await this.chrome.debugger.detach({ tabId: state.tabId }); }
       catch (error) {
         const kind = attachFailureKind(error);
         if (!state.attached || kind === "not_attached" || kind === "tab_gone") return;
-        if (left <= 0 || kind !== "extension_page" && kind !== "browser_page") throw error;
+        if (kind !== "extension_page" && kind !== "browser_page") throw error;
         if (state.sessionEnded) return;
+        if (left <= 0) return this.endLater(state.tabId);
       }
       await new Promise(resolve => setTimeout(resolve, DETACH_RETRY_MS));
       if (!state.attached) return;
     }
+  }
+
+  // Until then the tab says what a read says about such a frame. Once the frame is gone,
+  // the next plan's attach takes the session over (see attach), unless this was sooner.
+  endLater(tabId, wait = LINGER_MS[0]) {
+    clearTimeout(this.lingering.get(tabId));
+    this.lingering.set(tabId, setTimeout(async () => {
+      const again = () => this.endLater(tabId, Math.min(wait * 2, LINGER_MS[1]));
+      // A plan on this tab may have taken the session over, and ends it itself.
+      if ([...this.active].some(state => state.tabId === tabId)) return again();
+      try { await this.chrome.debugger.detach({ tabId }); }
+      catch (error) {
+        // Any other refusal doesn't say that the session is over.
+        const kind = attachFailureKind(error);
+        if (kind !== "not_attached" && kind !== "tab_gone") return again();
+      }
+      this.sessionOver(tabId);
+    }, wait));
+  }
+
+  sessionOver(tabId) {
+    clearTimeout(this.lingering.get(tabId));
+    this.lingering.delete(tabId);
   }
 
   async detach(state) {
@@ -1301,13 +1336,13 @@ export class Agent {
     let readObservation = null;
     let preSampleAttempted = false;
     let readFailure;
-    const hasInput = state.plan.commands.some(command => classifyCommand(command) === "input");
+    const hasInput = state.plan.commands.some(command => classifyCommand(command, state.boundNativeSelect) === "input");
     // A focus result can authorize later input, but taking the sample is not input.
     const needsInputBaseline = hasInput || state.plan.commands.some(command => [HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD].includes(command.method));
     const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
     const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
-    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command) === "read");
+    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect) === "read");
     const baseline = this.baselines.get(state.tabId);
     probeReadDiagnostic("plan_baseline", { tabId: state.tabId, hasInput, hasRead, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, commandCount: state.plan.commands.length });
     if (needsInputBaseline && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
@@ -1343,7 +1378,7 @@ export class Agent {
         previousCapture = undefined;
         continue;
       }
-      const kind = classifyCommand(command);
+      const kind = classifyCommand(command, state.boundNativeSelect);
       const checkInput = kind === "input" || focusCheck || clearState;
       const rootRead = kind === "read" && !needsInputBaseline;
       const scope = command.frame_id ? await state.frames.resolve(command, rootRead) : null;
@@ -1370,8 +1405,15 @@ export class Agent {
           if (!Number.isSafeInteger(executionContextId) || executionContextId <= 0) throw new Error("Isolated world unavailable");
           const { object } = await state.frames.send(target, "DOM.resolveNode", { backendNodeId: command.params.backendNodeId, executionContextId });
           if (typeof object?.objectId !== "string" || !object.objectId) throw new Error("Native option unavailable");
+          const params = { objectId: object.objectId, functionDeclaration: LEGACY_CHOOSE_OPTION, returnByValue: true };
+          if (state.boundNativeSelect) {
+            const { object: select } = await state.frames.send(target, "DOM.resolveNode", { backendNodeId: command.params.selectBackendNodeId, executionContextId });
+            if (typeof select?.objectId !== "string" || !select.objectId) throw new Error("Native select unavailable");
+            params.arguments = [{ objectId: select.objectId }];
+            params.functionDeclaration = CHOOSE_OPTION;
+          }
           await state.frames.resolve(command);
-          command = { ...command, method: "Runtime.callFunctionOn", params: { objectId: object.objectId, functionDeclaration: CHOOSE_OPTION, returnByValue: true } };
+          command = { ...command, method: "Runtime.callFunctionOn", params };
         }
         const discharged = releaseDischarged(command);
         const pressed = discharged && state.held?.get(discharged);
