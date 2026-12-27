@@ -2517,6 +2517,10 @@ impl CaptureModule {
                 }
                 continue;
             }
+            // The call may have been stopped during the poll. Nothing is loaded then.
+            if cancelled() {
+                continue;
+            }
             let fetch_url = request.fetch_url.clone();
             let (returned, probed) = on_browser(slot, browser, move |browser| {
                 browser.verify_session(&fetch_url, budget_ms)
