@@ -467,7 +467,14 @@ mod wire {
                         "screen_recording" => "Screen Recording",
                         _ => panic!("unknown permission {permission}"),
                     };
-                    assert_eq!(remedy, format!("Turn on ck-cerebellum in System Settings > Privacy & Security > {label}, then try again. If the permission is still unavailable, restart Browser and Computer Use with `ck module restart cerebellum`."));
+                    let how = if permission == "accessibility"
+                        && cerebellum_macos::macos_version().unwrap() >= (27, 3)
+                    {
+                        format!("In System Settings > Privacy & Security > {label}, press +, choose ck-cerebellum, and then \"Override System Protections\" (\"Choose Apps\" isn't enough). Then try again.")
+                    } else {
+                        format!("Turn on ck-cerebellum in System Settings > Privacy & Security > {label}, then try again.")
+                    };
+                    assert_eq!(remedy, format!("{how} If the permission is still unavailable, restart Browser and Computer Use with `ck module restart cerebellum`."));
                 }
             }
             if action == "type" || action == "keys" {
@@ -817,38 +824,52 @@ mod accessibility_pane {
         assert_eq!(
             crate::computer_capability::permissions::turn_on_in_settings(
                 "Browser and Computer Use",
-                accessibility_pane_name(Some(27))
+                accessibility_pane_name(Some((27, 0)))
             ),
             "Turn on Browser and Computer Use in System Settings > Privacy & Security > Device Control and Data Access, then try again."
         );
     }
 
     #[test]
-    fn macos_26_names_the_accessibility_pane() {
-        assert_eq!(accessibility_pane_name(Some(26)), "Accessibility");
-    }
-
-    #[test]
-    fn macos_27_names_the_renamed_pane() {
+    fn from_macos_27_3_on_the_person_is_told_which_of_the_two_buttons_is_right() {
+        use crate::computer_capability::permissions::{allow_every_app, has_single_app_choice};
         assert_eq!(
-            accessibility_pane_name(Some(27)),
-            "Device Control and Data Access"
+            allow_every_app(
+                "Browser and Computer Use",
+                accessibility_pane_name(Some((27, 3)))
+            ),
+            "In System Settings > Privacy & Security > System & App Protection Override, press +, \
+             choose Browser and Computer Use, and then \"Override System Protections\" (\"Choose \
+             Apps\" isn't enough). Then try again."
         );
+        assert!(!has_single_app_choice(Some((26, 4))));
+        assert!(!has_single_app_choice(Some((27, 2))));
+        assert!(has_single_app_choice(Some((27, 3))));
+        assert!(has_single_app_choice(Some((28, 0))));
+        assert!(!has_single_app_choice(None));
     }
 
     #[test]
-    fn macos_28_keeps_the_renamed_pane() {
-        assert_eq!(
-            accessibility_pane_name(Some(28)),
-            "Device Control and Data Access"
-        );
+    fn the_accessibility_pane_has_the_name_of_the_running_macos() {
+        for (macos, name) in [
+            ((15, 7), "Accessibility"),
+            ((26, 4), "Accessibility"),
+            ((27, 0), "Device Control and Data Access"),
+            ((27, 2), "Device Control and Data Access"),
+            ((27, 3), "System & App Protection Override"),
+            ((27, 10), "System & App Protection Override"),
+            ((28, 0), "System & App Protection Override"),
+        ] {
+            assert_eq!(accessibility_pane_name(Some(macos)), name, "{macos:?}");
+        }
     }
 
     #[test]
-    fn an_unread_version_names_both_panes() {
+    fn an_unread_version_names_every_pane() {
         assert_eq!(
             accessibility_pane_name(None),
-            "Device Control and Data Access (called Accessibility before macOS 27)"
+            "System & App Protection Override (Device Control and Data Access before macOS 27.3, \
+             Accessibility before macOS 27)"
         );
     }
 
@@ -864,24 +885,24 @@ mod accessibility_pane {
     #[test]
     fn the_macos_regrant_remedy_names_the_running_pane() {
         assert_eq!(
-            accessibility_regrant_remedy("macos", Some(26)),
+            accessibility_regrant_remedy("macos", Some((26, 0))),
             "On macOS, this module may not read other applications' accessibility trees; the \
              Accessibility permission must be granted to it again"
         );
         assert_eq!(
-            accessibility_regrant_remedy("macos", Some(27)),
+            accessibility_regrant_remedy("macos", Some((27, 1))),
             "On macOS, this module may not read other applications' accessibility trees; the \
              Device Control and Data Access permission must be granted to it again"
         );
     }
 
     #[test]
-    fn the_macos_regrant_remedy_without_a_version_names_both_panes() {
+    fn the_macos_regrant_remedy_without_a_version_names_every_pane() {
         assert_eq!(
             accessibility_regrant_remedy("macos", None),
             "On macOS, this module may not read other applications' accessibility trees; grant \
-             it access again in Device Control and Data Access (called Accessibility before \
-             macOS 27)"
+             it access again in System & App Protection Override (Device Control and Data \
+             Access before macOS 27.3, Accessibility before macOS 27)"
         );
     }
 
