@@ -4756,9 +4756,8 @@ pub async fn handle_tool_request_for_test_with_existing_planes(
 }
 
 /// The planes the tool-request test helpers drive: `Planes::new`'s short test
-/// browser config, journaling in memory. A durable plane would write the
-/// computer audit and launch journal into the operator's data home, which is
-/// backed up and holds real browser profiles.
+/// browser config, with in-memory stores. A durable plane would write the
+/// launch journal into the operator's data home, where real browser profiles live.
 fn isolated_test_planes(health_state: &Arc<HealthState>) -> Planes {
     let planes = Planes::with_browser_config_journaling(
         Arc::clone(health_state),
@@ -4918,7 +4917,7 @@ mod sigterm_listener_tests;
 mod computer_consent_wire_tests;
 
 /// A relayed `computer_use` call, driven through the production frame loop and
-/// the tool handler, writes the caller behind it on its computer journal row.
+/// the tool handler, names the caller behind it in the activity log.
 #[cfg(all(test, target_os = "macos"))]
 #[path = "lib_tests/relayed_computer_call_tests.rs"]
 mod relayed_computer_call_tests;

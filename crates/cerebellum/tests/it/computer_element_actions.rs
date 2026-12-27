@@ -1305,8 +1305,8 @@ async fn an_id_from_an_ended_process_generation_is_stale() {
 }
 
 /// The application reports the button disabled at press time: nothing is
-/// pressed, the reply says so by name, and the refusal is journaled before
-/// anything is sent. The application is frontmost, so the remedy does not
+/// pressed, the reply names the disabled button, and the log contains one
+/// refusal note. The application is frontmost, so the remedy does not
 /// blame its being in the background.
 #[tokio::test]
 async fn a_disabled_element_is_not_pressed() {
