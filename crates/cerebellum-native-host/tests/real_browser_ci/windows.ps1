@@ -1,4 +1,4 @@
-param([switch] $ReleaseTests, [switch] $StartupDiagnostics, [switch] $FramePrivacy, [switch] $InputOriginProbe, [switch] $ClockStepProbe)
+param([switch] $ReleaseTests, [switch] $StartupDiagnostics, [switch] $FramePrivacy, [switch] $InputOriginProbe, [switch] $ClockStepProbe, [switch] $ClockSlewProbe)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or !$IsWindows) {
     throw 'Run the browser image suite on a disposable GitHub-hosted runner.'
@@ -27,6 +27,14 @@ if ($ClockStepProbe) {
     Set-FixtureChrome
     python -B (Join-Path $PSScriptRoot 'extension-session.py') --clock-step-probe $env:CK_IMAGE_TEST_WINDOWS_CHROME
     if ($LASTEXITCODE -ne 0) { throw "Windows Chrome clock step probe failed (exit $LASTEXITCODE)." }
+    return
+}
+
+if ($ClockSlewProbe) {
+    # Slews the clock on this disposable runner, not on the operator's computer.
+    Set-FixtureChrome
+    python -B (Join-Path $PSScriptRoot 'extension-session.py') --clock-slew-probe $env:CK_IMAGE_TEST_WINDOWS_CHROME
+    if ($LASTEXITCODE -ne 0) { throw "Windows Chrome clock slew probe failed (exit $LASTEXITCODE)." }
     return
 }
 

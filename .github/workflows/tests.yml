@@ -723,6 +723,11 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ClockStepProbe
+      - name: Windows Chrome clock slew probe
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && runner.os == 'Windows' && !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ClockSlewProbe
 
   debian-automatic-browser:
     name: Native Automatic launch (Debian Chromium)
