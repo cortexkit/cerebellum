@@ -419,13 +419,38 @@ fn missing_permission_remedy(_service: PermissionService, _label: &str) -> Strin
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn missing_permission_remedy(_service: PermissionService, label: &str) -> String {
+fn missing_permission_remedy(service: PermissionService, label: &str) -> String {
     let program = std::env::current_exe().unwrap_or_default();
     let name = listed_name(&program);
-    format!(
-        "{} If the permission is still unavailable, \
-         restart Browser and Computer Use with `ck module restart cerebellum`.",
+    let control = matches!(
+        service,
+        PermissionService::Accessibility | PermissionService::PostEvent
+    );
+    let how = if control && has_single_app_choice(running_macos_version()) {
+        allow_every_app(name, label)
+    } else {
         turn_on_in_settings(name, label)
+    };
+    format!(
+        "{how} If the permission is still unavailable, \
+         restart Browser and Computer Use with `ck module restart cerebellum`."
+    )
+}
+
+/// From macOS 27.3 on, the pane for controlling apps has no switches. The person
+/// adds a program with "+" and then chooses between single apps and the whole Mac.
+#[cfg(any(test, not(any(target_os = "windows", target_os = "linux"))))]
+pub(super) fn has_single_app_choice(macos: Option<MacosVersion>) -> bool {
+    macos.is_some_and(|version| version >= (27, 3))
+}
+
+/// `turn_on_in_settings` for that pane. macOS makes "Choose Apps" the blue button,
+/// and a program with single apps can't tell when the person uses the keyboard.
+#[cfg(any(test, not(any(target_os = "windows", target_os = "linux"))))]
+pub(super) fn allow_every_app(name: &str, pane: &str) -> String {
+    format!(
+        "In System Settings > Privacy & Security > {pane}, press +, choose {name}, and then \
+         \"Override System Protections\" (\"Choose Apps\" isn't enough). Then try again."
     )
 }
 

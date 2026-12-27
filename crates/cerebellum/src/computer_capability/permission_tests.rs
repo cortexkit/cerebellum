@@ -447,7 +447,14 @@ mod wire {
                         "screen_recording" => "Screen Recording",
                         _ => panic!("unknown permission {permission}"),
                     };
-                    assert_eq!(remedy, format!("Turn on ck-cerebellum in System Settings > Privacy & Security > {label}, then try again. If the permission is still unavailable, restart Browser and Computer Use with `ck module restart cerebellum`."));
+                    let how = if permission == "accessibility"
+                        && cerebellum_macos::macos_version().unwrap() >= (27, 3)
+                    {
+                        format!("In System Settings > Privacy & Security > {label}, press +, choose ck-cerebellum, and then \"Override System Protections\" (\"Choose Apps\" isn't enough). Then try again.")
+                    } else {
+                        format!("Turn on ck-cerebellum in System Settings > Privacy & Security > {label}, then try again.")
+                    };
+                    assert_eq!(remedy, format!("{how} If the permission is still unavailable, restart Browser and Computer Use with `ck module restart cerebellum`."));
                 }
             }
             if action == "type" || action == "keys" {
@@ -805,6 +812,25 @@ mod accessibility_pane {
             ),
             "Turn on Browser and Computer Use in System Settings > Privacy & Security > Device Control and Data Access, then try again."
         );
+    }
+
+    #[test]
+    fn from_macos_27_3_on_the_person_is_told_which_of_the_two_buttons_is_right() {
+        use crate::computer_capability::permissions::{allow_every_app, has_single_app_choice};
+        assert_eq!(
+            allow_every_app(
+                "Browser and Computer Use",
+                accessibility_pane_name(Some((27, 3)))
+            ),
+            "In System Settings > Privacy & Security > System & App Protection Override, press +, \
+             choose Browser and Computer Use, and then \"Override System Protections\" (\"Choose \
+             Apps\" isn't enough). Then try again."
+        );
+        assert!(!has_single_app_choice(Some((26, 4))));
+        assert!(!has_single_app_choice(Some((27, 2))));
+        assert!(has_single_app_choice(Some((27, 3))));
+        assert!(has_single_app_choice(Some((28, 0))));
+        assert!(!has_single_app_choice(None));
     }
 
     #[test]
