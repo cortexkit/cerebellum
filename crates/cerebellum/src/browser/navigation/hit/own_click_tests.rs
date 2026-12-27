@@ -28,7 +28,7 @@ fn classified_ref_click_accepts_single_control_outline_unless_a_clear_button_app
                 ));
         }
         let quad = json!({"quads":[[10,20,210,20,210,52,10,52]]});
-        let results = [
+        let mut results = vec![
             json!({}),
             document.clone(),
             quad.clone(),
@@ -41,9 +41,12 @@ fn classified_ref_click_accepts_single_control_outline_unless_a_clear_button_app
             json!({}),
             json!({}),
             live,
-            json!({"nodes":[{"role":{"value":"group"}}]}),
-            json!({}),
         ];
+        results.extend(if clear_button {
+            vec![json!({"nodes":[{"role":{"value":"group"}}]}), json!({})]
+        } else {
+            actuation::order_tests::press_replies(true)
+        });
         let mut driver = attached_driver(
             results
                 .into_iter()
@@ -71,4 +74,27 @@ fn classified_ref_click_accepts_single_control_outline_unless_a_clear_button_app
             assert_eq!(events.len(), 2);
         }
     }
+}
+
+#[test]
+fn a_hit_on_a_links_pseudo_element_is_a_hit_on_the_link() {
+    // As Chrome 158 answers: the `::after` stands only inside its element.
+    let after = json!([{"nodeId":9,"backendNodeId":90,"nodeType":1,"nodeName":"::after","localName":"::after","attributes":[],"pseudoType":"after"}]);
+    let mut link = flattened_dom_node(3, Some(2), 42, "a", &["href", "/open"]);
+    link["pseudoElements"] = after.clone();
+    let document = json!({"nodes":[
+        {"nodeId":1,"backendNodeId":10,"nodeType":9,"localName":"#document"},
+        flattened_dom_node(2,Some(1),12,"div",&[]),
+        link,
+        flattened_dom_node(4,Some(2),43,"button",&[]),
+    ]});
+    let nodes = parse_flattened_dom_nodes(document.as_object().unwrap()).unwrap();
+    assert_eq!(nodes.len(), 4);
+    assert_eq!(element_of_pseudo(&nodes, 90), 42);
+    assert_eq!(element_of_pseudo(&nodes, 43), 43);
+
+    let link = json!({"node":{"backendNodeId":42,"pseudoElements":after}});
+    let link = link.as_object().unwrap();
+    assert!(described_node_contains(link, 90).unwrap());
+    assert!(!described_node_contains(link, 43).unwrap());
 }

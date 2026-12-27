@@ -191,11 +191,19 @@ impl CdpPipeIo for FixturePipe {
             "Accessibility.getPartialAXTree" => {
                 json!({"nodes":[ax(99,99,"generic",PRIVATE_NAME,&[])]})
             }
+            "Page.createIsolatedWorld" => json!({"executionContextId":7}),
+            "DOM.resolveNode" => json!({"object":{"objectId":"clicked"}}),
+            "Runtime.callFunctionOn" => match command["params"]["arguments"][0]["value"].as_str() {
+                Some("arm") => json!({"result":{"value":true}}),
+                Some("read") => json!({"result":{"value":"reached"}}),
+                mode => panic!("unexpected renderer call {mode:?}"),
+            },
             "Page.enable"
             | "Network.enable"
             | "DOM.enable"
             | "Accessibility.enable"
             | "DOM.scrollIntoViewIfNeeded"
+            | "Runtime.releaseObjectGroup"
             | "Input.dispatchMouseEvent" => json!({}),
             other => panic!("unexpected fixture command {other}"),
         };

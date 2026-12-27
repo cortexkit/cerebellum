@@ -375,7 +375,7 @@ fn single_control_hit(
         return None;
     }
     let target = *by_backend.get(&expected.activation_backend_node_id)?;
-    let hit_node = *by_backend.get(&hit.backend_node_id)?;
+    let hit_node = *by_backend.get(&element_of_pseudo(nodes, hit.backend_node_id))?;
     if !click_control(target) || hit_node == target {
         return None;
     }

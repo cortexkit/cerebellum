@@ -680,6 +680,41 @@ fn linux_browser_real_press_guard_lets_ordinary_controls_be_pressed() {
         );
     }
     assert!(!sites.main.seen("wrong-look"));
+
+    // The free part of the card, which only the link's `::after` covers.
+    let origin = sites.main.at("127.0.0.1");
+    let position = BrowserClickPosition {
+        x_css: 200.0,
+        y_css: 58.0,
+    };
+    let presses = || {
+        let requests = sites.main.requests();
+        requests
+            .iter()
+            .filter(|seen| *seen == "pressed-Card")
+            .count()
+    };
+    let before = presses();
+    let card = chrome
+        .driver
+        .classify_point(CONTEXT, position, 1, &origin, DEADLINE_MS)
+        .unwrap()
+        .unwrap();
+    let clicked = chrome.driver.click_point_classified(
+        CONTEXT,
+        position,
+        1,
+        &origin,
+        &card,
+        DEADLINE_MS,
+        &mut |_| {},
+    );
+    assert!(clicked.is_ok(), "{clicked:?}");
+    let end = Instant::now() + SETTLE;
+    while presses() == before && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(presses(), before + 1, "{:?}", sites.main.requests());
 }
 
 #[test]

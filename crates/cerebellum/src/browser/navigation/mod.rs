@@ -214,7 +214,19 @@ struct RawDomNode {
     local_name: String,
     attributes: HashMap<String, String>,
     assigned_slot_backend_node_id: Option<u64>,
+    /// Backend ids of its `::before`, `::after` and the like. Chrome names one of
+    /// these as what lies at a point, but lists it only here.
+    pseudo_backend_node_ids: Vec<u64>,
     has_closed_shadow_root: bool,
+}
+
+/// A page can stretch a link over a whole card with its `::after`. A press there
+/// goes to the link, so the element stands for its pseudo-elements.
+fn element_of_pseudo(nodes: &[RawDomNode], backend: u64) -> u64 {
+    nodes
+        .iter()
+        .find(|node| node.pseudo_backend_node_ids.contains(&backend))
+        .map_or(backend, |node| node.backend_node_id)
 }
 
 struct PendingAxNode {
@@ -750,7 +762,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             self.active_frame = Some(frame.clone());
             self.point_frame = Some(frame);
         }
-        self.classify_click_before(
+        self.classify_element_before(
             context_key,
             &identity,
             document_epoch,
@@ -758,7 +770,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline,
             clock,
         )
-        .map(|result| result.map(|record| (record, identity)))
     }
 
     /// Re-hit-test immediately before dispatch so a moved overlay cannot inherit authorization.
@@ -939,6 +950,31 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         clock: &mut C,
     ) -> Result<Result<NonTypeClassificationRecord, ClassificationUnavailable>, NavigationDriveError>
     {
+        self.classify_element_before(
+            context_key,
+            identity,
+            document_epoch,
+            document_url,
+            deadline,
+            clock,
+        )
+        .map(|result| result.map(|(record, _)| record))
+    }
+
+    /// The classification, and the element that it's about: for a hit on a
+    /// `::before` or `::after`, that's the element that has it.
+    fn classify_element_before<C: NavigationClock>(
+        &mut self,
+        context_key: &str,
+        identity: &BackendNodeIdentity,
+        document_epoch: u64,
+        document_url: &str,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<
+        Result<(NonTypeClassificationRecord, BackendNodeIdentity), ClassificationUnavailable>,
+        NavigationDriveError,
+    > {
         let attachment = self.frame_attachment(identity)?;
         if attachment.context_key != context_key {
             return Err(NavigationDriveError::CdpFailure);
@@ -949,7 +985,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         };
         let nodes = self.flattened_dom_nodes_before(&attachment, deadline, clock)?;
         Ok(nodes.and_then(|nodes| {
-            build_non_type_classification(&nodes, identity, document_epoch, &current_origin)
+            let element = BackendNodeIdentity {
+                backend_node_id: element_of_pseudo(&nodes, identity.backend_node_id),
+                ..identity.clone()
+            };
+            build_non_type_classification(&nodes, &element, document_epoch, &current_origin)
+                .map(|record| (record, element))
         }))
     }
 
@@ -3657,6 +3698,13 @@ fn parse_flattened_dom_nodes(
             local_name,
             attributes,
             assigned_slot_backend_node_id,
+            pseudo_backend_node_ids: object
+                .get("pseudoElements")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|pseudo| pseudo["backendNodeId"].as_u64())
+                .collect(),
             has_closed_shadow_root: hit::has_closed_shadow_root(value),
         });
     }
@@ -4065,9 +4113,10 @@ fn described_node_contains(
         if node.get("backendNodeId").and_then(Value::as_u64) == Some(backend_node_id) {
             return Ok(true);
         }
-        // Pierced DOM descriptions place shadow descendants under shadowRoots,
-        // not children. They are part of the target's composed subtree too.
-        for key in ["children", "shadowRoots"] {
+        // Pierced DOM descriptions place shadow descendants under shadowRoots
+        // and `::after` under pseudoElements, not children. They are part of
+        // the target's composed subtree too.
+        for key in ["children", "shadowRoots", "pseudoElements"] {
             if let Some(children) = node.get(key) {
                 let children = children
                     .as_array()

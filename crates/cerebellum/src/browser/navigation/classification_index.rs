@@ -792,6 +792,7 @@ mod tests {
                     HashMap::new()
                 },
                 assigned_slot_backend_node_id: None,
+                pseudo_backend_node_ids: Vec::new(),
                 has_closed_shadow_root: false,
             })
             .collect()

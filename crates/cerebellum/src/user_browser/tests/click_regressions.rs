@@ -587,7 +587,7 @@ async fn click_dropdown_accepts_its_outline_and_trigger_but_not_a_nested_button(
             .expect("a checked hit must reach the press");
         assert_eq!(
             press["params"]["clickTarget"],
-            json!({"backendNodeId":backend,"rowAncestors":[]})
+            json!({"backendNodeId":backend,"approvedBackendNodeId":3,"rowAncestors":[]})
         );
     }
     {

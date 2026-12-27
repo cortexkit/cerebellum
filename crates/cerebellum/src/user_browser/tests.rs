@@ -2863,7 +2863,7 @@ async fn background_clicks_keep_focus_press_and_release_in_one_attachment() {
                 assert_eq!(commands[index]["params"]["type"], "mousePressed");
                 assert_eq!(
                     commands[index]["params"]["clickTarget"],
-                    json!({"backendNodeId":3,"rowAncestors":[]}),
+                    json!({"backendNodeId":3,"approvedBackendNodeId":3,"rowAncestors":[]}),
                     "{plan}"
                 );
                 let mut released = commands[index].clone();
