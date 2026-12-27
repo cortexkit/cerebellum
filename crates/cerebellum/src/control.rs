@@ -1,5 +1,5 @@
 use super::*;
-use crate::health_sentences::Sentence;
+use crate::health_sentences::{Report, Sentence};
 use subc_protocol::{call_mode::CallMode, RouteTarget};
 
 /// Accepted bind facts retained for the lifetime of a route.
@@ -496,12 +496,23 @@ pub(super) fn health_report(
     route_bindings: &RouteBindings,
     planes: Option<&Planes>,
 ) -> ModuleControlResponse {
+    collected_health(health_state, route_bindings, planes).into_response()
+}
+
+/// The health report before it's sent, with everything that is wrong for the person. The
+/// connection adds what only it knows.
+pub(super) fn collected_health(
+    health_state: &HealthState,
+    route_bindings: &RouteBindings,
+    planes: Option<&Planes>,
+) -> Report {
     // The health report reads published gauges without waiting on dispatch.
-    let mut report = with_process_gauges(health_state.report());
+    let mut report = Report::of(health_state);
+    add_process_gauges(&mut report);
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),
         ..
-    } = &mut report
+    } = &mut report.response
     {
         metrics.insert("toolDisplay".into(), route_bindings.display.metrics());
         let (invalid_copy, sweep_failed) = crate::ability_catalog::copy_store::health_counts();
@@ -528,13 +539,13 @@ pub(super) fn health_report(
         if let ModuleControlResponse::HealthCheck {
             metrics: Some(Value::Object(metrics)),
             ..
-        } = &mut report
+        } = &mut report.response
         {
             metrics.insert("mailAddressPauses".into(), json!(worker.pauses()));
         }
     }
     if let Some(planes) = planes {
-        report = planes.call_record_workers.health_report(report);
+        planes.call_record_workers.annotate_health(&mut report);
         if planes.calls.file_unavailable() {
             let message = "the call records cannot be saved";
             degrade_health(&mut report, message, Some(Sentence::CallsNotSaved));
@@ -583,7 +594,7 @@ pub(super) fn health_report(
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),
         ..
-    } = &mut report
+    } = &mut report.response
     {
         let records = metrics
             .get("detachedCallRecordWorkers")
@@ -606,12 +617,8 @@ pub(super) fn health_report(
 
 /// `reason` is for operators. `sentence` is what the person reads if no other reason matters
 /// more. `None` only for something that they don't notice and can do nothing about.
-pub(super) fn degrade_health(
-    report: &mut ModuleControlResponse,
-    reason: &str,
-    sentence: Option<Sentence>,
-) {
-    if let ModuleControlResponse::HealthCheck { status, detail, .. } = report {
+pub(super) fn degrade_health(report: &mut Report, reason: &str, sentence: Option<Sentence>) {
+    if let ModuleControlResponse::HealthCheck { status, detail, .. } = &mut report.response {
         use subc_protocol::session::HealthStatus;
         if *status == HealthStatus::Ok {
             *status = HealthStatus::Degraded;
@@ -622,7 +629,7 @@ pub(super) fn degrade_health(
         });
     }
     if let Some(sentence) = sentence {
-        crate::health_sentences::show(report, sentence);
+        report.show(sentence);
     }
 }
 
@@ -783,13 +790,13 @@ async fn send_principal_denied(
 ///
 /// The bus connection tracker can degrade health. When the agent-cursor helper
 /// has a PID, health checks its OS process-start time without querying the helper.
-pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleControlResponse {
+fn add_process_gauges(report: &mut Report) {
     let (grant_store_health, grant_store_detail) =
         computer_grants::durable_grant_store_health_report();
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(serde_json::Value::Object(metrics)),
         ..
-    } = &mut report
+    } = &mut report.response
     {
         let counts = browser_crash_reports::leftover_counts();
         crate::browser_launch::diagnostics::add_health_metrics(metrics);
@@ -995,13 +1002,23 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
     }
     if crate::permission_files::degraded() {
         let message = crate::permission_files::HEALTH_MESSAGE;
-        degrade_health(&mut report, message, Some(Sentence::PermissionsUnsafe));
+        degrade_health(report, message, Some(Sentence::PermissionsUnsafe));
+        // The other troubles of the store come from this one. A missing ID doesn't.
+        if let Some((_, Some(sentence @ Sentence::PermissionsCantBeSaved))) = grant_store_detail {
+            report.also(sentence);
+        }
     } else if let Some((detail, sentence)) = grant_store_detail {
-        degrade_health(&mut report, detail, sentence);
+        degrade_health(report, detail, sentence);
     }
     if let Some(message) = crate::permission_files::were_open_health() {
-        degrade_health(&mut report, message, Some(Sentence::PermissionsWereOpen));
+        degrade_health(report, message, Some(Sentence::PermissionsWereOpen));
     }
-    event_publish::gauges().annotate_health(&mut report);
-    report
+    event_publish::gauges().annotate_health(report);
+}
+
+#[cfg(test)]
+pub(super) fn with_process_gauges(report: ModuleControlResponse) -> ModuleControlResponse {
+    let mut report = report.into();
+    add_process_gauges(&mut report);
+    report.into_response()
 }

@@ -79,10 +79,7 @@ impl SharedBus {
         })
     }
 
-    pub(super) fn annotate_health(
-        &self,
-        report: &mut subc_protocol::session::ModuleControlResponse,
-    ) {
+    pub(super) fn annotate_health(&self, report: &mut crate::health_sentences::Report) {
         if self.unreachable_at(Instant::now(), crate::event_publish::unix_now_ms()) {
             crate::event_publish::annotate_bus_unreachable(report);
         }

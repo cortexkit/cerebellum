@@ -74,26 +74,75 @@ fn every_sentence_is_plain_and_different() {
     }
 }
 
-fn report() -> ModuleControlResponse {
+fn report() -> Report {
     ModuleControlResponse::HealthCheck {
         status: HealthStatus::Ok,
         detail: None,
         metrics: None,
         summary: None,
     }
+    .into()
 }
 
-fn read(report: ModuleControlResponse) -> (HealthStatus, Option<String>, Option<String>) {
+fn read(report: Report) -> (HealthStatus, Option<String>, Option<String>) {
     let ModuleControlResponse::HealthCheck {
         status,
         detail,
         summary,
         ..
-    } = report
+    } = report.into_response()
     else {
         panic!("not a health report");
     };
     (status, detail, summary)
+}
+
+fn codes_of(report: &Report) -> Vec<String> {
+    let causes = report.causes().into_iter().flatten();
+    causes.map(|cause| cause.code).collect()
+}
+
+#[test]
+fn every_sentence_has_a_code_of_its_own() {
+    let codes: BTreeSet<_> = Sentence::ALL
+        .iter()
+        .map(|sentence| sentence.code().cause().code)
+        .collect();
+    assert_eq!(codes.len(), Sentence::ALL.len());
+}
+
+/// An app that knows the causes shows the first one, and the others show the sentence. Both
+/// have to say the same.
+#[test]
+fn the_causes_are_all_that_is_wrong_and_the_first_is_the_sentence() {
+    assert!(report().causes().is_none());
+    let mut all = report();
+    for (count, sentence) in Sentence::ALL.iter().enumerate().rev() {
+        degrade_health(&mut all, "reason", Some(*sentence));
+        // Said twice, it's still one trouble.
+        all.show(*sentence);
+        let causes = all.causes().unwrap();
+        assert_eq!(causes.len(), (Sentence::ALL.len() - count).min(8));
+        assert_eq!(causes.first(), &sentence.code().cause());
+        let (_, _, summary) = read(all.clone());
+        assert_eq!(summary.as_deref(), Some(sentence.text()));
+    }
+    let first: Vec<_> = Sentence::ALL[..8]
+        .iter()
+        .map(|sentence| sentence.code().cause().code)
+        .collect();
+    assert_eq!(codes_of(&all), first);
+}
+
+#[test]
+fn a_trouble_without_a_sentence_of_its_own_in_the_report_still_has_its_cause() {
+    let mut report = report();
+    report.show(Sentence::PermissionsUnsafe);
+    report.also(Sentence::PermissionsCantBeSaved);
+    let codes = ["permission_files_unsafe", "computer_id_missing"];
+    assert_eq!(codes_of(&report), codes);
+    let (_, _, summary) = read(report);
+    assert_eq!(summary.as_deref(), Some(Sentence::PermissionsUnsafe.text()));
 }
 
 /// Whichever is found first, the person reads the one that matters most and operators read
@@ -156,13 +205,19 @@ fn a_reason_that_nobody_notices_is_only_for_operators() {
 fn a_reason_of_this_crate_takes_the_place_of_a_slow_action() {
     let state = crate::HealthState::new();
     let _worker = state.enter_detached_worker();
-    let mut report = state.report();
+    let mut report = Report::of(&state);
     assert_eq!(
         read(report.clone()).2.as_deref(),
         Some(Sentence::ActionDoesntEnd.text())
     );
     degrade_health(&mut report, "left", Some(Sentence::BrowserLeft));
-    show(&mut report, Sentence::SavesSlowly);
+    report.show(Sentence::SavesSlowly);
+    let codes = [
+        "deleted_fonso_browser_left",
+        "action_doesnt_end",
+        "saves_slowly",
+    ];
+    assert_eq!(codes_of(&report), codes);
     let (_, detail, summary) = read(report);
     assert_eq!(
         detail.as_deref(),

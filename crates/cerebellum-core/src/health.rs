@@ -188,10 +188,16 @@ impl HealthState {
     /// `heartbeatThresholdSecs`, `queueAgeThresholdSecs`, `inFlightAgeThresholdSecs`) expected by
     /// health-check clients.
     pub fn report(&self) -> ModuleControlResponse {
+        self.report_with_sentences().0
+    }
+
+    /// The report, and every sentence for a person that is true now, the most important
+    /// first. The report's `summary` is the first of them.
+    pub fn report_with_sentences(&self) -> (ModuleControlResponse, Vec<&'static str>) {
         self.report_ages(self.compute_ages())
     }
 
-    fn report_ages(&self, ages: HealthAges) -> ModuleControlResponse {
+    fn report_ages(&self, ages: HealthAges) -> (ModuleControlResponse, Vec<&'static str>) {
         let detached = self.detached_workers();
         let status = if detached > 0 {
             HealthStatus::Degraded
@@ -232,20 +238,21 @@ impl HealthState {
         // What was given up and still runs can block the next actions, so it comes first.
         // The module that embeds this has the same order in its own list.
         let too_old = |age: Option<Duration>, limit| age.is_some_and(|age| age > limit);
-        let summary = if status != HealthStatus::Degraded {
-            None
-        } else if detached > 0 {
-            Some(ACTION_DOESNT_END)
-        } else if too_old(ages.oldest_queued_age, self.config.queue_age_threshold())
+        let takes_long = too_old(ages.oldest_queued_age, self.config.queue_age_threshold())
             || too_old(
                 ages.oldest_in_flight_age,
                 self.config.in_flight_age_threshold(),
-            )
-        {
-            Some(ACTION_TAKES_LONG)
-        } else {
-            Some(ANSWERS_SLOWLY)
-        };
+            );
+        let slow = ages.heartbeat_age > self.config.heartbeat_threshold();
+        let sentences: Vec<_> = [
+            (detached > 0, ACTION_DOESNT_END),
+            (takes_long, ACTION_TAKES_LONG),
+            (slow, ANSWERS_SLOWLY),
+        ]
+        .into_iter()
+        .filter_map(|(holds, sentence)| holds.then_some(sentence))
+        .collect();
+        let summary = sentences.first();
 
         let metrics = serde_json::json!({
             "inFlightActions": self.timing.in_flight(),
@@ -259,12 +266,13 @@ impl HealthState {
             "inFlightAgeThresholdSecs": self.config.in_flight_age_threshold().as_secs(),
         });
 
-        ModuleControlResponse::HealthCheck {
+        let response = ModuleControlResponse::HealthCheck {
             status,
             detail,
             metrics: Some(metrics),
-            summary: summary.map(str::to_owned),
-        }
+            summary: summary.map(|sentence| (*sentence).to_owned()),
+        };
+        (response, sentences)
     }
 
     /// Compute the per-gauge ages at the moment of the health check, from one
@@ -427,16 +435,18 @@ mod tests {
             ),
             (0, 9, 40, HealthStatus::Ok, None, None),
         ] {
+            let (response, sentences) = state.report_ages(HealthAges {
+                heartbeat_age: Duration::from_secs(heartbeat),
+                oldest_queued_age: Some(Duration::from_secs(queued)),
+                oldest_in_flight_age: Some(Duration::from_secs(flight)),
+            });
+            assert_eq!(sentences, Vec::from_iter(sentence));
             let ModuleControlResponse::HealthCheck {
                 status,
                 detail,
                 summary,
                 ..
-            } = state.report_ages(HealthAges {
-                heartbeat_age: Duration::from_secs(heartbeat),
-                oldest_queued_age: Some(Duration::from_secs(queued)),
-                oldest_in_flight_age: Some(Duration::from_secs(flight)),
-            })
+            } = response
             else {
                 panic!("health report")
             };
@@ -444,6 +454,26 @@ mod tests {
             assert_eq!(detail.as_deref(), reason);
             assert_eq!(summary.as_deref(), sentence);
         }
+    }
+
+    #[test]
+    fn everything_that_holds_is_said_the_most_important_first() {
+        let state = HealthState::new();
+        let _worker = state.enter_detached_worker();
+        let long = Duration::from_secs(24 * 60 * 60);
+        let (response, sentences) = state.report_ages(HealthAges {
+            heartbeat_age: long,
+            oldest_queued_age: Some(long),
+            oldest_in_flight_age: None,
+        });
+        assert_eq!(
+            sentences,
+            [ACTION_DOESNT_END, ACTION_TAKES_LONG, ANSWERS_SLOWLY]
+        );
+        let ModuleControlResponse::HealthCheck { summary, .. } = response else {
+            panic!("health report")
+        };
+        assert_eq!(summary.as_deref(), Some(ACTION_DOESNT_END));
     }
 
     fn metrics(state: &HealthState) -> serde_json::Value {
