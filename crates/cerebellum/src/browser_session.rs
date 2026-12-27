@@ -169,22 +169,7 @@ impl BrowserLease {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandoffOutcome {
-    LoginObserved,
-    Expired,
-    ClosedByCaller,
-}
-
-impl HandoffOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::LoginObserved => "login_observed",
-            Self::Expired => "expired",
-            Self::ClosedByCaller => "closed_by_caller",
-        }
-    }
-}
+pub use handoff::HandoffOutcome;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Handoff {
@@ -229,6 +214,7 @@ pub struct PresentedHandoff {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresentRefusal {
     NoSession,
+    WindowClosed,
     OriginMismatch {
         current_origin: String,
     },
@@ -443,6 +429,7 @@ impl ProcessControlFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavigationDriveError {
     Unavailable,
+    WindowClosed,
     /// The session's own state could not be read because a thread panicked
     /// while holding one of its locks.
     StateUnavailable,
@@ -3861,6 +3848,7 @@ fn navigation_drive_error_text(error: NavigationDriveError) -> String {
         NavigationDriveError::CommandFailed { error_text }
         | NavigationDriveError::NavigationFailed { error_text } => error_text,
         NavigationDriveError::Unavailable => "browser driver unavailable".to_string(),
+        NavigationDriveError::WindowClosed => "browser window closed".to_string(),
         NavigationDriveError::StateUnavailable => "browser session state unavailable".to_string(),
         NavigationDriveError::ConnectorFailure => "browser connector failure".to_string(),
         NavigationDriveError::CdpFailure => "browser CDP failure".to_string(),
@@ -5463,6 +5451,7 @@ mod tests {
     #[derive(Clone)]
     struct HandoffFacts {
         cookie_names: Arc<Mutex<BTreeSet<String>>>,
+        window_closed: Arc<AtomicBool>,
         main_frame_url: Arc<Mutex<String>>,
         credential_field: Arc<Mutex<bool>>,
         observations: Arc<Mutex<Vec<&'static str>>>,
@@ -5511,6 +5500,9 @@ mod tests {
             _: u64,
         ) -> Result<BTreeSet<String>, NavigationDriveError> {
             self.0.observations.lock().unwrap().push("cookies");
+            if self.0.window_closed.load(Ordering::Acquire) {
+                return Err(NavigationDriveError::WindowClosed);
+            }
             Ok(self.0.cookie_names.lock().unwrap().clone())
         }
 
@@ -5548,6 +5540,7 @@ mod tests {
     fn handoff_session(sessions: &BrowserSessions, clock: &FakeClock) -> HandoffFacts {
         let facts = HandoffFacts {
             cookie_names: Arc::new(Mutex::new(BTreeSet::from(["before".to_string()]))),
+            window_closed: Arc::default(),
             main_frame_url: Arc::new(Mutex::new("https://login.example/account".to_string())),
             credential_field: Arc::new(Mutex::new(true)),
             observations: Arc::new(Mutex::new(Vec::new())),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_session::NavigationDriveError;
 use crate::browser_type::{BrowserTypeResult, TypeDispatch};
 
 pub(super) fn type_not_ready_remedy(reason_code: &str, command_sent: Option<bool>) -> String {
@@ -28,7 +29,10 @@ pub(super) fn check_type_document(
     expected: Option<&CommittedDocument>,
     live: Result<CommittedDocument, crate::browser_session::NavigationDriveError>,
 ) -> Result<(), BrowserError> {
-    let live = live.map_err(|_| BrowserError::TypeNotReady("type_document_not_ready", None))?;
+    let live = live.map_err(|error| match error {
+        NavigationDriveError::WindowClosed => BrowserError::WindowClosed,
+        _ => BrowserError::TypeNotReady("type_document_not_ready", None),
+    })?;
     check_snapshot_document(expected, Ok(live))
 }
 
@@ -284,8 +288,12 @@ impl BrowserPlane {
             reason_code: FailureCode::InternalFailure,
         })?;
         operation.finish();
-        let result =
-            result?.map_err(|_| BrowserError::TypeNotReady("type_attachment_not_ready", None))?;
+        let result = result?.map_err(|error| match error {
+            NavigationDriveError::WindowClosed | NavigationDriveError::ClickUnconfirmed => {
+                super::map_navigation_drive_error(error)
+            }
+            _ => BrowserError::TypeNotReady("type_attachment_not_ready", None),
+        })?;
         if let BrowserTypeResult::Ok = result {
             return Ok(json!({"outcome":"ok","characters_dispatched":characters}));
         }

@@ -90,6 +90,7 @@ impl From<NavigationDriveError> for CaptureNavigateError {
             | Drive::TargetMoved
             | Drive::ClickUnconfirmed
             | Drive::FrameChanged { .. }
+            | Drive::WindowClosed
             | Drive::CommandFailed { .. } => Self::StepFailed,
         }
     }

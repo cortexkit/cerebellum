@@ -1,4 +1,5 @@
 mod actuation;
+mod attachment;
 pub(crate) mod ax_index;
 mod ax_tree;
 mod capture;
@@ -39,6 +40,8 @@ mod service_tests;
 pub(crate) use point_view::page_moved_since_picture;
 pub use service::ConnectionMetadata;
 mod typing;
+#[cfg(test)]
+mod window_closed_tests;
 use ax_tree::{required_ax_node, required_ax_nodes, traverse_ax_tree, RawAxNode};
 pub use capture::{BrowserSnapshotObservation, SnapshotTimings};
 use classification_index::{classify_refs, CountedNodes, DomClassificationBatch, DomIndexes};
@@ -321,6 +324,7 @@ pub struct CdpNavigationDriver<IO> {
     decoder: CdpFrameDecoder,
     identities: IdentityMap,
     attachment: Option<AttachedTarget>,
+    closed_page_sessions: HashSet<String>,
     pending_responses: HashMap<u64, CdpResponse>,
     pending_javascript_dialogs: VecDeque<PendingJavaScriptDialog>,
     read_buffer: Vec<u8>,
@@ -402,6 +406,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             decoder,
             identities: IdentityMap::new(),
             attachment: None,
+            closed_page_sessions: HashSet::new(),
             pending_responses: HashMap::new(),
             pending_javascript_dialogs: VecDeque::new(),
             read_buffer: vec![0; READ_CHUNK_BYTES],
@@ -1568,7 +1573,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 clock,
             );
         }
-        self.snapshot_frame_with_clock(
+        let result = self.snapshot_frame_with_clock(
             context_key,
             mode,
             deadline_ms,
@@ -1576,7 +1581,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             subtree,
             filled,
             clock,
-        )
+        );
+        self.check_window_open()?;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2533,81 +2540,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             })
     }
 
-    fn navigate_before_deadline<C: NavigationClock>(
-        &mut self,
-        context_key: &str,
-        url: &str,
-        wait: NavigationWait,
-        deadline_ms: u64,
-        tracker: &mut Tracker,
-        clock: &mut C,
-    ) -> Result<(), NavigationDriveError> {
-        let deadline = clock
-            .now()
-            .checked_add(Duration::from_millis(deadline_ms))
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        self.ensure_attached(context_key, deadline, clock)?;
-        let attachment = self
-            .attachment
-            .clone()
-            .ok_or(NavigationDriveError::CdpFailure)?;
-
-        self.configure_frame_session_tracking(
-            &attachment.session_id,
-            deadline,
-            clock,
-            &mut Some((context_key, tracker)),
-        )?;
-
-        if self.continuously_serviced {
-            self.enable_lifecycle_events(deadline, clock)?;
-            tracker.begin_loader_fence(self.frame_generation);
-        }
-        let mut params = Map::new();
-        params.insert("url".into(), Value::String(url.to_string()));
-        let navigate_result = self.command(
-            "Page.navigate",
-            Some(params),
-            Some(attachment.session_id.clone()),
-            deadline,
-            Some((context_key, tracker)),
-            clock,
-        )?;
-        if navigate_result.get("isDownload").and_then(Value::as_bool) == Some(true)
-            && self.downloads_denied
-        {
-            tracker.download_blocked = true;
-            tracker.token("download_blocked");
-        }
-        if tracker.download_blocked {
-            return Ok(());
-        }
-        if let Some(error_text) = navigate_result
-            .get("errorText")
-            .and_then(Value::as_str)
-            .filter(|error_text| !error_text.is_empty())
-        {
-            return Err(NavigationDriveError::NavigationFailed {
-                error_text: error_text.to_string(),
-            });
-        }
-
-        if self.continuously_serviced {
-            if let Some(loader) = navigate_result.get("loaderId").and_then(Value::as_str) {
-                tracker.expect_loader(loader.to_owned());
-            } else {
-                // Same-document navigation has no new loader and must not
-                // borrow the previous document's load token.
-                return Ok(());
-            }
-        }
-        if wait == NavigationWait::None {
-            return Ok(());
-        }
-
-        self.settle_navigation(context_key, tracker, deadline, |_| false, clock)
-    }
-
     /// Feed page events into `tracker` until it settles, `ended` reports the
     /// navigation over without settling, or `deadline` passes. Both
     /// `browser.navigate` and a click that navigated wait through here, so the
@@ -2622,6 +2554,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     ) -> Result<(), NavigationDriveError> {
         while clock.now() < deadline && !read_cancelled() {
             let turn = self.read_turn(None, Some((context_key, tracker)), clock.now())?;
+            self.check_window_open()?;
             if tracker.download_blocked || tracker.poll_settlement(clock.now()) || ended(tracker) {
                 return Ok(());
             }
@@ -2664,6 +2597,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         deadline_ms: u64,
         clock: &mut C,
     ) -> Result<(), NavigationDriveError> {
+        self.forget_closed_page_presses();
         let context =
             crate::browser_session::drive_context().ok_or(NavigationDriveError::Unavailable)?;
         let deadline = clock
@@ -2693,109 +2627,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         )?;
         if response.error.is_some() {
             return Err(NavigationDriveError::CdpFailure.at_step(press.method));
-        }
-        Ok(())
-    }
-
-    fn ensure_attached<C: NavigationClock>(
-        &mut self,
-        context_key: &str,
-        deadline: Instant,
-        clock: &mut C,
-    ) -> Result<(), NavigationDriveError> {
-        if let Some(attachment) = &self.attachment {
-            return if attachment.context_key == context_key {
-                Ok(())
-            } else {
-                Err(NavigationDriveError::CdpFailure.at_step("Target.attachToTarget"))
-            };
-        }
-
-        self.ensure_downloads_denied(deadline, clock)?;
-
-        // A dedicated target makes ownership explicit. Selecting an arbitrary
-        // pre-existing tab would let one route drive a page whose custody was
-        // never established for that route.
-        //
-        // `background: true` keeps the user's frontmost application in front.
-        // Measured on macOS 27 with Chrome 153 (2026-09-23), sampling the
-        // frontmost app every 100 ms: a browser launched with
-        // `--no-startup-window` that then creates a foreground target (or is
-        // handed a startup window, or launched via `open -g` / `open -g -j`)
-        // takes focus within 0.4 s; creating the target with
-        // `background: true` opens one on-screen window and focus never moves.
-        // `newWindow: true` alongside it measured the same, so it is left out:
-        // with no startup window Chrome must open a window for this target
-        // anyway, and omitting it avoids a second window when one already
-        // exists. `browser.present` is the deliberate way to front the page.
-        let mut create_params = Map::new();
-        create_params.insert("url".into(), Value::String("about:blank".into()));
-        create_params.insert("background".into(), Value::Bool(true));
-        let created = self.command(
-            "Target.createTarget",
-            Some(create_params),
-            None,
-            deadline,
-            None,
-            clock,
-        )?;
-        let target_id = required_result_string(&created, "targetId")
-            .map_err(|error| error.at_step("Target.createTarget"))?;
-
-        let mut attach_params = Map::new();
-        attach_params.insert("targetId".into(), Value::String(target_id.clone()));
-        attach_params.insert("flatten".into(), Value::Bool(true));
-        let attached = self.command(
-            "Target.attachToTarget",
-            Some(attach_params),
-            None,
-            deadline,
-            None,
-            clock,
-        )?;
-        let session_id = required_result_string(&attached, "sessionId")
-            .map_err(|error| error.at_step("Target.attachToTarget"))?;
-
-        self.identities
-            .attach(Attachment {
-                target_id: target_id.clone(),
-                session_id: session_id.clone(),
-                frame_ids: Vec::new(),
-                context_key: context_key.to_string(),
-            })
-            .map_err(|_| NavigationDriveError::CdpFailure.at_step("Target.attachToTarget"))?;
-        self.attachment = Some(AttachedTarget {
-            target_id,
-            session_id,
-            context_key: context_key.to_string(),
-        });
-        self.read_settlement = Tracker::default();
-        Ok(())
-    }
-
-    fn ensure_downloads_denied<C: NavigationClock>(
-        &mut self,
-        deadline: Instant,
-        clock: &mut C,
-    ) -> Result<(), NavigationDriveError> {
-        if !self.downloads_denied {
-            // Downloads are not an admitted capability. Deny them on the root
-            // session before any page opens, including login verification tabs.
-            // All owned targets use Chrome's default browser context.
-            self.command(
-                "Browser.setDownloadBehavior",
-                Some(
-                    serde_json::json!({"behavior":"deny","eventsEnabled":true})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
-                None,
-                deadline,
-                None,
-                clock,
-            )?;
-            self.downloads_denied = true;
         }
         Ok(())
     }
@@ -2879,6 +2710,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         encoder: Option<&CommandEncoder<'_>>,
         clock: &mut C,
     ) -> Result<CdpResponse, NavigationDriveError> {
+        if self.is_closed_page_session(session_id.as_deref()) {
+            return Err(NavigationDriveError::WindowClosed);
+        }
         if let Some(dialogs) = handled_dialogs.as_deref_mut() {
             self.dismiss_pending_javascript_dialogs(deadline, dialogs, &mut tracking, clock)?;
         }
@@ -2896,7 +2730,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let cap = deadline.saturating_duration_since(clock.now());
         let command = self
             .transport
-            .issue_command(method, params, session_id, clock.now())
+            .issue_command(method, params, session_id.clone(), clock.now())
             .map_err(|_| NavigationDriveError::CdpFailure)?;
         let command_id = command.id;
         let encoded = match encoder {
@@ -2955,6 +2789,15 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 )?,
                 None => self.read_turn(Some(command_id), None, clock.now())?,
             };
+            // Navigate must distinguish a definitive rejection before dispatch
+            // from a detach after Chrome may have started loading the page.
+            let navigate_rejected = method == "Page.navigate"
+                && matches!(&response,
+                ReadTurn::Progress(Some(reply)) if reply.error.as_ref().is_some_and(crate::cdp::session_not_found));
+            if self.is_closed_page_session(session_id.as_deref()) && !navigate_rejected {
+                self.transport.abandon_command(command_id);
+                return Err(NavigationDriveError::WindowClosed);
+            }
             if let Some(dialogs) = handled_dialogs.as_deref_mut() {
                 self.dismiss_pending_javascript_dialogs(deadline, dialogs, &mut tracking, clock)?;
             }
@@ -3074,7 +2917,18 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     .transport
                     .take_response_value(value)
                     .map_err(|_| NavigationDriveError::CdpFailure)?;
-                if response.abandoned {
+                if let Some(session) = response.session_id.as_deref().filter(|_| {
+                    response
+                        .error
+                        .as_ref()
+                        .is_some_and(crate::cdp::session_not_found)
+                }) {
+                    self.observe_page_detach(session);
+                }
+                if response.abandoned
+                    || (self.is_closed_page_session(response.session_id.as_deref())
+                        && Some(response.id) != expected_response_id)
+                {
                     continue;
                 }
                 if Some(response.id) == expected_response_id {

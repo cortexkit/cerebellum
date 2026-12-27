@@ -419,19 +419,30 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             })?),
             _ => None,
         };
+        let mut sent = false;
         for down in [true, false] {
             let (method, params, event) = input.event(down);
-            let mut dispatched = || input_dispatched(event);
-            let reply = self.command_response_handling_javascript_dialogs(
-                method,
-                Some(params),
-                Some(session_id.to_string()),
-                deadline,
-                Some(&mut dispatched),
-                &mut dialogs,
-                (context_key, &mut tracker),
-                clock,
-            )?;
+            let mut dispatched = || {
+                sent = true;
+                input_dispatched(event);
+            };
+            let reply = self
+                .command_response_handling_javascript_dialogs(
+                    method,
+                    Some(params),
+                    Some(session_id.to_string()),
+                    deadline,
+                    Some(&mut dispatched),
+                    &mut dialogs,
+                    (context_key, &mut tracker),
+                    clock,
+                )
+                .map_err(|error| match error {
+                    NavigationDriveError::WindowClosed if sent => {
+                        NavigationDriveError::ClickUnconfirmed
+                    }
+                    other => other,
+                })?;
             if reply.error.is_some() {
                 return Err(NavigationDriveError::CdpFailure);
             }
@@ -478,8 +489,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 _ => return Err(NavigationDriveError::ClickUnconfirmed),
             }
         }
-        let navigation =
-            self.observe_click_navigation(context_key, tracker, settle_deadline_ms, clock)?;
+        let navigation = self
+            .observe_click_navigation(context_key, tracker, settle_deadline_ms, clock)
+            .map_err(|error| match error {
+                NavigationDriveError::WindowClosed => NavigationDriveError::ClickUnconfirmed,
+                other => other,
+            })?;
         Ok(match input {
             Input::Key(_) => BrowserClickOutcome::KeyPressed {
                 navigation,
@@ -517,6 +532,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             && !read_cancelled()
         {
             let turn = self.read_turn(None, Some((context_key, &mut tracker)), clock.now())?;
+            self.check_window_open()?;
             if tracker.main_frame_navigation_observed() || tracker.same_document_url().is_some() {
                 break;
             }
