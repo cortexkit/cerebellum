@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use subc_protocol::Frame;
 use tokio::{sync::mpsc, time::Instant};
 
+use crate::causes::{beside, Code};
 use crate::computer_capability::operator_confirm::{self, Call, Cause, CONFIRM_LIMIT};
 use crate::journal::{
     GoverningObservation, GrantDecision, JournalEntry, JournalError, JournalIdentity, Phase,
@@ -25,36 +26,40 @@ pub(crate) enum Check {
 enum Outcome {
     Confirmed,
     Declined,
-    Unavailable(&'static str),
+    /// Why there is no answer: the word in the reply, and what an app says about it.
+    Unavailable(&'static str, Code),
 }
 
 impl Outcome {
     fn from_cause(cause: Cause) -> Self {
-        Self::Unavailable(match cause {
+        let (reason, code) = match cause {
             Cause::Declined | Cause::Backoff { .. } => return Self::Declined,
-            Cause::PresenceUnavailable => "presence_unavailable",
-            Cause::Unsupported => "unsupported",
-            Cause::NotPermitted => "not_permitted",
-            Cause::NotConfirmed => "not_confirmed",
-            Cause::Timeout => "timeout",
-            Cause::RouteClosed => "route_closed",
-            Cause::NoChannel => "no_channel",
-            Cause::Cancelled => "cancelled",
-            Cause::SummaryInvalid => "summary_invalid",
-        })
+            Cause::PresenceUnavailable => ("presence_unavailable", Code::CheckUnavailable),
+            // The service doesn't know this request yet.
+            Cause::Unsupported => ("unsupported", Code::ServiceTooOld),
+            Cause::NotPermitted => ("not_permitted", Code::CheckFailed),
+            Cause::NotConfirmed => ("not_confirmed", Code::CheckNotCompleted),
+            Cause::Timeout => ("timeout", Code::CheckNotCompleted),
+            // The person closed the app, or its connection ended.
+            Cause::RouteClosed => ("route_closed", Code::CheckNotCompleted),
+            Cause::NoChannel => ("no_channel", Code::CheckFailed),
+            Cause::Cancelled => ("cancelled", Code::CheckNotCompleted),
+            Cause::SummaryInvalid => ("summary_invalid", Code::CheckFailed),
+        };
+        Self::Unavailable(reason, code)
     }
 
     fn name(self) -> &'static str {
         match self {
             Self::Confirmed => "confirmed",
             Self::Declined => "operator_confirmation_declined",
-            Self::Unavailable(_) => "operator_confirmation_unavailable",
+            Self::Unavailable(..) => "operator_confirmation_unavailable",
         }
     }
 
     fn reason(self) -> Option<&'static str> {
         match self {
-            Self::Unavailable(reason) => Some(reason),
+            Self::Unavailable(reason, _) => Some(reason),
             _ => None,
         }
     }
@@ -62,10 +67,14 @@ impl Outcome {
     fn check(self) -> Check {
         match self {
             Self::Confirmed => Check::Confirmed,
-            Self::Declined => Check::Refused(json!({"outcome": self.name()})),
-            Self::Unavailable(reason) => Check::Refused(json!({
-                "outcome": self.name(), "detail": {"reason": reason},
-            })),
+            Self::Declined => Check::Refused(beside(
+                json!({"outcome": self.name()}),
+                Code::CheckDeclined.cause(),
+            )),
+            Self::Unavailable(reason, code) => Check::Refused(beside(
+                json!({"outcome": self.name(), "detail": {"reason": reason}}),
+                code.cause(),
+            )),
         }
     }
 }
@@ -100,10 +109,10 @@ pub(crate) async fn confirm(
             if deadline
                 .is_none_or(|end| end.saturating_duration_since(Instant::now()) < CONFIRM_LIMIT)
             {
-                return Outcome::Unavailable("deadline_too_short");
+                return Outcome::Unavailable("deadline_too_short", Code::CheckFailed);
             }
             if planes.routes.get(route.0, route.1).is_none() {
-                return Outcome::Unavailable("route_closed");
+                return Outcome::from_cause(Cause::RouteClosed);
             }
             let call = Call {
                 wire: Arc::clone(&planes.operator_confirm),
@@ -118,7 +127,8 @@ pub(crate) async fn confirm(
         tokio::select! {
             biased;
             _ = reply => {
-                (Outcome::Unavailable(stopped_code(planes, route)), true)
+                let reason = stopped_code(planes, route);
+                (Outcome::Unavailable(reason, Code::CheckNotCompleted), true)
             }
             outcome = run => (outcome, false),
         }

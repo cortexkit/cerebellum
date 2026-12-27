@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::cause_samples;
 use crate::{call_context::CALL_DEADLINE, run_arbitrated_route, HealthState};
 use std::time::Duration;
 use subc_protocol::{BindIdentity, FrameType, RouteTarget};
@@ -47,7 +48,7 @@ impl Fixture {
         summary: &str,
         budget: Duration,
     ) -> Check {
-        TerminalArbiter::scope_for_test(
+        let check = TerminalArbiter::scope_for_test(
             self.request.clone(),
             CALL_DEADLINE.scope(
                 Instant::now() + budget,
@@ -61,7 +62,8 @@ impl Fixture {
                 ),
             ),
         )
-        .await
+        .await;
+        without_causes(check)
     }
 
     async fn audit(&self) -> Vec<Value> {
@@ -98,6 +100,18 @@ async fn recv(receiver: &mut mpsc::Receiver<Frame>) -> Frame {
         .await
         .expect("frame receive deadline")
         .expect("fixture writer remains open")
+}
+
+/// Every refusal says what went wrong. The recorded samples of the settings check with which
+/// code, so the tests here compare the rest.
+fn without_causes(check: Check) -> Check {
+    match check {
+        Check::Refused(reply) => {
+            assert!(reply["causes"][0]["code"].is_string(), "{reply}");
+            Check::Refused(cause_samples::without_causes(reply))
+        }
+        other => other,
+    }
 }
 
 fn unavailable(reason: &str) -> Check {
@@ -198,7 +212,7 @@ async fn local_refusals_are_audited_and_do_not_send_requests() {
     let f = Fixture::new();
     let (writer, mut outgoing) = mpsc::channel(8);
     assert_eq!(
-        confirm(&f.request, &writer, &f.facts, &f.planes, SUBJECT, SUMMARY).await,
+        without_causes(confirm(&f.request, &writer, &f.facts, &f.planes, SUBJECT, SUMMARY).await),
         unavailable("no_channel")
     );
     assert_eq!(

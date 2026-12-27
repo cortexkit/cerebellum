@@ -1,0 +1,1 @@
+{"code":"permissions_unavailable","message":"The permissions shared between your computers couldn't be saved at the start, so none of them applies here. Check that the disk has free space. Saving is tried again by itself.","detail":{"causes":[{"code":"shared_permissions_not_opened","group":"permission"}]}}

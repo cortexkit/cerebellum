@@ -1,0 +1,1 @@
+{"code":"permissions_unavailable","message":"A newer version of Browser and Computer Use saved the permissions shared between your computers, so none of them applies here. Update Browser and Computer Use.","detail":{"causes":[{"code":"shared_permissions_newer","group":"update"}]}}

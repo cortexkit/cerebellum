@@ -187,7 +187,12 @@ pub(super) fn allow(f: &Fixture, corr: u64) {
     );
 }
 
+/// The reply without its causes, which the recorded samples check.
 async fn reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
+    without_causes(whole_reply(outgoing, corr).await)
+}
+
+pub(super) async fn whole_reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
     let reply = recv(outgoing).await;
     assert_eq!(
         (
@@ -196,7 +201,9 @@ async fn reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
             reply.header.epoch,
             reply.header.corr
         ),
-        (FrameType::Response, 19, 1, corr)
+        (FrameType::Response, 19, 1, corr),
+        "{}",
+        String::from_utf8_lossy(&reply.body)
     );
     body(&reply)
 }

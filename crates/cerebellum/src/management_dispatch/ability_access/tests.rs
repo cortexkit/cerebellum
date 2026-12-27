@@ -33,6 +33,7 @@ use subc_protocol::{
 
 use crate::{
     ability_grants::{AbilityGrants, Picks, STORE_FILE},
+    test_support::cause_samples::without_causes,
     HealthState,
 };
 
@@ -109,7 +110,13 @@ fn request(body: Value) -> Frame {
     .unwrap()
 }
 
+/// The reply without its causes. `causes.rs` and the recorded samples check those.
 async fn exchange(planes: &Planes, frame: Frame) -> (FrameType, Value) {
+    let (ty, reply) = exchange_whole(planes, frame).await;
+    (ty, without_causes(reply))
+}
+
+async fn exchange_whole(planes: &Planes, frame: Frame) -> (FrameType, Value) {
     let (writer, mut outgoing) = mpsc::channel(8);
     crate::handle_frame_for_test(frame, &writer, planes)
         .await

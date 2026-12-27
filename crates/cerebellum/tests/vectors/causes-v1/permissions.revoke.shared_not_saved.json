@@ -1,0 +1,1 @@
+{"code":"permissions_unavailable","message":"The change to the shared permissions couldn't be saved, so nothing was changed. Check that the disk has free space, then try again.","detail":{"causes":[{"code":"shared_change_not_saved","group":"disk"}]}}

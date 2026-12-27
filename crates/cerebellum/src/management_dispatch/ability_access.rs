@@ -5,6 +5,7 @@ mod chosen;
 mod grant;
 mod listing;
 mod mail_address;
+mod why;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -380,6 +381,7 @@ fn mark_withdrawal(
     {
         reply["withdrawal"] = json!("unconfirmed");
         reply["message"] = json!(crate::mail_handoffs::ACCESS_IS_OFF);
+        *reply = why::unconfirmed(reply.take());
     }
 }
 
@@ -466,17 +468,22 @@ pub(super) async fn handle(
             )
             .await
             {
+                // A grant is refused only before its row is saved.
+                Ok(reply) if method == GRANT => {
+                    reply.map(crate::causes::answered_before_any_change)
+                }
                 Ok(reply) => reply,
                 Err(StoreError::CatalogCommitting) if !gate.gate.stopped() => {
                     let h = &frame.header;
+                    let cause = why::store_cause(&StoreError::CatalogCommitting, method == GRANT);
                     return crate::tool_provider::send_error(
-                        reconcile::retryable_error(),
+                        crate::causes::in_detail(reconcile::retryable_error(), cause),
                         (h.ver, h.channel, h.epoch, h.corr),
                         writer,
                     )
                     .await;
                 }
-                Err(error) => Some(refusal(error.code())),
+                Err(error) => Some(why::unusable_store(&error, method == GRANT)),
             },
         },
     };
@@ -596,7 +603,8 @@ async fn dispatch(
                 });
             }
             if drain.wait().await == Settlement::Unsettled {
-                return Ok(Some(crate::mail_handoffs::unconfirmed_withdrawal()));
+                let reply = crate::mail_handoffs::unconfirmed_withdrawal();
+                return Ok(Some(why::unconfirmed(reply)));
             }
         }
         if let Some(owed) = owed {
@@ -652,7 +660,7 @@ async fn dispatch(
         .await
         {
             Ok(offer) => offer,
-            Err(error) => return Ok(pick_refusal(error)),
+            Err(error) => return Ok(why::unoffered(error)),
         };
     // A saved grant, whether it still covers or not, comes back with explicit
     // picks for the scopes it already named that would otherwise start from a
@@ -721,8 +729,8 @@ fn resolve_named(
             |change| planes.calls.events.ability_access_changed(change),
         )? {
             NamedResolution::Resolved { ability, grant } => Ok((ability, *grant)),
-            NamedResolution::Missing(missing) => Err(refusal(missing.code())),
-            NamedResolution::Invalid(error) => Err(error.reply()),
+            NamedResolution::Missing(missing) => Err(why::missing(missing)),
+            NamedResolution::Invalid(error) => Err(why::unresolved(error)),
         },
     )
 }

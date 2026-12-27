@@ -120,7 +120,12 @@ impl World {
         }
     }
 
+    /// The reply without its causes, which the recorded samples check.
     async fn setting(&self, method: &str, name: &str) -> Value {
+        cause_samples::without_causes(self.whole_setting(method, name).await)
+    }
+
+    async fn whole_setting(&self, method: &str, name: &str) -> Value {
         let mut params = json!({"agent_id": AGENT, "ability": name});
         if method == "ability_access.grant" {
             params["reach_digest"] = json!("sha256:test");
@@ -232,7 +237,7 @@ async fn a_withdrawal_removes_another_agents_permission_only_with_an_uninstalled
 #[tokio::test]
 async fn settings_say_that_the_copy_of_an_ability_is_damaged() {
     let world = World::new(Known::Altered).await;
-    let answer = world.setting("ability_access.get", world.name).await;
+    let answer = world.whole_setting("ability_access.get", world.name).await;
     assert_eq!(answer["outcome"], "ability_copy_invalid");
     let name = "ability_access.get.ability_copy_invalid";
     cause_samples::sample(name, FrameType::Response, &answer);
@@ -381,9 +386,9 @@ async fn the_first_empty_catalog_waits_before_calls_can_remove_restored_permissi
         "outcome": "unavailable",
         "remedy": "The list of installed abilities is being checked. Try again in a minute.",
     });
-    let answer = world.setting("ability_access.get", GONE).await;
+    let answer = world.whole_setting("ability_access.get", GONE).await;
     cause_samples::sample("ability_access.get.checking", FrameType::Response, &answer);
-    assert_eq!(answer, checking);
+    assert_eq!(cause_samples::without_causes(answer), checking);
     assert_eq!(reply(&invoke(&world.planes, GONE, true).await), checking);
     assert_eq!(saved(&world.install, GONE), [true; 2]);
     assert_announced(&world.install, GONE, [true; 2]);

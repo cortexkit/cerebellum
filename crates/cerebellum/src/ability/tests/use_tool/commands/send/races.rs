@@ -700,7 +700,8 @@ async fn settings_call(f: &Fixture, channel: u16, method: &str, params: Value) -
     )
     .await;
     assert_eq!(kind, FrameType::Response);
-    reply
+    // The recorded samples check the causes.
+    crate::test_support::cause_samples::without_causes(reply)
 }
 
 /// The `ability_access.list` rows and the Mail Drafts `ability_access.get`

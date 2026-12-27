@@ -4,9 +4,13 @@
 
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
+use cortexkit_causes::Cause;
 use serde_json::Value;
 use subc_protocol::{ErrorBody, FrameType};
 
+use super::mail_vectors::{check_sums, vectors};
+
+const SET: &str = "causes-v1";
 const RECORD: &str = "CEREBELLUM_RECORD_CAUSES";
 
 /// Bodies from before the replies had `causes`. Never record these again: readers from
@@ -46,17 +50,58 @@ pub(crate) fn without_causes(mut reply: Value) -> Value {
     reply
 }
 
-/// Checks a reply against what it was before it had `causes`, or writes it down while
-/// recording.
+/// Checks that the reply is the recorded one, that it says only what the published list has,
+/// and that without its causes it's what it was before. Or writes it down while recording.
 pub(crate) fn sample(name: &str, ty: FrameType, reply: &Value) {
+    let sent = body(ty, reply.clone());
+    let mut count = 0;
+    each_cause(reply, &mut |cause| {
+        count += 1;
+        let cause: Cause = serde_json::from_value(cause.clone()).unwrap();
+        crate::causes::check(&cause).unwrap_or_else(|error| panic!("{name}: {error}"));
+    });
+    assert_ne!(count, 0, "{name} doesn't say what went wrong: {sent}");
+    let before: BTreeMap<String, String> = serde_json::from_str(BEFORE).unwrap();
+    let without = body(ty, without_causes(reply.clone()));
+    assert_eq!(before.get(name), Some(&without), "{name}");
+
+    let (sent, file) = (sent + "\n", format!("{name}.json"));
     if let Some(folder) = std::env::var_os(RECORD) {
         let folder = PathBuf::from(folder);
         fs::create_dir_all(&folder).unwrap();
-        let body = body(ty, reply.clone()) + "\n";
-        fs::write(folder.join(format!("{name}.json")), body).unwrap();
+        fs::write(folder.join(file), sent).unwrap();
         return;
     }
+    let recorded = fs::read_to_string(vectors(SET).join(file));
+    let recorded = recorded.unwrap_or_else(|error| panic!("{name}: {error}"));
+    assert_eq!(recorded, sent, "{name}");
+}
+
+fn each_cause(value: &Value, found: &mut impl FnMut(&Value)) {
+    match value {
+        Value::Object(members) => {
+            for (name, member) in members {
+                match member.as_array().filter(|_| name == "causes") {
+                    Some(causes) => causes.iter().for_each(&mut *found),
+                    None => each_cause(member, found),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| each_cause(item, found)),
+        _ => {}
+    }
+}
+
+/// Some replies need a release key to be compiled in. This runs in every build: the files
+/// are what the apps' owners got, and each has a reply from before the causes.
+#[test]
+fn the_recorded_files_match_their_checksums_and_the_replies_from_before() {
+    check_sums(SET, None);
     let before: BTreeMap<String, String> = serde_json::from_str(BEFORE).unwrap();
-    let now = body(ty, without_causes(reply.clone()));
-    assert_eq!(before.get(name), Some(&now), "{name}");
+    for (name, before) in before {
+        let text = fs::read_to_string(vectors(SET).join(format!("{name}.json"))).unwrap();
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        let before: Value = serde_json::from_str(&before).unwrap();
+        assert_eq!(without_causes(reply), before, "{name}");
+    }
 }

@@ -1,0 +1,1 @@
+{"code":"permissions_unavailable","message":"the agent grant store is unavailable: WriteFailed { detail: \"fixture read-only directory\" }","detail":{"causes":[{"code":"permission_not_removed","group":"disk"}]}}

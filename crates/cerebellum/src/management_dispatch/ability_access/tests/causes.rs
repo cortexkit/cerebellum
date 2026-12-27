@@ -15,7 +15,7 @@ fn reach_digest(token: Token) -> String {
 }
 
 async fn sample(f: &Fixture, name: &str, method: &str, params: Value) -> Value {
-    let (ty, reply) = exchange(
+    let (ty, reply) = exchange_whole(
         &f.planes,
         request(json!({"method": method, "params": params})),
     )
