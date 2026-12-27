@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 use cortexkit_causes::Causes;
-use subc_protocol::session::ModuleControlResponse;
+use subc_protocol::session::{HealthAnswer, ModuleControlResponse};
 
 use crate::causes::{self, Code};
 
@@ -206,18 +206,21 @@ impl Report {
 
     /// Everything that is wrong for the person, the worst first, or `None` if nothing is. The
     /// first one says the same as the `summary`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the health report has no member for it yet")
-    )]
     pub(crate) fn causes(&self) -> Option<Causes> {
         causes::of_codes(self.holding.iter().map(|sentence| sentence.code()))
     }
 
-    /// The report as it's sent.
+    /// The report as it's sent, with everything that is wrong as facts beside the one sentence.
+    pub(crate) fn into_answer(self) -> HealthAnswer {
+        let report = self
+            .response
+            .health_report()
+            .expect("a report is made of a health report");
+        HealthAnswer::new(report).with_causes(self.causes())
+    }
+
+    #[cfg(test)]
     pub(crate) fn into_response(self) -> ModuleControlResponse {
-        // SET `causes` HERE. The health report of `subc-protocol` has no such member before
-        // 0.40.18. With it, this is `*causes = self.causes()` on the response.
         self.response
     }
 }

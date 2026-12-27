@@ -36,7 +36,7 @@ cortexkit-windows-program-info = "=0.1.1"
 
 [dev-dependencies]
 cerebellum-core = { path = "../cerebellum-core" }
-cortexkit-test-support = "=0.1.19"
+cortexkit-test-support = "=0.1.20"
 
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-windows-program-info = "=0.1.1"

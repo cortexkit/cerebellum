@@ -388,8 +388,7 @@ where
                     }
                     event_publish::gauges().annotate_health(&mut report);
                     connection_control.annotate_health(&mut report);
-                    let report = report.into_response();
-                    control::send_control_response(&frame, writer, report).await?;
+                    control::send_control_response(&frame, writer, report.into_answer()).await?;
                     continue;
                 }
                 if session.is_some_and(|session| session.take(&frame)) { continue; }
@@ -471,7 +470,7 @@ pub(super) async fn offer_control(
     if control::is_health_request(frame) {
         let mut report = control::collected_health(&planes.health, &planes.routes, Some(planes));
         connection_control.annotate_health(&mut report);
-        control::send_control_response(frame, writer, report.into_response()).await?;
+        control::send_control_response(frame, writer, report.into_answer()).await?;
         return Ok(true);
     }
     if let Some(session) = session.filter(|session| session.is_review(frame)) {

@@ -127,4 +127,4 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-cortexkit-lease = "=0.1.14"
+cortexkit-lease = "=0.1.16"

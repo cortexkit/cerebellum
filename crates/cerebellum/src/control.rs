@@ -486,11 +486,15 @@ pub(super) async fn handle_control_request(
             // Accept the bind — capability scope is checked at dispatch time.
             ModuleControlResponse::RouteBindAck {}
         }
-        ModuleControlRequest::HealthCheck {} => health_report(health_state, route_bindings, planes),
+        ModuleControlRequest::HealthCheck {} => {
+            let report = collected_health(health_state, route_bindings, planes);
+            return send_control_response(&frame, writer, report.into_answer()).await;
+        }
     };
     send_control_response(&frame, writer, response_body).await
 }
 
+#[cfg(test)]
 pub(super) fn health_report(
     health_state: &HealthState,
     route_bindings: &RouteBindings,
@@ -652,7 +656,7 @@ pub(super) fn is_health_request(frame: &Frame) -> bool {
 pub(super) async fn send_control_response(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
-    body: ModuleControlResponse,
+    body: impl serde::Serialize,
 ) -> Result<(), ModuleError> {
     let body = serde_json::to_vec(&body).map_err(ModuleError::Json)?;
     let response = Frame::build_with_version(

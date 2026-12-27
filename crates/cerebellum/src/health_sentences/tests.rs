@@ -286,3 +286,43 @@ fn a_reason_of_this_crate_takes_the_place_of_a_slow_action() {
     );
     assert_eq!(summary.as_deref(), Some(Sentence::BrowserLeft.text()));
 }
+
+/// What the service gets on the wire. One that doesn't know the causes reads the same report
+/// as before.
+#[tokio::test]
+async fn the_health_reply_has_the_causes_beside_the_sentence() {
+    let (writer, mut replies) = tokio::sync::mpsc::channel(1);
+    let request = subc_protocol::Frame::build(
+        subc_protocol::FrameType::Request,
+        crate::control_flags(),
+        0,
+        0,
+        7,
+        br#"{"op":"health.check"}"#.to_vec(),
+    )
+    .unwrap();
+    let mut wrong = report();
+    for sentence in [Sentence::SavesSlowly, Sentence::RemovalRefused] {
+        degrade_health(&mut wrong, "reason", Some(sentence));
+    }
+    let answer = wrong.clone().into_answer();
+    crate::control::send_control_response(&request, &writer, answer)
+        .await
+        .unwrap();
+    let body = replies.recv().await.unwrap().body;
+    let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        sent["causes"],
+        serde_json::json!([
+            {"code": "removal_refused", "group": "permission"},
+            {"code": "saves_slowly", "group": "disk"},
+        ])
+    );
+    let old: ModuleControlResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(old, wrong.into_response());
+    assert_eq!(
+        serde_json::to_vec(&report().into_answer()).unwrap(),
+        serde_json::to_vec(&report().into_response()).unwrap(),
+        "nothing wrong: no new member"
+    );
+}
