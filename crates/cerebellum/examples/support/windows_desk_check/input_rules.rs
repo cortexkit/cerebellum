@@ -486,7 +486,7 @@ pub(super) fn person_problems(
         "reply_does_not_name_the_person",
     );
     let typed = field.encode_utf16().count();
-    let certain = confirmed.unwrap_or(0) * PIECE;
+    let confirmed = confirmed.unwrap_or(0);
     check(
         &mut problems,
         text.starts_with(field) && field.len() < text.len(),
@@ -494,7 +494,8 @@ pub(super) fn person_problems(
     );
     check(
         &mut problems,
-        (certain..=certain + PIECE).contains(&typed),
+        // A piece ends early when the app has to leave the front, so it can be shorter.
+        (confirmed..=(confirmed + 1) * PIECE).contains(&typed),
         "more_or_less_than_one_piece_beyond_the_reply",
     );
     check(
@@ -927,10 +928,10 @@ mod tests {
         let reply = stopped(3);
         assert_eq!(confirmed_pieces(&reply), Some(3));
         assert_eq!(person_seen(&reply, 0), Person::Stopped);
-        for typed in [96, 100, 128] {
+        for typed in [3, 59, 96, 128] {
             assert!(person_problems(&seen(&reply), &text[..typed], &text, 0).is_empty());
         }
-        for typed in [95, 129] {
+        for typed in [2, 129] {
             assert_eq!(
                 person_problems(&seen(&reply), &text[..typed], &text, 0),
                 ["more_or_less_than_one_piece_beyond_the_reply"]
