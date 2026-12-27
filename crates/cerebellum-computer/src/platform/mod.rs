@@ -2416,6 +2416,9 @@ struct HookedHost<'a, H> {
     /// application to put back.
     previous: Option<Option<u32>>,
     registration: Registration,
+    /// The platform refused to front the target before it asked for permission,
+    /// because the person had just touched the desk, for example.
+    platform_refused: bool,
     dispatching: bool,
     decided: Option<HookedRestore>,
     /// The decision of a first front that only measured the restore, once
@@ -2553,8 +2556,10 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
             self.registration = Registration::Registered { prevented: true };
             let registration = &mut self.registration;
             let dispatching = &mut self.dispatching;
+            let mut asked = false;
             // The write itself starts only before the reserve does.
             let requested = self.inner.request_front_while(pid, &mut || {
+                asked = true;
                 if *dispatching || stopped() || cutoff.closed() || !hooks.target_front_permitted() {
                     return None;
                 }
@@ -2568,6 +2573,7 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
                 *dispatching = true;
                 Some(leave)
             });
+            self.platform_refused = !asked;
             self.cutoff
                 .native_call(started, crate::fronting_clock::now());
             // A platform can complete activation before its request returns.
@@ -2859,6 +2865,7 @@ pub(crate) fn run_hooked_fronted_with_predictor<
         target: plan.target_pid,
         previous: None,
         registration: Registration::NotYet,
+        platform_refused: false,
         dispatching: false,
         decided: None,
         measured: None,
@@ -2904,7 +2911,11 @@ pub(crate) fn run_hooked_fronted_with_predictor<
             outcome.report.restore = hooked
                 .measured
                 .map_or(RestoreStatus::NotNeeded, |measured| measured.restore);
-            outcome.report.stop = Some(BracketStop::Cancelled);
+            outcome.report.stop = Some(if hooked.platform_refused {
+                BracketStop::FrontFailed
+            } else {
+                BracketStop::Cancelled
+            });
             outcome.deferred_restore = None;
         }
         Registration::Registered { prevented: false } => {

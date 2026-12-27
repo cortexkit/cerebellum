@@ -101,7 +101,6 @@ impl Script {
         #[cfg(not(target_os = "linux"))]
         let driver = computer_capability::NativeComputerPlatformDriver::default;
         let plane = ComputerPlane::with_synthetic_driver(
-            computer_capability::computer_audit(crate::JournalPersistence::Isolated).unwrap(),
             driver,
         )
         .with_permission_liveness(PermissionLivenessReport::from_results([
