@@ -166,6 +166,20 @@ impl AbilityPlane {
         json!({"tokens": tokens})
     }
 
+    /// For settings tests: nothing can be listed from any store, for this reason.
+    pub(crate) fn for_refused_access_tests(platform: Platform, reason: &'static str) -> Self {
+        struct Refusing(&'static str);
+        impl StatusSource for Refusing {
+            fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
+                let refused = |&token| (token, Availability::unavailable(self.0));
+                Ok(tokens.iter().map(refused).collect())
+            }
+        }
+        // A system that is too old is refused before anything is read.
+        let system_is_new_enough = reason != "os_unsupported";
+        Self::new(platform, Arc::new(Refusing(reason)), system_is_new_enough)
+    }
+
     pub(crate) fn for_access_tests(
         platform: Platform,
         choices: Arc<Mutex<Vec<serving::ScopeChoice>>>,

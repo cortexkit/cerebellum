@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount, Rule};
+use crate::test_support::cause_samples;
 use crate::test_support::mail_vectors::{self, ACCOUNT, MESSAGE, SCOPE};
 
 const AGENT: &str = "settings-agent";
@@ -161,6 +162,8 @@ mod outstanding {
         let rule = f.allow().await;
         let outstanding = f.outstanding_send(&rule, &[&rule.rule_id]);
         let removed = f.revoke_rule(&rule.rule_id).await;
+        let name = "permissions.revoke.save_unconfirmed";
+        cause_samples::sample(name, FrameType::Response, &removed);
         assert_eq!(removed, unconfirmed_rule_removal());
         assert!(f.rows().await.is_empty(), "the withdrawal was not saved");
         // Asking again does not turn the outstanding call into a confirmation.
@@ -177,6 +180,8 @@ mod outstanding {
         let _outstanding = f.outstanding_send(&rule, &[]);
         let params = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
         let off = f.settings(ability_access::REVOKE, &params).await;
+        let name = "ability_access.revoke.save_unconfirmed";
+        cause_samples::sample(name, FrameType::Response, &off);
         assert_eq!(off, unconfirmed());
         mail_vectors::recording(
             "withdrawals-unconfirmed.json",
@@ -337,6 +342,8 @@ mod outstanding {
         assert_eq!(off, unconfirmed());
         let params = json!({"agent_id":AGENT});
         let during = f.settings(ability_access::LIST, &params).await;
+        let of = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
+        let get = f.settings(ability_access::GET, &of).await;
         drop(outstanding);
         let after = f.settings(ability_access::LIST, &params).await;
         // A build with the mail for one address lists that ability, too.
@@ -345,6 +352,10 @@ mod outstanding {
             abilities.retain(|row| row["ability"] != cerebellum_ability::package::MAIL_ADDRESS);
             list
         });
+        for (name, reply) in [("list", &during), ("get", &get)] {
+            let name = format!("ability_access.{name}.withdrawal");
+            cause_samples::sample(&name, FrameType::Response, reply);
+        }
         mail_vectors::recording(
             "withdrawal-list.json",
             &json!([

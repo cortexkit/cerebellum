@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     ability::{host_builtin, host_builtin_reviewed, MAIL_DRAFTS},
-    test_support::mail_address_samples::sample,
+    test_support::{cause_samples, mail_address_samples::sample},
 };
 
 /// The one Fonso the fixture knows by name.
@@ -35,7 +35,15 @@ async fn exchange(f: &Fixture, request: &str, reply: &str, body: Value) -> Value
     );
     assert!(outgoing.try_recv().is_err(), "one terminal reply");
     sample(&format!("{reply}.reply"), &answer.body);
-    super::body(&answer)
+    let answer_body = super::body(&answer);
+    if matches!(
+        reply,
+        "address-invalid" | "address-taken" | "address-taken.items"
+    ) {
+        let name = format!("ability_access.{}", reply.replace('-', "_"));
+        cause_samples::sample(&name, answer.header.ty, &answer_body);
+    }
+    answer_body
 }
 
 fn save(f: &Fixture, agent: &str, address: &str) {

@@ -350,6 +350,8 @@ async fn during_a_pause_nobody_hears_that_an_unknown_permission_is_gone() {
     let (kind, reply) = ask(&planes, REVOKE, row.clone()).await;
     assert_eq!(kind, subc_protocol::FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "permissions_unavailable");
+    let name = "permissions.revoke.catching_up";
+    crate::test_support::cause_samples::sample(name, kind, &reply);
     let message = reply["message"].as_str().unwrap();
     assert!(message.contains("still catching up"), "{message}");
     comes_again(&planes, &row_id(1, 0), None).await;

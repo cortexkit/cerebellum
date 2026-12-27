@@ -8,6 +8,8 @@ use cerebellum_ability::{
     Platform, Token,
 };
 
+use subc_protocol::FrameType;
+
 use super::{
     fixture_io::catalog_io,
     grant_effects::{invoke, reply, seed, settings, tool_facts},
@@ -28,6 +30,7 @@ use crate::{
         route::BoxFuture,
         wire, Reply, ScriptedCingulate,
     },
+    test_support::cause_samples,
     Planes,
 };
 
@@ -227,6 +230,15 @@ async fn a_withdrawal_removes_another_agents_permission_only_with_an_uninstalled
 }
 
 #[tokio::test]
+async fn settings_say_that_the_copy_of_an_ability_is_damaged() {
+    let world = World::new(Known::Altered).await;
+    let answer = world.setting("ability_access.get", world.name).await;
+    assert_eq!(answer["outcome"], "ability_copy_invalid");
+    let name = "ability_access.get.ability_copy_invalid";
+    cause_samples::sample(name, FrameType::Response, &answer);
+}
+
+#[tokio::test]
 async fn using_an_ability_removes_only_the_permissions_of_an_uninstalled_one() {
     for (known, outcome, kept) in [
         (Known::Hidden, "ability_unknown", [true; 2]),
@@ -369,7 +381,9 @@ async fn the_first_empty_catalog_waits_before_calls_can_remove_restored_permissi
         "outcome": "unavailable",
         "remedy": "The list of installed abilities is being checked. Try again in a minute.",
     });
-    assert_eq!(world.setting("ability_access.get", GONE).await, checking);
+    let answer = world.setting("ability_access.get", GONE).await;
+    cause_samples::sample("ability_access.get.checking", FrameType::Response, &answer);
+    assert_eq!(answer, checking);
     assert_eq!(reply(&invoke(&world.planes, GONE, true).await), checking);
     assert_eq!(saved(&world.install, GONE), [true; 2]);
     assert_announced(&world.install, GONE, [true; 2]);

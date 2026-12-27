@@ -3,6 +3,7 @@
 
 use super::grant::{allow, check_reply, confirmation, confirmed_lines, grant_lines, recv};
 use super::*;
+use crate::test_support::cause_samples;
 use std::sync::atomic::AtomicBool;
 
 pub(super) const CALENDAR: &str = "@cortexkit/ability-calendar";
@@ -428,10 +429,10 @@ async fn a_failed_save_keeps_the_earlier_grants_and_publishes_nothing() {
     start(&f, &writer, 7, &params).await;
     let check = confirmation(&mut outgoing, SUMMARY).await;
     allow(&f, check);
-    assert_eq!(
-        reply(&mut outgoing, 7).await,
-        refusal("ability_grants_unavailable")
-    );
+    let refused = reply(&mut outgoing, 7).await;
+    let name = "ability_access.grant.items.not_saved";
+    cause_samples::sample(name, FrameType::Response, &refused);
+    assert_eq!(refused, refusal("ability_grants_unavailable"));
     assert_eq!(f.store().save_count(), saves + 1);
     assert_eq!(fs::read(&path).unwrap(), before);
     let kept = f.store().snapshot(AGENT, CALENDAR).unwrap().row.unwrap();

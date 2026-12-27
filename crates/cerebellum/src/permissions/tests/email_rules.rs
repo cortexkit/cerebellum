@@ -86,6 +86,10 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
         let (ty, reply) = call(&planes, aggregator(), method, params).await;
         assert_eq!(ty, FrameType::Error);
         assert_eq!(reply["code"], "permissions_unavailable");
+        if method == REVOKE {
+            let name = "permissions.revoke.email_rules_unavailable";
+            crate::test_support::cause_samples::sample(name, ty, &reply);
+        }
         assert!(reply.get("grants").is_none());
     }
 }

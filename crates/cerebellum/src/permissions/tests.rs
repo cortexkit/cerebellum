@@ -7,7 +7,7 @@ use crate::browser_standing_grants::WallClock;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use crate::email_rules::DenialCheck;
 use crate::management;
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{cause_samples, HANG_GUARD};
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -719,6 +719,9 @@ async fn provider_reports_unreadable_and_write_failed_stores_as_errors() {
         .await;
         assert_eq!(ty, FrameType::Error);
         assert_eq!(reply["code"], "permissions_unavailable");
+        if method == REVOKE {
+            cause_samples::sample("permissions.revoke.unreadable", ty, &reply);
+        }
     }
     let store = Arc::new(
         AgentGrants::open(
@@ -736,6 +739,7 @@ async fn provider_reports_unreadable_and_write_failed_stores_as_errors() {
     let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":"grt_01"})).await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(reply["code"], "permissions_unavailable");
+    cause_samples::sample("permissions.revoke.not_saved", ty, &reply);
     // The rows with an end ended with the module that saved them.
     let (mut ended, unchanged): (Vec<_>, _) = corpus_rows()
         .into_iter()

@@ -5,7 +5,11 @@ use super::{
 };
 #[cfg(target_os = "linux")]
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
-use crate::{ability_catalog::report_intent::Kind, HealthState, Planes};
+use subc_protocol::FrameType;
+
+use crate::{
+    ability_catalog::report_intent::Kind, test_support::cause_samples, HealthState, Planes,
+};
 
 mod codemode_sample;
 mod key_isolation;
@@ -286,7 +290,10 @@ async fn key_then_revocation_then_platform_refuse_without_loading_package_bytes(
         install.set_host_reviewed(reviewed);
         let before = install.grants.snapshot(AGENT, name).unwrap();
         assert_eq!(reply(&invoke(&planes, name, true).await)["outcome"], code);
-        assert_eq!(grant(&planes, AGENT, name, "unused").await["outcome"], code);
+        let refused = grant(&planes, AGENT, name, "unused").await;
+        let sample = format!("ability_access.grant.{code}");
+        cause_samples::sample(&sample, FrameType::Response, &refused);
+        assert_eq!(refused["outcome"], code);
         assert_eq!(install.grants.snapshot(AGENT, name).unwrap(), before);
         let listing = list(&planes).await;
         assert_eq!(
@@ -319,7 +326,10 @@ async fn linux_app_reach_is_listed_but_unenforceable_without_loading_the_copy() 
     let planes = planes(&home, &install);
     let code = "reach_unenforceable";
     assert_eq!(reply(&invoke(&planes, ROOT, true).await)["outcome"], code);
-    assert_eq!(grant(&planes, AGENT, ROOT, "unused").await["outcome"], code);
+    let refused = grant(&planes, AGENT, ROOT, "unused").await;
+    let sample = format!("ability_access.grant.{code}");
+    cause_samples::sample(&sample, FrameType::Response, &refused);
+    assert_eq!(refused["outcome"], code);
     assert_eq!(
         list(&planes)
             .await
@@ -569,7 +579,7 @@ async fn recorded_list_frame(planes: &Planes) -> subc_protocol::Frame {
         serde_json::json!({"agent_id": AGENT}),
     )
     .await;
-    assert_eq!(frame.header.ty, subc_protocol::FrameType::Response);
+    assert_eq!(frame.header.ty, FrameType::Response);
     frame
 }
 
