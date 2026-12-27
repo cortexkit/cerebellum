@@ -190,7 +190,8 @@ fn excluded_names() -> &'static BTreeSet<String> {
 }
 
 fn fold(name: &str) -> String {
-    // Mail and servers store the same name with whole letters or with letters and marks.
+    // Mail and servers write an accented letter as one character, or as a letter followed
+    // by a combining mark.
     let whole: String = name.nfc().collect();
     let mut folded = String::with_capacity(whole.len());
     for c in whole.chars() {
