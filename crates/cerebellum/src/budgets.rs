@@ -1147,8 +1147,8 @@ const fn reply_max_ms(queue_ms: u64, park_ms: u64, work_ms: u64) -> u64 {
 // Admission counts the shared worker-wait and begin-write deadline only once.
 // computer_use: 6,000 + 264,300 + 120,000 + 131,300 + 6,000 + 6,000
 // + 130,001 = 663,601 ms. open_app's 120,000-ms launch ceiling dominates
-// work and queue; its 131,300 ms of work includes waiting up to 1,000 ms for
-// the fronting lock and 300 ms for the app to come to the front.
+// work and queue; its 131,300 ms of work includes up to 1,000 ms to wait for
+// another call to release control of focus and 300 ms to bring the app forward.
 // Egress covers the current writer batch, the queued channel buffer at
 // EGRESS_MIN_BYTES_PER_S, and two flushes.
 pub const COMPUTER_REPLY_MAX_MS: u64 = reply_max_ms(
