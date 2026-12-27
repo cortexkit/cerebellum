@@ -1690,6 +1690,8 @@ pub enum DriverError {
     AccessibilityUnreadable(AccessibilityReadFailure),
     /// Observed dispatch stopped before all of its events could be posted.
     ObservedDispatchAborted(crate::dispatch::AbortDecision),
+    /// The foreground window was found to have administrator rights before posting.
+    AdministratorWindow,
     /// An observed stop whose paired release could not be confirmed. Keep
     /// both the stop evidence and held-state disposition for the reply and cleanup.
     ObservedSequenceFailed {
@@ -1734,6 +1736,7 @@ impl fmt::Display for DriverError {
             Self::ObservedDispatchAborted(abort) => {
                 write!(f, "observed dispatch aborted: {:?}", abort.reason)
             }
+            Self::AdministratorWindow => f.write_str("administrator window in front"),
             Self::ObservedSequenceFailed { abort, failure } => write!(
                 f,
                 "observed dispatch aborted after {} post call(s): {:?}; held state {:?}",

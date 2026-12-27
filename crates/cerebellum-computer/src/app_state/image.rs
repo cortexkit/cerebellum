@@ -24,6 +24,8 @@ pub enum ImageUnavailable {
     FrontingBoundExceeded,
     /// The observed fronting bracket could not complete.
     FrontingUnavailable,
+    /// The foreground window had administrator rights, so the picture could not front the app.
+    AdministratorWindow,
     /// The previous frontmost application could not be restored.
     RestoreFailed,
     #[cfg(target_os = "linux")]
@@ -49,6 +51,9 @@ impl ImageUnavailable {
             Self::ImageNeedsTakeover => "image_needs_takeover",
             Self::FrontingBoundExceeded => "fronting_bound_exceeded",
             Self::FrontingUnavailable => "fronting_unavailable",
+            Self::AdministratorWindow => {
+                crate::dispatch::NotFrontedReason::AdministratorWindowInFront.as_str()
+            }
             Self::RestoreFailed => "restore_failed",
             #[cfg(target_os = "linux")]
             Self::PictureUnattributable => "picture_unattributable",

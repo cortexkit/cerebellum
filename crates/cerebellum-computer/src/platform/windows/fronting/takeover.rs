@@ -683,8 +683,14 @@ pub(in crate::platform::windows) fn dispatch_takeover(
         ))?;
     let foreground = foreground_window_number()
         .and_then(|hwnd| Binding::read(hwnd, None, proof_end))
-        .filter(Binding::safe_integrity)
         .ok_or(DriverError::Unsupported("Windows foreground unavailable"))?;
+    match foreground.preflight_integrity() {
+        super::TokenIntegrity::Elevated => return Err(DriverError::AdministratorWindow),
+        super::TokenIntegrity::Unreadable => {
+            return Err(DriverError::Unsupported("Windows foreground unavailable"));
+        }
+        super::TokenIntegrity::Safe => {}
+    }
     let deadline = Instant::now() + MAX_SEQUENCE;
     let floor = || {
         !cancelled()

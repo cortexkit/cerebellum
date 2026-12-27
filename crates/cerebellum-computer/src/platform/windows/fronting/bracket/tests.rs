@@ -11,6 +11,7 @@ struct Screen {
     front: Option<u32>,
     desktop_safe: bool,
     original_safe: bool,
+    original_elevated: bool,
     original_present: bool,
     deny_front: bool,
     accept_without_move: bool,
@@ -28,6 +29,7 @@ impl Default for Screen {
             front: Some(ORIGINAL),
             desktop_safe: true,
             original_safe: true,
+            original_elevated: false,
             original_present: true,
             deny_front: false,
             accept_without_move: false,
@@ -82,6 +84,16 @@ impl Desktop for Desk {
     }
     fn safe_integrity(&self, window: &u32) -> bool {
         *window != ORIGINAL || self.screen.lock().unwrap().original_safe
+    }
+    fn previous_integrity_stop(&self, window: &u32) -> Option<BracketStop> {
+        let integrity = if *window == ORIGINAL && self.screen.lock().unwrap().original_elevated {
+            TokenIntegrity::Elevated
+        } else if self.safe_integrity(window) {
+            TokenIntegrity::Safe
+        } else {
+            TokenIntegrity::Unreadable
+        };
+        integrity_refusal(integrity).map(PreflightRefusal::bracket_stop)
     }
     fn shortcut_leaves_app(&self) -> bool {
         self.screen.lock().unwrap().shortcut_taken
@@ -1046,6 +1058,40 @@ fn native_preflight_distinguishes_refusals_and_blocks_posting() {
     // Native dispatch still refuses at the token read, before rechecking the route.
     check::<false>(true, true, elevated, false, Err(Elevated), 3);
     check::<false>(true, true, None, false, Err(UnreadableIntegrity), 3);
+}
+
+#[test]
+fn only_known_elevation_gets_the_administrator_window_stop() {
+    for (token, stop) in [
+        (
+            Some(TokenFacts {
+                elevated: false,
+                integrity_rid: 0x3000,
+            }),
+            BracketStop::AdministratorWindow,
+        ),
+        (None, BracketStop::ObserverUnavailable),
+    ] {
+        let native = foreground_preflight::<false, _>(
+            || true,
+            || Some(()),
+            |()| token_integrity(token),
+            |()| true,
+        );
+        assert_eq!(native.unwrap_err().bracket_stop(), stop);
+
+        let screen = Screen {
+            original_elevated: token.is_some(),
+            original_safe: false,
+            ..Screen::default()
+        };
+        let echo = Arc::new(Echo::default());
+        let (report, desk) = picture(screen, Some(echo.clone()), |_| panic!("unsafe foreground"));
+        assert_eq!(report.stop, Some(stop));
+        assert_eq!(report.posts_returned, 0);
+        assert_eq!(echo.0.load(Ordering::Relaxed), 0);
+        assert!(desk.screen.lock().unwrap().writes.is_empty());
+    }
 }
 
 #[test]

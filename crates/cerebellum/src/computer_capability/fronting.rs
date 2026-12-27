@@ -367,9 +367,11 @@ pub(crate) fn not_fronted_reply(fronting: Fronting) -> Value {
     let reason = fronting
         .not_fronted_reason
         .unwrap_or(NotFrontedReason::FrontFailed);
-    // A target never read is answered with its remedy alone, which already
-    // says what to do in a sentence of its own.
-    let remedy = if reason == NotFrontedReason::TargetNotRead {
+    // These remedies already say what to do in sentences of their own.
+    let remedy = if matches!(
+        reason,
+        NotFrontedReason::TargetNotRead | NotFrontedReason::AdministratorWindowInFront
+    ) {
         reason.remedy().to_owned()
     } else {
         format!("Nothing was done: {}.", reason.remedy())

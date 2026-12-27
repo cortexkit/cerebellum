@@ -1137,6 +1137,10 @@ fn refusal_lines(object: &Map<String, Value>, code: &str, lines: &mut Vec<String
 /// happens (the check can also be unreadable, or fail to prepare), so the
 /// line names the check that failed, and when it ran, never a cover.
 fn image_unavailable_line(reason: &str, detail: Option<&Value>) -> String {
+    let administrator = cerebellum_computer::dispatch::NotFrontedReason::AdministratorWindowInFront;
+    if reason == administrator.as_str() {
+        return administrator.remedy().to_owned();
+    }
     let stage = detail.and_then(|detail| text_of(detail, "stage"));
     if reason == "window_covered_may_be_stale" {
         return match stage {
