@@ -17,13 +17,20 @@
   let enabled = true;
   let activeMark;
   let lastStamp;
+  const DEFAULT_STAMP_WINDOW_MS = 2;
+  // Windows Chrome processes can sample the system clock up to a minute
+  // apart while it slews. The agent's stamp is at least a second old. To
+  // match it, a person's event would have to wait behind a page hung for
+  // about a second, arrive after the mark, and have the same key or point.
+  const MAX_STAMP_WINDOW_MS = 32;
+  const MIN_STAMP_BACKDATE_MS = 1000;
   // As long as the worker waits for a command's reply (DEADLINES.reply in
   // errors.mjs). A page can take seconds between the events of one click, in
   // its own handlers or on a busy computer. Time isn't what tells the agent's
   // events apart, the stamp is. So this only bounds a mark whose close was lost.
   const MARK_LIFE_MS = 30000;
   // Only a worker with the probe's diagnostics opt-in asks, in its marks, for
-  // the miss code and stamp offset of unattributed events. Without it, history
+  // stamp offsets and the miss code of unattributed events. Without it, history
   // carries no per-event timing of the person's input relative to the agent's
   // marks. The latest mark decides, so the opt-in also covers events after it.
   let diagnostics = false;
@@ -155,7 +162,8 @@
     && (expected.key === undefined || expected.key === event.key)
     && (expected.button === undefined || expected.button === event.button)
     && (expected.x === undefined || Math.abs(expected.x - Math.round(event.clientX)) <= 1 && Math.abs(expected.y - Math.round(event.clientY)) <= 1);
-  const stampMatch = (mark, event) => mark.stamp !== undefined && event.timeStamp > 0 && Math.abs(event.timeStamp - mark.stamp) <= 2;
+  const stampMatch = (mark, event) => mark.stamp !== undefined && event.timeStamp > 0
+    && Math.abs(event.timeStamp - mark.stamp) <= mark.stampWindowMs;
   // When an event makes Chrome click something else, that click is trusted and
   // keeps the first event's timeStamp: a label's click on its control, Enter on
   // a link, Space on a summary. Neither a page nor a person can give an event
@@ -171,9 +179,10 @@
   // Probe diagnostics only (see `diagnostics`): name the first rule an
   // unattributed event failed, and how far its timeStamp was from the mark's
   // stamp, in tenths of a millisecond. Neither carries page content.
+  const diagnosticOffset = (mark, event) => diagnostics && mark.stamp !== undefined && event.timeStamp > 0
+    ? { offsetTenthsMs: Math.max(-600000, Math.min(600000, Math.round((event.timeStamp - mark.stamp) * 10))) } : {};
   const missed = (mark, event) => {
-    const offset = mark.stamp !== undefined && event.timeStamp > 0
-      ? { offsetTenthsMs: Math.max(-600000, Math.min(600000, Math.round((event.timeStamp - mark.stamp) * 10))) } : {};
+    const offset = diagnosticOffset(mark, event);
     const declared = mark.expectations.filter(expected => expected.kind === event.type);
     if (!declared.length) return { miss: "undeclared", ...offset };
     const fitting = declared.filter(expected => fieldsMatch(expected, event));
@@ -229,7 +238,7 @@
         taskEnd.port2.postMessage(mark.anchor.id);
       }
     }
-    return { agent: mark.id };
+    return { agent: mark.id, ...(!expected.anchor && diagnosticOffset(mark, event)) };
   };
   const observe = (event) => {
     if (!event.isTrusted || !isAlive()) return;
@@ -263,14 +272,17 @@
       dropMark();
       diagnostics = message.diagnostics === true;
       const age = performance.now();
+      const stampWindowMs = Number.isFinite(message.stampWindowMs)
+        && message.stampWindowMs >= DEFAULT_STAMP_WINDOW_MS && message.stampWindowMs <= MAX_STAMP_WINDOW_MS
+        ? message.stampWindowMs : DEFAULT_STAMP_WINDOW_MS;
       const wallStamp = Math.round(message.timestamp * 1000);
       const wall = Date.now();
       const offset = Number.isFinite(message.timestamp) ? edgeOffset() : undefined;
       const stamp = offset === undefined ? NaN : message.timestamp * 1000 - offset;
-      const valid = Number.isFinite(stamp) && stamp > 2 && wall - wallStamp >= 1000
-        && (lastStamp === undefined || wallStamp - lastStamp >= 5);
-      if (valid) lastStamp = wallStamp;
-      const mark = { id: message.mark, stamp: valid ? stamp : undefined, expectations: message.expectations, pageEdits: message.pageEdits === true, expires: age + MARK_LIFE_MS };
+      const valid = Number.isFinite(stamp) && stamp > stampWindowMs && wall - wallStamp >= MIN_STAMP_BACKDATE_MS
+        && (!lastStamp || wallStamp - lastStamp.wallStamp >= stampWindowMs + lastStamp.stampWindowMs + 1);
+      if (valid) lastStamp = { wallStamp, stampWindowMs };
+      const mark = { id: message.mark, stamp: valid ? stamp : undefined, stampWindowMs, expectations: message.expectations, pageEdits: message.pageEdits === true, expires: age + MARK_LIFE_MS };
       activeMark = mark;
       mark.timer = setTimeout(() => { if (activeMark === mark) dropMark(); }, MARK_LIFE_MS);
       reply({ ...observation(), age, mark: mark.id, stampAccepted: valid });

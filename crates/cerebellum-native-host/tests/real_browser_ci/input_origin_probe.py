@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -12,11 +13,21 @@ import time
 
 
 STAMP_AGE_SECONDS = 30
-STAMP_TOLERANCE_MS = 2
 OBSERVED_KINDS = ("pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick",
                   "wheel", "keydown", "keypress", "keyup", "beforeinput", "input")
 DERIVED_KINDS = {"keypress", "beforeinput", "input", "click"}
 SENTINEL = Path(__file__).resolve().parents[4] / "extension" / "sentinel.js"
+
+
+def stamp_window_ms():
+    constant = "MAX_STAMP_WINDOW_MS" if sys.platform == "win32" else "DEFAULT_STAMP_WINDOW_MS"
+    source = SENTINEL.read_text(encoding="utf-8")
+    match = re.search(rf"^  const {constant} = (\d+);$", source, re.MULTILINE)
+    assert match, f"sentinel no longer declares {constant}"
+    return int(match[1])
+
+
+STAMP_TOLERANCE_MS = stamp_window_ms()
 
 
 def sentinel_edge_offset():
@@ -97,10 +108,11 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                control_for=None, coalescing=False, os_control=False, editor_command=None):
         base_stamp = time.time() - STAMP_AGE_SECONDS
         stamp_count = sum(stamped for _, _, stamped in commands)
-        # A burst's stamps are 50 ms apart so they remain distinguishable
-        # even if Chrome rounds event timestamps. Shift the whole group if
-        # the host clock repeats a time already used by another command.
-        offsets = [i * 0.050 for i in reversed(range(stamp_count))]
+        # Leave at least 50 ms between stamps and keep their match windows
+        # disjoint. Shift the whole group if the host clock repeats a time
+        # already used by another command.
+        spacing = max(50, 2 * STAMP_TOLERANCE_MS + 1) / 1000
+        offsets = [i * spacing for i in reversed(range(stamp_count))]
         while any(base_stamp - offset in stamps_used for offset in offsets):
             base_stamp -= 0.001
         timestamps = iter(base_stamp - offset for offset in offsets)

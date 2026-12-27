@@ -730,13 +730,15 @@ test("the matching close drops every unconsumed expectation", () => {
 test("history and notifications contain no expected code, point, button, or element reference", () => {
   // Outside the probe, an unattributed event carries only its sequence,
   // observation time and kind. A mark sent with the probe's diagnostics
-  // opt-in adds a closed miss code and, when the mark has a stamp, the
-  // event's offset from that stamp in tenths of a millisecond.
+  // opt-in adds a closed miss code and, for stamped events, the offset
+  // from that stamp in tenths of a millisecond, even when it matches.
   const misses = ["no_mark", "undeclared", "fields", "stamp", "derived", "no_anchor"];
   const scan = (observations, diagnostics) => {
     for (const { interactions } of observations) for (const event of interactions) {
       const keys = Object.keys(event).sort();
-      if (event.agent) assert.deepEqual(keys, ["agent", "at", "kind", "sequence"]);
+      if (event.agent) {
+        assert.deepEqual(keys, diagnostics ? ["agent", "at", "kind", "offsetTenthsMs", "sequence"] : ["agent", "at", "kind", "sequence"]);
+      }
       else if (!diagnostics) assert.deepEqual(keys, ["at", "kind", "sequence"]);
       else {
         assert.deepEqual(keys.filter(key => key !== "offsetTenthsMs"), ["at", "kind", "miss", "sequence"]);
@@ -762,7 +764,7 @@ test("history and notifications contain no expected code, point, button, or elem
     const sampled = s.send("sample");
     scan([...s.messages, sampled], diagnostics);
     assert.deepEqual(sampled.interactions.map(event => [event.agent, event.miss, event.offsetTenthsMs]), [
-      ["one", undefined, undefined], ["one", undefined, undefined],
+      ["one", undefined, diagnostics ? 0 : undefined], ["one", undefined, diagnostics ? 0 : undefined],
       diagnostics ? [undefined, "undeclared", 0] : [undefined, undefined, undefined],
       diagnostics ? [undefined, "no_mark", undefined] : [undefined, undefined, undefined],
     ], `diagnostics: ${diagnostics}`);

@@ -14,9 +14,9 @@ const send = fields => {
   return reply;
 };
 globalThis.clockSlewProbe = {
-  mark(id, timestamp) {
+  mark(id, timestamp, stampWindowMs) {
     return send({ operation: 'mark', mark: id, timestamp, diagnostics: true,
-                  stampWindowMs: 32, expectations: [{ kind: 'wheel', x: 40, y: 35 }] });
+                  stampWindowMs, expectations: [{ kind: 'wheel', x: 40, y: 35 }] });
   },
   collect(id, previousSequence) {
     const rows = send({ operation: 'sample' }).interactions.filter(row => row.sequence > previousSequence);

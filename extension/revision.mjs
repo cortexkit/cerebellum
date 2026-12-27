@@ -85,6 +85,9 @@
 // It no longer takes for the person's what a page answers to the agent's own
 // click or key, also on a slow computer, confirms a key by where it arrived, and
 // names in the refusal what counted.
+// Revision 44 keeps the agent's own input recognizable when Windows slews its
+// clock. The plans and answers are unchanged; older copies still work without
+// this repair.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 43;
+export const EXTENSION_REVISION = 44;

@@ -188,6 +188,7 @@ async fn guarded_navigation_dispatches_from_the_revision_that_splits_page_loads(
         Some(EXTENSION_REVISION + 1),
         None,
         Some(38),
+        Some(43),
     ] {
         fixture.state.lock().unwrap().extension_revision = Some(found);
         let before = sent(&fixture, "cdp").len();
@@ -204,7 +205,7 @@ async fn guarded_navigation_dispatches_from_the_revision_that_splits_page_loads(
             None,
         )
         .await;
-        if found == Some(38) {
+        if matches!(found, Some(38 | 43)) {
             assert!(
                 reply.is_ok(),
                 "revision {found:?} must reach Dispatch: {reply:?}"

@@ -9,12 +9,13 @@ import sys
 import time
 
 from clock_step_probe import WindowsClock
-from input_origin_probe import SENTINEL, STAMP_AGE_SECONDS, prepare_tab, wait_for_stamp_age
+from input_origin_probe import SENTINEL, STAMP_AGE_SECONDS, STAMP_TOLERANCE_MS, prepare_tab, wait_for_stamp_age
 
 
 SLEW_PPM = 500
 BASELINE_SECONDS = 60
 SLEW_SECONDS = 180
+SLEW_SAMPLES_PER_SECOND = 10
 
 
 class Luid(ctypes.Structure):
@@ -98,28 +99,21 @@ def emit(label, result):
 def install_sentinel(evaluate):
     fixture = Path(__file__).with_name("clock-slew-listener.js").read_text(encoding="utf-8")
     sentinel = SENTINEL.read_text(encoding="utf-8")
-    # Record hits in the baseline fixture even though the shipped observer only
-    # diagnoses misses. The mark and matching rules are unchanged.
-    hook = "    const outcome = match(event);"
-    assert sentinel.count(hook) == 1, "sentinel diagnostic hook changed"
-    sentinel = sentinel.replace(hook, hook + """
-    if (diagnostics && outcome.agent && activeMark.stamp !== undefined) {
-      outcome.offsetTenthsMs = Math.round((event.timeStamp - activeMark.stamp) * 10);
-    }
-""")
     evaluate(f"(() => {{\n{fixture}\n{sentinel}\n}})()")
 
 
-def input_sample(number, phase, page, evaluate, exited, wait_for):
+def input_sample(number, phase, last_stamp_ms, page, evaluate, exited, wait_for):
     mark = json.dumps(f"{phase}:{number}")
+    stamp_ms = max(round(time.time() * 1000) - STAMP_AGE_SECONDS * 1000,
+                   last_stamp_ms + 2 * STAMP_TOLERANCE_MS + 1)
+    stamp = stamp_ms / 1000
     # Finding a clean tick of the renderer's wall clock can take another try.
     for _ in range(3):
-        stamp = time.time() - STAMP_AGE_SECONDS
-        reply = evaluate(f"clockSlewProbe.mark({mark}, {stamp!r})")
+        reply = evaluate(f"clockSlewProbe.mark({mark}, {stamp!r}, {STAMP_TOLERANCE_MS})")
         if reply["stampAccepted"]:
             break
     else:
-        return {"result": "mark_refused"}
+        return stamp_ms, {"result": "mark_refused"}
     page("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 40, "y": 35,
                                       "deltaX": 0, "deltaY": 1, "timestamp": stamp})
     rows = []
@@ -132,27 +126,40 @@ def input_sample(number, phase, page, evaluate, exited, wait_for):
     wait_for("the probe wheel event to arrive", collect, exited, 2)
     assert len(rows) == 1 and rows[0]["kind"] == "wheel", rows
     row = rows[0]
-    return {"result": "credited" if "agent" in row else "interaction_epoch_changed",
-            "offsetTenthsMs": row["offsetTenthsMs"], **({"miss": row["miss"]} if "miss" in row else {})}
+    return stamp_ms, {"result": "credited" if "agent" in row else "interaction_epoch_changed",
+                      "offsetTenthsMs": row["offsetTenthsMs"], **({"miss": row["miss"]} if "miss" in row else {})}
 
 
-def measure(phase, seconds, clock, page, evaluate, exited, wait_for):
+def counts(rows):
+    errors = [abs(row["offsetTenthsMs"]) for row in rows if "offsetTenthsMs" in row]
+    return {"attempts": len(rows), "maxAbsoluteOffsetMs": max(errors) / 10 if errors else None,
+            "refused": sum(row["result"] != "credited" for row in rows),
+            "markRefusals": sum(row["result"] == "mark_refused" for row in rows)}
+
+
+def measure(phase, seconds, clock, page, evaluate, exited, wait_for, *, frequency=1, last_stamp_ms=0):
     rows = []
+    slots = seconds * frequency
     start = time.monotonic()
     offset = clock.wall_offset_ns()
-    for number in range(seconds):
-        time.sleep(max(0, start + number - time.monotonic()))
-        row = input_sample(number, phase, page, evaluate, exited, wait_for)
-        rows.append(row)
-        emit("sample", {"phase": phase, "second": number, **row})
+    for number in range(slots):
+        time.sleep(max(0, start + number / frequency - time.monotonic()))
+        elapsed = time.monotonic() - start
+        # If Chrome took too long, don't send a burst to catch up. The summary
+        # accounts for skipped slots and reports counts for a 1 Hz cadence separately.
+        if elapsed >= (number + 1) / frequency:
+            continue
+        last_stamp_ms, row = input_sample(number, phase, last_stamp_ms, page, evaluate, exited, wait_for)
+        rows.append({**row, "slot": number})
+        emit("sample", {"phase": phase, "slot": number, "second": round(elapsed, 3), **row})
     time.sleep(max(0, start + seconds - time.monotonic()))
-    errors = [abs(row["offsetTenthsMs"]) for row in rows if "offsetTenthsMs" in row]
-    assert errors, f"no stamped events measured during {phase}"
-    summary = {"phase": phase, "attempts": len(rows), "maxAbsoluteOffsetMs": max(errors) / 10,
-               "refused": sum(row["result"] != "credited" for row in rows),
-               "markRefusals": sum(row["result"] == "mark_refused" for row in rows),
+    summary = {"phase": phase, **counts(rows), "skippedSlots": slots - len(rows), "samplesPerSecond": frequency,
                "observedWallRatePpm": (clock.wall_offset_ns() - offset) / (time.monotonic() - start) / 1000}
+    if frequency > 1:
+        summary["onePerSecond"] = counts([row for row in rows if row["slot"] % frequency == 0])
     emit("summary", summary)
+    assert summary["maxAbsoluteOffsetMs"] is not None, f"no stamped events measured during {phase}"
+    return last_stamp_ms
 
 
 def run(call, exited, wait_for):
@@ -173,11 +180,12 @@ def run(call, exited, wait_for):
             state = sync.stop_sync()
             emit("sync stopped", state)
             assert all(row["status"] == 0 for row in state["commands"]), state
-            measure("baseline", BASELINE_SECONDS, clock, page, evaluate, exited, wait_for)
+            last_stamp_ms = measure("baseline", BASELINE_SECONDS, clock, page, evaluate, exited, wait_for)
             rate = increment + round(increment * SLEW_PPM / 1_000_000)
             clock.set(rate, False)
             emit("applied", {"api": clock.api_name, "requestedPpm": SLEW_PPM, "adjustment": clock.read()})
-            measure("slewing", SLEW_SECONDS, clock, page, evaluate, exited, wait_for)
+            measure("slewing", SLEW_SECONDS, clock, page, evaluate, exited, wait_for,
+                    frequency=SLEW_SAMPLES_PER_SECOND, last_stamp_ms=last_stamp_ms)
         finally:
             try:
                 clock.set(saved_rate, disabled)

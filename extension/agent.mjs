@@ -946,7 +946,7 @@ export class Agent {
           }
           popups?.noteInput();
           try {
-            const timestamp = mark?.timestamp ?? this.epochs.cleanupTimestamp(state.tabId, frameId);
+            const timestamp = mark?.timestamp ?? await this.epochs.cleanupTimestamp(state.tabId, frameId);
             await bounded(this.chrome.debugger.sendCommand(target, method, { ...params, timestamp }), "reply");
             state.held.delete(key);
           } catch { unconfirmed = true; }
@@ -983,7 +983,7 @@ export class Agent {
 
   async waitForInputStamp(state, frameId) {
     for (;;) {
-      const { delay } = this.epochs.inputStamp(state.tabId, frameId);
+      const { delay } = await this.epochs.inputStamp(state.tabId, frameId);
       if (delay === 0) return;
       const remaining = () => Math.floor(state.replyDeadline - performance.now());
       if (!Number.isFinite(delay) || delay + 250 >= remaining()) throw observerUnavailable("sample_timeout");

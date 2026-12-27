@@ -844,14 +844,22 @@ look like the person's. Time doesn't tell the events apart; the stamp does.
 For each mouse or key command, the worker overwrites the CDP `timestamp` with
 a backdated stamp, in Unix seconds. The candidate backdate is the smaller of
 30 seconds and the last accepted sample's document age minus 200 ms. The worker
-may move the candidate forward to keep stamps for the same frame at least 5 ms
-apart, but never sends with a backdate under one second. A frame younger than
-1.2 seconds waits and is sampled again within the action deadline; if there is
-not enough time it refuses as `observer_unavailable` before sending that command.
+may move the candidate forward to keep the match windows of recent stamps
+disjoint: twice the window plus 1 ms (5 ms normally, 65 ms on Windows). The
+sentinel checks the gap again for consecutive marks in its frame. The worker
+never sends with a backdate under one second and allows a further 32 ms on
+Windows in case the renderer's wall clock lags behind. A young frame or a
+rapid batch of input may need to wait for the backdate to reach that floor. The
+worker waits and checks again that no new interaction changed the page's epoch.
+If the action deadline leaves too little time, it refuses as
+`observer_unavailable` before sending that command.
 The acknowledgement must confirm the document and an age no smaller than the
 sampled age. When the mark arrives, the sentinel converts the stamp to the
 document's timeline by subtracting the live offset `Date.now() -
-performance.now()`, and requires a nonzero `timeStamp` within 2 ms. Chrome 152
+performance.now()`, and requires a nonzero `timeStamp` within 2 ms, or 32 ms on
+Windows from extension revision 44. The worker asks Chrome for its platform
+once and sends the window with the mark. The sentinel uses 2 ms unless the mark
+specifies a finite number from 2 through 32 ms. Chrome 152
 and later convert the CDP stamp at dispatch with the browser's live wall and
 monotonic clocks, so the agent's event lands at the stamp minus that live
 offset. Chrome 151 and earlier used an offset fixed once per browser process;
@@ -876,8 +884,9 @@ document is created: after a sleep, a wall clock step or hours of clock
 slewing, every stamped event in an older document missed. Revision 32
 subtracted the floored `Date.now() - performance.now()`, up to 1 ms off.
 Windows Chrome re-reads the system clock in each process only every 60
-seconds, so after a wall clock step the agent's events can miss for up to a
-minute.
+seconds. During a clock slew these reads can disagree even when the worker just
+marked the event, so Windows needs the wider match window. A clock step bigger
+than that can still make the agent's events miss for up to a minute.
 
 A `timeStamp` of zero is never a match: Chrome clamps events before the
 document's time origin to zero, which is not
@@ -991,8 +1000,9 @@ code: `no_mark` (no mark was open), `undeclared` (no open expectation of its
 kind), `fields` (code, key, button or point differed), `stamp` (outside the
 stamp window), `derived` (the anchor, target or derived-event rule failed) or
 `no_anchor` (the anchor was already cleared). While a mark with a stamp is
-open, a missed event also carries `offsetTenthsMs`, its `timeStamp` minus the
-stamp in tenths of a millisecond, clamped to one minute. Outside the probe,
+open, misses and events credited by their stamp carry `offsetTenthsMs`, their
+`timeStamp` minus the stamp in tenths of a millisecond, clamped to one minute.
+Outside the probe,
 history never times the person's events against the agent's marks. The worker
 writes the miss fields only to the probe build's `input_unattributed`
 diagnostic, for an event counted during a plan, and never to a reply. The worker credits only a

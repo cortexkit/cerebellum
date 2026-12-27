@@ -20,6 +20,13 @@ const problemForMessage = reason => ({
 // How long the observer may take to acknowledge the mark of the next input.
 export const MARK_ACK_MS = 1000;
 
+const DEFAULT_STAMP_WINDOW_MS = 2;
+const WINDOWS_STAMP_WINDOW_MS = 32;
+const MIN_STAMP_BACKDATE_MS = 1000;
+const MAX_STAMP_BACKDATE_MS = 30_000;
+const CLEANUP_STAMP_BACKDATE_MS = 60_000;
+const stampSpacing = windowMs => 2 * windowMs + 1;
+
 // The trusted event types sentinel.js counts. Keep this list identical to its
 // `types` (a test compares them): a cause code names only one of these.
 export const OBSERVED_INPUT_EVENTS = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "keydown", "keypress", "keyup", "beforeinput", "input", "wheel", "touchstart", "touchend"];
@@ -50,6 +57,8 @@ export class InteractionEpochs {
     this.recentInputStamps = new Map();
     this.nextMark = 0;
     this.markPrefix = crypto.randomUUID();
+    this.inputStampWindow = bounded(Promise.resolve().then(() => chrome.runtime.getPlatformInfo()), "dispatch", MARK_ACK_MS)
+      .then(info => info?.os === "win" ? WINDOWS_STAMP_WINDOW_MS : DEFAULT_STAMP_WINDOW_MS, () => DEFAULT_STAMP_WINDOW_MS);
   }
 
   record(tabId) {
@@ -188,31 +197,43 @@ export class InteractionEpochs {
     action?.marks.clear();
   }
 
-  inputStamp(tabId, frameId) {
+  async inputStamp(tabId, frameId) {
+    const windowMs = await this.inputStampWindow;
+    const spacing = stampSpacing(windowMs);
+    // At the one-second floor, leave room for the Windows renderer's wall
+    // clock to lag the worker's. The renderer still checks its own floor.
+    const minBackdate = MIN_STAMP_BACKDATE_MS + (windowMs === WINDOWS_STAMP_WINDOW_MS ? windowMs : 0);
     const record = this.records.get(tabId);
     const age = record?.documents.get(frameId)?.age;
     const sentAt = Date.now();
     const last = record?.lastInputStamps.get(frameId) ?? -Infinity;
-    // Sampled age cannot grow ahead of the renderer's actual age. Moving the
-    // next stamp forward by 5 ms keeps its 2 ms match window disjoint.
-    let stamp = Math.max(last + 5, Math.ceil(sentAt - Math.min(30000, age - 200)));
-    // Two frame origins can round to the same wall time. Reserve each stamp
-    // across frames while it could still fall into a command's mark window.
-    const now = performance.now();
-    for (const [value, issued] of this.recentInputStamps) {
-      if (now - issued < 31000) break;
-      this.recentInputStamps.delete(value);
-    }
-    while (this.recentInputStamps.has(stamp)) stamp += 1;
-    return { stamp, age, sentAt, delay: Math.max(0, stamp + 1000 - sentAt) };
+    // Sampled age cannot grow ahead of the renderer's actual age. Leave both
+    // match windows and a gap between the last stamp and the next one.
+    const earliest = Math.max(last + spacing, Math.ceil(sentAt - Math.min(MAX_STAMP_BACKDATE_MS, age - 200)));
+    const stamp = this.separateInputStamp(earliest, spacing, 1);
+    return { stamp, age, sentAt, windowMs, minBackdate, delay: Math.max(0, stamp + minBackdate - sentAt) };
   }
 
-  cleanupTimestamp(tabId, frameId) {
+  separateInputStamp(stamp, spacing, direction) {
+    // A command can land in a different frame. Keep the same gap from
+    // recently issued stamps, even if two documents loaded at the same time.
+    const now = performance.now();
+    for (const [value, issued] of this.recentInputStamps) {
+      if (now - issued < MAX_STAMP_BACKDATE_MS + MIN_STAMP_BACKDATE_MS) break;
+      this.recentInputStamps.delete(value);
+    }
+    for (const value of [...this.recentInputStamps.keys()].sort((a, b) => direction * (a - b))) {
+      if (Math.abs(stamp - value) < spacing) stamp = value + direction * spacing;
+    }
+    return stamp;
+  }
+
+  async cleanupTimestamp(tabId, frameId) {
+    const spacing = stampSpacing(await this.inputStampWindow);
     const last = this.records.get(tabId)?.lastInputStamps.get(frameId) ?? Infinity;
     // An unmarked release must not accidentally spend the latest mark if
     // the renderer has not yet handled close.
-    let stamp = Math.min(Date.now() - 60000, last - 5);
-    while (this.recentInputStamps.has(stamp)) stamp -= 1;
+    const stamp = this.separateInputStamp(Math.min(Date.now() - CLEANUP_STAMP_BACKDATE_MS, last - spacing), spacing, -1);
     this.recentInputStamps.set(stamp, performance.now());
     return stamp / 1000;
   }
@@ -237,7 +258,8 @@ export class InteractionEpochs {
       probeReadDiagnostic("input_mark_ack", { elapsedMicros: 0, acknowledged: false });
       throw unavailable(record?.observerProblem);
     }
-    const sample = stamped ? this.inputStamp(tabId, frameId) : undefined;
+    const sample = stamped ? await this.inputStamp(tabId, frameId) : undefined;
+    if (!current()) throw unavailable(record?.observerProblem);
     if (sample && sample.delay !== 0) throw unavailable();
     const timestamp = sample ? sample.stamp / 1000 : undefined;
     if (sample) {
@@ -267,7 +289,7 @@ export class InteractionEpochs {
       }
       // Only the probe asks the sentinel to keep why each unattributed event
       // missed; otherwise history holds no per-event timing of the person's input.
-      const reply = await bounded(send("mark", { ...declaration, ...(sample && { timestamp }),
+      const reply = await bounded(send("mark", { ...declaration, ...(sample && { timestamp, stampWindowMs: sample.windowMs }),
         ...(probeDiagnosticsEnabled() && { diagnostics: true }) }), "dispatch", limit);
       elapsed = performance.now() - start;
       if (elapsed > limit) {
@@ -294,7 +316,7 @@ export class InteractionEpochs {
         dispatched: () => {
           if (!current()) throw unavailable(record.observerProblem);
           if (performance.now() >= deadline) throw unavailable("sample_timeout");
-          if (sample && Date.now() - sample.stamp < 1000) throw unavailable();
+          if (sample && Date.now() - sample.stamp < sample.minBackdate) throw unavailable();
           // Samples can recover delayed notifications after close. Retain the
           // mark identity, not its expectations, until this action is done.
           action.marks.set(mark, { frameId, documentId: previous.documentId, continuity, sequence: reply.sequence });
