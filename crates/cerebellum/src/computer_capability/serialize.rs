@@ -185,7 +185,7 @@ fn arrival_candidate(
         (super::servable(name)?, arguments)
     };
     let position = message_position_from_request_member(body.get("origin"));
-    if (matches!(capability.0, Served::ListApps) && position.is_none())
+    if (matches!(capability.served(), Served::ListApps) && position.is_none())
         || valid_request(capability, arguments).is_err()
     {
         return None;
@@ -210,7 +210,7 @@ fn arrival_candidate(
         || (facts.flow_id.is_some()
             && (!facts.acts_as_agent
                 || matches!(
-                    capability.0,
+                    capability.served(),
                     Served::TakeoverMove
                         | Served::TakeoverClick
                         | Served::TakeoverDrag
@@ -275,7 +275,7 @@ where
         // An indexed inventory call still enters its message window, otherwise
         // its successor would wait for an index we intentionally discarded.
         // Legacy inventory calls retain their existing unserialized behavior.
-        if matches!(capability.0, Served::ListApps) && ticket.is_none() {
+        if matches!(capability.served(), Served::ListApps) && ticket.is_none() {
             return Ok(Admitted::unserialized());
         }
         let cancel = context.cancel.clone();
@@ -369,7 +369,7 @@ where
         hold: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Option<String> {
         let sessions = management.apps.app_state_sessions();
-        match capability.0 {
+        match capability.served() {
             Served::ListApps => None,
             Served::PressElement | Served::WriteText => {
                 let id = arguments
@@ -520,7 +520,7 @@ pub(super) async fn wait_for_lane<T>(
 /// needs a blocking-worker permit of its own.
 fn resolution_may_block(capability: Servable) -> bool {
     !matches!(
-        capability.0,
+        capability.served(),
         Served::ListApps | Served::PressElement | Served::WriteText | Served::PressPoint
     )
 }
@@ -529,7 +529,7 @@ fn resolution_may_block(capability: Servable) -> bool {
 /// envelope its capability's vocabulary row requires (the keystroke rows
 /// require effect and containment fields).
 pub(super) fn refused_in_queue(capability: Servable, reply: Value) -> Value {
-    if matches!(capability.0, Served::Type | Served::Keys) {
+    if matches!(capability.served(), Served::Type | Served::Keys) {
         super::synthetic_wire_envelope(super::keystrokes::refused_before_posting(reply))
     } else {
         reply
@@ -559,7 +559,7 @@ pub(super) fn queued_refusal(
         }
     };
     let reply = if refusal == ConsentRefusal::Cancelled {
-        match capability.0 {
+        match capability.served() {
             Served::Wait => super::cancelled_before_polling_reply(
                 super::parse_wait_request(arguments)
                     .expect("validated wait request")
@@ -593,7 +593,7 @@ pub(super) fn queued_refusal(
 }
 
 fn valid_request(capability: Servable, arguments: &Value) -> Result<(), Value> {
-    match capability.0 {
+    match capability.served() {
         Served::ReadState => super::parse_read_state_request(arguments).map(|_| ()),
         Served::ListApps => super::parse_list_apps_request(arguments).map(|_| ()),
         Served::Wait => super::parse_wait_request(arguments).map(|_| ()),

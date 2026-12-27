@@ -1298,7 +1298,7 @@ where
         let mut named: Vec<String> = Vec::new();
         let mut processes: Vec<ProcessGrant> = Vec::new();
         let mut frontmost = false;
-        match capability.0 {
+        match capability.served() {
             Served::ListApps => return None,
             Served::ReadState | Served::Type | Served::Keys | Served::OpenApp => {
                 named.extend(text("target"));
@@ -1347,7 +1347,7 @@ where
                         });
                     }
                 }
-                frontmost = !matches!(capability.0, Served::PressPoint);
+                frontmost = !matches!(capability.served(), Served::PressPoint);
             }
         }
         // The frontmost application matters only to a pointer takeover that
@@ -1358,8 +1358,11 @@ where
         }
         // A click at a point in a named application aims a pointer too, though
         // it does not move the real one.
-        let pointer = frontmost || matches!(capability.0, Served::PressPoint);
-        let process_source = if matches!(capability.0, Served::PressElement | Served::WriteText) {
+        let pointer = frontmost || matches!(capability.served(), Served::PressPoint);
+        let process_source = if matches!(
+            capability.served(),
+            Served::PressElement | Served::WriteText
+        ) {
             "the element's app"
         } else {
             "the image's app"

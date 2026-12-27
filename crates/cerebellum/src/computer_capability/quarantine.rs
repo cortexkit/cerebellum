@@ -280,7 +280,11 @@ impl CallWork {
 
     /// Run `future` with this as its call's work context.
     pub(crate) async fn scope<T>(self, future: impl std::future::Future<Output = T>) -> T {
-        CALL_WORK.scope(self, future).await
+        crate::runtime::clock::scope_park_clock(
+            Arc::clone(&self.parked),
+            CALL_WORK.scope(self, future),
+        )
+        .await
     }
 
     /// The current call's work context. Read on the async side only; the
@@ -523,27 +527,3 @@ impl CallWork {
 /// Stands in for the macOS accessibility budget guard where there is none.
 #[cfg(not(target_os = "macos"))]
 pub(crate) struct NoAxBudget;
-
-/// Adds the time a call spends waiting on a person to its work deadline.
-/// Taken on the async side where a consent wait begins; dropped when it ends.
-pub(crate) struct ParkClock {
-    parked: Arc<Mutex<Duration>>,
-    since: Instant,
-}
-
-impl Drop for ParkClock {
-    fn drop(&mut self) {
-        *self.parked.lock().unwrap() += self.since.elapsed();
-    }
-}
-
-/// Start counting a consent wait against the current call, if it has a work
-/// context.
-pub(crate) fn park_clock() -> Option<ParkClock> {
-    CALL_WORK
-        .try_with(|work| ParkClock {
-            parked: Arc::clone(&work.parked),
-            since: Instant::now(),
-        })
-        .ok()
-}

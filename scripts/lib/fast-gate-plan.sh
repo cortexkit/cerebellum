@@ -186,7 +186,7 @@ browser_sources = (
     "login*", "private_content.rs", "public_suffix.rs",
 )
 dispatch_sources = (
-    "lib.rs", "wire.rs", "tool_provider.rs", "tool_result*", "flat_tools.rs",
+    "lib.rs", "runtime/*", "wire.rs", "tool_provider.rs", "tool_result*", "flat_tools.rs",
     "manifest.rs", "authorization.rs", "agent_grants*", "grant_enforcement.rs",
     "permission*", "call_*", "blocking_permits.rs",
     "budgets.rs", "consent*", "cingulate_client/*", "terminal_arbiter.rs",
@@ -196,7 +196,7 @@ dispatch_sources = (
     "turn_ended.rs",
 )
 lifecycle_sources = (
-    "lib.rs", "main.rs", "browser_session*", "browser_launch*", "user_browser*",
+    "lib.rs", "runtime/*", "main.rs", "browser_session*", "browser_launch*", "user_browser*",
     "scope_watch.rs", "consent_drain.rs", "call_record_supervisor.rs",
     "terminal_arbiter.rs", "turn_ended.rs",
     "computer_capability/restore/*", "computer_capability/app_launch/*",
@@ -247,14 +247,14 @@ standalone_sources = {
         "ability_runtime/*", "cingulate_client/*", "test_support*",
     ),
     "manifest_flag": (
-        "lib.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",
+        "lib.rs", "runtime/release.rs", "runtime/servable.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",
         "content_named_fixture.rs",
     ),
     # Both registration paths of the supervised binary under the real daemon:
     # HELLO, binds and health on the module connection, and the self claims a
     # channel launch presents on its outbound connections.
     "registration_live": (
-        "lib.rs", "main.rs", "registration*", "channel_route.rs", "launch_nonce.rs",
+        "lib.rs", "runtime/bind_facts.rs", "main.rs", "registration*", "channel_route.rs", "launch_nonce.rs",
         "scope_watch.rs", "tool_display*", "manifest.rs", "content_named_fixture.rs",
     ),
     "scope_revocation_live": lifecycle_sources + management_sources + (

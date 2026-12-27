@@ -174,7 +174,8 @@ async fn the_work_deadline_pauses_while_the_call_waits_on_a_person() {
         .scope(async {
             let before = CallWork::current().deadline();
             {
-                let _parked = quarantine::park_clock().expect("a call has a work context");
+                let _parked =
+                    crate::runtime::clock::park_clock().expect("a call has a work context");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert!(
@@ -184,7 +185,7 @@ async fn the_work_deadline_pauses_while_the_call_waits_on_a_person() {
         })
         .await;
     assert!(
-        quarantine::park_clock().is_none(),
+        crate::runtime::clock::park_clock().is_none(),
         "outside a call nothing is counted"
     );
 }

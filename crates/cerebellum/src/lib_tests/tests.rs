@@ -128,7 +128,7 @@ fn the_release_script_names_every_attestation_the_compiler_reads() {
         include_str!("../management_dispatch.rs"),
         include_str!("../tool_dispatch.rs"),
         include_str!("../planes.rs"),
-        include_str!("../release_inputs.rs"),
+        include_str!("../runtime/release.rs"),
     );
     let allowed: std::collections::BTreeSet<&str> =
         include_str!("../../../../scripts/release/clean-env.sh")
@@ -481,7 +481,7 @@ fn probe_refused_browser_surface_hides_tools_and_discloses_probe_reason() {
 }
 
 use super::*;
-use crate::release_inputs::{release_inputs_from_build_bindings, BuildReleaseBindings};
+use crate::runtime::release::{release_inputs_from_build_bindings, BuildReleaseBindings};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use cerebellum_computer::platform::TargetResolution;
 use subc_protocol::Principal;

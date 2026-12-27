@@ -189,7 +189,9 @@ pub(crate) fn preview_diagnostics() -> serde_json::Value {
 mod preview_wire_tests;
 mod quarantine;
 mod screen_lock;
-pub(crate) use quarantine::park_clock;
+pub use crate::runtime::result_schema::{ResultSchemaEnforcement, ResultSchemaFinding};
+use crate::runtime::servable::Served;
+pub use crate::runtime::servable::{servable, Servable};
 #[cfg(test)]
 mod booked_keys_tests;
 #[cfg(test)]
@@ -229,36 +231,6 @@ impl std::fmt::Display for ComputerPlaneUnavailable {
     }
 }
 
-/// A capability this module can serve, which cannot be constructed any other way.
-///
-/// A newtype rather than a plain capability because the alternative is a comment
-/// claiming that only servable capabilities reach the handler, which nothing
-/// enforces: `serve` is public, and a caller holding any capability could pass
-/// one that has no implementation. Making the value unconstructible except
-/// through the check means the handler's exhaustive match has no arm that exists
-/// only to answer a case the type already excludes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Servable(Served);
-
-/// The capabilities with a wire handler. Kept apart from
-/// [`ComputerCapability`], so the handler's match covers exactly what it serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Served {
-    ReadState,
-    PressElement,
-    PressPoint,
-    WriteText,
-    Type,
-    Keys,
-    TakeoverMove,
-    TakeoverClick,
-    TakeoverDrag,
-    TakeoverScroll,
-    Wait,
-    ListApps,
-    OpenApp,
-}
-
 /// Whether an action can bring its application to the front, so its replies
 /// carry app-use `fronting`. Pointer actions own their separately reviewed
 /// bracket and reply evidence; they must not run the app-use one-way front.
@@ -280,62 +252,12 @@ fn can_front(served: Served) -> bool {
     }
 }
 
-impl Servable {
-    pub fn capability(self) -> ComputerCapability {
-        match self.0 {
-            Served::ReadState => ComputerCapability::ReadState,
-            Served::PressElement => ComputerCapability::PressElement,
-            Served::PressPoint => ComputerCapability::PressPoint,
-            Served::WriteText => ComputerCapability::WriteText,
-            Served::Type => ComputerCapability::Type,
-            Served::Keys => ComputerCapability::Keys,
-            Served::TakeoverMove => ComputerCapability::TakeoverMove,
-            Served::TakeoverClick => ComputerCapability::TakeoverClick,
-            Served::TakeoverDrag => ComputerCapability::TakeoverDrag,
-            Served::TakeoverScroll => ComputerCapability::TakeoverScroll,
-            Served::Wait => ComputerCapability::Wait,
-            Served::OpenApp => ComputerCapability::OpenApp,
-            Served::ListApps => ComputerCapability::ListApps,
-        }
-    }
-}
-
 pub(crate) fn stop_before_dispatch(capability: Servable, outcome: &str) -> Value {
     let mut reply = json!({"outcome": outcome});
-    if matches!(capability.0, Served::Wait) {
+    if matches!(capability.served(), Served::Wait) {
         reply["attempts"] = json!(0);
     }
     serialize::refused_in_queue(capability, reply)
-}
-
-/// The computer-plane capabilities this module can actually serve.
-///
-/// Returns the capability rather than a boolean so a caller cannot ask about one
-/// name and act on another. A capability absent here is one the manifest must
-/// not advertise: advertising what cannot be served tells a caller it has a
-/// facility that does not exist, and it discovers otherwise only by using it.
-///
-/// Every capability is listed by name rather than covered by a wildcard, so
-/// adding one does not silently make it servable here: the match stops
-/// compiling until the new capability is admitted or refused by name. A
-/// name outside the current vocabulary never reaches this match.
-pub fn servable(name: &str) -> Option<Servable> {
-    let served = match ComputerCapability::parse(name)? {
-        ComputerCapability::Type => Served::Type,
-        ComputerCapability::Keys => Served::Keys,
-        ComputerCapability::Wait => Served::Wait,
-        ComputerCapability::ReadState => Served::ReadState,
-        ComputerCapability::PressElement => Served::PressElement,
-        ComputerCapability::PressPoint => Served::PressPoint,
-        ComputerCapability::WriteText => Served::WriteText,
-        ComputerCapability::TakeoverMove => Served::TakeoverMove,
-        ComputerCapability::TakeoverClick => Served::TakeoverClick,
-        ComputerCapability::TakeoverDrag => Served::TakeoverDrag,
-        ComputerCapability::TakeoverScroll => Served::TakeoverScroll,
-        ComputerCapability::OpenApp => Served::OpenApp,
-        ComputerCapability::ListApps => Served::ListApps,
-    };
-    Some(Servable(served))
 }
 
 /// Who is asking, and what this module needs to answer them.
@@ -374,27 +296,6 @@ impl<C: MonotonicClock> Clone for ServeContext<'_, C> {
             now_ms: self.now_ms,
         }
     }
-}
-
-/// What the serving boundary does after detecting a result-schema violation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ResultSchemaEnforcement {
-    /// Record the violation and preserve the reply while differences between
-    /// the frozen result schemas and current serving behavior are identified and
-    /// resolved.
-    #[default]
-    DetectOnly,
-    /// Record the violation and withhold the reply. Enable this fail-closed mode
-    /// only after all differences between the frozen result schemas and current
-    /// serving behavior have been identified and resolved.
-    Withhold,
-}
-
-/// One distinct result-schema violation observed at the serving boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResultSchemaFinding {
-    pub error: CapabilityResultValidationError,
-    pub occurrences: u64,
 }
 
 /// What a served capability needs beyond the request itself.
@@ -913,7 +814,7 @@ where
             .await
         };
         if let Some(reply) = permission_refusal {
-            let reply = match capability.0 {
+            let reply = match capability.served() {
                 Served::Type | Served::Keys => {
                     synthetic_wire_envelope(keystrokes::refused_before_posting(reply))
                 }
@@ -995,7 +896,7 @@ where
         // dispatch must see that current reading.
         let lock_state = self.session_locked();
         if lock_state == Some(true) {
-            let reply = match capability.0 {
+            let reply = match capability.served() {
                 Served::Type | Served::Keys => synthetic_wire_envelope(
                     keystrokes::refused_before_posting(screen_locked_reply()),
                 ),
@@ -1029,7 +930,7 @@ where
                             Box::pin(self.operator_app_refusal(capability, arguments, &context))
                                 .await
                         {
-                            return match capability.0 {
+                            return match capability.served() {
                                 Served::Type | Served::Keys => synthetic_wire_envelope(
                                     keystrokes::refused_before_posting(refused),
                                 ),
@@ -1045,7 +946,7 @@ where
                         let (mut reply, call_front) = preview_call::scope(
                             preview_call.clone(),
                             fronting::tracking_call_front(Box::pin(async {
-                                match capability.0 {
+                                match capability.served() {
                                     Served::ReadState => {
                                         self.serve_read_state(arguments, context, make_backend)
                                             .await
@@ -1154,7 +1055,7 @@ where
         // agents' previews were showing, or the action went ahead of its
         // badge at the cap. Only the actions that show a preview say so.
         if let (Some(value), Some(object)) = (
-            can_front(capability.0)
+            can_front(capability.served())
                 .then(|| preview_call.reply_value())
                 .flatten(),
             reply.as_object_mut(),
@@ -1178,7 +1079,8 @@ where
         // only when a front was made, attempted or refused, so the replies
         // of background calls that had no reason to front keep their bytes.
         // Replies returned above, before the action ran, carry none.
-        if app_use == cerebellum_core::config::AppUse::Foreground && can_front(capability.0) {
+        if app_use == cerebellum_core::config::AppUse::Foreground && can_front(capability.served())
+        {
             if let Some(object) = reply.as_object_mut() {
                 object
                     .entry("fronting")

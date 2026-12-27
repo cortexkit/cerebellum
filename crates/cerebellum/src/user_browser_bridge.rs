@@ -424,15 +424,7 @@ impl ConnectionGauges {
     }
 }
 
-/// Wall-clock Unix milliseconds, never 0 so that 0 can mean "never".
-fn wall_clock_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-        .max(1)
-}
+use crate::runtime::clock::nonzero::wall_clock_ms;
 
 /// An action that is waiting or running.
 struct Call {

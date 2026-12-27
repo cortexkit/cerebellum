@@ -16,11 +16,16 @@
 mod control;
 mod management_dispatch;
 mod planes;
+mod runtime;
 mod tool_dispatch;
 
-pub use control::RouteBindings;
 use control::*;
 use management_dispatch::*;
+pub use runtime::bind_facts::{AcceptedBindFacts, RouteBindings};
+use runtime::clock::wall_clock_ms;
+pub use runtime::clock::wall_clock_ms_for_test;
+pub use runtime::error::ModuleError;
+use runtime::replies::{send, send_route_error, send_tool_response, tool_response_frame};
 pub use tool_dispatch::handle_browser_consent_deadline_for_test;
 use tool_dispatch::*;
 
@@ -205,9 +210,8 @@ pub mod profile;
 pub mod profile_custody;
 pub mod public_suffix;
 mod registration;
-mod release_inputs;
 mod request_cancellations;
-pub use release_inputs::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
+pub use runtime::release::{ComputerReleaseInputs, ABILITY_PACKAGE_HOST_REVIEW_REVISION};
 mod restored;
 #[cfg(test)]
 mod result_negotiation_tests;
@@ -241,12 +245,12 @@ mod webp;
 mod website_access;
 pub mod wire;
 
+use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::collections::BTreeSet;
-use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -261,15 +265,17 @@ use crate::management::ManagementPlane;
 use crate::management_bounds::{
     close_idle_for_import_off_task, on_call_blocking_pool, spawn_handoff_poll, HandoffSettle,
 };
-use crate::release_inputs::compiled_release_inputs;
 use cerebellum_core::identity::RouteSurface;
+use runtime::release::compiled_release_inputs;
 use socket2::{SockRef, TcpKeepalive};
 use subc_protocol::session::{
     ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
 };
+#[cfg(test)]
+use subc_protocol::Priority;
 use subc_protocol::{
-    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
-    PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
+    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, PROTOCOL_VERSION,
+    SUBC_MODULE_ID_ENV,
 };
 use subc_transport::{read_frame, write_frame};
 use tokio::io::AsyncRead;
@@ -300,8 +306,7 @@ pub use cerebellum_core::health::HealthState;
 #[cfg(feature = "test-observer")]
 pub use cerebellum_core::identity::{take_test_observations, IdentityResolutionObservation};
 pub use cerebellum_core::identity::{
-    AcceptedBindFacts, LogicalProfileKey, ProfileDisposition, ProfileResolution, RouteIdentity,
-    SessionKind,
+    LogicalProfileKey, ProfileDisposition, ProfileResolution, RouteIdentity, SessionKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,9 +341,8 @@ const TCP_KEEPALIVE_RETRIES: u32 = 4;
 pub use computer::platform::StartupProbeInput;
 pub use computer::platform::{
     CapabilityAdvertisementContext as ComputerCapabilityAdvertisementContext,
-    CapabilityDeclaration as ComputerCapabilityDeclaration,
-    ImmutableReleaseInputs as ComputerReleaseInputs, PermissionLiveness, PermissionLivenessReport,
-    PermissionProbeResult, PermissionService, StartupCapabilityProbe,
+    CapabilityDeclaration as ComputerCapabilityDeclaration, PermissionLiveness,
+    PermissionLivenessReport, PermissionProbeResult, PermissionService, StartupCapabilityProbe,
 };
 
 /// A release gate outcome preserves the difference between an input that has not
@@ -4145,19 +4149,6 @@ fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
     }
 }
 
-/// The wall clock the handle fixtures read, so their clock matches the one
-/// minting used.
-pub fn wall_clock_ms_for_test() -> u64 {
-    wall_clock_ms()
-}
-
-fn wall_clock_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
-}
-
 /// The line the model reads when its screenshot has no handle: the bytes were
 /// returned, but a resolve has to send them back in one frame and they are
 /// larger than that frame allows. The image itself is never re-encoded for
@@ -4212,68 +4203,6 @@ fn invalid_request_reply(field: &str, reason_code: &str) -> Value {
     })
 }
 
-async fn send_tool_response(
-    writer: &mpsc::Sender<Frame>,
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    body: Value,
-) -> Result<(), ModuleError> {
-    let response = tool_response_frame(ver, channel, epoch, corr, body)?;
-    send(writer, response).await
-}
-
-fn tool_response_frame(
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    body: Value,
-) -> Result<Frame, ModuleError> {
-    let held = codemode::held(&body);
-    let mut body = if held.is_some() {
-        let mut body = body;
-        codemode::word_held_consent(&mut body);
-        body
-    } else {
-        codemode::unsupported(body)
-    };
-    let tool_result_v1 = tool_result::RESULT_BIND
-        .try_with(|binding| {
-            binding.as_ref().is_some_and(|(tool, bind)| {
-                flat_tools::answers_in_declared_format(tool)
-                    && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                        bind.consumer_capabilities(),
-                    )
-            })
-        })
-        .unwrap_or(false);
-    let body = if tool_result_v1 {
-        tool_result::encode_with_held(body, held)?
-    } else {
-        if codemode::active() {
-            // The image handle names the same bytes, so programmes this reply
-            // can return a handle without the image being a round trip.
-            if let Some(image) = body.get_mut("image").and_then(Value::as_object_mut) {
-                image.remove("data_b64");
-            }
-        }
-        serde_json::to_vec(&body).map_err(ModuleError::Json)?
-    };
-    let response = Frame::build_with_version(
-        ver,
-        FrameType::Response,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|e| ModuleError::Message(e.to_string()))?;
-    Ok(response)
-}
-
 /// A quarantine refusal is a result of the browser capability, checked
 /// against its frozen vocabulary; other queue refusals are route errors.
 async fn send_queue_refusal(
@@ -4320,27 +4249,6 @@ async fn send_queue_refusal(
     .await
 }
 
-async fn send_route_error(
-    writer: &mpsc::Sender<Frame>,
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    code: &str,
-    message: &str,
-) -> Result<(), ModuleError> {
-    let frame = build_error_frame(ver, channel, epoch, corr, code, message)
-        .map_err(|e| ModuleError::Message(e.to_string()))?;
-    send(writer, frame).await
-}
-
-async fn send(writer: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), ModuleError> {
-    writer
-        .send(frame)
-        .await
-        .map_err(|_| ModuleError::Message("egress channel closed".into()))
-}
-
 fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -4361,23 +4269,6 @@ fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, M
         "--subc <connection-file> is required".into(),
     ))
 }
-
-#[derive(Debug)]
-pub enum ModuleError {
-    Message(String),
-    Json(serde_json::Error),
-}
-
-impl std::fmt::Display for ModuleError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Message(m) => write!(f, "{m}"),
-            Self::Json(e) => write!(f, "json: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for ModuleError {}
 
 // ---------------------------------------------------------------------------
 // Test-only public API: thin wrappers that the conformance test suite drives

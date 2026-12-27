@@ -45,12 +45,12 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::authorization::{AuthorizationRequest, GrantStore, HazardClass, Severity};
 use crate::classification::ClassificationUnavailable;
-use crate::computer_capability::ResultSchemaEnforcement;
 use crate::coordinate::{
     capture_screenshot, map_pixel_to_css, validate_image_base64_dimensions, CoordinateError,
     InvalidCoordinatesReason, ScreenshotPayload, TransformInputs, ViewportObservation,
     MAX_ENCODED_IMAGE_BYTES,
 };
+use crate::runtime::result_schema::ResultSchemaEnforcement;
 pub use failure_code::FailureCode;
 mod failure_code;
 use crate::snapshot_store::{
