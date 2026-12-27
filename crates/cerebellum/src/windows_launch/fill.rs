@@ -77,31 +77,31 @@ fn answer(card_id: &str, request_id: &str, decision: &str) -> Value {
 }
 
 fn assert_private(bytes: &[u8], surface: &str) {
-    let contains_secret = |bytes: &[u8]| {
-        [USERNAME, PASSWORD].iter().any(|secret| {
+    for (what, secret) in [("user name", USERNAME), ("password", PASSWORD)] {
+        let contains_secret = |bytes: &[u8]| {
             bytes
                 .windows(secret.len())
                 .any(|window| window == secret.as_bytes())
-        })
-    };
-    let unescaped = unescape_ascii(bytes);
-    let encoded_leak = unescaped
-        // Split at '=' so both padding and query-string key separators are skipped.
-        .split(|byte| !byte.is_ascii_alphanumeric() && !b"+/-_".contains(byte))
-        .filter(|token| token.len() >= USERNAME.len())
-        .any(|token| {
-            [
-                general_purpose::STANDARD_NO_PAD,
-                general_purpose::URL_SAFE_NO_PAD,
-            ]
-            .iter()
-            .filter_map(|engine| engine.decode(token).ok())
-            .any(|decoded| contains_secret(&decoded))
-        });
-    assert!(
-        !contains_secret(bytes) && !contains_secret(&unescaped) && !encoded_leak,
-        "credential material escaped through {surface}"
-    );
+        };
+        let unescaped = unescape_ascii(bytes);
+        let encoded_leak = unescaped
+            // Split at '=' so both padding and query-string key separators are skipped.
+            .split(|byte| !byte.is_ascii_alphanumeric() && !b"+/-_".contains(byte))
+            .filter(|token| token.len() >= USERNAME.len())
+            .any(|token| {
+                [
+                    general_purpose::STANDARD_NO_PAD,
+                    general_purpose::URL_SAFE_NO_PAD,
+                ]
+                .iter()
+                .filter_map(|engine| engine.decode(token).ok())
+                .any(|decoded| contains_secret(&decoded))
+            });
+        assert!(
+            !contains_secret(bytes) && !contains_secret(&unescaped) && !encoded_leak,
+            "the filled {what} escaped through {surface}"
+        );
+    }
 }
 
 fn unescape_ascii(mut bytes: &[u8]) -> Vec<u8> {
@@ -152,9 +152,14 @@ fn windows_browser_bound_fill_scanner_detects_planted_credentials() {
             let Err(panic) = std::panic::catch_unwind(|| assert_private(&wire, form)) else {
                 panic!("the leak scanner missed the planted {form} credential");
             };
+            let what = if secret == USERNAME {
+                "user name"
+            } else {
+                "password"
+            };
             assert_eq!(
                 panic.downcast_ref::<String>(),
-                Some(&format!("credential material escaped through {form}"))
+                Some(&format!("the filled {what} escaped through {form}"))
             );
         }
     }
@@ -639,9 +644,11 @@ async fn windows_browser_headful_fill_login_sends_the_filled_form_once() {
 /// with what its fields held, instead of loading it. It is expected to do so here: the
 /// page allows storing, uses nothing that rules this out, and the tab goes to another page
 /// of its site and back within seconds. The page has the loader it had before, and that is
-/// how it is recognized. If Chrome loaded the page anew instead, it would get a new loader
-/// and reading it would be allowed, and this test fails to say so. Its password would be
-/// empty then, as the next test shows.
+/// how it is recognized.
+///
+/// Chrome decides by itself whether it keeps a page. If it loaded the page anew, reading it
+/// is allowed (the next test shows that its password is empty then), and nothing was tried
+/// here. The page says so, and the visit is repeated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "ci: requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
@@ -681,48 +688,61 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
             "severity": {"tier":1, "credential":false, "financial":false},
         })
     };
-    assert_ok(&call(&mut fixture, &pin, "navigate", open("fill-kept")).await);
-    let snapshot = inspect_fields(&mut fixture, &pin, "Formless fields empty 1").await;
-    let fields = json!({
-        "snapshot_id": snapshot["snapshot_id"],
-        "username_ref": element_ref(&snapshot, "textbox", "Formless username"),
-        "password_ref": element_ref(&snapshot, "textbox", "Formless password"),
-        "secret": LOGIN,
-    });
-    assert_ok(&call(&mut fixture, &pin, "fill_login", fields).await);
+    let mut visits = 0;
+    let (read, clicked) = loop {
+        visits += 1;
+        assert_ok(&call(&mut fixture, &pin, "navigate", open("fill-kept")).await);
+        let snapshot = inspect_fields(&mut fixture, &pin, "Formless fields empty 1").await;
+        let fields = json!({
+            "snapshot_id": snapshot["snapshot_id"],
+            "username_ref": element_ref(&snapshot, "textbox", "Formless username"),
+            "password_ref": element_ref(&snapshot, "textbox", "Formless password"),
+            "secret": LOGIN,
+        });
+        assert_ok(&call(&mut fixture, &pin, "fill_login", fields).await);
 
-    assert_ok(&call(&mut fixture, &pin, "navigate", open("away")).await);
-    let away = call(&mut fixture, &pin, "snapshot", json!({})).await;
-    assert_ok(&away);
-    // The reply to this click can already be a refusal to read the page that came back.
-    let clicked = call(
-        &mut fixture,
-        &pin,
-        "click",
-        json!({
-            "ref": element_ref(&away, "button", "Go back"),
-            "snapshot_id": away["snapshot_id"],
-            "intent": "go back to the filled page",
-            "severity": {"tier":2, "credential":false, "financial":false},
-        }),
-    )
-    .await;
+        assert_ok(&call(&mut fixture, &pin, "navigate", open("away")).await);
+        let away = call(&mut fixture, &pin, "snapshot", json!({})).await;
+        assert_ok(&away);
+        // The reply to this click can already be a refusal to read the page that came back.
+        let clicked = call(
+            &mut fixture,
+            &pin,
+            "click",
+            json!({
+                "ref": element_ref(&away, "button", "Go back"),
+                "snapshot_id": away["snapshot_id"],
+                "intent": "go back to the filled page",
+                "severity": {"tier":2, "credential":false, "financial":false},
+            }),
+        )
+        .await;
 
-    let end = tokio::time::Instant::now() + Duration::from_secs(10);
-    let read = loop {
-        let read = call(&mut fixture, &pin, "snapshot", json!({})).await;
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
         // The page in between stays readable until Chrome has gone back.
-        let in_between = read["state_text"]
-            .as_str()
-            .is_some_and(|text| text.contains("Fixture page in between"));
-        if !in_between || tokio::time::Instant::now() >= end {
-            break read;
+        let (read, anew) = loop {
+            let read = call(&mut fixture, &pin, "snapshot", json!({})).await;
+            let anew = read["state_text"].as_str().and_then(|text| {
+                text.lines()
+                    .find(|line| line.contains("Fixture page loaded anew"))
+                    .map(str::to_owned)
+            });
+            if anew.is_some()
+                || read["detail"]["reason_code"] == "filled_login_expired"
+                || tokio::time::Instant::now() >= end
+            {
+                break (read, anew);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        match anew {
+            Some(why) if visits < 5 => eprintln!("visit {visits}: {why}"),
+            _ => break (read, clicked),
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(
         read["detail"]["reason_code"], "filled_login_expired",
-        "Chrome loaded the page anew, or the filled page was read: {read}, after {clicked}"
+        "Chrome loaded the page anew each time, or the filled page was read: {read}, after {clicked}"
     );
     let picture = call(&mut fixture, &pin, "screenshot", json!({})).await;
     assert_eq!(
