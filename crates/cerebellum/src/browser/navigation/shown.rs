@@ -436,7 +436,7 @@ impl<'a> Index<'a> {
                 words
                     .iter()
                     .copied()
-                    .filter(|word| (counts[word] - 1) * 2 <= n - 1)
+                    .filter(|word| (counts[word] - 1) * 2 < n)
                     .collect()
             } else {
                 Box::default()
