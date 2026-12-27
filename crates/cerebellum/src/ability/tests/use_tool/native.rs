@@ -9,6 +9,7 @@ async fn permission_setup_standing_head_grant_needs_no_card_and_never_awaits_dae
     let (reader, status) = AbilityPlane::for_permission_setup_test();
     Arc::get_mut(&mut fixture.planes.management)
         .unwrap()
+        .abilities
         .abilities = reader;
     fixture.head();
     fixture.seed(AGENT);
@@ -202,7 +203,13 @@ async fn a_builtin_resolves_even_when_its_source_needs_setup() {
 async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source() {
     let fixture = Fixture::new(None);
     fixture.seed_picks(AGENT, Token::Calendar, &["first", "second"]);
-    let store = fixture.planes.management.ability_grants.as_ref().unwrap();
+    let store = fixture
+        .planes
+        .management
+        .abilities
+        .ability_grants
+        .as_ref()
+        .unwrap();
     let version =
         AbilityVersion::from_package(&parse_builtin(builtin_manifest(Token::Calendar)).unwrap());
     let snapshot = store.snapshot(AGENT, CALENDAR).unwrap();
@@ -223,6 +230,7 @@ async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source
         fixture
             .planes
             .management
+            .abilities
             .abilities
             .read_guarded(
                 Arc::new(TerminalArbiter::new(request(json!({})))),
@@ -503,11 +511,11 @@ async fn activity_has_one_note_per_call_and_no_requested_or_read_text() {
     let path = home.grants_path();
     let corrupt_before_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let management = Arc::get_mut(&mut fixture.planes.management).unwrap();
-    management.ability_grants = Some(Arc::new(AbilityGrants::at_data_home(
+    management.abilities.ability_grants = Some(Arc::new(AbilityGrants::at_data_home(
         &home.0,
         Some("fixture-machine".into()),
     )));
-    management.abilities.before_read = Some(Arc::new({
+    management.abilities.abilities.before_read = Some(Arc::new({
         let path = path.clone();
         let corrupt_before_read = corrupt_before_read.clone();
         move || {
@@ -623,6 +631,7 @@ async fn an_earlier_macos_messages_grant_must_be_picked_again_and_a_mail_grant_k
     let mut fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
     Arc::get_mut(&mut fixture.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = Some(Arc::new(AbilityGrants::at_data_home_on(
         &home.0,
         Some("fixture-machine".into()),

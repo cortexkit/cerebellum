@@ -162,7 +162,7 @@ async fn an_older_note_stays_and_the_missing_permission_is_named_after_a_reply()
     });
     fake.add_signature(OLD);
     let rig = Replies::with_disk(fake, &home);
-    let leftovers = &rig.f.planes.management.email_rules.leftovers;
+    let leftovers = &rig.f.planes.management.abilities.email_rules.leftovers;
     leftovers.connect(rig.fake.remover());
     assert_eq!(rig.approved().await["result"]["status"], "sent");
     assert!(path.exists(), "nobody knows of the old text now");

@@ -89,7 +89,7 @@ where
         hold: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Result<String, Value> {
         #[cfg(windows)]
-        if crate::management::PlatformResolver::HAS_APP_IDENTITY_READER {
+        if crate::computer_capability::apps::PlatformResolver::HAS_APP_IDENTITY_READER {
             // Resolve both forms against the same Windows principal inventory.
             return Ok(target.trim().to_owned());
         }

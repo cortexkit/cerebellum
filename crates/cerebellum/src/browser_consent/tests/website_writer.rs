@@ -77,8 +77,8 @@ fn assert_offer(
     hazards: &[&str],
     expected_sites: &[(&str, Option<&str>)],
 ) {
-    use crate::management::BrowserGrantChoice::*;
     use crate::permission_cards::website_subject::choice_scope_for;
+    use crate::website_grants::BrowserGrantChoice::*;
     let raised = fixture.planes.consent.raised(id).unwrap();
     let (_, frozen) = raised.subject.split_once(":website_access_v1=").unwrap();
     let frozen: Value = serde_json::from_str(frozen).unwrap();
@@ -133,7 +133,7 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
         // reply the agent reads while the person decides.
         assert_eq!(
             reply,
-            crate::management::website_offer::website_pending_reply("mixed")
+            crate::website_grants::website_offer::website_pending_reply("mixed")
         );
         let card = fixture.request_params(0);
         let ids = if groups {
@@ -235,6 +235,7 @@ impl Fixture {
         let (_, question) = self
             .planes
             .management
+            .websites
             .open_in_call_browser_grant(
                 &facts.identity.conversation_key,
                 origins.iter().map(|origin| (*origin).into()).collect(),
@@ -255,7 +256,7 @@ impl Fixture {
             .with_authorizing_agent(Some("browser-tests".into()));
         let mut session = self.planes.consent.session(&live).await.unwrap();
         let timing = WebsiteTiming::InCall;
-        self.planes.management.freeze_browser_offer(
+        self.planes.management.websites.freeze_browser_offer(
             &mut question,
             &session,
             timing,
@@ -360,6 +361,7 @@ async fn reordered_origins_join_ahead_only_with_the_same_delivered_choices_and_c
         fixture
             .planes
             .management
+            .websites
             .browser_grant_pending_count()
             .await,
         3
@@ -436,7 +438,7 @@ async fn multi_site_options_show_exact_sites_and_each_distinct_always_scope() {
     ];
     let raised = fixture.planes.consent.raised("sites").unwrap();
     // A device signs the sites in the order of their addresses, whatever the texts say.
-    let signed = crate::management::lasting_choice_on(&raised, ALWAYS);
+    let signed = crate::website_grants::lasting_choice_on(&raised, ALWAYS);
     let [org, private, net] = subjects.clone();
     assert_eq!(signed.unwrap().sites, [private, org, net]);
     fixture.settle_choice("sites", ALWAYS).await;
@@ -518,9 +520,9 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
 
 #[test]
 fn website_choice_uses_the_whole_label_budget_before_moving_scope_to_detail() {
-    use crate::management::website_offer::{website_option, Counts, Scopes, Subdomains};
-    use crate::management::BrowserGrantChoice;
     use crate::website_access::WebsiteAccessOffer;
+    use crate::website_grants::website_offer::{website_option, Counts, Scopes, Subdomains};
+    use crate::website_grants::BrowserGrantChoice;
     for (choice, prefix, suffix, note) in [
         (
             BrowserGrantChoice::SiteThirtyMinutes,
@@ -578,6 +580,7 @@ async fn changing_deliverable_choices_after_freezing_neither_joins_nor_files() {
         fixture
             .planes
             .management
+            .websites
             .browser_grant_pending_count()
             .await,
         1
@@ -776,6 +779,7 @@ mod effect {
             let (_, question) = self
                 .planes
                 .management
+                .websites
                 .open_in_call_browser_grant(
                     &facts.identity.conversation_key,
                     origins.iter().map(|origin| (*origin).into()).collect(),
@@ -798,6 +802,7 @@ mod effect {
             let timing = WebsiteTiming::InCall;
             self.planes
                 .management
+                .websites
                 .freeze_browser_offer(
                     &mut question,
                     &session,
@@ -1059,7 +1064,7 @@ mod effect {
     #[tokio::test]
     async fn profile_writer_uses_the_elapsed_time_the_record_carries() {
         use crate::cingulate_client::features::CingulateFeatures;
-        use crate::management::BrowserGrantChoice::{OriginAlways, SiteThirtyMinutes};
+        use crate::website_grants::BrowserGrantChoice::{OriginAlways, SiteThirtyMinutes};
         for (option, choice, capability, granted) in [
             (SITE, SiteThirtyMinutes, false, true),
             (SITE, SiteThirtyMinutes, true, true),

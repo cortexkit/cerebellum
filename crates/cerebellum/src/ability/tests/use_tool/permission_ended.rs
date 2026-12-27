@@ -80,7 +80,7 @@ fn before_the_next_reply(fixture: &Fixture, change: impl FnOnce(&AbilityGrants) 
         .lock()
         .unwrap() = Some(Arc::new(move |_| {
         if let Some(change) = change.lock().unwrap().take() {
-            change(management.ability_grants.as_ref().unwrap());
+            change(management.abilities.ability_grants.as_ref().unwrap());
         }
         Box::pin(async {})
     }));

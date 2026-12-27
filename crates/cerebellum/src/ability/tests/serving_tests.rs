@@ -426,6 +426,7 @@ async fn internal_reader_lists_items_and_choices_on_the_same_source() {
     let choices = planes
         .management
         .abilities
+        .abilities
         .offer_choices(
             &planes.activity,
             &facts("prefrontal"),
@@ -835,6 +836,7 @@ async fn queued_read_taken_just_before_limit_reports_source_timeout() {
     let unit = planes
         .management
         .abilities
+        .abilities
         .units
         .for_token(Token::Calendar)
         .unwrap();
@@ -930,7 +932,7 @@ async fn stopped_status_preflight_never_starts_read_or_choices() {
             facts("prefrontal")
         };
         let result = dispatch(
-            &planes.management.abilities,
+            &planes.management.abilities.abilities,
             &planes.browser,
             &route,
             method,

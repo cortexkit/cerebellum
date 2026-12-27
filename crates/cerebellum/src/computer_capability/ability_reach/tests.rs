@@ -248,6 +248,7 @@ async fn every_element_must_belong_to_the_named_picked_process() {
     foreign.pid += 1;
     let observe = |process, token| {
         management
+            .apps
             .app_state_sessions()
             .observe(
                 "conversation",
@@ -348,7 +349,7 @@ async fn picked_inactive_read_preserves_not_running_and_wait_cannot_use_an_unpic
 #[tokio::test]
 async fn a_resolution_that_outlives_the_lookup_bound_is_out_of_reach() {
     struct Slow;
-    impl crate::management::TargetResolver for Slow {
+    impl crate::computer_capability::apps::TargetResolver for Slow {
         fn resolve(&self, _: &str) -> TargetResolution {
             std::thread::sleep(REACH_BOUND + Duration::from_millis(100));
             TargetResolution::Resolved(desk::grant())
@@ -397,6 +398,7 @@ async fn replaced_process_cannot_get_an_app_card_or_cross_the_mutation_gate() {
     resolver.replace(TargetResolution::Resolved(replacement));
     assert!(!gate.begin_mutation());
     assert!(management
+        .apps
         .admit_app(BUNDLE, &consent, &CancelHandle::pending())
         .await
         .is_err());
@@ -437,7 +439,7 @@ async fn an_ability_press_released_after_deadline_never_crosses_the_mutation_gat
 #[tokio::test]
 async fn running_list_omits_different_and_unreadable_signers_of_the_same_bundle() {
     struct Signers;
-    impl crate::management::TargetResolver for Signers {
+    impl crate::computer_capability::apps::TargetResolver for Signers {
         fn resolve(&self, _: &str) -> TargetResolution {
             TargetResolution::NotRunning
         }

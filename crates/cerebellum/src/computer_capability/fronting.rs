@@ -1707,7 +1707,7 @@ where
             witness.clone(),
         );
         let source = self.app_state_source.clone();
-        let sessions = call.management.app_state_sessions().clone();
+        let sessions = call.management.apps.app_state_sessions().clone();
         let conversation_key = call.conversation_key.to_owned();
         let grant = call.grant.clone();
         let input_follows = call.input_follows;
@@ -2014,7 +2014,7 @@ where
                 if !self.fronting_bracket_admitted {
                     return Err(FrontingStop::FrontingNotAdmitted.into());
                 }
-                if !call.management.computer_grants().holds(
+                if !call.management.apps.computer_grants().holds(
                     &call.consent.caller,
                     &crate::computer_grants::GrantNeed::Takeover,
                 ) {
@@ -2050,7 +2050,7 @@ where
         let parts = ObligationParts {
             terminal,
             lock: Some(Box::new(lock)),
-            target_name: call.management.application_name(call.grant),
+            target_name: call.management.apps.application_name(call.grant),
             mode: match super::app_use::call_mode().unwrap_or(AppUse::Background) {
                 AppUse::Foreground => FrontingMode::Foreground,
                 AppUse::Background => FrontingMode::Background,
@@ -2066,7 +2066,7 @@ where
             return Err(FrontingStop::HeldInputUnconfirmed.into());
         }
         let source = self.app_state_source.clone();
-        let sessions = call.management.app_state_sessions().clone();
+        let sessions = call.management.apps.app_state_sessions().clone();
         let conversation_key = call.conversation_key.to_owned();
         let grant = call.grant.clone();
         tokio::task::spawn_blocking(move || {

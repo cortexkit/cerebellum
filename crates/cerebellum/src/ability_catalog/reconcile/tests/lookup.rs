@@ -23,7 +23,10 @@ const PREFETCHED: &str = "@acme/ability-prefetched";
 pub(super) fn planes(home: &Home, install: &Arc<Reconciler>) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     planes.catalog = Some(home.consumer(install));
-    Arc::get_mut(&mut planes.management).unwrap().ability_grants = Some(install.grants.clone());
+    Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .ability_grants = Some(install.grants.clone());
     let mut calls = crate::journal::call_records::CallRecords::in_memory();
     calls.events = install.events.clone();
     planes.calls = Arc::new(calls);
@@ -219,6 +222,7 @@ async fn unknown_off_platform_builtin_still_suggests_applied_roots() {
     let mut planes = planes(&home, &install);
     Arc::get_mut(&mut planes.management)
         .unwrap()
+        .abilities
         .abilities
         .pretend(cerebellum_ability::Platform::Linux);
     let unknown = unknown(&planes, "@cortexkit/ability-mail").await;
@@ -532,6 +536,7 @@ fn linux_list_planes(home: &Home, install: &std::sync::Arc<Reconciler>) -> Plane
     // Built-in rows must not depend on the host running the test.
     std::sync::Arc::get_mut(&mut planes.management)
         .unwrap()
+        .abilities
         .abilities
         .pretend(cerebellum_ability::Platform::Linux);
     planes

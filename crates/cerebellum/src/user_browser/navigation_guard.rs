@@ -127,7 +127,7 @@ impl Context<'_> {
             domains: BTreeSet::new(),
             public_sites: false,
         };
-        if let Some(store) = self.planes.management.unified_agent_grants() {
+        if let Some(store) = self.planes.management.websites.unified_agent_grants() {
             let Some(holder) = crate::permission_scope::authorizing_holder(self.facts) else {
                 return level;
             };

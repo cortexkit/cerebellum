@@ -347,7 +347,7 @@ fn dispatch_refusals() -> Vec<DispatchError> {
 }
 
 struct FixedResolution(TargetResolution);
-impl crate::management::TargetResolver for FixedResolution {
+impl crate::computer_capability::apps::TargetResolver for FixedResolution {
     fn resolve(&self, _: &str) -> TargetResolution {
         self.0.clone()
     }
@@ -387,6 +387,7 @@ fn replies(capability: ComputerCapability) -> Vec<Value> {
             crate::management::ManagementPlane::new(Arc::new(FixedResolution(resolution)));
         replies.push(
             management
+                .apps
                 .resolve_process("com.example.Editor")
                 .unwrap_err(),
         );

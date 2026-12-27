@@ -122,7 +122,15 @@ impl Rig {
     }
 
     fn grants(&self) -> Arc<AbilityGrants> {
-        Arc::clone(self.f.planes.management.ability_grants.as_ref().unwrap())
+        Arc::clone(
+            self.f
+                .planes
+                .management
+                .abilities
+                .ability_grants
+                .as_ref()
+                .unwrap(),
+        )
     }
 
     async fn read(&self, action: &str, input: Value, key: Option<&str>) -> Value {
@@ -383,6 +391,7 @@ async fn a_change_after_the_log_note_withholds_the_reply() {
             let grants = rig.grants();
             Arc::get_mut(&mut rig.f.planes.management)
                 .unwrap()
+                .abilities
                 .ability_access_fixture
                 .audit_written = Some(Box::new(move || change(&grants, address)));
             let reply = rig.read(action, input, Some(KEY)).await;

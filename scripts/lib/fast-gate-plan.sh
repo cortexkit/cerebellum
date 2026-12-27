@@ -198,6 +198,10 @@ lifecycle_sources = (
     "terminal_arbiter.rs", "turn_ended.rs",
 )
 doctor_entry_sources = ("lib.rs", "main.rs", "doctor.rs")
+management_sources = (
+    "management*", "computer_capability/apps/*", "website_grants/*",
+    "profile/managed/*", "ability_access/*",
+)
 standalone_sources = {
     # Compiles the macOS launcher, its path functions and the launcher fixture
     # from these library files, and runs the hardened-runtime signing cases.
@@ -219,8 +223,8 @@ standalone_sources = {
         "browser_launch/journal_format.rs", "browser_launch/windows_recovery*", "profile_custody/*",
         "windows_launch/data_root.rs", "windows_launch/discovery.rs", "windows_launch/writability.rs",
     ),
-    "flow_live": browser_sources + dispatch_sources + (
-        "main.rs", "computer*", "scope_watch.rs", "management*",
+    "flow_live": browser_sources + dispatch_sources + management_sources + (
+        "main.rs", "computer*", "scope_watch.rs",
         "launch_nonce.rs", "launch_recovery.rs", "content_named_fixture.rs",
     ),
     # Linux already runs format_floor unconditionally. Selecting its source
@@ -249,8 +253,8 @@ standalone_sources = {
         "lib.rs", "main.rs", "registration*", "channel_route.rs", "launch_nonce.rs",
         "scope_watch.rs", "tool_display*", "manifest.rs", "content_named_fixture.rs",
     ),
-    "scope_revocation_live": lifecycle_sources + (
-        "management*", "agent_grants*", "authorization.rs", "browser_standing_grants.rs",
+    "scope_revocation_live": lifecycle_sources + management_sources + (
+        "agent_grants*", "authorization.rs", "browser_standing_grants.rs",
         "cingulate_client/*", "content_named_fixture.rs",
     ),
     "shutdown_endings": lifecycle_sources,

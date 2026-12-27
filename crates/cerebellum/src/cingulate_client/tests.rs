@@ -99,7 +99,8 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
     use crate::authorization::{HazardClass, Severity};
     use crate::computer_grants::{AppIdentity, GrantNeed};
     use crate::consent_card::{Urgency, LOGIN_CARD_LIFETIME};
-    use crate::management::{website_offer::requested_question, PHONE_CONSENT_DEADLINE};
+    use crate::management::PHONE_CONSENT_DEADLINE;
+    use crate::website_grants::website_offer::requested_question;
 
     let origins = vec!["https://example.com".to_string()];
     let hazards = std::collections::BTreeSet::from([HazardClass::CredentialFormSubmit]);
@@ -183,7 +184,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
             generation_after: 8,
             record_count: 3,
         };
-        crate::management::profile_root_rebind_question(&new_identity.path, &preview)
+        crate::profile::managed::profile_root_rebind_question(&new_identity.path, &preview)
     };
     let clear = {
         use crate::launch_recovery::{
@@ -200,7 +201,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
                 singleton_lock: SingletonLockReading::Absent,
             },
         };
-        crate::management::launch_recovery_clear_question(&preview)
+        crate::profile::managed::launch_recovery_clear_question(&preview)
     };
     let user_browser_site = crate::user_browser::website_offer::requested_site_question(
         "https://example.net",

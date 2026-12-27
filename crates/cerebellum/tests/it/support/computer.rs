@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
+use cerebellum::computer_capability::apps::TargetResolver;
 use cerebellum::computer_grants::{
     AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantCaller, QuestionCarrier,
 };
-use cerebellum::management::{ManagementPlane, TargetResolver};
+use cerebellum::management::ManagementPlane;
 use cerebellum_computer::capture::{
     BackendError, CaptureArtifact, CaptureBackend, EnumeratedWindow, WindowFrame,
 };
@@ -468,6 +469,7 @@ pub use cingulate::ScriptedCarrier;
 pub async fn grant_app(management: &ManagementPlane) {
     let carrier = ScriptedCarrier::answering(&["allow_30m"]);
     management
+        .apps
         .admit_app(
             TARGET_BUNDLE_ID,
             &relayed(&carrier),

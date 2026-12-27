@@ -1,12 +1,11 @@
 //! Windows rebind authority kept beside the raised-card registry, not in the card.
 
-use super::{
-    rebind_refusal_reply, ManagementPlane, PendingProfileRootRebind, PreparedConsent, Question,
-};
+use super::{rebind_refusal_reply, PendingProfileRootRebind, Profiles};
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Apply, Ending, RaisedCard};
 use crate::cingulate_client::live_call::{LiveCall, SessionKey};
 use crate::durable_formats::WINDOWS_REBIND_PENDING_FORMAT as FORMAT;
+use crate::management::{PreparedConsent, Question};
 use crate::profile::windows_rebind::is_private_staging_name;
 use crate::profile::RebindRefusal;
 use crate::windows_launch::data_root::DataRootError;
@@ -330,7 +329,7 @@ impl Store {
     }
 }
 
-impl ManagementPlane {
+impl Profiles {
     pub(crate) fn uses_saved_windows_rebind(&self, kind: CardKind) -> bool {
         if kind != CardKind::ProfileReidentification {
             return false;
@@ -534,13 +533,14 @@ pub(crate) mod fixture {
         Reply, ScriptedCingulate,
     };
     use crate::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
+    use crate::management::ManagementPlane;
     use serde_json::json;
     use std::{fs, path::Path, sync::Arc};
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::Principal;
 
     pub(crate) fn with_store(mut plane: ManagementPlane, directory: &Path) -> ManagementPlane {
-        plane.test_windows_rebind_store = Some(directory.join(DIRECTORY));
+        plane.profiles.test_windows_rebind_store = Some(directory.join(DIRECTORY));
         plane
     }
 
@@ -700,7 +700,7 @@ pub(crate) mod fixture {
         card: &RaisedCard,
         now: u64,
     ) -> Apply {
-        plane.settle_windows_rebind_at(
+        plane.profiles.settle_windows_rebind_at(
             &Store(directory.join(DIRECTORY)),
             card,
             &Ending::Granted {
@@ -906,9 +906,10 @@ pub(crate) mod fixture {
                 _: &Record,
                 ending: &Ending,
             ) -> Result<AppliedSettlement, ApplyFailed> {
-                let effect = self
-                    .0
-                    .settle_windows_rebind_at(&self.1, card, ending, || self.2);
+                let effect =
+                    self.0
+                        .profiles
+                        .settle_windows_rebind_at(&self.1, card, ending, || self.2);
                 Ok(AppliedSettlement {
                     effect,
                     completion: None,

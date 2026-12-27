@@ -902,7 +902,7 @@ mod every_card_kind {
     }
 
     fn assert_browser_site_access_card(kind: CardKind, urgency: Urgency, wire: &str, golden: &str) {
-        use crate::management::BrowserGrantChoice;
+        use crate::website_grants::BrowserGrantChoice;
         let origins = vec!["https://example.com".to_string()];
         let hazards = BTreeSet::from([HazardClass::CredentialFormSubmit]);
         for choices in [
@@ -912,7 +912,7 @@ mod every_card_kind {
                 BrowserGrantChoice::OriginAlways,
             ][..],
         ] {
-            let body = crate::management::website_offer::requested_question(
+            let body = crate::website_grants::website_offer::requested_question(
                 &origins,
                 &hazards,
                 Severity::new(4, true, false),
@@ -964,13 +964,13 @@ mod every_card_kind {
             (CardKind::WebsiteAccessInAdvance, Urgency::Normal, "normal"),
         ] {
             let severity = Severity::new(2, false, false);
-            let choices = crate::management::offered_browser_grant_choices(
+            let choices = crate::website_grants::offered_browser_grant_choices(
                 &origins,
                 &Default::default(),
                 severity,
                 true,
             );
-            let body = crate::management::website_offer::requested_question(
+            let body = crate::website_grants::website_offer::requested_question(
                 &origins,
                 &Default::default(),
                 severity,
@@ -1004,7 +1004,7 @@ mod every_card_kind {
     /// rewrite the files and the sums after a deliberate change to the card.
     #[tokio::test]
     async fn browser_site_access_card_vectors_are_pinned() {
-        use crate::management::{offered_browser_grant_choices, BrowserGrantChoice};
+        use crate::website_grants::{offered_browser_grant_choices, BrowserGrantChoice};
         const DIR: &str = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/browser-site-access-card-v1"
@@ -1097,7 +1097,7 @@ mod every_card_kind {
                 )
             };
             assert_eq!(all(&choices), expected_ids, "{name}: offered options");
-            let body = crate::management::website_offer::requested_question(
+            let body = crate::website_grants::website_offer::requested_question(
                 origins,
                 hazards,
                 severity,
@@ -1384,7 +1384,7 @@ mod every_card_kind {
                 generation_after: 8,
                 record_count: 3,
             };
-            let body = crate::management::profile_root_rebind_question(root_path, &preview);
+            let body = crate::profile::managed::profile_root_rebind_question(root_path, &preview);
             let params = as_sent(
                 CardKind::ProfileReidentification,
                 body,
@@ -1427,7 +1427,7 @@ mod every_card_kind {
                 singleton_lock: SingletonLockReading::Absent,
             },
         };
-        let body = crate::management::launch_recovery_clear_question(&preview);
+        let body = crate::profile::managed::launch_recovery_clear_question(&preview);
         let params = as_sent(
             CardKind::StuckProfileClearance,
             body,
@@ -1445,7 +1445,7 @@ mod every_card_kind {
 
     #[tokio::test]
     async fn user_browser_site_card_decodes_in_core() {
-        use crate::management::BrowserGrantChoice;
+        use crate::website_grants::BrowserGrantChoice;
         let body = crate::user_browser::website_offer::requested_site_question(
             "https://example.net",
             3,

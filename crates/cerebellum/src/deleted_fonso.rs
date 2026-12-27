@@ -439,6 +439,7 @@ async fn known_agents(planes: &Planes) -> Known {
     known.extend(
         planes
             .management
+            .apps
             .computer_grants()
             .agents_with_process_approvals(),
     );

@@ -66,13 +66,14 @@ mod macos_probe {
 
     use cerebellum::cingulate_client::desk::ConsentDesk;
     use cerebellum::cingulate_client::live_call::{LiveCall, NotLive};
+    use cerebellum::computer_capability::apps::PlatformResolver;
     use cerebellum::computer_capability::{
         servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
     use cerebellum::computer_grants::{
         AlwaysOpenRoute, ConsentContext, GrantCaller, QuestionCarrier,
     };
-    use cerebellum::management::{ManagementPlane, PlatformResolver};
+    use cerebellum::management::ManagementPlane;
     use cerebellum_computer::platform::native::NativeCaptureBackend;
     use cerebellum_computer::platform::{
         MacOs26PlatformDriver, PlatformDriver, SyntheticAction, SyntheticDispatchRequest,

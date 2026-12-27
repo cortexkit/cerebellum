@@ -566,7 +566,12 @@ pub(super) fn collected_health(
             degrade_health(&mut report, message, Some(sentence));
         }
         // A build without the Mail commands can't remove it. `ck doctor` says so.
-        let left = planes.management.email_rules.leftovers.health_message();
+        let left = planes
+            .management
+            .abilities
+            .email_rules
+            .leftovers
+            .health_message();
         if let Some((message, sentence)) = left.filter(|_| cfg!(mail_reviewed)) {
             degrade_health(&mut report, message, Some(sentence));
         }

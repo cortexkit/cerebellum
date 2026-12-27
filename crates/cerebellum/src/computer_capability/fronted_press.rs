@@ -70,17 +70,17 @@ pub(super) fn later_steps(
     agent_project_id: &str,
     steps: Vec<PressStep>,
 ) -> LaterSteps {
-    let grants = management.computer_grants().clone();
+    let grants = management.apps.computer_grants().clone();
     let caller = consent.caller.clone();
     // A development build its driver may use needs no grant to be held, the
     // same as when the batch's first step was admitted.
     let development_build = super::super::operator_apps::admits_development_build(
         management, &caller, executable, grant,
     );
-    let need = management.app_need(
+    let need = management.apps.app_need(
         &grant.bundle_identity,
         grant,
-        management.application_name(grant),
+        management.apps.application_name(grant),
     );
     LaterSteps {
         badges: steps
@@ -658,7 +658,7 @@ where
             later,
         } = press;
         let mode = super::super::app_use::call_mode().unwrap_or(AppUse::Background);
-        let app_name = management.application_name(&grant);
+        let app_name = management.apps.application_name(&grant);
         let source = self.app_state_source.clone();
         let parts = self
             .prepare_temporary_front(

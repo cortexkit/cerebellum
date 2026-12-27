@@ -86,7 +86,11 @@ async fn await_remembered(planes: &Planes) {
     computer_grants::tests::drain_call(planes, 1, 1).await;
     assert!(
         planes.consent.has_single_use_approvals()
-            || planes.management.computer_grants().remembers_login_answer()
+            || planes
+                .management
+                .apps
+                .computer_grants()
+                .remembers_login_answer()
     );
 }
 
@@ -297,7 +301,11 @@ async fn a_card_nobody_was_shown_ends_the_import_at_once() {
     assert!(card.is_some());
     assert_eq!(reply["outcome"], "not_put_to_anyone", "{reply}");
     assert_eq!(consent.methods(), [CONSENT_REQUEST]);
-    assert!(!planes.management.computer_grants().remembers_login_answer());
+    assert!(!planes
+        .management
+        .apps
+        .computer_grants()
+        .remembers_login_answer());
 }
 
 /// Each way the import card can end without an answer gets its own

@@ -151,8 +151,10 @@ async fn paired_choices_never_start_os_setup_while_local_desktop_still_asks() {
         (APP_HARNESS, RouteBindPeer::new()),
     ] {
         let mut f = unbound();
-        Arc::get_mut(&mut f.planes.management).unwrap().abilities =
-            crate::ability::AbilityPlane::for_access_setup_tests(false);
+        Arc::get_mut(&mut f.planes.management)
+            .unwrap()
+            .abilities
+            .abilities = crate::ability::AbilityPlane::for_access_setup_tests(false);
         let (ty, reply) = bind_device(&f, harness, stamps).await;
         assert_eq!(ty, FrameType::Response, "{reply}");
         replies.push(call(&f.planes, CHOICES, params(CHOICES)).await);

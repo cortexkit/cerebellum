@@ -46,8 +46,10 @@ impl Rig {
     fn new(home: &Home) -> Self {
         let install = home.load();
         let mut planes = lookup::planes(home, &install);
-        Arc::get_mut(&mut planes.management).unwrap().abilities =
-            crate::ability::fake_calendar_plane();
+        Arc::get_mut(&mut planes.management)
+            .unwrap()
+            .abilities
+            .abilities = crate::ability::fake_calendar_plane();
         let offline_attempts = Arc::default();
         planes.catalog = Some(consumer(&install, Offline(Arc::clone(&offline_attempts))));
         let consent = ScriptedCingulate::new().accept_execution_reports();

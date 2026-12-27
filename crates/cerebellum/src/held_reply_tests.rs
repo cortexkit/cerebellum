@@ -1701,6 +1701,7 @@ async fn app_and_takeover_cards_hold_as_consent_without_parking() {
             let context = consent_context(&planes, &facts, &tx, 9, 3);
             let refusal = planes
                 .management
+                .apps
                 .computer_grants()
                 .require(&need, &context, &CancelHandle::pending())
                 .await

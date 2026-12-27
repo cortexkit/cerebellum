@@ -13,11 +13,12 @@ use super::support;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cerebellum::computer_capability::apps::TargetResolver;
 use cerebellum::computer_capability::{
     servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
 };
 use cerebellum::computer_grants::{AppCode, ConsentContext};
-use cerebellum::management::{ManagementPlane, TargetResolver};
+use cerebellum::management::ManagementPlane;
 use cerebellum_computer::app_state::image::ImageMapping;
 use cerebellum_computer::app_state::session::RegisteredImage;
 use cerebellum_computer::app_state::source::{
@@ -244,19 +245,27 @@ async fn assert_refused(rig: &Rig, name: &str, arguments: Value) {
 }
 
 fn image(rig: &Rig, process: &ProcessGrant) -> String {
-    rig.management.app_state_sessions().register_window_image(
-        &identity().conversation_key,
-        RegisteredImage {
-            bundle_identity: process.bundle_identity.clone(),
-            pid: process.pid,
-            process_generation: process.process_generation_evidence.clone(),
-            width_px: 100,
-            height_px: 100,
-            mapping: ImageMapping::for_window((0.0, 0.0), (100.0, 100.0), (100, 100), (100, 100))
+    rig.management
+        .apps
+        .app_state_sessions()
+        .register_window_image(
+            &identity().conversation_key,
+            RegisteredImage {
+                bundle_identity: process.bundle_identity.clone(),
+                pid: process.pid,
+                process_generation: process.process_generation_evidence.clone(),
+                width_px: 100,
+                height_px: 100,
+                mapping: ImageMapping::for_window(
+                    (0.0, 0.0),
+                    (100.0, 100.0),
+                    (100, 100),
+                    (100, 100),
+                )
                 .unwrap(),
-        },
-        1,
-    )
+            },
+            1,
+        )
 }
 
 /// An element id from a read of `process`, recorded straight into the
@@ -266,10 +275,11 @@ fn element_of(rig: &Rig, process: &ProcessGrant) -> String {
         .desk
         .read_app_state(process, ReadBounds::default())
         .expect("the desk reads");
-    let read =
-        rig.management
-            .app_state_sessions()
-            .observe(&identity().conversation_key, process, &raw);
+    let read = rig.management.apps.app_state_sessions().observe(
+        &identity().conversation_key,
+        process,
+        &raw,
+    );
     read.roots[0].children[0]
         .element_id
         .clone()

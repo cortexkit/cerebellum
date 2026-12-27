@@ -30,6 +30,7 @@ fn rig_for(fake: &Fake, preview_once: bool) -> Fixture {
     let mut f = rig();
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .email_fixture
         .self_id = ComputerId::from_connected_devices_self(MACHINE.into());
     f.service.report_features(Some(CingulateFeatures {
@@ -37,7 +38,7 @@ fn rig_for(fake: &Fake, preview_once: bool) -> Fixture {
         ..Default::default()
     }));
     with_adapter(&mut f, fake.driver());
-    let leftovers = &f.planes.management.email_rules.leftovers;
+    let leftovers = &f.planes.management.abilities.email_rules.leftovers;
     leftovers.connect(fake.remover());
     seed(&f);
     f
@@ -50,6 +51,7 @@ async fn add(f: &Fixture, effect: Effect) -> String {
 async fn add_for(f: &Fixture, effect: Effect, recipients: &RecipientScope) -> String {
     f.planes
         .management
+        .abilities
         .email_rules
         .add(
             Add {
@@ -351,7 +353,14 @@ async fn grant_loss_through_final_read_back_prevents_send() {
     for at in ["before_mark", "between_check_and_mark", "after_recheck"] {
         let mut fake = Fake::default();
         let mut f = rig_for(&fake, true);
-        let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
+        let store = Arc::clone(
+            f.planes
+                .management
+                .abilities
+                .ability_grants
+                .as_ref()
+                .unwrap(),
+        );
         let revoke = Arc::new(move || {
             store.revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
         });

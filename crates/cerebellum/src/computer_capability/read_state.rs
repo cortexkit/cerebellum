@@ -325,7 +325,7 @@ where
                 return refusal;
             }
         }
-        let sessions = management.app_state_sessions().clone();
+        let sessions = management.apps.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
 
         // An id from another application, another process generation or
@@ -647,7 +647,7 @@ where
         } else {
             None
         };
-        let app_name = management.application_name(&grant);
+        let app_name = management.apps.application_name(&grant);
         // A read of one element (a zoom or a single filter match) previews
         // that element's window; any other read previews the application's
         // frontmost window.

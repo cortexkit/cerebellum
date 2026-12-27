@@ -633,6 +633,7 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     // stopped early.
     planes
         .management
+        .websites
         .install_conversation_browser_grant_for_test(ActionGrant::new(
             "runner-chat-grant",
             1,
@@ -644,11 +645,13 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     assert!(
         planes
             .management
+            .websites
             .holds_conversation_browser_grant_for_test(CHAT)
             .await
     );
     let question = planes
         .management
+        .websites
         .browser_grant_question_for_test(CHAT, vec!["https://example.com".into()], vec![])
         .await;
     let (writer, mut output) = mpsc::channel(8);
@@ -679,12 +682,14 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     assert!(
         planes
             .management
+            .websites
             .browser_grant_question_open(&question.ask_id)
             .await
     );
     assert!(
         planes
             .management
+            .websites
             .holds_conversation_browser_grant_for_test(CHAT)
             .await,
         "a live answer must leave the runner's grant in place"
@@ -717,6 +722,7 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     assert!(
         !planes
             .management
+            .websites
             .holds_conversation_browser_grant_for_test(CHAT)
             .await,
         "the earlier runner's browser grant survived its scope's end"
@@ -724,6 +730,7 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     assert!(
         !planes
             .management
+            .websites
             .browser_grant_question_open(&question.ask_id)
             .await,
         "the earlier runner's grant question survived its scope's end"
@@ -731,6 +738,7 @@ async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
     assert!(
         !planes
             .management
+            .websites
             .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "allow_30m"})))
             .await,
         "a late answer to the ended runner's question still granted"
@@ -1171,10 +1179,12 @@ async fn conversation_answers_held(
     (
         planes
             .management
+            .websites
             .holds_conversation_browser_grant_for_test(conversation_key)
             .await,
         planes
             .management
+            .apps
             .computer_grants()
             .remembers_conversation_app_deny_for_test(conversation_key, app),
     )
@@ -1227,6 +1237,7 @@ async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
     const DENIED_APP: &str = "com.example.denied";
     planes
         .management
+        .websites
         .install_conversation_browser_grant_for_test(ActionGrant::new(
             "previous-agent-flow-grant",
             1,
@@ -1237,6 +1248,7 @@ async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
         .await;
     planes
         .management
+        .apps
         .computer_grants()
         .remember_conversation_app_deny_for_test(&previous, DENIED_APP);
     bind(
@@ -1383,6 +1395,7 @@ async fn assert_refused_flow_switch_preserves_previous_conversation(
         .conversation_key;
     planes
         .management
+        .websites
         .install_conversation_browser_grant_for_test(ActionGrant::new(
             "previous-agent-flow-grant",
             1,
@@ -1391,7 +1404,7 @@ async fn assert_refused_flow_switch_preserves_previous_conversation(
             ["https://granted.example"],
         ))
         .await;
-    let computer_grants = planes.management.computer_grants();
+    let computer_grants = planes.management.apps.computer_grants();
     computer_grants.remember_conversation_app_deny_for_test(&previous, DENIED_APP);
     assert!(planes.consent.raised(CARD).is_some());
 

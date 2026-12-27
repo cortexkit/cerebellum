@@ -72,7 +72,7 @@ impl Context<'_> {
     pub(super) fn grant_answer_refusal(&self, reason: &str, remedy: &str) -> Value {
         let mut reply = refusal(reason);
         reply["remedy"] = serde_json::json!(remedy);
-        if let Some(store) = self.planes.management.unified_agent_grants() {
+        if let Some(store) = self.planes.management.websites.unified_agent_grants() {
             crate::permission_cards::finalize_known_grant_reply(&mut reply, store);
         }
         reply
@@ -120,7 +120,7 @@ impl Context<'_> {
                     );
                 }
                 let mut reply = refusal("grant_storage_unavailable");
-                crate::browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+                crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, store);
                 reply
             })?
         {

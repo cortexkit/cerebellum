@@ -3012,7 +3012,7 @@ async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
 /// its rules gave that origin `domain` (`None`: the exact origin).
 fn bound_always_scope(origin: &str, domain: Option<&str>) -> String {
     crate::permission_cards::website_subject::choice_scope_for(
-        crate::management::BrowserGrantChoice::OriginAlways,
+        crate::website_grants::BrowserGrantChoice::OriginAlways,
         &[(origin, domain)],
     )
 }

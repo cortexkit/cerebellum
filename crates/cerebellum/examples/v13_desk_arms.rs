@@ -202,7 +202,7 @@ mod cingulate_answer;
 #[cfg(target_os = "macos")]
 mod desk {
     use super::*;
-    use cerebellum::management::{PlatformResolver, TargetResolver};
+    use cerebellum::computer_capability::apps::{PlatformResolver, TargetResolver};
     use cerebellum::Planes;
     use cerebellum_computer::app_state::{
         native::MacAppStateSource,
@@ -818,6 +818,7 @@ mod desk {
             .ok_or("initial image unavailable")?;
         p.planes
             .management
+            .apps
             .app_state_sessions()
             .resolve_image(&p.conversation, id)
             .ok_or_else(|| "image absent from production session".into())
@@ -876,7 +877,7 @@ mod desk {
             // The close button has no label of its own, so an empty one is
             // expected; it is printed as evidence, not checked.
             let shown_label = shown_line.split('"').nth(1).unwrap_or_default();
-            let ElementResolution::Live { handle: shown_handle, pid: shown_pid, .. } = p.planes.management.app_state_sessions().resolve(&p.conversation,&shown_id) else { return Err("shown Close id is not live".into()); };
+            let ElementResolution::Live { handle: shown_handle, pid: shown_pid, .. } = p.planes.management.apps.app_state_sessions().resolve(&p.conversation,&shown_id) else { return Err("shown Close id is not live".into()); };
             check(close_frame(grant.pid)? == bounds, "Close button frame changed while covered")?;
             let desktop = image.mapping.pixel_to_desktop(x as f64,y as f64);
             let (hit,owner) = MacAppStateSource.element_at(HitScope::Application {pid:grant.pid},desktop).map_err(|e|format!("hit test: {e:?}"))?.ok_or("no TextEdit element at Close point")?;

@@ -248,7 +248,7 @@ pub(crate) fn end_program_holds(ask_id: &str, ending: crate::journal::call_recor
 /// woken and calls again. A held call does neither, it goes on by itself.
 pub(crate) fn word_held_consent(reply: &mut Value) {
     if reply["outcome"] == "consent_pending" && reply["remedy"].is_string() {
-        reply["remedy"] = json!(crate::management::website_offer::WEBSITE_PENDING_REMEDY);
+        reply["remedy"] = json!(crate::website_grants::website_offer::WEBSITE_PENDING_REMEDY);
     }
 }
 

@@ -2010,6 +2010,7 @@ async fn an_open_menu_refuses_every_key_but_escape_before_anything_is_fronted() 
 async fn grant_takeover(management: &Arc<ManagementPlane>) {
     let carrier = ScriptedCarrier::answering(&["computer_30m"]);
     management
+        .apps
         .computer_grants()
         .require(
             &cerebellum::computer_grants::GrantNeed::Takeover,

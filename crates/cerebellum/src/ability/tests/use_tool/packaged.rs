@@ -42,8 +42,10 @@ fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
     let mut planes =
         Planes::with_test_ability_packages(Arc::new(HealthState::new()), folder.into());
     let source = Arc::new(source);
-    Arc::get_mut(&mut planes.management).unwrap().abilities =
-        AbilityPlane::new(Platform::Linux, source.clone(), true);
+    Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .abilities = AbilityPlane::new(Platform::Linux, source.clone(), true);
     let fixture = Fixture::with_planes(planes, source);
     fixture.head();
     fixture
@@ -495,7 +497,7 @@ async fn an_installed_answer_is_withheld_whenever_its_permission_ends_before_it_
                     Withdrawn::ProgramEnded
                 };
                 if withdrawn == Some(moment) {
-                    let store = management.ability_grants.as_ref().unwrap();
+                    let store = management.abilities.ability_grants.as_ref().unwrap();
                     assert!(store.revoke(AGENT, NAME).unwrap().unwrap().row_removed);
                 }
             });

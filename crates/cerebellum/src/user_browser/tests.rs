@@ -437,7 +437,7 @@ impl Fixture {
         if let Some(grants) = agent_grants {
             planes.management = Arc::new(
                 crate::management::ManagementPlane::new(Arc::new(
-                    crate::management::PlatformResolver::new(),
+                    crate::computer_capability::apps::PlatformResolver::new(),
                 ))
                 .with_agent_grants(grants),
             );
@@ -446,7 +446,7 @@ impl Fixture {
         let planes = planes.with_cingulate(opener, registry_store);
         // The site double accepts answers on this computer, so it reports the
         // suspend-inclusive clock of the grant store that will apply them.
-        let uptime = planes.management.unified_agent_grants().cloned();
+        let uptime = planes.management.websites.unified_agent_grants().cloned();
         site.features.lock().unwrap().answer_uptime = uptime.is_some();
         *site.uptime.lock().unwrap() = uptime;
         let planes = Arc::new(planes);
@@ -2675,7 +2675,7 @@ async fn own_and_user_standing_grants_are_isolated_in_both_directions() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let facts = fixture.planes.routes.get(1, 1).unwrap();
-    let own = fixture.planes.management.standing_browser_grants();
+    let own = fixture.planes.management.websites.standing_browser_grants();
     // This agent-profile StandingBrowserGrants fixture has no machine identity,
     // so it cannot record persistent site consent. Install a conversation-only
     // ActionGrant in the agent-profile GrantStore to prove that it cannot
@@ -2683,6 +2683,7 @@ async fn own_and_user_standing_grants_are_isolated_in_both_directions() {
     fixture
         .planes
         .management
+        .websites
         .browser_grants()
         .lock()
         .await
@@ -2713,7 +2714,12 @@ async fn own_and_user_standing_grants_are_isolated_in_both_directions() {
         .await;
     assert_eq!(revoked["browser"], "user");
     assert_eq!(
-        fixture.planes.management.browser_grant_count().await,
+        fixture
+            .planes
+            .management
+            .websites
+            .browser_grant_count()
+            .await,
         1,
         "user revoke touched own grants"
     );

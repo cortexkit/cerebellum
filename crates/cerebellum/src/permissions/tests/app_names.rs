@@ -3,7 +3,7 @@
 //! signature stored with the row.
 
 use super::*;
-use crate::management::RunningName;
+use crate::computer_capability::apps::RunningName;
 use std::collections::BTreeSet;
 use std::sync::{atomic::AtomicBool, Mutex};
 
@@ -52,7 +52,7 @@ impl AppCode for Code {
     }
 }
 
-impl management::TargetResolver for Running {
+impl crate::computer_capability::apps::TargetResolver for Running {
     fn resolve(&self, bundle: &str) -> TargetResolution {
         panic!("the list looked up {bundle} alone")
     }

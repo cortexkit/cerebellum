@@ -417,6 +417,7 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
         if named {
             planes
                 .management
+                .abilities
                 .set_ability_fleet_identity(FleetIdentity::for_test(Names));
         }
         let facts = planes.routes.get(1, 1).unwrap();
@@ -425,7 +426,7 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
         consent.carrier = Some(TestCarrier::new(&service));
         let params = approve_settings_fixture_card(
             &service,
-            planes.management.computer_grants(),
+            planes.management.apps.computer_grants(),
             &need(app),
             &consent,
             ALLOW_30M,
@@ -904,8 +905,8 @@ fn the_stores_of_the_module_run_on_the_modules_own_clock() {
     let own = Arc::as_ptr(planes.lease_clock()).cast::<()>();
     for store in [
         planes.management.agent_grants(),
-        planes.management.computer_grants().agent_grants(),
-        planes.management.unified_agent_grants().unwrap(),
+        planes.management.apps.computer_grants().agent_grants(),
+        planes.management.websites.unified_agent_grants().unwrap(),
     ] {
         let clock = store.website_clock().unwrap();
         assert_eq!(Arc::as_ptr(&clock).cast::<()>(), own);

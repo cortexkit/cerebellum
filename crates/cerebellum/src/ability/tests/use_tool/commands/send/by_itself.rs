@@ -90,7 +90,7 @@ impl Office {
 }
 
 fn restarts(f: &Fixture) -> &Arc<MailRestarts> {
-    &f.planes.management.email_rules.restarts
+    &f.planes.management.abilities.email_rules.restarts
 }
 
 /// The steps of an email whose Mail was restarted: the accounts are read again
@@ -156,7 +156,7 @@ async fn a_cards_yes_restarts_mail_and_sends_exactly_this_email_once() {
     assert_sent_after_restart(&receive(&mut outgoing).await.1);
     assert_eq!(office.fake.steps(), after_restart());
     writes(&office.fake, 1);
-    let rules = &office.f.planes.management.email_rules;
+    let rules = &office.f.planes.management.abilities.email_rules;
     assert_eq!(rules.open_review_count().await, 0);
 
     // The next email gets a card of its own.
@@ -220,7 +220,7 @@ async fn an_answer_at_the_computer_leaves_mail_open_and_is_used_up() {
     assert_eq!(receive(&mut outgoing).await.1, restart_needed());
     assert_eq!(office.desk.asked_to_quit(), 0);
     assert!(!office.made());
-    let rules = &office.f.planes.management.email_rules;
+    let rules = &office.f.planes.management.abilities.email_rules;
     assert_eq!(rules.open_review_count().await, 0);
 }
 
@@ -279,7 +279,14 @@ async fn a_permission_taken_back_before_the_restart_leaves_mail_open() {
     for (taken_back_at, looks) in [(0, 0), (1, 2)] {
         let mut fake = Fake::default();
         let mut f = rig_for(&fake, true);
-        let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
+        let store = Arc::clone(
+            f.planes
+                .management
+                .abilities
+                .ability_grants
+                .as_ref()
+                .unwrap(),
+        );
         let reads = AtomicUsize::new(0);
         fake.checks.read_grant = Some(Arc::new(move || {
             if reads.fetch_add(1, Ordering::SeqCst) == taken_back_at {

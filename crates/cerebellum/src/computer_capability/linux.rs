@@ -36,10 +36,11 @@ use super::{
 };
 use super::{MonotonicClock, ServeContext};
 use super::{APP_UPDATED, APP_UPDATED_REMEDY};
+use crate::computer_capability::apps::AppRefusal;
 use crate::computer_grants::{
     AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantAdmission, GrantNeed,
 };
-use crate::management::{AppRefusal, ManagementPlane};
+use crate::management::ManagementPlane;
 #[cfg(test)]
 use crate::JournalPersistence;
 use crate::{CancelHandle, ComputerReleaseInputs};
@@ -761,6 +762,7 @@ impl LinuxSession {
             code: driver.app_code(&grant),
         };
         let admission = management
+            .apps
             .computer_grants()
             .require_process(&grant, &need, consent, cancel)
             .await
@@ -1764,7 +1766,7 @@ where
             display_name: app_name_or_identity(&name, &subject),
             code: Arc::new(LaunchPackageCode(subject.clone())),
         };
-        let grants = context.management.computer_grants();
+        let grants = context.management.apps.computer_grants();
         let admission = match grants
             .require(&need, &context.consent, &context.cancel)
             .await
@@ -2290,7 +2292,7 @@ impl LinuxDriver {
         grant.process_generation_evidence =
             semantic::kernel_generation(&grant.process_generation_evidence);
         match &self.session.identity {
-            Some(reader) => Arc::new(crate::management::LinuxAppCode {
+            Some(reader) => Arc::new(crate::computer_capability::apps::LinuxAppCode {
                 grant,
                 reader: Arc::clone(reader),
             }),
@@ -3359,7 +3361,7 @@ mod tests {
     fn linux_identity_reader_binds_exactly_with_k1() {
         let bound = compiled_reviews().bound(LinuxReleaseInputs::IDENTITY);
         assert_eq!(
-            crate::management::PlatformResolver::HAS_APP_IDENTITY_READER,
+            crate::computer_capability::apps::PlatformResolver::HAS_APP_IDENTITY_READER,
             bound
         );
         let driver = Arc::new(LinuxSession::new(false, Arc::default())).driver();

@@ -368,7 +368,7 @@ where
         management: &Arc<crate::management::ManagementPlane>,
         hold: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Option<String> {
-        let sessions = management.app_state_sessions();
+        let sessions = management.apps.app_state_sessions();
         match capability.0 {
             Served::ListApps => None,
             Served::PressElement | Served::WriteText => {
@@ -411,7 +411,10 @@ where
                 let management = management.clone();
                 tokio::task::spawn_blocking(move || {
                     let _permit = hold;
-                    let current = management.resolve_process(&image.bundle_identity).ok()?;
+                    let current = management
+                        .apps
+                        .resolve_process(&image.bundle_identity)
+                        .ok()?;
                     if current.pid != image.pid
                         || current.process_generation_evidence != image.process_generation
                     {
@@ -431,6 +434,7 @@ where
                         Some(image.bundle_identity)
                     } else {
                         management
+                            .apps
                             .process_for_pid(owner)
                             .map(|grant| grant.bundle_identity)
                     }
@@ -636,7 +640,7 @@ mod tests {
     struct Running {
         desk: Arc<Desk>,
     }
-    impl management::TargetResolver for Running {
+    impl crate::computer_capability::apps::TargetResolver for Running {
         fn resolve(&self, bundle_identity: &str) -> TargetResolution {
             if !self.desk.is_running(bundle_identity) {
                 return TargetResolution::NotRunning;
@@ -1203,6 +1207,7 @@ mod tests {
             let image = self
                 .planes
                 .management
+                .apps
                 .app_state_sessions()
                 .register_window_image(
                     &conversation,
@@ -1441,11 +1446,11 @@ mod tests {
                 bundle_identity: APP.into(),
                 process_generation_evidence: "fixture-generation".into(),
             };
-            let read =
-                self.planes
-                    .management
-                    .app_state_sessions()
-                    .observe(&conversation, &grant, &raw);
+            let read = self.planes.management.apps.app_state_sessions().observe(
+                &conversation,
+                &grant,
+                &raw,
+            );
             let ids: Vec<String> = read
                 .roots
                 .iter()

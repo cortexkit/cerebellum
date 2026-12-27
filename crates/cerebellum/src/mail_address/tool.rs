@@ -92,8 +92,10 @@ pub(crate) fn route_refusal(
     facts: &AcceptedBindFacts,
     planes: &Planes,
 ) -> Option<Value> {
-    (name == Some(NAME) && served(planes.management.abilities.platform) && agent(facts).is_none())
-        .then(|| json!({"outcome": "ability_agent_required"}))
+    (name == Some(NAME)
+        && served(planes.management.abilities.abilities.platform)
+        && agent(facts).is_none())
+    .then(|| json!({"outcome": "ability_agent_required"}))
 }
 
 pub(crate) async fn handle(
@@ -109,6 +111,7 @@ pub(crate) async fn handle(
     #[cfg(test)]
     let began_ms = planes
         .management
+        .abilities
         .ability_access_fixture
         .mail_notice_clock_ms
         .as_ref()
@@ -132,7 +135,12 @@ pub(crate) async fn handle(
         permission.end(if result.is_ok() { "ok" } else { "refused" });
     }
     #[cfg(test)]
-    if let Some(hook) = &planes.management.ability_access_fixture.audit_written {
+    if let Some(hook) = &planes
+        .management
+        .abilities
+        .ability_access_fixture
+        .audit_written
+    {
         hook();
     }
     if call.gate.gate.stopped() || planes.routes.get(h.channel, h.epoch).is_none() {
@@ -273,6 +281,7 @@ impl Call<'_> {
         let store = self
             .planes
             .management
+            .abilities
             .ability_grants
             .as_ref()
             .ok_or(StoreError::DataHomeUnavailable)?;

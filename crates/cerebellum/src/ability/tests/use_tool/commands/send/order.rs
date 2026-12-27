@@ -212,7 +212,14 @@ async fn a_withdrawal_during_the_clean_up_leaves_nothing_in_mail() {
         for (stage, steps) in [(ListSignatures, 2), (DeleteSignature, 3), (ListAgain, 4)] {
             let mut fake = Fake::default();
             let mut f = rig_for(&fake, false);
-            let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
+            let store = Arc::clone(
+                f.planes
+                    .management
+                    .abilities
+                    .ability_grants
+                    .as_ref()
+                    .unwrap(),
+            );
             fake.chooses_signatures = true;
             fake.hook = Some(Arc::new(move |step| {
                 if step == stage {

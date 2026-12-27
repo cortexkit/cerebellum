@@ -251,13 +251,14 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
     let path = scratch.join("journal").join("email-rules.json");
     let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
     let mut management = crate::management::ManagementPlane::new(Arc::new(
-        crate::management::PlatformResolver::new(),
+        crate::computer_capability::apps::PlatformResolver::new(),
     ));
-    management.email_rules = Store::isolated_disk(path.clone());
+    management.abilities.email_rules = Store::isolated_disk(path.clone());
     planes.management = Arc::new(management);
     let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
     let rule = planes
         .management
+        .abilities
         .email_rules
         .add(
             Add {
@@ -282,6 +283,7 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
     let to = ["Reader@example.org".into()];
     let evaluation = planes
         .management
+        .abilities
         .email_rules
         .evaluate(
             SendScope {
@@ -307,7 +309,12 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
         1,
         "an unapplied delivery cannot finish draining"
     );
-    planes.management.email_rules.remove_review(&review).await;
+    planes
+        .management
+        .abilities
+        .email_rules
+        .remove_review(&review)
+        .await;
 
     let delivery = serde_json::to_vec(&json!({
         "revoke_id":"mail-revoke","module":"cerebellum","grant_id":rule.rule_id,
@@ -332,6 +339,7 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
     read_one(&mut bus, &planes, &gauges).await.unwrap();
     assert!(planes
         .management
+        .abilities
         .email_rules
         .list(None)
         .await
@@ -362,9 +370,9 @@ const CHECK_REQUIRED_CONFIRMATION: &[u8] = br#"{"applied_at_ms":1060000,"grant_i
 fn planes_with_email_store(store: crate::email_rules::Store) -> Planes {
     let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
     let mut management = crate::management::ManagementPlane::new(Arc::new(
-        crate::management::PlatformResolver::new(),
+        crate::computer_capability::apps::PlatformResolver::new(),
     ));
-    management.email_rules = store;
+    management.abilities.email_rules = store;
     planes.management = Arc::new(management);
     planes
 }
@@ -378,6 +386,7 @@ async fn planes_with_email_rule(
     let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
     let rule = planes
         .management
+        .abilities
         .email_rules
         .add(
             Add {
@@ -407,7 +416,7 @@ async fn an_outstanding_covered_send_keeps_the_startup_drain_and_a_malformed_del
     for malformed in [false, true] {
         let (planes, rule) =
             planes_with_email_rule(crate::email_rules::Effect::Allow, Default::default()).await;
-        let handoffs = &planes.management.email_rules.handoffs;
+        let handoffs = &planes.management.abilities.email_rules.handoffs;
         let outstanding = handoffs.register(
             "agent",
             Signal::default(),
@@ -519,7 +528,13 @@ async fn a_block_rule_revoke_without_the_device_check_keeps_the_rule_and_confirm
             "check {check:?}"
         );
         assert_eq!(
-            planes.management.email_rules.list(None).await.unwrap(),
+            planes
+                .management
+                .abilities
+                .email_rules
+                .list(None)
+                .await
+                .unwrap(),
             [rule],
             "check {check:?}"
         );
@@ -552,6 +567,7 @@ async fn a_block_rule_revoke_with_the_device_check_removes_it_once_the_store_is_
     assert_eq!(confirmation["grant_id"], json!(rule.rule_id));
     assert!(planes
         .management
+        .abilities
         .email_rules
         .list(None)
         .await
@@ -575,6 +591,7 @@ async fn an_allow_rule_revoke_applies_with_or_without_the_device_check() {
         assert!(
             planes
                 .management
+                .abilities
                 .email_rules
                 .list(None)
                 .await
@@ -595,7 +612,7 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
     let path = scratch.join("journal").join("email-rules.json");
     let (planes, rule) =
         planes_with_email_rule(Effect::Allow, Store::isolated_disk(path.clone())).await;
-    let rules = &planes.management.email_rules;
+    let rules = &planes.management.abilities.email_rules;
     let drain = FirstDrain::default();
     let to = ["Reader@example.org".into()];
     let scope = SendScope {
@@ -650,7 +667,7 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
     drop(planes);
 
     let reopened = planes_with_email_store(Store::isolated_disk(path.clone()));
-    let rules = &reopened.management.email_rules;
+    let rules = &reopened.management.abilities.email_rules;
     assert!(rules.list(None).await.unwrap().is_empty());
     for _ in 0..2 {
         fail_next_directory_sync(&path);
@@ -765,7 +782,8 @@ impl DiskRevoke {
 
     fn open_with_drain(&self, drain: FirstDrain) -> Planes {
         use crate::agent_grants::AgentGrants;
-        use crate::management::{ManagementPlane, PlatformResolver};
+        use crate::computer_capability::apps::PlatformResolver;
+        use crate::management::ManagementPlane;
 
         let mut store = AgentGrants::open_filesystem(self.storage(), Some("machine".into()));
         store.revoke_drain = drain;

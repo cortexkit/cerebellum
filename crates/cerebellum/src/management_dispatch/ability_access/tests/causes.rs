@@ -26,8 +26,10 @@ async fn sample(f: &Fixture, name: &str, method: &str, params: Value) -> Value {
 
 fn refusing(platform: Platform, reason: &'static str) -> Fixture {
     let mut f = Fixture::on(platform, Vec::new());
-    Arc::get_mut(&mut f.planes.management).unwrap().abilities =
-        AbilityPlane::for_refused_access_tests(platform, reason);
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .abilities
+        .abilities = AbilityPlane::for_refused_access_tests(platform, reason);
     f
 }
 
@@ -87,6 +89,7 @@ async fn each_reason_why_the_saved_permissions_cant_be_used() {
     let store = AbilityGrants::at_data_home_on(f.home.path(), None, Platform::Linux);
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = Some(Arc::new(store));
     let reply = sample(&f, "computer_unknown", REVOKE, params(REVOKE)).await;
     assert_eq!(reply["outcome"], "ability_grants_unavailable");

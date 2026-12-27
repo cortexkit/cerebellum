@@ -18,11 +18,12 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use cerebellum::computer_capability::apps::TargetResolver;
 use cerebellum::computer_capability::{
     servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
 };
 use cerebellum::computer_grants::{AppCode, ConsentContext, GrantNeed};
-use cerebellum::management::{ManagementPlane, TargetResolver};
+use cerebellum::management::ManagementPlane;
 use cerebellum_computer::app_state::image::ImageMapping;
 use cerebellum_computer::app_state::menu::MenuShortcut;
 use cerebellum_computer::app_state::session::RegisteredImage;
@@ -464,7 +465,7 @@ fn rig() -> Rig {
     .with_app_state_source(desk.source());
     let targets = Arc::new(TwoApplications::default());
     let management = Arc::new(ManagementPlane::new(targets.clone()));
-    let image_id = management.app_state_sessions().register_window_image(
+    let image_id = management.apps.app_state_sessions().register_window_image(
         &identity().conversation_key,
         RegisteredImage {
             bundle_identity: TARGET_BUNDLE_ID.to_string(),
@@ -496,6 +497,7 @@ fn rig() -> Rig {
 async fn hold_takeover(management: &ManagementPlane) {
     let carrier = ScriptedCarrier::answering(&["computer_30m"]);
     management
+        .apps
         .computer_grants()
         .require(
             &GrantNeed::Takeover,
@@ -509,6 +511,7 @@ async fn hold_takeover(management: &ManagementPlane) {
 async fn hold_other_app(management: &ManagementPlane) {
     let carrier = ScriptedCarrier::answering(&["allow_30m"]);
     management
+        .apps
         .admit_app(
             OTHER_BUNDLE_ID,
             &relayed(&carrier),
@@ -709,7 +712,7 @@ async fn a_move_whose_window_cannot_be_established_posts_nothing() {
 async fn a_move_on_an_image_registered_without_its_window_posts_nothing() {
     let rig = granted_rig().await;
     rig.desk.state().topmost_window = None;
-    let image_id = rig.management.app_state_sessions().register_image(
+    let image_id = rig.management.apps.app_state_sessions().register_image(
         &identity().conversation_key,
         RegisteredImage {
             bundle_identity: TARGET_BUNDLE_ID.to_string(),
@@ -1244,7 +1247,10 @@ mod timed {
     async fn fixture() -> (Rig, ScriptedCarrier) {
         let rig = rig();
         grant_app(&rig.management).await;
-        rig.management.computer_grants().set_takeover_timed(true);
+        rig.management
+            .apps
+            .computer_grants()
+            .set_takeover_timed(true);
         (
             rig,
             ScriptedCarrier::answering(&["allow_once", "allow_once", "allow_once"]),
@@ -1425,7 +1431,10 @@ mod timed {
     #[tokio::test]
     async fn a_target_restarted_while_waiting_does_not_get_the_timed_action() {
         let rig = rig();
-        rig.management.computer_grants().set_takeover_timed(true);
+        rig.management
+            .apps
+            .computer_grants()
+            .set_takeover_timed(true);
         let carrier = ScriptedCarrier::default();
         let serving = serve_with(
             &rig,
@@ -1461,7 +1470,7 @@ mod timed {
     #[tokio::test]
     async fn a_new_scope_can_reuse_a_timed_approval_for_the_same_agent_and_process() {
         let (rig, carrier) = fixture().await;
-        let grants = rig.management.computer_grants();
+        let grants = rig.management.apps.computer_grants();
         for epoch in 1..=2 {
             let reply = move_pointer(&rig, consent(&carrier, epoch)).await;
             assert_eq!(reply["outcome"], "completed", "{reply}");
@@ -1473,7 +1482,7 @@ mod timed {
     #[tokio::test]
     async fn tightening_asks_on_the_next_action_and_does_not_restore_old_approval() {
         let (rig, carrier) = fixture().await;
-        let grants = rig.management.computer_grants();
+        let grants = rig.management.apps.computer_grants();
         for (index, enabled) in [true, false, true].into_iter().enumerate() {
             grants.set_takeover_timed(enabled);
             let reply = move_pointer(&rig, consent(&carrier, 1)).await;

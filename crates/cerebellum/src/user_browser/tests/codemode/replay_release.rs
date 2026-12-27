@@ -1026,7 +1026,12 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
 /// A click whose reply carries the page: confirmed, or unconfirmed because a
 /// child frame was replaced while it ran.
 async fn page_click(fixture: &Fixture, confirmed: bool, lease: Option<u64>) -> (AgentGrant, Value) {
-    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let store = fixture
+        .planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .unwrap();
     let row = seed(store, ROOT, lease);
     let tab = fixture.claim(1).await;
     let (page, _) = fixture.snapshot(1, &tab, "deny").await;

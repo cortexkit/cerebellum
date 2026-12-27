@@ -196,7 +196,7 @@ pub(super) async fn invoke(
     guard: &Arc<InvocationGuard>,
     audit: &mut Audit,
 ) -> Result<Value, Failure> {
-    if !crate::ability::app_commands_reviewed(call.planes.management.abilities.platform) {
+    if !crate::ability::app_commands_reviewed(call.planes.management.abilities.abilities.platform) {
         guard.end("ability_unknown");
         return Err(refusal("ability_unknown"));
     }
@@ -216,7 +216,7 @@ pub(super) async fn invoke(
     let sends = matches!(args, CommandArgs::MailSend(_));
     #[cfg(any(test, app_commands_test_support))]
     let adapter = {
-        let fixture = &call.planes.management.ability_access_fixture;
+        let fixture = &call.planes.management.abilities.ability_access_fixture;
         fixture.invoke_app_command.clone()
     };
     let run = move |context| async move {
@@ -260,14 +260,14 @@ pub(super) async fn reply(
     {
         let request = mail::ReplyRequest {
             worker: Arc::clone(worker),
-            replies: Arc::clone(&call.planes.management.email_rules.replies),
+            replies: Arc::clone(&call.planes.management.abilities.email_rules.replies),
             address: address.to_owned(),
             id,
             text,
         };
         #[cfg(any(test, app_commands_test_support))]
         let adapter = {
-            let fixture = &call.planes.management.ability_access_fixture;
+            let fixture = &call.planes.management.abilities.ability_access_fixture;
             fixture.reply_to_mail.clone()
         };
         let run = move |context| async move {
@@ -307,6 +307,7 @@ where
     if call
         .planes
         .management
+        .abilities
         .ability_access_fixture
         .fail_app_command_spawn
     {
@@ -321,7 +322,7 @@ where
     let _ = sends;
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     let temporary = Arc::new(mail::Temporary::new(Arc::clone(
-        &call.planes.management.email_rules.leftovers,
+        &call.planes.management.abilities.email_rules.leftovers,
     )));
     let activity = Arc::new(audit.call_log(call));
     let context = Context {
@@ -341,13 +342,13 @@ where
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         handoff: Default::default(),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        handoffs: Arc::clone(&call.planes.management.email_rules.handoffs),
+        handoffs: Arc::clone(&call.planes.management.abilities.email_rules.handoffs),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         send,
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         temporary: Arc::clone(&temporary),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        restarts: Arc::clone(&call.planes.management.email_rules.restarts),
+        restarts: Arc::clone(&call.planes.management.abilities.email_rules.restarts),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         automation_end: (call.facts.flow_id.as_ref()).map(|_| call.started + mail::AUTOMATION_TIME),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]

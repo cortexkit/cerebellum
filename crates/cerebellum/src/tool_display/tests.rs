@@ -1706,7 +1706,8 @@ async fn finder_target_records_its_resolved_bundle_id_not_its_display_name() {
     use cerebellum_computer::capture::InMemoryCaptureBackend;
     // On Windows a build with the app identity reader resolves names from what
     // runs on this computer, not from the list below.
-    if cfg!(windows) && crate::management::PlatformResolver::HAS_APP_IDENTITY_READER {
+    if cfg!(windows) && crate::computer_capability::apps::PlatformResolver::HAS_APP_IDENTITY_READER
+    {
         return;
     }
     let desk = computer_support::Desk::new(vec![]);

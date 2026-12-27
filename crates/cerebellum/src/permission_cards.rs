@@ -2,7 +2,7 @@
 
 use crate::agent_grants::{AgentGrants, GrantHolder};
 use crate::authorization::{HazardClass, Severity};
-use crate::management::{offered_browser_grant_choices, BrowserGrantChoice};
+use crate::website_grants::{offered_browser_grant_choices, BrowserGrantChoice};
 use std::collections::BTreeSet;
 
 /// Strip grant details from every reply while the store is fenced. Only replies

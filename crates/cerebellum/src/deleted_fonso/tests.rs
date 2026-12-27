@@ -30,8 +30,9 @@ use crate::{
         live_call::SessionKey,
         ScriptedCingulate,
     },
+    computer_capability::apps::PlatformResolver,
     email_rules::{self, Effect, RecipientScope, ReviewedAccount},
-    management::{ManagementPlane, PlatformResolver},
+    management::ManagementPlane,
     profile::{ProfileLifecycle, RegistryConfig},
     profile_custody::{ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyLocks},
 };
@@ -98,7 +99,7 @@ impl Home {
         );
         let planes = home.start();
         for agent in [GONE, OTHER] {
-            let abilities = planes.management.ability_grants.as_ref().unwrap();
+            let abilities = planes.management.abilities.ability_grants.as_ref().unwrap();
             let row = ability_row(agent);
             let stamp = abilities.snapshot(agent, ABILITY).unwrap().stamp;
             assert!(abilities.compare_and_write(row, stamp).unwrap().is_some());
@@ -143,14 +144,14 @@ impl Home {
         let mut management = ManagementPlane::with_profile_lifecycle(
             Arc::new(PlatformResolver::new()),
             Arc::new(profiles),
-        )
-        .with_isolated_storage(true)
-        .with_agent_grants(Arc::new(grants));
-        management.ability_grants = Some(Arc::new(
+        );
+        management.profiles = management.profiles.with_isolated_storage(true);
+        let mut management = management.with_agent_grants(Arc::new(grants));
+        management.abilities.ability_grants = Some(Arc::new(
             AbilityGrants::at_data_home(&self.0.join("abilities"), Some(MACHINE.into()))
                 .with_ended_agents(ended()),
         ));
-        management.email_rules =
+        management.abilities.email_rules =
             email_rules::Store::isolated_disk(journal.join("email-rules.json"))
                 .with_ended_agents(ended());
         planes.management = Arc::new(management);
@@ -282,6 +283,7 @@ async fn add_rule(planes: &Planes, agent: &str, effect: Effect) -> Result<(), em
     .unwrap();
     planes
         .management
+        .abilities
         .email_rules
         .add(
             email_rules::Add {
@@ -306,6 +308,7 @@ fn save_browser(planes: &Planes, agent: &str) {
     use crate::profile::{DispatchCommitmentToken, InvocationToken, JournalReservationHandle};
     let (root, config) = planes
         .management
+        .profiles
         .with_existing_profiles(|registry| {
             let root = registry.root().canonical_path().to_owned();
             Ok((root, registry.config().clone()))
@@ -859,7 +862,7 @@ async fn windows_holder_that_died_before_its_intent_does_not_keep_the_browser() 
         let attach = |registry: &crate::profile::ProfileRegistry| {
             Ok(registry.attach_for_test(GONE, holder.as_str(), "attempt-one", supervisor))
         };
-        let profiles = planes.management.with_existing_profiles(attach);
+        let profiles = planes.management.profiles.with_existing_profiles(attach);
         locks
             .bind_profile_directory(&mut claim, &profiles.unwrap().unwrap())
             .unwrap();
@@ -900,7 +903,7 @@ async fn permission_file_that_cannot_be_read_is_left_alone_and_the_browser_waits
 async fn always_allow_that_is_being_saved_does_not_survive() {
     let home = Home::new().await;
     let planes = home.start();
-    let abilities = planes.management.ability_grants.as_ref().unwrap();
+    let abilities = planes.management.abilities.ability_grants.as_ref().unwrap();
     let mut never_granted = ability_row(GONE);
     never_granted.ability = "@cortexkit/ability-contacts".into();
     let granted = ability_row(GONE);
@@ -1069,7 +1072,7 @@ async fn a_running_session_loses_its_app_although_nothing_is_saved() {
         display_name: "Editor".into(),
         code,
     };
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     assert!(grants.holds(&consent.caller, &need));
     // The card of the approval is saved for a while. Without it only the
     // approval itself still names the Fonso.

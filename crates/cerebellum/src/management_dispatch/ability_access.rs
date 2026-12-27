@@ -376,6 +376,7 @@ fn mark_withdrawal(
         && hands_over_to_mail(ability)
         && planes
             .management
+            .abilities
             .email_rules
             .handoffs
             .outstanding_for(agent_id, ability)
@@ -516,6 +517,7 @@ async fn dispatch(
     crate::ability_catalog::reconcile_in_call(planes).await;
     let store = planes
         .management
+        .abilities
         .ability_grants
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;
@@ -559,6 +561,7 @@ async fn dispatch(
                 hands_over_to_mail(params.ability).then(|| {
                     planes
                         .management
+                        .abilities
                         .email_rules
                         .handoffs
                         .for_ability(params.agent_id, params.ability)
@@ -622,7 +625,7 @@ async fn dispatch(
         if hands_over_to_mail(params.ability) {
             // The text of an email must not stay in Mail's list of signatures
             // when no later call would remove it. The reply doesn't wait.
-            planes.management.email_rules.leftovers.try_now();
+            planes.management.abilities.email_rules.leftovers.try_now();
         }
         if let Some(drain) = drain {
             // A repeat withdrawal may never come, and this request may end

@@ -188,7 +188,15 @@ async fn full_size_once_card_waits_over_adapter_budget_then_sends_exact_preview_
     assert_eq!(fake.steps().iter().filter(|&&s| s == AddTo).count(), 50);
     writes(&fake, 1);
     evidence(&fake, true, true);
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
     assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
     assert_audit(&f, "sent", Some(id)).await;
 }
@@ -202,7 +210,15 @@ async fn old_route_or_insufficient_budget_cannot_file_a_card() {
     assert_eq!(reply["retryable"], true);
     assert_eq!(fake.steps(), [Accounts]);
     assert!(f.service.methods().is_empty());
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
 
     for input in [SEND.to_owned(), full_size().0] {
         let fake = fake_at(Accounts, Change::SpendBudget);
@@ -211,7 +227,15 @@ async fn old_route_or_insufficient_budget_cannot_file_a_card() {
         assert_eq!(reply["outcome"], "expired", "{reply}");
         assert_eq!(fake.steps(), [Accounts]);
         assert!(f.service.methods().is_empty());
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
     }
 }
 
@@ -238,7 +262,15 @@ async fn the_filing_reserve_counts_each_recipient_event() {
     assert_eq!(send(&f, &full_size().0).await["outcome"], "expired");
     assert_eq!(fake.steps(), [Accounts]);
     assert!(f.service.methods().is_empty());
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -270,7 +302,15 @@ async fn only_an_answered_approve_for_the_filed_review_authorizes_writes() {
             .unwrap();
         assert_eq!(receive(&mut outgoing).await.1["outcome"], outcome);
         assert_eq!(fake.steps(), [Accounts]);
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
         assert_audit(&f, outcome, card["requester_ref"].as_str()).await;
         if let Some((request, reply)) = withdrawal {
             entered(request).await;
@@ -291,13 +331,28 @@ async fn add_and_revoke_before_answer_withdraws_even_when_the_rule_set_is_unchan
     entered(waiting).await;
     let card = filed(&f);
     let id = add(&f, Effect::Block).await;
-    assert!(f.planes.management.email_rules.revoke(&id).await.unwrap());
+    assert!(f
+        .planes
+        .management
+        .abilities
+        .email_rules
+        .revoke(&id)
+        .await
+        .unwrap());
     approval
         .send(requester_approve(&card, "paired-desktop.json"))
         .unwrap();
     entered(withdrawn).await;
     assert_eq!(receive(&mut outgoing).await.1["outcome"], "withdrawn");
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
     assert_audit(&f, "withdrawn", card["requester_ref"].as_str()).await;
     assert_eq!(fake.steps(), [Accounts]);
     withdrawal
@@ -323,7 +378,15 @@ async fn cancelled_unanswered_filing_releases_review_and_guard_while_withdrawing
     entered(filing).await;
     let card = filed(&f);
     assert_eq!(fake.steps(), [Accounts]);
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 1);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        1
+    );
     cancel(&f, &writer).await;
     assert_eq!(receive(&mut outgoing).await.1["outcome"], "cancelled");
     file_reply.send(json!({"elicitation_id":"el_1"})).unwrap();
@@ -336,7 +399,15 @@ async fn cancelled_unanswered_filing_releases_review_and_guard_while_withdrawing
     })
     .await
     .unwrap();
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
     assert_eq!(guard.get().unwrap().ending_for_test(), Some("cancelled"));
     tokio::time::timeout(HANG_GUARD, async {
         while audit(&f).await.is_empty() {
@@ -387,7 +458,15 @@ async fn after_approval_rule_changes_preserve_the_decision_but_live_blocks_preve
             },
             outcome
         );
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
         assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
         writes(&fake, usize::from(issued));
         evidence(&fake, issued || stage == FinalReadBack, issued);

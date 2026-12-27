@@ -38,8 +38,9 @@ fn main() {
 fn main() {
     use std::sync::Arc;
 
+    use cerebellum::computer_capability::apps::PlatformResolver;
     use cerebellum::computer_capability::{servable, ComputerPlane, ServeContext};
-    use cerebellum::management::{ManagementPlane, PlatformResolver};
+    use cerebellum::management::ManagementPlane;
     use cerebellum_core::clock::SystemClock;
     use cerebellum_core::identity::SessionKind;
     use cerebellum_core::journal::JournalIdentity;

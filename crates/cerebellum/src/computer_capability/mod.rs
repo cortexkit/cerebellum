@@ -97,6 +97,7 @@ use wait_reply::*;
 pub(crate) mod ability_reach;
 mod app_use;
 pub(crate) mod app_use_approval;
+pub mod apps;
 pub mod cursor;
 mod element_actions;
 pub(crate) mod fronting;
@@ -200,8 +201,9 @@ pub(crate) use target_resolution::INCOMPLETE_APP_LIST_REMEDY;
 mod typed_focus;
 use target_resolution::{match_target_name, TargetSyntax, MATCHED_APP};
 
+use crate::computer_capability::apps::AppRefusal;
 use crate::computer_grants::{ConsentContext, ConsentRefusal};
-use crate::management::{AppRefusal, ManagementPlane};
+use crate::management::ManagementPlane;
 
 /// The computer plane as a running module holds it.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -861,7 +863,7 @@ where
         let witness = context.identity.witness.clone();
         let finish = |capability: ComputerCapability, reply: Value| {
             let mut reply = reply;
-            crate::browser::apply_pending_grant_recovery_remedy(&mut reply, &grant_store);
+            crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &grant_store);
             if let Some(apps) = reply["apps"].as_array() {
                 activity.items_read(apps.len());
                 activity::observation_seen(&witness);
@@ -1389,7 +1391,7 @@ where
             _ => false,
         };
         if system_wide {
-            let takeover_held = management.computer_grants().holds(
+            let takeover_held = management.apps.computer_grants().holds(
                 &consent.caller,
                 &crate::computer_grants::GrantNeed::Takeover,
             );
@@ -1420,7 +1422,7 @@ where
             )
             .await;
         if let Some(mut refusal) =
-            foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
+            foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
         {
             admission.decorate(&mut refusal);
             return unposted(refusal);
@@ -1471,25 +1473,27 @@ where
         };
         // The preview shows the focused element's window, or with none the
         // application's focused window.
-        let arrival = self.badges(management.application_name(&grant)).schedule(
-            cursor::Identity::current(identity.agent_project_id.clone()),
-            if capability == ComputerCapability::Type {
-                cerebellum_computer::cursor::CursorKind::Type
-            } else {
-                cerebellum_computer::cursor::CursorKind::Keys
-            },
-            grant.clone(),
-            cursor::ReadAim {
-                preferred: focus.as_ref().map(|focus| focus.handle.clone()),
-                focused: None,
-            },
-            None,
-            cursor::WindowChoice::Element,
-        );
+        let arrival = self
+            .badges(management.apps.application_name(&grant))
+            .schedule(
+                cursor::Identity::current(identity.agent_project_id.clone()),
+                if capability == ComputerCapability::Type {
+                    cerebellum_computer::cursor::CursorKind::Type
+                } else {
+                    cerebellum_computer::cursor::CursorKind::Keys
+                },
+                grant.clone(),
+                cursor::ReadAim {
+                    preferred: focus.as_ref().map(|focus| focus.handle.clone()),
+                    focused: None,
+                },
+                None,
+                cursor::WindowChoice::Element,
+            );
 
         let capability_id = capability.capability_id();
         let mut bracket_bound = None;
-        let takeover_held = management.computer_grants().holds(
+        let takeover_held = management.apps.computer_grants().holds(
             &consent.caller,
             &crate::computer_grants::GrantNeed::Takeover,
         );
@@ -1519,6 +1523,7 @@ where
         }
         if route == fronting::ChordRoute::TakeoverBracket {
             match management
+                .apps
                 .computer_grants()
                 .require(
                     &crate::computer_grants::GrantNeed::Takeover,
@@ -1532,7 +1537,7 @@ where
                         // The person may have taken a while; act only on the
                         // process that answers to the name now, and only if
                         // it is still the one the app grant was checked for.
-                        match management.resolve_process(&parsed.target) {
+                        match management.apps.resolve_process(&parsed.target) {
                             Ok(current)
                                 if current.pid == grant.pid
                                     && current.process_generation_evidence
@@ -1543,6 +1548,7 @@ where
                             Ok(_) | Err(_) => {
                                 return unposted(
                                     management
+                                        .apps
                                         .resolve_process(&parsed.target)
                                         .err()
                                         .unwrap_or_else(|| {
@@ -1675,7 +1681,7 @@ where
                             self.fronting_lock.clone(),
                             check_focus.then(|| {
                                 self.named_fields.known(
-                                    management.app_state_sessions(),
+                                    management.apps.app_state_sessions(),
                                     &identity.conversation_key,
                                     &grant,
                                 )
@@ -1692,7 +1698,7 @@ where
                 Err(prepared) => {
                     let mut reply = match (prepared.change, prepared.stop) {
                         (Some(change), _) => element_actions::state_changed_by_person_reply(
-                            &management.application_name(&grant),
+                            &management.apps.application_name(&grant),
                             change,
                         ),
                         // Served without a call arbiter, nothing can own the
@@ -2130,7 +2136,7 @@ where
             self.named_fields
                 .remember(&conversation_key, &grant, field.clone());
             let source = self.app_state_source.clone();
-            let sessions = management.app_state_sessions().clone();
+            let sessions = management.apps.app_state_sessions().clone();
             let conversation = conversation_key.clone();
             let target = grant.clone();
             let name = tokio::task::spawn_blocking(move || {
@@ -2167,7 +2173,7 @@ where
         );
         if posted {
             let source = self.app_state_source.clone();
-            let sessions = management.app_state_sessions().clone();
+            let sessions = management.apps.app_state_sessions().clone();
             let settle = element_actions::settle_bound(capability);
             let effect_deadline = element_actions::effect_deadline(capability);
             let mut finished = reply;
@@ -2267,6 +2273,7 @@ where
     ) -> Result<(), Value> {
         self.held_input.discharge_exited(|pid, generation| {
             management
+                .apps
                 .process_for_pid(pid)
                 .is_some_and(|current| current.process_generation_evidence == generation)
         });

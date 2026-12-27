@@ -201,7 +201,7 @@ fn grant_can_name_origin(origin: &str) -> bool {
     crate::classification::canonical_grant_origin(origin).as_deref() == Some(origin)
 }
 
-pub(crate) use crate::permission_cards::apply_pending_grant_recovery_remedy;
+use crate::website_grants::browser_grant_minted_severity;
 mod grant_replies;
 pub(crate) use grant_replies::with_grant_reply_store;
 
@@ -239,14 +239,14 @@ fn grant_request(
         return None;
     }
     let mut hazards = target_hazards.clone();
-    let from_hazards = crate::management::browser_grant_minted_severity(&hazards, None);
+    let from_hazards = browser_grant_minted_severity(&hazards, None);
     if required.credential && !from_hazards.credential {
         hazards.insert(HazardClass::CredentialFormSubmit);
     }
     if required.financial && !from_hazards.financial {
         hazards.insert(HazardClass::FinancialFormSubmit);
     }
-    let minted = crate::management::browser_grant_minted_severity(&hazards, Some(required.tier));
+    let minted = browser_grant_minted_severity(&hazards, Some(required.tier));
     Some(json!({
         "origins":[attempted_origin],
         "severity_tier":minted.tier,
@@ -4974,7 +4974,7 @@ mod tests {
             .await;
         assert_eq!(
             refused["detail"]["grant_request"]["severity_tier"],
-            crate::management::NO_HAZARD_GRANT_TIER,
+            crate::website_grants::NO_HAZARD_GRANT_TIER,
             "{refused}"
         );
         assert_eq!(refused["detail"]["required"]["tier"], 1, "{refused}");

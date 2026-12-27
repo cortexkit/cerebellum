@@ -299,6 +299,7 @@ where
         };
         let admission = match context
             .management
+            .apps
             .computer_grants()
             .require(&need, &context.consent, &context.cancel)
             .await
@@ -325,6 +326,7 @@ where
         }
         if !context
             .management
+            .apps
             .computer_grants()
             .holds(&context.consent.caller, &need)
         {
@@ -661,7 +663,7 @@ where
             }
         } else if let Ok(opened) = &opened {
             if opened.already_running || opened.has_window {
-                if let Some(grant) = context.management.process_for_pid(opened.pid) {
+                if let Some(grant) = context.management.apps.process_for_pid(opened.pid) {
                     let front = self
                         .front_for_foreground_with_latch(
                             super::fronting::FrontCall {

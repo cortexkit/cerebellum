@@ -209,7 +209,7 @@ async fn on_profiles_or<T: Send + 'static>(
     work: impl FnOnce(&ProfileRegistry) -> Result<T, RegistryError> + Send + 'static,
 ) -> Option<T> {
     let management = Arc::clone(&planes.management);
-    tokio::task::spawn_blocking(move || management.with_existing_profiles(work))
+    tokio::task::spawn_blocking(move || management.profiles.with_existing_profiles(work))
         .await
         .ok()?
         .ok()

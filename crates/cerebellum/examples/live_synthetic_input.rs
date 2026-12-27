@@ -594,7 +594,7 @@ mod macos_probe {
             return Err(format!("browser grant did not enter consent: {pending}"));
         }
         tokio::time::timeout(Duration::from_secs(2), async {
-            while planes.management.browser_grant_count().await == 0 {
+            while planes.management.websites.browser_grant_count().await == 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -632,6 +632,7 @@ mod macos_probe {
         }
         planes
             .management
+            .apps
             .resolve_process(bundle_identity)
             .map_err(|refusal| format!("{label}: the granted target did not resolve: {refusal}"))
     }

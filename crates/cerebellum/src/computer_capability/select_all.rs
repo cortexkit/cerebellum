@@ -32,8 +32,8 @@ where
         let source = self.app_state_source.clone();
         let grant = grant.clone();
         let identity = identity.clone();
-        let sessions = management.app_state_sessions().clone();
-        let name = management.application_name(&grant);
+        let sessions = management.apps.app_state_sessions().clone();
+        let name = management.apps.application_name(&grant);
         let work = work.clone();
         let effects = element_actions::ElementEffects::new(
             work.clone(),

@@ -868,9 +868,9 @@ async fn two_conversations_hold_disjoint_ids_that_end_with_them() {
     .await;
     assert_eq!(foreign["outcome"], "stale_element", "{foreign}");
 
-    assert_eq!(management.app_state_sessions().session_count(), 2);
+    assert_eq!(management.apps.app_state_sessions().session_count(), 2);
     management.end_conversation("conversation-a");
-    assert_eq!(management.app_state_sessions().session_count(), 1);
+    assert_eq!(management.apps.app_state_sessions().session_count(), 1);
 }
 
 fn no_relay_for(conversation_key: &str) -> ConsentContext {
@@ -943,6 +943,7 @@ async fn the_window_image_is_served_with_its_header_size_and_its_mapping() {
         image
     );
     let registered = management
+        .apps
         .app_state_sessions()
         .resolve_image("conversation-1", served["image_id"].as_str().unwrap())
         .expect("the image is registered to the conversation");
@@ -953,6 +954,7 @@ async fn the_window_image_is_served_with_its_header_size_and_its_mapping() {
         (600.0, 150.0)
     );
     assert!(management
+        .apps
         .app_state_sessions()
         .resolve_image("conversation-2", served["image_id"].as_str().unwrap())
         .is_none());
@@ -1142,7 +1144,7 @@ async fn an_ungranted_read_is_refused_before_anything_is_read() {
     .await;
     assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
     assert!(reply.get("state_text").is_none());
-    assert_eq!(management.app_state_sessions().session_count(), 0);
+    assert_eq!(management.apps.app_state_sessions().session_count(), 0);
     let rows = activity_rows(&activity);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["what"], "computer.read_state");
@@ -1516,7 +1518,7 @@ async fn an_agent_run_reads_only_under_a_held_app_grant() {
     assert_eq!(refusal["outcome"], "consent_unavailable");
     assert_eq!(refusal["reason"], "agent_run");
     assert!(refusal.get("state_text").is_none());
-    assert_eq!(management.app_state_sessions().session_count(), 0);
+    assert_eq!(management.apps.app_state_sessions().session_count(), 0);
     let management = granted_management().await;
     let mut consent = no_relay();
     consent.agent_run = true;
@@ -1556,7 +1558,7 @@ async fn codemode_computer_read_never_raises_a_desk_card() {
     assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
     assert_eq!(reply["reason"], "agent_run");
     assert!(reply.get("state_text").is_none());
-    assert_eq!(management.app_state_sessions().session_count(), 0);
+    assert_eq!(management.apps.app_state_sessions().session_count(), 0);
 }
 
 #[tokio::test]

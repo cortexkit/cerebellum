@@ -341,27 +341,32 @@ async fn fixture_with_grants(takeover: bool, app: bool) -> (Rig, String) {
     rig.desk.state().real_cursor = Some((110.0, 70.0));
     rig.desk.state().window = Some((1, None));
     rig.desk.state().focus = support::DeskFocus::Nothing;
-    let image_id = rig.management.app_state_sessions().register_window_image(
-        &support::identity().conversation_key,
-        RegisteredImage {
-            bundle_identity: support::TARGET_BUNDLE_ID.to_owned(),
-            pid: TARGET,
-            process_generation: support::grant().process_generation_evidence,
-            width_px: 1000,
-            height_px: 600,
-            mapping: ImageMapping::for_window(
-                (100.0, 50.0),
-                (1000.0, 600.0),
-                (1000, 600),
-                (1000, 600),
-            )
-            .unwrap(),
-        },
-        WINDOW,
-    );
+    let image_id = rig
+        .management
+        .apps
+        .app_state_sessions()
+        .register_window_image(
+            &support::identity().conversation_key,
+            RegisteredImage {
+                bundle_identity: support::TARGET_BUNDLE_ID.to_owned(),
+                pid: TARGET,
+                process_generation: support::grant().process_generation_evidence,
+                width_px: 1000,
+                height_px: 600,
+                mapping: ImageMapping::for_window(
+                    (100.0, 50.0),
+                    (1000.0, 600.0),
+                    (1000, 600),
+                    (1000, 600),
+                )
+                .unwrap(),
+            },
+            WINDOW,
+        );
     if takeover {
         let carrier = support::ScriptedCarrier::answering(&["computer_30m"]);
         rig.management
+            .apps
             .computer_grants()
             .require(
                 &crate::computer_grants::GrantNeed::Takeover,
@@ -938,7 +943,7 @@ async fn a_scroll_allowed_once_posts_nothing_after_its_fonso_was_deleted() {
         let deletion = async {
             rig.lock.wait_until_contended().await;
             if deleted {
-                let grants = rig.management.computer_grants().agent_grants();
+                let grants = rig.management.apps.computer_grants().agent_grants();
                 grants.end_for_test(support::GRANTEE);
             }
             drop(front);

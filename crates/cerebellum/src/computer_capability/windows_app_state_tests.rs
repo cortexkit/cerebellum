@@ -251,7 +251,7 @@ async fn production_wire(
 
 #[derive(Default)]
 struct CountLookups(AtomicUsize);
-impl crate::management::TargetResolver for CountLookups {
+impl crate::computer_capability::apps::TargetResolver for CountLookups {
     fn resolve(&self, _: &str) -> TargetResolution {
         self.0.fetch_add(1, Ordering::SeqCst);
         TargetResolution::NotRunning
@@ -260,7 +260,7 @@ impl crate::management::TargetResolver for CountLookups {
 
 fn rig(
     context: &CapabilityAdvertisementContext,
-    resolver: Arc<dyn crate::management::TargetResolver>,
+    resolver: Arc<dyn crate::computer_capability::apps::TargetResolver>,
     override_source: Option<Arc<dyn AppStateSource>>,
 ) -> crate::Planes {
     let mut planes = crate::Planes::with_browser_config_journaling(
@@ -512,7 +512,7 @@ async fn failed_running_inventory_has_the_windows_remedy_on_the_wire() {
 }
 
 struct NativeFixture(ProcessGrant);
-impl crate::management::TargetResolver for NativeFixture {
+impl crate::computer_capability::apps::TargetResolver for NativeFixture {
     fn resolve(&self, target: &str) -> TargetResolution {
         if target == self.0.bundle_identity {
             TargetResolution::Resolved(self.0.clone())

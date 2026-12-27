@@ -1012,7 +1012,11 @@ mod macos_probe {
         menu: &MenuBarItemObservation,
         action_name: &str,
     ) -> Result<Value, String> {
-        let current = match planes.management.resolve_process(&target.bundle_identity) {
+        let current = match planes
+            .management
+            .apps
+            .resolve_process(&target.bundle_identity)
+        {
             Ok(grant) => grant,
             Err(refusal) => {
                 return Err(format!(
@@ -1147,6 +1151,7 @@ mod macos_probe {
 
         planes
             .management
+            .apps
             .resolve_process(TEXTEDIT_BUNDLE_ID)
             .map_err(|refusal| format!("the granted target did not resolve: {refusal}"))
     }

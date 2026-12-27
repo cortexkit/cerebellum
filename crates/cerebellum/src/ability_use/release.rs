@@ -75,7 +75,8 @@ pub(crate) async fn send_or(
     record: Option<(String, String)>,
 ) -> Result<(), ModuleError> {
     let refusal = crate::tool_response_frame(ver, channel, epoch, corr, refusal)?;
-    let (Some(store), Some(agent)) = (&planes.management.ability_grants, agent(facts)) else {
+    let (Some(store), Some(agent)) = (&planes.management.abilities.ability_grants, agent(facts))
+    else {
         return crate::send(writer, refusal).await;
     };
     let grant = DeliveryGrant {

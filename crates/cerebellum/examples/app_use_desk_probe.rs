@@ -1323,6 +1323,7 @@ mod desk {
 
     use cerebellum::cingulate_client::desk::ConsentDesk;
     use cerebellum::cingulate_client::live_call::{LiveCall, NotLive};
+    use cerebellum::computer_capability::apps::{PlatformResolver, TargetResolver};
     use cerebellum::computer_capability::cursor::{pin_helper_for_probe, HelperExecutableGuard};
     use cerebellum::computer_capability::mac_driver::{mac_driver_factory, MacDriverReviews};
     use cerebellum::computer_capability::{
@@ -1331,7 +1332,7 @@ mod desk {
     use cerebellum::computer_grants::{
         AlwaysOpenRoute, ConsentContext, GrantCaller, QuestionCarrier,
     };
-    use cerebellum::management::{ManagementPlane, PlatformResolver, TargetResolver};
+    use cerebellum::management::ManagementPlane;
     use cerebellum::HealthState;
     use cerebellum_computer::platform::native::NativeCaptureBackend;
     use cerebellum_computer::platform::{ProcessGrant, TargetResolution};

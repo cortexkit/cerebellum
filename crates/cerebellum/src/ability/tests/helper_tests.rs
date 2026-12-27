@@ -332,7 +332,10 @@ impl AsyncWrite for FakeChannel {
 
 fn fixture_helper(config: Config) -> (Planes, Arc<Fake>) {
     let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
-    let abilities = &mut Arc::get_mut(&mut planes.management).unwrap().abilities;
+    let abilities = &mut Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .abilities;
     let fake = install_helper(abilities, config);
     (planes, fake)
 }
@@ -399,7 +402,7 @@ async fn dispatch_setup(
 ) -> Result<Option<Value>, Refusal> {
     let body = setup_request(Token::Contacts);
     dispatch(
-        &planes.management.abilities,
+        &planes.management.abilities.abilities,
         &planes.browser,
         &facts("prefrontal"),
         SETUP,
@@ -489,6 +492,7 @@ async fn probed_macos_13_keeps_contacts_available_without_starting_pim_for_other
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
+        .abilities
         .macos_14_or_newer = macos_14_or_newer(Ok(13));
 
     for token in [Token::Calendar, Token::Reminders] {
@@ -536,6 +540,7 @@ async fn helper_peer_verification_describe_preserves_os_unsupported() {
         });
         Arc::get_mut(&mut planes.management)
             .unwrap()
+            .abilities
             .abilities
             .macos_14_or_newer = macos_14_or_newer(Ok(major));
         let description = body(&reserved(&planes, json!({"method":DESCRIBE})).await);
@@ -913,6 +918,7 @@ async fn helper_open_prompt_stop_kills_within_one_second_and_holds_unit_until_re
     let unit = planes
         .management
         .abilities
+        .abilities
         .units
         .for_token(Token::Contacts)
         .unwrap();
@@ -944,6 +950,7 @@ async fn helper_busy_prompt_or_hang_and_older_os_precedence_have_no_source_or_jo
         });
         Arc::get_mut(&mut planes.management)
             .unwrap()
+            .abilities
             .abilities
             .macos_14_or_newer = false;
         let gate = Arc::new(TerminalArbiter::new(request(setup_request(
@@ -1001,6 +1008,7 @@ async fn helper_older_os_describe_keeps_os_reason_over_missing_revision_and_hung
         let (mut planes, fake) = fixture_helper(config);
         Arc::get_mut(&mut planes.management)
             .unwrap()
+            .abilities
             .abilities
             .macos_14_or_newer = false;
         for token in [Token::Calendar, Token::Reminders] {

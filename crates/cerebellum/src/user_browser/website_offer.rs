@@ -13,13 +13,13 @@ use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Scope, Target, TargetKind,
     Urgency,
 };
-use crate::management::website_offer::{
-    website_access_copy, website_option, Counts, Scopes, Subdomains,
-};
-use crate::management::BrowserGrantChoice;
 use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
 use crate::settings::ApprovalSettings;
 use crate::website_access::{all_public_offer, WebsiteAccessDemand, WebsiteAccessOffer};
+use crate::website_grants::website_offer::{
+    website_access_copy, website_option, Counts, Scopes, Subdomains,
+};
+use crate::website_grants::BrowserGrantChoice;
 use serde_json::{json, Value};
 
 pub(super) struct FrozenSiteOffer {
@@ -148,7 +148,7 @@ pub(crate) fn requested_site_question(
 ) -> Value {
     let demand = WebsiteAccessDemand::new(Severity::new(tier, false, false), hazards).unwrap();
     let site = demand.offer(crate::website_access::WebsiteAccessMode::ByLevel);
-    let public = crate::management::website_offer::public_of(site, choices);
+    let public = crate::website_grants::website_offer::public_of(site, choices);
     site_question(origin, site, public, choices, false)
 }
 

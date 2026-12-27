@@ -5,10 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
-use super::{
-    BrowserGrantChoice, BrowserGrantSettlement, ManagementPlane, PendingBrowserGrant,
-    PreparedConsent, Question,
-};
+use super::{BrowserGrantChoice, BrowserGrantSettlement, PendingBrowserGrant, Websites};
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
 use crate::agent_grants::{
     AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
@@ -20,6 +17,7 @@ use crate::cingulate_client::desk::{
 use crate::cingulate_client::live_call::SessionKey;
 use crate::cingulate_client::wire::{CardState, Record};
 use crate::fleet_permissions::{Enclosed, WebsiteChoice};
+use crate::management::{PreparedConsent, Question};
 use crate::permission_cards::website_subject::{
     answer_terms, frozen_terms, website_parts, without_device_check, WebsiteAnswerTerms,
     WebsiteGrantTerms,
@@ -110,7 +108,7 @@ impl PendingBrowserGrant {
         )
     }
 
-    pub(super) fn subject(&self) -> String {
+    pub(crate) fn subject(&self) -> String {
         self.frozen_subject
             .clone()
             .unwrap_or_else(|| self.base_subject())
@@ -304,7 +302,7 @@ pub(crate) struct WebsiteObservation {
 }
 
 #[derive(Default)]
-pub(super) struct WebsiteOrder {
+pub(crate) struct WebsiteOrder {
     // Only a raise in flight or a registered pending card owns the slot. Keep
     // the last consumed answer even if its row or desk record disappears.
     receipts: HashMap<(GrantHolder, String, Site), Weak<ReceiptSlot>>,
@@ -312,7 +310,7 @@ pub(super) struct WebsiteOrder {
 }
 
 impl WebsiteOrder {
-    pub(super) fn forget(&mut self, id: &str) {
+    pub(crate) fn forget(&mut self, id: &str) {
         self.registered.remove(id);
     }
 
@@ -325,6 +323,7 @@ impl WebsiteOrder {
 pub(crate) struct WebsiteAnswer<'a> {
     pub(crate) desk: &'a ConsentDesk,
     pub(crate) record: &'a Record,
+    pub(crate) store: &'a AgentGrants,
 }
 
 fn exact_row(
@@ -335,7 +334,7 @@ fn exact_row(
     store.browser_answer_row(holder, &site.subject(), BrowserTarget::AgentProfile)
 }
 
-impl ManagementPlane {
+impl Websites {
     pub(crate) fn forget_agent_website(&self, id: &str) {
         self.agent_website_order.lock().unwrap().forget(id);
     }
@@ -449,7 +448,11 @@ impl ManagementPlane {
             return Err(Ending::DeliveryFailed);
         }
         order.registered.insert(id.clone(), (card, observed));
-        self.record_prepared_consent(question, &id);
+        self.pending_browser_grants
+            .lock()
+            .unwrap()
+            .entry(id.as_str().into())
+            .or_insert_with(|| pending.clone());
         Ok(())
     }
 
@@ -618,7 +621,7 @@ impl ManagementPlane {
         if choice.lasting() && matches!(holder, GrantHolder::Worker { .. }) {
             return Ok(BrowserGrantSettlement::UnrecognizedAnswer);
         }
-        let store = self.agent_grants();
+        let store = answer.store;
         let storage_failure = BrowserGrantSettlement::NotRecorded {
             reason: "grant_storage_unavailable",
         };
@@ -975,9 +978,10 @@ fn admission<'a>(
     }
 }
 
-impl ManagementPlane {
-    pub(super) fn agent_browser_answer(
+impl Websites {
+    pub(crate) fn agent_browser_answer(
         &self,
+        store: &AgentGrants,
         agent: &str,
         origin: &str,
         level: Option<u64>,
@@ -997,7 +1001,6 @@ impl ManagementPlane {
         {
             return ("yes", crate::authorization::PUBLIC_WEB_BASELINE);
         }
-        let store = self.agent_grants();
         let Ok(rows) = store.live_rows(Some(agent), store.now_ms()) else {
             return ("would_ask", "browser_standing_grants_unavailable");
         };

@@ -166,8 +166,10 @@ async fn withdrawing_a_hidden_mail_commands_permission_keeps_another_agents() {
 #[tokio::test]
 async fn readers_that_windows_does_not_offer_keep_every_saved_permission() {
     let mut f = fixture(Platform::Windows);
-    Arc::get_mut(&mut f.planes.management).unwrap().abilities =
-        crate::ability::AbilityPlane::as_built_for(Platform::Windows);
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .abilities
+        .abilities = crate::ability::AbilityPlane::as_built_for(Platform::Windows);
     for token in Platform::Windows.tokens() {
         let row = stored_version(&f, builtin_manifest(*token));
         let mut other = row.clone();
@@ -213,8 +215,10 @@ async fn only_abilities_with_a_reader_are_offered() {
         (Platform::Windows, &[]),
     ] {
         let mut f = Fixture::new();
-        Arc::get_mut(&mut f.planes.management).unwrap().abilities =
-            crate::ability::AbilityPlane::as_built_for(platform);
+        Arc::get_mut(&mut f.planes.management)
+            .unwrap()
+            .abilities
+            .abilities = crate::ability::AbilityPlane::as_built_for(platform);
         let listed = call(&f.planes, LIST, json!({"agent_id": AGENT})).await;
         let listed: Vec<_> = listed["result"]["abilities"]
             .as_array()

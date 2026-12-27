@@ -27,7 +27,7 @@ const APPS: [&str; 3] = [
 
 struct Desktop(Arc<AtomicUsize>);
 
-impl crate::management::TargetResolver for Desktop {
+impl crate::computer_capability::apps::TargetResolver for Desktop {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
         APPS.iter().position(|app| *app == bundle_identity).map_or(
             TargetResolution::NotRunning,

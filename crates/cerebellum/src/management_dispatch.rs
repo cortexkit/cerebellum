@@ -751,6 +751,7 @@ pub(super) async fn handle_management_request_observed(
         let consent = consent_context(planes, facts, writer, channel, epoch);
         let reply = planes
             .management
+            .apps
             .open_target(bundle_identity, &consent, &cancel)
             .await;
         // The caller is gone when its route unbound mid-wait; nothing is sent.
@@ -911,6 +912,7 @@ pub(super) async fn handle_management_request_observed(
         };
         let opened = planes
             .management
+            .websites
             .open_browser_grant_for_holder(
                 &facts.identity.conversation_key,
                 origins,
@@ -923,7 +925,7 @@ pub(super) async fn handle_management_request_observed(
             .await;
         let (reply, question) = match opened {
             Ok(opened) => opened,
-            Err(management::BrowserGrantRequestError::InvalidOrigins) => {
+            Err(crate::website_grants::BrowserGrantRequestError::InvalidOrigins) => {
                 return send_invalid_request_response(
                     writer,
                     ver,
@@ -935,7 +937,7 @@ pub(super) async fn handle_management_request_observed(
                 )
                 .await
             }
-            Err(management::BrowserGrantRequestError::UngrantableOrigin { value }) => {
+            Err(crate::website_grants::BrowserGrantRequestError::UngrantableOrigin { value }) => {
                 // The value is echoed so a caller holding several origins can
                 // see which one was refused, `null` included.
                 return send_tool_response(
@@ -957,7 +959,7 @@ pub(super) async fn handle_management_request_observed(
                 )
                 .await;
             }
-            Err(management::BrowserGrantRequestError::InvalidHazards) => {
+            Err(crate::website_grants::BrowserGrantRequestError::InvalidHazards) => {
                 return send_invalid_request_response(
                     writer,
                     ver,
@@ -969,7 +971,7 @@ pub(super) async fn handle_management_request_observed(
                 )
                 .await
             }
-            Err(management::BrowserGrantRequestError::InvalidSeverityTier) => {
+            Err(crate::website_grants::BrowserGrantRequestError::InvalidSeverityTier) => {
                 return send_invalid_request_response(
                     writer,
                     ver,
@@ -1038,6 +1040,7 @@ pub(super) async fn handle_management_request_observed(
         };
         let (reply, question) = planes
             .management
+            .profiles
             .open_launch_recovery_clear(agent_project_id, sequence, true)
             .await;
         (reply, question, CardKind::StuckProfileClearance)
@@ -1058,6 +1061,7 @@ pub(super) async fn handle_management_request_observed(
         let live = browser_consent::live(facts, planes, channel, epoch).ok();
         let (reply, question) = planes
             .management
+            .profiles
             .open_profile_root_rebind(
                 &facts.identity.conversation_key,
                 true,
@@ -1074,7 +1078,11 @@ pub(super) async fn handle_management_request_observed(
         {
             error.apply_to_reply(
                 &mut reply,
-                planes.management.unified_agent_grants().map(Arc::as_ref),
+                planes
+                    .management
+                    .websites
+                    .unified_agent_grants()
+                    .map(Arc::as_ref),
             );
             return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
         }
@@ -1089,11 +1097,15 @@ pub(super) async fn handle_management_request_observed(
             let timing = browser_consent::WebsiteTiming::InAdvance;
             let reach = planes
                 .management
+                .websites
                 .decide_reach(&mut question, session.features());
             Box::pin(reach).await;
-            planes
-                .management
-                .freeze_browser_offer(&mut question, &session, timing, approvals)?;
+            planes.management.websites.freeze_browser_offer(
+                &mut question,
+                &session,
+                timing,
+                approvals,
+            )?;
             browser_consent::raise(
                 &planes.management,
                 &planes.consent,
@@ -1117,7 +1129,7 @@ pub(super) async fn handle_management_request_observed(
                     if settlement == CardKind::StuckProfileClearance {
                         "keep"
                     } else {
-                        management::BROWSER_GRANT_DECLINE
+                        crate::website_grants::BROWSER_GRANT_DECLINE
                     },
                 );
             }
@@ -1158,8 +1170,8 @@ async fn revoke_own_browser_access(
         .map_err(StandingGrantOperationRefusal::UnknownField)?;
     let origin = standing_grant_params::origin(params)?;
     let holder = permission_scope::authorizing_holder(facts);
-    if (planes.management.unified_agent_grants().is_some() && holder.is_none())
-        || (planes.management.unified_agent_grants().is_none()
+    if (planes.management.websites.unified_agent_grants().is_some() && holder.is_none())
+        || (planes.management.websites.unified_agent_grants().is_none()
             && (!facts.agent_project_id_attested || !facts.acts_as_agent))
     {
         return Ok(json!({
@@ -1175,12 +1187,18 @@ async fn revoke_own_browser_access(
         (None, Some(domain)) => RevokeTarget::Domain(domain),
         (None, None) => RevokeTarget::Everything,
     };
-    if let Some((store, holder)) = planes.management.unified_agent_grants().zip(holder) {
+    if let Some((store, holder)) = planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .zip(holder)
+    {
         let own = management::retained_browser_ops::revoke_own_rows(store, &target, &holder);
         return Ok(own.await);
     }
     Ok(planes
         .management
+        .websites
         .standing_browser_grants()
         .revoke(&facts.identity.agent_project_id, &target))
 }
@@ -1237,6 +1255,7 @@ async fn import_browser_login_inner(
     }
     let (location, profile_uuid) = match planes
         .management
+        .profiles
         .durable_login_profile_identity(&facts.identity.agent_project_id)
     {
         Ok(Some(location)) => location,
@@ -1327,6 +1346,7 @@ pub(super) async fn complete_login_import(
     let carrier = Arc::clone(&request.carrier);
     let consent = planes
         .management
+        .apps
         .computer_grants()
         .require_login(request, || plan.question(&facts.identity.agent_project_id));
     let consent = consent.await;
@@ -1453,7 +1473,7 @@ pub(super) async fn complete_login_import(
                 if let Some(origin) = classification::canonical_origin_from_url(&url) {
                     let granted = planes
                         .management
-                        .browser_grants()
+                        .websites.browser_grants()
                         .lock()
                         .await
                         .select_covering_grant(

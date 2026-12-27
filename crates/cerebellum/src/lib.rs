@@ -122,6 +122,7 @@ mod removal_reports;
 #[cfg(all(windows, not(windows_agent_browser_reviewed)))]
 use cortexkit_doctor as _;
 // Executable fixtures assert Unix modes and inode reuse.
+mod ability_access;
 mod broker_scopes;
 mod channel_route;
 #[cfg(all(test, unix))]
@@ -186,6 +187,7 @@ mod permission_files;
 mod permission_notice;
 mod permission_scope;
 mod permission_setup;
+pub mod website_grants;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use computer_capability::keyboard_layout::{
@@ -826,7 +828,8 @@ fn canonical_computer_declarations(
     // evidence agree, without changing driver-level review declarations. This
     // is a compile-time fact, not a probe of the person's grants or permissions.
     #[cfg(target_os = "macos")]
-    let has_app_reader = management::PlatformResolver::HAS_APP_IDENTITY_READER;
+    let has_app_reader =
+        crate::computer_capability::apps::PlatformResolver::HAS_APP_IDENTITY_READER;
     #[cfg(windows)]
     let has_app_reader = windows_desktop::has_app_reader(context);
     #[cfg(any(target_os = "macos", windows))]
@@ -1292,7 +1295,7 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
     // Knowing the action name is not enough: the build needs a computer
     // handler and an identity reader to authorize app grants.
     let computer = cfg!(target_os = "macos")
-        && management::PlatformResolver::HAS_APP_IDENTITY_READER
+        && crate::computer_capability::apps::PlatformResolver::HAS_APP_IDENTITY_READER
         && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some());
     (browser || computer || name == flat_tools::ABILITY_USE).then_some(name)
 }
@@ -1500,6 +1503,7 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         if ended {
             planes
                 .management
+                .apps
                 .computer_grants()
                 .revoke_process_scopes(|scope| scope == &key);
         }
@@ -1559,12 +1563,16 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             .awaiting_execution_sessions()
             .contains(&session);
         #[cfg(windows)]
-        let consent_waiting =
-            consent_waiting || planes.management.has_windows_rebind_refusals(&session);
+        let consent_waiting = consent_waiting
+            || planes
+                .management
+                .profiles
+                .has_windows_rebind_refusals(&session);
         let held_waiting = planes.calls.has_pending_scope(&held_scope_identity(&key));
         #[cfg(any(windows, test))]
         let approval_needs_cleanup = planes
             .management
+            .apps
             .computer_grants()
             .has_live_process_approvals(&key);
         #[cfg(not(any(windows, test)))]
@@ -1772,6 +1780,7 @@ async fn scope_epoch_admits_bind(
                 let current = scope_watch::ScopeKey::from_stamp(&stamp);
                 planes
                     .management
+                    .apps
                     .computer_grants()
                     .revoke_process_scopes(|scope| scope.precedes(&current));
             }
@@ -1812,6 +1821,7 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
     planes.browser_resumes.cancel_conversation(conversation_key);
     planes
         .management
+        .apps
         .computer_grants()
         .forget_conversation_questions(conversation_key);
     let sessions: Vec<_> = planes
@@ -1852,6 +1862,7 @@ async fn revoke_scope(planes: &Planes, conversations: &std::collections::BTreeSe
     for conversation_key in conversations {
         planes
             .management
+            .websites
             .end_browser_conversation(conversation_key)
             .await;
         planes.management.end_conversation(conversation_key);
@@ -2317,19 +2328,21 @@ fn prepare_module(
                 config.module_id.clone(),
             ))),
     );
-    planes.management.set_ability_fleet_identity(
+    planes.management.abilities.set_ability_fleet_identity(
         ability_grants::card_text::FleetIdentity::supervised(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         ),
     );
-    let _ = planes
-        .management
-        .email_computer
-        .set(email_rules::ComputerReader::supervised(
-            config.connection_file_path.clone(),
-            config.module_id.clone(),
-        ));
+    let _ =
+        planes
+            .management
+            .abilities
+            .email_computer
+            .set(email_rules::ComputerReader::supervised(
+                config.connection_file_path.clone(),
+                config.module_id.clone(),
+            ));
     let fleet = &planes.management.agent_grants().fleet;
     fleet.set_carrier(Arc::new(fleet_permissions::ConnectedDevices::supervised(
         config.connection_file_path.clone(),

@@ -71,7 +71,7 @@ fn app_row(agent: &str) -> Value {
 #[tokio::test]
 async fn removing_one_agents_rows_leaves_every_other_row_alone() {
     let (planes, store, _, backend) = fixture(retained_rows());
-    let apps = planes.management.computer_grants();
+    let apps = planes.management.apps.computer_grants();
     assert_eq!(
         apps.list(),
         json!({"grants":[app_row("agent-alf"),app_row("other")],"other_machine_grants":[],"unbound_grants":[],"store":{"state":"loaded"}})
@@ -259,7 +259,7 @@ async fn assert_revoke_needs_the_agents_authority(planes: &Planes, rows: impl Fn
 #[tokio::test]
 async fn self_revoke_without_the_agents_authority_is_refused_and_keeps_its_rows() {
     let (planes, store, _, _) = fixture(retained_rows());
-    assert!(planes.management.unified_agent_grants().is_some());
+    assert!(planes.management.websites.unified_agent_grants().is_some());
     assert_revoke_needs_the_agents_authority(&planes, || ids(&store).len()).await;
 }
 
@@ -286,11 +286,12 @@ async fn self_revoke_without_the_unified_store_needs_the_agents_authority_too() 
         )
         .unwrap();
     let (mut planes, _, _, _) = fixture(vec![]);
-    planes.management = Arc::new(
-        management::ManagementPlane::new(Arc::new(Apps))
-            .with_standing_browser_grants(standing.clone()),
-    );
-    assert!(planes.management.unified_agent_grants().is_none());
+    let mut management = management::ManagementPlane::new(Arc::new(Apps));
+    management.websites = management
+        .websites
+        .with_standing_browser_grants(standing.clone());
+    planes.management = Arc::new(management);
+    assert!(planes.management.websites.unified_agent_grants().is_none());
     assert_revoke_needs_the_agents_authority(&planes, || standing.live_rows("agent-alf").len())
         .await;
 }

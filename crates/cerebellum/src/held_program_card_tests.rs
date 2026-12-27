@@ -54,6 +54,7 @@ async fn program_asks(planes: &Planes, need: &GrantNeed, key: &str) -> Value {
         let context = consent_context(planes, &facts, &tx, 9, 3);
         let refusal = planes
             .management
+            .apps
             .computer_grants()
             .require(need, &context, &CancelHandle::pending())
             .await
@@ -97,6 +98,7 @@ async fn head_asks_on(
         let context = consent_context(planes, &facts, &tx, channel, 3);
         planes
             .management
+            .apps
             .computer_grants()
             .require(need, &context, &CancelHandle::pending())
             .await

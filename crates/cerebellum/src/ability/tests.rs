@@ -253,9 +253,9 @@ impl AbilityPlane {
 fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     let mut management = crate::management::ManagementPlane::new(Arc::new(
-        crate::management::PlatformResolver::new(),
+        crate::computer_capability::apps::PlatformResolver::new(),
     ));
-    management.abilities = AbilityPlane::new(platform, source, true);
+    management.abilities.abilities = AbilityPlane::new(platform, source, true);
     planes.management = Arc::new(management);
     planes
 }
@@ -341,7 +341,7 @@ async fn exchange(planes: &Planes, facts: &AcceptedBindFacts, inputs: Value) -> 
     let frame = request(inputs.clone());
     let gate = Arc::new(TerminalArbiter::new(frame.clone()));
     let result = dispatch(
-        &planes.management.abilities,
+        &planes.management.abilities.abilities,
         &planes.browser,
         facts,
         inputs["method"].as_str().unwrap(),
@@ -569,6 +569,7 @@ async fn assert_pending(method: &str, route: AcceptedBindFacts, code: &str) {
     let holder = planes
         .management
         .abilities
+        .abilities
         .units
         .for_token(Token::Calendar)
         .unwrap()
@@ -622,6 +623,7 @@ async fn hung_or_quarantined_unit_describes_unresponsive_without_hiding_other_un
         planes
             .management
             .abilities
+            .abilities
             .units
             .for_token(Token::Mail)
             .unwrap(),
@@ -639,6 +641,7 @@ async fn hung_or_quarantined_unit_describes_unresponsive_without_hiding_other_un
     }
     assert!(planes
         .management
+        .abilities
         .abilities
         .units
         .for_token(Token::Calendar)
@@ -666,6 +669,7 @@ async fn busy_unit_describe_uses_queue_limit_and_still_returns_tokens() {
     let holder = planes
         .management
         .abilities
+        .abilities
         .units
         .for_token(Token::Calendar)
         .unwrap()
@@ -689,6 +693,7 @@ async fn busy_unit_describe_uses_queue_limit_and_still_returns_tokens() {
     wait_for_status_to_release(
         planes
             .management
+            .abilities
             .abilities
             .units
             .for_token(Token::Mail)
@@ -719,6 +724,7 @@ async fn queued_then_hung_status_gets_a_source_budget_after_the_queue_wait() {
     let holder = planes
         .management
         .abilities
+        .abilities
         .units
         .for_token(Token::Calendar)
         .unwrap()
@@ -743,6 +749,7 @@ async fn queued_then_hung_status_gets_a_source_budget_after_the_queue_wait() {
     wait_for_status_to_release(
         planes
             .management
+            .abilities
             .abilities
             .units
             .for_token(Token::Mail)

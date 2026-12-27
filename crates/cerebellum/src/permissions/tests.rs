@@ -54,7 +54,7 @@ impl AppCode for FixtureCode {
     }
 }
 struct Apps;
-impl management::TargetResolver for Apps {
+impl crate::computer_capability::apps::TargetResolver for Apps {
     fn resolve(&self, bundle: &str) -> TargetResolution {
         TargetResolution::Resolved(ProcessGrant {
             pid: 42,
@@ -432,6 +432,7 @@ async fn provider_revoke_stopping() {
     let work = crate::grant_enforcement::scope(cancel.clone(), async {
         let takeover = planes
             .management
+            .apps
             .computer_grants()
             .require_takeover_dispatch(
                 cerebellum_core::consent::TakeoverAction::Move,
@@ -635,6 +636,7 @@ async fn provider_revoke_stops_only_the_authorizing_app_row() {
     let work = crate::grant_enforcement::scope(cancel.clone(), async {
         let admission = planes
             .management
+            .apps
             .computer_grants()
             .require(
                 &crate::computer_grants::GrantNeed::App {

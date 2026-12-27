@@ -66,7 +66,7 @@ impl Consumer {
                 reconcile::Reconciler::load(
                     home,
                     Arc::clone(copies),
-                    planes.management.ability_grants.clone()?,
+                    planes.management.abilities.ability_grants.clone()?,
                     planes.calls.events.clone(),
                 )
                 .ok()

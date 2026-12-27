@@ -45,6 +45,7 @@ async fn unadmitted(mode: AppUse, desk: support::Desk, bracket: bool) -> Rig {
 async fn grant_takeover(rig: &Rig) {
     let carrier = support::ScriptedCarrier::answering(&["computer_30m"]);
     rig.management
+        .apps
         .computer_grants()
         .require(
             &crate::computer_grants::GrantNeed::Takeover,
@@ -70,7 +71,7 @@ fn first_id_never_seen(rig: &Rig) -> String {
         .source()
         .read_app_state(&support::grant(), Default::default())
         .unwrap();
-    let read = rig.management.app_state_sessions().observe(
+    let read = rig.management.apps.app_state_sessions().observe(
         &support::identity().conversation_key,
         &support::grant(),
         &raw,

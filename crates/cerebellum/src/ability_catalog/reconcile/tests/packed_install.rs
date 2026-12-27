@@ -45,8 +45,10 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
         triggers: Arc::default(),
     });
     planes.catalog = Some(Arc::clone(&consumer));
-    Arc::get_mut(&mut planes.management).unwrap().ability_grants =
-        Some(Arc::clone(&install.grants));
+    Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .ability_grants = Some(Arc::clone(&install.grants));
 
     let (kind, body) = check_tests::bind(planes, Some(check_tests::entorhinal()), SERVICE).await;
     assert_eq!(kind, FrameType::Response, "{body}");

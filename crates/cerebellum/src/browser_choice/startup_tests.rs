@@ -108,7 +108,7 @@ async fn off_start_publishes_recovery_without_attaching_a_launcher() {
     let browser = startup(None, 700);
     for real_module in [false, true] {
         let planes = startup_planes(browser.clone(), real_module);
-        let registry = planes.management.launch_recovery_registry();
+        let registry = planes.management.profiles.launch_recovery_registry();
         assert_eq!(registry.preview(PROJECT, None), Err(ClearRefusal::NotReady));
         let mut opened = false;
         publish_startup_with(
@@ -131,6 +131,7 @@ async fn off_start_publishes_recovery_without_attaching_a_launcher() {
         assert!(planes.browser_config.is_none());
         let (reply, question) = planes
             .management
+            .profiles
             .open_launch_recovery_clear(PROJECT, None, true)
             .await;
         assert!(question.is_none());

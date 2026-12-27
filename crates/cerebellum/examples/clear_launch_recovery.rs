@@ -47,7 +47,8 @@ mod live {
     use std::time::Duration;
 
     use cerebellum::browser_launch_service::ProductionLaunchService;
-    use cerebellum::management::{ManagementPlane, TargetResolver, CLEAR_LAUNCH_RECOVERY};
+    use cerebellum::computer_capability::apps::TargetResolver;
+    use cerebellum::management::{ManagementPlane, CLEAR_LAUNCH_RECOVERY};
     use cerebellum::{HealthState, JournalPersistence, Planes};
     use cerebellum_computer::platform::TargetResolution;
     use serde_json::{json, Value};
@@ -108,7 +109,7 @@ mod live {
         let _service = ProductionLaunchService::open_publishing(
             config,
             JournalPersistence::Durable,
-            &management.launch_recovery_registry(),
+            &management.profiles.launch_recovery_registry(),
         );
         let mut planes = Planes::with_browser_config_journaling(
             Arc::new(HealthState::default()),
@@ -219,6 +220,7 @@ mod live {
         let settled = tokio::time::timeout(Duration::from_secs(30), async {
             while planes
                 .management
+                .profiles
                 .launch_recovery_clear_pending_count()
                 .await
                 != 0

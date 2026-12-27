@@ -420,6 +420,7 @@ async fn assert_windows_recovery_without_a_launcher(mode: Option<&str>) {
     assert!(planes.launch_service.is_none());
     let (reply, question) = planes
         .management
+        .profiles
         .open_launch_recovery_clear(project, None, true)
         .await;
     assert!(question.is_none());
@@ -465,6 +466,7 @@ fn windows_off_start_publishes_the_automatic_equivalent_journal_failure() {
     assert_eq!(
         planes
             .management
+            .profiles
             .launch_recovery_registry()
             .preview("windows-startup-test", None),
         Err(ClearRefusal::ProcessTableUnreadable)

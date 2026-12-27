@@ -132,7 +132,7 @@ async fn provider_site_labels_describe_disclosed_form_hazards() {
 }
 
 struct UnnamedApps;
-impl management::TargetResolver for UnnamedApps {
+impl crate::computer_capability::apps::TargetResolver for UnnamedApps {
     fn resolve(&self, bundle: &str) -> TargetResolution {
         if bundle == "com.example.Stopped" {
             TargetResolution::NotRunning

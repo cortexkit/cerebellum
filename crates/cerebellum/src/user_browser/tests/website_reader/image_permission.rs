@@ -78,7 +78,12 @@ async fn a_saved_picture_expires_with_its_site_while_the_handle_is_still_young()
 async fn ending_only_the_embedded_sites_permission_withholds_the_saved_picture() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
-    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let store = fixture
+        .planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .unwrap();
     let child = agent_enforcement::seed_level(
         store,
         BrowserTarget::UserBrowser,
@@ -102,7 +107,12 @@ async fn a_new_site_approval_cannot_revive_a_picture_taken_before_revocation() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let handle = picture(&fixture, &tab, ALWAYS).await;
-    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let store = fixture
+        .planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .unwrap();
     let [original] = rows(store).try_into().unwrap();
     assert!(original.expires_at_ms.is_none());
     let (tx, mut sent) = mpsc::channel(4);

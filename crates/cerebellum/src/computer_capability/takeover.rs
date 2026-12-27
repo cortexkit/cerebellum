@@ -322,6 +322,7 @@ fn application_under(
         return Ok(image_grant(image));
     }
     management
+        .apps
         .process_for_pid(owner)
         .ok_or_else(nothing_identifiable_at_point)
 }
@@ -399,8 +400,12 @@ fn require_app_grant(
     if super::operator_apps::admits_development_build(management, caller, executable, grant) {
         return Ok(());
     }
-    let need = management.app_need(&grant.bundle_identity, grant, grant.bundle_identity.clone());
+    let need =
+        management
+            .apps
+            .app_need(&grant.bundle_identity, grant, grant.bundle_identity.clone());
     if management
+        .apps
         .computer_grants()
         .holds_for_pointer_dispatch(caller, &need)
     {
@@ -747,17 +752,19 @@ where
         };
         #[cfg(not(takeover_timed_approval_reviewed))]
         let admission = management
+            .apps
             .computer_grants()
             .require_takeover_dispatch(request.action_scope(), &consent, &cancel)
             .await;
         #[cfg(takeover_timed_approval_reviewed)]
         let admission = management
+            .apps
             .computer_grants()
             .require_takeover_dispatch_for_process(
                 request.action_scope(),
                 &target,
                 crate::computer_grants::TimedApp {
-                    name: management.application_name(&target),
+                    name: management.apps.application_name(&target),
                     code: self.app_code(management, &target),
                 },
                 &consent,
@@ -850,7 +857,7 @@ where
         if let Some(session) = self.linux_session.as_ref() {
             return session.driver().app_code(target);
         }
-        management.target_resolver().app_code(target)
+        management.apps.target_resolver().app_code(target)
     }
 
     fn pointer_guard(
@@ -883,7 +890,7 @@ where
                 if std::time::Instant::now() >= deadline {
                     return Err(UNVERIFIABLE);
                 }
-                let images = management.app_state_sessions();
+                let images = management.apps.app_state_sessions();
                 let image = images
                     .resolve_image(&conversation, &image_id)
                     .ok_or(UNVERIFIABLE)?;
@@ -925,12 +932,14 @@ where
         let conversation_key = conversation_key.to_owned();
         cerebellum_computer::platform::GlobalPointerGuard(Arc::new(move |deadline| {
             let Some(image) = management
+                .apps
                 .app_state_sessions()
                 .resolve_image(&conversation_key, &image_id)
             else {
                 return Err("pointer image unavailable");
             };
             let Some(window) = management
+                .apps
                 .app_state_sessions()
                 .image_window(&conversation_key, &image_id)
             else {
@@ -991,7 +1000,7 @@ where
                 // Named scroll is authorized by the separate takeover grant.
                 // Unlike an image point, it names its recipient in the request
                 // and does not use or inherit an app grant.
-                let grant = management.resolve_process(target)?;
+                let grant = management.apps.resolve_process(target)?;
                 #[cfg(windows)]
                 if Self::windows_pointer_for_takeover() {
                     if let Some(refusal) = self
@@ -1052,6 +1061,7 @@ where
         };
 
         let image = management
+            .apps
             .app_state_sessions()
             .resolve_image(conversation_key, image_id)
             .ok_or_else(image_unknown)?;
@@ -1060,7 +1070,7 @@ where
         }
         // An image of a process that has since exited or restarted maps its
         // pixels onto windows that are gone.
-        match management.resolve_process(&image.bundle_identity) {
+        match management.apps.resolve_process(&image.bundle_identity) {
             Ok(current)
                 if current.pid == image.pid
                     && current.process_generation_evidence == image.process_generation => {}
@@ -1068,6 +1078,7 @@ where
         }
 
         let window_number = management
+            .apps
             .app_state_sessions()
             .image_window(conversation_key, image_id);
         let desktop_points: Vec<SyntheticPoint> =
@@ -1194,7 +1205,7 @@ where
             Ok(Some(placed)) => placed,
             Ok(None) => {
                 return Err(super::element_actions::point_in_another_window_reply(
-                    &management.application_name(&image_grant(&image)),
+                    &management.apps.application_name(&image_grant(&image)),
                     "nothing was posted",
                 ))
             }
@@ -1286,7 +1297,7 @@ where
                     TakeoverRequest::Drag { image_id, from, to } => (image_id, vec![*from, *to]),
                     TakeoverRequest::Scroll { .. } => unreachable!(),
                 };
-                let images = management.app_state_sessions();
+                let images = management.apps.app_state_sessions();
                 let image = images
                     .resolve_image(conversation_key, id)
                     .ok_or_else(image_unknown)?;
@@ -1332,6 +1343,7 @@ where
             code: session.driver().app_code(&target),
         };
         if !management
+            .apps
             .computer_grants()
             .holds_for_pointer_dispatch(caller, &need)
         {
@@ -1399,7 +1411,7 @@ where
         } else {
             super::held_input::HeldPress::global(&target, &action)
         };
-        let target_name = management.application_name(&target);
+        let target_name = management.apps.application_name(&target);
         let admission = takeover.admission().clone();
         #[cfg(not(takeover_timed_approval_reviewed))]
         let token = takeover.into_token();
@@ -1409,7 +1421,7 @@ where
         let timed = timed.map(|approval| {
             (
                 approval,
-                management.computer_grants().clone(),
+                management.apps.computer_grants().clone(),
                 clock.clone(),
             )
         });
@@ -1832,7 +1844,11 @@ mod tests {
             approve_writable_app(&planes, &tx, &mut rx).await;
             let facts = planes.routes.get(1, 1).unwrap();
             let consent = crate::consent_context(&planes, &facts, &tx, 1, 1);
-            let target = planes.management.resolve_process(PROCESS_BUNDLE).unwrap();
+            let target = planes
+                .management
+                .apps
+                .resolve_process(PROCESS_BUNDLE)
+                .unwrap();
             let executable: super::super::ExecutableReader = Arc::new(|_| Err(Default::default()));
             let terminal = Arc::new(crate::TerminalArbiter::new(
                 crate::computer_grants::tests::app_request(99),
@@ -1855,6 +1871,7 @@ mod tests {
                         } else {
                             planes
                                 .management
+                                .apps
                                 .computer_grants()
                                 .revoke_process_scopes(|scope| {
                                     Some(scope) == consent.caller.scope.as_ref()

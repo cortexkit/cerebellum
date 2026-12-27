@@ -154,8 +154,8 @@ impl Rig {
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         planes.catalog = Some(consumer.clone());
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.ability_grants = Some(install.grants.clone());
-        management.abilities = crate::ability::fake_calendar_plane();
+        management.abilities.ability_grants = Some(install.grants.clone());
+        management.abilities.abilities = crate::ability::fake_calendar_plane();
         Self {
             _home: home,
             install,

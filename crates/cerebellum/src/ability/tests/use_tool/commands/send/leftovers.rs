@@ -27,8 +27,12 @@ impl Module {
         let mut f = rig_for(fake, false);
         let rules = home.join("journal").join(RULES);
         let management = Arc::get_mut(&mut f.planes.management).unwrap();
-        management.email_rules = Store::isolated_disk(rules);
-        management.email_rules.leftovers.connect(fake.remover());
+        management.abilities.email_rules = Store::isolated_disk(rules);
+        management
+            .abilities
+            .email_rules
+            .leftovers
+            .connect(fake.remover());
         add(&f, Effect::Allow).await;
         Self { f, home }
     }
@@ -40,8 +44,12 @@ impl Module {
         let mut f = rig_for(fake, false);
         let management = Arc::get_mut(&mut f.planes.management).unwrap();
         // The person's rules are on disk, too.
-        management.email_rules = Store::isolated_disk(ended.journal().join(RULES));
-        management.email_rules.leftovers.connect(fake.remover());
+        management.abilities.email_rules = Store::isolated_disk(ended.journal().join(RULES));
+        management
+            .abilities
+            .email_rules
+            .leftovers
+            .connect(fake.remover());
         Self {
             f,
             home: ended.home,
@@ -55,7 +63,7 @@ impl Module {
     }
 
     pub(super) fn leftovers(&self) -> &Arc<Leftovers> {
-        &self.f.planes.management.email_rules.leftovers
+        &self.f.planes.management.abilities.email_rules.leftovers
     }
 
     /// What `ck health` says.
@@ -578,6 +586,7 @@ async fn a_withdrawal_removes_the_text_and_is_answered_before_that() {
         let rule = f
             .planes
             .management
+            .abilities
             .email_rules
             .list(Some(AGENT))
             .await
@@ -744,7 +753,7 @@ async fn no_signature_or_still_the_deleted_one_is_what_was_approved() {
 async fn the_note_stays_while_another_call_may_still_make_a_signature() {
     let fake = Fake::default();
     let module = Module::new(&fake).await;
-    let leftovers = &module.f.planes.management.email_rules.leftovers;
+    let leftovers = &module.f.planes.management.abilities.email_rules.leftovers;
     let other = leftovers.expect().unwrap();
     let reply = module.call("send").await;
     assert_done(&reply, "sent");

@@ -51,7 +51,7 @@ pub(crate) fn parse_served_request(
 
 pub(super) struct ProcessCheck {
     app: AppCall<ExpectedApp>,
-    resolver: Arc<dyn crate::management::TargetResolver>,
+    resolver: Arc<dyn crate::computer_capability::apps::TargetResolver>,
     refusals: crate::ability_runtime::CommitRefusals,
 }
 
@@ -60,7 +60,7 @@ impl ProcessCheck {
         consent.expects_process().then(|| {
             Arc::new(Self {
                 app: consent.expected_app.clone().expect("process expectation"),
-                resolver: management.target_resolver(),
+                resolver: management.apps.target_resolver(),
                 refusals: crate::ability_runtime::CommitRefusals::current(),
             })
         })
@@ -314,8 +314,8 @@ where
         };
         let permit = self.serializer.permits.try_resolution().ok_or(OutOfReach)?;
         let source = self.app_state_source.clone();
-        let resolver = management.target_resolver();
-        let sessions = management.app_state_sessions().clone();
+        let resolver = management.apps.target_resolver();
+        let sessions = management.apps.app_state_sessions().clone();
         let conversation = conversation.to_owned();
         let picks = picks.to_owned();
         let form = IdentityForm::for_plane(self.uses_linux_semantics());
@@ -371,7 +371,7 @@ where
     ) {
         let form = IdentityForm::for_plane(self.uses_linux_semantics());
         let source = self.app_state_source.clone();
-        let resolver = management.target_resolver();
+        let resolver = management.apps.target_resolver();
         let picks: Arc<[AppReach]> = Arc::from(picks);
         let end = tokio::time::Instant::now() + REACH_BOUND;
         // A running entry omitted for its signer must not reappear as an
@@ -448,7 +448,7 @@ fn element_owner(
 #[cfg(ability_package_host_reviewed)]
 fn running_target(
     source: &dyn AppStateSource,
-    resolver: &dyn crate::management::TargetResolver,
+    resolver: &dyn crate::computer_capability::apps::TargetResolver,
     syntax: target_resolution::TargetSyntax,
     target: &str,
 ) -> Result<Option<ProcessGrant>, ()> {

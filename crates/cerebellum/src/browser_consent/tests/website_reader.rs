@@ -3,10 +3,10 @@ use crate::authorization::{self, AuthorizationRequest, HazardClass, StandingCall
 use crate::cingulate_client::desk::{
     AppliedWebsite, ConsentDesk, RegistryStore, WebsiteEffect, WebsiteScope,
 };
-use crate::management::BrowserGrantChoice::{
+use crate::website_access::WebsiteAccessOffer::{self, Browse, Edit, Full};
+use crate::website_grants::BrowserGrantChoice::{
     self, AllSitesAlways, AllSitesThirtyMinutes, OriginAlways, SiteThirtyMinutes,
 };
-use crate::website_access::WebsiteAccessOffer::{self, Browse, Edit, Full};
 
 const FIRST: &str = "https://first.example.org";
 const SECOND: &str = "https://second.example.net";
@@ -51,6 +51,7 @@ impl Fixture {
         let (_, question) = self
             .planes
             .management
+            .websites
             .open_in_call_browser_grant(
                 &facts.identity.conversation_key,
                 origins.iter().map(|origin| (*origin).into()).collect(),
@@ -680,7 +681,7 @@ async fn rollback_held_browse_uses_the_service_time_and_never_promotes_to_edit()
     assert_eq!(rows[0].granted_at_ms, 100 + 29 * MINUTE);
     assert_eq!(rows[0].expires_at_ms, Some(1_800_101));
     authorization::with_standing_caller(Some(StandingCaller { holder: rows[0].holder.clone() }), async {
-        let grants = fixture.planes.management.browser_grants();
+        let grants = fixture.planes.management.websites.browser_grants();
         let grants = grants.lock().await;
         let read = grants.authorize_document(AuthorizationRequest::snapshot("conv", "read", "browser-tests"), FIRST, false).unwrap();
         assert!(grants.commit(&read).is_ok());
@@ -748,6 +749,7 @@ async fn rollback_rejects_a_frozen_offer_if_delivery_would_remove_a_grant_id() {
         fixture
             .planes
             .management
+            .websites
             .browser_grant_pending_count()
             .await,
         0
@@ -865,6 +867,7 @@ async fn held_calls_join_asked_ahead_only_on_equal_frozen_terms() {
         fixture
             .planes
             .management
+            .websites
             .browser_grant_pending_count()
             .await,
         2
@@ -1025,8 +1028,10 @@ async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
             .with_lease_clock(fixture.uptime.clone()),
         );
         fixture.planes.management = Arc::new(
-            ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
-                .with_agent_grants(store),
+            ManagementPlane::new(Arc::new(
+                crate::computer_capability::apps::PlatformResolver::new(),
+            ))
+            .with_agent_grants(store),
         );
         fixture.planes = fixture.planes.clone().with_cingulate(
             Arc::new(fixture.service.clone()),
@@ -1037,6 +1042,7 @@ async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
             !fixture
                 .planes
                 .management
+                .websites
                 .browser_grant_question_open("lost")
                 .await
         );
@@ -1064,6 +1070,7 @@ async fn legacy_batch_with_one_conflicting_row_inserts_neither_site() {
     let (_, question) = fixture
         .planes
         .management
+        .websites
         .open_in_call_browser_grant(
             &facts.identity.conversation_key,
             vec![FIRST.into(), SECOND.into()],
@@ -1118,7 +1125,7 @@ async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
         .await;
     assert_eq!(
         opened,
-        crate::management::website_offer::website_pending_reply("uncovered")
+        crate::website_grants::website_offer::website_pending_reply("uncovered")
     );
     let request = &fixture.service.calls()[0].1;
     assert_eq!(request["scope"], json!({"origins":[FIRST],"tier":3}));
@@ -1181,7 +1188,7 @@ async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
                 holder: rows[0].holder.clone(),
             }),
             async {
-                let grants = fixture.planes.management.browser_grants();
+                let grants = fixture.planes.management.websites.browser_grants();
                 let grants = grants.lock().await;
                 // The page that produced the card is covered.
                 let read = grants.authorize_document(

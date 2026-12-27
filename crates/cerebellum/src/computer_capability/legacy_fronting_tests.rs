@@ -297,7 +297,7 @@ async fn legacy_admission_is_rechecked_after_waiting_for_the_lock() {
             assert!(rig.screen.log().is_empty());
             match lost {
                 "app" | "takeover" => {
-                    let store = rig.management.computer_grants().agent_grants();
+                    let store = rig.management.apps.computer_grants().agent_grants();
                     let revoked = store
                         .revoke_matching(store.now_ms(), |row| {
                             let is_takeover = matches!(

@@ -66,9 +66,13 @@ impl Replies {
             ..Default::default()
         }));
         let management = Arc::get_mut(&mut f.planes.management).unwrap();
-        management.email_fixture.self_id = computer();
-        management.ability_access_fixture.reply_to_mail = Some(fake.reply_driver());
-        management.email_rules.leftovers.connect(fake.remover());
+        management.abilities.email_fixture.self_id = computer();
+        management.abilities.ability_access_fixture.reply_to_mail = Some(fake.reply_driver());
+        management
+            .abilities
+            .email_rules
+            .leftovers
+            .connect(fake.remover());
         f.head();
         save_address(f.store(), OWN);
         Self { f, mail, fake }
@@ -79,12 +83,20 @@ impl Replies {
         let mut rig = Self::with(fake);
         let management = Arc::get_mut(&mut rig.f.planes.management).unwrap();
         let rules = home.join("journal").join(email_rules::FILE);
-        management.email_rules = email_rules::Store::isolated_disk(rules);
+        management.abilities.email_rules = email_rules::Store::isolated_disk(rules);
         rig
     }
 
     fn grants(&self) -> Arc<AbilityGrants> {
-        Arc::clone(self.f.planes.management.ability_grants.as_ref().unwrap())
+        Arc::clone(
+            self.f
+                .planes
+                .management
+                .abilities
+                .ability_grants
+                .as_ref()
+                .unwrap(),
+        )
     }
 
     async fn id(&self) -> Value {
@@ -187,7 +199,7 @@ impl Replies {
             recipients: &recipients,
             effect,
         };
-        let rules = &self.f.planes.management.email_rules;
+        let rules = &self.f.planes.management.abilities.email_rules;
         let added = rules.add(add, || true).await.unwrap();
         added[0].rule_id.clone()
     }
@@ -368,7 +380,7 @@ async fn the_card_of_a_reply_never_offers_to_save_a_rule() {
         json!({"outcome": "consent_unavailable", "retryable": true})
     );
     rig.assert_nothing_made();
-    let rules = &rig.f.planes.management.email_rules;
+    let rules = &rig.f.planes.management.abilities.email_rules;
     assert!(rules.list(None).await.unwrap().is_empty());
 }
 

@@ -15,7 +15,7 @@ const APP: &str = "com.example.Editor";
 
 struct Running;
 
-impl management::TargetResolver for Running {
+impl crate::computer_capability::apps::TargetResolver for Running {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
         TargetResolution::Resolved(ProcessGrant {
             pid: 4242,
@@ -233,7 +233,7 @@ async fn an_unbind_releases_a_parked_call_and_a_late_allow_grants_nothing() {
         rx.try_recv().is_err(),
         "a reply was sent to an unbound route"
     );
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     assert!(
         !grants.question_open(&ask_id),
         "the question outlived its conversation"
@@ -279,7 +279,11 @@ async fn a_cancel_releases_a_parked_call_and_keeps_the_question_for_the_conversa
     assert_eq!(body["attempts"], 0, "{body}");
     settle_to(&planes, (0, 0)).await;
     assert!(
-        planes.management.computer_grants().question_open(&ask_id),
+        planes
+            .management
+            .apps
+            .computer_grants()
+            .question_open(&ask_id),
         "the conversation is still bound, so its question stays open"
     );
 }
@@ -334,7 +338,11 @@ async fn turn_stop_cancel_computer_app_card_accepts_empty_and_legacy_bodies() {
         let evidence: Value = serde_json::from_str(body["evidence"].as_str().unwrap()).unwrap();
         assert_eq!(evidence["reason"], "cancelled_while_awaiting_consent");
         settle_to(&planes, (0, 0)).await;
-        assert!(planes.management.computer_grants().question_open(&ask_id));
+        assert!(planes
+            .management
+            .apps
+            .computer_grants()
+            .question_open(&ask_id));
         assert!(planes
             .consent_test
             .as_ref()

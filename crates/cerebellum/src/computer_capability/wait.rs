@@ -66,17 +66,18 @@ where
         {
             let predicate = parsed.predicate;
             // A wait places a reading badge as `read_state` does.
-            self.badges(management.application_name(&grant)).schedule(
-                cursor::Identity::current(identity.agent_project_id.clone()),
-                cerebellum_computer::cursor::CursorKind::Reading,
-                grant.clone(),
-                cursor::ReadAim {
-                    preferred: None,
-                    focused: None,
-                },
-                None,
-                cursor::WindowChoice::Frontmost,
-            );
+            self.badges(management.apps.application_name(&grant))
+                .schedule(
+                    cursor::Identity::current(identity.agent_project_id.clone()),
+                    cerebellum_computer::cursor::CursorKind::Reading,
+                    grant.clone(),
+                    cursor::ReadAim {
+                        preferred: None,
+                        focused: None,
+                    },
+                    None,
+                    cursor::WindowChoice::Frontmost,
+                );
             let timeout_ms = parsed.timeout_ms;
             #[cfg(all(test, windows))]
             let windows_app_state = self.windows_app_state_for_test.clone();

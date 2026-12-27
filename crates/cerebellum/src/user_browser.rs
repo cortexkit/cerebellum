@@ -1872,8 +1872,8 @@ async fn serve_scoped(
     }
     embedded_blocks::report(&mut reply);
     reply = dispatched_outcome(reply);
-    if let Some(store) = planes.management.unified_agent_grants() {
-        crate::browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+    if let Some(store) = planes.management.websites.unified_agent_grants() {
+        crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, store);
     }
     if crate::browser::validate_user_browser_result(action, &reply).is_err() {
         let input = reply
@@ -2175,7 +2175,7 @@ impl Context<'_> {
                             && demand().covers(used.row())));
             }
         }
-        if let Some(store) = self.planes.management.unified_agent_grants() {
+        if let Some(store) = self.planes.management.websites.unified_agent_grants() {
             return crate::permission_scope::authorizing_holder(self.facts)
                 .and_then(|holder| {
                     store.authorize_filtered(&holder, demand(), |row| peer.permits(row))
@@ -2225,7 +2225,7 @@ impl Context<'_> {
         if severity.tier > 4 {
             return Err(refusal("severity_ungrantable"));
         }
-        if let Some(store) = self.planes.management.unified_agent_grants() {
+        if let Some(store) = self.planes.management.websites.unified_agent_grants() {
             let holder = crate::permission_scope::authorizing_holder(self.facts);
             let demand = crate::agent_grants::GrantDemand::Browser {
                 target: crate::agent_grants::BrowserTarget::UserBrowser,
@@ -2263,7 +2263,12 @@ impl Context<'_> {
                 return Err(peer.refusal());
             }
         }
-        if self.planes.management.unified_agent_grants().is_none()
+        if self
+            .planes
+            .management
+            .websites
+            .unified_agent_grants()
+            .is_none()
             && !crate::permission_scope::is_worker(self.facts)
             && self
                 .target()
@@ -2278,6 +2283,7 @@ impl Context<'_> {
         let store = self
             .planes
             .management
+            .websites
             .unified_agent_grants()
             .map(Arc::as_ref);
         let can_record = store.map_or_else(
@@ -2409,7 +2415,7 @@ impl Context<'_> {
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
             crate::codemode::origin(origin);
-            let mut pending = crate::management::website_offer::website_pending_reply(ask_id);
+            let mut pending = crate::website_grants::website_offer::website_pending_reply(ask_id);
             pending["browser"] = json!("user");
             pending["input_dispatched"] = json!(false);
             return Err(pending);
@@ -2490,7 +2496,8 @@ impl Context<'_> {
                     let _ = self.planes.consent.record_website_detach(&expected, reply);
                 }
                 drop(holding);
-                let mut pending = crate::management::website_offer::website_pending_reply(&ask_id);
+                let mut pending =
+                    crate::website_grants::website_offer::website_pending_reply(&ask_id);
                 pending["browser"] = json!("user");
                 pending["input_dispatched"] = json!(false);
                 return Err(pending);
@@ -2689,7 +2696,7 @@ async fn serve_inner(
             },
             None => RevokeTarget::Everything,
         };
-        let mut reply = if let Some(store) = planes.management.unified_agent_grants() {
+        let mut reply = if let Some(store) = planes.management.websites.unified_agent_grants() {
             agent_enforcement::revoke_access(
                 store,
                 crate::permission_scope::authorizing_holder(facts),

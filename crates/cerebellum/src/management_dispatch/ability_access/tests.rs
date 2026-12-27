@@ -166,14 +166,14 @@ impl Fixture {
         let home = ScratchDir::new("ability-access-management");
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.ability_grants = Some(Arc::new(AbilityGrants::at_data_home_on(
+        management.abilities.ability_grants = Some(Arc::new(AbilityGrants::at_data_home_on(
             home.path(),
             Some("machine".into()),
             platform,
         )));
         let choices = Arc::new(Mutex::new(choices));
         let source_calls = Arc::new(AtomicUsize::new(0));
-        management.abilities = crate::ability::AbilityPlane::for_access_tests(
+        management.abilities.abilities = crate::ability::AbilityPlane::for_access_tests(
             platform,
             choices.clone(),
             source_calls.clone(),
@@ -188,7 +188,12 @@ impl Fixture {
     }
 
     fn store(&self) -> &AbilityGrants {
-        self.planes.management.ability_grants.as_ref().unwrap()
+        self.planes
+            .management
+            .abilities
+            .ability_grants
+            .as_ref()
+            .unwrap()
     }
 
     fn set_bytes(&self, bytes: &[u8]) {
@@ -671,6 +676,7 @@ async fn revoke_requires_durable_absence_even_after_reopening_the_store() {
     let reopened = AbilityGrants::at_data_home(fixture.home.path(), Some("machine".into()));
     Arc::get_mut(&mut fixture.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = Some(Arc::new(reopened));
     assert_eq!(
         call(&fixture.planes, REVOKE, params(REVOKE)).await,
@@ -708,7 +714,7 @@ async fn revoke_before_rename_failure_keeps_the_grant_and_its_generation() {
     let path = fixture.journal().join(STORE_FILE);
     let bytes = fs::read(&path).unwrap();
     let management = Arc::get_mut(&mut fixture.planes.management).unwrap();
-    Arc::get_mut(management.ability_grants.as_mut().unwrap())
+    Arc::get_mut(management.abilities.ability_grants.as_mut().unwrap())
         .unwrap()
         .fail_saves();
 

@@ -129,6 +129,7 @@ impl Rig {
         let clock = Arc::new(AtomicU64::new(now_ms));
         Arc::get_mut(&mut self.f.planes.management)
             .unwrap()
+            .abilities
             .ability_access_fixture
             .mail_notice_clock_ms = Some(Arc::clone(&clock));
         clock
@@ -589,6 +590,7 @@ async fn a_change_before_the_check_reply_answers_off() {
             let grants = rig.grants();
             Arc::get_mut(&mut rig.f.planes.management)
                 .unwrap()
+                .abilities
                 .ability_access_fixture
                 .audit_written = Some(Box::new(move || change(&grants, address)));
             let reply = rig.ask(json!({}), Some(KEY)).await;

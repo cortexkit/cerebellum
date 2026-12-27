@@ -15,13 +15,14 @@ use cerebellum::agent_grants::{
     InMemoryAgentGrantStorage, AGENT_GRANT_STORE_FORMAT,
 };
 use cerebellum::cingulate_client::ScriptedAnswer;
+use cerebellum::computer_capability::apps::TargetResolver;
 use cerebellum::computer_capability::{servable, ComputerPlane, ServeContext};
 use cerebellum::computer_grants::{
     AlwaysGrantRecord, AppIdentity, AppIdentityUnreadable, ComputerGrants, ConsentContext,
     ConsentRefusal, FilesystemGrantStorage, GrantCaller, GrantNeed, GrantStorage, GrantStoreState,
     InMemoryGrantStorage, QuestionCarrier, GRANT_STORE_VERSION,
 };
-use cerebellum::management::{ManagementPlane, TargetResolver};
+use cerebellum::management::ManagementPlane;
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::platform::{
     AccessibilityTreeRequest, AccessibilityTreeResult, AttendancePreconditionRequest,
@@ -423,13 +424,13 @@ async fn an_unanswered_wait_is_consent_pending_and_a_later_answer_still_grants()
     );
     assert!(driver.0.lock().unwrap().is_empty(), "a pending call posted");
     assert!(
-        management.computer_grants().question_open(&ask_id),
+        management.apps.computer_grants().question_open(&ask_id),
         "the question closed with the wait"
     );
 
     assert!(carrier.answer_next(answer("allow_30m")));
-    let grants = Arc::clone(management.computer_grants());
-    carrier.apply_late(management.computer_grants()).await;
+    let grants = Arc::clone(management.apps.computer_grants());
+    carrier.apply_late(management.apps.computer_grants()).await;
     until(|| grants.holds(&caller("conversation-1", false), &app_need())).await;
 
     let retried = serve(
@@ -491,6 +492,7 @@ async fn admit(
     caller: GrantCaller,
 ) -> Result<cerebellum::computer_grants::GrantAdmission, Value> {
     management
+        .apps
         .admit_app(
             APP,
             &asking(carrier, caller),
@@ -587,7 +589,7 @@ async fn a_record_naming_another_machine_grants_nothing() {
     );
     assert_eq!(refused.unwrap_err()["outcome"], "consent_denied");
 
-    let listing = management.computer_grants().list();
+    let listing = management.apps.computer_grants().list();
     assert_eq!(listing["grants"], json!([]));
     assert_eq!(
         listing["other_machine_grants"],
@@ -808,7 +810,10 @@ async fn a_failed_always_write_refuses_without_dispatch_or_fallback_grant() {
         assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
         assert_eq!(reply["reason"], "grant_not_recorded", "{reply}");
         assert!(driver.0.lock().unwrap().is_empty());
-        assert_eq!(management.computer_grants().list()["grants"], json!([]));
+        assert_eq!(
+            management.apps.computer_grants().list()["grants"],
+            json!([])
+        );
     }
     assert_eq!(
         carrier.questions().len(),
@@ -1021,7 +1026,7 @@ async fn a_revoked_always_grant_is_asked_for_again() {
     admit(&management, &carrier, caller("conversation-1", true))
         .await
         .expect("the always answer admits");
-    let grants = management.computer_grants();
+    let grants = management.apps.computer_grants();
     assert_eq!(
         grants.revoke(GRANTEE, APP, true),
         json!({"outcome":"would_revoke","records":1})
@@ -1186,7 +1191,10 @@ async fn a_conversation_denial_wins_when_the_original_app_signature_returns() {
         );
         let again = again.unwrap_err();
         assert_eq!(again["reason"], "denied_earlier_in_this_conversation");
-        assert!(!management.computer_grants().holds(&owner, &need_for(&code)));
+        assert!(!management
+            .apps
+            .computer_grants()
+            .holds(&owner, &need_for(&code)));
         admit(&management, &carrier, caller("conversation-2", permanent))
             .await
             .expect("the denial must not revoke another conversation's standing grant");
@@ -1203,7 +1211,7 @@ async fn a_different_signature_under_the_same_bundle_identity_is_asked_again() {
         let code = InjectedCode::default();
         let storage = InMemoryAgentGrantStorage::default();
         let management = signed_agent_management(&code, &storage);
-        let grants = management.computer_grants();
+        let grants = management.apps.computer_grants();
         let decision = if permanent {
             "allow_always"
         } else {
@@ -1355,6 +1363,7 @@ async fn an_ad_hoc_or_teamless_application_is_not_offered_always() {
             "always was offered to an application with no lasting signer"
         );
         assert!(management
+            .apps
             .computer_grants()
             .holds(&conversation, &need_for(&code)));
         assert!(storage.load().unwrap().records.is_empty());
@@ -1427,7 +1436,7 @@ async fn a_record_without_a_signing_identity_grants_nothing() {
         !question_message(&carrier.questions()[0]).contains(SIGNATURE_CHANGED),
         "a record naming no signature was reported as a changed signature"
     );
-    let listing = management.computer_grants().list();
+    let listing = management.apps.computer_grants().list();
     assert_eq!(listing["grants"], json!([]));
     assert_eq!(listing["unbound_grants"][0]["bundle_identity"], APP);
 
@@ -1614,6 +1623,7 @@ async fn a_differently_signed_process_swapped_in_during_the_wait_does_not_act() 
     );
     assert!(
         management
+            .apps
             .computer_grants()
             .holds(&conversation, &need_for(&InjectedCode::default())),
         "the grant made for the first process was lost"
@@ -1642,7 +1652,7 @@ async fn a_same_signed_process_swapped_in_during_the_wait_is_admitted() {
     };
     let consent = asking(&carrier, caller("conversation-1", false));
     let cancel = cerebellum::CancelHandle::pending();
-    let (admitted, ()) = tokio::join!(management.admit_app(APP, &consent, &cancel), answering);
+    let (admitted, ()) = tokio::join!(management.apps.admit_app(APP, &consent, &cancel), answering);
     let (process, admission) = admitted.map_err(|refusal| refusal.reply(APP)).unwrap();
     assert!(admission.waited);
     assert_eq!(

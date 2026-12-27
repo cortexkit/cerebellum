@@ -624,7 +624,7 @@ async fn serve_until_peer_closes(store: Arc<AgentGrants>) {
 
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
     let management = crate::management::ManagementPlane::new(Arc::new(
-        crate::management::PlatformResolver::new(),
+        crate::computer_capability::apps::PlatformResolver::new(),
     ));
     planes.management = Arc::new(management.with_agent_grants(store));
     let config = crate::ModuleConfig {

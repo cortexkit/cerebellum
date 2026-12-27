@@ -42,6 +42,7 @@ fn fixture_with(
     let routes = Arc::clone(&f.planes.routes);
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_access_fixture
         .resolve = Some(Box::new(move |name| {
         let title = if let Some(index) = name.strip_prefix(NUMBERED) {
@@ -399,6 +400,7 @@ async fn a_failed_save_keeps_the_earlier_grants_and_publishes_nothing() {
     Arc::get_mut(
         Arc::get_mut(&mut f.planes.management)
             .unwrap()
+            .abilities
             .ability_grants
             .as_mut()
             .unwrap(),
@@ -450,6 +452,7 @@ async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_s
     f.planes.catalog = Some(home.consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = Some(grant_store(&catalog).clone());
     let order = [CALENDAR, ROOT, REMINDERS];
     let picks = [(CALENDAR, 0), (ROOT, 0), (REMINDERS, 0)];

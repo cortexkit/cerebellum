@@ -1489,11 +1489,12 @@ mod tests {
                 planes.lease_clock.clone(),
                 100,
             )
-            .with_shared_grants(planes.management.browser_grants()),
+            .with_shared_grants(planes.management.websites.browser_grants()),
         );
         if granted {
             planes
                 .management
+                .websites
                 .browser_grants()
                 .lock()
                 .await

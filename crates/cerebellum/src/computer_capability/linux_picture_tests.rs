@@ -62,6 +62,7 @@ fn decoded_pixel_frame(
     assert_eq!(
         planes
             .management
+            .apps
             .app_state_sessions()
             .image_window_geometry(&conversation, id),
         Some((

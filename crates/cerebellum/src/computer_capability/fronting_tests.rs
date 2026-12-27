@@ -1565,6 +1565,7 @@ impl Who {
             None,
         );
         management
+            .apps
             .admit_app(bundle, &consent, &crate::CancelHandle::pending())
             .await
             .expect("the fixture grant is answered allow_30m");
@@ -1575,7 +1576,7 @@ impl Who {
 /// the application a pid belongs to.
 struct Apps(Vec<ProcessGrant>);
 
-impl crate::management::TargetResolver for Apps {
+impl crate::computer_capability::apps::TargetResolver for Apps {
     fn resolve(&self, bundle_identity: &str) -> cerebellum_computer::platform::TargetResolution {
         self.0
             .iter()
@@ -1697,6 +1698,7 @@ impl Rig {
 
     fn seen_marks_recorded(&self) -> bool {
         self.management
+            .apps
             .app_state_sessions()
             .last_seen(&support::identity().conversation_key, &support::grant())
             .is_some()
@@ -2015,6 +2017,7 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
     );
     planes
         .management
+        .apps
         .computer_grants()
         .require(
             &crate::computer_grants::GrantNeed::Takeover,
@@ -3239,6 +3242,7 @@ async fn lost_authorization_while_waiting_for_the_lock_reads_nothing() {
         rig.read().await;
         let marks_at = rig
             .management
+            .apps
             .app_state_sessions()
             .last_seen(&support::identity().conversation_key, &support::grant())
             .unwrap()
@@ -3260,7 +3264,7 @@ async fn lost_authorization_while_waiting_for_the_lock_reads_nothing() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         if revoke {
             // Revoking the app grant cancels the call where it waits.
-            let store = rig.management.computer_grants().agent_grants();
+            let store = rig.management.apps.computer_grants().agent_grants();
             let revoked = store.revoke_matching(store.now_ms(), |_| true).unwrap();
             assert!(!revoked.is_empty(), "the app grant was revoked");
         } else {
@@ -3288,6 +3292,7 @@ async fn lost_authorization_while_waiting_for_the_lock_reads_nothing() {
         );
         assert_eq!(
             rig.management
+                .apps
                 .app_state_sessions()
                 .last_seen(&support::identity().conversation_key, &support::grant())
                 .unwrap()
@@ -3643,7 +3648,7 @@ async fn a_batch_step_that_would_wait_stops_the_run_and_still_restores() {
     let (send, archive) = two_disabled_buttons(&rig).await;
     let management = rig.management.clone();
     rig.desk.state().on_press = Some(support::DeskHook(Arc::new(move || {
-        let store = management.computer_grants().agent_grants();
+        let store = management.apps.computer_grants().agent_grants();
         let _ = store.revoke_matching(store.now_ms(), |_| true);
     })));
     let reply = rig

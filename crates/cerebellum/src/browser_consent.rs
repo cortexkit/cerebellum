@@ -19,9 +19,8 @@ use crate::cingulate_client::route::BoxFuture;
 use crate::cingulate_client::wire::{CardState as State, Record};
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::fleet_permissions::Enclosed;
-use crate::management::{
-    BrowserGrantSettlement, ManagementPlane, PreparedConsent, Question, WebsiteAnswer,
-};
+use crate::management::{ManagementPlane, PreparedConsent, Question};
+use crate::website_grants::{BrowserGrantSettlement, WebsiteAnswer};
 use crate::{AcceptedBindFacts, BoundRoute, Planes};
 
 #[derive(Default)]
@@ -138,9 +137,9 @@ pub(crate) fn unavailable(reply: &mut Value, ending: &Ending, decline: &str) {
 
 pub(crate) fn in_call_refusal(reply: &mut Value, ending: &Ending) {
     if matches!(ending, Ending::NoCard(_)) {
-        unavailable(reply, ending, crate::management::BROWSER_GRANT_DECLINE);
+        unavailable(reply, ending, crate::website_grants::BROWSER_GRANT_DECLINE);
     } else {
-        let decision = word(ending, crate::management::BROWSER_GRANT_DECLINE);
+        let decision = word(ending, crate::website_grants::BROWSER_GRANT_DECLINE);
         reply["detail"]["decision"] = json!(decision);
         if let Some(remedy) = crate::in_call_grant_remedy(decision) {
             reply["remedy"] = json!(remedy);
@@ -211,8 +210,9 @@ pub(crate) async fn raise(
     } else {
         None
     };
-    let _creation = management.browser_consent.creation.lock().await;
+    let _creation = management.websites.browser_consent.creation.lock().await;
     management
+        .websites
         .browser_consent
         .state
         .lock()
@@ -253,7 +253,7 @@ pub(crate) async fn raise(
         return Err(Ending::DeliveryFailed);
     }
     #[cfg(windows)]
-    let saved_rebind = management.uses_saved_windows_rebind(kind);
+    let saved_rebind = management.profiles.uses_saved_windows_rebind(kind);
     let open = if matches!(request, Request::Website(_)) {
         desk.unapplied(live.session()).into_iter().find(|card| {
             !card.lifecycle.ended
@@ -262,17 +262,20 @@ pub(crate) async fn raise(
                 && card.subject == subject
                 && card.grant_ids == grant_ids
                 && crate::cingulate_client::desk::agent_website_kind(card.kind)
-                && management.same_browser_offer(question, &card.elicitation_id)
+                && management
+                    .websites
+                    .same_browser_offer(question, &card.elicitation_id)
         })
     } else {
         desk.open_card_for(live.session(), &subject)
     };
     if let Some(card) = open {
         #[cfg(windows)]
-        let may_join = !saved_rebind || management.has_saved_windows_rebind(&card);
+        let may_join = !saved_rebind || management.profiles.has_saved_windows_rebind(&card);
         #[cfg(not(windows))]
         let may_join = true;
         let completion = management
+            .websites
             .browser_consent
             .state
             .lock()
@@ -304,6 +307,7 @@ pub(crate) async fn raise(
         return Err(Ending::DeliveryFailed);
     }
     management
+        .websites
         .browser_consent
         .state
         .lock()
@@ -311,11 +315,16 @@ pub(crate) async fn raise(
         .creating
         .insert(subject.clone());
     let _creating = Creating {
-        cards: &management.browser_consent,
+        cards: &management.websites.browser_consent,
         subject: subject.clone(),
     };
-    let observation =
-        management.begin_agent_website(desk, live.session(), question, &subject, &grant_ids)?;
+    let observation = management.websites.begin_agent_website(
+        desk,
+        live.session(),
+        question,
+        &subject,
+        &grant_ids,
+    )?;
     #[cfg(windows)]
     let delivered_deadline_ms = saved_rebind
         .then(|| session.delivered_rebind_deadline_ms(card))
@@ -337,6 +346,7 @@ pub(crate) async fn raise(
         let recorded = desk.save().is_ok()
             && desk.raised(&ask_id).is_some_and(|raised| {
                 management
+                    .profiles
                     .save_windows_rebind(&raised, question, delivered_deadline_ms)
                     .is_ok()
             });
@@ -347,11 +357,15 @@ pub(crate) async fn raise(
     }
     if let Some(observation) = observation {
         let current = desk.raised(&ask_id).ok_or(Ending::DeliveryFailed)?;
-        if let Err(ending) = management.register_agent_website(question, current, observation) {
+        if let Err(ending) =
+            management
+                .websites
+                .register_agent_website(question, current, observation)
+        {
             let _ = session.withdraw(&ask_id).await;
             return Err(ending);
         }
-        if let Some(write) = management.write_of_agent_website(&ask_id) {
+        if let Some(write) = management.websites.write_of_agent_website(&ask_id) {
             desk.save_write(&ask_id, write);
         }
     } else {
@@ -364,6 +378,7 @@ pub(crate) async fn raise(
     }
     let completion = Completion::new();
     management
+        .websites
         .browser_consent
         .state
         .lock()
@@ -392,7 +407,7 @@ async fn take_in(
     let Some(containers) = record.grant_containers() else {
         return;
     };
-    let offered = crate::management::lasting_choice_on(card, choice);
+    let offered = crate::website_grants::lasting_choice_on(card, choice);
     let enclosed = management
         .agent_grants()
         .take_in_answer(containers, offered.as_ref(), waits)
@@ -424,21 +439,28 @@ fn settle(
 ) -> Result<BrowserGrantSettlement, ApplyFailed> {
     match kind {
         CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => {
-            let result = management.settle_browser_grant_sync(id, Some(ending), answer);
+            let result = management
+                .websites
+                .settle_browser_grant_sync(id, Some(ending), answer);
             if result.is_ok() {
-                management.forget_agent_website(id);
+                management.websites.forget_agent_website(id);
             }
             result
         }
         CardKind::ProfileReidentification => Ok(
-            if management.settle_profile_root_rebind_sync(id, Some(ending)) {
+            if management
+                .profiles
+                .settle_profile_root_rebind_sync(id, Some(ending))
+            {
                 BrowserGrantSettlement::NotGranted
             } else {
                 BrowserGrantSettlement::UnknownAsk
             },
         ),
         CardKind::StuckProfileClearance => {
-            management.settle_launch_recovery_clear_sync(id, ending, Instant::now());
+            management
+                .profiles
+                .settle_launch_recovery_clear_sync(id, ending, Instant::now());
             Ok(BrowserGrantSettlement::NotGranted)
         }
         _ => Err(ApplyFailed("not a browser consent kind".into())),
@@ -534,6 +556,7 @@ pub(crate) async fn park(
                     record.as_ref().map(|record| WebsiteAnswer {
                         desk: &planes.consent,
                         record,
+                        store: planes.management.agent_grants(),
                     }),
                 );
                 match result {
@@ -636,8 +659,9 @@ impl ConsentEffects for BrowserEffects {
     #[cfg(windows)]
     fn check_remote_pending(&self, card: &RaisedCard) -> bool {
         self.0.upgrade().is_some_and(|management| {
-            management.uses_saved_windows_rebind(card.kind)
+            management.profiles.uses_saved_windows_rebind(card.kind)
                 && !management
+                    .websites
                     .browser_consent
                     .state
                     .lock()
@@ -650,18 +674,18 @@ impl ConsentEffects for BrowserEffects {
     #[cfg(windows)]
     fn discard_pending(&self, card: &RaisedCard) {
         if let Some(management) = self.0.upgrade() {
-            management.discard_saved_windows_rebind(card);
+            management.profiles.discard_saved_windows_rebind(card);
         }
     }
 
     fn has_pending(&self, card: &RaisedCard) -> bool {
         self.0.upgrade().is_some_and(|management| {
             #[cfg(windows)]
-            if management.uses_saved_windows_rebind(card.kind) {
+            if management.profiles.uses_saved_windows_rebind(card.kind) {
                 // Include expired previews so settlement can remove them.
                 return true;
             }
-            let state = management.browser_consent.state.lock().unwrap();
+            let state = management.websites.browser_consent.state.lock().unwrap();
             state.creating.contains(&card.subject) || state.open.contains_key(&card.elicitation_id)
         })
     }
@@ -669,9 +693,10 @@ impl ConsentEffects for BrowserEffects {
         let Some(management) = self.0.upgrade() else {
             return false;
         };
-        let restored = agent_website_kind(card.kind) && management.restore_agent_website(card);
+        let restored =
+            agent_website_kind(card.kind) && management.websites.restore_agent_website(card);
         if restored {
-            let mut state = management.browser_consent.state.lock().unwrap();
+            let mut state = management.websites.browser_consent.state.lock().unwrap();
             state
                 .open
                 .insert(card.elicitation_id.clone(), Completion::new());
@@ -703,16 +728,19 @@ impl ConsentEffects for BrowserEffects {
             });
         };
         #[cfg(windows)]
-        if management.uses_saved_windows_rebind(card.kind) {
-            let state = management.browser_consent.state.lock().unwrap();
+        if management.profiles.uses_saved_windows_rebind(card.kind) {
+            let state = management.websites.browser_consent.state.lock().unwrap();
             if state.creating.contains(&card.subject) {
                 return Err(ApplyFailed(
                     "the browser card is still being recorded".into(),
                 ));
             }
             drop(state);
-            let effect = management.settle_saved_windows_rebind(card, ending);
+            let effect = management
+                .profiles
+                .settle_saved_windows_rebind(card, ending);
             let completion = management
+                .websites
                 .browser_consent
                 .state
                 .lock()
@@ -725,6 +753,7 @@ impl ConsentEffects for BrowserEffects {
             });
         }
         let completion = management
+            .websites
             .browser_consent
             .state
             .lock()
@@ -744,7 +773,11 @@ impl ConsentEffects for BrowserEffects {
             &card.elicitation_id,
             ending,
             &completion,
-            desk.as_deref().map(|desk| WebsiteAnswer { desk, record }),
+            desk.as_deref().map(|desk| WebsiteAnswer {
+                desk,
+                record,
+                store: management.agent_grants(),
+            }),
         )?;
         if !elected && !*completion.done.borrow() {
             return Err(ApplyFailed(
@@ -941,7 +974,7 @@ mod tests {
             );
             planes.management = Arc::new(
                 crate::management::ManagementPlane::new(Arc::new(
-                    crate::management::PlatformResolver::new(),
+                    crate::computer_capability::apps::PlatformResolver::new(),
                 ))
                 .with_agent_grants(Arc::new(
                     AgentGrants::open(
@@ -957,7 +990,7 @@ mod tests {
                 Arc::try_unwrap(planes.browser)
                     .ok()
                     .unwrap()
-                    .with_shared_grants(planes.management.browser_grants()),
+                    .with_shared_grants(planes.management.websites.browser_grants()),
             );
             let planes = planes.with_cingulate(
                 Arc::new(service.clone()),
@@ -1156,6 +1189,7 @@ mod tests {
             fixture
                 .planes
                 .management
+                .websites
                 .browser_grant_pending_count()
                 .await,
             0
@@ -1167,6 +1201,7 @@ mod tests {
             fixture
                 .planes
                 .management
+                .websites
                 .browser_grant_pending_count()
                 .await,
             1
@@ -1214,6 +1249,7 @@ mod tests {
             fixture
                 .planes
                 .management
+                .websites
                 .browser_grant_pending_count()
                 .await,
             0
@@ -1229,7 +1265,15 @@ mod tests {
             ]
         );
         assert!(fixture.planes.consent.raised("el_creating").is_some());
-        assert_eq!(fixture.planes.management.browser_grant_count().await, 0);
+        assert_eq!(
+            fixture
+                .planes
+                .management
+                .websites
+                .browser_grant_count()
+                .await,
+            0
+        );
         let mut cancel = frame;
         cancel.header.ty = FrameType::Cancel;
         cancel.body.clear();
@@ -1326,7 +1370,7 @@ mod tests {
             } else {
                 assert_eq!(
                     reply,
-                    crate::management::website_offer::website_pending_reply("el_missing")
+                    crate::website_grants::website_offer::website_pending_reply("el_missing")
                 );
                 assert_eq!(
                     fixture.service.calls()[0].1["scope"]["origins"],
@@ -1377,7 +1421,7 @@ mod tests {
         // repeated in the reply the agent reads while the person decides.
         assert_eq!(
             reply,
-            crate::management::website_offer::website_pending_reply("el_partial")
+            crate::website_grants::website_offer::website_pending_reply("el_partial")
         );
         assert_eq!(
             fixture.service.methods(),
@@ -1426,7 +1470,7 @@ mod tests {
                 Reply::Result(json!({"records":[{
                     "elicitation_id":"el_late_always",
                     "state":"answered",
-                    "answered_choice_id":crate::management::BrowserGrantChoice::OriginAlways.option_id(),
+                    "answered_choice_id":crate::website_grants::BrowserGrantChoice::OriginAlways.option_id(),
                     "answered_at_ms":100,
                 }],"cursor":1})),
             );
@@ -1466,7 +1510,7 @@ mod tests {
                     Reply::Result(json!({"records":[{
                         "elicitation_id":"el_late_always",
                         "state":"answered",
-                        "answered_choice_id":crate::management::BrowserGrantChoice::OriginAlways.option_id(),
+                        "answered_choice_id":crate::website_grants::BrowserGrantChoice::OriginAlways.option_id(),
                         "answered_at_ms":100,
                     }],"cursor":1})),
                 );
@@ -1600,16 +1644,26 @@ mod tests {
                 fixture
                     .planes
                     .management
+                    .websites
                     .browser_grant_pending_count()
                     .await,
                 1
             );
-            assert_eq!(fixture.planes.management.browser_grant_count().await, 0);
+            assert_eq!(
+                fixture
+                    .planes
+                    .management
+                    .websites
+                    .browser_grant_count()
+                    .await,
+                0
+            );
             fixture.call("test.drain", json!({})).await;
             assert_eq!(
                 fixture
                     .planes
                     .management
+                    .websites
                     .browser_grant_pending_count()
                     .await,
                 0
@@ -1676,6 +1730,7 @@ mod tests {
                 fixture
                     .planes
                     .management
+                    .websites
                     .browser_grant_pending_count()
                     .await,
                 0
@@ -1689,10 +1744,14 @@ mod tests {
                 .identity
                 .conversation_key;
             let noted = || {
-                fixture.planes.management.unreached_browser_grant_for_test(
-                    &conversation,
-                    "https://requested.example.com",
-                )
+                fixture
+                    .planes
+                    .management
+                    .websites
+                    .unreached_browser_grant_for_test(
+                        &conversation,
+                        "https://requested.example.com",
+                    )
             };
             // Only a question nobody was shown is noted for the next request.
             let failed = noted().await;
@@ -1749,6 +1808,7 @@ mod tests {
             fixture
                 .planes
                 .management
+                .websites
                 .browser_grant_pending_count()
                 .await,
             0
@@ -1778,6 +1838,7 @@ mod tests {
                 fixture
                     .planes
                     .management
+                    .websites
                     .browser_grant_pending_count()
                     .await,
                 0
@@ -1828,6 +1889,7 @@ mod tests {
             fixture
                 .planes
                 .management
+                .profiles
                 .launch_recovery_registry()
                 .publish(clearer.clone());
             fixture.raised("el_clear");
@@ -1874,6 +1936,7 @@ mod tests {
         let old = Fixture::new(false);
         old.planes
             .management
+            .profiles
             .launch_recovery_registry()
             .publish(Arc::new(Clearer(Mutex::new(Vec::new()))));
         old.raised("el_opaque_old");
@@ -1886,20 +1949,21 @@ mod tests {
             "el_opaque_old"
         );
         let new = Fixture::new(false);
-        new.planes.management.copy_pending_clear_for_test(
-            &old.planes.management,
+        new.planes.management.profiles.copy_pending_clear_for_test(
+            &old.planes.management.profiles,
             "el_opaque_old",
             "el_no_incarnation_prefix",
         );
         assert_eq!(
             new.planes
                 .management
+                .profiles
                 .settle_launch_recovery_clear(
                     "el_no_incarnation_prefix",
                     Some(&json!({"decision":"clear"}))
                 )
                 .await,
-            crate::management::ClearSettlement::AskedByEarlierStart
+            crate::profile::managed::ClearSettlement::AskedByEarlierStart
         );
     }
 
@@ -1909,6 +1973,7 @@ mod tests {
         fixture
             .planes
             .management
+            .profiles
             .launch_recovery_registry()
             .publish(Arc::new(Clearer(Mutex::new(Vec::new()))));
         let facts = AcceptedBindFacts::from_bind(
@@ -1940,6 +2005,7 @@ mod tests {
             fixture
                 .planes
                 .management
+                .profiles
                 .launch_recovery_clear_pending_count()
                 .await,
             0

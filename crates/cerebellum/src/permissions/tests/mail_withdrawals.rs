@@ -29,7 +29,7 @@ async fn allow(planes: &Planes, account: &str, address: &str, to: &str) -> Rule 
         recipients: &RecipientScope::parse("exact", Some(to)).unwrap(),
         effect: Effect::Allow,
     };
-    let rules = &planes.management.email_rules;
+    let rules = &planes.management.abilities.email_rules;
     rules.add(add, || true).await.unwrap().remove(0)
 }
 
@@ -42,8 +42,10 @@ async fn apple_mail_management_recordings_use_real_provider_rows() {
     let journal = cortexkit_test_support::ScratchDir::new("apple-mail-recording");
     let path = journal.join("email-rules.json");
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
-    Arc::get_mut(&mut planes.management).unwrap().email_rules =
-        crate::email_rules::Store::isolated_disk(path.clone());
+    Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .email_rules = crate::email_rules::Store::isolated_disk(path.clone());
     let saved = [
         allow(&planes, "mail-1", "Personal@example.test", SCOPE).await,
         allow(&planes, "mail-2", "Work@example.test", SCOPE).await,
@@ -108,17 +110,22 @@ mod outstanding {
         }
 
         async fn rows(&self) -> Vec<Rule> {
-            let rules = &self.planes.management.email_rules;
+            let rules = &self.planes.management.abilities.email_rules;
             rules.list(Some(AGENT)).await.unwrap()
         }
 
         /// Keep one Send outstanding, as if its Apple Event call never returned.
         fn outstanding_send(&self, rule: &Rule, allows: &[&str]) -> Token {
-            self.planes.management.email_rules.handoffs.register(
-                AGENT,
-                Signal::default(),
-                Some(SendHandoff::for_test(rule, allows)),
-            )
+            self.planes
+                .management
+                .abilities
+                .email_rules
+                .handoffs
+                .register(
+                    AGENT,
+                    Signal::default(),
+                    Some(SendHandoff::for_test(rule, allows)),
+                )
         }
 
         async fn revoke_rule(&self, id: &str) -> Value {
@@ -341,6 +348,7 @@ mod outstanding {
         // Mail is listed only on macOS. The recording is the same on every host.
         Arc::get_mut(&mut f.planes.management)
             .unwrap()
+            .abilities
             .abilities
             .pretend(cerebellum_ability::Platform::MacOs);
         let rule = f.allow().await;

@@ -492,6 +492,7 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
     // question cannot mint a row, but scope teardown must still close its
     // browser and any pending questions.
     let granted = management
+        .websites
         .browser_grant_question_for_test(
             CONVERSATION,
             vec!["https://granted.example".into()],
@@ -500,6 +501,7 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
         .await;
     assert_eq!(
         management
+            .websites
             .settle_browser_grant_outcome(
                 &granted.ask_id,
                 Some(&cerebellum::cingulate_client::desk::Ending::Granted {
@@ -507,7 +509,7 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
                 })
             )
             .await,
-        cerebellum::management::BrowserGrantSettlement::UnrecognizedAnswer,
+        cerebellum::website_grants::BrowserGrantSettlement::UnrecognizedAnswer,
         "an unattested scope was never offered the granting option"
     );
     assert!(management
@@ -516,6 +518,7 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
         .unwrap()
         .is_empty());
     let open = management
+        .websites
         .browser_grant_question_for_test(
             CONVERSATION,
             vec!["https://asked.example".into()],
@@ -548,7 +551,12 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
         .live_rows(None, management.agent_grants().now_ms())
         .unwrap()
         .is_empty());
-    assert!(management.browser_grant_question_open(&open.ask_id).await);
+    assert!(
+        management
+            .websites
+            .browser_grant_question_open(&open.ask_id)
+            .await
+    );
     assert!(
         scopes.is_watching(&key),
         "a live scope with an open browser stopped being watched"
@@ -578,9 +586,15 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
         .live_rows(None, management.agent_grants().now_ms())
         .unwrap()
         .is_empty());
-    assert!(!management.browser_grant_question_open(&open.ask_id).await);
     assert!(
         !management
+            .websites
+            .browser_grant_question_open(&open.ask_id)
+            .await
+    );
+    assert!(
+        !management
+            .websites
             .settle_browser_grant(&open.ask_id, Some(&json!({"decision": "allow_30m"})))
             .await,
         "a late answer to the ended session's question was applied"

@@ -2574,7 +2574,7 @@ mod tests {
         use cerebellum_computer::platform::TargetResolution;
 
         struct NothingRuns;
-        impl crate::management::TargetResolver for NothingRuns {
+        impl crate::computer_capability::apps::TargetResolver for NothingRuns {
             fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
                 TargetResolution::NotRunning
             }

@@ -62,6 +62,7 @@ async fn settings_and_automations_match_the_recorded_samples() {
     let Some(mut f) = fixture() else { return };
     f.planes
         .management
+        .abilities
         .set_ability_fleet_identity(FleetIdentity::for_test(Fleet("Mira".into())));
     let source = FakeMail::new(vec![]);
     f.planes.mail_address = Some(Arc::new(MailWorker::start(source.clone()).unwrap()));

@@ -196,7 +196,9 @@ impl Phone {
     pub(crate) async fn first_paired_with(management: &crate::management::ManagementPlane) -> Self {
         let grants = management.agent_grants();
         // The start of the module joins the two. A test may have built its own plane.
-        grants.fleet.publish_mail_to(&management.email_rules);
+        grants
+            .fleet
+            .publish_mail_to(&management.abilities.email_rules);
         let devices = Arc::new(Devices::new());
         grants
             .fleet

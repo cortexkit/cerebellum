@@ -513,7 +513,7 @@ async fn read_one(
     gauges: &Gauges,
 ) -> Result<(), ReadError> {
     let store = planes.management.agent_grants();
-    let handoffs = &planes.management.email_rules.handoffs;
+    let handoffs = &planes.management.abilities.email_rules.handoffs;
     // An empty server count is stronger than a local read timeout: a revoke
     // awaiting redelivery is still outstanding even when none arrives now.
     let empty = if store.revoke_drain.check_queue(store.now_ms()) {

@@ -11,12 +11,14 @@ const READER: &str = "@cortexkit/ability-mail";
 
 pub(super) fn fixture(platform: Platform) -> Fixture {
     let mut f = Fixture::new();
-    Arc::get_mut(&mut f.planes.management).unwrap().abilities =
-        crate::ability::AbilityPlane::for_access_tests(
-            platform,
-            Arc::clone(&f.choices),
-            Arc::clone(&f.source_calls),
-        );
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .abilities
+        .abilities = crate::ability::AbilityPlane::for_access_tests(
+        platform,
+        Arc::clone(&f.choices),
+        Arc::clone(&f.source_calls),
+    );
     f
 }
 
@@ -162,6 +164,7 @@ async fn app_command_choices_and_confirmed_grant_reach_only_the_guarded_handler(
     let observed = Arc::new(Mutex::new(Vec::new()));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_access_fixture
         .invoke_app_command = Some(Arc::new({
         let observed = Arc::clone(&observed);
@@ -322,7 +325,7 @@ async fn one_confirmation_saves_mail_commands_with_another_ability() {
 async fn a_mail_withdrawal_during_a_batch_refuses_it_and_stays_unconfirmed() {
     let f = fixture(Platform::MacOs);
     stored_version(&f, builtin_mail_drafts_manifest());
-    let outstanding = f.planes.management.email_rules.handoffs.register(
+    let outstanding = f.planes.management.abilities.email_rules.handoffs.register(
         AGENT,
         crate::mail_handoffs::Signal::default(),
         None,

@@ -2,7 +2,7 @@
 //! open agent-browser card that the incoming request can share.
 
 use super::agent_enforcement::lasting_choice;
-use super::{BrowserGrantChoice, ManagementPlane, PendingBrowserGrant, PreparedConsent, Question};
+use super::{BrowserGrantChoice, PendingBrowserGrant, Websites};
 use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder, RefusedAddress};
 use crate::authorization::{HazardClass, Severity, OBSERVE};
 use crate::browser_consent::WebsiteTiming;
@@ -17,6 +17,7 @@ use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Target, TargetKind, Urgency,
     MAX_OPTION_LABEL_CHARS,
 };
+use crate::management::{PreparedConsent, Question};
 use crate::permission_cards::website_subject::{encode, with_local_page, WebsiteGrantTerms};
 use crate::settings::ApprovalSettings;
 use crate::website_access::{
@@ -75,7 +76,7 @@ pub(crate) enum Counts {
     AllComputers(Value),
 }
 
-impl ManagementPlane {
+impl Websites {
     /// Find out on which computers the lasting choices of this card can count. Called
     /// once, before the card is built, because Connected Devices is asked for the names
     /// of the computers. `features` is what Approvals offers.
@@ -265,7 +266,7 @@ pub(crate) fn website_pending_reply(ask_id: &str) -> Value {
 }
 
 #[cfg(test)]
-impl ManagementPlane {
+impl Websites {
     /// Check the prepared reply before raising a card replaces it. An earlier
     /// question shown to nobody must not tell a caller to wait for an answer.
     pub(crate) async fn unreached_browser_grant_for_test(
@@ -608,7 +609,7 @@ struct Asked<'a> {
     escalation: bool,
 }
 
-/// The card for exactly what a call needs. [`ManagementPlane::freeze_browser_offer`]
+/// The card for exactly what a call needs. [`Websites::freeze_browser_offer`]
 /// replaces it before anything is filed, because what is offered also depends on the
 /// person's settings and on what Approvals can show.
 pub(crate) fn requested_question(

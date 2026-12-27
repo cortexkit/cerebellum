@@ -362,7 +362,7 @@ async fn desktop_fda_pick_needs_setup_until_permission_is_granted() {
     });
     let facts = facts("prefrontal");
     let pick = || {
-        planes.management.abilities.offer_choices(
+        planes.management.abilities.abilities.offer_choices(
             &planes.activity,
             &facts,
             Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),

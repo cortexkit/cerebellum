@@ -247,6 +247,7 @@ async fn saves_as_typed_and_publishes_changes_and_removal() {
     let Some(f) = fixture() else { return };
     f.planes
         .management
+        .abilities
         .set_ability_fleet_identity(FleetIdentity::for_test(Fleet("Lin".into())));
     let offer = choices(&f, MAIL_ADDRESS).await;
     assert_eq!(offer["sections"], json!([section(json!([]))]));
@@ -365,6 +366,7 @@ async fn full_address_fits_with_a_long_name_and_a_batch_too_long_for_it_is_count
     let beta = item(params(&mail, AGENT, &address));
     f.planes
         .management
+        .abilities
         .set_ability_fleet_identity(FleetIdentity::for_test(Fleet("L".repeat(130))));
     assert_eq!(
         confirmed(
@@ -400,6 +402,7 @@ async fn only_one_confirmed_save_owns_an_address_and_revoke_frees_it() {
         let release = Arc::new([tokio::sync::Notify::new(), tokio::sync::Notify::new()]);
         Arc::get_mut(&mut f.planes.management)
             .unwrap()
+            .abilities
             .ability_access_fixture
             .before_grant_commit = Some(Arc::new({
             let entered = entered.clone();

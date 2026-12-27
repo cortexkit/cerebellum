@@ -41,6 +41,7 @@ async fn isolated_plane_without_profile_lifecycle_refuses_rebind_without_touchin
     let planes = Planes::new(Arc::new(HealthState::new()));
     let (reply, question) = planes
         .management
+        .profiles
         .open_profile_root_rebind(
             "isolated-rebind-test",
             true,
@@ -493,7 +494,7 @@ use frame_management_fixture::{test_management_plane, NothingRunning};
 struct OneRunning;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-impl management::TargetResolver for OneRunning {
+impl crate::computer_capability::apps::TargetResolver for OneRunning {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
         TargetResolution::Resolved(cerebellum_computer::platform::ProcessGrant {
             pid: 4242,
@@ -519,18 +520,19 @@ impl management::TargetResolver for OneRunning {
 async fn an_elicited_browser_grant_admits_wire_navigation() {
     let mut planes = isolated_test_planes(&Arc::new(HealthState::default()));
     planes.management = Arc::new(
-        ManagementPlane::new(Arc::new(management::PlatformResolver::new())).with_agent_grants(
-            Arc::new(
-                agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
-                    .with_lease_clock(planes.lease_clock.clone()),
-            ),
-        ),
+        ManagementPlane::new(Arc::new(
+            crate::computer_capability::apps::PlatformResolver::new(),
+        ))
+        .with_agent_grants(Arc::new(
+            agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_lease_clock(planes.lease_clock.clone()),
+        )),
     );
     planes.browser = Arc::new(
         Arc::try_unwrap(planes.browser)
             .ok()
             .unwrap()
-            .with_shared_grants(planes.management.browser_grants()),
+            .with_shared_grants(planes.management.websites.browser_grants()),
     );
     let identity = bind_identity_for_test();
     let admission = json!({
@@ -706,7 +708,7 @@ mod would_ask_tests {
             })
             .unwrap();
         planes.management = Arc::new(ManagementPlane::with_computer_grants(
-            Arc::new(management::PlatformResolver::new()),
+            Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
             Arc::new(ComputerGrants::open(storage, Some("machine".to_string()))),
         ));
         planes
@@ -737,6 +739,7 @@ mod would_ask_tests {
         let planes = planes();
         planes
             .management
+            .apps
             .computer_grants()
             .seed_conversation_app_for_test(
                 &planes.routes.get(4, 1).unwrap().identity.conversation_key,
@@ -797,16 +800,15 @@ mod would_ask_tests {
                 "el_test",
             )
             .unwrap();
-        planes.management = Arc::new(
-            ManagementPlane::with_computer_grants(
-                Arc::new(management::PlatformResolver::new()),
-                Arc::new(ComputerGrants::open(
-                    Arc::new(InMemoryGrantStorage::new()),
-                    Some("machine".to_string()),
-                )),
-            )
-            .with_standing_browser_grants(standing),
+        let mut management = ManagementPlane::with_computer_grants(
+            Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
+            Arc::new(ComputerGrants::open(
+                Arc::new(InMemoryGrantStorage::new()),
+                Some("machine".to_string()),
+            )),
         );
+        management.websites = management.websites.with_standing_browser_grants(standing);
+        planes.management = Arc::new(management);
         planes
     }
 
@@ -1176,7 +1178,7 @@ async fn asked_ahead_device_check_without_support_sends_no_card_or_grant() {
     assert!(reply.get("ask_id").is_none(), "{reply}");
     let store = planes.management.agent_grants();
     assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
-    assert_eq!(planes.management.browser_grant_count().await, 0);
+    assert_eq!(planes.management.websites.browser_grant_count().await, 0);
 }
 
 /// One `browser.open_grant` through the production frame dispatcher: the
@@ -1228,6 +1230,7 @@ async fn end_question(
         };
         planes
             .management
+            .websites
             .settle_browser_grant_ending(
                 &format!("el_test_{}", question.header.corr),
                 Some(&ending),
@@ -1268,7 +1271,7 @@ async fn drain_leaves_an_already_detached_browser_card_answerable() {
         cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m",
             "answered_at_ms":store.now_ms(),"answered_uptime_ms":store.accepted_uptime_ms()}))
     ));
-    assert_eq!(planes.management.browser_grant_count().await, 0);
+    assert_eq!(planes.management.websites.browser_grant_count().await, 0);
     assert!(planes
         .consent_test
         .as_ref()
@@ -1292,7 +1295,7 @@ async fn scope_revocation_forgets_detached_browser_card_without_a_route() {
         .raised(&format!("el_test_{}", question.header.corr))
         .is_none());
     assert_eq!(planes.consent_test.as_ref().unwrap().calls().len(), count);
-    assert_eq!(planes.management.browser_grant_count().await, 0);
+    assert_eq!(planes.management.websites.browser_grant_count().await, 0);
 }
 
 /// A bind at a higher epoch of the same session scope forgets the cards
@@ -1366,7 +1369,13 @@ async fn an_advanced_epoch_bind_forgets_the_ended_sessions_cards_without_a_route
 
 async fn browser_grants_settled(planes: &Planes) {
     tokio::time::timeout(HANG_GUARD, async {
-        while planes.management.browser_grant_pending_count().await != 0 {
+        while planes
+            .management
+            .websites
+            .browser_grant_pending_count()
+            .await
+            != 0
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -1400,7 +1409,7 @@ async fn a_browser_grant_nobody_was_asked_is_noted_for_the_next_request() {
         let first_ask = Some(first["ask_id"].as_str().unwrap().to_string());
         browser_grants_settled(&planes).await;
         assert_eq!(
-            planes.management.browser_grant_count().await,
+            planes.management.websites.browser_grant_count().await,
             0,
             "{ending} granted something"
         );
@@ -1419,6 +1428,7 @@ async fn noted_unreached(planes: &Planes) -> Option<String> {
     let conversation = planes.routes.get(4, 1).unwrap().identity.conversation_key;
     planes
         .management
+        .websites
         .unreached_browser_grant_for_test(&conversation, "https://requested.example")
         .await
 }
@@ -1527,6 +1537,7 @@ async fn reaching_a_person_retires_the_earlier_unreached_browser_grant_report() 
 async fn a_wire_built_plane_names_the_undisclosed_target_hazard() {
     let management = ManagementPlane::new(Arc::new(NothingRunning));
     let question = management
+        .websites
         .browser_grant_question_for_test(
             "conversation",
             vec!["https://login.example".to_string()],
@@ -1534,9 +1545,10 @@ async fn a_wire_built_plane_names_the_undisclosed_target_hazard() {
         )
         .await;
     management
+        .websites
         .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "allow_30m"})))
         .await;
-    let browser = browser_plane_with_shared_grants_for_test(management.browser_grants());
+    let browser = browser_plane_with_shared_grants_for_test(management.websites.browser_grants());
     let route = RouteIdentity {
         conversation_key: "conversation".to_string(),
         ..RouteIdentity::from_accepted_bind(
@@ -1838,7 +1850,7 @@ async fn a_management_route_without_an_agent_session_gets_no_browser_grant_quest
     let response = writer_rx.recv().await.expect("an immediate response");
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(body["outcome"], "consent_unavailable", "{body}");
-    assert_eq!(planes.management.browser_grant_count().await, 0);
+    assert_eq!(planes.management.websites.browser_grant_count().await, 0);
     assert!(
         tokio::time::timeout(Duration::from_millis(20), writer_rx.recv())
             .await
@@ -3126,7 +3138,11 @@ async fn await_remembered(planes: &Planes, expected: bool) {
     computer_grants::tests::drain_call(planes, 4, 1).await;
     assert_eq!(
         planes.consent.has_single_use_approvals()
-            || planes.management.computer_grants().remembers_login_answer(),
+            || planes
+                .management
+                .apps
+                .computer_grants()
+                .remembers_login_answer(),
         expected
     );
 }
@@ -3169,7 +3185,7 @@ async fn an_unanswered_capture_replies_consent_pending_after_the_park_and_keeps_
     cingulate.raises("el_cap_311").unanswered("el_cap_311");
     let planes = cingulate.planes(&fixture);
     assert_eq!(
-        planes.management.computer_grants().login_park_limit(),
+        planes.management.apps.computer_grants().login_park_limit(),
         Duration::from_secs(120)
     );
     let (writer_tx, mut writer_rx) = mpsc::channel::<Frame>(8);
@@ -3285,7 +3301,11 @@ async fn a_late_capture_approval_is_used_once_by_a_retry_with_the_same_parameter
     );
     assert!(
         !(planes.consent.has_single_use_approvals()
-            || planes.management.computer_grants().remembers_login_answer())
+            || planes
+                .management
+                .apps
+                .computer_grants()
+                .remembers_login_answer())
     );
 
     // Used once: the next call asks again.
@@ -3500,7 +3520,11 @@ async fn scope_revocation_drops_a_late_capture_approval() {
     revoke_scope(&planes, &std::collections::BTreeSet::from([conversation])).await;
     assert!(
         !(planes.consent.has_single_use_approvals()
-            || planes.management.computer_grants().remembers_login_answer())
+            || planes
+                .management
+                .apps
+                .computer_grants()
+                .remembers_login_answer())
     );
     cingulate.raises("el_cap_351").unanswered("el_cap_351");
     let pending = capture_reply(
@@ -3530,6 +3554,7 @@ async fn scope_revocation_drops_a_late_capture_approval() {
     );
     assert!(!planes
         .management
+        .apps
         .computer_grants()
         .question_open(pending["ask_id"].as_str().unwrap()));
 }

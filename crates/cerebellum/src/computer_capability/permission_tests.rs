@@ -170,7 +170,7 @@ async fn missing_startup_input_permissions_recover_on_a_later_call() {
     };
 
     struct MissingTarget;
-    impl crate::management::TargetResolver for MissingTarget {
+    impl crate::computer_capability::apps::TargetResolver for MissingTarget {
         fn resolve(&self, _identity: &str) -> TargetResolution {
             TargetResolution::NotRunning
         }
@@ -270,7 +270,7 @@ mod wire {
     use subc_protocol::{Frame, FrameType};
 
     struct NothingRuns(Arc<AtomicUsize>);
-    impl crate::management::TargetResolver for NothingRuns {
+    impl crate::computer_capability::apps::TargetResolver for NothingRuns {
         fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
             self.0.fetch_add(1, Ordering::SeqCst);
             TargetResolution::NotRunning

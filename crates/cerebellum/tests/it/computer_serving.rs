@@ -220,6 +220,7 @@ async fn an_unreadable_window_list_is_not_reported_as_the_application_being_abse
     let carrier = ScriptedCarrier::default();
 
     let body = plane
+        .apps
         .open_target(
             "com.example.App",
             &relayed(&carrier),
@@ -285,6 +286,7 @@ async fn an_unreadable_reason_reaches_the_wire_with_its_own_remedy() {
             TargetResolution::Unreadable(reason.clone()),
         ))));
         let body = plane
+            .apps
             .open_target(
                 "com.example.App",
                 &no_relay(),

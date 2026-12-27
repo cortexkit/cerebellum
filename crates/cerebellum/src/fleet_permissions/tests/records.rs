@@ -417,7 +417,7 @@ fn todays_card_shows_the_words_of_the_newest_definitions() {
             .rev()
             .find(|definition| definition.id == level)
             .unwrap();
-        let (_, facts) = crate::management::website_offer::website_access_copy(
+        let (_, facts) = crate::website_grants::website_offer::website_access_copy(
             crate::consent_card::words::WhichBrowser::Own,
             offer,
             None,
@@ -448,8 +448,8 @@ fn todays_card_shows_the_words_of_the_newest_definitions() {
 /// as long as no card on this computer offers the same.
 #[test]
 fn no_card_here_offers_full_access_on_all_public_sites() {
-    use crate::management::BrowserGrantChoice;
     use crate::website_access::all_public_offer;
+    use crate::website_grants::BrowserGrantChoice;
     for (_, site) in LEVELS {
         let public = all_public_offer(
             site.severity(),

@@ -33,7 +33,7 @@ impl Rig {
         let rules = email_rules::Store::isolated_disk(rules);
         let mut replies = Replies::new(&mail, rules, notes).unwrap();
         let management = Arc::get_mut(&mut replies.planes.management).unwrap();
-        management.email_fixture.self_id =
+        management.abilities.email_fixture.self_id =
             email_rules::ComputerId::from_connected_devices_self("1".repeat(32));
         Self {
             mail,

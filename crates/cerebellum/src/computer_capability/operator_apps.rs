@@ -92,8 +92,9 @@ use cerebellum_core::clock::MonotonicClock;
 
 use super::{Servable, ServeContext, Served};
 use crate::agent_grants::GrantHolder;
+use crate::computer_capability::apps::AppRefusal;
 use crate::computer_grants::{ConsentContext, GrantAdmission, GrantCaller, GrantNeed};
-use crate::management::{AppRefusal, ManagementPlane};
+use crate::management::ManagementPlane;
 use crate::CancelHandle;
 
 /// The `reason` an operator-app refusal carries, beside the outcome
@@ -447,7 +448,9 @@ fn development_signature_check(
     grant: &ProcessGrant,
 ) -> Result<(), Value> {
     let GrantNeed::App { code, .. } =
-        management.app_need(&grant.bundle_identity, grant, String::new())
+        management
+            .apps
+            .app_need(&grant.bundle_identity, grant, String::new())
     else {
         return Err(signature_error(
             crate::computer_grants::AppIdentityUnreadable::NoReader,
@@ -509,7 +512,9 @@ pub fn development_build_snapshot(management: &ManagementPlane, grant: &ProcessG
         "release_requirement": release_requirement,
     });
     let GrantNeed::App { code, .. } =
-        management.app_need(&grant.bundle_identity, grant, String::new())
+        management
+            .apps
+            .app_need(&grant.bundle_identity, grant, String::new())
     else {
         snapshot["app_need_is_app"] = json!(false);
         return snapshot;
@@ -951,7 +956,7 @@ impl Lookup {
         };
         let mut name_unread = false;
         if sighting.bundle_identity.is_none() || sighting.executable.is_none() {
-            let names = self.management.names_to_check(grant);
+            let names = self.management.apps.names_to_check(grant);
             name_unread = names.listed_unreadable;
             titles.extend(names.names);
             if let Ok(Some(window)) = self.source.focused_window(grant) {
@@ -1014,7 +1019,7 @@ impl Lookup {
                 })
             })
             .map(|app| app_name_or_identity(&app.name, &app.bundle_identity))
-            .unwrap_or_else(|| self.management.application_name(grant));
+            .unwrap_or_else(|| self.management.apps.application_name(grant));
         reply["remedy"] = json!(format!(
             "The pointer is over {name}, which agents may not use because it confirms the person's own actions. Nothing was read or done in it, and nobody was asked. Move the pointer to the intended application's window, then retry; to use {name}, ask the person to act in the app themselves."
         ));
@@ -1034,7 +1039,7 @@ impl Lookup {
         else {
             return None;
         };
-        let grant = self.management.process_for_pid(pid)?;
+        let grant = self.management.apps.process_for_pid(pid)?;
         self.pointer_refusal(&grant, "the app under the pointer")
     }
 
@@ -1080,7 +1085,7 @@ impl Lookup {
                             "error": error,
                         })));
                     }
-                    return (pointer && self.management.has_listed_names())
+                    return (pointer && self.management.apps.has_listed_names())
                         .then(|| self.unread_name_refusal("", None, &error));
                 }
             };
@@ -1106,7 +1111,7 @@ impl Lookup {
                 ),
             );
         }
-        match self.management.resolve_process(&bundle_identity) {
+        match self.management.apps.resolve_process(&bundle_identity) {
             Ok(grant) => self.process_refusal(&grant, titles, pointer),
             // The process could not be identified, so its executable cannot
             // be read.
@@ -1119,9 +1124,9 @@ impl Lookup {
                     .filter(|app| app.bundle_identity.eq_ignore_ascii_case(&bundle_identity))
                     .collect();
                 // With no process to ask about, the listed name is unread too.
-                let mut unread = running.is_empty() && self.management.has_listed_names();
+                let mut unread = running.is_empty() && self.management.apps.has_listed_names();
                 for app in &running {
-                    let names = self.management.names_to_check(&entry_process(app));
+                    let names = self.management.apps.names_to_check(&entry_process(app));
                     titles.push(app.name.clone());
                     titles.extend(names.names);
                     unread |= names.listed_unreadable || names.no_listed_window;
@@ -1156,12 +1161,12 @@ impl Lookup {
     /// no window of an application whose bundle identity is unreadable too.
     pub(super) fn frontmost_refusal(&self) -> Option<Value> {
         let pid = self.source.frontmost_pid()?;
-        if let Some(grant) = self.management.process_for_pid(pid) {
+        if let Some(grant) = self.management.apps.process_for_pid(pid) {
             let mut reply = self.process_refusal(&grant, Vec::new(), true)?;
             name_checked_app(&mut reply, "the frontmost app", &grant.bundle_identity);
             return Some(reply);
         }
-        if self.management.is_operator_app(pid) {
+        if self.management.apps.is_operator_app(pid) {
             return Some(self.refusal(failed_check("not_a_development_build")));
         }
         // The process could not be identified by its start time; its entry in
@@ -1182,7 +1187,7 @@ impl Lookup {
         let mut reply = if identity_blocked(&app.bundle_identity) {
             self.unresolved("", Some(pid), error)
         } else {
-            let names = self.management.names_to_check(&entry_process(&app));
+            let names = self.management.apps.names_to_check(&entry_process(&app));
             if std::iter::once(&app.name)
                 .chain(&names.names)
                 .any(|name| title_names_operator_app(name))
@@ -1248,7 +1253,7 @@ where
                 .await;
         }
         if drives_development_builds(&consent.caller) {
-            if let Ok(grant) = management.resolve_process(bundle_identity) {
+            if let Ok(grant) = management.apps.resolve_process(bundle_identity) {
                 if admits_development_build(
                     management,
                     &consent.caller,
@@ -1262,7 +1267,7 @@ where
                 }
             }
         }
-        Box::pin(management.admit_app(bundle_identity, consent, cancel)).await
+        Box::pin(management.apps.admit_app(bundle_identity, consent, cancel)).await
     }
 
     /// The refusal for a call aimed at an operator app, or `None` when the
@@ -1283,7 +1288,7 @@ where
         context: &ServeContext<'_, C>,
     ) -> Option<Value> {
         let conversation = &context.identity.conversation_key;
-        let sessions = context.management.app_state_sessions();
+        let sessions = context.management.apps.app_state_sessions();
         let text = |field: &str| {
             arguments
                 .get(field)
@@ -1406,7 +1411,7 @@ impl Lookup {
         if sighting.bundle_identity.is_none() || sighting.executable.is_none() {
             sighting
                 .titles
-                .extend(self.management.listed_name_to_check(&entry));
+                .extend(self.management.apps.listed_name_to_check(&entry));
         }
         match sighting.verdict() {
             Verdict::Ordinary => false,
@@ -1415,6 +1420,7 @@ impl Lookup {
                 !(self.drives_development_builds
                     && self
                         .management
+                        .apps
                         .process_for_pid(app.pid)
                         .filter(|process| process.bundle_identity == app.bundle_identity)
                         .is_some_and(|process| {

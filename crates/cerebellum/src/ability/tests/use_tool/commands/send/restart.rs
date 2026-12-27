@@ -100,7 +100,7 @@ async fn a_limit_reached_behind_the_card_uses_the_answer_up_for_no_other_email()
             assert_eq!(reply, restart_needed());
             assert_eq!(fake.steps(), [Accounts]);
         }
-        let rules = &f.planes.management.email_rules;
+        let rules = &f.planes.management.abilities.email_rules;
         assert_eq!(rules.open_review_count().await, 0);
         fake.blocks(&[20]);
     }

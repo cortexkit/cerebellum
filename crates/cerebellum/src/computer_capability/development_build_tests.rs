@@ -17,11 +17,12 @@ use super::operator_apps::{
 };
 use super::*;
 use crate::agent_grants::GrantHolder;
+use crate::computer_capability::apps::{ListedNameUnreadable, TargetResolver};
 use crate::computer_grants::{
     AlwaysOpenRoute, AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantCaller,
     QuestionCarrier,
 };
-use crate::management::{ListedNameUnreadable, ManagementPlane, TargetResolver};
+use crate::management::ManagementPlane;
 use cerebellum_computer::app_state::source::{ReadBounds, RunningApp};
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution, UnreadableReason};
@@ -684,7 +685,7 @@ impl Rig {
             .desk
             .read_app_state(&process, ReadBounds::default())
             .expect("the desk reads");
-        let read = self.management.app_state_sessions().observe(
+        let read = self.management.apps.app_state_sessions().observe(
             &support::identity().conversation_key,
             &process,
             &raw,
@@ -794,12 +795,12 @@ async fn ckdesk_drives_a_development_build_with_no_card_and_no_stored_grant() {
     assert_ne!(reply["outcome"], "authorization_denied", "{reply}");
     assert_eq!(rig.desk.state().writes.len(), 1, "{reply}");
     // Admitted without a grant: none was recorded for the conversation.
-    let need = rig.management.app_need(
+    let need = rig.management.apps.app_need(
         DEV,
         &process(&apps().into_iter().find(|app| app.pid == DEV_PID).unwrap()),
         String::new(),
     );
-    assert!(!rig.management.computer_grants().holds(&ckdesk, &need));
+    assert!(!rig.management.apps.computer_grants().holds(&ckdesk, &need));
 }
 
 #[cfg(windows)]
@@ -1458,24 +1459,28 @@ async fn a_takeover_click_is_refused_while_an_app_listed_as_alfonso_is_in_front(
         let names = Arc::new(TwoSources::new("Helper", listed));
         let rig = rig_with(&names, None);
         let shown = support::grant();
-        let image = rig.management.app_state_sessions().register_window_image(
-            &support::identity().conversation_key,
-            RegisteredImage {
-                bundle_identity: shown.bundle_identity,
-                pid: shown.pid,
-                process_generation: shown.process_generation_evidence,
-                width_px: 100,
-                height_px: 100,
-                mapping: ImageMapping::for_window(
-                    (0.0, 0.0),
-                    (100.0, 100.0),
-                    (100, 100),
-                    (100, 100),
-                )
-                .unwrap(),
-            },
-            1,
-        );
+        let image = rig
+            .management
+            .apps
+            .app_state_sessions()
+            .register_window_image(
+                &support::identity().conversation_key,
+                RegisteredImage {
+                    bundle_identity: shown.bundle_identity,
+                    pid: shown.pid,
+                    process_generation: shown.process_generation_evidence,
+                    width_px: 100,
+                    height_px: 100,
+                    mapping: ImageMapping::for_window(
+                        (0.0, 0.0),
+                        (100.0, 100.0),
+                        (100, 100),
+                        (100, 100),
+                    )
+                    .unwrap(),
+                },
+                1,
+            );
         let reply = rig
             .serve_as(
                 &head(OTHER_AGENT),
@@ -1534,7 +1539,7 @@ async fn an_app_with_a_readable_identity_gets_no_window_listing_for_its_name() {
         .await;
     assert_eq!(rig.listed(&reply), [HELPER]);
     assert_eq!(
-        rig.management.application_name(&TwoSources::grant()),
+        rig.management.apps.application_name(&TwoSources::grant()),
         "Helper"
     );
     assert_eq!(names.listings(), 0);
@@ -1556,7 +1561,7 @@ fn an_application_name_is_shown_as_one_visible_line() {
     ] {
         let names = Arc::new(TwoSources::new(running, Ok(listed)));
         let management = ManagementPlane::new(Arc::new(Arc::clone(&names)));
-        let name = management.application_name(&TwoSources::grant());
+        let name = management.apps.application_name(&TwoSources::grant());
         assert_eq!(name, shown, "{running:?} {listed:?}");
         let reply = element_actions::point_in_another_window_reply(&name, "nothing was pressed");
         let remedy = reply["remedy"].as_str().unwrap();
@@ -1568,7 +1573,7 @@ fn an_application_name_is_shown_as_one_visible_line() {
         long,
         Ok(Some("Listed")),
     ))));
-    let name = management.application_name(&TwoSources::grant());
+    let name = management.apps.application_name(&TwoSources::grant());
     assert!(name.len() <= cerebellum_ability::label::MAX_APP_NAME_BYTES);
     assert!(name.starts_with("Notes Notes"));
     assert!(name.ends_with('…'), "{name}");
@@ -1579,7 +1584,7 @@ fn an_application_name_is_shown_as_one_visible_line() {
     let mut grant = TwoSources::grant();
     grant.bundle_identity = "\u{2060}".into();
     assert_eq!(
-        management.application_name(&grant),
+        management.apps.application_name(&grant),
         "an app without a readable name"
     );
 }

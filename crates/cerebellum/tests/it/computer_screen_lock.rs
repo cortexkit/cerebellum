@@ -16,12 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cerebellum::cingulate_client::ScriptedAnswer;
+use cerebellum::computer_capability::apps::TargetResolver;
 use cerebellum::computer_capability::image_freshness::{ImageFreshnessSource, WindowVisibility};
 use cerebellum::computer_capability::{
     servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
 };
 use cerebellum::computer_grants::{AppCode, ConsentContext, GrantNeed};
-use cerebellum::management::{ManagementPlane, TargetResolver};
+use cerebellum::management::ManagementPlane;
 use cerebellum_computer::app_state::image::ImageMapping;
 use cerebellum_computer::app_state::session::RegisteredImage;
 use cerebellum_computer::app_state::source::{AppStateSource, ReadBounds};
@@ -531,7 +532,10 @@ async fn a_lock_during_the_consent_wait_refuses_after_the_answer_and_the_grant_s
             code: Arc::new(InjectedCode::default()),
         };
         assert!(
-            rig.management.computer_grants().holds(&caller(), &need),
+            rig.management
+                .apps
+                .computer_grants()
+                .holds(&caller(), &need),
             "{name}: the answer given during the wait was lost"
         );
 
@@ -569,7 +573,7 @@ async fn a_lock_during_the_wait_of_an_element_or_point_action_refuses_before_act
     ] {
         let rig = rig(Some(false));
         let conversation = identity().conversation_key;
-        let sessions = rig.management.app_state_sessions();
+        let sessions = rig.management.apps.app_state_sessions();
         // A read recorded straight into the session, so its ids and image
         // exist without the read having asked for (and held) the grant.
         let raw = rig
@@ -638,6 +642,7 @@ async fn a_lock_after_takeover_is_granted_refuses_background_chords_before_posti
     let cancel = cerebellum::CancelHandle::pending();
     let (admitted, ()) = tokio::join!(
         rig.management
+            .apps
             .computer_grants()
             .require(&GrantNeed::Takeover, &consent, &cancel),
         lock_then_allow(&carrier, &rig.lock, 1, "computer_30m")
@@ -798,6 +803,7 @@ fn seen_field(rig: &Rig) -> String {
         .read_app_state(&grant(), ReadBounds::default())
         .expect("the desk reads");
     rig.management
+        .apps
         .app_state_sessions()
         .observe(&identity().conversation_key, &grant(), &raw)
         .roots[0]
@@ -956,6 +962,7 @@ async fn a_hidden_interface_is_not_reported_as_an_actions_effect() {
         assert!(!text.contains("Removed element"), "{name}: {reply}");
         let kept = rig
             .management
+            .apps
             .app_state_sessions()
             .latest(&identity().conversation_key, &grant())
             .expect("the read before the action is kept");
@@ -987,6 +994,7 @@ async fn a_state_read_taken_across_a_lock_is_thrown_away() {
     assert!(reply.get("state_text").is_none(), "{reply}");
     assert!(rig
         .management
+        .apps
         .app_state_sessions()
         .latest(&identity().conversation_key, &grant())
         .is_none());

@@ -1,10 +1,10 @@
 //! Work on the browser profiles that are already here, without creating a place
 //! for them and without the recovery that a launch does first.
 
-use super::ManagementPlane;
+use super::Profiles;
 use crate::profile::{ProfileRegistry, RegistryConfig, RegistryError, RootError};
 
-impl ManagementPlane {
+impl Profiles {
     /// `None` when this computer never saved a browser profile, or this build
     /// has no agent browser.
     pub(crate) fn with_existing_profiles<T>(

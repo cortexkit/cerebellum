@@ -351,7 +351,7 @@ impl OfferedPicks {
         if gate.gate.stopped() {
             return Err(PickError::Stopped);
         }
-        let plane = &planes.management.abilities;
+        let plane = &planes.management.abilities.abilities;
         let saved_mail = saved
             .map(|row| row.preselected_picks(reach, |_, _| true))
             .and_then(|mut picks| picks.stores.remove(Token::Mail.as_str()))

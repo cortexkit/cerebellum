@@ -171,8 +171,8 @@ async fn agent_native_multiline_enter_needs_edit() {
 #[tokio::test]
 async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
     use crate::cingulate_client::live_call::{CallHold, LiveCall};
-    use crate::management::BrowserGrantChoice::SiteThirtyMinutes;
     use crate::website_access::WebsiteAccessOffer::{Browse, Edit};
+    use crate::website_grants::BrowserGrantChoice::SiteThirtyMinutes;
     // The browser permits ordinary interaction without a grant on public
     // sites, but not on non-default ports. Both calls must use a site row here.
     const ORIGIN: &str = "https://example.com:8443";
@@ -212,6 +212,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
     for (id, offer) in [("browser-card", Browse), ("edit-card", Edit)] {
         let (_, question) = planes
             .management
+            .websites
             .open_in_call_browser_grant(
                 &identity.conversation_key,
                 vec![ORIGIN.into()],

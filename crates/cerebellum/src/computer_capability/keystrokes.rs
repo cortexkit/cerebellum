@@ -1213,7 +1213,7 @@ pub(crate) fn dispatch_refusal_reply(
         return json!({
             "outcome": "targets_unreadable",
             "unreadable": reason,
-            "remedy": crate::management::unreadable_remedy(&reason),
+            "remedy": crate::computer_capability::apps::unreadable_remedy(&reason),
             "posts_returned": 0,
         });
     }
@@ -1856,7 +1856,7 @@ mod tests {
         );
         assert_eq!(
             reply["remedy"],
-            crate::management::unreadable_remedy(
+            crate::computer_capability::apps::unreadable_remedy(
                 &cerebellum_computer::platform::UnreadableReason::WindowListUnavailable
             ),
             "{reply}"

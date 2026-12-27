@@ -101,6 +101,7 @@ impl DeskProbeCalls {
     pub fn windows_image_window(&self, image_id: &str) -> Option<u32> {
         self.planes
             .management
+            .apps
             .app_state_sessions()
             .image_window("windows-desk-check", image_id)
     }
@@ -111,6 +112,7 @@ impl DeskProbeCalls {
         let ElementResolution::Live { handle, .. } = self
             .planes
             .management
+            .apps
             .app_state_sessions()
             .resolve("windows-desk-check", element_id)
         else {

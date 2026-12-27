@@ -4,7 +4,7 @@ use super::*;
 use crate::agent_grants::GrantHolder;
 use crate::authorization::Severity;
 use crate::consent_card::Urgency;
-use crate::management::BrowserGrantChoice;
+use crate::website_grants::BrowserGrantChoice;
 
 fn holder(head: bool) -> GrantHolder {
     if head {
@@ -49,7 +49,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
                 Urgency::Normal,
             ),
         ] {
-            let body = crate::management::website_offer::requested_question(
+            let body = crate::website_grants::website_offer::requested_question(
                 &origins,
                 &Default::default(),
                 Severity::new(3, false, false),
@@ -511,7 +511,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
             .with_lease_clock(uptime.clone()),
     );
     let plane = crate::management::ManagementPlane::new(Arc::new(
-        crate::management::PlatformResolver::new(),
+        crate::computer_capability::apps::PlatformResolver::new(),
     ))
     .with_agent_grants(store.clone());
     for (head, temporary, permanent) in [
@@ -531,6 +531,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
         let before = store.live_rows(None, store.now_ms()).unwrap().len();
         for (round, choice) in choices.iter().enumerate() {
             let (_, mut question) = plane
+                .websites
                 .open_browser_grant_at_tier(
                     "conversation",
                     vec![origin.into()],
@@ -571,6 +572,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
             )
             .grant();
             let observed = plane
+                .websites
                 .begin_agent_website(
                     &desk,
                     live.session(),
@@ -585,6 +587,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                 .await
                 .unwrap();
             plane
+                .websites
                 .register_agent_website(question, desk.raised(&id).unwrap(), observed)
                 .unwrap();
             clock.advance_ms(1);
@@ -595,21 +598,23 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
             .unwrap()
             .received_at(store.arrival_uptime_ns());
             let result = plane
+                .websites
                 .settle_browser_grant_sync(
                     &id,
                     Some(&Ending::Granted {
                         choice_id: (*choice).into(),
                     }),
-                    Some(crate::management::WebsiteAnswer {
+                    Some(crate::website_grants::WebsiteAnswer {
                         desk: &desk,
                         record: &record,
+                        store: plane.agent_grants(),
                     }),
                 )
                 .unwrap();
             assert!(
                 matches!(
                     result,
-                    crate::management::BrowserGrantSettlement::Granted(_)
+                    crate::website_grants::BrowserGrantSettlement::Granted(_)
                 ),
                 "{result:?}"
             );
@@ -642,10 +647,11 @@ async fn stripped_profile_danger_answers_never_mint_a_row() {
         "machine-test".into(),
     )));
     let plane = crate::management::ManagementPlane::new(Arc::new(
-        crate::management::PlatformResolver::new(),
+        crate::computer_capability::apps::PlatformResolver::new(),
     ))
     .with_agent_grants(store.clone());
     let (_, mut question) = plane
+        .websites
         .open_browser_grant_at_tier(
             "conversation",
             vec!["https://example.com".into()],
@@ -661,6 +667,7 @@ async fn stripped_profile_danger_answers_never_mint_a_row() {
     plane.record_prepared_consent(question, &question.ask_id);
     assert_eq!(
         plane
+            .websites
             .settle_browser_grant_outcome(
                 &question.ask_id,
                 Some(&Ending::Declined {
@@ -668,7 +675,7 @@ async fn stripped_profile_danger_answers_never_mint_a_row() {
                 })
             )
             .await,
-        crate::management::BrowserGrantSettlement::UnrecognizedAnswer
+        crate::website_grants::BrowserGrantSettlement::UnrecognizedAnswer
     );
     assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
 }

@@ -30,11 +30,12 @@ fn allow_once_now(planes: &Planes) -> ScriptedAnswer {
 #[tokio::test]
 async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_row() {
     let (planes, store, _, _) = fixture(vec![]);
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     let service = CardService::new();
     let consent = context(TestCarrier::new(&service));
     let target = planes
         .management
+        .apps
         .resolve_process("com.apple.TextEdit")
         .unwrap();
     grants.set_takeover_timed(true);
@@ -88,11 +89,12 @@ async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_ro
 #[tokio::test]
 async fn timestamped_revoke_removes_a_timed_takeover_with_a_later_wall_stamp() {
     let (planes, _, _, _) = fixture(vec![]);
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     let service = CardService::new();
     let consent = context(TestCarrier::new(&service));
     let target = planes
         .management
+        .apps
         .resolve_process("com.apple.TextEdit")
         .unwrap();
     grants.set_takeover_timed(true);
@@ -128,11 +130,12 @@ async fn timestamped_revoke_removes_a_timed_takeover_with_a_later_wall_stamp() {
 async fn exact_timed_takeover_revoke_leaves_other_ids_alone() {
     for durable in [true, false] {
         let (planes, store, wall, _) = fixture(vec![]);
-        let grants = planes.management.computer_grants();
+        let grants = planes.management.apps.computer_grants();
         let service = CardService::new();
         let consent = context(TestCarrier::new(&service));
         let old = planes
             .management
+            .apps
             .resolve_process("com.apple.TextEdit")
             .unwrap();
         let other = ProcessGrant {
@@ -193,11 +196,12 @@ async fn exact_timed_takeover_revoke_leaves_other_ids_alone() {
 #[tokio::test]
 async fn permissions_page_identifies_a_workers_timed_takeover_as_worker_held() {
     let (planes, _, _, _) = fixture(vec![]);
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     let service = CardService::new();
     let consent = holder_context(&service, worker("scope:worker-a"));
     let target = planes
         .management
+        .apps
         .resolve_process("com.apple.TextEdit")
         .unwrap();
     grants.set_takeover_timed(true);
@@ -222,11 +226,12 @@ async fn permissions_page_identifies_a_workers_timed_takeover_as_worker_held() {
 #[tokio::test]
 async fn withdrawing_timed_takeover_does_not_withdraw_another_apps_card() {
     let (planes, _, _, _) = fixture(vec![]);
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     let service = CardService::new();
     let consent = context(TestCarrier::new(&service));
     let target = planes
         .management
+        .apps
         .resolve_process("com.apple.TextEdit")
         .unwrap();
     grants.set_takeover_timed(true);
@@ -264,11 +269,12 @@ async fn withdrawing_timed_takeover_does_not_withdraw_another_apps_card() {
 #[tokio::test]
 async fn exact_timed_takeover_revoke_cancels_the_first_pending_card() {
     let (planes, _, _, _) = fixture(vec![]);
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     let service = CardService::new();
     let consent = context(TestCarrier::new(&service));
     let target = planes
         .management
+        .apps
         .resolve_process("com.apple.TextEdit")
         .unwrap();
     grants.set_takeover_timed(true);
@@ -310,11 +316,12 @@ async fn exact_timed_takeover_revoke_cancels_the_first_pending_card() {
 #[tokio::test]
 async fn withdrawing_timed_takeover_prevents_a_pending_answer_from_restoring_it() {
     let (planes, store, _, _) = fixture(vec![]);
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     let service = CardService::new();
     let consent = context(TestCarrier::new(&service));
     let target = planes
         .management
+        .apps
         .resolve_process("com.apple.TextEdit")
         .unwrap();
     grants.set_takeover_timed(true);
@@ -350,11 +357,12 @@ async fn withdrawing_timed_takeover_prevents_a_pending_answer_from_restoring_it(
 
 async fn whole_computer_and_timed_takeover(timed_granted_at_ms: u64) -> (Planes, String) {
     let (planes, store, wall, _) = fixture(vec![]);
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     let service = CardService::new();
     let consent = context(TestCarrier::new(&service));
     let target = planes
         .management
+        .apps
         .resolve_process("com.apple.TextEdit")
         .unwrap();
     grants.set_takeover_timed(true);

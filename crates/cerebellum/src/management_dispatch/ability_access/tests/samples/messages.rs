@@ -586,6 +586,7 @@ async fn a_non_covering_messages_grant_keeps_its_surviving_addresses_without_a_d
         json!([{"title": "Chats", "macos": {"bundle_id": "com.example.chats"}}]);
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_access_fixture
         .resolve = Some(Box::new(move |name| {
         (name == CHATS).then(|| parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap())

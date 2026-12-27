@@ -209,7 +209,7 @@ async fn of_two_replies_approved_together_only_one_goes_out() {
     let rig = Replies::with(fake);
     let mut outgoing = rig.shown().await.choose("approve");
     entered(&leaving).await;
-    let replies = &rig.f.planes.management.email_rules.replies;
+    let replies = &rig.f.planes.management.abilities.email_rules.replies;
     let mail = original();
     let key = &mail.full.details.mail.key;
     let noted = replies.note(

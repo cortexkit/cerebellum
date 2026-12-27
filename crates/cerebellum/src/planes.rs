@@ -81,6 +81,7 @@ impl Planes {
                 .with_receipt_clock(receipt_clock),
         );
         self.management
+            .apps
             .computer_grants()
             .register_drain(&self.consent_drain);
         browser_consent::register(&self);
@@ -123,6 +124,7 @@ impl Planes {
         let mut planes = Self::new(health);
         Arc::get_mut(&mut planes.management)
             .expect("new planes own their management plane")
+            .abilities
             .ability_package_folder = Some(folder);
         planes
     }
@@ -269,24 +271,29 @@ impl Planes {
             Arc::new(signed_in.with_ended_agents(deleted_fonsos.agents()))
         });
         let mut management = ManagementPlane::with_computer_grants(
-            Arc::new(management::PlatformResolver::new()),
+            Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
             Arc::new(computer_grants::ComputerGrants::in_memory()),
-        )
-        .with_isolated_storage(journal == JournalPersistence::Isolated)
-        .with_standing_browser_grants(standing)
-        .with_signed_in_domains(Arc::clone(&signed_in));
+        );
+        management.profiles = management
+            .profiles
+            .with_isolated_storage(journal == JournalPersistence::Isolated);
+        management.websites = management
+            .websites
+            .with_standing_browser_grants(standing)
+            .with_signed_in_domains(Arc::clone(&signed_in));
         if let Some(rules) = email_rules {
-            management.email_rules = rules;
-            management.ability_grants = crate::ability_grants::AbilityGrants::production()
-                .ok()
-                .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
+            management.abilities.email_rules = rules;
+            management.abilities.ability_grants =
+                crate::ability_grants::AbilityGrants::production()
+                    .ok()
+                    .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
         }
         let management = Arc::new(management.with_agent_grants(agent_grants));
         let browser_timing = browser.timing;
         let construction = browser.build(SessionInputs {
             journal,
             signed_in: Some(&signed_in),
-            recovery: &management.launch_recovery_registry(),
+            recovery: &management.profiles.launch_recovery_registry(),
         });
         let capture = construction.capture();
         let launch_service = construction.attach_launcher(&capture);
@@ -294,7 +301,7 @@ impl Planes {
         let sessions = browser_session::BrowserSessions::default()
             .with_signed_in_domains(Arc::clone(&signed_in))
             .with_health(Arc::clone(&health));
-        let browser_grants = management.browser_grants();
+        let browser_grants = management.websites.browser_grants();
         let activity = match journal {
             JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
                 .map_or_else(ActivityLog::off, |home| {
