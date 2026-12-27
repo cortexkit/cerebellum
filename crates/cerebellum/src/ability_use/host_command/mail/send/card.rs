@@ -13,9 +13,8 @@ use crate::{
         route::{CallError, CingulateRoute},
         wire::{self, CardState, Record, RefusalCode},
     },
-    consent_card::{Fact, Said, MAX_OPTION_LABEL_CHARS},
+    consent_card::{words::Where, Fact, Said, MAX_OPTION_LABEL_CHARS},
     fleet_permissions::MailChoice,
-    management::website_offer::HERE,
 };
 
 use super::{MailDraft, Refusal};
@@ -89,7 +88,8 @@ pub(super) fn always_label(recipient: &str) -> Option<String> {
 /// The same for an answer that counts on this computer only, although the person has
 /// others.
 pub(super) fn always_here_label(recipient: &str) -> Option<String> {
-    fitting(format!("{}{HERE}", always_label(recipient)?))
+    let here = Where::ThisComputer.suffix();
+    fitting(format!("{}{here}", always_label(recipient)?))
 }
 
 fn fitting(label: String) -> Option<String> {

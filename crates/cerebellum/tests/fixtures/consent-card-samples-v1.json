@@ -3744,8 +3744,8 @@
           ]
         },
         "id": "allow_origin_always",
-        "label": "Always allow on http://localhost:3000, example.com and its subdomains, example.org and its subdomains and 10.0.0.5",
-        "local_label": "Always allow on http://localhost:3000, example.com and its subdomains, example.org and its subdomains and 10.0.0.5 on this computer"
+        "label": "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5",
+        "local_label": "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5 on this computer"
       },
       {
         "effect": "decline",
@@ -3849,7 +3849,7 @@
         "detail": "Edit: Browse, type and change form fields. Entries that include subdomains: only over HTTPS on the standard port (443).",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains and http://localhost:3000"
+        "label": "Always allow on example.com and its subdomains, and on http://localhost:3000"
       },
       {
         "effect": "decline",
@@ -3891,13 +3891,13 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: a-rather-long-name-of-a-shop-0.example, a-rather-long-name-of-a-shop-1.example, a-rather-long-name-of-a-shop-2.example, a-rather-long-name-of-a-shop-3.example, a-rather-long-name-of-a-shop-4.example, a-rather-long-name-of-a-shop-5.example, a-rather-long-name-of-a-shop-6.example, a-rather-long-name-of-a-shop-7.example and a-rather-long-name-of-a-shop-8.example",
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
         "effect": "grant",
         "id": "allow_30m",
         "label": "Allow for up to 30 minutes on the sites listed below"
       },
       {
-        "detail": "Edit: Browse, type and change form fields.\nSites: a-rather-long-name-of-a-shop-0.example, a-rather-long-name-of-a-shop-1.example, a-rather-long-name-of-a-shop-2.example, a-rather-long-name-of-a-shop-3.example, a-rather-long-name-of-a-shop-4.example, a-rather-long-name-of-a-shop-5.example, a-rather-long-name-of-a-shop-6.example, a-rather-long-name-of-a-shop-7.example and a-rather-long-name-of-a-shop-8.example",
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).\nSites with their subdomains: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
         "effect": "grant",
         "id": "allow_origin_always",
         "label": "Always allow on the sites listed below"
@@ -3911,21 +3911,21 @@
     "prompt": "Fonso's own browser: allow Edit access?",
     "scope": {
       "origins": [
-        "https://a-rather-long-name-of-a-shop-0.example",
-        "https://a-rather-long-name-of-a-shop-1.example",
-        "https://a-rather-long-name-of-a-shop-2.example",
-        "https://a-rather-long-name-of-a-shop-3.example",
-        "https://a-rather-long-name-of-a-shop-4.example",
-        "https://a-rather-long-name-of-a-shop-5.example",
-        "https://a-rather-long-name-of-a-shop-6.example",
-        "https://a-rather-long-name-of-a-shop-7.example",
-        "https://a-rather-long-name-of-a-shop-8.example"
+        "https://a-rather-long-name-of-a-shop-0.org",
+        "https://a-rather-long-name-of-a-shop-1.org",
+        "https://a-rather-long-name-of-a-shop-2.org",
+        "https://a-rather-long-name-of-a-shop-3.org",
+        "https://a-rather-long-name-of-a-shop-4.org",
+        "https://a-rather-long-name-of-a-shop-5.org",
+        "https://a-rather-long-name-of-a-shop-6.org",
+        "https://a-rather-long-name-of-a-shop-7.org",
+        "https://a-rather-long-name-of-a-shop-8.org"
       ],
       "tier": 3
     },
     "target": {
       "kind": "site",
-      "label": "a-rather-long-name-of-a-shop-0.example, a-rather-long-name-of-a-shop-1.example, a-rather-long-name-of-a-shop-2.example, a-rather-long-name-of-a-shop-3.example, a-rather-long-name-of-a-shop-4.example, a-rather-long-name-of-a-shop-5.example, a-rather-long-name-of-a-shop-6.example, a-rather-long-name-of-a-shop-7.example and a-rather-long-name-of-a-shop-8.example"
+      "label": "a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org"
     },
     "title": "Allow browser access",
     "urgency": "high"
@@ -4007,13 +4007,13 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: a-rather-long-name-of-a-shop-0.example, a-rather-long-name-of-a-shop-1.example, a-rather-long-name-of-a-shop-2.example, a-rather-long-name-of-a-shop-3.example, http://localhost:3000, a-rather-long-name-of-a-shop-4.example, a-rather-long-name-of-a-shop-5.example, a-rather-long-name-of-a-shop-6.example, a-rather-long-name-of-a-shop-7.example and a-rather-long-name-of-a-shop-8.example",
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, http://localhost:3000, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
         "effect": "grant",
         "id": "allow_30m",
         "label": "Allow for up to 30 minutes on the sites listed below"
       },
       {
-        "detail": "Edit: Browse, type and change form fields.\nSites: a-rather-long-name-of-a-shop-0.example, a-rather-long-name-of-a-shop-1.example, a-rather-long-name-of-a-shop-2.example, a-rather-long-name-of-a-shop-3.example, http://localhost:3000, a-rather-long-name-of-a-shop-4.example, a-rather-long-name-of-a-shop-5.example, a-rather-long-name-of-a-shop-6.example, a-rather-long-name-of-a-shop-7.example and a-rather-long-name-of-a-shop-8.example",
+        "detail": "Edit: Browse, type and change form fields. Entries that include subdomains: only over HTTPS on the standard port (443).\nSites with their subdomains: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org\nSites: http://localhost:3000",
         "effect": "grant",
         "id": "allow_origin_always",
         "label": "Always allow on the sites listed below on this computer"
@@ -4027,22 +4027,22 @@
     "prompt": "Fonso's own browser: allow Edit access?",
     "scope": {
       "origins": [
-        "https://a-rather-long-name-of-a-shop-0.example",
-        "https://a-rather-long-name-of-a-shop-1.example",
-        "https://a-rather-long-name-of-a-shop-2.example",
-        "https://a-rather-long-name-of-a-shop-3.example",
+        "https://a-rather-long-name-of-a-shop-0.org",
+        "https://a-rather-long-name-of-a-shop-1.org",
+        "https://a-rather-long-name-of-a-shop-2.org",
+        "https://a-rather-long-name-of-a-shop-3.org",
         "http://localhost:3000",
-        "https://a-rather-long-name-of-a-shop-4.example",
-        "https://a-rather-long-name-of-a-shop-5.example",
-        "https://a-rather-long-name-of-a-shop-6.example",
-        "https://a-rather-long-name-of-a-shop-7.example",
-        "https://a-rather-long-name-of-a-shop-8.example"
+        "https://a-rather-long-name-of-a-shop-4.org",
+        "https://a-rather-long-name-of-a-shop-5.org",
+        "https://a-rather-long-name-of-a-shop-6.org",
+        "https://a-rather-long-name-of-a-shop-7.org",
+        "https://a-rather-long-name-of-a-shop-8.org"
       ],
       "tier": 3
     },
     "target": {
       "kind": "site",
-      "label": "a-rather-long-name-of-a-shop-0.example, a-rather-long-name-of-a-shop-1.example, a-rather-long-name-of-a-shop-2.example, a-rather-long-name-of-a-shop-3.example, http://localhost:3000, a-rather-long-name-of-a-shop-4.example, a-rather-long-name-of-a-shop-5.example, a-rather-long-name-of-a-shop-6.example, a-rather-long-name-of-a-shop-7.example and a-rather-long-name-of-a-shop-8.example"
+      "label": "a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, http://localhost:3000, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org"
     },
     "title": "Allow browser access",
     "urgency": "high"
@@ -4066,13 +4066,13 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: shop-0.example, shop-1.example, shop-2.example, shop-3.example, shop-4.example, shop-5.example, shop-6.example, shop-7.example, shop-8.example, shop-9.example, shop-10.example, shop-11.example, shop-12.example, shop-13.example, shop-14.example, shop-15.example, shop-16.example, shop-17.example, shop-18.example, shop-19.example and shop-20.example",
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org",
         "effect": "grant",
         "id": "allow_30m",
         "label": "Allow for up to 30 minutes on the sites listed below"
       },
       {
-        "detail": "Edit: Browse, type and change form fields.\nSites: shop-0.example, shop-1.example, shop-2.example, shop-3.example, shop-4.example, shop-5.example, shop-6.example, shop-7.example, shop-8.example, shop-9.example, shop-10.example, shop-11.example, shop-12.example, shop-13.example, shop-14.example, shop-15.example, shop-16.example, shop-17.example, shop-18.example, shop-19.example and shop-20.example",
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).\nSites with their subdomains: some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org",
         "effect": "grant",
         "id": "allow_origin_always",
         "label": "Always allow on the sites listed below"
@@ -4086,33 +4086,33 @@
     "prompt": "Fonso's own browser: allow Edit access?",
     "scope": {
       "origins": [
-        "https://shop-0.example",
-        "https://shop-1.example",
-        "https://shop-2.example",
-        "https://shop-3.example",
-        "https://shop-4.example",
-        "https://shop-5.example",
-        "https://shop-6.example",
-        "https://shop-7.example",
-        "https://shop-8.example",
-        "https://shop-9.example",
-        "https://shop-10.example",
-        "https://shop-11.example",
-        "https://shop-12.example",
-        "https://shop-13.example",
-        "https://shop-14.example",
-        "https://shop-15.example",
-        "https://shop-16.example",
-        "https://shop-17.example",
-        "https://shop-18.example",
-        "https://shop-19.example",
-        "https://shop-20.example"
+        "https://some-shop-0.org",
+        "https://some-shop-1.org",
+        "https://some-shop-2.org",
+        "https://some-shop-3.org",
+        "https://some-shop-4.org",
+        "https://some-shop-5.org",
+        "https://some-shop-6.org",
+        "https://some-shop-7.org",
+        "https://some-shop-8.org",
+        "https://some-shop-9.org",
+        "https://some-shop-10.org",
+        "https://some-shop-11.org",
+        "https://some-shop-12.org",
+        "https://some-shop-13.org",
+        "https://some-shop-14.org",
+        "https://some-shop-15.org",
+        "https://some-shop-16.org",
+        "https://some-shop-17.org",
+        "https://some-shop-18.org",
+        "https://some-shop-19.org",
+        "https://some-shop-20.org"
       ],
       "tier": 3
     },
     "target": {
       "kind": "site",
-      "label": "shop-0.example, shop-1.example, shop-2.example, shop-3.example, shop-4.example, shop-5.example, shop-6.example, shop-7.example, shop-8.example, shop-9.example, shop-10.example, shop-11.example, shop-12.example, shop-13.example, shop-14.example, shop-15.example, shop-16.example, shop-17.example, shop-18.example, shop-19.example and shop-20.example"
+      "label": "some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org"
     },
     "title": "Allow browser access",
     "urgency": "high"
@@ -4145,7 +4145,7 @@
         "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains and example.org and its subdomains"
+        "label": "Always allow on example.com and example.org and their subdomains"
       },
       {
         "effect": "decline",

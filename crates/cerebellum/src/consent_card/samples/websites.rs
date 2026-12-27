@@ -35,7 +35,7 @@ pub(super) fn cards() -> Vec<Sample> {
     let one = &["https://example.com"][..];
     let computers = &Reach::AllComputers(vec!["studio".into(), "laptop".into()]);
     let long: Vec<_> = (0..9)
-        .map(|index| format!("https://a-rather-long-name-of-a-shop-{index}.example"))
+        .map(|index| format!("https://a-rather-long-name-of-a-shop-{index}.org"))
         .collect();
     let long: Vec<_> = long.iter().map(String::as_str).collect();
     let mut long_mixed = long.clone();
@@ -45,7 +45,7 @@ pub(super) fn cards() -> Vec<Sample> {
         .collect();
     let long_exact: Vec<_> = long_exact.iter().map(String::as_str).collect();
     let many: Vec<_> = (0..21)
-        .map(|index| format!("https://shop-{index}.example"))
+        .map(|index| format!("https://some-shop-{index}.org"))
         .collect();
     let many: Vec<_> = many.iter().map(String::as_str).collect();
     let mixed = &[

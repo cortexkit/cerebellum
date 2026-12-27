@@ -115,6 +115,10 @@ fn the_facts_cover_every_text_of_each_card() {
             continue;
         };
         let words = sample.body.get("words");
+        if sample.name == samples::TOO_MANY_SITES {
+            assert_eq!(words, None);
+            continue;
+        }
         let words = words.unwrap_or_else(|| panic!("{}: only in English", sample.name));
         assert_words_cover(sample.name, &sample.body["params"], words);
 
@@ -280,6 +284,42 @@ fn a_hostile_name_is_the_same_in_every_text_of_its_card() {
     }
 }
 
+/// The names of the sites with their subdomains come first in the texts. The scope of the
+/// card keeps the order of the request.
+#[test]
+fn a_mixed_list_of_sites_changes_its_order_only_in_the_texts() {
+    let samples = samples::all();
+    let sample = samples
+        .iter()
+        .find(|sample| sample.name == "websites-mixed");
+    let params = &sample.unwrap().body["params"];
+    let origins = [
+        "http://localhost:3000",
+        "https://example.com",
+        "https://example.org",
+        "https://10.0.0.5",
+    ];
+    assert_eq!(params["scope"]["origins"], json!(origins));
+    assert_eq!(
+        params["target"]["label"],
+        "http://localhost:3000, example.com, example.org and 10.0.0.5"
+    );
+    let always = &params["options"][1];
+    assert_eq!(
+        always["label"],
+        "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5"
+    );
+    let words = &sample.unwrap().body["words"]["options"]["allow_origin_always"];
+    assert_eq!(
+        words["local_label"]["values"],
+        json!({
+            "domains": {"names": ["example.com", "example.org"], "total": 2},
+            "sites": {"names": ["http://localhost:3000", "10.0.0.5"], "total": 2},
+            "where": "this_computer"
+        })
+    );
+}
+
 #[test]
 fn numbers_and_moments_stand_in_the_values() {
     let sent = |phrase: Phrase| Said::from(phrase).sent().unwrap()["values"].clone();
@@ -404,10 +444,6 @@ fn texts_without_a_phrase_are_counted() {
     let expected = [
         ("ability_use/host_command/mail/send/card.rs", 11),
         ("cingulate_client/card.rs", 6),
-        ("management.rs", 8),
-        ("management/website_offer.rs", 14),
-        ("user_browser.rs", 9),
-        ("user_browser/website_offer.rs", 3),
     ];
     assert_eq!(
         left,

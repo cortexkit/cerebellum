@@ -388,7 +388,8 @@ async fn multi_site_options_show_exact_sites_and_each_distinct_always_scope() {
     let fixture = Fixture::new(false);
     let sibling = "https://checkout.example.org";
     let insecure = "http://private.example.org:8080";
-    let origins = [FIRST, sibling, SECOND, insecure];
+    // The exact site stands between the ones that include their subdomains.
+    let origins = [FIRST, insecure, sibling, SECOND];
     fixture.raised("sites");
     assert_eq!(
         fixture.request_sites(&origins, 2, &[]).await["ask_id"],
@@ -404,13 +405,13 @@ async fn multi_site_options_show_exact_sites_and_each_distinct_always_scope() {
         &[],
         &[
             (FIRST, Some("example.org")),
+            (insecure, None),
             (sibling, Some("example.org")),
             (SECOND, Some("example.net")),
-            (insecure, None),
         ],
     );
-    assert_eq!(card["options"][0]["label"], "Allow on app.example.org, checkout.example.org, shop.example.net and http://private.example.org:8080 for up to 30 minutes");
-    assert_eq!(card["options"][1]["label"], "Always allow on example.org and its subdomains, example.net and its subdomains and http://private.example.org:8080");
+    assert_eq!(card["options"][0]["label"], "Allow on app.example.org, http://private.example.org:8080, checkout.example.org and shop.example.net for up to 30 minutes");
+    assert_eq!(card["options"][1]["label"], "Always allow on example.org and example.net and their subdomains, and on http://private.example.org:8080");
     assert_eq!(card["prompt"], "Fonso's own browser: allow Browse access?");
     assert_eq!(
         card["options"][0]["detail"],
@@ -424,15 +425,24 @@ async fn multi_site_options_show_exact_sites_and_each_distinct_always_scope() {
     );
     assert!(card["facts"].as_array().unwrap().contains(&json!({"label":"Warning",
         "value":"A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."})));
+    // Only the texts name the subdomains first. What is filed and what is saved keep the
+    // order of the request.
+    assert_eq!(card["scope"]["origins"], json!(origins));
+    let subjects = [
+        GrantSubject::Domain("example.org".into()),
+        GrantSubject::Origin(insecure.into()),
+        GrantSubject::Domain("example.net".into()),
+    ];
+    let raised = fixture.planes.consent.raised("sites").unwrap();
+    // A device signs the sites in the order of their addresses, whatever the texts say.
+    let signed = crate::management::lasting_choice_on(&raised, ALWAYS);
+    let [org, private, net] = subjects.clone();
+    assert_eq!(signed.unwrap().sites, [private, org, net]);
     fixture.settle_choice("sites", ALWAYS).await;
     let rows = fixture.writer_rows();
-    assert_eq!(rows.len(), 3);
-    for subject in [
-        GrantSubject::Domain("example.org".into()),
-        GrantSubject::Domain("example.net".into()),
-        GrantSubject::Origin(insecure.into()),
-    ] {
-        let row = rows.iter().find(|row| row.subject == subject).unwrap();
+    let saved: Vec<_> = rows.iter().map(|row| row.subject.clone()).collect();
+    assert_eq!(saved, subjects);
+    for row in rows {
         assert_eq!(row.max_level, 2);
         assert!(row.hazards.is_empty());
         assert!(row.expires_at_ms.is_none());
@@ -466,18 +476,22 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
     );
     let common = sites[..sites.len() - 1].join(", ");
     let terms = "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.";
-    for (index, label, note, last) in [
+    for (index, label, note, sites) in [
         (
             0,
             "Allow for up to 30 minutes on the sites listed below",
             " Ends early if Browser and Computer Use restarts.",
-            "app.example.org",
+            format!("Sites: {common} and app.example.org"),
         ),
         (
             1,
             "Always allow on the sites listed below",
             " Entries that include subdomains: only over HTTPS on the standard port (443).",
-            "example.org and its subdomains",
+            format!(
+                "Sites with their subdomains: example.org\nSites: {} and {}",
+                sites[..sites.len() - 2].join(", "),
+                sites[sites.len() - 2]
+            ),
         ),
     ] {
         let option = &card["options"][index];
@@ -486,10 +500,7 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
             "overlong choice {index}"
         );
         assert_eq!(option["label"], label);
-        assert_eq!(
-            option["detail"],
-            format!("{terms}{note}\nSites: {common} and {last}")
-        );
+        assert_eq!(option["detail"], format!("{terms}{note}\n{sites}"));
     }
     fixture.settle_choice("long", ALWAYS).await;
     let rows = fixture.writer_rows();
@@ -506,7 +517,7 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
 
 #[test]
 fn website_choice_uses_the_whole_label_budget_before_moving_scope_to_detail() {
-    use crate::management::website_offer::{website_option, Counts, Subdomains};
+    use crate::management::website_offer::{website_option, Counts, Scopes, Subdomains};
     use crate::management::BrowserGrantChoice;
     use crate::website_access::WebsiteAccessOffer;
     for (choice, prefix, suffix, note) in [
@@ -521,7 +532,7 @@ fn website_choice_uses_the_whole_label_budget_before_moving_scope_to_detail() {
         let render = |scopes: &str| {
             json!(website_option(
                 choice,
-                scopes,
+                Scopes::exact(&[scopes.to_owned()]),
                 Subdomains::None,
                 WebsiteAccessOffer::Browse,
                 Counts::Unsaid,

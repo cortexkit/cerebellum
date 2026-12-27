@@ -57,12 +57,15 @@ impl Said {
     }
 
     /// Several texts, each on a line of its own.
-    #[cfg(any(windows, test))]
     pub(crate) fn lines(parts: impl IntoIterator<Item = Self>) -> Self {
         Self::joined(Join::LINES, "\n", parts)
     }
 
     fn joined(join: &str, between: &str, parts: impl IntoIterator<Item = Self>) -> Self {
+        let mut parts: Vec<_> = parts.into_iter().collect();
+        if parts.len() == 1 {
+            return parts.remove(0);
+        }
         let mut english = Vec::new();
         let mut words = Some(Vec::new());
         for part in parts {
@@ -83,7 +86,6 @@ impl Said {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn english(&self) -> &str {
         &self.english
     }
@@ -202,6 +204,39 @@ impl PhraseValue for Name {
     }
     fn sent(&self) -> Option<SentValue> {
         Some(SentValue::name(&self.0))
+    }
+}
+
+/// Several names or addresses, such as the sites on a card. A list can only name 20.
+/// With more, the card has no facts, because an app would say "and 3 more" where the
+/// person has to see what they allow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Names(Vec<String>);
+
+impl Names {
+    /// `None` for no names at all.
+    pub(crate) fn any(names: Vec<String>) -> Option<Self> {
+        (!names.is_empty()).then_some(Self(names))
+    }
+}
+
+/// "a", "a and b" or "a, b and c".
+impl fmt::Display for Names {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0[..] {
+            [] => Ok(()),
+            [only] => f.write_str(only),
+            [head @ .., last] => write!(f, "{} and {last}", head.join(", ")),
+        }
+    }
+}
+
+impl PhraseValue for Names {
+    fn spec(name: &'static str) -> ValueSpec {
+        ValueSpec::new(name, ValueType::Names)
+    }
+    fn sent(&self) -> Option<SentValue> {
+        Some(SentValue::names(self.0.clone(), self.0.len() as u64))
     }
 }
 
@@ -333,6 +368,123 @@ choice! {
     }
 }
 
+choice! {
+    /// In which browser a Fonso wants to use a website.
+    WhichBrowser {
+        Own = "own",
+        Yours = "yours",
+    }
+}
+
+choice! {
+    /// What a Fonso may do on a website.
+    SiteAccess {
+        Browse = "browse",
+        Edit = "edit",
+        Full = "full",
+    }
+}
+
+impl SiteAccess {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Browse => "Browse",
+            Self::Edit => "Edit",
+            Self::Full => "Full site access",
+        }
+    }
+
+    fn covers(self) -> &'static str {
+        match self {
+            Self::Browse => "Read pages and click ordinary links and buttons.",
+            Self::Edit => "Browse, type and change form fields.",
+            Self::Full => "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.",
+        }
+    }
+}
+
+choice! {
+    /// Whether a card gives a Fonso its first access to a site or more than it has.
+    AccessStep {
+        New = "new",
+        Increase = "increase",
+        Switch = "switch",
+    }
+}
+
+choice! {
+    /// What the answers for all public sites allow there, if the card has any.
+    PublicAccess {
+        None = "none",
+        Browse = "browse",
+        Edit = "edit",
+    }
+}
+
+choice! {
+    /// Where a lasting answer counts.
+    Where {
+        Unsaid = "unsaid",
+        ThisComputer = "this_computer",
+    }
+}
+
+impl Where {
+    /// What the English of a button ends with.
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Self::Unsaid => "",
+            Self::ThisComputer => " on this computer",
+        }
+    }
+}
+
+fn website_question(
+    browser: &WhichBrowser,
+    access: &SiteAccess,
+    step: &AccessStep,
+    public: &PublicAccess,
+) -> String {
+    let browser = match browser {
+        WhichBrowser::Own => "Fonso's own browser",
+        WhichBrowser::Yours => "Your Chrome",
+    };
+    let name = access.name();
+    let mut question = match (step, access) {
+        (AccessStep::New, SiteAccess::Full) => format!("{browser}: allow {name}"),
+        (AccessStep::New, _) => format!("{browser}: allow {name} access"),
+        (AccessStep::Increase, _) => format!("{browser}: increase access to {name}"),
+        (AccessStep::Switch, _) => format!("{browser}: switch to {name}"),
+    };
+    let public = match public {
+        PublicAccess::None => None,
+        PublicAccess::Browse => Some(SiteAccess::Browse),
+        PublicAccess::Edit => Some(SiteAccess::Edit),
+    };
+    if public.is_some() {
+        question.push_str(" on the listed sites");
+    }
+    if *access == SiteAccess::Full {
+        question.push_str(", including sign-in and payment forms");
+    }
+    if let Some(public) = public {
+        question.push_str(&format!(", or {} on eligible public sites", public.name()));
+    }
+    question + "?"
+}
+
+/// "a.com and b.org and their subdomains, and on c.net". The sites with their subdomains
+/// always come first, because an app has the two lists and not the order between them.
+fn lasting_sites(domains: Option<&Names>, sites: Option<&Names>) -> String {
+    let domains = domains.map(|domains| match domains.0.len() {
+        1 => format!("{domains} and its subdomains"),
+        _ => format!("{domains} and their subdomains"),
+    });
+    let sites = sites.map(Names::to_string);
+    let named: Vec<_> = domains.into_iter().chain(sites).collect();
+    named.join(", and on ")
+}
+
 /// Each entry is `Name { value: Type } = "code", WHERE, "about": English`.
 ///
 /// The compiler refuses an entry whose English doesn't use one of its values, because
@@ -360,7 +512,7 @@ macro_rules! phrases {
                 match self {
                     $(Self::$name $({ $($value),+ })? => with_values(
                         $code,
-                        [$($((stringify!($value), $value.sent()),)+)?],
+                        [$($((wire_name(stringify!($value)), $value.sent()),)+)?],
                     ),)+
                 }
             }
@@ -370,7 +522,7 @@ macro_rules! phrases {
         pub(crate) fn definitions() -> Vec<PhraseDefinition> {
             vec![$(
                 PhraseDefinition::new($code, As::$place, $about)
-                    $(.with_values([$(<$kind as PhraseValue>::spec(stringify!($value)),)+]))?,
+                    $(.with_values([$(<$kind as PhraseValue>::spec(wire_name(stringify!($value))),)+]))?,
             )+]
         }
 
@@ -378,6 +530,11 @@ macro_rules! phrases {
         #[cfg(test)]
         const NAMES: &[&str] = &[$(stringify!($name),)+];
     };
+}
+
+/// A value named like a word of Rust, such as `where`, is written `r#where` there.
+fn wire_name(name: &'static str) -> &'static str {
+    name.trim_start_matches("r#")
 }
 
 fn with_values<const N: usize>(code: &str, values: [(&str, Option<SentValue>); N]) -> SentPhrase {
@@ -396,6 +553,12 @@ phrases! {
     ABrowserOnThisComputer = "a_browser_on_this_computer", SENTENCE,
         "Where a login is copied from: one of the browsers of the person, never another computer.":
         "A browser on this computer.",
+    AccessOnListedSites { access: SiteAccess } = "access_on_listed_sites", LABEL,
+        "In front of what this kind of access allows on the sites that the card names.":
+        format!("{} on the listed sites", access.name()),
+    AccessOnPublicSites { access: SiteAccess } = "access_on_public_sites", LABEL,
+        "In front of what this kind of access allows on every public site, if the person picks that answer.":
+        format!("{} on eligible public sites", access.name()),
     Accessibility = "accessibility", LABEL,
         "Linux only: in front of the sentence that a yes also switches on the accessibility support of the desktop.":
         "Accessibility",
@@ -405,9 +568,15 @@ phrases! {
     Allow = "allow", BUTTON,
         "The answer that allows what the card asks, on a card with one such answer.":
         "Allow",
+    AllowAccessInYourChrome = "allow_access_in_your_chrome", TITLE,
+        "The title of the card that asks what a Fonso may do on a website in the person's own Chrome.":
+        "Allow access in your Chrome",
     AllowAppControl = "allow_app_control", TITLE,
         "The title of the card that asks whether a Fonso may use an app.":
         "Allow app control",
+    AllowBrowserAccess = "allow_browser_access", TITLE,
+        "The title of the card that asks what a Fonso may do on a website with its own browser.":
+        "Allow browser access",
     AllowInAppForAWhile { app: Name, time: Duration } = "allow_in_app_for_a_while", BUTTON,
         "The answer that lets a Fonso use the mouse in this app for the given time.":
         format!("Allow in {app} for {}", minutes(time)),
@@ -417,6 +586,15 @@ phrases! {
     AllowMouseInApp { app: Name, time: Duration } = "allow_mouse_in_app", TITLE,
         "The title of the card that asks whether a Fonso may use the mouse in one app for the given time.":
         format!("Allow mouse control in {app} for {}", minutes(time)),
+    AllowOnListedSitesForAWhile { time: Duration } = "allow_on_listed_sites_for_a_while", BUTTON,
+        "The answer that allows the access for at most the given time, if the names of the sites are too long for a button. They stand below it.":
+        format!("Allow for up to {} on the sites listed below", minutes(time)),
+    AllowOnPublicSitesForAWhile { time: Duration } = "allow_on_public_sites_for_a_while", BUTTON,
+        "The answer that allows the access on every public site for at most the given time.":
+        format!("Allow on eligible public sites for up to {}", minutes(time)),
+    AllowOnSitesForAWhile { sites: Names, time: Duration } = "allow_on_sites_for_a_while", BUTTON,
+        "The answer that allows the access on these sites for at most the given time.":
+        format!("Allow on {sites} for up to {}", minutes(time)),
     AllowThisCallOnce = "allow_this_call_once", BUTTON,
         "The answer that lets a Fonso use the app for this one step only.":
         "Allow this call once",
@@ -432,6 +610,15 @@ phrases! {
     AlwaysAllowComputer = "always_allow_computer", BUTTON,
         "The answer that lets a Fonso use every app but terminals, the mouse and the keyboard until the person takes it back.":
         "Always allow the whole computer",
+    AlwaysAllowOnListedSites { r#where: Where } = "always_allow_on_listed_sites", BUTTON,
+        "The answer that allows the access until the person takes it back, if the names of the sites are too long for a button. They stand below it.":
+        format!("Always allow on the sites listed below{}", r#where.suffix()),
+    AlwaysAllowOnPublicSites { r#where: Where } = "always_allow_on_public_sites", BUTTON,
+        "The answer that allows the access on every public site until the person takes it back.":
+        format!("Always allow on eligible public sites{}", r#where.suffix()),
+    AlwaysAllowOnSites { sites: Option<Names>, domains: Option<Names>, r#where: Where } = "always_allow_on_sites", BUTTON,
+        "The answer that allows the access until the person takes it back. \"domains\" are sites that include their subdomains, \"sites\" only count exactly. At least one of the two is there. \"where\" is \"this_computer\" if it counts on this one only although the person has others.":
+        format!("Always allow on {}{}", lasting_sites(domains.as_ref(), sites.as_ref()), r#where.suffix()),
     App = "app", LABEL,
         "In front of what identifies an app on this computer, such as com.example.Editor or a path.":
         "App",
@@ -447,6 +634,9 @@ phrases! {
     AskForMouseInApp { app: Name, time: Duration } = "ask_for_mouse_in_app", SENTENCE,
         "The question on the card that asks whether a Fonso may use the mouse in one app for the given time.":
         format!("Allow use of your mouse in {app} for {}?", minutes(time)),
+    AskForWebsiteAccess { browser: WhichBrowser, access: SiteAccess, step: AccessStep, public: PublicAccess } = "ask_for_website_access", SENTENCE,
+        "The question on the card of a website. \"browser\" is the one of the Fonso or the person's own Chrome. \"step\" is \"increase\" or \"switch\" if the Fonso can already read the site. \"public\" is what an answer for all public sites allows there, and with \"none\" the card has no such answer. \"full\" includes signing in and paying.":
+        website_question(browser, access, step, public),
     AskToClearTheRecord = "ask_to_clear_the_record", SENTENCE,
         "The question whether to forget that the last Fonso browser may still be running, so that a new one can open.":
         "Clear the stuck record so the Fonso browser can open again?",
@@ -531,9 +721,15 @@ phrases! {
     DifferentAppsRunInIt = "different_apps_run_in_it", SENTENCE,
         "Below the answer for a program such as Python or Java, because a yes for it covers each app that runs in it.":
         "Different apps can run in this program",
+    DomainsAre { domains: Names } = "domains_are", SENTENCE,
+        "Below an answer whose button has no room for them: the sites that include their subdomains.":
+        format!("Sites with their subdomains: {domains}"),
     DontAllow = "dont_allow", BUTTON,
         "The answer that turns down what the card asks.":
         "Don't allow",
+    EndsEarlyAfterARestart = "ends_early_after_a_restart", SENTENCE,
+        "Below an answer for a while: it ends before its time if this part of CortexKit restarts.":
+        "Ends early if Browser and Computer Use restarts.",
     FixTheFonsoBrowser = "fix_the_fonso_browser", TITLE,
         "The title of the card for when the Fonso browser doesn't open, because it may still be running since before a restart.":
         "Fix the Fonso browser",
@@ -585,6 +781,9 @@ phrases! {
             "This covers the use of your mouse in {app} for the next {}. {app} may come to the front during that time.",
             minutes(time)
         ),
+    NamedAccessCovers { access: SiteAccess } = "named_access_covers", SENTENCE,
+        "Below an answer: the kind of access, and what a Fonso can do with it.":
+        format!("{}: {}", access.name(), access.covers()),
     NoCookieIsRead = "no_cookie_is_read", SENTENCE,
         "What the person can rely on when a login is copied. A login is kept in cookies.":
         "No cookie value is read by any Fonso or worker",
@@ -594,6 +793,9 @@ phrases! {
     OnlyFonsoProfiles = "only_fonso_profiles", SENTENCE,
         "The answer changes nothing about the person's own browsers.":
         "Only Fonso browser profiles are affected.",
+    OnlyOverHttps = "only_over_https", SENTENCE,
+        "Below a lasting answer for sites with their subdomains: which addresses count.":
+        "Only over HTTPS on the standard port (443).",
     OpenedAfterSignIn = "opened_after_sign_in", LABEL,
         "In front of the page that is opened as the person once they have signed in, to see whether the login works.":
         "Opened after sign-in",
@@ -609,6 +811,9 @@ phrases! {
     ProfilesAffected = "profiles_affected", LABEL,
         "In front of the number of Fonsos whose browser is in the moved folder.":
         "Profiles affected",
+    PublicSitesAskAgain = "public_sites_ask_again", SENTENCE,
+        "What the answer for all public sites leaves out. For that the person gets another card.":
+        "The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
     Publisher = "publisher", LABEL,
         "In front of the name of the company that signed an app.":
         "Publisher",
@@ -618,15 +823,30 @@ phrases! {
     SaveALogin = "save_a_login", TITLE,
         "The title of the card before the person signs in to a site so that the login can be saved.":
         "Save a login",
+    ShowsYourOwnNetwork = "shows_your_own_network", SENTENCE,
+        "A page on the internet also shows something from the person's own network, such as the page of a router.":
+        "This page also shows content from your own network. If you allow it, the Fonso sees that, too.",
     SignInPage = "sign_in_page", LABEL,
         "In front of the address where the person will type their password.":
         "Sign-in page",
     SignatureHasChanged = "signature_has_changed", SENTENCE,
         "The warning that an app is no longer signed as it was when the person approved it, so somebody could have replaced it.":
         "This application's code signature has changed since it was approved, so it may not be the application you approved",
+    Site = "site", LABEL,
+        "In front of the address of the website on the card about the person's own Chrome.":
+        "Site",
+    SiteCanSaveByItself = "site_can_save_by_itself", SENTENCE,
+        "The limit binds the Fonso and not the website: a site can save something as soon as somebody types.":
+        "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.",
+    SitesAre { sites: Names } = "sites_are", SENTENCE,
+        "Below an answer whose button has no room for them: the sites that only count exactly.":
+        format!("Sites: {sites}"),
     Storage = "storage", LABEL,
         "In front of the place where a saved login is kept.":
         "Storage",
+    SubdomainsOnlyOverHttps = "subdomains_only_over_https", SENTENCE,
+        "The same if the answer also names sites without their subdomains, for which it does not hold.":
+        "Entries that include subdomains: only over HTTPS on the standard port (443).",
     SwitchesAccessibilityOn = "switches_accessibility_on", SENTENCE,
         "Linux only: a yes also changes this setting of the desktop, because apps can't be read without it.":
         "This also switches on your desktop's accessibility support, so that Fonsos can see your apps.",
@@ -642,6 +862,9 @@ phrases! {
     TheFonsoBrowserProfiles = "the_fonso_browser_profiles", VALUE,
         "What the card is about, shown where another card has the name of an app.":
         "the Fonso browser profiles",
+    TheseSites { sites: Names } = "these_sites", VALUE,
+        "What the card is about if it asks for several sites. The names stand alone.":
+        sites.to_string(),
     TimeNotRecorded = "time_not_recorded", VALUE,
         "If it isn't known when the last Fonso browser was started.":
         "Time not recorded",
@@ -663,12 +886,24 @@ phrases! {
     UseThemHere = "use_them_here", BUTTON,
         "The answer that says that the moved folder of the Fonso browser is the right one.":
         "Use them here",
+    Warning = "warning", LABEL,
+        "In front of what the person should know before they allow a website.":
+        "Warning",
+    WhatAccessCovers { access: SiteAccess } = "what_access_covers", SENTENCE,
+        "What a Fonso can do on a website with this kind of access.":
+        access.covers(),
     Why = "why", LABEL,
         "In front of the reason why the Fonso browser doesn't open.":
         "Why",
     YourMouseAndKeyboard = "your_mouse_and_keyboard", VALUE,
         "What the card is about, shown where another card has the name of an app.":
         "your mouse and keyboard",
+    YourOwnChrome = "your_own_chrome", VALUE,
+        "Beside Browser: the person's own Chrome, where they are signed in to their sites.":
+        "Your own Chrome, signed in as you",
+    YourOwnNetwork = "your_own_network", LABEL,
+        "In front of the sentence that a page also shows something from the person's own network.":
+        "Your own network",
 }
 
 #[cfg(test)]

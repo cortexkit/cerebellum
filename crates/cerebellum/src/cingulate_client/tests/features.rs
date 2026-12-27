@@ -292,12 +292,11 @@ async fn check_filed_cards(reported: Option<CingulateFeatures>, full: bool) {
 #[tokio::test]
 async fn changed_website_grant_choices_are_not_sent_to_the_peer() {
     use crate::management::BrowserGrantChoice::{AllSitesThirtyMinutes, SiteThirtyMinutes};
-    let body = crate::user_browser::site_question_with_choices(
+    let body = crate::user_browser::website_offer::requested_site_question(
         "https://example.com",
         1,
         &Default::default(),
         &[SiteThirtyMinutes, AllSitesThirtyMinutes],
-        true,
     );
     let card = request_for(
         CardKind::UserBrowserSite,

@@ -3,16 +3,12 @@
   "expires_in_ms": 1800000,
   "facts": [
     {
-      "label": "Can",
-      "value": "It can open and read pages there and click ordinary buttons and links"
+      "label": "Browse on the listed sites",
+      "value": "Read pages and click ordinary links and buttons."
     },
     {
-      "label": "Can't",
-      "value": "It can't submit sign-in forms, payment forms or forms whose purpose it couldn't check"
-    },
-    {
-      "label": "Exact sites",
-      "value": "http://10.0.0.5"
+      "label": "Warning",
+      "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
     }
   ],
   "kind": "consent",
@@ -21,16 +17,16 @@
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Up to clicking ordinary links and buttons.",
+      "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on 10.0.0.5 for 30 minutes"
+      "label": "Allow on http://10.0.0.5 for up to 30 minutes"
     },
     {
-      "detail": "Up to clicking ordinary links and buttons.",
+      "detail": "Browse: Read pages and click ordinary links and buttons.",
       "effect": "grant",
       "id": "allow_origin_always",
-      "label": "Always allow on 10.0.0.5"
+      "label": "Always allow on http://10.0.0.5"
     },
     {
       "effect": "decline",
@@ -38,7 +34,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Allow use of 10.0.0.5 in the Fonso browser?",
+  "prompt": "Fonso's own browser: allow Browse access?",
   "scope": {
     "origins": [
       "http://10.0.0.5"
@@ -47,7 +43,7 @@
   },
   "target": {
     "kind": "site",
-    "label": "10.0.0.5"
+    "label": "http://10.0.0.5"
   },
   "title": "Allow browser access",
   "urgency": "high"

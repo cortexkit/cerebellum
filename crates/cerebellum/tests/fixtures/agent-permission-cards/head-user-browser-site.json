@@ -11,12 +11,8 @@
       "value": "https://example.net"
     },
     {
-      "label": "Can",
-      "value": "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards"
-    },
-    {
-      "label": "Includes",
-      "value": "submitting sign-in forms"
+      "label": "Full site access on the listed sites",
+      "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
     }
   ],
   "kind": "consent",
@@ -25,13 +21,13 @@
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Up to filling in and submitting forms, including sign-in forms.",
+      "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on example.net for 30 minutes"
+      "label": "Allow on example.net for up to 30 minutes"
     },
     {
-      "detail": "Up to filling in and submitting forms, including sign-in forms.",
+      "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
       "effect": "grant",
       "id": "allow_origin_always",
       "label": "Always allow on example.net and its subdomains"
@@ -42,17 +38,19 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Allow use of https://example.net in your Chrome?",
+  "prompt": "Your Chrome: allow Full site access, including sign-in and payment forms?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "browser": "user",
     "hazards": [
-      "credential_form_submit"
+      "credential_form_submit",
+      "financial_form_submit",
+      "unverified_form_contents"
     ],
     "origins": [
       "https://example.net"
     ],
-    "severity_tier": 3
+    "severity_tier": 4
   },
   "target": {
     "kind": "site",
