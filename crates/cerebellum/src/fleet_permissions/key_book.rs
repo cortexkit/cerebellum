@@ -35,7 +35,7 @@ impl Records {
     fn hear(&mut self, message: &[u8]) {
         self.no_book_since = None;
         let group = |records: &Self| records.book.fleet_id().map(str::to_owned);
-        // Another one each time the computer comes back to an account, also to the same group.
+        // The membership changes each time the computer comes back to an account, even to the same group.
         let membership = |records: &Self| {
             let env = records.book.env("", 0);
             env.membership.map(str::to_owned)
