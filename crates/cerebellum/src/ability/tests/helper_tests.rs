@@ -1413,7 +1413,7 @@ async fn helper_frames_use_big_endian_lengths_and_enforce_both_byte_caps() {
             .is_err(),
         "oversized request sent bytes"
     );
-    let (mut writer, mut reader) = tokio::io::duplex(REPLY_MAX + 4);
+    let (mut writer, mut reader) = tokio::io::duplex(REQUEST_MAX.max(REPLY_MAX) + 4);
     let maximum = "x".repeat(REQUEST_MAX - 2);
     write_frame(&mut writer, &maximum, REQUEST_MAX)
         .await

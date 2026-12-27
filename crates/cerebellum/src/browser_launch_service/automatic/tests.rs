@@ -276,6 +276,7 @@ fn accepted() -> AcceptedBindFacts {
     facts.agent_project_id_attested = true;
     facts.session_kind_attested = true;
     facts.acts_as_agent = true;
+    facts.identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
     facts
 }
 

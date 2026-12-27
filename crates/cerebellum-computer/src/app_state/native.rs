@@ -657,7 +657,10 @@ impl AppStateSource for MacAppStateSource {
             app,
             super::source::OpenAppRequest::RunningUrl(process, url),
             bounds,
-            &|| true,
+            &mut |open| {
+                open();
+                true
+            },
         )
     }
 
@@ -709,7 +712,15 @@ impl AppStateSource for MacAppStateSource {
         app: &super::source::InstalledApp,
         bounds: super::source::OpenAppBounds,
     ) -> Result<super::source::OpenedApp, super::source::OpenAppError> {
-        self.open_app_guarded(app, super::source::OpenAppRequest::Launch, bounds, &|| true)
+        self.open_app_guarded(
+            app,
+            super::source::OpenAppRequest::Launch,
+            bounds,
+            &mut |open| {
+                open();
+                true
+            },
+        )
     }
 
     fn bundle_url_schemes(
@@ -730,7 +741,10 @@ impl AppStateSource for MacAppStateSource {
             app,
             super::source::OpenAppRequest::Url(url),
             bounds,
-            &|| true,
+            &mut |open| {
+                open();
+                true
+            },
         )
     }
 
@@ -739,7 +753,7 @@ impl AppStateSource for MacAppStateSource {
         app: &super::source::InstalledApp,
         request: super::source::OpenAppRequest<'_>,
         bounds: super::source::OpenAppBounds,
-        admit: &dyn Fn() -> bool,
+        run: &mut super::source::OpenAppEffect<'_>,
     ) -> Result<super::source::OpenedApp, super::source::OpenAppError> {
         use super::source::{OpenAppError, OpenAppRequest};
         let (page_url, expected) = match request {
@@ -762,7 +776,7 @@ impl AppStateSource for MacAppStateSource {
             bounds.window_timeout,
             bounds.ready_timeout,
             expected,
-            admit,
+            run,
         )
         .map_err(|error| match error.as_str() {
             "process_timeout" => OpenAppError::TimedOut,

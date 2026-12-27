@@ -1401,7 +1401,9 @@ where
         })
         .await
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
-        self.operator_app_refused(context.grantee, &claimed).await;
+        if !matches!(capability.0, Served::OpenApp) {
+            self.operator_app_refused(context.grantee, &claimed).await;
+        }
         Some(reply)
     }
 

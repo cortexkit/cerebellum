@@ -600,7 +600,7 @@ async fn verification_failure_sends_one_error_and_discards_even_malformed_input(
 #[tokio::test]
 async fn oversized_empty_or_undecodable_request_frames_end_silently() {
     for bad in [
-        (256_u32 * 1024 + 1).to_be_bytes().to_vec(),
+        (host::REQUEST_MAX as u32 + 1).to_be_bytes().to_vec(),
         vec![0, 0, 0, 0],
         vec![0, 0, 0, 1, b'{'],
     ] {
@@ -620,8 +620,8 @@ async fn oversized_empty_or_undecodable_request_frames_end_silently() {
 async fn frames_interoperate_at_the_host_limits_and_an_oversized_reply_has_no_header() {
     let zero = Duration::ZERO;
     let overhead = serde_json::to_vec(&call(json!(""))).unwrap().len();
-    let request = frame(&call(json!("x".repeat(256 * 1024 - overhead)))).await;
-    assert_eq!(request.len(), 4 + 256 * 1024);
+    let request = frame(&call(json!("x".repeat(host::REQUEST_MAX - overhead)))).await;
+    assert_eq!(request.len(), 4 + host::REQUEST_MAX);
     let overhead = serde_json::to_vec(&Reply::Result { value: json!("") })
         .unwrap()
         .len();

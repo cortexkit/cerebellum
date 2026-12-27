@@ -552,8 +552,46 @@ async fn launch_checks_the_selected_path_and_signer_again_after_app_consent() {
 }
 
 #[tokio::test]
-async fn open_app_cancelled_during_the_audit_ack_does_not_launch() {
-    use crate::computer_capability::{open_app::OPEN_APP_AUDIT_ACK, quarantine::CallWork};
+async fn open_app_rechecks_a_withdrawn_grant_before_the_effect() {
+    use crate::computer_capability::open_app::BEFORE_OPEN_APP_EFFECT;
+
+    let (plane, desk) = rig();
+    let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
+    let carrier = desk::ScriptedCarrier::answering(&["allow_30m"]);
+    let clock = FakeClock::new();
+    let mut context = context(&management, desk::relayed(&carrier), &clock);
+    context.identity.witness = crate::fixture_dispatch_witness();
+    let witness = context.identity.witness.clone();
+    let store = management.agent_grants().clone();
+    let args = json!({"target":BUNDLE});
+    let reply = BEFORE_OPEN_APP_EFFECT
+        .scope(
+            Arc::new(move || {
+                let revoked = store.revoke_matching(store.now_ms(), |_| true).unwrap();
+                assert!(
+                    !revoked.is_empty(),
+                    "the approved app grant must exist at the boundary"
+                );
+            }),
+            // Keep the worker's cancellation handle live to test the captured
+            // permission check rather than the asynchronous cancellation watcher.
+            crate::grant_enforcement::scope(
+                CancelHandle::pending(),
+                plane.serve_open_app(&args, context),
+            ),
+        )
+        .await;
+    assert_eq!(reply["outcome"], "dispatch_stopped", "{reply}");
+    assert!(desk.state().opened_paths.is_empty(), "{reply}");
+    assert!(
+        !witness.committed(),
+        "a refused effect must not mark the witness"
+    );
+}
+
+#[tokio::test]
+async fn open_app_cancelled_at_the_effect_boundary_does_not_launch() {
+    use crate::computer_capability::{open_app::BEFORE_OPEN_APP_EFFECT, quarantine::CallWork};
     for with_expected_app in [false, true] {
         let (plane, desk) = rig();
         let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
@@ -586,10 +624,10 @@ async fn open_app_cancelled_during_the_audit_ack_does_not_launch() {
             None,
             None,
         );
-        let (entered, audit_entered) = tokio::sync::oneshot::channel();
+        let (entered, at_boundary) = tokio::sync::oneshot::channel();
         let (release, stalled) = std::sync::mpsc::channel();
         let barrier = std::sync::Mutex::new(Some((entered, stalled)));
-        let serving = OPEN_APP_AUDIT_ACK.scope(
+        let serving = BEFORE_OPEN_APP_EFFECT.scope(
             Arc::new(move || {
                 let (entered, stalled) = barrier.lock().unwrap().take().unwrap();
                 entered.send(()).unwrap();
@@ -601,8 +639,8 @@ async fn open_app_cancelled_during_the_audit_ack_does_not_launch() {
         );
         tokio::pin!(serving);
         tokio::select! {
-            reply = &mut serving => panic!("launch finished before its audit acknowledgment: {reply}"),
-            entered = tokio::time::timeout(crate::test_support::HANG_GUARD, audit_entered) => entered.unwrap().unwrap(),
+            reply = &mut serving => panic!("launch finished before reaching its effect boundary: {reply}"),
+            entered = tokio::time::timeout(crate::test_support::HANG_GUARD, at_boundary) => entered.unwrap().unwrap(),
         }
         assert!(terminal.stop(crate::TerminalCause::Cancelled));
         cancel.cancel();
@@ -612,133 +650,9 @@ async fn open_app_cancelled_during_the_audit_ack_does_not_launch() {
             desk.state().opened_paths.is_empty(),
             "expected app={with_expected_app}: {reply}"
         );
-        assert_eq!(
-            plane
-                .audit
-                .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
-                .receive()
-                .await
-                .unwrap(),
-            0
-        );
+        assert_eq!(reply["outcome"], "cancelled", "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
     }
-}
-
-#[tokio::test]
-async fn open_app_audit_handoff_releases_the_reservation_when_the_waiter_is_dropped() {
-    use crate::computer_capability::open_app::{reserve_open_app_audit, OPEN_APP_AUDIT_ACK};
-    use crate::computer_capability::quarantine::CallWork;
-    let (plane, _) = rig();
-    let (entered, audit_entered) = tokio::sync::oneshot::channel();
-    let (release, stalled) = std::sync::mpsc::channel();
-    let barrier = std::sync::Mutex::new(Some((entered, stalled)));
-    let mut reserving = Box::pin(OPEN_APP_AUDIT_ACK.scope(
-        Arc::new(move || {
-            let (entered, stalled) = barrier.lock().unwrap().take().unwrap();
-            entered.send(()).unwrap();
-            stalled
-                .recv_timeout(crate::test_support::HANG_GUARD)
-                .unwrap();
-        }),
-        reserve_open_app_audit(
-            &plane.audit,
-            CallWork::current(),
-            desk::identity(),
-            br#"{}"#,
-        ),
-    ));
-    tokio::select! {
-        _ = &mut reserving => panic!("reservation acknowledged before its audit finished"),
-        entered = tokio::time::timeout(crate::test_support::HANG_GUARD, audit_entered) => entered.unwrap().unwrap(),
-    }
-    drop(reserving);
-    release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if plane
-                .audit
-                .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
-                .receive()
-                .await
-                .unwrap()
-                == 0
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("dropped waiter orphaned the provisional launch reservation");
-}
-
-#[tokio::test]
-async fn open_app_worker_records_the_known_launch_outcome_after_its_waiter_leaves() {
-    use super::super::open_app::{arm_launch, reserve_open_app_audit, start_launch};
-    use super::super::quarantine::CallWork;
-    use cerebellum_computer::audit::ComputerJournalCodec;
-
-    let (plane, _) = rig();
-    let work = CallWork::current();
-    let cancel = crate::CancelHandle::pending();
-    let latch = arm_launch(&work, &cancel);
-    let reserved = reserve_open_app_audit(
-        &plane.audit,
-        work.clone(),
-        desk::identity(),
-        br#"{"outcome":"dispatch_stopped"}"#,
-    )
-    .await
-    .unwrap();
-    let (entered, at_boundary) = tokio::sync::oneshot::channel();
-    let (release, stalled) = std::sync::mpsc::channel::<()>();
-    let worker_work = work.clone();
-    let worker_cancel = cancel.clone();
-    let worker_latch = latch.clone();
-    let worker = reserved
-        .submit(latch, &work, &cancel, move |reservation| {
-            assert!(start_launch(
-                &worker_latch,
-                &worker_work,
-                &worker_cancel,
-                worker_work.dispatch_deadline()
-            ));
-            entered.send(()).unwrap();
-            stalled
-                .recv_timeout(crate::test_support::HANG_GUARD)
-                .unwrap();
-            worker_latch.complete();
-            reservation.known_outcome(&json!({"outcome":"launched_no_window"}));
-        })
-        .ok()
-        .expect("launch worker was submitted");
-    at_boundary.await.unwrap();
-    cancel.cancel();
-    drop(worker);
-    release.send(()).unwrap();
-    let bytes = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-        loop {
-            let bytes = plane
-                .audit
-                .request(|audit| {
-                    Ok((audit.journal().unfinalized_dispatch_count() == 0)
-                        .then(|| audit.journal().export_bytes()))
-                })
-                .receive()
-                .await
-                .unwrap();
-            if let Some(bytes) = bytes {
-                break bytes;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let row = ComputerJournalCodec::decode_entry(&bytes).unwrap();
-    let result = serde_json::from_value::<Vec<u8>>(row["completed_result"].clone()).unwrap();
-    let result: Value = serde_json::from_slice(&result).unwrap();
-    assert_eq!(result["outcome"], "launched_no_window");
 }
 
 #[test]

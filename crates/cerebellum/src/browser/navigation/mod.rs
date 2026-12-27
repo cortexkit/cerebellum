@@ -9570,7 +9570,8 @@ mod tests {
         let _context = DriveScope::enter(Some(Arc::clone(&terminal)), &watch);
         let mut driver = attached_driver([
             json!({"id": 1, "sessionId": "session-own", "result": {}}),
-            json!({"id": 2, "sessionId": "session-own", "result": {}}),
+            // The key press that is withheld in between has used up id 2.
+            json!({"id": 3, "sessionId": "session-own", "result": {}}),
         ]);
         let mut clock = FakeClock::new();
         let deadline = clock.now() + Duration::from_millis(10);

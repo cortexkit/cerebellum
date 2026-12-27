@@ -71,6 +71,9 @@ impl OwnedBrowserProcess for Browser {
                 .unwrap()
                 .forget();
         }
+        // As the real driver does before its command goes out.
+        let context = crate::browser_session::drive_context().unwrap();
+        let _may_act = context.admit().unwrap();
         self.0.navigations.fetch_add(1, Ordering::SeqCst);
         *self.0.url.lock().unwrap() = url.into();
         tracker.url_final = Some(url.into());

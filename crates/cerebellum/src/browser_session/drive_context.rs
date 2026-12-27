@@ -14,7 +14,7 @@ pub(crate) struct DriveContext {
 }
 
 impl DriveContext {
-    pub(super) fn admit(
+    pub(crate) fn admit(
         &self,
     ) -> Result<cerebellum_computer::dispatch::MayAct, cerebellum_computer::dispatch::MayNotAct>
     {

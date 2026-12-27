@@ -31,7 +31,7 @@ pub(crate) mod real_browser_tests;
 mod window_behind_tests;
 
 fn accepted() -> AcceptedBindFacts {
-    AcceptedBindFacts::from_bind(
+    let mut facts = AcceptedBindFacts::from_bind(
         &subc_protocol::BindIdentity::new("test", "test-session".to_string()),
         Some(Principal::Direct),
         None,
@@ -39,7 +39,9 @@ fn accepted() -> AcceptedBindFacts {
         &subc_protocol::RouteTarget::ManagementSurface {
             module_id: "cerebellum".to_string(),
         },
-    )
+    );
+    facts.identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
+    facts
 }
 
 fn ollama() -> CaptureRequest {

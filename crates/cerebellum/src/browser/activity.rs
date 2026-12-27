@@ -72,6 +72,11 @@ pub(crate) async fn record<T: ReplyOutcome>(
         witness: identity.witness.clone(),
     });
     let reply = ACTIVITY.scope(Arc::downgrade(&scope), future).await;
+    if reply.outcome() == Code::new("ok") {
+        // A call that only read passes no gate. Its reply is a result all the same, and a
+        // call that is repeated must not hear that it never ran.
+        scope.witness.mark_committed();
+    }
     if let Some(records) = scope
         .records
         .lock()

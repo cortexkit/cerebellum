@@ -727,7 +727,8 @@ async fn invoke_plan(
     _corr: u64,
 ) -> Value {
     let (writer, _rx) = tokio::sync::mpsc::channel(8);
-    let facts = planes.routes.get(1, 1).unwrap();
+    let mut facts = planes.routes.get(1, 1).unwrap();
+    facts.identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
     with_live(crate::complete_login_import(
         planes, &facts, &writer, 1, 1, plan, None,
     ))

@@ -21,7 +21,7 @@ fn safe<'a>(value: &'a str, max: usize, punctuation: &[u8], upper: bool) -> &'a 
         "other"
     }
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Code(String);
 impl Code {
     /// Codes are short machine labels, not messages or tool arguments.

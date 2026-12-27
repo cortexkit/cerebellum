@@ -85,9 +85,18 @@ impl InJobLaunch {
         begun
     }
 
+    #[cfg(test)]
     pub(crate) fn resume(
         &self,
         native: impl FnOnce() -> Result<(), WindowsResumeFailure>,
+    ) -> Option<Result<(), WindowsResumeFailure>> {
+        self.resume_with(|| Some(()), |()| native())
+    }
+
+    pub(crate) fn resume_with<Leave>(
+        &self,
+        authorize: impl FnOnce() -> Option<Leave>,
+        native: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
         // The full check can read the grant files, so it runs with no lock
         // held. `admit` catches a grant that changes after it, and keeps every
@@ -110,11 +119,14 @@ impl InJobLaunch {
             if let Some(hook) = &self.before_final_admission {
                 hook();
             }
+            // The call's gate can read the stores. Ask it before locking them
+            // for the generation proof and latch transition below.
+            let leave = authorize()?;
             let held = self.grants.admit(&proof).filter(|_| self.live());
             if held.is_none() {
                 self.latch.stop();
             }
-            held
+            held.map(|held| (held, leave))
         };
         let resumed = resume_admitted(self.terminal.as_ref(), &self.latch, admit, native);
         if resumed.is_none() {
