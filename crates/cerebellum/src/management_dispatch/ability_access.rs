@@ -730,7 +730,7 @@ async fn dispatch(
         "version": manifest["version"],
         "reach_digest": version.reach_digest,
         "acts": version.acts,
-        "sections": offer.choice_sections(),
+        "sections": offer.settings_sections(),
     });
     if let Some(row) = row.or(saved.filter(|_| !explicit.is_empty())) {
         let mut picks = surviving_ids(&offer, row, &version);

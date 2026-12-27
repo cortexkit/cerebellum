@@ -201,7 +201,11 @@ async fn mail_layers_card_counts_other_sections_and_cannot_cut_accounts() {
         .unwrap();
     assert_eq!(mail.options[0].layers.more, Some(25));
     assert_eq!(
-        mail.options[491].layers.name.as_deref(),
+        mail.options[491]
+            .layers
+            .name
+            .as_ref()
+            .map(|name| name.english()),
         Some("Tiny account")
     );
     assert_eq!(

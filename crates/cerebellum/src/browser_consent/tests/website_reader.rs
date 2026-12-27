@@ -786,12 +786,11 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
     let observed = desk
         .begin_website_raise(live.session(), &subject, &ids, &intent, store)
         .unwrap();
-    let body = crate::user_browser::site_question_with_choices(
+    let body = crate::user_browser::website_offer::requested_site_question(
         FIRST,
         3,
         &intent.hazards,
         &[SiteThirtyMinutes],
-        false,
     );
     let request =
         GrantCardRequest::user_browser_site(&body, Duration::from_secs(60), None, None).unwrap();

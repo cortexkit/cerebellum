@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
+#[cfg(all(test, mail_address_reviewed))]
+use cerebellum_ability::mail_reply::Sign;
 use serde_json::{json, Value};
 use tokio::{sync::oneshot, time::Instant};
 
@@ -11,9 +13,11 @@ use crate::{
         route::{CallError, CingulateRoute},
         wire::{self, CardState, Record, RefusalCode},
     },
-    consent_card::{Fact, Said, MAX_OPTION_LABEL_CHARS},
+    consent_card::{
+        words::{Members, Texts, Where},
+        Fact, Name, Phrase, Said, MAX_OPTION_LABEL_CHARS,
+    },
     fleet_permissions::MailChoice,
-    management::website_offer::HERE,
 };
 
 use super::{MailDraft, Refusal};
@@ -43,34 +47,28 @@ fn complete_preview(text: String) -> Result<String, Refusal> {
 /// What the card says besides the email itself. None of it may come from the
 /// Fonso or from an email: Approvals keeps it, unlike the preview.
 pub(in super::super) struct Card {
-    pub(in super::super) title: &'static str,
-    pub(in super::super) prompt: &'static str,
+    pub(in super::super) title: Phrase,
+    pub(in super::super) prompt: Phrase,
     pub(in super::super) operation: &'static str,
-    pub(in super::super) send: &'static str,
-    pub(in super::super) decline: &'static str,
+    pub(in super::super) send: Phrase,
+    pub(in super::super) decline: Phrase,
     /// The end of the call can come first.
     pub(in super::super) lifetime: Duration,
-    /// All of them go into one fact in front of the other facts, so that a small
-    /// screen shows it. Empty when there is nothing to say.
-    pub(in super::super) note: Vec<Note>,
+    /// What the person should know before they answer. All of it goes into one fact in
+    /// front of the other facts, so that a small screen shows it. Empty when there is
+    /// nothing to say.
+    pub(in super::super) note: Vec<Phrase>,
     /// Labels and values.
-    pub(in super::super) facts: Vec<(&'static str, &'static str)>,
-}
-
-/// Something the person should know before they answer.
-#[derive(Clone, Copy)]
-pub(in super::super) struct Note {
-    pub(in super::super) label: &'static str,
-    pub(in super::super) text: &'static str,
+    pub(in super::super) facts: Vec<(Phrase, Phrase)>,
 }
 
 impl Card {
     pub(in super::super) const SEND: Self = Self {
-        title: "Send email with Apple Mail",
-        prompt: "Send this email with Apple Mail?",
+        title: Phrase::SendEmailWithAppleMail,
+        prompt: Phrase::AskToSendThisEmail,
         operation: "mail.send",
-        send: "Send",
-        decline: "Don't send",
+        send: Phrase::Send,
+        decline: Phrase::DontSend,
         lifetime: Duration::from_secs(10 * 60),
         note: Vec::new(),
         facts: Vec::new(),
@@ -79,24 +77,19 @@ impl Card {
 
 /// The words of the answer that saves a rule for `recipient`, or `None` when
 /// the whole address doesn't fit. A shortened one could look like another.
-/// This is the only place that words it.
-pub(super) fn always_label(recipient: &str) -> Option<String> {
-    fitting(format!("Always allow emails to {recipient}"))
-}
-
-/// The same for an answer that counts on this computer only, although the person has
-/// others.
-pub(super) fn always_here_label(recipient: &str) -> Option<String> {
-    fitting(format!("{}{HERE}", always_label(recipient)?))
-}
-
-fn fitting(label: String) -> Option<String> {
-    (label.chars().count() <= MAX_OPTION_LABEL_CHARS).then_some(label)
+/// `counts` is [`Where::ThisComputer`] for an answer that counts on this computer only,
+/// although the person has others.
+pub(super) fn always_label(recipient: &str, counts: Where) -> Option<Said> {
+    let label = Said::from(Phrase::AlwaysAllowEmailsTo {
+        address: Name::new(recipient),
+        r#where: counts,
+    });
+    (label.english().chars().count() <= MAX_OPTION_LABEL_CHARS).then_some(label)
 }
 
 /// The answer that saves a permission, as the card offers it.
 pub(super) struct Always {
-    pub(super) label: String,
+    pub(super) label: Said,
     /// Set when the answer counts on all of the person's computers.
     pub(super) everywhere: Option<Everywhere>,
 }
@@ -105,7 +98,7 @@ pub(super) struct Everywhere {
     /// What the person's device signs.
     pub(super) grant: Value,
     /// The words for an app that can't sign. Its answer counts on this computer only.
-    pub(super) local_label: String,
+    pub(super) local_label: Said,
     pub(super) choice: MailChoice,
     /// Who takes in the signed answer if the call has ended before it came.
     pub(super) grants: Arc<AgentGrants>,
@@ -122,60 +115,105 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    /// The request as `params`, and beside it the facts of its texts as `words`, if they
+    /// can be sent.
     fn render(&self, card: &Card, expires_in_ms: u64) -> Value {
+        let said = |phrase: &Phrase| Said::from(phrase.clone());
+        let (title, prompt) = (said(&card.title), said(&card.prompt));
+        let (send, decline) = (said(&card.send), said(&card.decline));
+        let target = Said::as_written("Apple Mail");
+        let email = Said::from(Phrase::Email);
+        let mut facts: Vec<_> = card
+            .facts
+            .iter()
+            .map(|(label, value)| Fact::new(said(label), said(value)))
+            .collect();
+        if !card.note.is_empty() {
+            let note = Said::sentences(card.note.iter().map(said));
+            facts.insert(0, Fact::new(Phrase::Note, note));
+        }
+
         let mut options = vec![json!({
-            "id": APPROVE, "label": Said::no_phrase_yet(card.send), "effect": "grant", "once": true
+            "id": APPROVE, "label": send, "effect": "grant", "once": true
         })];
+        let mut texts: Vec<(&str, Members<'_>)> = vec![(APPROVE, vec![("label", &send)])];
         if let Some(always) = &self.always {
             // A signature with the device's first key is that check, so nobody is asked
             // twice.
             let mut option = json!({
-                "id": ALWAYS, "label": Said::no_phrase_yet(&always.label), "effect": "grant", "require_presence": true
+                "id": ALWAYS, "label": always.label, "effect": "grant", "require_presence": true
             });
+            let mut members: Members<'_> = vec![("label", &always.label)];
             if let Some(everywhere) = &always.everywhere {
-                option["local_label"] = json!(Said::no_phrase_yet(&everywhere.local_label));
+                option["local_label"] = json!(everywhere.local_label);
                 option["grant"] = everywhere.grant.clone();
+                members.push(("local_label", &everywhere.local_label));
             }
             options.push(option);
+            texts.push((ALWAYS, members));
         }
-        options.push(
-            json!({"id": "deny", "label": Said::no_phrase_yet(card.decline), "effect": "decline"}),
-        );
-        let mut request = json!({
+        options.push(json!({"id": "deny", "label": decline, "effect": "decline"}));
+        texts.push(("deny", vec![("label", &decline)]));
+
+        let mut params = json!({
             "kind": "consent",
-            "title": Said::no_phrase_yet(card.title),
-            "prompt": Said::no_phrase_yet(card.prompt),
-            "target": {"kind": "app", "label": Said::as_written("Apple Mail")},
+            "title": title,
+            "prompt": prompt,
+            "target": {"kind": "app", "label": target},
             "scope": {"operation": card.operation},
             "options": options,
             "default": "deny", "on_expiry": "deny", "urgency": "high",
             "material_damage": true, "late_execution": "notify_only",
             "requester_ref": self.review_id, "expires_in_ms": expires_in_ms,
-            "transient_preview": {"label": Said::no_phrase_yet("Email"), "complete": true, "text": self.text},
+            "transient_preview": {"label": email, "complete": true, "text": self.text},
         });
-        let mut facts: Vec<_> = card
-            .facts
-            .iter()
-            .map(|(label, value)| {
-                Fact::new(Said::no_phrase_yet(*label), Said::no_phrase_yet(*value))
-            })
-            .collect();
-        if let Some(first) = card.note.first() {
-            let value = card
-                .note
-                .iter()
-                .map(|note| note.text)
-                .collect::<Vec<_>>()
-                .join(" ");
-            facts.insert(
-                0,
-                Fact::new(Said::no_phrase_yet(first.label), Said::no_phrase_yet(value)),
-            );
-        }
         if !facts.is_empty() {
-            request["facts"] = json!(facts);
+            params["facts"] = json!(facts);
         }
-        request
+        let words = Texts {
+            title: &title,
+            prompt: &prompt,
+            target: &target,
+            facts: &facts,
+            options: texts,
+            transient_preview: Some(&email),
+            picks: Vec::new(),
+        }
+        .words();
+        let mut body = json!({ "params": params });
+        if let Some(words) = words {
+            body["words"] = words;
+        }
+        body
+    }
+}
+
+/// File the card, with the facts of its texts if the approval service takes them. If it
+/// says that they don't cover the card, file it once more in English: that is better for
+/// the person than no card.
+async fn request(
+    route: &mut dyn CingulateRoute,
+    mut body: Value,
+    expires: Instant,
+) -> Result<Value, CallError> {
+    let mut params = body["params"].take();
+    let takes_words = route.features().is_some_and(|features| features.card_words);
+    let words = body.get_mut("words").filter(|_| takes_words);
+    let Some(words) = words.map(Value::take) else {
+        return route.call(wire::CONSENT_REQUEST, params).await;
+    };
+    let mut with_words = params.clone();
+    with_words["words"] = words;
+    let filed = route.call(wire::CONSENT_REQUEST, with_words).await;
+    let left = expires
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    match filed {
+        Err(CallError::Refused(refusal)) if refusal.words_incomplete() && left > 0 => {
+            params["expires_in_ms"] = json!(left);
+            route.call(wire::CONSENT_REQUEST, params).await
+        }
+        filed => filed,
     }
 }
 
@@ -191,6 +229,71 @@ pub(super) async fn open(
         return Err(Refusal::new("consent_unavailable"));
     }
     Ok(route)
+}
+
+/// Each card about an email, for tests of cards.
+#[cfg(all(test, mail_reviewed))]
+pub(crate) fn samples() -> Vec<(&'static str, Value)> {
+    let recipient = "anna@example.com";
+    let label = || always_label(recipient, Where::Unsaid).unwrap();
+    let here = || always_label(recipient, Where::ThisComputer).unwrap();
+    let text = "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve.";
+    let shown = |card: Card, always| {
+        let preview = Preview {
+            review_id: "00000000000000000000000000000001".into(),
+            text: text.into(),
+            always,
+        };
+        preview.render(&card, 10_000)
+    };
+    let once = |label| {
+        Some(Always {
+            label,
+            everywhere: None,
+        })
+    };
+    let everywhere = Always {
+        label: label(),
+        everywhere: Some(Everywhere {
+            grant: json!({"computers": ["studio", "laptop"]}),
+            local_label: here(),
+            choice: MailChoice::new("agent-cedar", "ada@example.com", recipient).unwrap(),
+            grants: Arc::new(AgentGrants::in_memory(None)),
+        }),
+    };
+    vec![
+        ("email", shown(Card::SEND, None)),
+        ("email-always", shown(Card::SEND, once(label()))),
+        (
+            "email-always-on-this-computer",
+            shown(Card::SEND, once(here())),
+        ),
+        (
+            "email-always-on-all-computers",
+            shown(Card::SEND, Some(everywhere)),
+        ),
+        #[cfg(mail_address_reviewed)]
+        (
+            "email-reply",
+            shown(super::super::reply::card(&[], false), None),
+        ),
+        #[cfg(mail_address_reviewed)]
+        (
+            "email-reply-with-notes",
+            shown(
+                super::super::reply::card(
+                    &[Sign::Answered, Sign::Unchecked, Sign::Automatic],
+                    true,
+                ),
+                None,
+            ),
+        ),
+        #[cfg(mail_address_reviewed)]
+        (
+            "email-reply-not-proven",
+            shown(super::super::reply::card(&[Sign::NotProven], false), None),
+        ),
+    ]
 }
 
 /// What a granting answer allows.
@@ -247,9 +350,7 @@ pub(super) fn file(
         }
         let review_id = preview.review_id.clone();
         let always_offered = preview.always.is_some();
-        let filed = route
-            .call(wire::CONSENT_REQUEST, preview.render(&card, millis))
-            .await;
+        let filed = request(&mut *route, preview.render(&card, millis), expires).await;
         let id = match filed {
             Ok(value) => match value["elicitation_id"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => id.to_owned(),
@@ -402,6 +503,7 @@ fn send_card_names_mail_without_the_fonso_id_or_the_answering_device() {
         always: None,
     }
     .render(&Card::SEND, 10_000);
+    let card = &card["params"];
 
     assert_eq!(card["title"], "Send email with Apple Mail");
     assert_eq!(card["prompt"], "Send this email with Apple Mail?");
@@ -428,20 +530,11 @@ fn every_note_goes_into_one_fact_that_approvals_accepts() {
     // can apply at once: `unchecked` and `not_proven` never stand together.
     let card = Card {
         note: vec![
-            Note {
-                label: texts::REPLY_NOTE,
-                text: texts::NOTE_ANSWERED,
-            },
-            Note {
-                label: texts::REPLY_NOTE,
-                text: texts::NOTE_UNCHECKED,
-            },
-            Note {
-                label: texts::REPLY_NOTE,
-                text: texts::NOTE_AUTOMATIC,
-            },
+            Phrase::EmailAlreadyAnswered,
+            Phrase::EmailNotChecked,
+            Phrase::EmailLooksAutomatic,
         ],
-        facts: vec![("Original email", "Mail adds it below the reply.")],
+        facts: vec![(Phrase::OriginalEmail, Phrase::MailAddsItBelow)],
         ..Card::SEND
     };
     let preview = Preview {
@@ -449,7 +542,7 @@ fn every_note_goes_into_one_fact_that_approvals_accepts() {
         text: "body".into(),
         always: None,
     };
-    let mut params = preview.render(&card, 10_000);
+    let mut params = preview.render(&card, 10_000)["params"].take();
     let value = format!(
         "{} {} {}",
         texts::NOTE_ANSWERED,
@@ -473,4 +566,79 @@ fn every_note_goes_into_one_fact_that_approvals_accepts() {
         option.as_object_mut().unwrap().remove("once");
     }
     assert_eq!(crate::consent_card::core_verdict(&params), Ok(()));
+}
+
+/// A card with incomplete facts is refused, and nothing was filed then.
+#[cfg(test)]
+#[tokio::test]
+async fn an_email_with_incomplete_facts_is_filed_once_more_in_english() {
+    use crate::cingulate_client::{features::CingulateFeatures, route::BoxFuture, wire::Refusal};
+
+    struct Peer {
+        card_words: bool,
+        refuses: usize,
+        sent: Vec<Value>,
+    }
+
+    impl CingulateRoute for Peer {
+        fn features(&self) -> Option<CingulateFeatures> {
+            Some(CingulateFeatures {
+                card_words: self.card_words,
+                ..Default::default()
+            })
+        }
+        fn call<'a>(
+            &'a mut self,
+            method: &'a str,
+            params: Value,
+        ) -> BoxFuture<'a, Result<Value, CallError>> {
+            assert_eq!(method, wire::CONSENT_REQUEST);
+            self.sent.push(params);
+            let refused = self.sent.len() <= self.refuses;
+            Box::pin(async move {
+                if refused {
+                    return Err(CallError::Refused(Refusal {
+                        code: RefusalCode::InvalidRequest,
+                        message: "words.title does not match".into(),
+                        reason: Some("words_incomplete".into()),
+                    }));
+                }
+                Ok(json!({"elicitation_id": "el"}))
+            })
+        }
+    }
+
+    let preview = Preview {
+        review_id: "00000000000000000000000000000001".into(),
+        text: "message".into(),
+        always: None,
+    };
+    let body = preview.render(&Card::SEND, 60_000);
+    let file = async |card_words, refuses| {
+        let mut peer = Peer {
+            card_words,
+            refuses,
+            sent: Vec::new(),
+        };
+        let expires = Instant::now() + Duration::from_secs(60);
+        let filed = request(&mut peer, body.clone(), expires).await;
+        (peer.sent, filed.is_ok())
+    };
+
+    let (sent, filed) = file(false, 0).await;
+    assert_eq!((sent, filed), (vec![body["params"].clone()], true));
+
+    let (sent, filed) = file(true, 0).await;
+    assert!(filed && sent.len() == 1);
+    assert_eq!(sent[0]["words"], body["words"]);
+    assert!(body["words"].is_object());
+
+    let (sent, filed) = file(true, 1).await;
+    assert!(filed && sent.len() == 2);
+    assert!(sent[0].get("words").is_some() && sent[1].get("words").is_none());
+    assert_eq!(sent[1]["transient_preview"]["text"], "message");
+
+    // Another refusal ends it, so nobody asks again and again.
+    let (sent, filed) = file(true, 2).await;
+    assert_eq!((sent.len(), filed), (2, false));
 }

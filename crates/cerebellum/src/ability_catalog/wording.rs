@@ -1,6 +1,6 @@
 //! Draft wording for catalog install reviews and installed-ability refusals.
 
-use crate::ability_grants::Reach;
+use crate::{ability_grants::Reach, consent_card::Phrase};
 
 pub(crate) const TURN_ON_REMEDY: &str = "Turn on this ability in this Fonso's settings.";
 
@@ -45,15 +45,15 @@ pub(crate) fn refusal_text(code: &str) -> Option<RefusalText> {
     Some(RefusalText { message, remedy })
 }
 
-pub(crate) fn audit_sentence(publisher_scope: &str) -> Option<&'static str> {
-    (publisher_scope != "@cortexkit").then_some("Not audited by CortexKit.")
+pub(crate) fn audit_sentence(publisher_scope: &str) -> Option<Phrase> {
+    (publisher_scope != "@cortexkit").then_some(Phrase::NotAudited)
 }
 
-pub(crate) fn acts_sentence(acts: bool) -> &'static str {
+pub(crate) fn acts_sentence(acts: bool) -> Phrase {
     if acts {
-        "It can read, and press, fill and type."
+        Phrase::CanReadAndAct
     } else {
-        "It can read."
+        Phrase::CanRead
     }
 }
 
@@ -74,9 +74,9 @@ pub(crate) fn card_block(
     let mut lines = vec![first_line];
     let publisher_scope = name.split_once('/').map_or(name, |(scope, _)| scope);
     if let Some(sentence) = audit_sentence(publisher_scope) {
-        lines.push(sentence.into());
+        lines.push(sentence.english());
     }
-    lines.push(acts_sentence(acts).into());
+    lines.push(acts_sentence(acts).english());
     if !reach.apps.is_empty() {
         let apps: Vec<_> = reach.apps.iter().map(|app| app.title.as_str()).collect();
         lines.push(format!("Apps: {}.", apps.join(", ")));

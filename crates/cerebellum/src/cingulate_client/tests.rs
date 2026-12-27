@@ -92,37 +92,14 @@ fn every_generic_card_fact_uses_plain_words() {
     }
 }
 
-#[test]
-fn website_card_can_rows_keep_their_wording() {
-    let (_, _, body, _) = todays_cards()
-        .into_iter()
-        .find(|(kind, ..)| *kind == CardKind::WebsiteAccessInCall)
-        .unwrap();
-    let rows: Vec<_> = body["params"]["facts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|fact| fact["label"] == "Can")
-        .cloned()
-        .collect();
-    assert_eq!(
-        rows,
-        vec![
-            json!({"label":"Can", "value":"It can open and read pages there and click ordinary buttons and links"}),
-            json!({"label":"Can", "value":"It can also follow links that lead to other sites and submit other forms, which can make lasting changes such as posting, saving or sending something"}),
-            json!({"label":"Can", "value":"It can also submit sign-in forms"}),
-        ]
-    );
-}
-
 fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Duration)> {
     use crate::authorization::{HazardClass, Severity};
     use crate::computer_grants::{AppIdentity, GrantNeed};
     use crate::consent_card::{Urgency, LOGIN_CARD_LIFETIME};
-    use crate::management::{browser_grant_question, PHONE_CONSENT_DEADLINE};
+    use crate::management::{website_offer::requested_question, PHONE_CONSENT_DEADLINE};
 
     let origins = vec!["https://example.com".to_string()];
-    let hazards = vec![HazardClass::CredentialFormSubmit.as_str().to_string()];
+    let hazards = std::collections::BTreeSet::from([HazardClass::CredentialFormSubmit]);
     let holder = if standing {
         crate::agent_grants::GrantHolder::Head {
             agent_id: "agent-golden".into(),
@@ -145,7 +122,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
         durable_identity_attested: standing,
     };
     let site = |urgency| {
-        browser_grant_question(
+        requested_question(
             &origins,
             &hazards,
             Severity::new(4, true, false),
@@ -222,7 +199,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
         };
         crate::management::launch_recovery_clear_question(&preview)
     };
-    let user_browser_site = crate::user_browser::site_question_with_choices(
+    let user_browser_site = crate::user_browser::website_offer::requested_site_question(
         "https://example.net",
         3,
         &std::collections::BTreeSet::from([HazardClass::CredentialFormSubmit]),
@@ -233,7 +210,6 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
             Some(&holder),
             true,
         ),
-        false,
     );
     vec![
         (

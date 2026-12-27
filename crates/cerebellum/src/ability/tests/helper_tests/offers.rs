@@ -237,7 +237,7 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
     assert_eq!(
         options
             .iter()
-            .map(|option| option.label.as_str())
+            .map(|option| option.label.english())
             .collect::<Vec<_>>(),
         ["Work · iCloud · 1", "Work · iCloud · 2"]
     );

@@ -765,8 +765,11 @@ async fn choices_match_the_card_and_return_only_surviving_granted_ids() {
     )
     .await
     .unwrap();
-    let sections = json!(card.card_picks.sections);
+    let mut sections = json!(card.card_picks.sections);
     assert_eq!(sections[0]["item_noun"], json!("calendar"));
+    // Only the settings pages get this word, because a card with it would be refused.
+    assert!(sections[0].get("item_kind").is_none());
+    sections[0]["item_kind"] = json!("calendar");
     let live_id = sections[0]["options"][0]["id"].clone();
     for (covers, ids, expected) in [
         (false, &["live"][..], None),

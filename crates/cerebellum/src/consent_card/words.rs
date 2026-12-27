@@ -12,6 +12,8 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cerebellum_ability::label::{ANOTHER_MAIL_ACCOUNT, UNNAMED_APP};
+use cerebellum_ability::package::mail_address_texts as mail;
 use cortexkit_causes::{
     As, Join, Phrase as SentPhrase, PhraseDefinition, Text, ThingOf, Value as SentValue, ValueSpec,
     ValueType,
@@ -21,6 +23,9 @@ use serde_json::{Map, Value};
 
 use super::ConsentCard;
 
+/// What a yes for a whole mail account covers.
+pub(crate) const EVERY_MAILBOX: &str = "all mailboxes except Junk, Spam and Trash";
+
 /// The largest `words` that Approvals takes, as JSON.
 const MAX_WORDS_BYTES: usize = 262_144;
 
@@ -28,8 +33,8 @@ const MAX_WORDS_BYTES: usize = 262_144;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Said {
     english: String,
-    /// The same as facts, or `None` for a text that has no phrase yet.
-    words: Option<Text>,
+    /// What `english` says, as phrases with their values. Approvals gets it in `words`.
+    words: Text,
 }
 
 impl Said {
@@ -38,16 +43,15 @@ impl Said {
     pub(crate) fn as_written(text: impl Into<String>) -> Self {
         Self {
             english: text.into(),
-            words: Some(Text::AsWritten),
+            words: Text::AsWritten,
         }
     }
 
-    /// A text of ours that only exists in English, so its whole card goes without facts.
-    /// The test `texts_without_a_phrase_are_counted` has the number of those left.
-    pub(crate) fn no_phrase_yet(english: impl Into<String>) -> Self {
-        Self {
-            english: english.into(),
-            words: None,
+    /// What stands where a card has the name of an app.
+    pub(crate) fn app(name: &str) -> Self {
+        match Name::of_app(name) {
+            Some(name) => Self::as_written(name.0),
+            None => Phrase::AnAppWithoutAReadableName.into(),
         }
     }
 
@@ -57,42 +61,43 @@ impl Said {
     }
 
     /// Several texts, each on a line of its own.
-    #[cfg(any(windows, test))]
     pub(crate) fn lines(parts: impl IntoIterator<Item = Self>) -> Self {
         Self::joined(Join::LINES, "\n", parts)
     }
 
+    /// Several short texts in one line, such as an account and its mailbox.
+    pub(crate) fn dots(parts: impl IntoIterator<Item = Self>) -> Self {
+        Self::joined(Join::DOTS, " · ", parts)
+    }
+
     fn joined(join: &str, between: &str, parts: impl IntoIterator<Item = Self>) -> Self {
-        let mut english = Vec::new();
-        let mut words = Some(Vec::new());
-        for part in parts {
-            let word = part.words.map(|text| match text {
-                // Inside a row, the text itself says what is shown as it is.
-                Text::AsWritten => Text::written(part.english.clone()),
-                text => text,
-            });
-            english.push(part.english);
-            words = words.zip(word).map(|(mut words, word)| {
-                words.push(word);
-                words
-            });
+        let mut parts: Vec<_> = parts.into_iter().collect();
+        if parts.len() == 1 {
+            return parts.remove(0);
         }
+        let (english, words): (Vec<_>, _) = parts
+            .into_iter()
+            .map(|part| match part.words {
+                // Inside a row, the text itself says what is shown as it is.
+                Text::AsWritten => (part.english.clone(), Text::written(part.english)),
+                words => (part.english, words),
+            })
+            .unzip();
         Self {
             english: english.join(between),
-            words: words.map(|words| Text::joined(join, words)),
+            words: Text::joined(join, words),
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn english(&self) -> &str {
         &self.english
     }
 
-    /// The facts as they are sent, or `None` if they can't be: there's no phrase yet, a
-    /// row has more than 32 parts, or a name is longer than a value can be.
+    /// The facts as they are sent, or `None` if they can't be, because a row has more than
+    /// 32 parts or a value is longer than one can be.
     fn sent(&self) -> Option<Value> {
-        let words = self.words.as_ref().filter(|words| words.check().is_ok())?;
-        serde_json::to_value(words).ok()
+        self.words.check().ok()?;
+        serde_json::to_value(&self.words).ok()
     }
 }
 
@@ -100,7 +105,7 @@ impl From<Phrase> for Said {
     fn from(phrase: Phrase) -> Self {
         Self {
             english: phrase.english(),
-            words: Some(Text::Phrase(phrase.sent())),
+            words: Text::Phrase(phrase.sent()),
         }
     }
 }
@@ -109,12 +114,6 @@ impl Serialize for Said {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.english)
     }
-}
-
-/// Marks texts of a card that are kept as plain JSON and have no phrases yet. It's
-/// counted like [`Said::no_phrase_yet`].
-pub(crate) fn no_phrase_yet_in<T>(texts: T) -> T {
-    texts
 }
 
 /// The entries of one object in `words`. An empty text needs none.
@@ -132,27 +131,94 @@ pub(super) fn of_fact(fact: &super::Fact) -> Option<Value> {
     entries([("label", &fact.label), ("value", &fact.value)]).map(Value::Object)
 }
 
-/// The facts of every text on the card, under the names that Approvals gives them, or
-/// `None` if one text has none.
-pub(super) fn of_card(card: &ConsentCard) -> Option<Value> {
-    let mut words = entries([("title", &card.title), ("prompt", &card.prompt)])?;
-    let target = entries([("label", &card.target.label)])?;
-    words.insert("target".into(), Value::Object(target));
-    if !card.facts.is_empty() {
-        let facts = card.facts.iter().map(of_fact).collect::<Option<_>>()?;
-        words.insert("facts".into(), Value::Array(facts));
+/// The texts of one choice or one row, by the member that holds them.
+pub(crate) type Members<'a> = Vec<(&'static str, &'a Said)>;
+
+/// Every text that stands on a card. A card that isn't a [`ConsentCard`] names its texts
+/// here, too, so that all cards send their facts in the same form.
+pub(crate) struct Texts<'a> {
+    pub title: &'a Said,
+    pub prompt: &'a Said,
+    pub target: &'a Said,
+    pub facts: &'a [super::Fact],
+    /// By the id of the choice, with the decline.
+    pub options: Vec<(&'a str, Members<'a>)>,
+    /// The label of a preview that Approvals doesn't keep.
+    pub transient_preview: Option<&'a Said>,
+    pub picks: Vec<Section<'a>>,
+}
+
+/// The texts of one list to pick from.
+pub(crate) struct Section<'a> {
+    pub key: &'a str,
+    pub label: &'a Said,
+    pub item_noun: &'a Said,
+    /// By the id of the row.
+    pub rows: Vec<(&'a str, Members<'a>)>,
+}
+
+impl Texts<'_> {
+    /// The facts of all these texts, under the names that Approvals gives them, or `None`
+    /// if one of them can't be sent or they're too many.
+    pub(crate) fn words(&self) -> Option<Value> {
+        let by_id = |texts: &[(&str, Members<'_>)]| {
+            let object = |(id, members): &(&str, Members<'_>)| {
+                Some((
+                    (*id).to_owned(),
+                    Value::Object(entries(members.iter().copied())?),
+                ))
+            };
+            texts
+                .iter()
+                .map(object)
+                .collect::<Option<Map<_, _>>>()
+                .map(Value::Object)
+        };
+        let mut words = entries([("title", self.title), ("prompt", self.prompt)])?;
+        let target = entries([("label", self.target)])?;
+        words.insert("target".into(), Value::Object(target));
+        if !self.facts.is_empty() {
+            let facts = self.facts.iter().map(of_fact).collect::<Option<_>>()?;
+            words.insert("facts".into(), Value::Array(facts));
+        }
+        words.insert("options".into(), by_id(&self.options)?);
+        if let Some(label) = self.transient_preview {
+            let preview = entries([("label", label)])?;
+            words.insert("transient_preview".into(), Value::Object(preview));
+        }
+        if !self.picks.is_empty() {
+            let mut picks = Map::new();
+            for section in &self.picks {
+                let texts = [("label", section.label), ("item_noun", section.item_noun)];
+                let mut texts = entries(texts)?;
+                texts.insert("rows".into(), by_id(&section.rows)?);
+                picks.insert(section.key.to_owned(), Value::Object(texts));
+            }
+            words.insert("picks".into(), Value::Object(picks));
+        }
+        fitting(Value::Object(words))
     }
-    let mut options = Map::new();
+}
+
+pub(super) fn of_card(card: &ConsentCard) -> Option<Value> {
+    let mut options = Vec::new();
     for option in &card.grants {
         let mut texts = vec![("label", &option.label)];
         texts.extend(option.detail.iter().map(|text| ("detail", text)));
         texts.extend(option.local_label.iter().map(|text| ("local_label", text)));
-        options.insert(option.id.clone(), Value::Object(entries(texts)?));
+        options.push((option.id.as_str(), texts));
     }
-    let decline = entries([("label", &card.decline.label)])?;
-    options.insert(card.decline.id.clone(), Value::Object(decline));
-    words.insert("options".into(), Value::Object(options));
-    fitting(Value::Object(words))
+    options.push((&card.decline.id, vec![("label", &card.decline.label)]));
+    Texts {
+        title: &card.title,
+        prompt: &card.prompt,
+        target: &card.target.label,
+        facts: &card.facts,
+        options,
+        transient_preview: None,
+        picks: Vec::new(),
+    }
+    .words()
 }
 
 /// `words` if Approvals takes that much.
@@ -188,6 +254,30 @@ impl Name {
     pub(crate) fn new(text: impl Into<String>) -> Self {
         Self(text.into())
     }
+
+    /// `None` for an app without any readable name. The words that stand for it are ours,
+    /// so they are part of the phrase and not a name.
+    pub(crate) fn of_app(name: &str) -> Option<Self> {
+        (name != UNNAMED_APP).then(|| Self::new(name))
+    }
+}
+
+fn app_name(app: &Option<Name>) -> &str {
+    app.as_ref().map_or(UNNAMED_APP, |name| &name.0)
+}
+
+/// "Another account 2 (ada@example.com)". An account without a readable name has a number
+/// if there are several of them.
+fn mail_account(account: Option<&Name>, address: Option<&Name>, number: Option<u64>) -> String {
+    let mut shown = match (account, number) {
+        (Some(account), _) => account.to_string(),
+        (None, Some(number)) => format!("{ANOTHER_MAIL_ACCOUNT} {number}"),
+        (None, None) => ANOTHER_MAIL_ACCOUNT.to_owned(),
+    };
+    if let Some(address) = address {
+        shown.push_str(&format!(" ({address})"));
+    }
+    shown
 }
 
 impl fmt::Display for Name {
@@ -205,6 +295,39 @@ impl PhraseValue for Name {
     }
 }
 
+/// Several names or addresses, such as the sites on a card. A list can only name 20.
+/// With more, the card has no facts, because an app would say "and 3 more" where the
+/// person has to see what they allow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Names(Vec<String>);
+
+impl Names {
+    /// `None` for no names at all.
+    pub(crate) fn any(names: Vec<String>) -> Option<Self> {
+        (!names.is_empty()).then_some(Self(names))
+    }
+}
+
+/// "a", "a and b" or "a, b and c".
+impl fmt::Display for Names {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0[..] {
+            [] => Ok(()),
+            [only] => f.write_str(only),
+            [head @ .., last] => write!(f, "{} and {last}", head.join(", ")),
+        }
+    }
+}
+
+impl PhraseValue for Names {
+    fn spec(name: &'static str) -> ValueSpec {
+        ValueSpec::new(name, ValueType::Names)
+    }
+    fn sent(&self) -> Option<SentValue> {
+        Some(SentValue::names(self.0.clone(), self.0.len() as u64))
+    }
+}
+
 /// A Fonso with its cleaned name. An app prefers the name that it knows for the id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fonso {
@@ -218,6 +341,29 @@ impl PhraseValue for Fonso {
     }
     fn sent(&self) -> Option<SentValue> {
         Some(SentValue::thing_named(&self.id, &self.name))
+    }
+}
+
+/// An ability by the name of its package, with its title. An app has its own names for the
+/// built-in ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ability {
+    pub id: String,
+    pub title: String,
+}
+
+impl fmt::Display for Ability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.title)
+    }
+}
+
+impl PhraseValue for Ability {
+    fn spec(name: &'static str) -> ValueSpec {
+        ValueSpec::thing(name, ThingOf::PLUGIN)
+    }
+    fn sent(&self) -> Option<SentValue> {
+        Some(SentValue::thing_named(&self.id, &self.title))
     }
 }
 
@@ -251,11 +397,22 @@ impl PhraseValue for SystemTime {
     }
 }
 
-/// "2023-11-14 22:13 UTC". An app writes the moment in the person's time zone.
+/// "14 Nov 2023, 22:13 UTC". An app writes the moment in the person's time zone.
 fn moment(at: &SystemTime) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let full = crate::browser_session::render_rfc3339_millis(*at);
-    let (day, time) = full.split_once('T').unwrap_or((&full, ""));
-    format!("{day} {} UTC", time.get(..5).unwrap_or(time))
+    let written = || {
+        let (day, time) = full.split_once('T')?;
+        let mut parts = day.split('-');
+        let year = parts.next()?;
+        let month = parts.next()?.parse::<usize>().ok()?;
+        let month = MONTHS.get(month.checked_sub(1)?)?;
+        let day = parts.next()?.trim_start_matches('0');
+        Some(format!("{day} {month} {year}, {} UTC", time.get(..5)?))
+    };
+    written().unwrap_or(full.clone())
 }
 
 impl PhraseValue for u64 {
@@ -333,6 +490,123 @@ choice! {
     }
 }
 
+choice! {
+    /// In which browser a Fonso wants to use a website.
+    WhichBrowser {
+        Own = "own",
+        Yours = "yours",
+    }
+}
+
+choice! {
+    /// What a Fonso may do on a website.
+    SiteAccess {
+        Browse = "browse",
+        Edit = "edit",
+        Full = "full",
+    }
+}
+
+impl SiteAccess {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Browse => "Browse",
+            Self::Edit => "Edit",
+            Self::Full => "Full site access",
+        }
+    }
+
+    fn covers(self) -> &'static str {
+        match self {
+            Self::Browse => "Read pages and click ordinary links and buttons.",
+            Self::Edit => "Browse, type and change form fields.",
+            Self::Full => "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.",
+        }
+    }
+}
+
+choice! {
+    /// Whether a card gives a Fonso its first access to a site or more than it has.
+    AccessStep {
+        New = "new",
+        Increase = "increase",
+        Switch = "switch",
+    }
+}
+
+choice! {
+    /// What the answers for all public sites allow there, if the card has any.
+    PublicAccess {
+        None = "none",
+        Browse = "browse",
+        Edit = "edit",
+    }
+}
+
+choice! {
+    /// Where a lasting answer counts.
+    Where {
+        Unsaid = "unsaid",
+        ThisComputer = "this_computer",
+    }
+}
+
+impl Where {
+    /// What the English of a button ends with.
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Self::Unsaid => "",
+            Self::ThisComputer => " on this computer",
+        }
+    }
+}
+
+fn website_question(
+    browser: &WhichBrowser,
+    access: &SiteAccess,
+    step: &AccessStep,
+    public: &PublicAccess,
+) -> String {
+    let browser = match browser {
+        WhichBrowser::Own => "Fonso's own browser",
+        WhichBrowser::Yours => "Your Chrome",
+    };
+    let name = access.name();
+    let mut question = match (step, access) {
+        (AccessStep::New, SiteAccess::Full) => format!("{browser}: allow {name}"),
+        (AccessStep::New, _) => format!("{browser}: allow {name} access"),
+        (AccessStep::Increase, _) => format!("{browser}: increase access to {name}"),
+        (AccessStep::Switch, _) => format!("{browser}: switch to {name}"),
+    };
+    let public = match public {
+        PublicAccess::None => None,
+        PublicAccess::Browse => Some(SiteAccess::Browse),
+        PublicAccess::Edit => Some(SiteAccess::Edit),
+    };
+    if public.is_some() {
+        question.push_str(" on the listed sites");
+    }
+    if *access == SiteAccess::Full {
+        question.push_str(", including sign-in and payment forms");
+    }
+    if let Some(public) = public {
+        question.push_str(&format!(", or {} on eligible public sites", public.name()));
+    }
+    question + "?"
+}
+
+/// "a.com and b.org and their subdomains, and on c.net". The sites with their subdomains
+/// always come first, because an app has the two lists and not the order between them.
+fn lasting_sites(domains: Option<&Names>, sites: Option<&Names>) -> String {
+    let domains = domains.map(|domains| match domains.0.len() {
+        1 => format!("{domains} and its subdomains"),
+        _ => format!("{domains} and their subdomains"),
+    });
+    let sites = sites.map(Names::to_string);
+    let named: Vec<_> = domains.into_iter().chain(sites).collect();
+    named.join(", and on ")
+}
+
 /// Each entry is `Name { value: Type } = "code", WHERE, "about": English`.
 ///
 /// The compiler refuses an entry whose English doesn't use one of its values, because
@@ -360,7 +634,7 @@ macro_rules! phrases {
                 match self {
                     $(Self::$name $({ $($value),+ })? => with_values(
                         $code,
-                        [$($((stringify!($value), $value.sent()),)+)?],
+                        [$($((wire_name(stringify!($value)), $value.sent()),)+)?],
                     ),)+
                 }
             }
@@ -370,7 +644,7 @@ macro_rules! phrases {
         pub(crate) fn definitions() -> Vec<PhraseDefinition> {
             vec![$(
                 PhraseDefinition::new($code, As::$place, $about)
-                    $(.with_values([$(<$kind as PhraseValue>::spec(stringify!($value)),)+]))?,
+                    $(.with_values([$(<$kind as PhraseValue>::spec(wire_name(stringify!($value))),)+]))?,
             )+]
         }
 
@@ -378,6 +652,11 @@ macro_rules! phrases {
         #[cfg(test)]
         const NAMES: &[&str] = &[$(stringify!($name),)+];
     };
+}
+
+/// A value named like a word of Rust, such as `where`, is written `r#where` there.
+fn wire_name(name: &'static str) -> &'static str {
+    name.trim_start_matches("r#")
 }
 
 fn with_values<const N: usize>(code: &str, values: [(&str, Option<SentValue>); N]) -> SentPhrase {
@@ -396,27 +675,57 @@ phrases! {
     ABrowserOnThisComputer = "a_browser_on_this_computer", SENTENCE,
         "Where a login is copied from: one of the browsers of the person, never another computer.":
         "A browser on this computer.",
+    AccessOnListedSites { access: SiteAccess } = "access_on_listed_sites", LABEL,
+        "In front of what this kind of access allows on the sites that the card names.":
+        format!("{} on the listed sites", access.name()),
+    AccessOnPublicSites { access: SiteAccess } = "access_on_public_sites", LABEL,
+        "In front of what this kind of access allows on every public site, if the person picks that answer.":
+        format!("{} on eligible public sites", access.name()),
     Accessibility = "accessibility", LABEL,
         "Linux only: in front of the sentence that a yes also switches on the accessibility support of the desktop.":
         "Accessibility",
     Account = "account", LABEL,
         "In front of the account that a login belongs to, such as \"work\".":
         "Account",
+    AccountWithoutJunk { account: Option<Name>, address: Option<Name>, number: Option<u64> } = "account_without_junk", LABEL,
+        "A row to pick in the list of mailboxes: every mailbox of this account but the ones for junk and trash. \"address\" is only there to tell accounts of the same name apart. Without \"account\" it has no readable name, and \"number\" counts such accounts if there are several.":
+        format!("{} · {EVERY_MAILBOX}", mail_account(account.as_ref(), address.as_ref(), *number)),
+    AllChats = "all_chats", LABEL,
+        "The only row on the card for Messages: a yes covers every chat.":
+        "All chats",
     Allow = "allow", BUTTON,
         "The answer that allows what the card asks, on a card with one such answer.":
         "Allow",
+    AllowAbility { ability: Ability } = "allow_ability", TITLE,
+        "The title of the card that asks whether an ability is switched on for a Fonso, if the name of the Fonso isn't known.":
+        format!("Allow {ability}?"),
+    AllowAccessInYourChrome = "allow_access_in_your_chrome", TITLE,
+        "The title of the card that asks what a Fonso may do on a website in the person's own Chrome.":
+        "Allow access in your Chrome",
     AllowAppControl = "allow_app_control", TITLE,
         "The title of the card that asks whether a Fonso may use an app.":
         "Allow app control",
-    AllowInAppForAWhile { app: Name, time: Duration } = "allow_in_app_for_a_while", BUTTON,
-        "The answer that lets a Fonso use the mouse in this app for the given time.":
-        format!("Allow in {app} for {}", minutes(time)),
+    AllowBrowserAccess = "allow_browser_access", TITLE,
+        "The title of the card that asks what a Fonso may do on a website with its own browser.":
+        "Allow browser access",
+    AllowInAppForAWhile { app: Option<Name>, time: Duration } = "allow_in_app_for_a_while", BUTTON,
+        "The answer that lets a Fonso use the mouse in this app for the given time. The name can be missing.":
+        format!("Allow in {} for {}", app_name(app), minutes(time)),
     AllowMouseAndKeyboard = "allow_mouse_and_keyboard", TITLE,
         "The title of the card that asks whether a Fonso may move the real pointer and type into any app.":
         "Allow mouse and keyboard control",
-    AllowMouseInApp { app: Name, time: Duration } = "allow_mouse_in_app", TITLE,
-        "The title of the card that asks whether a Fonso may use the mouse in one app for the given time.":
-        format!("Allow mouse control in {app} for {}", minutes(time)),
+    AllowMouseInApp { app: Option<Name>, time: Duration } = "allow_mouse_in_app", TITLE,
+        "The title of the card that asks whether a Fonso may use the mouse in one app for the given time. The name can be missing.":
+        format!("Allow mouse control in {} for {}", app_name(app), minutes(time)),
+    AllowOnListedSitesForAWhile { time: Duration } = "allow_on_listed_sites_for_a_while", BUTTON,
+        "The answer that allows the access for at most the given time, if the names of the sites are too long for a button. They stand below it.":
+        format!("Allow for up to {} on the sites listed below", minutes(time)),
+    AllowOnPublicSitesForAWhile { time: Duration } = "allow_on_public_sites_for_a_while", BUTTON,
+        "The answer that allows the access on every public site for at most the given time.":
+        format!("Allow on eligible public sites for up to {}", minutes(time)),
+    AllowOnSitesForAWhile { sites: Names, time: Duration } = "allow_on_sites_for_a_while", BUTTON,
+        "The answer that allows the access on these sites for at most the given time.":
+        format!("Allow on {sites} for up to {}", minutes(time)),
     AllowThisCallOnce = "allow_this_call_once", BUTTON,
         "The answer that lets a Fonso use the app for this one step only.":
         "Allow this call once",
@@ -426,27 +735,51 @@ phrases! {
     AllowUntilAppCloses = "allow_until_app_closes", BUTTON,
         "The answer that lets a Fonso use the app that is running now. Once that app has closed, the Fonso has to ask again.":
         "Allow until the app closes",
-    AlwaysAllowApp { app: Name } = "always_allow_app", BUTTON,
-        "The answer that lets a Fonso use this app until the person takes it back.":
-        format!("Always allow {app}"),
+    AlwaysAllowApp { app: Option<Name> } = "always_allow_app", BUTTON,
+        "The answer that lets a Fonso use this app until the person takes it back. The name can be missing.":
+        format!("Always allow {}", app_name(app)),
     AlwaysAllowComputer = "always_allow_computer", BUTTON,
         "The answer that lets a Fonso use every app but terminals, the mouse and the keyboard until the person takes it back.":
         "Always allow the whole computer",
+    AlwaysAllowEmailsTo { address: Name, r#where: Where } = "always_allow_emails_to", BUTTON,
+        "The answer that sends this email and lets the Fonso send every later one from the same sender to this address without asking. \"where\" is \"this_computer\" if it counts on this one only although the person has others.":
+        format!("Always allow emails to {address}{}", r#where.suffix()),
+    AlwaysAllowOnListedSites { r#where: Where } = "always_allow_on_listed_sites", BUTTON,
+        "The answer that allows the access until the person takes it back, if the names of the sites are too long for a button. They stand below it.":
+        format!("Always allow on the sites listed below{}", r#where.suffix()),
+    AlwaysAllowOnPublicSites { r#where: Where } = "always_allow_on_public_sites", BUTTON,
+        "The answer that allows the access on every public site until the person takes it back.":
+        format!("Always allow on eligible public sites{}", r#where.suffix()),
+    AlwaysAllowOnSites { sites: Option<Names>, domains: Option<Names>, r#where: Where } = "always_allow_on_sites", BUTTON,
+        "The answer that allows the access until the person takes it back. \"domains\" are sites that include their subdomains, \"sites\" only count exactly. At least one of the two is there. \"where\" is \"this_computer\" if it counts on this one only although the person has others.":
+        format!("Always allow on {}{}", lasting_sites(domains.as_ref(), sites.as_ref()), r#where.suffix()),
+    AnAppWithoutAReadableName = "an_app_without_a_readable_name", VALUE,
+        "What the card is about, where another card has the name of an app: this app has no name that could be shown.":
+        UNNAMED_APP,
+    AnotherAccount { number: Option<u64> } = "another_account", LABEL,
+        "A mail account without a readable name, as a row or in front of the name of its mailbox. \"number\" counts such accounts if there are several.":
+        mail_account(None, None, *number),
     App = "app", LABEL,
         "In front of what identifies an app on this computer, such as com.example.Editor or a path.":
         "App",
     ApplicationChanged = "application_changed", LABEL,
         "In front of the warning that an app is no longer signed as it was when the person approved it.":
         "Application changed",
-    AskForApp { app: Name } = "ask_for_app", SENTENCE,
-        "The question on the card that asks whether a Fonso may use this app.":
-        format!("Allow access to {app}?"),
+    AppsItMayUse = "apps_it_may_use", LABEL,
+        "Above the list of apps to pick from when an ability is switched on.":
+        "Apps it may use",
+    AskForApp { app: Option<Name> } = "ask_for_app", SENTENCE,
+        "The question on the card that asks whether a Fonso may use this app. The name can be missing.":
+        format!("Allow access to {}?", app_name(app)),
     AskForMouseAndKeyboard = "ask_for_mouse_and_keyboard", SENTENCE,
         "The question on the card that asks whether a Fonso may move the real pointer and type into any app.":
         "Allow control of your mouse and keyboard?",
-    AskForMouseInApp { app: Name, time: Duration } = "ask_for_mouse_in_app", SENTENCE,
-        "The question on the card that asks whether a Fonso may use the mouse in one app for the given time.":
-        format!("Allow use of your mouse in {app} for {}?", minutes(time)),
+    AskForMouseInApp { app: Option<Name>, time: Duration } = "ask_for_mouse_in_app", SENTENCE,
+        "The question on the card that asks whether a Fonso may use the mouse in one app for the given time. The name can be missing.":
+        format!("Allow use of your mouse in {} for {}?", app_name(app), minutes(time)),
+    AskForWebsiteAccess { browser: WhichBrowser, access: SiteAccess, step: AccessStep, public: PublicAccess } = "ask_for_website_access", SENTENCE,
+        "The question on the card of a website. \"browser\" is the one of the Fonso or the person's own Chrome. \"step\" is \"increase\" or \"switch\" if the Fonso can already read the site. \"public\" is what an answer for all public sites allows there, and with \"none\" the card has no such answer. \"full\" includes signing in and paying.":
+        website_question(browser, access, step, public),
     AskToClearTheRecord = "ask_to_clear_the_record", SENTENCE,
         "The question whether to forget that the last Fonso browser may still be running, so that a new one can open.":
         "Clear the stuck record so the Fonso browser can open again?",
@@ -456,6 +789,12 @@ phrases! {
     AskToSaveLogin { site: Name } = "ask_to_save_login", SENTENCE,
         "The question on the card before the person signs in to a site in a new window, so that Fonsos can use that login later.":
         format!("Save your {site} login in the Credential Vault?"),
+    AskToSendThisEmail = "ask_to_send_this_email", SENTENCE,
+        "The question on the card that shows a whole email before it is sent.":
+        "Send this email with Apple Mail?",
+    AskToSendThisReply = "ask_to_send_this_reply", SENTENCE,
+        "The question on the card that shows a whole reply before it is sent.":
+        mail::REPLY_PROMPT,
     AskToUseProfilesHere = "ask_to_use_profiles_here", SENTENCE,
         "The question on the card for when the folder of the Fonso browser was moved or restored.":
         "Use the Fonso browser profiles at their new location?",
@@ -501,18 +840,36 @@ phrases! {
             BrowserLogin::Safari => "can't be copied from Safari",
             BrowserLogin::NotCopyable => "can't be copied",
         },
+    CalendarsItMayRead = "calendars_it_may_read", LABEL,
+        "Above the list of calendars to pick from when an ability is switched on.":
+        "Calendars it may read",
+    CanRead = "can_read", SENTENCE,
+        "What an ability can do in the apps and websites that it may use: only read them.":
+        "It can read.",
+    CanReadAndAct = "can_read_and_act", SENTENCE,
+        "What an ability can do in the apps and websites that it may use: read them and also operate them.":
+        "It can read, and press, fill and type.",
+    ChatsItMayRead = "chats_it_may_read", LABEL,
+        "Above the list of chats to pick from when an ability is switched on.":
+        "Chats it may read",
     Checked = "checked", LABEL,
         "In front of what was found when it was checked whether the last Fonso browser still runs.":
         "Checked",
     ChecksRunAgain = "checks_run_again", SENTENCE,
         "After a yes it's checked once more whether the last Fonso browser still runs. If it does, nothing is cleared.":
         "These checks run again.",
+    ChoosePeopleInAbilities { ability: Ability } = "choose_people_in_abilities", SENTENCE,
+        "The card for Messages only offers all chats. On the page Abilities the person can pick single people instead.":
+        format!("To choose specific people instead, turn {ability} on in Abilities."),
     ClearIt = "clear_it", BUTTON,
         "The answer that forgets the last Fonso browser, so that a new one can open.":
         "Clear it",
     Commands = "commands", LABEL,
         "In front of the sentence that a Fonso can run commands in a terminal.":
         "Commands",
+    ContactGroupsItMayRead = "contact_groups_it_may_read", LABEL,
+        "Above the list of contact groups to pick from when an ability is switched on.":
+        "Contact groups it may read",
     CopyALogin = "copy_a_login", TITLE,
         "The title of the card that asks whether a login is copied from the person's browser into the one of the Fonso.":
         "Copy a login",
@@ -528,12 +885,45 @@ phrases! {
     CoversEveryAppButTerminals = "covers_every_app_but_terminals", SENTENCE,
         "Below the answer that allows the whole computer for good.":
         "Covers every app except terminals, including taking over your mouse and keyboard.",
+    CreateDraftInMail = "create_draft_in_mail", LABEL,
+        "A row to pick when an ability is switched on: it may put drafts into Apple Mail.":
+        "Create a draft email in Mail",
+    Decline = "decline", BUTTON,
+        "The answer that leaves an ability switched off.":
+        "Decline",
     DifferentAppsRunInIt = "different_apps_run_in_it", SENTENCE,
         "Below the answer for a program such as Python or Java, because a yes for it covers each app that runs in it.":
         "Different apps can run in this program",
+    DomainsAre { domains: Names } = "domains_are", SENTENCE,
+        "Below an answer whose button has no room for them: the sites that include their subdomains.":
+        format!("Sites with their subdomains: {domains}"),
     DontAllow = "dont_allow", BUTTON,
         "The answer that turns down what the card asks.":
         "Don't allow",
+    DontReply = "dont_reply", BUTTON,
+        "On the card with a whole reply: the answer that doesn't send it.":
+        mail::REPLY_DECLINE,
+    DontSend = "dont_send", BUTTON,
+        "On the card with a whole email: the answer that doesn't send it.":
+        "Don't send",
+    Email = "email", LABEL,
+        "In front of the whole email or reply that the person is asked to send.":
+        "Email",
+    EmailAlreadyAnswered = "email_already_answered", SENTENCE,
+        "On the card for a reply: somebody already answered the email.":
+        mail::NOTE_ANSWERED,
+    EmailLooksAutomatic = "email_looks_automatic", SENTENCE,
+        "On the card for a reply: the email seems to come from a program.":
+        mail::NOTE_AUTOMATIC,
+    EmailNotChecked = "email_not_checked", SENTENCE,
+        "On the card for a reply: nothing could be found out about the email that is answered.":
+        mail::NOTE_UNCHECKED,
+    EmailSenderNotProven = "email_sender_not_proven", SENTENCE,
+        "On the card for a reply: the sender of the email could be somebody else than it says.":
+        mail::NOTE_NOT_PROVEN,
+    EndsEarlyAfterARestart = "ends_early_after_a_restart", SENTENCE,
+        "Below an answer for a while: it ends before its time if this part of CortexKit restarts.":
+        "Ends early if Browser and Computer Use restarts.",
     FixTheFonsoBrowser = "fix_the_fonso_browser", TITLE,
         "The title of the card for when the Fonso browser doesn't open, because it may still be running since before a restart.":
         "Fix the Fonso browser",
@@ -570,33 +960,85 @@ phrases! {
     LaunchedAt { at: SystemTime } = "launched_at", VALUE,
         "When the last Fonso browser was started. The English has the time in UTC.":
         moment(at),
+    LetFonsoUseAbility { fonso: Fonso, ability: Ability } = "let_fonso_use_ability", TITLE,
+        "The title of the card that asks whether an ability is switched on for this Fonso.":
+        format!("Let {} use {ability}?", fonso.name),
     Limit = "limit", LABEL,
         "In front of what an answer doesn't change.":
         "Limit",
     Location = "location", LABEL,
         "In front of the path of the folder where the Fonso browser is now.":
         "Location",
+    MailAddsItBelow = "mail_adds_it_below", SENTENCE,
+        "Beside Original email: Apple Mail puts the email that is answered below the reply.":
+        mail::REPLY_ORIGINAL_BELOW,
+    MailItMayRead = "mail_it_may_read", LABEL,
+        "Mac only: above the list of mail accounts and their mailboxes to pick from when an ability is switched on.":
+        "Mail it may read",
+    MailboxesItMayRead = "mailboxes_it_may_read", LABEL,
+        "Windows only: above the list of mailboxes to pick from when an ability is switched on.":
+        "Mailboxes it may read",
     MaySignYouOutElsewhere = "may_sign_you_out_elsewhere", SENTENCE,
         "What saving a login can do to the person's other browsers.":
         "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers.",
-    MouseInAppCovers { app: Name, time: Duration } = "mouse_in_app_covers", SENTENCE,
-        "What the person allows on the card about the mouse in one app for the given time.":
+    MouseInAppCovers { app: Option<Name>, time: Duration } = "mouse_in_app_covers", SENTENCE,
+        "What the person allows on the card about the mouse in one app for the given time. The name can be missing.":
         format!(
-            "This covers the use of your mouse in {app} for the next {}. {app} may come to the front during that time.",
+            "This covers the use of your mouse in {0} for the next {1}. {0} may come to the front during that time.",
+            app_name(app),
             minutes(time)
         ),
+    NamedAccessCovers { access: SiteAccess } = "named_access_covers", SENTENCE,
+        "Below an answer: the kind of access, and what a Fonso can do with it.":
+        format!("{}: {}", access.name(), access.covers()),
     NoCookieIsRead = "no_cookie_is_read", SENTENCE,
         "What the person can rely on when a login is copied. A login is kept in cookies.":
         "No cookie value is read by any Fonso or worker",
+    NotAudited = "not_audited", SENTENCE,
+        "The ability comes from another publisher, and CortexKit hasn't looked through it.":
+        "Not audited by CortexKit.",
+    Note = "note", LABEL,
+        "In front of what the person should know about an email before they let a Fonso answer it.":
+        mail::REPLY_NOTE,
+    NounApp = "noun_app", VALUE,
+        "One app, as it stands in a sentence such as \"Choose at least one … first\".":
+        "app",
+    NounCalendar = "noun_calendar", VALUE,
+        "One calendar, as it stands in a sentence such as \"Choose at least one … first\".":
+        "calendar",
+    NounChat = "noun_chat", VALUE,
+        "One chat, as it stands in a sentence such as \"Choose at least one … first\".":
+        "chat",
+    NounContactGroup = "noun_contact_group", VALUE,
+        "One contact group, as it stands in a sentence such as \"Choose at least one … first\".":
+        "contact group",
+    NounMailCommand = "noun_mail_command", VALUE,
+        "One thing an ability may do in Apple Mail, as it stands in a sentence such as \"Choose at least one … first\".":
+        "command",
+    NounMailbox = "noun_mailbox", VALUE,
+        "One mailbox, as it stands in a sentence such as \"Choose at least one … first\".":
+        "mailbox",
+    NounReminderList = "noun_reminder_list", VALUE,
+        "One reminder list, as it stands in a sentence such as \"Choose at least one … first\".":
+        "reminder list",
+    NounSite = "noun_site", VALUE,
+        "One website, as it stands in a sentence such as \"Choose at least one … first\".":
+        "site",
     NumberOfProfiles { count: u64 } = "number_of_profiles", VALUE,
         "How many Fonsos have their browser in the moved folder. The number stands alone.":
         count.to_string(),
     OnlyFonsoProfiles = "only_fonso_profiles", SENTENCE,
         "The answer changes nothing about the person's own browsers.":
         "Only Fonso browser profiles are affected.",
+    OnlyOverHttps = "only_over_https", SENTENCE,
+        "Below a lasting answer for sites with their subdomains: which addresses count.":
+        "Only over HTTPS on the standard port (443).",
     OpenedAfterSignIn = "opened_after_sign_in", LABEL,
         "In front of the page that is opened as the person once they have signed in, to see whether the login works.":
         "Opened after sign-in",
+    OriginalEmail = "original_email", LABEL,
+        "In front of what happens to the email that is answered.":
+        mail::REPLY_ORIGINAL,
     OtherBrowsers = "other_browsers", LABEL,
         "In front of what saving a login can do to the person's other browsers.":
         "Other browsers",
@@ -609,24 +1051,66 @@ phrases! {
     ProfilesAffected = "profiles_affected", LABEL,
         "In front of the number of Fonsos whose browser is in the moved folder.":
         "Profiles affected",
+    PublicSitesAskAgain = "public_sites_ask_again", SENTENCE,
+        "What the answer for all public sites leaves out. For that the person gets another card.":
+        "The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
     Publisher = "publisher", LABEL,
         "In front of the name of the company that signed an app.":
         "Publisher",
+    PublisherAndVersion { publisher: Name, version: Name } = "publisher_and_version", VALUE,
+        "Who made the ability and which version it is, such as @example and 1.2.0.":
+        format!("{publisher} · version {version}"),
     ReadingAndActingInApp = "reading_and_acting_in_app", SENTENCE,
         "What the person allows on the card of an app.":
         "Reading and acting inside this app.",
+    ReminderListsItMayRead = "reminder_lists_it_may_read", LABEL,
+        "Above the list of reminder lists to pick from when an ability is switched on.":
+        "Reminder lists it may read",
+    Reply = "reply", BUTTON,
+        "On the card with a whole reply: the answer that sends it.":
+        mail::REPLY_SEND,
+    ReplyToThisEmail = "reply_to_this_email", TITLE,
+        "The title of the card that shows a whole reply before it is sent.":
+        mail::REPLY_TITLE,
     SaveALogin = "save_a_login", TITLE,
         "The title of the card before the person signs in to a site so that the login can be saved.":
         "Save a login",
+    Send = "send", BUTTON,
+        "On the card with a whole email: the answer that sends it.":
+        "Send",
+    SendEmailInMail = "send_email_in_mail", LABEL,
+        "A row to pick when an ability is switched on: it may send emails with Apple Mail.":
+        "Send an email in Mail",
+    SendEmailWithAppleMail = "send_email_with_apple_mail", TITLE,
+        "The title of the card that shows a whole email before it is sent.":
+        "Send email with Apple Mail",
+    ShowsYourOwnNetwork = "shows_your_own_network", SENTENCE,
+        "A page on the internet also shows something from the person's own network, such as the page of a router.":
+        "This page also shows content from your own network. If you allow it, the Fonso sees that, too.",
     SignInPage = "sign_in_page", LABEL,
         "In front of the address where the person will type their password.":
         "Sign-in page",
     SignatureHasChanged = "signature_has_changed", SENTENCE,
         "The warning that an app is no longer signed as it was when the person approved it, so somebody could have replaced it.":
         "This application's code signature has changed since it was approved, so it may not be the application you approved",
+    Site = "site", LABEL,
+        "In front of the address of the website on the card about the person's own Chrome.":
+        "Site",
+    SiteCanSaveByItself = "site_can_save_by_itself", SENTENCE,
+        "The limit binds the Fonso and not the website: a site can save something as soon as somebody types.":
+        "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.",
+    SitesAre { sites: Names } = "sites_are", SENTENCE,
+        "Below an answer whose button has no room for them: the sites that only count exactly.":
+        format!("Sites: {sites}"),
+    SitesItMayOpen = "sites_it_may_open", LABEL,
+        "Above the list of websites to pick from when an ability is switched on.":
+        "Sites it may open",
     Storage = "storage", LABEL,
         "In front of the place where a saved login is kept.":
         "Storage",
+    SubdomainsOnlyOverHttps = "subdomains_only_over_https", SENTENCE,
+        "The same if the answer also names sites without their subdomains, for which it does not hold.":
+        "Entries that include subdomains: only over HTTPS on the standard port (443).",
     SwitchesAccessibilityOn = "switches_accessibility_on", SENTENCE,
         "Linux only: a yes also changes this setting of the desktop, because apps can't be read without it.":
         "This also switches on your desktop's accessibility support, so that Fonsos can see your apps.",
@@ -636,12 +1120,18 @@ phrases! {
             "In a terminal, {} can run any command as you.",
             fonso.as_ref().map_or("a Fonso", |fonso| &fonso.name)
         ),
+    TheAbility { ability: Ability } = "the_ability", VALUE,
+        "What the card is about, where another card has the name of an app. The name stands alone.":
+        ability.to_string(),
     TheFonsoBrowserProfile = "the_fonso_browser_profile", VALUE,
         "What the card is about, shown where another card has the name of an app.":
         "the Fonso browser profile",
     TheFonsoBrowserProfiles = "the_fonso_browser_profiles", VALUE,
         "What the card is about, shown where another card has the name of an app.":
         "the Fonso browser profiles",
+    TheseSites { sites: Names } = "these_sites", VALUE,
+        "What the card is about if it asks for several sites. The names stand alone.":
+        sites.to_string(),
     TimeNotRecorded = "time_not_recorded", VALUE,
         "If it isn't known when the last Fonso browser was started.":
         "Time not recorded",
@@ -654,21 +1144,36 @@ phrases! {
     Unknown = "unknown", VALUE,
         "Beside Publisher or App, if the computer can't tell who published an app or which one it is.":
         "unknown",
-    UseAppForAWhile { app: Name, time: Duration } = "use_app_for_a_while", BUTTON,
-        "The answer that lets a Fonso use this app for the given time.":
-        format!("Use {app} for {}", minutes(time)),
+    UseAppForAWhile { app: Option<Name>, time: Duration } = "use_app_for_a_while", BUTTON,
+        "The answer that lets a Fonso use this app for the given time. The name can be missing.":
+        format!("Use {} for {}", app_name(app), minutes(time)),
     UseComputerForAWhile { time: Duration } = "use_computer_for_a_while", BUTTON,
         "The answer that lets a Fonso use every app, the mouse and the keyboard for the given time.":
         format!("Use the whole computer for {}", minutes(time)),
     UseThemHere = "use_them_here", BUTTON,
         "The answer that says that the moved folder of the Fonso browser is the right one.":
         "Use them here",
+    Warning = "warning", LABEL,
+        "In front of what the person should know before they allow a website.":
+        "Warning",
+    WhatAccessCovers { access: SiteAccess } = "what_access_covers", SENTENCE,
+        "What a Fonso can do on a website with this kind of access.":
+        access.covers(),
     Why = "why", LABEL,
         "In front of the reason why the Fonso browser doesn't open.":
         "Why",
+    WritingInAppleMail = "writing_in_apple_mail", LABEL,
+        "Above what an ability may do in Apple Mail when it is switched on.":
+        "Writing in Apple Mail",
     YourMouseAndKeyboard = "your_mouse_and_keyboard", VALUE,
         "What the card is about, shown where another card has the name of an app.":
         "your mouse and keyboard",
+    YourOwnChrome = "your_own_chrome", VALUE,
+        "Beside Browser: the person's own Chrome, where they are signed in to their sites.":
+        "Your own Chrome, signed in as you",
+    YourOwnNetwork = "your_own_network", LABEL,
+        "In front of the sentence that a page also shows something from the person's own network.":
+        "Your own network",
 }
 
 #[cfg(test)]

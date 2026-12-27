@@ -816,6 +816,7 @@ mod every_card_kind {
     use crate::authorization::{HazardClass, Severity};
     use crate::cingulate_client::card::{fixtures::FixtureCard, CardDetails, CardKind};
     use crate::computer_grants::{AppIdentity, GrantNeed};
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     /// The key of the agent's tool call that raised a generic card. Generic
@@ -903,7 +904,7 @@ mod every_card_kind {
     fn assert_browser_site_access_card(kind: CardKind, urgency: Urgency, wire: &str, golden: &str) {
         use crate::management::BrowserGrantChoice;
         let origins = vec!["https://example.com".to_string()];
-        let hazards = vec![HazardClass::CredentialFormSubmit.as_str().to_string()];
+        let hazards = BTreeSet::from([HazardClass::CredentialFormSubmit]);
         for choices in [
             &[BrowserGrantChoice::SiteThirtyMinutes][..],
             &[
@@ -911,7 +912,7 @@ mod every_card_kind {
                 BrowserGrantChoice::OriginAlways,
             ][..],
         ] {
-            let body = crate::management::browser_grant_question(
+            let body = crate::management::website_offer::requested_question(
                 &origins,
                 &hazards,
                 Severity::new(4, true, false),
@@ -923,7 +924,11 @@ mod every_card_kind {
                 golden,
                 &params,
                 wire,
-                json!({"origins": origins, "tier": 4, "hazards": hazards}),
+                json!({
+                    "origins": origins,
+                    "tier": 4,
+                    "hazards": HazardClass::ALL.map(HazardClass::as_str),
+                }),
             );
             if choices.len() == 2 {
                 assert_golden(golden, &params);
@@ -965,9 +970,9 @@ mod every_card_kind {
                 severity,
                 true,
             );
-            let body = crate::management::browser_grant_question(
+            let body = crate::management::website_offer::requested_question(
                 &origins,
-                &[],
+                &Default::default(),
                 severity,
                 urgency,
                 &choices,
@@ -1000,7 +1005,6 @@ mod every_card_kind {
     #[tokio::test]
     async fn browser_site_access_card_vectors_are_pinned() {
         use crate::management::{offered_browser_grant_choices, BrowserGrantChoice};
-        use std::collections::BTreeSet;
         const DIR: &str = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/browser-site-access-card-v1"
@@ -1093,13 +1097,9 @@ mod every_card_kind {
                 )
             };
             assert_eq!(all(&choices), expected_ids, "{name}: offered options");
-            let hazards_wire: Vec<String> = hazards
-                .iter()
-                .map(|hazard| hazard.as_str().to_string())
-                .collect();
-            let body = crate::management::browser_grant_question(
+            let body = crate::management::website_offer::requested_question(
                 origins,
-                &hazards_wire,
+                hazards,
                 severity,
                 Urgency::High,
                 &choices,
@@ -1445,11 +1445,15 @@ mod every_card_kind {
 
     #[tokio::test]
     async fn user_browser_site_card_decodes_in_core() {
-        let body = crate::user_browser::site_question(
+        use crate::management::BrowserGrantChoice;
+        let body = crate::user_browser::website_offer::requested_site_question(
             "https://example.net",
             3,
-            &std::collections::BTreeSet::from([HazardClass::CredentialFormSubmit]),
-            true,
+            &BTreeSet::from([HazardClass::CredentialFormSubmit]),
+            &[
+                BrowserGrantChoice::SiteThirtyMinutes,
+                BrowserGrantChoice::OriginAlways,
+            ],
         );
         let params = as_sent(
             CardKind::UserBrowserSite,

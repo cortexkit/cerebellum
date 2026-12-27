@@ -128,7 +128,7 @@ pub(super) fn render_options(
         GrantNeed::Takeover => "the computer",
     };
     let for_a_while = || Phrase::UseAppForAWhile {
-        app: Name::new(app),
+        app: Name::of_app(app),
         time: super::THIRTY_MINUTES,
     };
     offered
@@ -159,7 +159,7 @@ pub(super) fn render_options(
                 ALLOW_ALWAYS => ConsentOption::grant(
                     *id,
                     Phrase::AlwaysAllowApp {
-                        app: Name::new(app),
+                        app: Name::of_app(app),
                     },
                 ),
                 ALLOW_ONCE => {
@@ -168,7 +168,7 @@ pub(super) fn render_options(
                         return Some(ConsentOption::grant(
                             *id,
                             Phrase::AllowInAppForAWhile {
-                                app: Name::new(app),
+                                app: Name::of_app(app),
                                 time: super::THIRTY_MINUTES,
                             },
                         ));

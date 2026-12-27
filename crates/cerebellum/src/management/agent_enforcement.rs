@@ -55,13 +55,9 @@ impl Question {
             )
             .unwrap(),
         );
-        self.body = super::browser_grant_question(
+        self.body = super::website_offer::requested_question(
             &pending.authorized_origins,
-            &pending
-                .disclosed_hazards
-                .iter()
-                .map(|hazard| hazard.as_str().into())
-                .collect::<Vec<_>>(),
+            &pending.disclosed_hazards,
             pending.severity,
             crate::consent_card::Urgency::Normal,
             &pending.choices,
@@ -89,13 +85,9 @@ impl Question {
                 pending.holder.as_ref(),
                 pending.can_record,
             );
-            self.body = super::browser_grant_question(
+            self.body = super::website_offer::requested_question(
                 &pending.authorized_origins,
-                &pending
-                    .disclosed_hazards
-                    .iter()
-                    .map(|hazard| hazard.as_str().to_string())
-                    .collect::<Vec<_>>(),
+                &pending.disclosed_hazards,
                 pending.severity,
                 if self.body["params"]["urgency"] == "normal" {
                     crate::consent_card::Urgency::Normal

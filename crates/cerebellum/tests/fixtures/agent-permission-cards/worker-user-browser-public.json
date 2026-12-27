@@ -11,8 +11,12 @@
       "value": "https://example.com"
     },
     {
-      "label": "Can",
-      "value": "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards"
+      "label": "Edit on the listed sites",
+      "value": "Browse, type and change form fields."
+    },
+    {
+      "label": "Warning",
+      "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
     }
   ],
   "kind": "consent",
@@ -21,10 +25,10 @@
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Up to filling in forms and other changes that can be undone.",
+      "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on example.com for 30 minutes"
+      "label": "Allow on example.com for up to 30 minutes"
     },
     {
       "effect": "decline",
@@ -32,7 +36,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Allow use of https://example.com in your Chrome?",
+  "prompt": "Your Chrome: allow Edit access?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "browser": "user",

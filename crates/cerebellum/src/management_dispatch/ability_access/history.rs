@@ -73,17 +73,17 @@ pub(super) fn report_off(
 #[derive(Default)]
 struct Removed {
     names: Vec<String>,
-    unnamed: Vec<(&'static str, usize)>,
+    unnamed: Vec<(String, usize)>,
 }
 
 impl Removed {
-    fn add(&mut self, label: Option<String>, noun: &'static str) {
+    fn add(&mut self, label: Option<String>, noun: &str) {
         if let Some(label) = label {
             self.names.push(label);
         } else if let Some((_, count)) = self.unnamed.iter_mut().find(|(kind, _)| *kind == noun) {
             *count += 1;
         } else {
-            self.unnamed.push((noun, 1));
+            self.unnamed.push((noun.to_owned(), 1));
         }
     }
 
@@ -93,7 +93,7 @@ impl Removed {
             self.names = self
                 .unnamed
                 .into_iter()
-                .map(|(noun, n)| super::chosen::number(noun, n))
+                .map(|(noun, n)| super::chosen::number(&noun, n))
                 .collect();
             return bounded(title, &self.names, 0);
         }
@@ -155,7 +155,8 @@ pub(super) fn reduction(
                 .map(|option| (offer, section.key, option))
         })
     };
-    let label = |target: &Target| option(target).and_then(|(_, _, item)| clean(&item.label));
+    let label =
+        |target: &Target| option(target).and_then(|(_, _, item)| clean(item.label.english()));
     let mut removed = Removed::default();
     for (before, after, range, target) in [
         (
@@ -172,7 +173,10 @@ pub(super) fn reduction(
         ),
     ] {
         for id in before.iter().filter(|id| !after.contains(id)) {
-            removed.add(label(&target(id.clone())), range.text().item_noun);
+            removed.add(
+                label(&target(id.clone())),
+                &range.text().item_noun.english(),
+            );
         }
     }
     for (key, before) in &saved.picks.stores {
@@ -202,7 +206,10 @@ pub(super) fn reduction(
                 })
             });
             if !covered {
-                removed.add(label(&target), SectionKind::Store(token).text().item_noun);
+                removed.add(
+                    label(&target),
+                    &SectionKind::Store(token).text().item_noun.english(),
+                );
             }
         }
     }
@@ -226,7 +233,7 @@ pub(super) fn reduction(
             } else {
                 None
             };
-            removed.add(label, SectionKind::AppCommands.text().item_noun);
+            removed.add(label, &SectionKind::AppCommands.text().item_noun.english());
         }
     }
     if saved.acts_allowed && !next.acts && !commands_removed {

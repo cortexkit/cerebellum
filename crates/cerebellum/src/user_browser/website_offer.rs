@@ -8,12 +8,13 @@ use crate::authorization::{Severity, OBSERVE};
 use crate::cingulate_client::card::GrantCardRequest;
 use crate::cingulate_client::desk::{DeskSession, Ending, UserBrowserGrant};
 use crate::cingulate_client::subject;
+use crate::consent_card::words::WhichBrowser;
 use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Scope, Target, TargetKind,
     Urgency,
 };
 use crate::management::website_offer::{
-    always_site_label, exact_site_label, website_access_copy, website_option, Counts, Subdomains,
+    website_access_copy, website_option, Counts, Scopes, Subdomains,
 };
 use crate::management::BrowserGrantChoice;
 use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
@@ -137,28 +138,38 @@ impl Context<'_> {
     }
 }
 
-fn site_question(
+/// The card for exactly what a call needs, for tests that don't choose the offer.
+#[cfg(test)]
+pub(crate) fn requested_site_question(
+    origin: &str,
+    tier: u8,
+    hazards: &std::collections::BTreeSet<crate::authorization::HazardClass>,
+    choices: &[BrowserGrantChoice],
+) -> Value {
+    let demand = WebsiteAccessDemand::new(Severity::new(tier, false, false), hazards).unwrap();
+    let site = demand.offer(crate::website_access::WebsiteAccessMode::ByLevel);
+    let public = crate::management::website_offer::public_of(site, choices);
+    site_question(origin, site, public, choices, false)
+}
+
+pub(crate) fn site_question(
     origin: &str,
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,
     choices: &[BrowserGrantChoice],
     escalation: bool,
 ) -> Value {
-    let (prompt, access_facts) = website_access_copy("Your Chrome", site, public, escalation);
+    let (prompt, access_facts) = website_access_copy(WhichBrowser::Yours, site, public, escalation);
     let mut facts = vec![
-        Fact::new(
-            Phrase::Browser,
-            Said::no_phrase_yet("Your own Chrome, signed in as you"),
-        ),
-        Fact::new(Said::no_phrase_yet("Site"), Said::as_written(origin)),
+        Fact::new(Phrase::Browser, Phrase::YourOwnChrome),
+        Fact::new(Phrase::Site, Said::as_written(origin)),
     ];
     facts.extend(access_facts);
-    let exact = exact_site_label(origin);
-    let always = always_site_label(origin);
-    let subdomains = Subdomains::of(&[origin.to_string()]);
+    let origins = [origin.to_string()];
+    let subdomains = Subdomains::of(&origins);
     ConsentCard {
-        title: Said::no_phrase_yet("Allow access in your Chrome"),
-        prompt,
+        title: Phrase::AllowAccessInYourChrome.into(),
+        prompt: prompt.into(),
         target: Target {
             kind: TargetKind::Site,
             label: Said::as_written(origin),
@@ -167,15 +178,23 @@ fn site_question(
         grants: choices
             .iter()
             .map(|&choice| match choice {
-                BrowserGrantChoice::SiteThirtyMinutes => {
-                    website_option(choice, exact, subdomains, site, Counts::Unsaid)
-                }
-                BrowserGrantChoice::OriginAlways => {
-                    website_option(choice, &always, subdomains, site, Counts::Unsaid)
-                }
+                BrowserGrantChoice::SiteThirtyMinutes => website_option(
+                    choice,
+                    Scopes::exact(&origins),
+                    subdomains,
+                    site,
+                    Counts::Unsaid,
+                ),
+                BrowserGrantChoice::OriginAlways => website_option(
+                    choice,
+                    Scopes::always(&origins),
+                    subdomains,
+                    site,
+                    Counts::Unsaid,
+                ),
                 _ => website_option(
                     choice,
-                    "",
+                    Scopes::default(),
                     Subdomains::None,
                     public.expect("offered public terms"),
                     Counts::Unsaid,

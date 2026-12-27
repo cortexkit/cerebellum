@@ -65,6 +65,12 @@ for example, “Choose at least one calendar first.” The Cingulate card's
 greyed Allow reads “Choose at least one calendar first.” The noun is display
 only and is not part of `picks_digest`.
 
+`item_kind` beside it says the same as a word that never changes, so that an app can
+have a whole sentence of its own for each kind: `app`, `site`, `mail_command`,
+`calendar`, `reminder_list`, `contact_group`, `chat`, `mailbox` or `email_address`.
+An app that doesn't know the word uses `item_noun`. Only `choices` replies have it: it
+never stands on a card and isn't part of `picks_digest`.
+
 ## Optional section and option members
 
 A section or option may carry these members. Each is absent unless it applies,

@@ -51,7 +51,7 @@ pub(super) async fn choices(
         "reach_digest": version.reach_digest,
         "acts": version.acts,
         "sections": [{
-            "key": KEY, "label": LABEL, "item_noun": ITEM_NOUN,
+            "key": KEY, "label": LABEL, "item_noun": ITEM_NOUN, "item_kind": "email_address",
             "options": options, "min": 1, "max": 1,
             "input": {"kind": "email", "max_bytes": MAX_MAIL_ADDRESS_BYTES, "hint": HINT},
         }],

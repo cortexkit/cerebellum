@@ -1,4 +1,955 @@
 {
+  "ability-calendars": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "calendar",
+          "key": "calendar",
+          "kind": "ability.store.calendar",
+          "label": "Calendars it may read",
+          "max": 4,
+          "min": 0,
+          "options": [
+            {
+              "id": "s3b5cda16b1f7c34ca05651f8",
+              "label": "Work"
+            },
+            {
+              "id": "s4409881a9ae9b3f732cb5b7a",
+              "label": "Family · iCloud"
+            },
+            {
+              "id": "s73bf671d66dcb9bbbdaec576",
+              "label": "Family · Google"
+            },
+            {
+              "detail": "cedar@example.com",
+              "id": "s90e8e2e643d0543557306bd7",
+              "label": "Ho[li]‮days (all)"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-calendar\",\"sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:98f6c9109e5977f4b53796c3d9d7f784185404bbefaae44982c7d040f33a94a6",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-calendar"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Calendar"
+    },
+    "title": "Let Cedar use Calendar?",
+    "urgency": "normal"
+  },
+  "ability-chats": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "chat",
+          "key": "conversation",
+          "kind": "ability.store.conversation",
+          "label": "Chats it may read",
+          "max": 1,
+          "min": 1,
+          "options": [
+            {
+              "id": "sfa7622bc7dca556607092fc1",
+              "label": "All chats"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-messages\",\"sha256:79aaa132ad47daf1b09c93663066b4d29d1f58d53edcdaf96f5859f44398a5fd\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:8de17124afbba2da158fbfafc6819b564a946ad5a8b79b8083defe21178e91d9",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.\nTo choose specific people instead, turn Messages on in Abilities.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-messages"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Messages"
+    },
+    "title": "Let Cedar use Messages?",
+    "urgency": "normal"
+  },
+  "ability-contact-groups": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "contact group",
+          "key": "group",
+          "kind": "ability.store.group",
+          "label": "Contact groups it may read",
+          "max": 4,
+          "min": 0,
+          "options": [
+            {
+              "id": "s35fdc535ab7f1bcd532794f7",
+              "label": "Work"
+            },
+            {
+              "id": "s4bdc5780d54cb21daf9d9cc5",
+              "label": "Family · iCloud"
+            },
+            {
+              "id": "s973f4e569987bb0db74a4d90",
+              "label": "Family · Google"
+            },
+            {
+              "detail": "cedar@example.com",
+              "id": "se5e9909d5317d43909ce286a",
+              "label": "Ho[li]‮days (all)"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-contacts\",\"sha256:7b8a73b8ac85691e1d49ccdd40b51571d3f80a20833764e5a104988e3c082c3e\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:b16f8ca5a9baa3a7eba59cf4bdadfd43908ab9fc65f46dd49c0d3d53c536c959",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-contacts"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Contacts"
+    },
+    "title": "Let Cedar use Contacts?",
+    "urgency": "normal"
+  },
+  "ability-for-an-unnamed-fonso": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "app",
+          "key": "apps",
+          "kind": "ability.apps",
+          "label": "Apps it may use",
+          "max": 2,
+          "min": 0,
+          "options": [
+            {
+              "id": "0",
+              "label": "Editor · com.example.Editor (ABCDE12345)"
+            },
+            {
+              "id": "1",
+              "label": "com.example.Viewer"
+            }
+          ]
+        },
+        {
+          "item_noun": "site",
+          "key": "sites",
+          "kind": "ability.sites",
+          "label": "Sites it may open",
+          "max": 2,
+          "min": 0,
+          "options": [
+            {
+              "id": "0",
+              "label": "https://example.com"
+            },
+            {
+              "id": "1",
+              "label": "https://example.org"
+            }
+          ]
+        },
+        {
+          "item_noun": "command",
+          "key": "app_commands",
+          "kind": "ability.app_commands",
+          "label": "Writing in Apple Mail",
+          "max": 2,
+          "min": 2,
+          "options": [
+            {
+              "id": "create_draft",
+              "label": "Create a draft email in Mail"
+            },
+            {
+              "id": "send",
+              "label": "Send an email in Mail"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@acme/ability-window\",\"sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:16b27ca1e29f52f65e3a8269f3401758a96099706f7278d72aef2cc66910f99b",
+    "prompt": "@acme · version 1.0.0\nNot audited by CortexKit.\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@acme/ability-window"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Test window"
+    },
+    "title": "Allow Test window?",
+    "urgency": "normal"
+  },
+  "ability-mailboxes": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "mailbox",
+          "key": "mailbox",
+          "kind": "ability.store.mailbox",
+          "label": "Mail it may read",
+          "max": 17,
+          "min": 0,
+          "options": [
+            {
+              "id": "s1714a73c78e4e394d2bbaf8c",
+              "label": "Another account · all mailboxes except Junk, Spam and Trash",
+              "name": "Another account"
+            },
+            {
+              "id": "s12d1fe332683fe9a73452b3d",
+              "in": "s1714a73c78e4e394d2bbaf8c",
+              "label": "Another account · Inbox",
+              "name": "Inbox"
+            },
+            {
+              "id": "s554d3b241f0bc9450ff3a008",
+              "label": "Another account 1 · all mailboxes except Junk, Spam and Trash",
+              "name": "Another account 1"
+            },
+            {
+              "id": "s9003ef61605364d6fa605d60",
+              "in": "s554d3b241f0bc9450ff3a008",
+              "label": "Another account 1 · Inbox",
+              "name": "Inbox"
+            },
+            {
+              "id": "s41977ae5dff44c664d2ffabf",
+              "label": "Another account 2 · all mailboxes except Junk, Spam and Trash",
+              "name": "Another account 2"
+            },
+            {
+              "id": "s437a6693c40e59339eaa9079",
+              "in": "s41977ae5dff44c664d2ffabf",
+              "label": "Another account 2 · Mailbox",
+              "name": "Mailbox"
+            },
+            {
+              "id": "s4ba1039e571fe33562374e07",
+              "label": "Google · all mailboxes except Junk, Spam and Trash",
+              "name": "Google"
+            },
+            {
+              "id": "s1e17ea7a506955f43b9b3d3c",
+              "in": "s4ba1039e571fe33562374e07",
+              "label": "Google · Inbox · 1",
+              "name": "Inbox"
+            },
+            {
+              "id": "s4bf314bf984ff976a209459b",
+              "label": "Google · all mailboxes except Junk, Spam and Trash · 2",
+              "name": "Google"
+            },
+            {
+              "id": "sf152222eeac6cc3f1ac83fcf",
+              "in": "s4bf314bf984ff976a209459b",
+              "label": "Google · Inbox · 2",
+              "name": "Inbox"
+            },
+            {
+              "detail": "ada@example.com",
+              "id": "s7798cf4faf44e88ee514a702",
+              "label": "iCloud (ada@example.com) · all mailboxes except Junk, Spam and Trash",
+              "name": "iCloud"
+            },
+            {
+              "id": "s19ef9084a21b8ee114fcbb11",
+              "in": "s7798cf4faf44e88ee514a702",
+              "label": "iCloud (ada@example.com) · Inbox",
+              "name": "Inbox"
+            },
+            {
+              "id": "sfbb09793bc31c90c7a00e093",
+              "in": "s7798cf4faf44e88ee514a702",
+              "label": "iCloud (ada@example.com) · Junk",
+              "name": "Junk",
+              "stays_out": true
+            },
+            {
+              "detail": "cedar@example.com",
+              "id": "s3332a0c446eec8483eecaad3",
+              "label": "iCloud (cedar@example.com) · all mailboxes except Junk, Spam and Trash",
+              "name": "iCloud"
+            },
+            {
+              "id": "s5bfc01eef9699cfe752ef22b",
+              "in": "s3332a0c446eec8483eecaad3",
+              "label": "iCloud (cedar@example.com) · Inbox",
+              "name": "Inbox"
+            },
+            {
+              "id": "s755ba0d1e98fb424b1088715",
+              "label": "On My Mac · Drafts"
+            },
+            {
+              "id": "sd7e1ccb0aa33a065e4cd2698",
+              "label": "Another account · Alone"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-mail\",\"sha256:43d6fb28102e78f5e5ab2de044061cb928c366cd17595f6daeb2184e39696360\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:4d7d139b46692946b184ab3da76c24e9021b03d9c741a337b03526bc70504bce",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-mail"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Mail"
+    },
+    "title": "Let Cedar use Mail?",
+    "urgency": "normal"
+  },
+  "ability-mailboxes-in-a-flat-list": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "mailbox",
+          "key": "mailbox",
+          "kind": "ability.store.mailbox",
+          "label": "Mail it may read",
+          "max": 17,
+          "min": 0,
+          "options": [
+            {
+              "id": "s1714a73c78e4e394d2bbaf8c",
+              "label": "Another account · all mailboxes except Junk, Spam and Trash"
+            },
+            {
+              "id": "s12d1fe332683fe9a73452b3d",
+              "label": "Another account · Inbox"
+            },
+            {
+              "id": "s554d3b241f0bc9450ff3a008",
+              "label": "Another account 1 · all mailboxes except Junk, Spam and Trash"
+            },
+            {
+              "id": "s9003ef61605364d6fa605d60",
+              "label": "Another account 1 · Inbox"
+            },
+            {
+              "id": "s41977ae5dff44c664d2ffabf",
+              "label": "Another account 2 · all mailboxes except Junk, Spam and Trash"
+            },
+            {
+              "id": "s437a6693c40e59339eaa9079",
+              "label": "Another account 2 · Mailbox"
+            },
+            {
+              "id": "s4ba1039e571fe33562374e07",
+              "label": "Google · all mailboxes except Junk, Spam and Trash"
+            },
+            {
+              "id": "s1e17ea7a506955f43b9b3d3c",
+              "label": "Google · Inbox · 1"
+            },
+            {
+              "id": "s4bf314bf984ff976a209459b",
+              "label": "Google · all mailboxes except Junk, Spam and Trash · 2"
+            },
+            {
+              "id": "sf152222eeac6cc3f1ac83fcf",
+              "label": "Google · Inbox · 2"
+            },
+            {
+              "id": "s7798cf4faf44e88ee514a702",
+              "label": "iCloud (ada@example.com) · all mailboxes except Junk, Spam and Trash"
+            },
+            {
+              "id": "s19ef9084a21b8ee114fcbb11",
+              "label": "iCloud (ada@example.com) · Inbox"
+            },
+            {
+              "id": "sfbb09793bc31c90c7a00e093",
+              "label": "iCloud (ada@example.com) · Junk"
+            },
+            {
+              "id": "s3332a0c446eec8483eecaad3",
+              "label": "iCloud (cedar@example.com) · all mailboxes except Junk, Spam and Trash"
+            },
+            {
+              "id": "s5bfc01eef9699cfe752ef22b",
+              "label": "iCloud (cedar@example.com) · Inbox"
+            },
+            {
+              "id": "s755ba0d1e98fb424b1088715",
+              "label": "On My Mac · Drafts"
+            },
+            {
+              "id": "sd7e1ccb0aa33a065e4cd2698",
+              "label": "Another account · Alone"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-mail\",\"sha256:43d6fb28102e78f5e5ab2de044061cb928c366cd17595f6daeb2184e39696360\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:da6288934228749a828cbf5b9270cd9d08958dddb8b276bb8841666f80858dab",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-mail"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Mail"
+    },
+    "title": "Let Cedar use Mail?",
+    "urgency": "normal"
+  },
+  "ability-mailboxes-on-linux": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "mailbox",
+          "key": "mailbox",
+          "kind": "ability.store.mailbox",
+          "label": "Mailboxes it may read",
+          "max": 2,
+          "min": 0,
+          "options": [
+            {
+              "id": "s19ef9084a21b8ee114fcbb11",
+              "label": "iCloud (ada@example.com) · Inbox"
+            },
+            {
+              "id": "sfbb09793bc31c90c7a00e093",
+              "label": "iCloud (ada@example.com) · Junk"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-mail\",\"sha256:43d6fb28102e78f5e5ab2de044061cb928c366cd17595f6daeb2184e39696360\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:71baf6555fb5720e844949b426284171865b78a942278a17792edeb0d1bef0c4",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-mail"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Mail"
+    },
+    "title": "Let Cedar use Mail?",
+    "urgency": "normal"
+  },
+  "ability-mailboxes-too-many": {
+    "sha256": "b9ab7494e5840f6f23ea84d813e74ba708934339f788386da527be8f2889c71b"
+  },
+  "ability-of-another-publisher": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "app",
+          "key": "apps",
+          "kind": "ability.apps",
+          "label": "Apps it may use",
+          "max": 2,
+          "min": 0,
+          "options": [
+            {
+              "id": "0",
+              "label": "Editor · com.example.Editor (ABCDE12345)"
+            },
+            {
+              "id": "1",
+              "label": "com.example.Viewer"
+            }
+          ]
+        },
+        {
+          "item_noun": "site",
+          "key": "sites",
+          "kind": "ability.sites",
+          "label": "Sites it may open",
+          "max": 2,
+          "min": 0,
+          "options": [
+            {
+              "id": "0",
+              "label": "https://example.com"
+            },
+            {
+              "id": "1",
+              "label": "https://example.org"
+            }
+          ]
+        },
+        {
+          "item_noun": "command",
+          "key": "app_commands",
+          "kind": "ability.app_commands",
+          "label": "Writing in Apple Mail",
+          "max": 2,
+          "min": 2,
+          "options": [
+            {
+              "id": "create_draft",
+              "label": "Create a draft email in Mail"
+            },
+            {
+              "id": "send",
+              "label": "Send an email in Mail"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@acme/ability-window\",\"sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:16b27ca1e29f52f65e3a8269f3401758a96099706f7278d72aef2cc66910f99b",
+    "prompt": "@acme · version 1.0.0\nNot audited by CortexKit.\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@acme/ability-window"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Test window"
+    },
+    "title": "Let Cedar use Test window?",
+    "urgency": "normal"
+  },
+  "ability-one-calendar": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "calendar",
+          "key": "calendar",
+          "kind": "ability.store.calendar",
+          "label": "Calendars it may read",
+          "max": 1,
+          "min": 0,
+          "options": [
+            {
+              "id": "s3b5cda16b1f7c34ca05651f8",
+              "label": "Work"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-calendar\",\"sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:ccef1b53151982a768d14e543342b0cc619bf7eb14d0cacdc1bf8dda642f55b2",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-calendar"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Calendar"
+    },
+    "title": "Let Cedar use Calendar?",
+    "urgency": "normal"
+  },
+  "ability-one-contact-group": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "contact group",
+          "key": "group",
+          "kind": "ability.store.group",
+          "label": "Contact groups it may read",
+          "max": 1,
+          "min": 0,
+          "options": [
+            {
+              "id": "s35fdc535ab7f1bcd532794f7",
+              "label": "Work"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-contacts\",\"sha256:7b8a73b8ac85691e1d49ccdd40b51571d3f80a20833764e5a104988e3c082c3e\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:930a0321202d39577fde29fc978a3527353d57575be06c8b632c52e9689f82b1",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-contacts"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Contacts"
+    },
+    "title": "Let Cedar use Contacts?",
+    "urgency": "normal"
+  },
+  "ability-one-mailbox": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "mailbox",
+          "key": "mailbox",
+          "kind": "ability.store.mailbox",
+          "label": "Mail it may read",
+          "max": 2,
+          "min": 0,
+          "options": [
+            {
+              "detail": "ada@example.com",
+              "id": "s7798cf4faf44e88ee514a702",
+              "label": "iCloud · all mailboxes except Junk, Spam and Trash",
+              "name": "iCloud"
+            },
+            {
+              "id": "s19ef9084a21b8ee114fcbb11",
+              "in": "s7798cf4faf44e88ee514a702",
+              "label": "iCloud (ada@example.com) · Inbox",
+              "name": "Inbox"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-mail\",\"sha256:43d6fb28102e78f5e5ab2de044061cb928c366cd17595f6daeb2184e39696360\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:21cae4b2eeab4d1e95b510e1d3fc9f3cf7992cda7506851390e7c7af6c013a83",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-mail"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Mail"
+    },
+    "title": "Allow Mail?",
+    "urgency": "normal"
+  },
+  "ability-one-reminder-list": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "reminder list",
+          "key": "list",
+          "kind": "ability.store.list",
+          "label": "Reminder lists it may read",
+          "max": 1,
+          "min": 0,
+          "options": [
+            {
+              "id": "s2775461b5f5121de4a6ddeb5",
+              "label": "Work"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-reminders\",\"sha256:f748c13841eb8418d14ee59627008a50039d5620b7ac3b2b5d4b884b72aa249a\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:28ca1f449a26413d83dc0d78c76c3de2aa596e97de9a832d76f42ce8c0d28119",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-reminders"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Reminders"
+    },
+    "title": "Let Cedar use Reminders?",
+    "urgency": "normal"
+  },
+  "ability-reminder-lists": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "reminder list",
+          "key": "list",
+          "kind": "ability.store.list",
+          "label": "Reminder lists it may read",
+          "max": 4,
+          "min": 0,
+          "options": [
+            {
+              "id": "s2775461b5f5121de4a6ddeb5",
+              "label": "Work"
+            },
+            {
+              "id": "s371b937c24cf07b205b69e0e",
+              "label": "Family · iCloud"
+            },
+            {
+              "id": "s1c270b7b01ea4e11123f0393",
+              "label": "Family · Google"
+            },
+            {
+              "detail": "cedar@example.com",
+              "id": "s931c0c5681b4163d3da0f85b",
+              "label": "Ho[li]‮days (all)"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"agent-cedar\",\"@cortexkit/ability-reminders\",\"sha256:f748c13841eb8418d14ee59627008a50039d5620b7ac3b2b5d4b884b72aa249a\",false]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:715f950cf795e8bb89e46ba0a170e632acc5f96a68ba4b0e4d4fe7a12814dfbd",
+    "prompt": "@cortexkit · version 1.0.0\nIt can read.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-reminders"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Reminders"
+    },
+    "title": "Let Cedar use Reminders?",
+    "urgency": "normal"
+  },
   "app": {
     "default": "deny",
     "expires_in_ms": 1800000,
@@ -454,6 +1405,69 @@
     "title": "Allow app control",
     "urgency": "high"
   },
+  "app-without-a-readable-name": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "unknown"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use an app without a readable name for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow an app without a readable name"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to an app without a readable name?",
+    "scope": {
+      "app": "​"
+    },
+    "target": {
+      "kind": "app",
+      "label": "an app without a readable name"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
   "browser-profiles-moved": {
     "default": "deny",
     "expires_in_ms": 1800000,
@@ -555,6 +1569,306 @@
     },
     "title": "Browser profiles moved",
     "urgency": "normal"
+  },
+  "email": {
+    "default": "deny",
+    "expires_in_ms": 10000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Send",
+        "once": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't send"
+      }
+    ],
+    "prompt": "Send this email with Apple Mail?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.send"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Send email with Apple Mail",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve."
+    },
+    "urgency": "high"
+  },
+  "email-always": {
+    "default": "deny",
+    "expires_in_ms": 10000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Send",
+        "once": true
+      },
+      {
+        "effect": "grant",
+        "id": "always_exact",
+        "label": "Always allow emails to anna@example.com",
+        "require_presence": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't send"
+      }
+    ],
+    "prompt": "Send this email with Apple Mail?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.send"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Send email with Apple Mail",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve."
+    },
+    "urgency": "high"
+  },
+  "email-always-on-all-computers": {
+    "default": "deny",
+    "expires_in_ms": 10000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Send",
+        "once": true
+      },
+      {
+        "effect": "grant",
+        "grant": {
+          "computers": [
+            "studio",
+            "laptop"
+          ]
+        },
+        "id": "always_exact",
+        "label": "Always allow emails to anna@example.com",
+        "local_label": "Always allow emails to anna@example.com on this computer",
+        "require_presence": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't send"
+      }
+    ],
+    "prompt": "Send this email with Apple Mail?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.send"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Send email with Apple Mail",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve."
+    },
+    "urgency": "high"
+  },
+  "email-always-on-this-computer": {
+    "default": "deny",
+    "expires_in_ms": 10000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Send",
+        "once": true
+      },
+      {
+        "effect": "grant",
+        "id": "always_exact",
+        "label": "Always allow emails to anna@example.com on this computer",
+        "require_presence": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't send"
+      }
+    ],
+    "prompt": "Send this email with Apple Mail?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.send"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Send email with Apple Mail",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve."
+    },
+    "urgency": "high"
+  },
+  "email-reply": {
+    "default": "deny",
+    "expires_in_ms": 10000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Reply",
+        "once": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't reply"
+      }
+    ],
+    "prompt": "Send this reply with Apple Mail?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.reply"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Reply to this email?",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve."
+    },
+    "urgency": "high"
+  },
+  "email-reply-not-proven": {
+    "default": "deny",
+    "expires_in_ms": 10000,
+    "facts": [
+      {
+        "label": "Note",
+        "value": "Alfonso can't tell whether this email really comes from this address."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Reply",
+        "once": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't reply"
+      }
+    ],
+    "prompt": "Send this reply with Apple Mail?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.reply"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Reply to this email?",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve."
+    },
+    "urgency": "high"
+  },
+  "email-reply-with-notes": {
+    "default": "deny",
+    "expires_in_ms": 10000,
+    "facts": [
+      {
+        "label": "Note",
+        "value": "This email was already answered. Alfonso couldn't check this email. It may be faked or already answered. This looks like an automatic email. Maybe nobody reads the answer."
+      },
+      {
+        "label": "Original email",
+        "value": "Mail adds it below the reply."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Reply",
+        "once": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't reply"
+      }
+    ],
+    "prompt": "Send this reply with Apple Mail?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.reply"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Reply to this email?",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve."
+    },
+    "urgency": "high"
   },
   "login-capture": {
     "default": "deny",
@@ -900,6 +2214,63 @@
     "title": "Allow mouse and keyboard control",
     "urgency": "high"
   },
+  "mouse-in-an-app-without-a-readable-name": {
+    "default": "deny",
+    "expires_in_ms": 300000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Fixture Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "This covers the use of your mouse in an app without a readable name for the next 30 minutes. an app without a readable name may come to the front during that time."
+      },
+      {
+        "label": "To stop",
+        "value": "Touch your mouse or keyboard."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_once",
+        "label": "Allow in an app without a readable name for 30 minutes"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow use of your mouse in an app without a readable name for 30 minutes?",
+    "scope": {
+      "app": "com.example.Editor",
+      "duration_ms": 1800000,
+      "takeover": "mouse"
+    },
+    "target": {
+      "kind": "app",
+      "label": "an app without a readable name"
+    },
+    "title": "Allow mouse control in an app without a readable name for 30 minutes",
+    "urgency": "high"
+  },
   "mouse-in-one-app": {
     "default": "deny",
     "expires_in_ms": 300000,
@@ -1154,7 +2525,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1203,7 +2574,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1252,7 +2623,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1301,7 +2672,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1399,7 +2770,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1550,6 +2921,1789 @@
       "label": "Ghostty"
     },
     "title": "Allow app control",
+    "urgency": "high"
+  },
+  "website-browse": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Browse on the listed sites",
+        "value": "Read pages and click ordinary links and buttons."
+      },
+      {
+        "label": "Browse on eligible public sites",
+        "value": "Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Browse access on the listed sites, or Browse on eligible public sites?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 2
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-browse-site": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Browse on the listed sites",
+        "value": "Read pages and click ordinary links and buttons."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Browse access?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 2
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-edit": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Edit on eligible public sites",
+        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access on the listed sites, or Edit on eligible public sites?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-edit-more": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Edit on eligible public sites",
+        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: increase access to Edit on the listed sites, or Edit on eligible public sites?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-edit-more-site": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: increase access to Edit?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-edit-site": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-exact": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on http://localhost:3000 for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields.",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on http://localhost:3000"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "http://localhost:3000"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "http://localhost:3000"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-full": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Full site access on the listed sites",
+        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
+      },
+      {
+        "label": "Edit on eligible public sites",
+        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?",
+    "scope": {
+      "hazards": [
+        "credential_form_submit",
+        "financial_form_submit",
+        "unverified_form_contents"
+      ],
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 4
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-full-more": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Full site access on the listed sites",
+        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
+      },
+      {
+        "label": "Edit on eligible public sites",
+        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: switch to Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?",
+    "scope": {
+      "hazards": [
+        "credential_form_submit",
+        "financial_form_submit",
+        "unverified_form_contents"
+      ],
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 4
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-full-more-site": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Full site access on the listed sites",
+        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: switch to Full site access, including sign-in and payment forms?",
+    "scope": {
+      "hazards": [
+        "credential_form_submit",
+        "financial_form_submit",
+        "unverified_form_contents"
+      ],
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 4
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-full-site": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Full site access on the listed sites",
+        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Full site access, including sign-in and payment forms?",
+    "scope": {
+      "hazards": [
+        "credential_form_submit",
+        "financial_form_submit",
+        "unverified_form_contents"
+      ],
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 4
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-on-all-computers": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Edit on eligible public sites",
+        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "grant": {
+          "computers": [
+            "studio",
+            "laptop"
+          ]
+        },
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains",
+        "local_label": "Always allow on example.com and its subdomains on this computer"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "grant": {
+          "computers": [
+            "studio",
+            "laptop"
+          ]
+        },
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites",
+        "local_label": "Always allow on eligible public sites on this computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access on the listed sites, or Edit on eligible public sites?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-on-this-computer": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Edit on eligible public sites",
+        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains on this computer"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites on this computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access on the listed sites, or Edit on eligible public sites?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "website-with-a-local-page": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Your own network",
+        "value": "This page also shows content from your own network. If you allow it, the Fonso sees that, too."
+      },
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-exact": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on http://localhost:3000 and example.com:8443 for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields.",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on http://localhost:3000 and example.com:8443"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "http://localhost:3000",
+        "https://example.com:8443"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "http://localhost:3000 and example.com:8443"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-mixed": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on http://localhost:3000, example.com, example.org and 10.0.0.5 for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Entries that include subdomains: only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "grant": {
+          "computers": [
+            "studio",
+            "laptop"
+          ]
+        },
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5",
+        "local_label": "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5 on this computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "http://localhost:3000",
+        "https://example.com",
+        "https://example.org",
+        "https://10.0.0.5"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "http://localhost:3000, example.com, example.org and 10.0.0.5"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-of-one-domain": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com and shop.example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://example.com",
+        "https://shop.example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com and shop.example.com"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-one-with-subdomains": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com and http://localhost:3000 for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Entries that include subdomains: only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains, and on http://localhost:3000"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://example.com",
+        "http://localhost:3000"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com and http://localhost:3000"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-too-long": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for up to 30 minutes on the sites listed below"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).\nSites with their subdomains: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on the sites listed below"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://a-rather-long-name-of-a-shop-0.org",
+        "https://a-rather-long-name-of-a-shop-1.org",
+        "https://a-rather-long-name-of-a-shop-2.org",
+        "https://a-rather-long-name-of-a-shop-3.org",
+        "https://a-rather-long-name-of-a-shop-4.org",
+        "https://a-rather-long-name-of-a-shop-5.org",
+        "https://a-rather-long-name-of-a-shop-6.org",
+        "https://a-rather-long-name-of-a-shop-7.org",
+        "https://a-rather-long-name-of-a-shop-8.org"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-too-long-exact": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: a-rather-long-name-of-a-shop-0.example:8443, a-rather-long-name-of-a-shop-1.example:8443, a-rather-long-name-of-a-shop-2.example:8443, a-rather-long-name-of-a-shop-3.example:8443, a-rather-long-name-of-a-shop-4.example:8443, a-rather-long-name-of-a-shop-5.example:8443, a-rather-long-name-of-a-shop-6.example:8443, a-rather-long-name-of-a-shop-7.example:8443 and a-rather-long-name-of-a-shop-8.example:8443",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for up to 30 minutes on the sites listed below"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields.\nSites: a-rather-long-name-of-a-shop-0.example:8443, a-rather-long-name-of-a-shop-1.example:8443, a-rather-long-name-of-a-shop-2.example:8443, a-rather-long-name-of-a-shop-3.example:8443, a-rather-long-name-of-a-shop-4.example:8443, a-rather-long-name-of-a-shop-5.example:8443, a-rather-long-name-of-a-shop-6.example:8443, a-rather-long-name-of-a-shop-7.example:8443 and a-rather-long-name-of-a-shop-8.example:8443",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on the sites listed below"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://a-rather-long-name-of-a-shop-0.example:8443",
+        "https://a-rather-long-name-of-a-shop-1.example:8443",
+        "https://a-rather-long-name-of-a-shop-2.example:8443",
+        "https://a-rather-long-name-of-a-shop-3.example:8443",
+        "https://a-rather-long-name-of-a-shop-4.example:8443",
+        "https://a-rather-long-name-of-a-shop-5.example:8443",
+        "https://a-rather-long-name-of-a-shop-6.example:8443",
+        "https://a-rather-long-name-of-a-shop-7.example:8443",
+        "https://a-rather-long-name-of-a-shop-8.example:8443"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "a-rather-long-name-of-a-shop-0.example:8443, a-rather-long-name-of-a-shop-1.example:8443, a-rather-long-name-of-a-shop-2.example:8443, a-rather-long-name-of-a-shop-3.example:8443, a-rather-long-name-of-a-shop-4.example:8443, a-rather-long-name-of-a-shop-5.example:8443, a-rather-long-name-of-a-shop-6.example:8443, a-rather-long-name-of-a-shop-7.example:8443 and a-rather-long-name-of-a-shop-8.example:8443"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-too-long-mixed": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, http://localhost:3000, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for up to 30 minutes on the sites listed below"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Entries that include subdomains: only over HTTPS on the standard port (443).\nSites with their subdomains: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org\nSites: http://localhost:3000",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on the sites listed below on this computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://a-rather-long-name-of-a-shop-0.org",
+        "https://a-rather-long-name-of-a-shop-1.org",
+        "https://a-rather-long-name-of-a-shop-2.org",
+        "https://a-rather-long-name-of-a-shop-3.org",
+        "http://localhost:3000",
+        "https://a-rather-long-name-of-a-shop-4.org",
+        "https://a-rather-long-name-of-a-shop-5.org",
+        "https://a-rather-long-name-of-a-shop-6.org",
+        "https://a-rather-long-name-of-a-shop-7.org",
+        "https://a-rather-long-name-of-a-shop-8.org"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, http://localhost:3000, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-too-many": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites: some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for up to 30 minutes on the sites listed below"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).\nSites with their subdomains: some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on the sites listed below"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://some-shop-0.org",
+        "https://some-shop-1.org",
+        "https://some-shop-2.org",
+        "https://some-shop-3.org",
+        "https://some-shop-4.org",
+        "https://some-shop-5.org",
+        "https://some-shop-6.org",
+        "https://some-shop-7.org",
+        "https://some-shop-8.org",
+        "https://some-shop-9.org",
+        "https://some-shop-10.org",
+        "https://some-shop-11.org",
+        "https://some-shop-12.org",
+        "https://some-shop-13.org",
+        "https://some-shop-14.org",
+        "https://some-shop-15.org",
+        "https://some-shop-16.org",
+        "https://some-shop-17.org",
+        "https://some-shop-18.org",
+        "https://some-shop-19.org",
+        "https://some-shop-20.org"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "websites-with-subdomains": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com and example.org for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and example.org and their subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Fonso's own browser: allow Edit access?",
+    "scope": {
+      "origins": [
+        "https://example.com",
+        "https://example.org"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com and example.org"
+    },
+    "title": "Allow browser access",
+    "urgency": "high"
+  },
+  "your-chrome-browse": {
+    "default": "deny",
+    "expires_in_ms": 120000,
+    "facts": [
+      {
+        "label": "Browser",
+        "value": "Your own Chrome, signed in as you"
+      },
+      {
+        "label": "Site",
+        "value": "https://example.com"
+      },
+      {
+        "label": "Browse on the listed sites",
+        "value": "Read pages and click ordinary links and buttons."
+      },
+      {
+        "label": "Browse on eligible public sites",
+        "value": "Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Your Chrome: allow Browse access on the listed sites, or Browse on eligible public sites?",
+    "scope": {
+      "browser": "user",
+      "hazards": [],
+      "origins": [
+        "https://example.com"
+      ],
+      "severity_tier": 2
+    },
+    "target": {
+      "kind": "site",
+      "label": "https://example.com"
+    },
+    "title": "Allow access in your Chrome",
+    "urgency": "high"
+  },
+  "your-chrome-edit": {
+    "default": "deny",
+    "expires_in_ms": 120000,
+    "facts": [
+      {
+        "label": "Browser",
+        "value": "Your own Chrome, signed in as you"
+      },
+      {
+        "label": "Site",
+        "value": "https://example.com"
+      },
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Edit on eligible public sites",
+        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Your Chrome: allow Edit access on the listed sites, or Edit on eligible public sites?",
+    "scope": {
+      "browser": "user",
+      "hazards": [],
+      "origins": [
+        "https://example.com"
+      ],
+      "severity_tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "https://example.com"
+    },
+    "title": "Allow access in your Chrome",
+    "urgency": "high"
+  },
+  "your-chrome-edit-more": {
+    "default": "deny",
+    "expires_in_ms": 120000,
+    "facts": [
+      {
+        "label": "Browser",
+        "value": "Your own Chrome, signed in as you"
+      },
+      {
+        "label": "Site",
+        "value": "https://example.com"
+      },
+      {
+        "label": "Edit on the listed sites",
+        "value": "Browse, type and change form fields."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Your Chrome: increase access to Edit?",
+    "scope": {
+      "browser": "user",
+      "hazards": [],
+      "origins": [
+        "https://example.com"
+      ],
+      "severity_tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "https://example.com"
+    },
+    "title": "Allow access in your Chrome",
+    "urgency": "high"
+  },
+  "your-chrome-exact": {
+    "default": "deny",
+    "expires_in_ms": 120000,
+    "facts": [
+      {
+        "label": "Browser",
+        "value": "Your own Chrome, signed in as you"
+      },
+      {
+        "label": "Site",
+        "value": "http://localhost:3000"
+      },
+      {
+        "label": "Browse on the listed sites",
+        "value": "Read pages and click ordinary links and buttons."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on http://localhost:3000 for up to 30 minutes"
+      },
+      {
+        "detail": "Browse: Read pages and click ordinary links and buttons.",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on http://localhost:3000"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Your Chrome: allow Browse access?",
+    "scope": {
+      "browser": "user",
+      "hazards": [],
+      "origins": [
+        "http://localhost:3000"
+      ],
+      "severity_tier": 2
+    },
+    "target": {
+      "kind": "site",
+      "label": "http://localhost:3000"
+    },
+    "title": "Allow access in your Chrome",
+    "urgency": "high"
+  },
+  "your-chrome-full": {
+    "default": "deny",
+    "expires_in_ms": 120000,
+    "facts": [
+      {
+        "label": "Browser",
+        "value": "Your own Chrome, signed in as you"
+      },
+      {
+        "label": "Site",
+        "value": "https://example.com"
+      },
+      {
+        "label": "Full site access on the listed sites",
+        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Your Chrome: allow Full site access, including sign-in and payment forms?",
+    "scope": {
+      "browser": "user",
+      "hazards": [
+        "credential_form_submit",
+        "financial_form_submit",
+        "unverified_form_contents"
+      ],
+      "origins": [
+        "https://example.com"
+      ],
+      "severity_tier": 4
+    },
+    "target": {
+      "kind": "site",
+      "label": "https://example.com"
+    },
+    "title": "Allow access in your Chrome",
+    "urgency": "high"
+  },
+  "your-chrome-full-more": {
+    "default": "deny",
+    "expires_in_ms": 120000,
+    "facts": [
+      {
+        "label": "Browser",
+        "value": "Your own Chrome, signed in as you"
+      },
+      {
+        "label": "Site",
+        "value": "https://example.com"
+      },
+      {
+        "label": "Full site access on the listed sites",
+        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
+      },
+      {
+        "label": "Edit on eligible public sites",
+        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
+      },
+      {
+        "label": "Warning",
+        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow on example.com for up to 30 minutes"
+      },
+      {
+        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow on example.com and its subdomains"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_30m",
+        "label": "Allow on eligible public sites for up to 30 minutes"
+      },
+      {
+        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "allow_all_sites_always",
+        "label": "Always allow on eligible public sites"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Your Chrome: switch to Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?",
+    "scope": {
+      "browser": "user",
+      "hazards": [
+        "credential_form_submit",
+        "financial_form_submit",
+        "unverified_form_contents"
+      ],
+      "origins": [
+        "https://example.com"
+      ],
+      "severity_tier": 4
+    },
+    "target": {
+      "kind": "site",
+      "label": "https://example.com"
+    },
+    "title": "Allow access in your Chrome",
     "urgency": "high"
   }
 }
