@@ -159,6 +159,10 @@ impl CaptureBrowser for LocalPageBrowser {
         self.real.cookie_names_for_origin(origin, deadline_ms)
     }
 
+    fn has_open_tab(&mut self, deadline_ms: u64) -> Result<bool, CaptureDriveError> {
+        self.real.has_open_tab(deadline_ms)
+    }
+
     fn cookie_request_header(
         &mut self,
         url: &str,

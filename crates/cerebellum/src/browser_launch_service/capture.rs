@@ -460,6 +460,18 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
         capture_drive(driver.load_in_background_tab(url, deadline_ms))
     }
 
+    fn has_open_tab(
+        &mut self,
+        deadline_ms: u64,
+    ) -> Result<bool, crate::login_capture::CaptureDriveError> {
+        let driver = self
+            .process
+            .driver
+            .as_mut()
+            .ok_or(crate::login_capture::CaptureDriveError::BrowserEnded)?;
+        capture_drive(driver.has_open_tab(deadline_ms))
+    }
+
     fn liveness(&mut self) -> crate::browser_launch::BrowserProcessLiveness {
         // A failed reap consumed the child handle without proving the
         // browser gone, so its absence below says nothing.

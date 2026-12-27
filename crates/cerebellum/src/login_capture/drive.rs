@@ -96,6 +96,8 @@ impl Trouble {
     }
 }
 
+pub(super) const CLOSED_WITHOUT_SIGN_IN: &str = "The browser window was closed before a finished sign-in was seen, so nothing was saved. Ask the person whether they still want to sign in. Capture again only if they do.";
+
 /// The refusal when the sign-in window couldn't be shown to the person.
 pub(super) fn present_refusal(trouble: Trouble) -> Value {
     const ASK_FIRST: &str =

@@ -1664,15 +1664,28 @@ async fn an_unreadable_opening_field_cannot_nominate_a_capture_login() {
 
 #[tokio::test]
 async fn a_closed_window_ends_with_no_login_observed_and_nothing_written() {
-    let fixture = fixture();
-    *fixture.launcher.script.lock().unwrap() = BrowserScript {
-        exits_at_poll: Some(1),
-        ..BrowserScript::default()
-    };
-    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
-    assert_eq!(outcome.reply["outcome"], "no_login_observed");
-    nothing_captured(&fixture);
-    assert!(fixture.events.contains_prefix("profile_deleted"));
+    // Chrome ends with its last window, or goes on without one. With the second,
+    // nobody could sign in, and the Fonso waited until the time was up.
+    for (exits_at_poll, closes_window_at_poll) in [(Some(1), None), (None, Some(1))] {
+        let fixture = fixture();
+        *fixture.launcher.script.lock().unwrap() = BrowserScript {
+            exits_at_poll,
+            closes_window_at_poll,
+            ..BrowserScript::default()
+        };
+        let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+        assert_eq!(outcome.reply["outcome"], "no_login_observed");
+        assert!(
+            outcome.reply["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("window was closed"),
+            "{}",
+            outcome.reply
+        );
+        nothing_captured(&fixture);
+        assert!(fixture.events.contains_prefix("profile_deleted"));
+    }
 }
 
 /// A liveness reading that fails says nothing about the window, so the handoff

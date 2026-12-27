@@ -933,9 +933,13 @@ pub trait CaptureBrowser: Send {
         url: &str,
         deadline_ms: u64,
     ) -> Result<SessionProbe, CaptureDriveError>;
+    /// Whether the browser still has a tab for the person. Chrome can go on
+    /// running after its last window was closed: always on a Mac, and on Windows
+    /// while something else keeps it.
+    fn has_open_tab(&mut self, deadline_ms: u64) -> Result<bool, CaptureDriveError>;
     /// Whether the browser process is running, has gone (for instance because
-    /// the person closed the window), or cannot be told. Only `Gone` ends the
-    /// handoff.
+    /// the person closed the window), or cannot be told. Only `Gone`, or a
+    /// browser without any tab, ends the handoff.
     fn liveness(&mut self) -> crate::browser_launch::BrowserProcessLiveness;
     /// Terminate and reap the browser and close its launch record. Safe to
     /// call more than once.
@@ -2163,6 +2167,9 @@ impl CaptureModule {
                 return record.after_capture_cancellation(disposal);
             }
             return match unverified {
+                None if word == "no_login_observed" => {
+                    record.ended(word, Some(drive::CLOSED_WITHOUT_SIGN_IN))
+                }
                 None => record.ended(word, None),
                 Some(failure) => record.ended_unverified(word, &request.fetch_url, failure),
             };
@@ -2417,6 +2424,13 @@ impl CaptureModule {
                 let still_open = Poll::Open {
                     saw_credential_field: saw,
                 };
+                let Some(cap) = read_cap(deadline_ms, end) else {
+                    return still_open;
+                };
+                // The person closed the window, so nobody can sign in any more.
+                if browser.has_open_tab(cap) == Ok(false) {
+                    return Poll::Exited;
+                }
                 // Read failures leave the handoff open, as they do for
                 // `browser.present`: a page mid-navigation fails a read.
                 let Some(cap) = read_cap(deadline_ms, end) else {

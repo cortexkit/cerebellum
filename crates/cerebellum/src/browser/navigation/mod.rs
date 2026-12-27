@@ -2413,6 +2413,23 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         Ok(())
     }
 
+    /// Whether the browser has any tab. Asked of the browser itself, so it needs
+    /// no page that still answers.
+    pub(crate) fn has_open_tab(&mut self, deadline_ms: u64) -> Result<bool, NavigationDriveError> {
+        let mut clock = SystemNavigationClock;
+        let deadline = clock
+            .now()
+            .checked_add(Duration::from_millis(deadline_ms))
+            .ok_or(NavigationDriveError::CdpFailure)?;
+        let targets = self.command("Target.getTargets", None, None, deadline, None, &mut clock)?;
+        Ok(targets
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .ok_or(NavigationDriveError::CdpFailure)?
+            .iter()
+            .any(|target| target["type"] == "page"))
+    }
+
     fn main_frame_url_with_clock<C: NavigationClock>(
         &mut self,
         context_key: &str,
