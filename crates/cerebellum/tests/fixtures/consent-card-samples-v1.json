@@ -538,7 +538,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Use the Fonso browser profiles at their new location?\nKeeps 1 browser profiles.",
+    "prompt": "Use the Fonso browser profiles at their new location?\nKeeps 1 browser profile.",
     "scope": {
       "generation": 7,
       "new_identity": {
@@ -1154,7 +1154,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14T22:13:20.250Z"
+        "value": "2023-11-14 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1203,7 +1203,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14T22:13:20.250Z"
+        "value": "2023-11-14 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1252,7 +1252,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14T22:13:20.250Z"
+        "value": "2023-11-14 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1301,7 +1301,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14T22:13:20.250Z"
+        "value": "2023-11-14 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -1399,7 +1399,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14T22:13:20.250Z"
+        "value": "2023-11-14 22:13 UTC"
       },
       {
         "label": "Checked",

@@ -6,15 +6,16 @@ use std::time::Duration;
 
 #[cfg(not(test))]
 use cerebellum_linux::session;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Ending, RaisedCard};
-use crate::consent_card::{Fact, Said};
+use crate::consent_card::{Fact, Phrase};
 
-const LABEL: &str = "Accessibility";
-const SENTENCE: &str =
-    "This also switches on your desktop's accessibility support, so that Fonsos can see your apps.";
+/// What the card says about the setting.
+fn disclosure() -> Fact {
+    Fact::new(Phrase::Accessibility, Phrase::SwitchesAccessibilityOn)
+}
 
 static SWITCHED_ON: AtomicBool = AtomicBool::new(false);
 static SWITCH_FAILED: AtomicBool = AtomicBool::new(false);
@@ -62,8 +63,7 @@ async fn read_switch() -> Option<bool> {
 
 pub(crate) fn with_disclosure(mut body: Value, state: Option<bool>) -> Value {
     if state == Some(false) {
-        let fact = Fact::new(Said::no_phrase_yet(LABEL), Said::no_phrase_yet(SENTENCE));
-        crate::consent_card::add_fact(&mut body, &fact);
+        crate::consent_card::add_fact(&mut body, &disclosure());
     }
     body
 }
@@ -72,11 +72,9 @@ pub(crate) fn with_disclosure(mut body: Value, state: Option<bool>) -> Value {
 /// new card. Older approval apps already render this same facts array.
 pub(crate) fn disclosed(kind: CardKind, params: &Value) -> bool {
     app_card(kind)
-        && params["facts"].as_array().is_some_and(|facts| {
-            facts
-                .iter()
-                .any(|fact| fact["label"] == LABEL && fact["value"] == SENTENCE)
-        })
+        && params["facts"]
+            .as_array()
+            .is_some_and(|facts| facts.contains(&json!(disclosure())))
 }
 
 fn app_card(kind: CardKind) -> bool {
@@ -164,7 +162,7 @@ mod tests {
     use super::*;
     use crate::cingulate_client::card::GrantCardRequest;
     use crate::computer_grants::{question_body, GrantNeed, ALLOW_ONCE, COMPUTER_30M, DENY};
-    use serde_json::json;
+
     use std::time::Duration;
 
     #[test]

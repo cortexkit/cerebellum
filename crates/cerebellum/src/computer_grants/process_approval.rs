@@ -12,6 +12,7 @@ use super::{
     Subject,
 };
 use crate::agent_grants::GrantHolder;
+use crate::consent_card::Phrase;
 use crate::scope_watch::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::MonoInstant;
@@ -22,8 +23,6 @@ use std::sync::{
 use std::time::Duration;
 
 pub(super) const ALLOW_RUNNING_APP: &str = "allow_running_app";
-pub(super) const LABEL: &str = "Allow until the app closes";
-pub(super) const WARNING: &str = "Other programs can change this app's files";
 
 /// Why an approval counts only for the running process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -37,9 +36,9 @@ pub enum ProcessApprovalReason {
 
 impl ProcessApprovalReason {
     /// The line under the choice on the card.
-    pub(super) fn warning(self) -> &'static str {
+    pub(super) fn warning(self) -> Phrase {
         match self {
-            Self::FilesCanChange => WARNING,
+            Self::FilesCanChange => Phrase::OtherProgramsCanChangeIt,
             Self::SharedRuntime => super::shared_runtimes::WARNING,
         }
     }

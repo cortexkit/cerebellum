@@ -4,7 +4,7 @@ use super::*;
 use crate::agent_grants::GrantHolder;
 use crate::cingulate_client::answer_time::{self, Applying, THIRTY_MINUTES_MS};
 use crate::cingulate_client::live_call::SessionKey;
-use crate::consent_card::{Fact, Said, Scope, Target, TargetKind};
+use crate::consent_card::{Fact, Name, Phrase, Said, Scope, Target, TargetKind};
 use crate::scope_watch::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::{MonoInstant, MonotonicClock};
@@ -165,16 +165,15 @@ impl Question {
         }
     }
 
-    pub(super) fn card_fields(&self) -> (Said, Said, Target, Scope) {
+    pub(super) fn card_fields(&self) -> (Phrase, Phrase, Target, Scope) {
+        let app = Name::new(self.app());
+        let time = THIRTY_MINUTES;
         (
-            Said::no_phrase_yet(format!(
-                "Allow mouse control in {} for 30 minutes",
-                self.app()
-            )),
-            Said::no_phrase_yet(format!(
-                "Allow use of your mouse in {} for 30 minutes?",
-                self.app()
-            )),
+            Phrase::AllowMouseInApp {
+                app: app.clone(),
+                time,
+            },
+            Phrase::AskForMouseInApp { app, time },
             Target {
                 kind: TargetKind::App,
                 label: Said::as_written(self.app()),
@@ -186,12 +185,12 @@ impl Question {
         )
     }
 
-    pub(super) fn disclosure(&self) -> Said {
+    pub(super) fn disclosure(&self) -> Phrase {
         // Cingulate displays the requester separately from these card facts.
-        Said::no_phrase_yet(format!(
-            "This covers the use of your mouse in {app} for the next 30 minutes. {app} may come to the front during that time.",
-            app = self.app(),
-        ))
+        Phrase::MouseInAppCovers {
+            app: Name::new(self.app()),
+            time: THIRTY_MINUTES,
+        }
     }
 
     pub(super) fn provenance(&self) -> [Fact; 2] {

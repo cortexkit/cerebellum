@@ -517,50 +517,48 @@ const IMPORT_DECLINE: &str = "deny";
 /// hand; `presence` says which browsers hold a login and why the others can't
 /// give one.
 pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPresence]) -> Value {
-    use crate::consent_card::*;
+    use crate::consent_card::{words::BrowserLogin, *};
     let mut grants: Vec<_> = presence
         .iter()
         .filter(|b| b.transfer == "available")
         .map(|b| {
             ConsentOption::grant(
                 format!("transfer:{}", b.browser),
-                Said::no_phrase_yet(format!("Copy my login from {}", b.name)),
+                Phrase::CopyLoginFrom {
+                    browser: Name::new(&b.name),
+                },
             )
         })
         .collect();
-    grants.push(ConsentOption::grant(
-        "hand_off",
-        Said::no_phrase_yet("I'll sign in myself"),
-    ));
+    grants.push(ConsentOption::grant("hand_off", Phrase::ISignInMyself));
     let mut facts: Vec<_> = presence
         .iter()
         .map(|b| {
             Fact::new(
                 Said::as_written(&b.name),
-                Said::no_phrase_yet(match b.reason {
-                    Some("different_keychain_item") => "can't be copied (different keychain)",
-                    Some("session_only") if b.session_rows > 0 => "only a temporary login is saved",
-                    Some("session_only") => "nothing saved",
-                    Some("os_protected") => "The operating system protects this browser's data",
-                    Some("unreadable") => "can't read saved logins",
-                    Some("safari_transfer_unsupported") => "can't be copied from Safari",
-                    _ if b.transfer == "available" => "login available",
-                    _ => "can't be copied",
-                }),
+                Phrase::BrowserState {
+                    state: match b.reason {
+                        Some("different_keychain_item") => BrowserLogin::OtherKeychain,
+                        Some("session_only") if b.session_rows > 0 => BrowserLogin::Temporary,
+                        Some("session_only") => BrowserLogin::NothingSaved,
+                        Some("os_protected") => BrowserLogin::ProtectedBySystem,
+                        Some("unreadable") => BrowserLogin::Unreadable,
+                        Some("safari_transfer_unsupported") => BrowserLogin::Safari,
+                        _ if b.transfer == "available" => BrowserLogin::Available,
+                        _ => BrowserLogin::NotCopyable,
+                    },
+                },
             )
         })
         .collect();
-    facts.push(Fact::new(
-        Said::no_phrase_yet("Privacy"),
-        Said::no_phrase_yet("No cookie value is read by any Fonso or worker"),
-    ));
-    facts.push(Fact::new(
-        Said::no_phrase_yet("From"),
-        Said::no_phrase_yet("A browser on this computer."),
-    ));
+    facts.push(Fact::new(Phrase::Privacy, Phrase::NoCookieIsRead));
+    facts.push(Fact::new(Phrase::From, Phrase::ABrowserOnThisComputer));
     ConsentCard {
-        title: Said::no_phrase_yet("Copy a login"),
-        prompt: Said::no_phrase_yet(format!("Copy your {host} login into the Fonso browser?")),
+        title: Phrase::CopyALogin.into(),
+        prompt: Phrase::AskToCopyLogin {
+            site: Name::new(host),
+        }
+        .into(),
         target: Target {
             kind: TargetKind::Site,
             label: Said::as_written(host),

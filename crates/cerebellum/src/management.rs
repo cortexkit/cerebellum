@@ -2547,7 +2547,7 @@ impl ManagementPlane {
             "agent_project_id": preview.agent_project_id,
             "sequence": preview.sequence,
             "reason": preview.reason.as_str(),
-            "launched_at": preview.launched_at,
+            "launched_at": preview.launched_at.map(crate::browser_session::render_rfc3339_millis),
             "evidence": preview.evidence.as_json(),
         });
         if !can_raise_card {
@@ -3019,32 +3019,28 @@ fn browser_grant_scope(
 fn profile_root_rebind_card(
     root_path: &str,
     record_count: usize,
-    prompt: String,
+    prompt: crate::consent_card::Said,
     scope: crate::consent_card::Scope,
 ) -> Value {
     use crate::consent_card::*;
     ConsentCard {
-        title: Said::no_phrase_yet("Browser profiles moved"),
-        prompt: Said::no_phrase_yet(prompt),
+        title: Phrase::BrowserProfilesMoved.into(),
+        prompt,
         target: Target {
             kind: TargetKind::Machine,
-            label: Said::no_phrase_yet("the Fonso browser profiles"),
+            label: Phrase::TheFonsoBrowserProfiles.into(),
         },
         facts: vec![
-            Fact::new(Said::no_phrase_yet("Location"), Said::as_written(root_path)),
+            Fact::new(Phrase::Location, Said::as_written(root_path)),
             Fact::new(
-                Said::no_phrase_yet("Profiles affected"),
-                Said::no_phrase_yet(record_count.to_string()),
+                Phrase::ProfilesAffected,
+                Phrase::NumberOfProfiles {
+                    count: record_count as u64,
+                },
             ),
-            Fact::new(
-                Said::no_phrase_yet("Limit"),
-                Said::no_phrase_yet("Only Fonso browser profiles are affected."),
-            ),
+            Fact::new(Phrase::Limit, Phrase::OnlyFonsoProfiles),
         ],
-        grants: vec![ConsentOption::grant(
-            "allow",
-            Said::no_phrase_yet("Use them here"),
-        )],
+        grants: vec![ConsentOption::grant("allow", Phrase::UseThemHere)],
         decline: ConsentOption::decline("deny", Phrase::DontAllow),
         expires_in: PHONE_CONSENT_DEADLINE,
         material_damage: true,
@@ -3057,12 +3053,15 @@ fn profile_root_rebind_card(
     .render()
 }
 
-const REBIND_PROMPT: &str = "Use the Fonso browser profiles at their new location?";
-
 /// The question on the Windows card, which has a second line.
 #[cfg(any(windows, test))]
-fn windows_rebind_prompt(record_count: usize) -> String {
-    format!("{REBIND_PROMPT}\nKeeps {record_count} browser profiles.")
+fn windows_rebind_prompt(record_count: usize) -> crate::consent_card::Said {
+    use crate::consent_card::{Phrase, Said};
+    let count = record_count as u64;
+    Said::lines([
+        Phrase::AskToUseProfilesHere.into(),
+        Phrase::KeepsProfiles { count }.into(),
+    ])
 }
 
 /// The card about moved profiles as either system makes it, for tests of cards.
@@ -3071,7 +3070,7 @@ pub(crate) fn sample_rebind_question(root_path: &str, record_count: usize, windo
     let prompt = if windows {
         windows_rebind_prompt(record_count)
     } else {
-        REBIND_PROMPT.into()
+        crate::consent_card::Phrase::AskToUseProfilesHere.into()
     };
     let scope = crate::consent_card::Scope::new()
         .with("old_identity", json!({"digest": "a1b2c3"}))
@@ -3085,7 +3084,7 @@ pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindRepo
     profile_root_rebind_card(
         root_path,
         preview.record_count,
-        REBIND_PROMPT.into(),
+        crate::consent_card::Phrase::AskToUseProfilesHere.into(),
         profile_root_rebind_scope(preview),
     )
 }
@@ -3132,31 +3131,25 @@ fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Sco
 pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     use crate::consent_card::*;
     ConsentCard {
-        title: Said::no_phrase_yet("Fix the Fonso browser"),
-        prompt: Said::no_phrase_yet("Clear the stuck record so the Fonso browser can open again?"),
+        title: Phrase::FixTheFonsoBrowser.into(),
+        prompt: Phrase::AskToClearTheRecord.into(),
         target: Target {
             kind: TargetKind::Machine,
-            label: Said::no_phrase_yet("the Fonso browser profile"),
+            label: Phrase::TheFonsoBrowserProfile.into(),
         },
         facts: vec![
             Fact::new(
-                Said::no_phrase_yet("Browser launched"),
-                Said::no_phrase_yet(
-                    preview
-                        .launched_at
-                        .as_deref()
-                        .unwrap_or("Time not recorded"),
-                ),
+                Phrase::BrowserLaunched,
+                preview
+                    .launched_at
+                    .map_or(Phrase::TimeNotRecorded, |at| Phrase::LaunchedAt { at }),
             ),
-            Fact::new(Said::no_phrase_yet("Checked"), Said::no_phrase_yet(clearance_evidence_text(&preview.evidence))),
-            Fact::new(
-                Said::no_phrase_yet("Why"),
-                Said::no_phrase_yet("After a restart, CortexKit couldn't confirm the last Fonso browser had closed."),
-            ),
-            Fact::new(Said::no_phrase_yet("Before clearing"), Said::no_phrase_yet("These checks run again.")),
+            Fact::new(Phrase::Checked, clearance_checks(&preview.evidence)),
+            Fact::new(Phrase::Why, Phrase::LastBrowserNotConfirmedClosed),
+            Fact::new(Phrase::BeforeClearing, Phrase::ChecksRunAgain),
         ],
-        grants: vec![ConsentOption::grant("clear", Said::no_phrase_yet("Clear it"))],
-        decline: ConsentOption::decline("keep", Said::no_phrase_yet("Keep it locked")),
+        grants: vec![ConsentOption::grant("clear", Phrase::ClearIt)],
+        decline: ConsentOption::decline("keep", Phrase::KeepItLocked),
         expires_in: PHONE_CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,
@@ -3173,36 +3166,26 @@ pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     .render()
 }
 
-fn clearance_evidence_text(evidence: &crate::launch_recovery::ProfileEvidence) -> String {
-    let readings = evidence.as_json();
-    let processes = readings["processes"]["reading"].as_str().unwrap_or("");
-    let lock = readings["singleton_lock"]["reading"].as_str().unwrap_or("");
-    format!(
-        "{}; {}",
-        clearance_process_text(processes),
-        clearance_lock_text(lock)
-    )
-}
-
-fn clearance_process_text(reading: &str) -> &'static str {
-    match reading {
-        "none_names_profile" => "No running program is using the Fonso browser profile",
-        "named_by" => "A running program is using the Fonso browser profile",
-        "unreadable" => "The running programs could not all be checked",
-        _ => "The running programs could not be checked",
-    }
-}
-
-fn clearance_lock_text(reading: &str) -> &'static str {
-    match reading {
-        "absent" => "The browser's lock file is gone",
-        "pid_not_alive" => "The browser's lock points to a program that has closed",
-        // The program is still running; it just isn't a browser, so the lock is stale.
-        "pid_not_a_browser" => "The browser's lock points to a program that isn't a browser",
-        "live_browser" => "The browser's lock points to a running browser",
-        "other_host" => "The browser's lock was created on another computer",
-        "unreadable" => "The browser's lock could not be read",
-        _ => "The browser's lock could not be checked",
+fn clearance_checks(
+    evidence: &crate::launch_recovery::ProfileEvidence,
+) -> crate::consent_card::Phrase {
+    use crate::consent_card::words::{LockCheck, Phrase, ProgramCheck};
+    use crate::launch_recovery::{ProcessReading, SingletonLockReading};
+    Phrase::BrowserChecks {
+        programs: match evidence.processes {
+            ProcessReading::NoneNamesDirectory { .. } => ProgramCheck::NoneUsesIt,
+            ProcessReading::NamedBy { .. } => ProgramCheck::OneUsesIt,
+            ProcessReading::Unreadable => ProgramCheck::NotAllChecked,
+        },
+        lock: match evidence.singleton_lock {
+            SingletonLockReading::Absent => LockCheck::Gone,
+            SingletonLockReading::PidNotAlive { .. } => LockCheck::ClosedProgram,
+            // The program is still running; it just isn't a browser, so the lock is stale.
+            SingletonLockReading::PidNotABrowser { .. } => LockCheck::OtherProgram,
+            SingletonLockReading::LiveBrowser { .. } => LockCheck::RunningBrowser,
+            SingletonLockReading::OtherHost => LockCheck::OtherComputer,
+            SingletonLockReading::Unreadable => LockCheck::Unreadable,
+        },
     }
 }
 
@@ -3901,7 +3884,7 @@ mod tests {
                 singleton_lock: L::Absent,
             };
             assert_eq!(
-                clearance_evidence_text(&evidence),
+                clearance_checks(&evidence).english(),
                 format!("{expected}; The browser's lock file is gone")
             );
         }
@@ -3930,18 +3913,10 @@ mod tests {
                 singleton_lock: reading,
             };
             assert_eq!(
-                clearance_evidence_text(&evidence),
+                clearance_checks(&evidence).english(),
                 format!("No running program is using the Fonso browser profile; {expected}")
             );
         }
-        assert_eq!(
-            clearance_process_text("future diagnostic 12345"),
-            "The running programs could not be checked"
-        );
-        assert_eq!(
-            clearance_lock_text("future diagnostic 12345"),
-            "The browser's lock could not be checked"
-        );
     }
 
     struct Fixed(TargetResolution);

@@ -7,6 +7,8 @@
 
 use cerebellum_computer::platform::windows_principal::{self, Principal};
 
+use crate::consent_card::Phrase;
+
 /// Read from the programs themselves.
 const MACOS: &[&str] = &[
     // Python of Apple's developer tools
@@ -26,7 +28,7 @@ const MACOS: &[&str] = &[
 ];
 
 /// What the choice on such a program's card says.
-pub(super) const WARNING: &str = "Different apps can run in this program";
+pub(super) const WARNING: Phrase = Phrase::DifferentAppsRunInIt;
 
 /// Whether an identity names such a program, also on Windows, where an earlier
 /// version saved a lasting yes for some. The identities of the systems never

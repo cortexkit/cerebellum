@@ -7,7 +7,8 @@ use serde_json::json;
 use super::super::samples;
 use super::super::{ConsentOption, Fact, LateExecution, Scope, Target, TargetKind, Urgency};
 use super::*;
-use crate::cingulate_client::card::CardKind;
+use crate::cingulate_client::card::fixtures::FixtureCard;
+use crate::cingulate_client::features::CingulateFeatures;
 
 /// Check that `words` has a valid text for each text of a filed card and no others, as
 /// the table in Cingulate's `consent-requester-v2` (0.89.0) lists them.
@@ -107,21 +108,25 @@ fn list_of_phrases() -> cortexkit_causes::CauseList {
     cortexkit_causes::CauseList::parse(crate::printed_causes()).unwrap()
 }
 
-/// The kinds of card whose texts all have phrases.
-const COMPLETE: &[CardKind] = &[CardKind::LoginCapture];
-
 #[test]
-fn the_facts_cover_every_text_of_a_card_or_none() {
+fn the_facts_cover_every_text_of_each_card() {
     for sample in samples::all() {
         let words = sample.body.get("words");
-        assert_eq!(
-            words.is_some(),
-            COMPLETE.contains(&sample.kind),
-            "{}",
-            sample.name
-        );
-        if let Some(words) = words {
-            assert_words_cover(sample.name, &sample.body["params"], words);
+        let words = words.unwrap_or_else(|| panic!("{}: only in English", sample.name));
+        assert_words_cover(sample.name, &sample.body["params"], words);
+
+        // The same for what a service gets that can't take every choice.
+        for option_group in [true, false] {
+            let features = CingulateFeatures {
+                option_group,
+                card_words: true,
+                ..Default::default()
+            };
+            let deadline = Duration::from_secs(60);
+            let filed = FixtureCard::from_body(sample.kind, &sample.body, deadline, None, None)
+                .unwrap_or_else(|error| panic!("{}: {error:?}", sample.name))
+                .for_features(features);
+            assert_words_cover(sample.name, &filed.params, &filed.params["words"]);
         }
     }
 }
@@ -252,6 +257,47 @@ fn a_strangers_name_stands_in_the_value_exactly_as_in_the_english() {
 }
 
 #[test]
+fn a_hostile_name_is_the_same_in_every_text_of_its_card() {
+    let samples = samples::all();
+    let sample = samples
+        .iter()
+        .find(|sample| sample.name == "app-with-a-hostile-name");
+    let body = &sample.unwrap().body;
+    let name = body["params"]["target"]["label"].as_str().unwrap();
+    assert_ne!(name, samples::HOSTILE_NAME);
+    let named = [
+        ("/prompt", "/words/prompt"),
+        ("/options/0/label", "/words/options/allow_30m/label"),
+        ("/options/1/label", "/words/options/allow_always/label"),
+    ];
+    for (english, words) in named {
+        let english = body["params"].pointer(english).unwrap().as_str().unwrap();
+        assert!(english.contains(name), "{english}");
+        assert_eq!(body.pointer(words).unwrap()["values"]["app"], name);
+    }
+}
+
+#[test]
+fn numbers_and_moments_stand_in_the_values() {
+    let sent = |phrase: Phrase| Said::from(phrase).sent().unwrap()["values"].clone();
+    for (count, english) in [
+        (0, "Keeps 0 browser profiles."),
+        (1, "Keeps 1 browser profile."),
+        (2, "Keeps 2 browser profiles."),
+    ] {
+        let phrase = Phrase::KeepsProfiles { count };
+        assert_eq!(phrase.english(), english);
+        assert_eq!(sent(phrase), json!({"count": count}));
+    }
+    let launched = Phrase::LaunchedAt {
+        at: UNIX_EPOCH + Duration::from_millis(1_700_000_000_250),
+    };
+    assert_eq!(launched.english(), "2023-11-14 22:13 UTC");
+    assert_eq!(sent(launched), json!({"at": 1_700_000_000_250_u64}));
+    assert_eq!(minutes(&Duration::from_secs(60)), "1 minute");
+}
+
+#[test]
 fn a_fonso_without_a_name_is_left_out_of_the_values() {
     let said = |fonso| Said::from(Phrase::TerminalRunsCommands { fonso });
     let nobody = said(None);
@@ -355,12 +401,7 @@ fn texts_without_a_phrase_are_counted() {
     let expected = [
         ("ability_use/host_command/mail/send/card.rs", 11),
         ("cingulate_client/card.rs", 6),
-        ("computer_grants.rs", 15),
-        ("computer_grants/cards.rs", 12),
-        ("computer_grants/linux_accessibility.rs", 2),
-        ("computer_grants/timed_takeover.rs", 3),
-        ("login_import.rs", 9),
-        ("management.rs", 30),
+        ("management.rs", 8),
         ("management/website_offer.rs", 14),
         ("user_browser.rs", 9),
         ("user_browser/website_offer.rs", 3),

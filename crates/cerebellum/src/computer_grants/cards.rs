@@ -31,20 +31,16 @@ impl AppProvenance {
         let publisher = self
             .publisher
             .as_deref()
-            .and_then(|line| finished_or(line, MAX_APP_NAME_BYTES, clean_publisher))
-            .unwrap_or_else(|| "unknown".into());
+            .and_then(|line| finished_or(line, MAX_APP_NAME_BYTES, clean_publisher));
         let app = self
             .identifier
             .as_deref()
             .and_then(|line| finished_or(line, MAX_APP_IDENTIFIER_BYTES, clean_app_identifier))
-            .or_else(|| clean_app_identifier(identity))
-            .unwrap_or_else(|| "unknown".into());
+            .or_else(|| clean_app_identifier(identity));
+        let known = |line: Option<String>| line.map_or(Phrase::Unknown.into(), Said::as_written);
         [
-            Fact::new(
-                Said::no_phrase_yet("Publisher"),
-                Said::as_written(publisher),
-            ),
-            Fact::new(Said::no_phrase_yet("App"), Said::as_written(app)),
+            Fact::new(Phrase::Publisher, known(publisher)),
+            Fact::new(Phrase::App, known(app)),
         ]
     }
 
@@ -145,42 +141,55 @@ pub(super) fn render_options(
                         return None;
                     };
                     let label = if need.is_terminal() {
-                        for_a_while().into()
+                        for_a_while()
                     } else {
-                        Said::no_phrase_yet(super::process_approval::LABEL)
+                        Phrase::AllowUntilAppCloses
                     };
                     ConsentOption::grant(*id, label)
-                        .with_detail(Said::no_phrase_yet(code.process_approval_reason().warning()))
+                        .with_detail(code.process_approval_reason().warning())
                 }
                 ALLOW_30M => {
                     let option = ConsentOption::grant(*id, for_a_while());
                     if need.is_shared_runtime() {
-                        option.with_detail(Said::no_phrase_yet(super::shared_runtimes::WARNING))
+                        option.with_detail(super::shared_runtimes::WARNING)
                     } else {
                         option
                     }
                 }
-                ALLOW_ALWAYS => ConsentOption::grant(*id, Said::no_phrase_yet(format!("Always allow {app}"))),
+                ALLOW_ALWAYS => ConsentOption::grant(
+                    *id,
+                    Phrase::AlwaysAllowApp {
+                        app: Name::new(app),
+                    },
+                ),
                 ALLOW_ONCE => {
                     #[cfg(takeover_timed_approval_reviewed)]
                     if let Some(app) = timed_app {
                         return Some(ConsentOption::grant(
                             *id,
-                            Said::no_phrase_yet(format!("Allow in {app} for 30 minutes")),
+                            Phrase::AllowInAppForAWhile {
+                                app: Name::new(app),
+                                time: super::THIRTY_MINUTES,
+                            },
                         ));
                     }
                     let label = if matches!(need, GrantNeed::Takeover) {
-                        "Allow this takeover once"
+                        Phrase::AllowThisTakeoverOnce
                     } else {
-                        "Allow this call once"
+                        Phrase::AllowThisCallOnce
                     };
-                    ConsentOption::grant(*id, Said::no_phrase_yet(label))
+                    ConsentOption::grant(*id, label)
                 }
-                COMPUTER_30M => ConsentOption::grant(*id, Said::no_phrase_yet("Use the whole computer for 30 minutes"))
-                    .with_detail(whole_computer_detail(need, fonso))
-                    .danger(),
-                COMPUTER_ALWAYS => ConsentOption::grant(*id, Said::no_phrase_yet("Always allow the whole computer"))
-                    .with_detail(Said::no_phrase_yet("Covers every app except terminals, including taking over your mouse and keyboard."))
+                COMPUTER_30M => ConsentOption::grant(
+                    *id,
+                    Phrase::UseComputerForAWhile {
+                        time: super::THIRTY_MINUTES,
+                    },
+                )
+                .with_detail(whole_computer_detail(need, fonso))
+                .danger(),
+                COMPUTER_ALWAYS => ConsentOption::grant(*id, Phrase::AlwaysAllowComputer)
+                    .with_detail(Phrase::CoversEveryAppButTerminals)
                     .danger(),
                 _ => return None,
             })
@@ -192,8 +201,7 @@ pub(super) fn render_options(
 /// nothing else on the card of another app says. A terminal's own card already
 /// says it as a fact.
 fn whole_computer_detail(need: &GrantNeed, fonso: Option<&Fonso>) -> Said {
-    let covers =
-        Said::no_phrase_yet("Covers every app, including taking over your mouse and keyboard.");
+    let covers = Said::from(Phrase::CoversEveryApp);
     if need.is_terminal() {
         return covers;
     }

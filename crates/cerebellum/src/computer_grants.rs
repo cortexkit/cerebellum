@@ -3312,8 +3312,10 @@ fn question_body_for_scope(
     use crate::consent_card::*;
     let (title, prompt, target, deadline) = match need {
         GrantNeed::App { display_name, .. } => (
-            Said::no_phrase_yet("Allow app control"),
-            Said::no_phrase_yet(format!("Allow access to {display_name}?")),
+            Phrase::AllowAppControl,
+            Phrase::AskForApp {
+                app: Name::new(display_name),
+            },
             Target {
                 kind: TargetKind::App,
                 label: Said::as_written(display_name),
@@ -3321,11 +3323,11 @@ fn question_body_for_scope(
             APP_QUESTION_DEADLINE,
         ),
         GrantNeed::Takeover => (
-            Said::no_phrase_yet("Allow mouse and keyboard control"),
-            Said::no_phrase_yet("Allow control of your mouse and keyboard?"),
+            Phrase::AllowMouseAndKeyboard,
+            Phrase::AskForMouseAndKeyboard,
             Target {
                 kind: TargetKind::Machine,
-                label: Said::no_phrase_yet("your mouse and keyboard"),
+                label: Phrase::YourMouseAndKeyboard.into(),
             },
             TAKEOVER_QUESTION_DEADLINE,
         ),
@@ -3344,7 +3346,10 @@ fn question_body_for_scope(
         timed_takeover.map(timed_takeover::Question::app),
     );
     let mut facts = if signature_changed {
-        vec![Fact::new(Said::no_phrase_yet("Application changed"), Said::no_phrase_yet("This application's code signature has changed since it was approved, so it may not be the application you approved"))]
+        vec![Fact::new(
+            Phrase::ApplicationChanged,
+            Phrase::SignatureHasChanged,
+        )]
     } else {
         vec![]
     };
@@ -3355,21 +3360,14 @@ fn question_body_for_scope(
             ..
         } => {
             facts.extend(code.provenance().facts(bundle_identity));
-            facts.push(Fact::new(
-                Said::no_phrase_yet("Covers"),
-                Said::no_phrase_yet("Reading and acting inside this app."),
-            ));
+            facts.push(Fact::new(Phrase::Covers, Phrase::ReadingAndActingInApp));
             if need.is_terminal() {
-                facts.push(Fact::new(
-                    Said::no_phrase_yet("Commands"),
-                    terminal_apps::warning(fonso),
-                ));
+                facts.push(Fact::new(Phrase::Commands, terminal_apps::warning(fonso)));
             }
         }
         GrantNeed::Takeover => {
-            const WHOLE_SCREEN: &str = "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.";
             #[cfg(not(takeover_timed_approval_reviewed))]
-            let covers = Said::no_phrase_yet(WHOLE_SCREEN);
+            let covers = Phrase::FrontAndPointerInAnyApp;
             #[cfg(takeover_timed_approval_reviewed)]
             facts.extend(
                 timed_takeover
@@ -3379,17 +3377,14 @@ fn question_body_for_scope(
             #[cfg(takeover_timed_approval_reviewed)]
             let covers = timed_takeover
                 .map(timed_takeover::Question::disclosure)
-                .unwrap_or_else(|| Said::no_phrase_yet(WHOLE_SCREEN));
-            facts.push(Fact::new(Said::no_phrase_yet("Covers"), covers));
-            facts.push(Fact::new(
-                Said::no_phrase_yet("To stop"),
-                Said::no_phrase_yet("Touch your mouse or keyboard."),
-            ));
+                .unwrap_or(Phrase::FrontAndPointerInAnyApp);
+            facts.push(Fact::new(Phrase::Covers, covers));
+            facts.push(Fact::new(Phrase::ToStop, Phrase::TouchMouseOrKeyboard));
         }
     }
     ConsentCard {
-        title,
-        prompt,
+        title: title.into(),
+        prompt: prompt.into(),
         target,
         facts,
         grants,
@@ -3521,16 +3516,16 @@ mod consent_card_tests {
         assert_eq!(body["params"]["urgency"], "high");
         assert_eq!(body["params"]["scope"], json!({"takeover": "machine"}));
         assert_eq!(
-            body.to_string(),
+            body["params"].to_string(),
             concat!(
-                r#"{"params":{"default":"deny","expires_in_ms":300000,"facts":["#,
+                r#"{"default":"deny","expires_in_ms":300000,"facts":["#,
                 r#"{"label":"Covers","value":"Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."},"#,
                 r#"{"label":"To stop","value":"Touch your mouse or keyboard."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
                 r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
                 r#"{"detail":"Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
                 r#"{"detail":"Covers every app except terminals, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
                 r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Allow control of your mouse and keyboard?","scope":{"takeover":"machine"},"#,
-                r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,
+                r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}"#,
             ),
         );
     }

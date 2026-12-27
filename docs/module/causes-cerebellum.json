@@ -573,6 +573,16 @@
   ],
   "phrases": [
     {
+      "code": "a_browser_on_this_computer",
+      "as": "sentence",
+      "about": "Where a login is copied from: one of the browsers of the person, never another computer."
+    },
+    {
+      "code": "accessibility",
+      "as": "label",
+      "about": "Linux only: in front of the sentence that a yes also switches on the accessibility support of the desktop."
+    },
+    {
       "code": "account",
       "as": "label",
       "about": "In front of the account that a login belongs to, such as \"work\"."
@@ -581,6 +591,134 @@
       "code": "allow",
       "as": "button",
       "about": "The answer that allows what the card asks, on a card with one such answer."
+    },
+    {
+      "code": "allow_app_control",
+      "as": "title",
+      "about": "The title of the card that asks whether a Fonso may use an app."
+    },
+    {
+      "code": "allow_in_app_for_a_while",
+      "as": "button",
+      "about": "The answer that lets a Fonso use the mouse in this app for the given time.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        },
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "allow_mouse_and_keyboard",
+      "as": "title",
+      "about": "The title of the card that asks whether a Fonso may move the real pointer and type into any app."
+    },
+    {
+      "code": "allow_mouse_in_app",
+      "as": "title",
+      "about": "The title of the card that asks whether a Fonso may use the mouse in one app for the given time.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        },
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "allow_this_call_once",
+      "as": "button",
+      "about": "The answer that lets a Fonso use the app for this one step only."
+    },
+    {
+      "code": "allow_this_takeover_once",
+      "as": "button",
+      "about": "The answer that lets a Fonso use the mouse and keyboard for this one step only."
+    },
+    {
+      "code": "allow_until_app_closes",
+      "as": "button",
+      "about": "The answer that lets a Fonso use the app that is running now. Once that app has closed, the Fonso has to ask again."
+    },
+    {
+      "code": "always_allow_app",
+      "as": "button",
+      "about": "The answer that lets a Fonso use this app until the person takes it back.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "always_allow_computer",
+      "as": "button",
+      "about": "The answer that lets a Fonso use every app but terminals, the mouse and the keyboard until the person takes it back."
+    },
+    {
+      "code": "app",
+      "as": "label",
+      "about": "In front of what identifies an app on this computer, such as com.example.Editor or a path."
+    },
+    {
+      "code": "application_changed",
+      "as": "label",
+      "about": "In front of the warning that an app is no longer signed as it was when the person approved it."
+    },
+    {
+      "code": "ask_for_app",
+      "as": "sentence",
+      "about": "The question on the card that asks whether a Fonso may use this app.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "ask_for_mouse_and_keyboard",
+      "as": "sentence",
+      "about": "The question on the card that asks whether a Fonso may move the real pointer and type into any app."
+    },
+    {
+      "code": "ask_for_mouse_in_app",
+      "as": "sentence",
+      "about": "The question on the card that asks whether a Fonso may use the mouse in one app for the given time.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        },
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "ask_to_clear_the_record",
+      "as": "sentence",
+      "about": "The question whether to forget that the last Fonso browser may still be running, so that a new one can open."
+    },
+    {
+      "code": "ask_to_copy_login",
+      "as": "sentence",
+      "about": "The question on the card that asks whether the login for this site is copied from the person's browser.",
+      "values": [
+        {
+          "name": "site",
+          "type": "name"
+        }
+      ]
     },
     {
       "code": "ask_to_save_login",
@@ -594,14 +732,159 @@
       ]
     },
     {
+      "code": "ask_to_use_profiles_here",
+      "as": "sentence",
+      "about": "The question on the card for when the folder of the Fonso browser was moved or restored."
+    },
+    {
+      "code": "before_clearing",
+      "as": "label",
+      "about": "In front of what still happens after a yes, before the record is cleared."
+    },
+    {
       "code": "browser",
       "as": "label",
       "about": "In front of the browser that the card is about."
     },
     {
+      "code": "browser_checks",
+      "as": "sentence",
+      "about": "What was found when it was checked whether the last Fonso browser still runs: first in the running programs, then in the lock file that a browser keeps while it runs.",
+      "values": [
+        {
+          "name": "lock",
+          "type": "choice",
+          "options": [
+            "gone",
+            "closed_program",
+            "other_program",
+            "running_browser",
+            "other_computer",
+            "unreadable"
+          ]
+        },
+        {
+          "name": "programs",
+          "type": "choice",
+          "options": [
+            "none_uses_it",
+            "one_uses_it",
+            "not_all_checked"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "browser_launched",
+      "as": "label",
+      "about": "In front of the time at which the last Fonso browser was started."
+    },
+    {
+      "code": "browser_profiles_moved",
+      "as": "title",
+      "about": "The title of the card for when the folder of the Fonso browser was moved or restored."
+    },
+    {
+      "code": "browser_state",
+      "as": "value",
+      "about": "Beside the name of one of the person's browsers: whether the login for the site can be copied from it, and if not, why.",
+      "values": [
+        {
+          "name": "state",
+          "type": "choice",
+          "options": [
+            "available",
+            "other_keychain",
+            "temporary",
+            "nothing_saved",
+            "protected_by_system",
+            "unreadable",
+            "safari",
+            "not_copyable"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "checked",
+      "as": "label",
+      "about": "In front of what was found when it was checked whether the last Fonso browser still runs."
+    },
+    {
+      "code": "checks_run_again",
+      "as": "sentence",
+      "about": "After a yes it's checked once more whether the last Fonso browser still runs. If it does, nothing is cleared."
+    },
+    {
+      "code": "clear_it",
+      "as": "button",
+      "about": "The answer that forgets the last Fonso browser, so that a new one can open."
+    },
+    {
+      "code": "commands",
+      "as": "label",
+      "about": "In front of the sentence that a Fonso can run commands in a terminal."
+    },
+    {
+      "code": "copy_a_login",
+      "as": "title",
+      "about": "The title of the card that asks whether a login is copied from the person's browser into the one of the Fonso."
+    },
+    {
+      "code": "copy_login_from",
+      "as": "button",
+      "about": "The answer that copies the login from this browser of the person.",
+      "values": [
+        {
+          "name": "browser",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "covers",
+      "as": "label",
+      "about": "In front of what the person allows with this card."
+    },
+    {
+      "code": "covers_every_app",
+      "as": "sentence",
+      "about": "Below the answer that allows the whole computer for a while."
+    },
+    {
+      "code": "covers_every_app_but_terminals",
+      "as": "sentence",
+      "about": "Below the answer that allows the whole computer for good."
+    },
+    {
+      "code": "different_apps_run_in_it",
+      "as": "sentence",
+      "about": "Below the answer for a program such as Python or Java, because a yes for it covers each app that runs in it."
+    },
+    {
       "code": "dont_allow",
       "as": "button",
       "about": "The answer that turns down what the card asks."
+    },
+    {
+      "code": "fix_the_fonso_browser",
+      "as": "title",
+      "about": "The title of the card for when the Fonso browser doesn't open, because it may still be running since before a restart."
+    },
+    {
+      "code": "from",
+      "as": "label",
+      "about": "In front of where the login is copied from."
+    },
+    {
+      "code": "front_and_pointer_in_any_app",
+      "as": "sentence",
+      "about": "What the person allows on the card about their mouse and keyboard."
+    },
+    {
+      "code": "i_sign_in_myself",
+      "as": "button",
+      "about": "The answer that copies nothing: the person signs in to the site in the Fonso browser."
     },
     {
       "code": "in_a_new_empty_window",
@@ -624,9 +907,87 @@
       "about": "Where a saved login is kept: in the Credential Vault on this computer."
     },
     {
+      "code": "keep_it_locked",
+      "as": "button",
+      "about": "The answer that changes nothing, so the Fonso browser stays closed."
+    },
+    {
+      "code": "keeps_profiles",
+      "as": "sentence",
+      "about": "Windows only: below the question whether the moved folder is used, how many Fonsos keep their browser with its sign-ins.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "last_browser_not_confirmed_closed",
+      "as": "sentence",
+      "about": "The reason why the Fonso browser doesn't open."
+    },
+    {
+      "code": "launched_at",
+      "as": "value",
+      "about": "When the last Fonso browser was started. The English has the time in UTC.",
+      "values": [
+        {
+          "name": "at",
+          "type": "time"
+        }
+      ]
+    },
+    {
+      "code": "limit",
+      "as": "label",
+      "about": "In front of what an answer doesn't change."
+    },
+    {
+      "code": "location",
+      "as": "label",
+      "about": "In front of the path of the folder where the Fonso browser is now."
+    },
+    {
       "code": "may_sign_you_out_elsewhere",
       "as": "sentence",
       "about": "What saving a login can do to the person's other browsers."
+    },
+    {
+      "code": "mouse_in_app_covers",
+      "as": "sentence",
+      "about": "What the person allows on the card about the mouse in one app for the given time.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        },
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "no_cookie_is_read",
+      "as": "sentence",
+      "about": "What the person can rely on when a login is copied. A login is kept in cookies."
+    },
+    {
+      "code": "number_of_profiles",
+      "as": "value",
+      "about": "How many Fonsos have their browser in the moved folder. The number stands alone.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "only_fonso_profiles",
+      "as": "sentence",
+      "about": "The answer changes nothing about the person's own browsers."
     },
     {
       "code": "opened_after_sign_in",
@@ -639,6 +1000,31 @@
       "about": "In front of what saving a login can do to the person's other browsers."
     },
     {
+      "code": "other_programs_can_change_it",
+      "as": "sentence",
+      "about": "Windows only: below an answer that counts until the app closes, as the reason why it can't count for longer."
+    },
+    {
+      "code": "privacy",
+      "as": "label",
+      "about": "In front of the sentence that no Fonso reads the login that is copied."
+    },
+    {
+      "code": "profiles_affected",
+      "as": "label",
+      "about": "In front of the number of Fonsos whose browser is in the moved folder."
+    },
+    {
+      "code": "publisher",
+      "as": "label",
+      "about": "In front of the name of the company that signed an app."
+    },
+    {
+      "code": "reading_and_acting_in_app",
+      "as": "sentence",
+      "about": "What the person allows on the card of an app."
+    },
+    {
       "code": "save_a_login",
       "as": "title",
       "about": "The title of the card before the person signs in to a site so that the login can be saved."
@@ -649,9 +1035,19 @@
       "about": "In front of the address where the person will type their password."
     },
     {
+      "code": "signature_has_changed",
+      "as": "sentence",
+      "about": "The warning that an app is no longer signed as it was when the person approved it, so somebody could have replaced it."
+    },
+    {
       "code": "storage",
       "as": "label",
       "about": "In front of the place where a saved login is kept."
+    },
+    {
+      "code": "switches_accessibility_on",
+      "as": "sentence",
+      "about": "Linux only: a yes also changes this setting of the desktop, because apps can't be read without it."
     },
     {
       "code": "terminal_runs_commands",
@@ -667,6 +1063,36 @@
       ]
     },
     {
+      "code": "the_fonso_browser_profile",
+      "as": "value",
+      "about": "What the card is about, shown where another card has the name of an app."
+    },
+    {
+      "code": "the_fonso_browser_profiles",
+      "as": "value",
+      "about": "What the card is about, shown where another card has the name of an app."
+    },
+    {
+      "code": "time_not_recorded",
+      "as": "value",
+      "about": "If it isn't known when the last Fonso browser was started."
+    },
+    {
+      "code": "to_stop",
+      "as": "label",
+      "about": "In front of how the person stops a Fonso that moves the pointer or types."
+    },
+    {
+      "code": "touch_mouse_or_keyboard",
+      "as": "sentence",
+      "about": "How the person stops a Fonso that moves the pointer or types."
+    },
+    {
+      "code": "unknown",
+      "as": "value",
+      "about": "Beside Publisher or App, if the computer can't tell who published an app or which one it is."
+    },
+    {
       "code": "use_app_for_a_while",
       "as": "button",
       "about": "The answer that lets a Fonso use this app for the given time.",
@@ -680,6 +1106,32 @@
           "type": "duration"
         }
       ]
+    },
+    {
+      "code": "use_computer_for_a_while",
+      "as": "button",
+      "about": "The answer that lets a Fonso use every app, the mouse and the keyboard for the given time.",
+      "values": [
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "use_them_here",
+      "as": "button",
+      "about": "The answer that says that the moved folder of the Fonso browser is the right one."
+    },
+    {
+      "code": "why",
+      "as": "label",
+      "about": "In front of the reason why the Fonso browser doesn't open."
+    },
+    {
+      "code": "your_mouse_and_keyboard",
+      "as": "value",
+      "about": "What the card is about, shown where another card has the name of an app."
     }
   ]
 }

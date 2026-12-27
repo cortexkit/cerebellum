@@ -36,7 +36,7 @@ pub struct ClearPreview {
     pub sequence: u64,
     pub reason: RecoveryPendingReason,
     /// When the recorded browser started, when the record says so.
-    pub launched_at: Option<String>,
+    pub launched_at: Option<SystemTime>,
     pub evidence: ProfileEvidence,
 }
 
@@ -371,13 +371,9 @@ fn new_incarnation() -> String {
     )
 }
 
-/// Render a recorded browser start time for a person.
-pub fn launched_at(start_time_micros: Option<u64>) -> Option<String> {
-    start_time_micros.map(|micros| {
-        crate::browser_session::render_rfc3339_millis(
-            UNIX_EPOCH + std::time::Duration::from_micros(micros),
-        )
-    })
+/// When a recorded browser started.
+pub fn launched_at(start_time_micros: Option<u64>) -> Option<SystemTime> {
+    start_time_micros.map(|micros| UNIX_EPOCH + std::time::Duration::from_micros(micros))
 }
 
 /// A process fact that could not be read. Never the same as "absent".
