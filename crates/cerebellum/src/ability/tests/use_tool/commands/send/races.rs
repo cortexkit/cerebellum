@@ -211,16 +211,14 @@ async fn an_unsettled_send_is_reported_uncertain_but_never_confirms_the_revoke()
         let reply = receive(&mut outgoing).await.1;
         assert_eq!(reply["result"]["status"], "uncertain");
         assert_eq!(reply["effect_status"], "effect_indeterminate");
-        if before_event {
-            assert_audit(&f, "uncertain", None).await;
-        } else {
-            let log = f.planes.activity_lines_for_test();
-            assert!(log.contains(r#""do":"begin""#), "{log}");
-            assert!(
-                audit(&f).await.is_empty(),
-                "the issued Send hasn't returned"
-            );
-        }
+        // Both pauses are after the handoff is registered. There is a begin
+        // for the handoff, but no end until the adapter returns.
+        let log = f.planes.activity_lines_for_test();
+        assert!(log.contains(r#""do":"begin""#), "{log}");
+        assert!(
+            audit(&f).await.is_empty(),
+            "the issued Send hasn't returned"
+        );
 
         release.send(()).unwrap();
         revoke_allow_from_feed(&f, &allow).await;
