@@ -218,10 +218,7 @@ async fn a_mail_at_its_limit_gets_no_card_and_no_reply() {
 /// The card's yes restarts Mail, and the original is read again in the new one.
 #[tokio::test]
 async fn an_approved_reply_restarts_a_mail_at_its_limit() {
-    use crate::mail_restart::{
-        journal,
-        tests::{Act, Desk},
-    };
+    use crate::mail_restart::tests::{Act, Desk};
 
     let rig = Replies::new();
     rig.fake.blocks(&[48]);
@@ -232,12 +229,8 @@ async fn an_approved_reply_restarts_a_mail_at_its_limit() {
         _ => {}
     });
     let desk = Arc::new(desk);
-    let rows = journal(
-        Arc::clone(&rig.f.planes.browser),
-        tokio::runtime::Handle::current(),
-    );
     let restarts = &rig.f.planes.management.email_rules.restarts;
-    restarts.connect(Arc::<Desk>::clone(&desk), rows);
+    restarts.connect(Arc::<Desk>::clone(&desk), rig.f.planes.activity.clone());
     let reply = rig.approved().await;
     assert_eq!(reply["result"]["status"], "sent", "{reply}");
     let first = "Alfonso restarted Apple Mail first, because Mail had reached its limit for emails made by programs.";

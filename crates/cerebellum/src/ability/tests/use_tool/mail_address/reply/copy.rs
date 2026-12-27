@@ -48,7 +48,7 @@ async fn a_reply_goes_out_with_the_copy_that_mail_adds_for_the_sender() {
         assert_eq!(again["content"], json!([{"type": "text", "text": COPIED}]));
         assert_eq!(rig.sent(), 1);
         // It checks that no address is in the journal.
-        assert_eq!(rig.journal().await[0]["outcome"], "sent");
+        assert_eq!(rig.journal().await[0]["how"], "sent");
     }
 }
 

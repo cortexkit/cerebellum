@@ -56,10 +56,11 @@ pub(crate) async fn record<T: ReplyOutcome>(
     let records = Records {
         call: CallLog::new(
             log,
-            Who::new(
-                &crate::journal::store::JournalStore::browser_identity(&super::journal_identity(
-                    identity,
-                )),
+            Who::for_call(
+                &identity.agent_project_id,
+                &identity.conversation_key,
+                "first_party",
+                &identity.origin,
                 flow,
             ),
             Code::new(what),

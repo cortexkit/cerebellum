@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use cerebellum_core::activity::Begun;
 use tokio::time::{timeout_at, Instant};
 
 use crate::{
@@ -214,7 +215,7 @@ impl IssueCommit {
         wait: Duration,
         send: Option<SendHandoff>,
         hold: impl FnOnce() -> Result<T, Refusal>,
-    ) -> Result<Token, Refusal> {
+    ) -> Result<(Token, Begun), Refusal> {
         self.0
             .guard
             .with_checked_grant(wait, |agent| {
@@ -223,7 +224,8 @@ impl IssueCommit {
                 self.0.terminal.witness.mark_committed();
                 let signal = self.0.handoff.clone();
                 let handoffs = &self.0.handoffs;
-                Ok(handoffs.register_for(self.0.guard.ability(), agent, signal, send))
+                let handoff = handoffs.register_for(self.0.guard.ability(), agent, signal, send);
+                Ok((handoff, self.0.activity.begin()))
             })
             .map_err(grant_refusal)?
     }

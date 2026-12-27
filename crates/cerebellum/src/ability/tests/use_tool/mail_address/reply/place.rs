@@ -86,7 +86,7 @@ async fn a_reply_that_mail_puts_below_the_original_is_refused_at_once() {
     steps.extend(built());
     assert_eq!(rig.fake.steps(), steps);
     rig.assert_not_sent_and_not_noted();
-    assert_eq!(rig.journal().await[0]["outcome"], "reply_below_original");
+    assert_eq!(rig.journal().await[0]["how"], "reply_below_original");
 }
 
 #[tokio::test]

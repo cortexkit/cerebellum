@@ -603,35 +603,14 @@ pub(super) async fn handle_management_request_observed(
         let items = reply["items"]
             .as_array()
             .expect("the evaluator returns items");
-        let counts = json!({
-            "item_count":items.len(),
-            "yes":items.iter().filter(|i| i["verdict"] == "yes").count(),
-            "no":items.iter().filter(|i| i["verdict"] == "no").count(),
-            "would_ask":items.iter().filter(|i| i["verdict"] == "would_ask").count(),
-        });
-        if planes
-            .browser
-            .journal_would_ask(
-                &facts.identity,
-                principal_label(&facts.principal),
-                &request.agent_id,
-                &request.flow_id,
-                counts,
-            )
-            .await
-            .is_err()
-        {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "journal_unavailable",
-                "permission query could not be audited",
-            )
-            .await;
-        }
+        use cerebellum_core::activity::{Code, Detail, Place};
+        planes.activity.note_with(
+            crate::ability::activity::attributed(facts, &request.agent_id, Some(&request.flow_id)),
+            Code::new(method),
+            Place::unknown(),
+            Code::new("ok"),
+            &[Detail::ItemsRead(items.len())],
+        );
         return match planes.browser.finish_reply(method, reply) {
             Ok(reply) => send_tool_response(writer, ver, channel, epoch, corr, reply).await,
             Err(error) => {

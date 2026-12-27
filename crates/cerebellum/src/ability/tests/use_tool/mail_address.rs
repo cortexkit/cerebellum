@@ -143,14 +143,14 @@ impl Rig {
     }
 
     async fn journaled(&self) -> Vec<Value> {
-        let export = self.f.planes.browser.journal_export_for_test().await;
+        let export = self.f.planes.activity_lines_for_test();
         for private in [ADDRESS, NEW_ADDRESS, "sender@", "Fictional", "account-a"] {
             assert!(!export.contains(private), "{private} is in the journal");
         }
         export
             .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].take())
-            .filter(|detail| detail["ability"] == MAIL_ADDRESS)
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["where"] == MAIL_ADDRESS && row["do"] == "note")
             .collect()
     }
 
@@ -240,7 +240,7 @@ async fn a_list_continues_only_under_the_permission_it_began_with() {
     let refused = rig.read("messages.list", input, None).await;
     assert_eq!(refused, crate::ability::args_invalid());
     assert_eq!(rig.mail.questions(), asked);
-    let export = rig.f.planes.browser.journal_export_for_test().await;
+    let export = rig.f.planes.activity_lines_for_test();
     assert!(!export.contains(listed["result"]["next_cursor"].as_str().unwrap()));
 }
 
@@ -323,7 +323,7 @@ async fn a_closed_or_refused_mail_gives_its_reason_and_only_its_state_is_read() 
         assert_eq!(rig.mail.questions(), [Question::State; 2]);
         assert_eq!(rig.f.service.opens(), 0, "no approval card");
         for line in rig.journaled().await {
-            assert_eq!(line["outcome"], "mail_unavailable");
+            assert_eq!(line["how"], "mail_unavailable");
         }
     }
 }
@@ -354,7 +354,7 @@ async fn a_change_during_a_read_withholds_it_and_hides_the_old_address() {
             assert_eq!(reply, required(), "{question:?} {address:?}");
             let journal = rig.journaled().await;
             assert_eq!(journal.len(), 2);
-            assert_eq!(journal[1]["outcome"], "ability_grant_required");
+            assert_eq!(journal[1]["how"], "ability_grant_required");
 
             if address.is_some() {
                 let reply = rig.list().await;
@@ -371,7 +371,7 @@ async fn a_change_during_a_read_withholds_it_and_hides_the_old_address() {
 }
 
 #[tokio::test]
-async fn a_change_while_the_journal_entry_is_written_withholds_the_reply() {
+async fn a_change_after_the_log_note_withholds_the_reply() {
     for action in ["messages.list", "messages.get"] {
         for address in [None, Some(NEW_ADDRESS)] {
             let Some(mut rig) = Rig::new() else { return };
@@ -390,9 +390,9 @@ async fn a_change_while_the_journal_entry_is_written_withholds_the_reply() {
 
             let journal = rig.journaled().await;
             assert_eq!(journal.len(), before + 1, "one line for the call");
-            assert_eq!(journal[before]["outcome"], "ok");
-            assert_eq!(journal[before]["operation"], action);
-            assert_eq!(journal[before]["host_calls"], 1);
+            assert_eq!(journal[before]["how"], "ok");
+            assert_eq!(journal[before]["what"], action);
+            assert_eq!(journal[before]["with"]["items"], 1);
             assert_eq!(
                 rig.record().outcome.as_deref(),
                 Some("ability_grant_required")

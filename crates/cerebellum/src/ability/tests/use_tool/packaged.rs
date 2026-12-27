@@ -344,18 +344,17 @@ async fn packaged_guest_reads_under_the_grant_and_checks_output_before_replying(
         );
         assert_eq!(op, "events.list");
     }
-    let export = fixture.planes.browser.journal_export_for_test().await;
+    let export = fixture.planes.activity_lines_for_test();
     assert!(
         export.lines().any(|line| {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 return false;
             };
-            let d = &value["detail"];
-            d["ability"] == NAME
-                && d["outcome"] == "ok"
-                && d["host_calls"] == 1
-                && d["operation"] == "echo"
-                && d["package_digest"].is_string()
+            value["where"] == NAME
+                && value["do"] == "note"
+                && value["how"] == "ok"
+                && value["what"] == "echo"
+                && value["with"]["items"] == 0
         }),
         "{export}"
     );
@@ -518,7 +517,7 @@ async fn an_installed_answer_is_withheld_whenever_its_permission_ends_before_it_
             tokio::pin!(call);
             let queued = async {
                 loop {
-                    let export = fixture.planes.browser.journal_export_for_test().await;
+                    let export = fixture.planes.activity_lines_for_test();
                     if export.contains(NAME) {
                         break;
                     }
@@ -618,8 +617,8 @@ async fn packaged_cancel_after_a_host_call_emits_only_the_arbiter_reply() {
     assert_eq!(body, json!({"outcome":"cancelled"}));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let export = fixture.planes.browser.journal_export_for_test().await;
-            if export.contains("\"host_calls\":1") && export.contains("\"outcome\":\"stopped\"") {
+            let export = fixture.planes.activity_lines_for_test();
+            if export.contains("\"what\":\"echo\"") && export.contains("\"how\":\"stopped\"") {
                 break;
             }
             tokio::task::yield_now().await;

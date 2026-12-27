@@ -275,7 +275,6 @@ const TEXTS: &[(&str, &str)] = &[
     ("mail_not_found", "This message is no longer there, or it isn't for the address the person chose. List the messages again and use an id from that list."),
 
     // Faults of this tool.
-    ("journal_unavailable", "This tool couldn't write its record of actions, so the call was stopped. Take a snapshot to see what the page shows. If this happens again, tell the person."),
     ("call_record_unavailable", MODULE_FAULT),
     ("internal_error", MODULE_FAULT),
     ("internal_failure", MODULE_FAULT),

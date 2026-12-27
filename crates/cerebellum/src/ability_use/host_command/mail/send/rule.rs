@@ -376,12 +376,7 @@ async fn save(
             return Err(why_not(why, refused));
         }
     };
-    let source = if rule.created {
-        "card_answer"
-    } else {
-        "already_saved"
-    };
-    note_saved(context, services, &rule.id, source);
+    rule_save.saved();
     if rule.counts {
         rely_on(evaluation, vec![rule.id]);
     }
@@ -395,11 +390,6 @@ fn why_not(why: NotSaved, refused: Option<Refusal>) -> Refusal {
         NotSaved::Stopped => refused.unwrap_or_else(|| Refusal::new("withdrawn")),
         NotSaved::Failed | NotSaved::Unconfirmed => Refusal::new("rule_not_saved"),
     }
-}
-
-fn note_saved(context: &Context, services: &Services, id: &str, source: &'static str) {
-    context.terminal.rule_save.saved();
-    let _ = services.card.rule.set((id.to_owned(), source));
 }
 
 /// From here on the email needs one of these permissions. The card's answer counts only while
@@ -474,8 +464,8 @@ async fn take_in(
     let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
     match Box::pin(taken).await {
         EnclosedMail::InForce(ids) => {
-            if let Some(first) = ids.first() {
-                note_saved(context, services, first, "card_answer");
+            if !ids.is_empty() {
+                rule_save.saved();
             }
             rely_on(evaluation, ids);
         }

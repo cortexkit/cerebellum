@@ -546,7 +546,7 @@ impl BrowserPlane {
             Err(_) => {
                 self.unpin_snapshot(identity, snapshot_id).await;
                 return Err(BrowserError::Internal {
-                    reason_code: JournalReasonCode::InternalFailure,
+                    reason_code: FailureCode::InternalFailure,
                 });
             }
         };

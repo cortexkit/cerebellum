@@ -382,7 +382,9 @@ impl Fleet {
     /// Another step can hold the lock while it saves. While an async caller waits
     /// for it, the other tasks of its runtime thread go on elsewhere.
     fn records(&self) -> MutexGuard<'_, Records> {
-        crate::journal::off_worker(|| self.records.lock().unwrap_or_else(PoisonError::into_inner))
+        crate::blocking_permits::block_in_place_if_supported(|| {
+            self.records.lock().unwrap_or_else(PoisonError::into_inner)
+        })
     }
 
     /// Why it can't be said which shared permissions there are. None of them counts
@@ -688,7 +690,7 @@ impl AgentGrants {
     ) -> Result<Stepped<T>, Problem> {
         // The email rules first, then the records. See the module's description.
         let mut mail = self.fleet.mail().lock().await;
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             self.fleet_step_locked(&mut mail, &mut records, None, run)
         })
@@ -943,7 +945,7 @@ impl AgentGrants {
 
     /// Write the mark that waited for the proof.
     fn mark_folder_is_proven(&self) {
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             // Before the first look at the records, the missing mark is what says that a
             // removal may be missing, too.

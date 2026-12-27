@@ -272,10 +272,10 @@ async fn the_first_check_gives_the_address_a_cursor_and_a_count_of_zero() {
     assert_eq!(rig.mail.questions(), [Question::State, Question::Page]);
     let journal = rig.journaled().await;
     assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0]["event"], NAME);
-    assert_eq!(journal[0]["outcome"], "ok");
-    assert_eq!(journal[0]["count"], 0);
-    let export = rig.f.planes.browser.journal_export_for_test().await;
+    assert_eq!(journal[0]["what"], NAME);
+    assert_eq!(journal[0]["how"], "ok");
+    assert_eq!(journal[0]["with"]["items"], 0);
+    let export = rig.f.planes.activity_lines_for_test();
     assert!(!export.contains(cursor));
 
     let again = rig.ask(json!({"cursor": cursor}), None).await;
@@ -358,8 +358,8 @@ async fn new_mail_is_counted_once_and_a_cursor_from_another_permission_starts_ov
     let none = rig.ask(next.clone(), None).await;
     assert_eq!(none["count"], 0);
     let journal = rig.journaled().await;
-    assert_eq!(journal[1]["count"], 2);
-    let export = rig.f.planes.browser.journal_export_for_test().await;
+    assert_eq!(journal[1]["with"]["items"], 2);
+    let export = rig.f.planes.activity_lines_for_test();
     assert!(!export.contains(two["cursor"].as_str().unwrap()));
 
     change(&rig.grants(), Some(NEW_ADDRESS));
@@ -553,7 +553,7 @@ async fn without_a_permission_the_answer_is_off_and_mail_is_not_asked() {
     assert_eq!(rig.f.service.opens(), 0, "no approval card");
     let journal = rig.journaled().await;
     assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0]["outcome"], "mail_address_off");
+    assert_eq!(journal[0]["how"], "mail_address_off");
 }
 
 #[tokio::test]
@@ -574,7 +574,7 @@ async fn a_change_during_a_check_answers_off() {
         assert_eq!(reply, off(), "{address:?}");
         let journal = rig.journaled().await;
         assert_eq!(journal.len(), 1);
-        assert_eq!(journal[0]["outcome"], "mail_address_off");
+        assert_eq!(journal[0]["how"], "mail_address_off");
     }
 }
 
@@ -600,7 +600,7 @@ async fn a_change_while_the_journal_entry_is_written_answers_off() {
                 State::Ready => "ok",
                 _ => "mail_unavailable",
             };
-            assert_eq!(journal[0]["outcome"], ended);
+            assert_eq!(journal[0]["how"], ended);
             assert_eq!(
                 rig.flow_record().outcome.as_deref(),
                 Some("mail_address_off")
@@ -628,7 +628,7 @@ async fn a_closed_or_refused_mail_gives_its_reason_and_only_its_state_is_read() 
         // has nothing to ask about.
         assert_eq!(rig.mail.questions(), [Question::State]);
         assert_eq!(rig.f.service.opens(), 0);
-        assert_eq!(rig.journaled().await[0]["outcome"], "mail_unavailable");
+        assert_eq!(rig.journaled().await[0]["how"], "mail_unavailable");
     }
 }
 

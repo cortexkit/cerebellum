@@ -11,11 +11,13 @@ pub(crate) use release::{send_replay, DeliveryGrant};
 use std::sync::{atomic::AtomicBool, Arc};
 
 use cerebellum_ability::package::Package;
+use cerebellum_core::activity::{CallLog, Code, Place};
 use serde_json::{json, Value};
 use subc_protocol::scope::ScopeKind;
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
+    ability::activity,
     ability_catalog::{
         lookup,
         reconcile::{self, CatalogIdentity},
@@ -27,7 +29,6 @@ use crate::{
     },
     ability_runtime::{grant_required, refusal, Failure, Progress},
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
-    journal::{GoverningObservation, GrantDecision, JournalEntry, JournalIdentity, Phase},
     management_dispatch::ability_access::{listed_abilities, pick_refusal, ListView},
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
@@ -216,6 +217,7 @@ pub(super) async fn handle(
         gate,
         arbitrated,
         ingress,
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         started: Instant::now(),
         deadline: crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok(),
         cancel: planes.cancellations.get((
@@ -240,6 +242,7 @@ pub(super) async fn handle(
         progress.set(Some((audit.progress.host_calls, audit.progress.acted)));
     });
     let outcome = match &result {
+        Ok(body) if audit.command.is_some() => body["result"]["status"].as_str().unwrap_or("ok"),
         Ok(_) => "ok",
         Err(Failure::Reply(body)) => body["outcome"].as_str().expect("typed refusal"),
         Err(Failure::CommitInProgress) => "unavailable",
@@ -247,18 +250,20 @@ pub(super) async fn handle(
     };
     #[cfg(test)]
     let _ = AROUND_AUDIT_ROW.try_with(|at| at(false));
-    let recorded = if audit.worker_owns {
-        Ok(())
-    } else {
-        audit
-            .record(
-                &planes.browser,
-                audit_identity(facts),
-                outcome,
-                call.started,
-            )
-            .await
-    };
+    if !audit.worker_owns {
+        let count = result
+            .as_ref()
+            .ok()
+            .and_then(|body| activity::item_count(&body["result"]));
+        activity::note(
+            &planes.activity,
+            facts,
+            audit.label(),
+            audit.place(),
+            outcome,
+            count,
+        );
+    }
     #[cfg(test)]
     if let Some(hook) = &planes.management.ability_access_fixture.audit_written {
         hook();
@@ -277,13 +282,11 @@ pub(super) async fn handle(
     if suppress {
         return Ok(());
     }
-    // Writing the audit row takes time.
-    if read && recorded.is_ok() {
+    if read {
         result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
     }
     let mut reply = match result {
-        Ok(reply) if recorded.is_ok() => reply,
-        Ok(_) => json!({"outcome": "journal_unavailable"}),
+        Ok(reply) => reply,
         Err(Failure::CommitInProgress) => {
             let h = &frame.header;
             return crate::tool_provider::send_error(
@@ -362,6 +365,7 @@ struct Call<'a> {
     gate: Arc<TerminalArbiter>,
     arbitrated: bool,
     ingress: Ingress<'a>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     started: Instant,
     deadline: Option<Instant>,
     cancel: Option<CancelHandle>,
@@ -481,7 +485,7 @@ impl Call<'_> {
         };
         let package = resolved.package();
         let selected = resolved.selected();
-        audit.resolved(package);
+        audit.package = package.manifest()["name"].as_str().map(str::to_owned);
         let manifest = package.manifest();
         let operation = operations(package)
             .iter()
@@ -644,14 +648,9 @@ impl Call<'_> {
                     .planes
                     .management
                     .abilities
-                    .read_guarded(
-                        &self.planes.browser,
-                        self.facts,
-                        self.gate.clone(),
-                        call,
-                        guard,
-                        || audit.progress.host_calls += 1,
-                    )
+                    .read_guarded(self.gate.clone(), call, guard, || {
+                        audit.progress.host_calls += 1
+                    })
                     .await;
                 guard.end(match &result {
                     Ok(Some(_)) => "ok",
@@ -733,7 +732,7 @@ impl Call<'_> {
                 Box::pin(host_command::reply(self, id, text, guard, audit)).await
             }
             values::PreparedInput::MailAddress(request) => {
-                Box::pin(mail_address::read(self, request, guard, audit)).await
+                Box::pin(mail_address::read(self, request, guard)).await
             }
         }
     }
@@ -851,9 +850,9 @@ fn operation_names(package: &Package) -> Vec<&Value> {
 
 #[derive(Default)]
 struct Audit {
-    // Keep the installed copy held through audit and reply, not just guest execution.
+    // Keep the installed copy held through the reply, not just guest execution.
     _copy_hold: Option<Arc<crate::ability_catalog::copy_store::LoadedCopy>>,
-    resolved: Option<Value>,
+    package: Option<String>,
     operation: Option<String>,
     /// The command to another app that this call is, by its name.
     command: Option<&'static str>,
@@ -861,97 +860,29 @@ struct Audit {
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.
     grant: Option<KeptGrant>,
-    residual_message: bool,
-    review_id: Option<String>,
-    /// What the card told the person about an email that is being answered.
-    card_notes: Option<Vec<&'static str>>,
-    /// The rule that the answer to this call's Mail card asked for: its id and
-    /// where it came from. Its addresses stay out of the audit.
-    card_rule: Option<(String, &'static str)>,
     setup_feature: Option<crate::permission_setup::Feature>,
-    /// Set once Mail is about to be asked for one address.
-    asked_mail: bool,
-}
-
-pub(crate) fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
-    JournalIdentity {
-        principal: crate::principal_label(&facts.principal),
-        ..crate::browser::journal_identity(&facts.identity)
-    }
 }
 
 impl Audit {
-    fn resolved(&mut self, package: &Package) {
-        self.resolved = Some(json!({
-            "ability": package.manifest()["name"], "version": package.manifest()["version"],
-            "package_digest": package.package_digest(),
-        }));
+    fn label(&self) -> &str {
+        self.operation
+            .as_deref()
+            .unwrap_or(crate::flat_tools::ABILITY_USE)
     }
 
-    async fn record(
-        &self,
-        browser: &crate::browser::BrowserPlane,
-        identity: JournalIdentity,
-        outcome: &str,
-        started: Instant,
-    ) -> Result<(), crate::journal::JournalError> {
-        let mut detail = self.resolved.clone().unwrap_or_else(|| json!({}));
-        if self.resolved.is_some() {
-            detail["host_calls"] = json!(self.progress.host_calls + u32::from(self.asked_mail));
-        }
-        if let Some(operation) = &self.operation {
-            detail["operation"] = json!(operation);
-        }
-        if let Some(command) = self.command {
-            detail["command"] = json!(command);
-        }
-        if let Some(review_id) = &self.review_id {
-            detail["review_id"] = json!(review_id);
-        }
-        if let Some(notes) = self.card_notes.as_ref().filter(|notes| !notes.is_empty()) {
-            detail["card_notes"] = json!(notes);
-        }
-        if let Some((id, source)) = &self.card_rule {
-            detail["rule_id"] = json!(id);
-            detail["rule_source"] = json!(source);
-        }
-        if self.residual_message {
-            detail["residual_message"] = json!(true);
-        }
-        detail["event"] = json!(crate::flat_tools::ABILITY_USE);
-        detail["outcome"] = json!(outcome);
-        detail["duration_ms"] = json!(started.elapsed().as_millis() as u64);
-        commit_audit(browser, identity, detail).await
+    fn place(&self) -> Place {
+        self.package
+            .as_deref()
+            .map_or_else(Place::unknown, Place::ability)
     }
-}
 
-/// Write the journal entry of a call that ran under an ability's permission.
-pub(crate) async fn commit_audit(
-    browser: &crate::browser::BrowserPlane,
-    identity: JournalIdentity,
-    detail: Value,
-) -> Result<(), crate::journal::JournalError> {
-    browser
-        .with_ability_journal(|store| {
-            let Some(store) = store else { return Ok(()) };
-            store.commit_policy_event(JournalEntry {
-                format_version: crate::journal::FORMAT_VERSION.into(),
-                sequence: 0,
-                phase: Phase::PolicyEvent,
-                identity,
-                capability: None,
-                intent_redacted: None,
-                requested_severity: None,
-                effective_severity: None,
-                grant_decision: GrantDecision::not_reached(),
-                governing_observation: GoverningObservation::observation_not_required(),
-                action: None,
-                locator: None,
-                snapshot_ids: Vec::new(),
-                outcome: None,
-                payload: None,
-                detail: Some(detail),
-            })
-        })
-        .await
+    fn call_log(&self, call: &Call<'_>) -> CallLog {
+        let log = CallLog::new(
+            &call.planes.activity,
+            activity::who(call.facts),
+            Code::new(self.label()),
+        );
+        log.at(self.place());
+        log
+    }
 }

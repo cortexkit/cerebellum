@@ -246,7 +246,7 @@ impl Call<'_> {
             )),
             Err(error) => Err(error.code()),
         };
-        operator_confirmation::record_result(self.facts, self.planes, subject, recorded).await;
+        operator_confirmation::record_result(self.facts, self.planes, subject, recorded);
         result
     }
 

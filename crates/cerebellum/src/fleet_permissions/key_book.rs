@@ -124,7 +124,7 @@ impl AgentGrants {
     pub(super) async fn take_key_book(&self, message: &[u8]) {
         // The email rules first, then the records, as for every step.
         let mut mail = self.fleet.mail().lock().await;
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             records.hear(message);
             if records.look_again {

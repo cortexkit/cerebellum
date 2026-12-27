@@ -109,19 +109,17 @@ fn snapshot(f: &Fixture, key: &str) -> crate::journal::call_records::CallSnapsho
 }
 
 async fn audit(f: &Fixture) -> Vec<Value> {
-    let export = f.planes.browser.journal_export_for_test().await;
+    let export = f.planes.activity_lines_for_test();
     for marker in [
         "private-message-marker",
         "private-body-marker",
         "test@example.com",
     ] {
-        assert!(!export.contains(marker), "input in journal: {marker}");
+        let contains = |line: &str| line.contains(marker);
+        assert!(contains(&json!({"subject":marker}).to_string()));
+        assert!(!contains(&export), "input in activity log: {marker}");
     }
-    export
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter_map(|row| (row["detail"]["event"] == "ability_use").then(|| row["detail"].clone()))
-        .collect()
+    activity_endings(&export, &["create_draft", "send"])
 }
 
 fn no_card_or_read(f: &Fixture) {

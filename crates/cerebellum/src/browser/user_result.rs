@@ -1,55 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-impl BrowserPlane {
-    pub(crate) async fn write_legacy_browser_event_for_test(
-        &self,
-        identity: &RouteIdentity,
-        action: &str,
-        origin: Option<&str>,
-    ) -> Result<(), JournalError> {
-        self.with_ability_journal(|store| {
-            store.expect("isolated policy store").commit_user_browser(
-                journal_identity(identity),
-                action,
-                origin,
-                "read_committed",
-                None,
-                None,
-            )
-        })
-        .await
-    }
-    pub(crate) async fn fail_next_user_journal_commit_for_test(&self) {
-        self.journal
-            .lock()
-            .await
-            .store
-            .as_mut()
-            .expect("isolated journal opened by a call")
-            .faults
-            .arm("commit_policy_event", 1);
-    }
-
-    /// Replace the isolated journal by an empty one whose saves the test
-    /// counts, slows down or fails. Each save takes `delay`.
-    pub(crate) async fn observe_journal_saves_for_test(
-        &self,
-        delay: std::time::Duration,
-    ) -> journal::store::ObservedSaves {
-        let PolicyJournalSource::InMemory(config) = self.journal_mode else {
-            panic!("only an isolated journal can be replaced");
-        };
-        let saves = journal::store::ObservedSaves {
-            delay,
-            ..Default::default()
-        };
-        let store = JournalStore::observed_in_memory_for_test(config, saves.clone()).unwrap();
-        self.journal.lock().await.store = Some(store);
-        saves
-    }
-}
-
 /// Replies from the extension describe a tab in the person's Chrome, not a
 /// browser the agent launched. Validate their fields and outcomes separately
 /// so adding a user-browser reply does not change `browser:own` replies.

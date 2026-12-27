@@ -865,8 +865,8 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
             evidence(&fake, true, after_issue);
             let rows = audit(&f).await;
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["command"], action);
-            assert_eq!(rows[0]["outcome"], outcome);
+            assert_eq!(rows[0]["what"], action);
+            assert_eq!(rows[0]["how"], outcome);
             no_card_or_read(&f);
         }
     }
@@ -1008,7 +1008,7 @@ async fn a_withdrawal_during_the_save_before_sending_is_confirmed_at_once_and_pr
         .await
         .unwrap();
         assert_audit(&f, outcome, None).await;
-        assert_eq!(audit(&f).await[0]["residual_message"], true);
+        assert!(audit(&f).await[0].get("residual_message").is_none());
         evidence(&fake, false, false);
         writes(&fake, 0);
     }

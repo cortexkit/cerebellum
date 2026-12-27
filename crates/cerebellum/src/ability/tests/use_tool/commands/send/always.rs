@@ -147,7 +147,7 @@ async fn audited(f: &Fixture) -> Value {
     .await
     .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    let journal = f.planes.browser.journal_export_for_test().await;
+    let journal = f.planes.activity_lines_for_test();
     for address in ["zoe@example.com", "example.net", "Always allow"] {
         assert!(!journal.contains(address), "{address} in the journal");
     }

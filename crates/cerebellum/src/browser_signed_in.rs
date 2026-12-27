@@ -55,42 +55,53 @@ pub struct LoginJournalEvidence {
 impl LoginJournalEvidence {
     pub fn from_export(export: &str, agent: &str, profile: &str, uuid: &str) -> Self {
         let mut evidence = Self::default();
-        for row in export
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        {
-            let identity = &row["identity"];
-            if identity["agent_project_id"].as_str() != Some(agent)
-                || identity["profile_uuid"]
-                    .as_str()
-                    .is_some_and(|known| known != uuid)
-            {
-                continue;
-            }
-            let matches_profile = if profile == "default" {
-                identity["profile_name"].as_str() == Some("default")
-            } else {
-                profile
-                    .strip_prefix("disposable:")
-                    .is_some_and(|context| identity["conversation_key"].as_str() == Some(context))
-            };
-            if !matches_profile {
-                continue;
-            }
-            let origin = if (row["capability"] == "browser.present"
-                && row["payload"]["outcome"] == "login_observed")
-                || (row["capability"] == "browser.import_login"
-                    && row["payload"]["outcome"] == "transferred")
-            {
-                row["payload"]["origin"].as_str()
-            } else {
-                None
-            };
-            if let Some(domain) = origin.and_then(SignedInDomains::domain) {
-                evidence.domains.insert(domain);
-            }
-        }
+        legacy_logins(
+            export,
+            |logged_agent, logged_profile, logged_uuid, domain| {
+                if logged_agent == agent
+                    && logged_profile == profile
+                    && logged_uuid.is_none_or(|known| known == uuid)
+                {
+                    evidence.domains.insert(domain);
+                }
+            },
+        );
         evidence
+    }
+}
+
+fn legacy_logins(export: &str, mut record: impl FnMut(&str, &str, Option<&str>, String)) {
+    for row in export
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    {
+        if !matches!(
+            (
+                row["capability"].as_str(),
+                row["payload"]["outcome"].as_str()
+            ),
+            (Some("browser.present"), Some("login_observed"))
+                | (Some("browser.import_login"), Some("transferred"))
+        ) {
+            continue;
+        }
+        let identity = &row["identity"];
+        let Some(agent) = identity["agent_project_id"].as_str() else {
+            continue;
+        };
+        let Some(domain) = row["payload"]["origin"]
+            .as_str()
+            .and_then(SignedInDomains::domain)
+        else {
+            continue;
+        };
+        let uuid = identity["profile_uuid"].as_str();
+        if identity["profile_name"].as_str() == Some("default") {
+            record(agent, "default", uuid, domain.clone());
+        }
+        if let Some(context) = identity["conversation_key"].as_str() {
+            record(agent, &format!("disposable:{context}"), uuid, domain);
+        }
     }
 }
 
@@ -99,8 +110,6 @@ impl LoginJournalEvidence {
 struct State {
     version: u64,
     profiles: BTreeMap<String, BTreeMap<String, ProfileFacts>>,
-    #[serde(skip)]
-    seeded_legacy: BTreeSet<(String, String, String)>,
     /// Keep known facts after a failed save, but do not use them to prove that a
     /// site is signed out until the file can be saved again.
     #[serde(skip)]
@@ -112,7 +121,6 @@ impl Default for State {
         Self {
             version: SIGNED_IN_FORMAT.version,
             profiles: BTreeMap::new(),
-            seeded_legacy: BTreeSet::new(),
             dirty: false,
         }
     }
@@ -252,16 +260,78 @@ impl SignedInDomains {
 
     pub fn production() -> Self {
         match cerebellum_core::platform_dirs::data_home() {
-            Some(home) => Self::open(
-                cerebellum_core::format_floor::module_directory(&home)
-                    .join("browser")
-                    .join(FILE_NAME),
+            Some(home) => Self::at_browser_root(
+                &cerebellum_core::format_floor::module_directory(&home).join("browser"),
             ),
             None => Self {
                 state: Mutex::new(Err("no absolute data home".into())),
                 ..Self::default()
             },
         }
+    }
+
+    pub(crate) fn at_browser_root(root: &Path) -> Self {
+        Self::open(root.join(FILE_NAME))
+    }
+
+    /// Keep facts from the old browser record before its file is removed. Even
+    /// a readable record can't establish that every past sign-in was captured.
+    pub(crate) fn migrate_legacy(
+        &self,
+        export: &str,
+        profiles: Vec<(String, String, String)>,
+    ) -> Result<(), String> {
+        let mut locked = self
+            .state
+            .lock()
+            .map_err(|_| "signed-in domains lock poisoned".to_string())?;
+        let state = locked.as_mut().map_err(|error| error.clone())?;
+        for (agent, profile, uuid) in profiles {
+            if self.ended.contains(&agent) {
+                continue;
+            }
+            let facts = state
+                .profiles
+                .entry(agent)
+                .or_default()
+                .entry(profile)
+                .or_insert_with(|| ProfileFacts {
+                    domains: BTreeSet::new(),
+                    signed_in_coverage: SignedInCoverage::Incomplete,
+                    profile_uuid: None,
+                    handoff_id: None,
+                });
+            if facts
+                .profile_uuid
+                .as_deref()
+                .is_some_and(|known| known != uuid)
+            {
+                facts.domains.clear();
+                facts.signed_in_coverage = SignedInCoverage::Incomplete;
+            }
+            facts.profile_uuid = Some(uuid);
+        }
+        legacy_logins(export, |agent, name, logged_uuid, domain| {
+            if self.ended.contains(agent) {
+                return;
+            }
+            let Some(facts) = state
+                .profiles
+                .get_mut(agent)
+                .and_then(|profiles| profiles.get_mut(name))
+            else {
+                return;
+            };
+            if facts.signed_in_coverage == SignedInCoverage::Incomplete
+                && facts
+                    .profile_uuid
+                    .as_deref()
+                    .is_some_and(|uuid| logged_uuid.is_none_or(|known| known == uuid))
+            {
+                facts.domains.insert(domain);
+            }
+        });
+        self.persist(state)
     }
 
     /// Use the domain-grant PSL matcher, including private suffix boundaries.
@@ -342,50 +412,6 @@ impl SignedInDomains {
             },
             Err(_) => true,
         }
-    }
-
-    pub(crate) fn needs_legacy_seed(&self, agent: &str, profile: &str) -> Option<String> {
-        let locked = self.state.lock().ok()?;
-        let state = locked.as_ref().ok()?;
-        let facts = state.profiles.get(agent)?.get(profile)?;
-        let uuid = facts.profile_uuid.as_ref()?;
-        (facts.signed_in_coverage == SignedInCoverage::Incomplete
-            && !state
-                .seeded_legacy
-                .contains(&(agent.into(), profile.into(), uuid.clone())))
-        .then(|| uuid.clone())
-    }
-
-    pub(crate) fn seed_legacy(
-        &self,
-        agent: &str,
-        profile: &str,
-        uuid: &str,
-        evidence: LoginJournalEvidence,
-    ) -> Result<(), String> {
-        let mut locked = self
-            .state
-            .lock()
-            .map_err(|_| "signed-in domains lock poisoned".to_string())?;
-        self.refuse_ended(agent)?;
-        let state = locked.as_mut().map_err(|error| error.clone())?;
-        let Some(facts) = state
-            .profiles
-            .get_mut(agent)
-            .and_then(|profiles| profiles.get_mut(profile))
-        else {
-            return Ok(());
-        };
-        if facts.profile_uuid.as_deref() != Some(uuid)
-            || facts.signed_in_coverage == SignedInCoverage::Complete
-        {
-            return Ok(());
-        }
-        facts.domains.extend(evidence.domains);
-        state
-            .seeded_legacy
-            .insert((agent.into(), profile.into(), uuid.into()));
-        self.persist(state)
     }
 
     pub fn is_signed_in(&self, agent: &str, profile: &str, origin: &str) -> bool {
@@ -605,7 +631,6 @@ impl SignedInDomains {
             state.profiles.insert(agent.to_owned(), removed);
             return Err(error);
         }
-        state.seeded_legacy.retain(|(owner, _, _)| owner != agent);
         Ok(removed.len())
     }
 

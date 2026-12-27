@@ -172,7 +172,7 @@ pub struct CallChoices<'a> {
 impl FreshChoices for CallChoices<'_> {
     fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
         Box::pin(self.planes.management.abilities.card_choices(
-            &self.planes.browser,
+            &self.planes.activity,
             self.facts,
             self.gate.clone(),
             token,

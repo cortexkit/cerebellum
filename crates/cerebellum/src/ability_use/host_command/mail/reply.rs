@@ -209,14 +209,13 @@ impl Kind for Reply {
             .signs
             .iter()
             .map(|sign| {
-                let (code, text) = match sign {
-                    Sign::Unchecked => ("unchecked", texts::NOTE_UNCHECKED),
-                    Sign::NotProven => ("not_proven", texts::NOTE_NOT_PROVEN),
-                    Sign::Automatic => ("automatic", texts::NOTE_AUTOMATIC),
-                    Sign::Answered => ("answered", texts::NOTE_ANSWERED),
+                let text = match sign {
+                    Sign::Unchecked => texts::NOTE_UNCHECKED,
+                    Sign::NotProven => texts::NOTE_NOT_PROVEN,
+                    Sign::Automatic => texts::NOTE_AUTOMATIC,
+                    Sign::Answered => texts::NOTE_ANSWERED,
                 };
                 Note {
-                    code,
                     label: texts::REPLY_NOTE,
                     text,
                 }

@@ -208,8 +208,6 @@ async fn assert_profile_retained(outcome: NativeOutcome, native_actions: &[&str]
     let capture = run_approved_for_launch_test(&fixture.module, &facts, || false).await;
     assert_eq!(capture.reply["outcome"], "capture_launch_failed");
     assert_eq!(capture.reply["stage"], "reap", "{}", capture.reply);
-    assert_eq!(capture.journal.outcome, "refused:capture_launch_failed");
-    assert_eq!(capture.journal.deletion_succeeded, Some(false));
     assert_eq!(fixture.fs.profile_delete_attempts.load(SeqCst), 0);
     assert_no_follow_on_actions(&fixture, native_actions);
 
@@ -272,8 +270,6 @@ fn ordinary_native_spawn_failure_disposes_capture_scratch() {
         let capture = run_approved_for_launch_test(&fixture.module, &accepted(), || false).await;
         assert_eq!(capture.reply["outcome"], "capture_launch_failed");
         assert_eq!(capture.reply["stage"], "readiness_error_mapping");
-        assert_eq!(capture.journal.outcome, "refused:capture_launch_failed");
-        assert_eq!(capture.journal.deletion_succeeded, Some(true));
         assert_eq!(fixture.fs.profile_delete_attempts.load(SeqCst), 1);
         assert!(fixture.fs.contents().is_empty());
         assert_no_follow_on_actions(&fixture, &["native_spawn"]);

@@ -8111,8 +8111,8 @@ fn origin_naming(module_id: &str, call_key: &str) -> Value {
     json!({"carrier": {"kind": "reserved", "module_id": module_id}, "call_key": call_key})
 }
 
-fn relayed_record(module_id: &str, call_key: &str) -> cerebellum::journal::CallOriginRecord {
-    cerebellum::journal::CallOriginRecord::Relayed {
+fn relayed_record(module_id: &str, call_key: &str) -> cerebellum_core::journal::CallOriginRecord {
+    cerebellum_core::journal::CallOriginRecord::Relayed {
         carrier: cerebellum_core::journal::OriginCarrier::Reserved {
             module_id: module_id.to_string(),
         },
@@ -10053,10 +10053,7 @@ async fn type_fixture(page: TypePage) -> (Planes, CommittedPage, Arc<Mutex<Vec<S
             .with_result_schema_enforcement(
                 cerebellum::computer_capability::ResultSchemaEnforcement::Withhold,
             )
-            .with_in_memory_journal(cerebellum::journal::JournalConfig {
-                journal_retention_bytes: 1_048_576,
-                journal_max_entry_bytes: 65_536,
-            })
+            .with_activity(cerebellum_core::activity::ActivityLog::in_memory())
             .with_grants_installed(GrantStore::new([ActionGrant::new(
                 "type",
                 1,
@@ -10923,7 +10920,7 @@ async fn flow_browser_missing_permission_roundtrip_and_private_journal() {
         assert_eq!(answer["items"][0]["verdict"], "invalid_grant", "{answer}");
         assert_eq!(answer["items"][0]["field"], field, "{answer}");
     }
-    let journal = planes.browser.journal_export_for_test().await;
+    let journal = planes.activity_lines_for_test();
     assert!(!journal.is_empty());
     assert!(!journal.contains(token), "token leaked into journal");
     assert!(!journal.contains(label), "label leaked into journal");

@@ -47,6 +47,11 @@ impl CallLog {
         self.say(how, details);
     }
 
+    /// Finish a call shared with a worker that may outlive its requester.
+    pub fn finish(&self, how: Code, details: &[Detail]) {
+        self.say(how, details);
+    }
+
     fn say(&self, how: Code, details: &[Detail]) {
         if !self.said.swap(true, Relaxed) {
             let (who, what) = (self.who.clone(), self.what.clone());

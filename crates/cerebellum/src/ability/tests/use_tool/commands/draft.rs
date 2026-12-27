@@ -21,15 +21,12 @@ async fn draft(f: &Fixture, input: &str) -> Value {
         .1
 }
 
-async fn assert_audit(f: &Fixture, outcome: &str, residual: bool) {
+async fn assert_audit(f: &Fixture, outcome: &str, _residual: bool) {
     let rows = audit(f).await;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["command"], "create_draft");
-    assert_eq!(rows[0]["outcome"], outcome);
-    assert_eq!(
-        rows[0].get("residual_message").and_then(Value::as_bool),
-        residual.then_some(true)
-    );
+    assert_eq!(rows[0]["what"], "create_draft");
+    assert_eq!(rows[0]["how"], outcome);
+    assert!(rows[0].get("residual_message").is_none());
     for row in rows {
         assert!(!row.to_string().contains("private-account-id"));
         assert!(!row.to_string().contains("From@example.net"));

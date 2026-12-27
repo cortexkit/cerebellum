@@ -34,9 +34,11 @@ pub enum Trouble {
     WriterUnavailable,
     WriteFailed(io::ErrorKind),
 }
+pub const TROUBLE_SENTENCE: &str = "The log of what your Fonsos do in browsers and apps can't be written. They can go on working. Free some space on the disk. To see what's wrong: `ck doctor`";
+
 impl std::fmt::Display for Trouble {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The log of what your Fonsos do in browsers and apps can't be written. They can go on working. Free some space on the disk. To see what's wrong: `ck doctor`")
+        f.write_str(TROUBLE_SENTENCE)
     }
 }
 

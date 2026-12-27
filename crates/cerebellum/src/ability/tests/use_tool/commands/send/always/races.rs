@@ -65,7 +65,7 @@ async fn a_withdrawal_between_the_answer_and_the_save_prevents_both() {
         let reply = receive(&mut outgoing).await.1;
         assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
         let row = audited(&f).await;
-        assert_eq!(row["outcome"], outcome(what));
+        assert_eq!(row["how"], outcome(what));
         assert!(row.get("rule_id").is_none(), "{what}");
         assert_eq!(allows(&f).await, 0, "{what}");
         assert_eq!(fake.steps(), [Accounts, ReReadAccounts], "{what}");
@@ -112,7 +112,7 @@ async fn a_withdrawal_while_the_call_waits_for_its_turn_in_mail_prevents_both() 
         let reply = receive(&mut outgoing).await.1;
         assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
         let row = audited(&f).await;
-        assert_eq!(row["outcome"], outcome(what));
+        assert_eq!(row["how"], outcome(what));
         assert!(row.get("rule_id").is_none(), "{what}");
         assert_eq!(allows(&f).await, 0, "{what}");
         let made = |step: &Step| !matches!(step, Accounts | ReReadAccounts);
@@ -270,8 +270,8 @@ async fn a_withdrawal_after_the_save_prevents_the_send_and_says_that_the_rule_wa
             }
             assert_eq!(reply, expected, "{what} at {step:?}");
             let row = audited(&f).await;
-            assert_eq!(row["outcome"], outcome(what));
-            assert_eq!(row["rule_source"], "card_answer");
+            assert_eq!(row["how"], outcome(what));
+            assert!(row.get("rule_id").is_none());
             let kept = usize::from(what != "the rule");
             assert_eq!(allows(&f).await, kept, "{what} at {step:?}");
             writes(&fake, 0);
@@ -293,6 +293,6 @@ async fn a_cancel_after_the_mark_says_that_the_rule_was_saved_and_the_email_is_u
     assert_eq!(reply["rule_saved"], true);
     assert_eq!(reply["message"], SAVED_UNCERTAIN);
     release.send(()).unwrap();
-    assert_eq!(audited(&f).await["outcome"], "sent");
+    assert_eq!(audited(&f).await["how"], "sent");
     assert_eq!(allows(&f).await, 1);
 }

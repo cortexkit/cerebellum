@@ -47,14 +47,9 @@ pub async fn linux_ability_scope_refusal(
     let result = planes
         .management
         .abilities
-        .read_guarded(
-            &planes.browser,
-            &facts,
-            Arc::new(TerminalArbiter::new(frame)),
-            call,
-            &guard,
-            || dispatched = true,
-        )
+        .read_guarded(Arc::new(TerminalArbiter::new(frame)), call, &guard, || {
+            dispatched = true
+        })
         .await;
     let outcome = match result {
         Ok(_) => "unexpected_success",

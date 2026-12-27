@@ -115,7 +115,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         session_operation = operation;
         let frames = frames.map_err(map_navigation_drive_error)?;
@@ -238,7 +238,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         let (session_operation, drive_result, live_after, frames_after, captured_frames) = driven;
         session_operation.finish();

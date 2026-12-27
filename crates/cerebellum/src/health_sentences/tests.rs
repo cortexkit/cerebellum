@@ -119,6 +119,7 @@ fn of_several_reasons_the_person_reads_the_one_that_matters_most() {
         // Something is slow.
         Sentence::ActionDoesntEnd,
         Sentence::SavesSlowly,
+        Sentence::ActivityLogUnavailable,
     ];
     for (place, more) in most_first.iter().enumerate() {
         for less in &most_first[place + 1..] {
@@ -134,6 +135,66 @@ fn of_several_reasons_the_person_reads_the_one_that_matters_most() {
             }
         }
     }
+}
+
+#[test]
+fn activity_log_failure_and_recovery_only_change_health_after_the_reported_threshold() {
+    use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
+    use std::{
+        io,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    struct Disk(Arc<AtomicBool>);
+    impl io::Write for Disk {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.load(Ordering::Relaxed) {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            } else {
+                Ok(bytes.len())
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let full = Arc::new(AtomicBool::new(true));
+    let health = Arc::new(crate::HealthState::new());
+    let mut planes = crate::isolated_test_planes(&health);
+    planes.activity = ActivityLog::with_test_writer(Disk(Arc::clone(&full)));
+    let write = || {
+        planes.activity.note(
+            Who::module(None),
+            Code::new("test"),
+            Place::unknown(),
+            Code::new("ok"),
+        );
+        assert!(planes.activity.flush(Duration::from_secs(2)));
+    };
+    let report = || {
+        read(crate::control::health_report(
+            &health,
+            &planes.routes,
+            Some(&planes),
+        ))
+    };
+    write();
+    assert_eq!(report().0, HealthStatus::Ok);
+    write();
+    let (status, _, summary) = report();
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(
+        summary.as_deref(),
+        Some(Sentence::ActivityLogUnavailable.text())
+    );
+    full.store(false, Ordering::Relaxed);
+    write();
+    assert_eq!(report(), (HealthStatus::Ok, None, None));
 }
 
 #[test]

@@ -54,11 +54,7 @@ impl Office {
             on_act(act);
         });
         let desk = Arc::new(desk);
-        let journal = mail_restart::journal(
-            Arc::clone(&f.planes.browser),
-            tokio::runtime::Handle::current(),
-        );
-        restarts(&f).connect(Arc::<Desk>::clone(&desk), journal);
+        restarts(&f).connect(Arc::<Desk>::clone(&desk), f.planes.activity.clone());
         started_long_ago(restarts(&f));
         Self { f, fake, desk }
     }
@@ -69,12 +65,12 @@ impl Office {
         office
     }
 
-    /// What `mail_restart` wrote into the module's journal.
+    /// What `mail_restart` noted in the module's activity log.
     async fn rows(&self) -> Vec<Value> {
-        let export = self.f.planes.browser.journal_export_for_test().await;
+        let export = self.f.planes.activity_lines_for_test();
         let rows = export.lines();
-        rows.map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].take())
-            .filter(|detail| detail["event"] == "mail_restart")
+        rows.map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["what"] == "mail_restart")
             .collect()
     }
 
@@ -124,8 +120,7 @@ async fn an_email_with_a_rule_restarts_mail_and_goes_out_once() {
     assert_audit(&office.f, "sent", None).await;
     let rows = office.until_over().await;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["outcome"], "restarted");
-    assert_eq!(rows[0]["away_ms"], 13_000);
+    assert_eq!(rows[0]["how"], "restarted");
     for private in ["example", "private", "account"] {
         assert!(!rows[0].to_string().contains(private), "{}", rows[0]);
     }
@@ -271,7 +266,7 @@ async fn a_permission_taken_back_during_the_restart_makes_nothing() {
         assert_eq!(reply["outcome"], expected, "{what}: {reply}");
         assert!(!office.made(), "{what}");
         // Mail is back all the same.
-        assert_eq!(office.until_over().await[0]["outcome"], "restarted");
+        assert_eq!(office.until_over().await[0]["how"], "restarted");
         assert_eq!(office.desk.acts().last(), Some(&Act::Opened));
     }
 }
@@ -400,7 +395,7 @@ async fn a_mail_that_a_restart_closed_is_said_to_be_restarting() {
             "{action}"
         );
         go.send(()).unwrap();
-        assert_eq!(office.until_over().await[0]["outcome"], "restarted");
+        assert_eq!(office.until_over().await[0]["how"], "restarted");
     }
 }
 
@@ -514,7 +509,7 @@ async fn an_automation_gets_its_answer_in_time_and_mail_comes_back_after_it() {
     assert_eq!(office.fake.steps(), [Accounts]);
 
     go.send(()).unwrap();
-    assert_eq!(office.until_over().await[0]["outcome"], "restarted");
+    assert_eq!(office.until_over().await[0]["how"], "restarted");
     assert_eq!(office.desk.acts().last(), Some(&Act::Opened));
     let mut again = begin(&office.f, CHANNEL + 1, "send", "again-key").await;
     let reply = receive(&mut again).await.1;
@@ -531,7 +526,7 @@ async fn a_mail_that_did_not_quit_or_come_back_is_said_and_nothing_is_made() {
     })
     .await;
     assert_eq!(send(&office.f, SEND).await, restart_needed());
-    assert_eq!(office.until_over().await[0]["outcome"], "not_quit");
+    assert_eq!(office.until_over().await[0]["how"], "not_quit");
     // The next email doesn't try it again.
     let mut next = begin(&office.f, CHANNEL, "send", "next").await;
     assert_eq!(receive(&mut next).await.1, restart_needed());
@@ -543,7 +538,7 @@ async fn a_mail_that_did_not_quit_or_come_back_is_said_and_nothing_is_made() {
         json!({"outcome": "mail_not_reopened", "message": NOT_REOPENED})
     );
     assert!(!office.made());
-    assert_eq!(office.until_over().await[0]["outcome"], "reopened_late");
+    assert_eq!(office.until_over().await[0]["how"], "reopened_late");
 }
 
 /// An email that Mail has just taken isn't in its outbox yet.

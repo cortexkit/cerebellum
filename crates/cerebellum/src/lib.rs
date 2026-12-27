@@ -149,10 +149,9 @@ mod image_handles;
 #[cfg(test)]
 mod isolated_grants_tests;
 pub mod journal;
-pub mod journal_admin;
-pub mod journal_pin;
 mod launch_nonce;
 pub mod launch_recovery;
+mod legacy_activity_files;
 pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
@@ -289,11 +288,6 @@ pub use cancel_handle::{CancelHandle, CancelSignal};
 pub use capability::{handle_browser_status, handle_browser_status_for_identity};
 pub use cerebellum_core::config::{parse_config, Config, ConfigError, HealthConfig};
 pub use cerebellum_core::health::HealthState;
-pub use journal::core_adapter::{
-    map_late_event_cause, map_recovery_action, map_recovery_classification,
-    open_browser_core_journal, BrowserCoreJournal, BrowserJournalCodec,
-    UnreachableBrowserLateEventCause,
-};
 // The observer lives behind a feature (not `cfg(test)`) because it now resides
 // in the cerebellum-core dependency: a `test` build of this crate does not
 // enable code in that dependency, so only the forwarded feature gates the seam.
@@ -2016,6 +2010,7 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     record_private_state_tightening();
     record_engram_catalog_write();
     take_over_restored_data();
+    legacy_activity_files::retire(&data_home);
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
@@ -3204,22 +3199,6 @@ pub struct Planes {
     /// and this module's channel-0 questions to the daemon about them.
     pub scopes: Arc<scope_watch::ScopeRevocation>,
 }
-
-/// Retention for the browser DRIVE journal: navigate, snapshot, click,
-/// screenshot and their refusals.
-///
-/// Separate from the launch journal's 64 MiB because the entries are a
-/// different size and the traffic a different shape. A drive record measured
-/// ~730 bytes against a launch record's 8.7-11 KB, and a navigate with an
-/// embedded read writes two of them -- so 8 MiB buys roughly 11,000 records,
-/// about 5,500 navigate-and-read pairs.
-///
-/// Quote measured field numbers when re-sizing rather than fixture numbers. The
-/// launch journal records that sizing against its fixture would have overstated
-/// capacity by 44%, in the direction that runs out sooner than the comment
-/// promises.
-const BROWSER_DRIVE_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
-const BROWSER_DRIVE_JOURNAL_MAX_ENTRY_BYTES: u64 = 64 * 1024;
 
 /// Where a plane's audit journal is written.
 ///

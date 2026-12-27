@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicBool;
 
 use cerebellum_core::format_floor::FORMAT_FLOOR_FILE;
 use cortexkit_test_support::ScratchDir;
+use serde_json::{json, Value};
 
 pub(crate) const APP: &str = "/System/Applications/Mail.app";
 const MAIL: u32 = 172;
@@ -90,7 +91,8 @@ pub(crate) struct Desk {
     stands_still: Mutex<bool>,
     /// Gets the time after each sleep.
     on_sleep: Mutex<Option<OnSleep>>,
-    pub(crate) rows: Arc<Mutex<Vec<Value>>>,
+    activity: OnceLock<ActivityLog>,
+    quit_at: Mutex<Option<Duration>>,
 }
 
 impl Desk {
@@ -124,6 +126,9 @@ impl Desk {
     }
 
     fn act(&self, act: Act, seen: &mut Seen) {
+        if act == Act::AskedToQuit {
+            *self.quit_at.lock().unwrap() = Some(self.clock());
+        }
         self.acts.lock().unwrap().push(act);
         if let Some(on_act) = &self.on_act {
             on_act(act, seen);
@@ -146,14 +151,29 @@ impl Desk {
     }
 
     pub(crate) fn connect(self: &Arc<Self>, restarts: &MailRestarts) {
-        let rows = Arc::clone(&self.rows);
-        let journal = Arc::new(move |row| rows.lock().unwrap().push(row));
-        restarts.connect(Arc::<Self>::clone(self), journal);
+        self.connect_activity(restarts);
         started_long_ago(restarts);
     }
 
+    fn connect_activity(self: &Arc<Self>, restarts: &MailRestarts) {
+        restarts.connect(
+            Arc::<Self>::clone(self),
+            self.activity.get_or_init(ActivityLog::in_memory).clone(),
+        );
+    }
+
+    fn rows(&self) -> Vec<Value> {
+        let activity = self.activity.get().expect("connected log");
+        assert!(activity.flush(crate::test_support::HANG_GUARD));
+        activity
+            .lines()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
     fn row(&self) -> Value {
-        let rows = self.rows.lock().unwrap();
+        let rows = self.rows();
         assert_eq!(rows.len(), 1, "{rows:?}");
         rows[0].clone()
     }
@@ -394,11 +414,8 @@ async fn nobody_there_and_nothing_open_restarts_mail_once_and_says_so_in_one_row
     );
     assert_eq!(*desk.opened.lock().unwrap(), [Path::new(APP)]);
     assert_eq!(
-        desk.row(),
-        json!({
-            "event": "mail_restart", "reason": "limit_of_program_messages",
-            "asked_at_ms": 1_800_000_000_000_u64, "outcome": "restarted", "away_ms": 13_000,
-        })
+        (desk.row()["what"].clone(), desk.row()["how"].clone()),
+        (json!("mail_restart"), json!("restarted"))
     );
     // A call that found the old Mail has a new one now.
     assert_eq!(wanted(restarts.restart(0)).await, Ended::Restarted);
@@ -453,7 +470,7 @@ async fn each_condition_alone_keeps_mail_open() {
         assert_eq!(restart(&restarts).await, Ended::NotAllowed, "{unmet:?}");
         over(&restarts).await;
         assert_eq!(desk.asked_to_quit(), 0, "{unmet:?}");
-        assert!(desk.rows.lock().unwrap().is_empty());
+        assert!(desk.rows().is_empty());
         if unmet == Unmet::PersonThere || unmet == Unmet::MailInFront {
             assert_eq!(desk.acts(), [], "Mail gets no event");
         }
@@ -576,10 +593,7 @@ async fn no_command_can_begin_while_mail_restarts() {
 /// The time since Mail took an email is counted by a clock that nobody can set.
 #[tokio::test]
 async fn an_email_that_mail_has_just_taken_keeps_it_open_for_a_moment() {
-    let until_asked = |desk: &Desk| {
-        let asked = desk.row()["asked_at_ms"].as_u64().unwrap() - 1_800_000_000_000;
-        Duration::from_millis(asked)
-    };
+    let until_asked = |desk: &Desk| desk.quit_at.lock().unwrap().unwrap();
     // The email is in the outbox at first.
     let (desk, restarts) = rig(|seen| seen.contents = windows(&[4], &[4], 1));
     desk.pass(HOUR);
@@ -610,9 +624,7 @@ async fn an_email_that_mail_has_just_taken_keeps_it_open_for_a_moment() {
     let desk = Arc::new(Desk::default());
     let restarts = Arc::<MailRestarts>::default();
     desk.pass(HOUR);
-    let rows = Arc::clone(&desk.rows);
-    let journal = Arc::new(move |row| rows.lock().unwrap().push(row));
-    restarts.connect(Arc::<Desk>::clone(&desk), journal);
+    desk.connect_activity(&restarts);
     assert_eq!(restart(&restarts).await, Ended::Restarted);
     over(&restarts).await;
     assert_eq!(until_asked(&desk), HOUR + AFTER_AN_EMAIL);
@@ -625,7 +637,7 @@ async fn a_closed_mail_is_opened_at_the_start_without_waiting_for_an_earlier_ema
     disk.stopped_after_the_event().await;
     let desk = Arc::new(Desk::new(|seen| seen.process = None));
     let next = Arc::new(disk.open());
-    next.connect(Arc::<Desk>::clone(&desk), Arc::new(|_| {}));
+    next.connect(Arc::<Desk>::clone(&desk), ActivityLog::off());
     next.resume();
     over(&next).await;
     assert_eq!(desk.acts(), [Act::Opened]);
@@ -649,7 +661,7 @@ async fn an_email_that_is_no_longer_wanted_leaves_mail_open() {
     over(&restarts).await;
     assert_eq!(desk.asked_to_quit(), 0);
     assert!(!disk.owed());
-    assert!(desk.rows.lock().unwrap().is_empty());
+    assert!(desk.rows().is_empty());
     // Nothing was tried, so the hour hasn't begun.
     assert_eq!(restart(&restarts).await, Ended::Restarted);
 }
@@ -807,7 +819,7 @@ async fn a_mail_that_ends_too_late_is_opened_again_all_the_same() {
         // it is told must still be how the restart ended for the calls.
         over(&restarts).await;
         assert_eq!(wait.ended().await, ended, "{on_quit:?}");
-        assert_eq!(desk.row()["outcome"], outcome, "{on_quit:?}");
+        assert_eq!(desk.row()["how"], outcome, "{on_quit:?}");
         assert_eq!(desk.acts().last(), Some(&Act::Opened));
         assert_eq!(restarts.ended_runs(), 1);
     }
@@ -835,7 +847,7 @@ async fn a_mail_that_ends_too_late_is_opened_again_all_the_same() {
         assert_eq!(restart(&restarts).await, Ended::NotQuit);
         over(&restarts).await;
         assert!(desk.clock() <= until, "{on_quit:?}: {:?}", desk.clock());
-        assert_eq!(desk.row()["outcome"], "not_quit", "{on_quit:?}");
+        assert_eq!(desk.row()["how"], "not_quit", "{on_quit:?}");
         assert_eq!(desk.asked_to_quit(), 1);
         assert_eq!(*desk.opened.lock().unwrap(), Vec::<PathBuf>::new());
     }
@@ -854,7 +866,7 @@ async fn the_watch_ends_after_a_day_even_if_the_computer_slept() {
     assert_eq!(restart(&restarts).await, Ended::NotQuit);
     over(&restarts).await;
     assert!(desk.clock() < HOUR + 5 * SECOND);
-    assert_eq!(desk.row()["outcome"], "not_quit");
+    assert_eq!(desk.row()["how"], "not_quit");
 }
 
 /// A Mail that never got the event isn't watched: if the person closes it, they
@@ -874,7 +886,7 @@ async fn a_mail_that_was_never_asked_may_be_closed_by_the_person() {
         over(&restarts).await;
         assert_eq!(desk.clock(), Duration::ZERO);
         assert_eq!(*desk.opened.lock().unwrap(), Vec::<PathBuf>::new());
-        assert_eq!(desk.row()["outcome"], "not_quit");
+        assert_eq!(desk.row()["how"], "not_quit");
         assert!(!disk.owed());
     }
 }
@@ -916,8 +928,8 @@ async fn of_two_restarts_that_wait_for_the_same_mail_only_the_last_one_opens_it(
     assert_eq!(desk.asked_to_quit(), 2);
     assert_eq!(desk.opened.lock().unwrap().len(), 1);
     assert_eq!(restarts.ended_runs(), 1);
-    let rows = desk.rows.lock().unwrap();
-    let mut outcomes: Vec<_> = rows.iter().map(|row| row["outcome"].clone()).collect();
+    let rows = desk.rows();
+    let mut outcomes: Vec<_> = rows.iter().map(|row| row["how"].clone()).collect();
     outcomes.sort_by_key(Value::to_string);
     assert_eq!(outcomes, ["not_quit", "restarted"]);
     assert!(!disk.owed());
@@ -944,20 +956,20 @@ async fn a_mail_that_does_not_open_is_tried_again_and_stays_owed() {
     let (desk, restarts) = connected(Desk::new(|seen| seen.opens_fail = 2), disk.open());
     assert_eq!(restart(&restarts).await, Ended::NotReopened);
     over(&restarts).await;
-    assert_eq!(desk.row()["outcome"], "reopened_late");
+    assert_eq!(desk.row()["how"], "reopened_late");
     assert!(!disk.owed());
 
     let disk = Disk::new();
     let desk = disk
         .stopped_at(Act::DidNotOpen, 5, |seen| seen.opens_fail = 5)
         .await;
-    assert_eq!(desk.row()["outcome"], "not_reopened");
+    assert_eq!(desk.row()["how"], "not_reopened");
     assert!(disk.owed());
     let (desk, _) = disk
         .starts_again(OWED_FOR / 2, |seen| seen.process = None)
         .await;
     assert_eq!(desk.acts(), [Act::Opened]);
-    assert_eq!(desk.row()["outcome"], "module_stopped");
+    assert_eq!(desk.row()["how"], "module_stopped");
     assert!(!disk.owed());
 }
 
@@ -983,8 +995,8 @@ async fn a_mail_that_did_not_open_is_tried_once_more_when_somebody_is_back() {
         desk.connect(&restarts);
         assert_eq!(restart(&restarts).await, Ended::NotReopened);
         over(&restarts).await;
-        let rows = desk.rows.lock().unwrap();
-        let found: Vec<_> = rows.iter().map(|row| row["outcome"].clone()).collect();
+        let rows = desk.rows();
+        let found: Vec<_> = rows.iter().map(|row| row["how"].clone()).collect();
         assert_eq!(found, outcomes);
         assert_eq!(desk.opened.lock().unwrap().len(), tries);
         if outcomes.len() == 2 {
@@ -1013,7 +1025,7 @@ async fn a_mail_that_somebody_else_has_opened_is_not_owed_any_more() {
     over(&restarts).await;
     assert!(desk.clock() < Duration::from_secs(2 * 60 * 60 + 120));
     assert!(!disk.owed());
-    assert_eq!(desk.row()["outcome"], "not_reopened");
+    assert_eq!(desk.row()["how"], "not_reopened");
     let (desk, _) = disk
         .starts_again(3 * BETWEEN_RESTARTS, |seen| seen.process = None)
         .await;
@@ -1043,14 +1055,14 @@ async fn nobody_waits_for_a_closed_mail_after_a_day() {
             .await;
         assert_eq!(desk.acts(), []);
         assert_eq!(*desk.opened.lock().unwrap(), Vec::<PathBuf>::new());
-        assert_eq!(desk.row()["outcome"], outcome);
+        assert_eq!(desk.row()["how"], outcome);
         assert!(!disk.owed());
     }
 }
 
-/// A row waits for the disk, and that can take long.
+/// A stopped log writer must not keep the restart thread alive or hold Mail's lock.
 #[tokio::test]
-async fn neither_the_calls_nor_the_commands_wait_for_the_journal() {
+async fn neither_the_calls_nor_the_commands_wait_for_the_activity_log() {
     let changes: [Change; 6] = [
         |_| {},
         |seen| seen.on_quit = OnQuit::EndsAfter(Duration::from_secs(60)),
@@ -1064,16 +1076,26 @@ async fn neither_the_calls_nor_the_commands_wait_for_the_journal() {
         let restarts = Arc::<MailRestarts>::default();
         let (written, writes) = std::sync::mpsc::channel();
         let (go, gate) = std::sync::mpsc::channel::<()>();
-        let gate = Mutex::new(gate);
-        let journal = Arc::new(move |_| {
-            written.send(()).unwrap();
-            let _ = gate.lock().unwrap().recv();
-        });
-        restarts.connect(Arc::<Desk>::clone(&desk), journal);
+        struct Hung(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Hung {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.send(()).unwrap();
+                let _ = self.1.recv();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        restarts.connect(
+            Arc::<Desk>::clone(&desk),
+            ActivityLog::with_test_writer(Hung(written, gate)),
+        );
         let guard = crate::test_support::HANG_GUARD;
         let told = tokio::time::timeout(guard, restart(&restarts)).await;
         assert!(told.is_ok(), "{index}: the call waits for the row");
         writes.recv_timeout(guard).unwrap();
+        over(&restarts).await;
         assert!(restarts.running().is_none(), "{index}");
         assert!(desk.lock.try_lock().is_ok(), "{index}");
         drop(go);
@@ -1085,8 +1107,7 @@ async fn a_mail_that_is_open_but_silent_is_not_called_closed() {
     let (desk, restarts) = rig(|seen| seen.silent_for = ANSWER_LIMIT * 2);
     assert_eq!(restart(&restarts).await, Ended::Slow);
     over(&restarts).await;
-    assert_eq!(desk.row()["outcome"], "no_answer");
-    assert_eq!(desk.row()["away_ms"], 13_000);
+    assert_eq!(desk.row()["how"], "no_answer");
 }
 
 /// The module stops during the event: only the file knows what may be owed, and not
@@ -1124,7 +1145,7 @@ async fn the_next_start_of_the_module_opens_the_mail_that_it_closed() {
         let opened = desk.opened.lock().unwrap().len();
         let opens = outcome == "module_stopped";
         assert_eq!(opened, usize::from(opens), "{ends:?} {starts}");
-        assert_eq!(desk.row()["outcome"], outcome, "{ends:?} {starts}");
+        assert_eq!(desk.row()["how"], outcome, "{ends:?} {starts}");
 
         // The hour goes on, too.
         desk.change(|seen| *seen = Seen::default());
@@ -1168,7 +1189,7 @@ async fn the_next_start_knows_that_mail_was_asked_and_waits_for_the_person() {
                 seen.input_at = input_at;
             })
             .await;
-        assert_eq!(desk.row()["outcome"], outcome, "{ends:?} {starts:?}");
+        assert_eq!(desk.row()["how"], outcome, "{ends:?} {starts:?}");
         let opened = desk.opened.lock().unwrap().len();
         assert_eq!(opened, usize::from(outcome == "module_stopped"));
         assert!(!disk.owed());

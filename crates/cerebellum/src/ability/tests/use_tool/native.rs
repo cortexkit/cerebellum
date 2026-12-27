@@ -215,10 +215,8 @@ async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source
         None,
     )
     .unwrap();
-    let route = flow();
     async fn read(
         fixture: &Fixture,
-        route: &AcceptedBindFacts,
         guard: &InvocationGuard,
         call: StoreCall<'_>,
     ) -> Result<Option<Value>, (&'static str, &'static str)> {
@@ -227,8 +225,6 @@ async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source
             .management
             .abilities
             .read_guarded(
-                &fixture.planes.browser,
-                route,
                 Arc::new(TerminalArbiter::new(request(json!({})))),
                 call,
                 guard,
@@ -247,10 +243,7 @@ async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source
     ] {
         let call = StoreCall::prepare(Token::Calendar, "calendars.list", &json!({}), Some(&scope))
             .unwrap();
-        assert_eq!(
-            read(&fixture, &route, &guard, call).await.unwrap_err().0,
-            code
-        );
+        assert_eq!(read(&fixture, &guard, call).await.unwrap_err().0, code);
     }
     for (op, args) in [
         ("lists.list", json!({})),
@@ -268,7 +261,7 @@ async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source
         let call =
             StoreCall::prepare(Token::Calendar, "calendars.list", &json!({}), scope).unwrap();
         assert_eq!(
-            read(&fixture, &route, &guard, call).await.unwrap(),
+            read(&fixture, &guard, call).await.unwrap(),
             Some(json!({"items":[]}))
         );
     }
@@ -336,7 +329,7 @@ async fn calendar_success_and_paging_match_the_pinned_reply_without_marking_priv
         *fixture.source.steps.lock().unwrap(),
         ["status", "read", "status", "read"]
     );
-    let journal = fixture.planes.browser.journal_export_for_test().await;
+    let journal = fixture.planes.activity_lines_for_test();
     for content in [
         "outside-private-title",
         "Fixture event-a",
@@ -348,6 +341,44 @@ async fn calendar_success_and_paging_match_the_pinned_reply_without_marking_priv
             "journal contains private content: {content}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_hung_activity_writer_does_not_delay_or_refuse_a_native_read() {
+    use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
+    use std::{io, sync::mpsc as signal};
+
+    struct Hung(signal::Sender<()>, signal::Receiver<()>);
+    impl io::Write for Hung {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(());
+            let _ = self.1.recv();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (writing, started) = signal::channel();
+    let (_release, wait) = signal::channel();
+    let mut fixture = Fixture::with_source(Platform::Linux, FakeStore::default());
+    fixture.planes.activity = ActivityLog::with_test_writer(Hung(writing, wait));
+    fixture.planes.activity.note(
+        Who::module(None),
+        Code::new("control"),
+        Place::unknown(),
+        Code::new("ok"),
+    );
+    let guard = crate::test_support::HANG_GUARD;
+    started.recv_timeout(guard).unwrap();
+    fixture.flow();
+    fixture.seed(AGENT);
+    let reply = tokio::time::timeout(guard, fixture.native(CALENDAR, "calendars.list", json!({})))
+        .await
+        .unwrap();
+    assert!(reply["result"]["items"].is_array(), "{reply}");
+    assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
 }
 
 #[tokio::test]
@@ -376,10 +407,10 @@ async fn reader_errors_keep_the_old_codes_and_audit_the_started_read() {
             reply["ability_progress"],
             json!({"host_calls":1,"acted":false})
         );
-        let rows = ability_audits(&fixture).await;
+        let rows = activity_notes(&fixture);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["outcome"], code);
-        assert_eq!(rows[0]["host_calls"], 1);
+        assert_eq!(rows[0]["how"], code);
+        assert!(rows[0]["with"].is_null());
     }
 }
 
@@ -417,23 +448,19 @@ async fn a_blocked_source_returns_the_reader_timeout() {
         reply["ability_progress"],
         json!({"host_calls":1,"acted":false})
     );
-    let rows = ability_audits(&fixture).await;
+    let rows = activity_notes(&fixture);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["outcome"], "ability_source_timeout");
-    assert_eq!(rows[0]["host_calls"], 1);
-    assert!(rows[0]["duration_ms"].as_u64().unwrap() >= 10_000);
+    assert_eq!(rows[0]["how"], "ability_source_timeout");
+    assert!(rows[0]["with"].is_null());
 }
 
-async fn ability_audits(fixture: &Fixture) -> Vec<Value> {
+fn activity_notes(fixture: &Fixture) -> Vec<Value> {
     fixture
         .planes
-        .browser
-        .journal_export_for_test()
-        .await
+        .activity_lines_for_test()
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|row| row["detail"]["event"] == ABILITY_USE)
-        .map(|mut row| row["detail"].take())
+        .filter(|row| row["do"] == "note")
         .collect()
 }
 
@@ -464,7 +491,7 @@ impl Drop for DataHome {
 }
 
 #[tokio::test]
-async fn journal_has_one_whitelisted_entry_per_call_and_no_requested_text() {
+async fn activity_has_one_note_per_call_and_no_requested_or_read_text() {
     let home = DataHome::new();
     let mut fixture = Fixture::with_source(
         Platform::Linux,
@@ -474,17 +501,17 @@ async fn journal_has_one_whitelisted_entry_per_call_and_no_requested_text() {
         },
     );
     let path = home.grants_path();
-    let corrupt_on_reserve = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let corrupt_before_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let management = Arc::get_mut(&mut fixture.planes.management).unwrap();
     management.ability_grants = Some(Arc::new(AbilityGrants::at_data_home(
         &home.0,
         Some("fixture-machine".into()),
     )));
-    management.abilities.after_reserve = Some(Arc::new({
+    management.abilities.before_read = Some(Arc::new({
         let path = path.clone();
-        let corrupt_on_reserve = corrupt_on_reserve.clone();
-        move |_| {
-            if corrupt_on_reserve.load(Ordering::Relaxed) {
+        let corrupt_before_read = corrupt_before_read.clone();
+        move || {
+            if corrupt_before_read.load(Ordering::Relaxed) {
                 std::fs::write(&path, "store-private-marker").unwrap();
             }
         }
@@ -522,55 +549,35 @@ async fn journal_has_one_whitelisted_entry_per_call_and_no_requested_text() {
         "ability_grants_unavailable"
     );
     std::fs::write(&path, readable).unwrap();
-    corrupt_on_reserve.store(true, Ordering::Relaxed);
+    corrupt_before_read.store(true, Ordering::Relaxed);
     assert_eq!(
         fixture.native(CALENDAR, "calendars.list", json!({})).await["outcome"],
         "ability_grants_unavailable"
     );
     assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
 
-    let rows = ability_audits(&fixture).await;
+    let rows = activity_notes(&fixture);
     assert_eq!(rows.len(), 5);
-    let digest = parse_builtin(builtin_manifest(Token::Calendar))
-        .unwrap()
-        .package_digest()
-        .to_owned();
-    for (mut entry, (outcome, resolved, operation, count)) in rows.into_iter().zip([
-        ("ability_unknown", false, None, 0),
-        ("ability_unknown_action", true, None, 0),
-        ("ok", true, Some("events.get"), 1),
-        ("ability_grants_unavailable", false, None, 0),
+    for (entry, (outcome, package, operation, count)) in rows.into_iter().zip([
+        ("ability_unknown", "other", ABILITY_USE, None),
+        ("ability_unknown_action", CALENDAR, ABILITY_USE, None),
+        ("ok", CALENDAR, "events.get", Some(1)),
+        ("ability_grants_unavailable", "other", ABILITY_USE, None),
         (
             "ability_grants_unavailable",
-            true,
-            Some("calendars.list"),
-            0,
+            CALENDAR,
+            "calendars.list",
+            None,
         ),
     ]) {
-        let duration = entry
-            .as_object_mut()
-            .unwrap()
-            .remove("duration_ms")
-            .unwrap();
-        assert!(duration.is_u64());
-        let mut expected = json!({"event":ABILITY_USE, "outcome":outcome});
-        if resolved {
-            expected["ability"] = json!(CALENDAR);
-            expected["version"] = json!("1.0.0");
-            expected["package_digest"] = json!(digest);
-            expected["host_calls"] = json!(count);
-        }
-        if let Some(operation) = operation {
-            expected["operation"] = json!(operation);
-        }
-        assert_eq!(entry, expected);
+        assert_eq!(entry["how"], outcome);
+        assert_eq!(entry["where"], package);
+        assert_eq!(entry["what"], operation);
+        assert_eq!(entry["with"]["items"], json!(count));
     }
-    assert!(!fixture
-        .planes
-        .browser
-        .journal_export_for_test()
-        .await
-        .contains("private-marker"));
+    let has_private = |text: &str| text.contains("private-marker");
+    assert!(has_private(r#"{"title":"Fixture page-private-marker"}"#));
+    assert!(!has_private(&fixture.planes.activity_lines_for_test()));
 }
 
 /// A grant file as an earlier macOS build wrote it: Mail mailbox picks and

@@ -821,10 +821,7 @@ mod probe {
             .with_result_schema_enforcement(
                 cerebellum::computer_capability::ResultSchemaEnforcement::Withhold,
             )
-            .with_in_memory_journal(cerebellum::journal::JournalConfig {
-                journal_retention_bytes: 1_048_576,
-                journal_max_entry_bytes: 65_536,
-            })
+            .with_activity(cerebellum_core::activity::ActivityLog::in_memory())
             .with_grants_installed(GrantStore::new([ActionGrant::new(
                 "live-probe",
                 1,

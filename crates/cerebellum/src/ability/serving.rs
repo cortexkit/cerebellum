@@ -1,4 +1,4 @@
-//! Reserved, host-neutral reads. Production cannot enter without a journal proof.
+//! Host-neutral reads through the source lease.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -14,10 +14,7 @@ use serde_json::Value;
 #[cfg(test)]
 use {cerebellum_ability::page::build_choices_page, serde_json::Map};
 
-use super::{
-    journal::{ReservedRead, Summary},
-    AbilityPlane, Availability, Refusal, StatusSource,
-};
+use super::{AbilityPlane, Availability, Refusal, StatusSource};
 use crate::{
     ability_grants::card_picks::PickRequest,
     ability_source::{SourceLease, SourceOutcome},
@@ -104,7 +101,6 @@ impl<S: StatusSource + ?Sized> ReadAccess for S {
 }
 
 pub(super) struct ReadRequest {
-    pub(super) _reservation: ReservedRead,
     pub(super) token: Token,
     pub(super) operation: ReadOperation,
     pub(super) gate: Arc<TerminalArbiter>,
@@ -153,8 +149,7 @@ impl ReadOperation {
 }
 
 impl AbilityPlane {
-    /// The journaled handler keeps this lease through reservation, read and
-    /// commit; serving does not acquire a second position in the same unit.
+    /// Serving uses the position already held by the caller's source lease.
     pub(super) async fn serve(&self, lease: &mut SourceLease, request: ReadRequest) -> ReadResult {
         if let Some(helpers) = &self.helpers {
             return super::helper::serve(helpers, lease, request).await;
@@ -171,10 +166,7 @@ impl AbilityPlane {
 /// Preflight and data access share one blocking closure and one source deadline.
 /// No session or thread-affine source handle crosses back to the async handler.
 pub(super) fn read(source: &dyn StatusSource, request: ReadRequest) -> ReadResult {
-    let completion = request._reservation.completion();
-    let result = source.request(request);
-    *completion.lock().unwrap() = Some(Summary::from_result(&result));
-    result
+    source.request(request)
 }
 
 pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadRequest) -> ReadResult {

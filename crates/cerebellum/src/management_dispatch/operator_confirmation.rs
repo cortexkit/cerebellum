@@ -2,15 +2,12 @@
 
 use std::sync::Arc;
 
+use cerebellum_core::activity::{Code, Detail, Place};
 use serde_json::{json, Value};
 use subc_protocol::Frame;
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::computer_capability::operator_confirm::{self, Call, Cause, CONFIRM_LIMIT};
-use crate::journal::{
-    GoverningObservation, GrantDecision, JournalEntry, JournalError, JournalIdentity, Phase,
-    FORMAT_VERSION,
-};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,19 +67,15 @@ impl Outcome {
     }
 }
 
-/// What a grant request turns on, as the journal names it: the Fonso and the
-/// abilities, never what was picked for them.
+/// Who and what the grant request was about, excluding the selected items.
 #[derive(Clone, Copy)]
 pub(crate) struct Subject<'a> {
     pub(crate) agent_id: &'a str,
     pub(crate) abilities: &'a [&'a str],
 }
 
-/// The operation named in both journal lines of a grant.
-const OPERATION: &str = super::ability_access::GRANT;
-
-/// Ask the operator, and journal the answer before returning it. After
-/// `Confirmed`, the caller journals what came of it with [`record_result`].
+/// Ask the operator and note the answer. A confirmed request then goes through
+/// the same grant checks before the caller notes whether it was saved.
 pub(crate) async fn confirm(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
@@ -125,21 +118,21 @@ pub(crate) async fn confirm(
     } else {
         (Outcome::from_cause(Cause::NoChannel), false)
     };
-    let mut detail = json!({"event": "operator.confirm", "outcome": outcome.name()});
-    if let Some(reason) = outcome.reason() {
-        detail["reason"] = json!(reason);
-    }
-    let audit = record(facts, planes, subject, detail).await;
+    record(
+        facts,
+        planes,
+        subject,
+        "operator.confirm",
+        outcome.name(),
+        outcome.reason(),
+    );
     if stopped || terminal.is_some_and(|terminal| terminal.gate.stopped()) {
-        if let (Outcome::Confirmed, Ok(())) = (outcome, &audit) {
+        if let Outcome::Confirmed = outcome {
             // The request stopped after the operator confirmed it.
             let refused = Err(stopped_code(planes, route));
-            record_result(facts, planes, subject, refused).await;
+            record_result(facts, planes, subject, refused);
         }
         Check::Stopped
-    } else if audit.is_err() {
-        // A confirmed check cannot authorize a grant that has no audit record.
-        Check::Refused(json!({"outcome": "journal_unavailable"}))
     } else {
         outcome.check()
     }
@@ -154,62 +147,40 @@ pub(crate) fn stopped_code(planes: &Planes, route: (u16, u32)) -> &'static str {
     }
 }
 
-/// Journal what came of a confirmed request: saved, or refused with a code. A
-/// line that can't be written changes nothing, because the grant is already
-/// saved or refused.
-pub(crate) async fn record_result(
+/// Note what came of a confirmed request, without any grant contents.
+pub(crate) fn record_result(
     facts: &AcceptedBindFacts,
     planes: &Planes,
     subject: Subject<'_>,
     result: Result<(), &str>,
 ) {
-    let mut detail = json!({"event": "ability_access.result", "outcome": "saved"});
-    if let Err(code) = result {
-        detail["outcome"] = json!("refused");
-        detail["code"] = json!(code);
-    }
-    let _ = record(facts, planes, subject, detail).await;
+    let (how, reason) = match result {
+        Ok(()) => ("saved", None),
+        Err(code) => ("refused", Some(code)),
+    };
+    record(facts, planes, subject, "ability_access.result", how, reason);
 }
 
-async fn record(
+fn record(
     facts: &AcceptedBindFacts,
     planes: &Planes,
     subject: Subject<'_>,
-    mut detail: Value,
-) -> Result<(), JournalError> {
-    detail["operation"] = json!(OPERATION);
-    detail["agent_id"] = json!(subject.agent_id);
-    detail["abilities"] = json!(subject.abilities);
-
-    planes
-        .browser
-        .with_ability_journal(|store| {
-            let Some(store) = store else {
-                return Ok(());
-            };
-            store.commit_policy_event(JournalEntry {
-                format_version: FORMAT_VERSION.into(),
-                sequence: 0,
-                phase: Phase::PolicyEvent,
-                identity: JournalIdentity {
-                    principal: crate::principal_label(&facts.principal),
-                    ..crate::browser::journal_identity(&facts.identity)
-                },
-                capability: None,
-                intent_redacted: None,
-                requested_severity: None,
-                effective_severity: None,
-                grant_decision: GrantDecision::not_reached(),
-                governing_observation: GoverningObservation::observation_not_required(),
-                action: None,
-                locator: None,
-                snapshot_ids: Vec::new(),
-                outcome: None,
-                payload: None,
-                detail: Some(detail),
-            })
-        })
-        .await
+    what: &'static str,
+    how: &'static str,
+    reason: Option<&str>,
+) {
+    let place = match subject.abilities {
+        [name] => Place::ability(name),
+        _ => Place::unknown(),
+    };
+    let reason = reason.map(|code| Detail::Reason(Code::new(code)));
+    planes.activity.note_with(
+        crate::ability::activity::attributed(facts, subject.agent_id, facts.flow_id.as_deref()),
+        Code::new(what),
+        place,
+        Code::new(how),
+        reason.as_slice(),
+    );
 }
 
 #[cfg(test)]

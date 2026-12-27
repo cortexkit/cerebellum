@@ -41,7 +41,9 @@ impl AgentGrants {
         agent: &str,
         counts: &mut Counts,
     ) -> Result<(), AgentGrantStoreError> {
-        let local = crate::journal::off_worker(|| self.remove_local_agent(agent, counts));
+        let local = crate::blocking_permits::block_in_place_if_supported(|| {
+            self.remove_local_agent(agent, counts)
+        });
         // The agent has ended by now, so its signed records are refused for good
         // when all of them are looked at again.
         let shared = self.drop_shared_of_ended(agent, counts).await;

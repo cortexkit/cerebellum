@@ -358,25 +358,25 @@ fn save_browser(planes: &Planes, agent: &str) {
         .unwrap();
 }
 
-/// The rows that `fonso_removed` has in this run's journal.
+/// A removal note names its Fonso and gives only a total count.
 async fn journal_rows(planes: &Planes) -> Vec<Value> {
     planes
-        .browser
-        .journal_export_for_test()
-        .await
+        .activity_lines_for_test()
         .lines()
-        .filter_map(|line| {
-            // The reader of today's format must take the row as it is.
-            let entry: JournalEntry = serde_json::from_str(line).ok()?;
-            assert_eq!(entry.format_version, FORMAT_VERSION);
-            entry.detail
-        })
-        .filter(|detail| detail["event"] == "fonso_removed")
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["what"] == "fonso_removed")
+        .map(|row| json!({"agent":row["agent"],"items":row["with"]["items"]}))
         .collect()
 }
 
 fn gone_row(removed: Value) -> Value {
-    json!({"event": "fonso_removed", "agent_id": GONE, "removed": removed})
+    let items = removed
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|n| n.as_u64().unwrap())
+        .sum::<u64>();
+    json!({"agent": GONE, "items": items})
 }
 
 fn all_removed() -> Value {
@@ -998,7 +998,7 @@ async fn open_cards_are_withdrawn_and_no_browser_starts_any_more() {
     assert!(planes.consent.raised(&format!("el of {GONE}")).is_none());
     assert!(planes.consent.raised(&format!("el of {OTHER}")).is_some());
     assert_eq!(registry.load().unwrap().len(), 1);
-    assert_eq!(journal_rows(&planes).await[0]["removed"]["open_cards"], 1);
+    assert_eq!(journal_rows(&planes).await[0]["items"], 1);
     assert!(!launch(GONE));
     assert!(launch(OTHER));
 }

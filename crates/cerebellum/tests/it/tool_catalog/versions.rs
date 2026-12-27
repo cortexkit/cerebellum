@@ -89,7 +89,7 @@ impl Wire {
 
     async fn assert_early_refusal(&self, request: Value, code: &str, detail: Value) {
         let before = self.storage.contents();
-        let journal = self.planes.browser.journal_export_for_test().await;
+        let journal = self.planes.activity_lines_for_test();
         // A bad key must not hide an earlier pin or argument refusal.
         for key in [None, Some("version:never-reserved"), Some("bad key")] {
             let reply = self.exchange(with_key(request.clone(), key)).await;
@@ -103,7 +103,7 @@ impl Wire {
             before,
             "refusal wrote a call record"
         );
-        assert_eq!(self.planes.browser.journal_export_for_test().await, journal);
+        assert_eq!(self.planes.activity_lines_for_test(), journal);
     }
 }
 
@@ -229,7 +229,7 @@ async fn browser_status_accepts_shipped_legacy_exact_versioned_and_unkept_pins()
     assert!(matches!(reply.views[&unkept], ViewEntry::Unknown));
     assert!(matches!(reply.views[&ability], ViewEntry::Unknown));
 
-    let journal = wire.planes.browser.journal_export_for_test().await;
+    let journal = wire.planes.activity_lines_for_test();
     let args = json!({"action":"status"});
     let unpinned = wire.exchange(call(BROWSER, args.clone(), None)).await;
     structured(&unpinned, "no_session");
@@ -258,7 +258,7 @@ async fn browser_status_accepts_shipped_legacy_exact_versioned_and_unkept_pins()
         assert_eq!(reply.body, unpinned.body, "{pin:?}");
         wire.assert_settled(&key, "no_session", &reply);
     }
-    assert_eq!(wire.planes.browser.journal_export_for_test().await, journal);
+    assert_eq!(wire.planes.activity_lines_for_test(), journal);
 }
 
 #[tokio::test]
@@ -355,7 +355,7 @@ async fn browser_exact_digest_leaves_the_native_argument_refusal_intact() {
     let legacy = legacy_pin(&tool);
     let current = versioned_pin(&tool);
     let other = tp2(BROWSER, OTHER_DIGEST, 1);
-    let journal = wire.planes.browser.journal_export_for_test().await;
+    let journal = wire.planes.activity_lines_for_test();
 
     for (args, field, reason) in [
         (
@@ -389,7 +389,7 @@ async fn browser_exact_digest_leaves_the_native_argument_refusal_intact() {
             wire.assert_settled(&key, "invalid_request", &keyed);
         }
     }
-    assert_eq!(wire.planes.browser.journal_export_for_test().await, journal);
+    assert_eq!(wire.planes.activity_lines_for_test(), journal);
 }
 
 #[tokio::test]
@@ -417,7 +417,7 @@ async fn browser_replay_keeps_one_reservation_but_still_checks_the_pin_and_curre
 
     // Reuse the same bind and direct origin for every attempt at this key.
     let key = "version:replay";
-    let journal = wire.planes.browser.journal_export_for_test().await;
+    let journal = wire.planes.activity_lines_for_test();
     wire.assert_not_reserved(key);
     let ok = json!({"action":"status"});
     let first = wire
@@ -515,7 +515,7 @@ async fn browser_replay_keeps_one_reservation_but_still_checks_the_pin_and_curre
     assert_eq!(fixed.body, first.body);
     wire.assert_settled(corrected, "no_session", &fixed);
     wire.assert_settled(key, "no_session", &first);
-    assert_eq!(wire.planes.browser.journal_export_for_test().await, journal);
+    assert_eq!(wire.planes.activity_lines_for_test(), journal);
 }
 
 #[tokio::test]
