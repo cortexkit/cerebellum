@@ -29,10 +29,7 @@ const FOLDER: StaticValueSpec = StaticValueSpec::new("folder", ValueType::Name).
 macro_rules! causes {
     ($($name:ident = $code:literal, $group:ident $(, $values:tt)?: $about:literal,)+) => {
         /// The codes that can be sent.
-        #[cfg_attr(
-            not(windows),
-            allow(dead_code, reason = "only `ck doctor` on Windows sends some of them")
-        )]
+        #[allow(dead_code, reason = "each operating system sends only some of them")]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum Code {
             $($name,)+
