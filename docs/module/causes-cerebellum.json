@@ -570,5 +570,116 @@
         }
       ]
     }
+  ],
+  "phrases": [
+    {
+      "code": "account",
+      "as": "label",
+      "about": "In front of the account that a login belongs to, such as \"work\"."
+    },
+    {
+      "code": "allow",
+      "as": "button",
+      "about": "The answer that allows what the card asks, on a card with one such answer."
+    },
+    {
+      "code": "ask_to_save_login",
+      "as": "sentence",
+      "about": "The question on the card before the person signs in to a site in a new window, so that Fonsos can use that login later.",
+      "values": [
+        {
+          "name": "site",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "browser",
+      "as": "label",
+      "about": "In front of the browser that the card is about."
+    },
+    {
+      "code": "dont_allow",
+      "as": "button",
+      "about": "The answer that turns down what the card asks."
+    },
+    {
+      "code": "in_a_new_empty_window",
+      "as": "sentence",
+      "about": "Where the person signs in when a login is saved. The word \"windows\" adds that on Windows the temporary folder of the sign-in can get into backups.",
+      "values": [
+        {
+          "name": "system",
+          "type": "choice",
+          "options": [
+            "any",
+            "windows"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "in_your_login_store",
+      "as": "sentence",
+      "about": "Where a saved login is kept: in the Credential Vault on this computer."
+    },
+    {
+      "code": "may_sign_you_out_elsewhere",
+      "as": "sentence",
+      "about": "What saving a login can do to the person's other browsers."
+    },
+    {
+      "code": "opened_after_sign_in",
+      "as": "label",
+      "about": "In front of the page that is opened as the person once they have signed in, to see whether the login works."
+    },
+    {
+      "code": "other_browsers",
+      "as": "label",
+      "about": "In front of what saving a login can do to the person's other browsers."
+    },
+    {
+      "code": "save_a_login",
+      "as": "title",
+      "about": "The title of the card before the person signs in to a site so that the login can be saved."
+    },
+    {
+      "code": "sign_in_page",
+      "as": "label",
+      "about": "In front of the address where the person will type their password."
+    },
+    {
+      "code": "storage",
+      "as": "label",
+      "about": "In front of the place where a saved login is kept."
+    },
+    {
+      "code": "terminal_runs_commands",
+      "as": "sentence",
+      "about": "What using a terminal means, on the card of a terminal and of the whole computer. Without a name it's any Fonso.",
+      "values": [
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "use_app_for_a_while",
+      "as": "button",
+      "about": "The answer that lets a Fonso use this app for the given time.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        },
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    }
   ]
 }

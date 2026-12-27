@@ -63,7 +63,7 @@ jpeg-encoder = "=0.6.1"
 cortexkit-bus-naming = "=0.5.36"
 cortexkit-bus-client = "=0.7.5"
 cortexkit-bus-trait = "=0.3.1"
-cortexkit-causes = "=0.1.2"
+cortexkit-causes = "=0.1.3"
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
 cortexkit-fleet-guard = { workspace = true }

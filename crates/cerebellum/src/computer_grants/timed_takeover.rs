@@ -4,7 +4,7 @@ use super::*;
 use crate::agent_grants::GrantHolder;
 use crate::cingulate_client::answer_time::{self, Applying, THIRTY_MINUTES_MS};
 use crate::cingulate_client::live_call::SessionKey;
-use crate::consent_card::{Fact, Scope, Target, TargetKind};
+use crate::consent_card::{Fact, Said, Scope, Target, TargetKind};
 use crate::scope_watch::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::{MonoInstant, MonotonicClock};
@@ -102,6 +102,30 @@ pub(super) struct Question {
 }
 
 impl Question {
+    /// A question about an app that nobody asked, for tests of its card.
+    #[cfg(test)]
+    pub(super) fn sample(app: &str, bundle: &str) -> Self {
+        Self {
+            key: ApprovalKey {
+                holder: GrantHolder::Head {
+                    agent_id: "agent-cedar".into(),
+                },
+                pid: 7,
+                bundle: bundle.into(),
+                generation: "1".into(),
+            },
+            id: "takeover_sample".into(),
+            conversation: "conversation".into(),
+            scope: SessionKey {
+                owner: "owner".into(),
+                scope_ref: "scope".into(),
+                scope_epoch: 1,
+            },
+            app: app.into(),
+            previous_granted_at_ms: None,
+        }
+    }
+
     pub(super) fn approval(&self) -> Box<Approval> {
         Approval::new(&self.key, &self.id)
     }
@@ -141,13 +165,19 @@ impl Question {
         }
     }
 
-    pub(super) fn card_fields(&self) -> (String, String, Target, Scope) {
+    pub(super) fn card_fields(&self) -> (Said, Said, Target, Scope) {
         (
-            format!("Allow mouse control in {} for 30 minutes", self.app()),
-            format!("Allow use of your mouse in {} for 30 minutes?", self.app()),
+            Said::no_phrase_yet(format!(
+                "Allow mouse control in {} for 30 minutes",
+                self.app()
+            )),
+            Said::no_phrase_yet(format!(
+                "Allow use of your mouse in {} for 30 minutes?",
+                self.app()
+            )),
             Target {
                 kind: TargetKind::App,
-                label: self.app().to_owned(),
+                label: Said::as_written(self.app()),
             },
             Scope::new()
                 .with("app", self.key.bundle.as_str())
@@ -156,12 +186,12 @@ impl Question {
         )
     }
 
-    pub(super) fn disclosure(&self) -> String {
+    pub(super) fn disclosure(&self) -> Said {
         // Cingulate displays the requester separately from these card facts.
-        format!(
+        Said::no_phrase_yet(format!(
             "This covers the use of your mouse in {app} for the next 30 minutes. {app} may come to the front during that time.",
             app = self.app(),
-        )
+        ))
     }
 
     pub(super) fn provenance(&self) -> [Fact; 2] {

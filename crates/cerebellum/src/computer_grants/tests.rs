@@ -247,6 +247,7 @@ impl CingulateRoute for ServiceRoute {
             permissions_sign: false,
             option_grant: false,
             own_cards: false,
+            card_words: false,
         })
     }
     fn call<'a>(

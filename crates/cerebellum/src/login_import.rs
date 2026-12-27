@@ -524,17 +524,20 @@ pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPrese
         .map(|b| {
             ConsentOption::grant(
                 format!("transfer:{}", b.browser),
-                format!("Copy my login from {}", b.name),
+                Said::no_phrase_yet(format!("Copy my login from {}", b.name)),
             )
         })
         .collect();
-    grants.push(ConsentOption::grant("hand_off", "I'll sign in myself"));
+    grants.push(ConsentOption::grant(
+        "hand_off",
+        Said::no_phrase_yet("I'll sign in myself"),
+    ));
     let mut facts: Vec<_> = presence
         .iter()
         .map(|b| {
             Fact::new(
-                &b.name,
-                match b.reason {
+                Said::as_written(&b.name),
+                Said::no_phrase_yet(match b.reason {
                     Some("different_keychain_item") => "can't be copied (different keychain)",
                     Some("session_only") if b.session_rows > 0 => "only a temporary login is saved",
                     Some("session_only") => "nothing saved",
@@ -543,25 +546,28 @@ pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPrese
                     Some("safari_transfer_unsupported") => "can't be copied from Safari",
                     _ if b.transfer == "available" => "login available",
                     _ => "can't be copied",
-                },
+                }),
             )
         })
         .collect();
     facts.push(Fact::new(
-        "Privacy",
-        "No cookie value is read by any Fonso or worker",
+        Said::no_phrase_yet("Privacy"),
+        Said::no_phrase_yet("No cookie value is read by any Fonso or worker"),
     ));
-    facts.push(Fact::new("From", "A browser on this computer."));
+    facts.push(Fact::new(
+        Said::no_phrase_yet("From"),
+        Said::no_phrase_yet("A browser on this computer."),
+    ));
     ConsentCard {
-        title: "Copy a login".into(),
-        prompt: format!("Copy your {host} login into the Fonso browser?"),
+        title: Said::no_phrase_yet("Copy a login"),
+        prompt: Said::no_phrase_yet(format!("Copy your {host} login into the Fonso browser?")),
         target: Target {
             kind: TargetKind::Site,
-            label: host.to_string(),
+            label: Said::as_written(host),
         },
         facts,
         grants,
-        decline: ConsentOption::decline(IMPORT_DECLINE, "Don't allow"),
+        decline: ConsentOption::decline(IMPORT_DECLINE, Phrase::DontAllow),
         expires_in: crate::consent_card::LOGIN_CARD_LIFETIME,
         material_damage: true,
         late_execution: LateExecution::Execute,

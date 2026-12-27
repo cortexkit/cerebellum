@@ -6,10 +6,11 @@ use std::time::Duration;
 
 #[cfg(not(test))]
 use cerebellum_linux::session;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Ending, RaisedCard};
+use crate::consent_card::{Fact, Said};
 
 const LABEL: &str = "Accessibility";
 const SENTENCE: &str =
@@ -59,12 +60,10 @@ async fn read_switch() -> Option<bool> {
         .unwrap_or(None)
 }
 
-fn with_disclosure(mut body: Value, state: Option<bool>) -> Value {
+pub(crate) fn with_disclosure(mut body: Value, state: Option<bool>) -> Value {
     if state == Some(false) {
-        body["params"]["facts"]
-            .as_array_mut()
-            .expect("an app or takeover card has facts")
-            .push(json!(crate::consent_card::Fact::new(LABEL, SENTENCE)));
+        let fact = Fact::new(Said::no_phrase_yet(LABEL), Said::no_phrase_yet(SENTENCE));
+        crate::consent_card::add_fact(&mut body, &fact);
     }
     body
 }
@@ -165,6 +164,7 @@ mod tests {
     use super::*;
     use crate::cingulate_client::card::GrantCardRequest;
     use crate::computer_grants::{question_body, GrantNeed, ALLOW_ONCE, COMPUTER_30M, DENY};
+    use serde_json::json;
     use std::time::Duration;
 
     #[test]

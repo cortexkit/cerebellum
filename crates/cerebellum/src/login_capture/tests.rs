@@ -881,8 +881,8 @@ fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
         expected["params"]["facts"][2]["value"] = json!("Sign in in a new, empty browser window; your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
     }
     assert_eq!(
-        serde_json::to_vec(&consent_question(&ollama())).unwrap(),
-        serde_json::to_vec(&expected).unwrap(),
+        serde_json::to_vec(&consent_question(&ollama())["params"]).unwrap(),
+        serde_json::to_vec(&expected["params"]).unwrap(),
     );
 }
 

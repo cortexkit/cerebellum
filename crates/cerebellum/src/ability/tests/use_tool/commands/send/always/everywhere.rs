@@ -22,6 +22,7 @@ fn can_sign() -> CingulateFeatures {
         option_presence: true,
         option_grant: true,
         own_cards: false,
+        card_words: false,
         ..Default::default()
     }
 }
@@ -111,6 +112,7 @@ async fn where_it_cant_be_signed_the_choice_says_that_it_stays_here() {
             f.service.report_features(Some(CingulateFeatures {
                 option_grant: false,
                 own_cards: false,
+                card_words: false,
                 ..can_sign()
             }));
         }
@@ -600,6 +602,7 @@ async fn an_unreadable_or_second_container_and_one_that_nobody_offered_send_noth
             f.service.report_features(Some(CingulateFeatures {
                 option_grant: false,
                 own_cards: false,
+                card_words: false,
                 ..can_sign()
             }));
         }

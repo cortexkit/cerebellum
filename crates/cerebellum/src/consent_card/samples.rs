@@ -1,0 +1,405 @@
+//! One card of every kind and choice about apps, the whole computer, the mouse,
+//! logins and the Fonso's own browser, built by the functions that production
+//! calls, with made-up names.
+//!
+//! `tests/fixtures/consent-card-samples-v1.json` holds what each card said when it
+//! was recorded. A person decides by these texts, so none may change by accident.
+//! After a deliberate change, a run with `CEREBELLUM_WRITE_CARD_SAMPLES` set to the
+//! path of a copy of that file replaces the cards that this build can make.
+
+use std::sync::Arc;
+
+use cerebellum_ability::label::{app_name_or_identity, clean_publisher};
+use serde_json::{json, Map, Value};
+
+use crate::cingulate_client::card::CardKind;
+use crate::computer_grants::{
+    self, AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance, GrantNeed,
+    ProcessApprovalReason,
+};
+use crate::launch_recovery::{ClearPreview, ProcessReading, ProfileEvidence, SingletonLockReading};
+
+const RECORDED: &str = include_str!("../../tests/fixtures/consent-card-samples-v1.json");
+
+/// The id under which a macOS terminal is known. The samples show it on every
+/// system, so that one recording serves all.
+const TERMINAL: &str = "com.mitchellh.ghostty";
+
+pub(super) struct Sample {
+    pub name: &'static str,
+    pub kind: CardKind,
+    pub body: Value,
+}
+
+/// A program with a publisher and a reason to approve only its running process.
+struct Program {
+    publisher: Option<String>,
+    reason: ProcessApprovalReason,
+}
+
+impl AppCode for Program {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        Err(AppIdentityUnreadable::NoReader)
+    }
+    fn satisfies(&self, _: &str) -> Result<bool, AppIdentityUnreadable> {
+        Ok(false)
+    }
+    fn provenance(&self) -> AppProvenance {
+        AppProvenance {
+            publisher: self.publisher.clone(),
+            identifier: None,
+        }
+    }
+    fn process_approval_reason(&self) -> ProcessApprovalReason {
+        self.reason
+    }
+}
+
+fn app(name: &str, identity: &str) -> GrantNeed {
+    published(
+        name,
+        identity,
+        Some("Example Publisher"),
+        ProcessApprovalReason::FilesCanChange,
+    )
+}
+
+fn published(
+    name: &str,
+    identity: &str,
+    publisher: Option<&str>,
+    reason: ProcessApprovalReason,
+) -> GrantNeed {
+    GrantNeed::App {
+        bundle_identity: identity.into(),
+        display_name: app_name_or_identity(name, identity),
+        code: Arc::new(Program {
+            publisher: publisher.and_then(clean_publisher),
+            reason,
+        }),
+    }
+}
+
+/// A name that tries to end the sentence around it and to look like the card's own
+/// words, with every kind of character that a card must not show as it came.
+pub(super) const HOSTILE_NAME: &str = "Ed\u{202e}itor?\n[Publisher: \u{200b}Example (OK)]";
+
+fn computer_cards() -> Vec<Sample> {
+    let terminal = computer_grants::terminal_apps::FIXTURE;
+    let editor = || app("Editor", "com.example.Editor");
+    let runtime = "com.apple.python3";
+    let card = |name, need: GrantNeed, offered: &[&'static str], changed, fonso| Sample {
+        name,
+        kind: match need {
+            GrantNeed::App { .. } => CardKind::AppControl,
+            GrantNeed::Takeover => CardKind::Takeover,
+        },
+        body: computer_grants::sample_question(&need, offered, changed, fonso),
+    };
+    let all = [
+        "allow_30m",
+        "allow_always",
+        "computer_30m",
+        "computer_always",
+        "deny",
+    ];
+    let running = ["allow_running_app", "deny"];
+    let cedar = Some("Cedar");
+    vec![
+        card("app", editor(), &all, false, None),
+        card("app-for-a-named-fonso", editor(), &all, false, cedar),
+        card("app-once", editor(), &["allow_once", "deny"], false, None),
+        card("app-changed", editor(), &["allow_30m", "deny"], true, None),
+        card(
+            "app-of-an-unknown-publisher",
+            published(
+                "",
+                "com.example.Editor",
+                None,
+                ProcessApprovalReason::default(),
+            ),
+            &all,
+            false,
+            cedar,
+        ),
+        card(
+            "app-with-a-hostile-name",
+            published(
+                HOSTILE_NAME,
+                "com.example.Editor",
+                Some("Example\n(Publisher) \u{202e}Ltd"),
+                ProcessApprovalReason::default(),
+            ),
+            &all,
+            false,
+            Some("Ce\u{202e}dar\n[OK]"),
+        ),
+        card(
+            "app-with-a-long-name",
+            app(&"Editor ".repeat(60), "com.example.Editor"),
+            &all,
+            false,
+            None,
+        ),
+        card(
+            "terminal",
+            app("Ghostty", terminal),
+            &["allow_30m", "computer_30m", "deny"],
+            false,
+            None,
+        ),
+        card(
+            "terminal-for-a-named-fonso",
+            app("Ghostty", terminal),
+            &["allow_30m", "computer_30m", "deny"],
+            false,
+            cedar,
+        ),
+        card(
+            "shared-runtime",
+            app("Python", runtime),
+            &["allow_30m", "computer_30m", "deny"],
+            false,
+            None,
+        ),
+        card("running-app", editor(), &running, false, None),
+        card(
+            "running-shared-runtime",
+            published(
+                "Python",
+                runtime,
+                Some("Example Publisher"),
+                ProcessApprovalReason::SharedRuntime,
+            ),
+            &running,
+            false,
+            None,
+        ),
+        card(
+            "running-terminal",
+            app("Ghostty", terminal),
+            &running,
+            false,
+            cedar,
+        ),
+        card(
+            "mouse-and-keyboard",
+            GrantNeed::Takeover,
+            &["allow_once", "computer_30m", "computer_always", "deny"],
+            false,
+            None,
+        ),
+        card(
+            "mouse-and-keyboard-for-a-named-fonso",
+            GrantNeed::Takeover,
+            &["allow_once", "computer_30m", "computer_always", "deny"],
+            false,
+            cedar,
+        ),
+        #[cfg(takeover_timed_approval_reviewed)]
+        Sample {
+            name: "mouse-in-one-app",
+            kind: CardKind::Takeover,
+            body: computer_grants::sample_timed_question(
+                "Editor",
+                "com.example.Editor",
+                &["allow_once", "computer_30m", "deny"],
+            ),
+        },
+        #[cfg(target_os = "linux")]
+        Sample {
+            name: "app-with-accessibility",
+            kind: CardKind::AppControl,
+            body: computer_grants::linux_accessibility::with_disclosure(
+                computer_grants::sample_question(&editor(), &["allow_30m", "deny"], false, None),
+                Some(false),
+            ),
+        },
+    ]
+}
+
+fn login_cards() -> Vec<Sample> {
+    let presence =
+        |name: &str, transfer, session_rows, reason| crate::login_import::BrowserPresence {
+            browser: name.to_lowercase(),
+            name: name.into(),
+            persistent_rows: 0,
+            session_rows,
+            transfer,
+            reason,
+        };
+    let browsers = [
+        presence("Google Chrome", "available", 0, None),
+        presence("Brave", "available", 0, None),
+        presence(
+            "Chrome Canary",
+            "unsupported",
+            0,
+            Some("different_keychain_item"),
+        ),
+        presence("Microsoft Edge", "unsupported", 1, Some("session_only")),
+        presence("Chromium", "unsupported", 0, Some("session_only")),
+        presence("Opera", "unsupported", 0, Some("os_protected")),
+        presence("Vivaldi", "unsupported", 0, Some("unreadable")),
+        presence(
+            "Safari",
+            "unsupported",
+            0,
+            Some("safari_transfer_unsupported"),
+        ),
+        presence("Arc", "unsupported", 0, None),
+    ];
+    let capture = |login_url: &str, fetch_url: &str| {
+        crate::login_capture::consent_question(&crate::login_capture::CaptureRequest {
+            credential_domain: "shop.example".into(),
+            account: "work".into(),
+            fetch_url: fetch_url.into(),
+            login_url: login_url.into(),
+        })
+    };
+    vec![
+        Sample {
+            name: "login-import-from-every-browser",
+            kind: CardKind::LoginImport,
+            body: crate::login_import::import_question(
+                "https://shop.example",
+                "shop.example",
+                &browsers,
+            ),
+        },
+        Sample {
+            name: "login-import-by-hand-only",
+            kind: CardKind::LoginImport,
+            body: crate::login_import::import_question(
+                "https://shop.example",
+                "shop.example",
+                &browsers[7..8],
+            ),
+        },
+        Sample {
+            name: "login-capture",
+            kind: CardKind::LoginCapture,
+            body: capture("https://shop.example/login", "https://shop.example/"),
+        },
+        Sample {
+            name: "login-capture-with-other-pages",
+            kind: CardKind::LoginCapture,
+            body: capture(
+                "https://accounts.shop.example/login",
+                "https://shop.example/orders?id=1234",
+            ),
+        },
+    ]
+}
+
+fn browser_cards() -> Vec<Sample> {
+    let stuck = |name, launched_at: Option<u64>, processes, singleton_lock| Sample {
+        name,
+        kind: CardKind::StuckProfileClearance,
+        body: crate::management::launch_recovery_clear_question(&ClearPreview {
+            agent_project_id: "project-1".into(),
+            profile_uuid: "7f0c2a8e-0000-4000-8000-000000000001".into(),
+            sequence: 12,
+            reason: crate::browser_launch::RecoveryPendingReason::AttestationUntrusted,
+            launched_at: crate::launch_recovery::launched_at(launched_at),
+            evidence: ProfileEvidence {
+                processes,
+                singleton_lock,
+            },
+        }),
+    };
+    let none = || ProcessReading::NoneNamesDirectory { examined: 3 };
+    let started = Some(1_700_000_000_250_000);
+    vec![
+        Sample {
+            name: "browser-profiles-moved",
+            kind: CardKind::ProfileReidentification,
+            body: crate::management::sample_rebind_question("/home/ada/browser/profiles", 3, false),
+        },
+        Sample {
+            name: "browser-profiles-moved-on-windows",
+            kind: CardKind::ProfileReidentification,
+            body: crate::management::sample_rebind_question("C:\\ada\\browser\\profiles", 1, true),
+        },
+        stuck(
+            "stuck-browser",
+            started,
+            none(),
+            SingletonLockReading::Absent,
+        ),
+        stuck(
+            "stuck-browser-with-an-old-lock",
+            None,
+            none(),
+            SingletonLockReading::PidNotAlive { pid: 7 },
+        ),
+        stuck(
+            "stuck-browser-with-a-reused-lock",
+            started,
+            none(),
+            SingletonLockReading::PidNotABrowser { pid: 7 },
+        ),
+        stuck(
+            "stuck-browser-in-use",
+            started,
+            ProcessReading::NamedBy { pid: 7 },
+            SingletonLockReading::LiveBrowser { pid: 7 },
+        ),
+        stuck(
+            "stuck-browser-of-another-computer",
+            started,
+            ProcessReading::Unreadable,
+            SingletonLockReading::OtherHost,
+        ),
+        stuck(
+            "stuck-browser-with-an-unreadable-lock",
+            started,
+            ProcessReading::Unreadable,
+            SingletonLockReading::Unreadable,
+        ),
+    ]
+}
+
+pub(super) fn all() -> Vec<Sample> {
+    let mut cards = computer_cards();
+    cards.extend(login_cards());
+    cards.extend(browser_cards());
+    // A Windows build that contains the Fonso browser says one more sentence about
+    // capturing a login. Its card is in `login-capture-windows-release.json`.
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    cards.retain(|sample| sample.kind != CardKind::LoginCapture);
+    cards
+}
+
+fn shown(sample: &Sample) -> Value {
+    let params = sample.body["params"].to_string();
+    let terminal = computer_grants::terminal_apps::FIXTURE;
+    serde_json::from_str(&params.replace(terminal, TERMINAL)).unwrap()
+}
+
+#[test]
+fn every_sample_says_what_was_recorded() {
+    let mut recorded: Map<String, Value> = serde_json::from_str(RECORDED).unwrap();
+    let samples = all();
+    if let Some(path) = std::env::var_os("CEREBELLUM_WRITE_CARD_SAMPLES") {
+        for sample in &samples {
+            recorded.insert(sample.name.into(), shown(sample));
+        }
+        let mut text = serde_json::to_string_pretty(&recorded).unwrap();
+        text.push('\n');
+        std::fs::write(path, text).unwrap();
+        return;
+    }
+    for sample in &samples {
+        // As bytes, because an app may show the facts and choices in the order they come.
+        assert_eq!(
+            shown(sample).to_string(),
+            recorded
+                .get(sample.name)
+                .unwrap_or(&json!(null))
+                .to_string(),
+            "{}: the card changed from its recorded bytes",
+            sample.name
+        );
+    }
+}

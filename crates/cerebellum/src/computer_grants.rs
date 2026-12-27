@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::cingulate_client::answer_time::applying_recorded;
+use crate::cingulate_client::answer_time::{applying_recorded, THIRTY_MINUTES_MS};
 use crate::cingulate_client::card::{CardKind, CardRequest, GrantCardRequest};
 use crate::cingulate_client::desk::{
     Apply, ApplyFailed, ConsentDesk, DeskSession, Ending as CardEnding, InCall, LetGo, NoCard,
@@ -2702,12 +2702,17 @@ impl ComputerGrants {
         } else {
             offered
         };
+        let fonso = caller
+            .holder
+            .as_ref()
+            .zip(agent_name)
+            .and_then(|(holder, name)| terminal_apps::named(holder.agent_id(), name));
         let body = question_body_for_scope(
             need,
             &offered,
             signature_changed,
             identity.as_ref(),
-            agent_name,
+            fonso.as_ref(),
             #[cfg(takeover_timed_approval_reviewed)]
             timed_takeover,
         );
@@ -3265,31 +3270,62 @@ pub(crate) fn question_body(
     )
 }
 
+/// The card that production makes for a Fonso with this name, for tests of cards.
+#[cfg(test)]
+pub(crate) fn sample_question(
+    need: &GrantNeed,
+    offered: &[&'static str],
+    signature_changed: bool,
+    fonso: Option<&str>,
+) -> Value {
+    let fonso = fonso.and_then(|name| terminal_apps::named("agent-cedar", name));
+    question_body_for_scope(
+        need,
+        offered,
+        signature_changed,
+        None,
+        fonso.as_ref(),
+        #[cfg(takeover_timed_approval_reviewed)]
+        None,
+    )
+}
+
+/// The same for the mouse in one app for 30 minutes.
+#[cfg(all(test, takeover_timed_approval_reviewed))]
+pub(crate) fn sample_timed_question(app: &str, bundle: &str, offered: &[&'static str]) -> Value {
+    let question = timed_takeover::Question::sample(app, bundle);
+    let need = GrantNeed::Takeover;
+    question_body_for_scope(&need, offered, false, None, None, Some(&question))
+}
+
+/// The time of every choice on these cards that isn't for good or for one call.
+const THIRTY_MINUTES: Duration = Duration::from_millis(THIRTY_MINUTES_MS);
+
 fn question_body_for_scope(
     need: &GrantNeed,
     offered: &[&'static str],
     signature_changed: bool,
     identity: Option<&AppIdentity>,
-    agent_name: Option<&str>,
+    fonso: Option<&crate::consent_card::Fonso>,
     #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
 ) -> Value {
     use crate::consent_card::*;
     let (title, prompt, target, deadline) = match need {
         GrantNeed::App { display_name, .. } => (
-            "Allow app control".to_string(),
-            format!("Allow access to {display_name}?"),
+            Said::no_phrase_yet("Allow app control"),
+            Said::no_phrase_yet(format!("Allow access to {display_name}?")),
             Target {
                 kind: TargetKind::App,
-                label: display_name.clone(),
+                label: Said::as_written(display_name),
             },
             APP_QUESTION_DEADLINE,
         ),
         GrantNeed::Takeover => (
-            "Allow mouse and keyboard control".to_string(),
-            "Allow control of your mouse and keyboard?".to_string(),
+            Said::no_phrase_yet("Allow mouse and keyboard control"),
+            Said::no_phrase_yet("Allow control of your mouse and keyboard?"),
             Target {
                 kind: TargetKind::Machine,
-                label: "your mouse and keyboard".into(),
+                label: Said::no_phrase_yet("your mouse and keyboard"),
             },
             TAKEOVER_QUESTION_DEADLINE,
         ),
@@ -3303,12 +3339,12 @@ fn question_body_for_scope(
     let grants = cards::render_options(
         need,
         offered,
-        agent_name,
+        fonso,
         #[cfg(takeover_timed_approval_reviewed)]
         timed_takeover.map(timed_takeover::Question::app),
     );
     let mut facts = if signature_changed {
-        vec![Fact::new("Application changed", "This application's code signature has changed since it was approved, so it may not be the application you approved")]
+        vec![Fact::new(Said::no_phrase_yet("Application changed"), Said::no_phrase_yet("This application's code signature has changed since it was approved, so it may not be the application you approved"))]
     } else {
         vec![]
     };
@@ -3319,15 +3355,21 @@ fn question_body_for_scope(
             ..
         } => {
             facts.extend(code.provenance().facts(bundle_identity));
-            facts.push(Fact::new("Covers", "Reading and acting inside this app."));
+            facts.push(Fact::new(
+                Said::no_phrase_yet("Covers"),
+                Said::no_phrase_yet("Reading and acting inside this app."),
+            ));
             if need.is_terminal() {
-                facts.push(Fact::new("Commands", terminal_apps::warning(agent_name)));
+                facts.push(Fact::new(
+                    Said::no_phrase_yet("Commands"),
+                    terminal_apps::warning(fonso),
+                ));
             }
         }
         GrantNeed::Takeover => {
             const WHOLE_SCREEN: &str = "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.";
             #[cfg(not(takeover_timed_approval_reviewed))]
-            let covers = WHOLE_SCREEN.to_owned();
+            let covers = Said::no_phrase_yet(WHOLE_SCREEN);
             #[cfg(takeover_timed_approval_reviewed)]
             facts.extend(
                 timed_takeover
@@ -3337,9 +3379,12 @@ fn question_body_for_scope(
             #[cfg(takeover_timed_approval_reviewed)]
             let covers = timed_takeover
                 .map(timed_takeover::Question::disclosure)
-                .unwrap_or_else(|| WHOLE_SCREEN.to_owned());
-            facts.push(Fact::new("Covers", covers));
-            facts.push(Fact::new("To stop", "Touch your mouse or keyboard."));
+                .unwrap_or_else(|| Said::no_phrase_yet(WHOLE_SCREEN));
+            facts.push(Fact::new(Said::no_phrase_yet("Covers"), covers));
+            facts.push(Fact::new(
+                Said::no_phrase_yet("To stop"),
+                Said::no_phrase_yet("Touch your mouse or keyboard."),
+            ));
         }
     }
     ConsentCard {
@@ -3348,7 +3393,7 @@ fn question_body_for_scope(
         target,
         facts,
         grants,
-        decline: ConsentOption::decline(DENY, "Don't allow"),
+        decline: ConsentOption::decline(DENY, Phrase::DontAllow),
         expires_in: deadline,
         material_damage: true,
         late_execution: match need {

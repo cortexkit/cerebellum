@@ -2721,37 +2721,39 @@ const CAPTURE_CONSENT_URGENCY: crate::consent_card::Urgency = crate::consent_car
 pub fn consent_question(request: &CaptureRequest) -> Value {
     use crate::consent_card::*;
     let site = &request.credential_domain;
-    const BROWSER_FACT: &str =
-        "Sign in in a new, empty browser window; your own browser is not touched";
-    #[cfg(all(windows, windows_agent_browser_reviewed))]
-    let browser_fact = format!("{BROWSER_FACT}. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
-    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
-    let browser_fact = BROWSER_FACT;
-    let mut facts = vec![Fact::new("Account", &request.account)];
+    let system = if cfg!(all(windows, windows_agent_browser_reviewed)) {
+        words::CaptureSystem::Windows
+    } else {
+        words::CaptureSystem::Any
+    };
+    let mut facts = vec![Fact::new(
+        Phrase::Account,
+        Said::as_written(&request.account),
+    )];
     if let Some(host) = addresses::sign_in_host(request) {
-        facts.push(Fact::new("Sign-in page", host));
+        facts.push(Fact::new(Phrase::SignInPage, Said::as_written(host)));
     }
     if let Some(page) = addresses::opened_page(request) {
-        facts.push(Fact::new("Opened after sign-in", page));
+        facts.push(Fact::new(Phrase::OpenedAfterSignIn, Said::as_written(page)));
     }
     facts.extend([
-        Fact::new("Browser", browser_fact),
-        Fact::new("Storage", "Your CortexKit login store."),
-        Fact::new(
-            "Other browsers",
-            "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers.",
-        ),
+        Fact::new(Phrase::Browser, Phrase::InANewEmptyWindow { system }),
+        Fact::new(Phrase::Storage, Phrase::InYourLoginStore),
+        Fact::new(Phrase::OtherBrowsers, Phrase::MaySignYouOutElsewhere),
     ]);
     ConsentCard {
-        title: "Save a login".into(),
-        prompt: format!("Save your {site} login in the Credential Vault?"),
+        title: Phrase::SaveALogin.into(),
+        prompt: Phrase::AskToSaveLogin {
+            site: Name::new(site),
+        }
+        .into(),
         target: Target {
             kind: TargetKind::Site,
-            label: site.clone(),
+            label: Said::as_written(site),
         },
         facts,
-        grants: vec![ConsentOption::grant(ALLOW_DECISION, "Allow")],
-        decline: ConsentOption::decline(DENY_DECISION, "Don't allow"),
+        grants: vec![ConsentOption::grant(ALLOW_DECISION, Phrase::Allow)],
+        decline: ConsentOption::decline(DENY_DECISION, Phrase::DontAllow),
         expires_in: crate::consent_card::LOGIN_CARD_LIFETIME,
         material_damage: true,
         late_execution: LateExecution::Execute,

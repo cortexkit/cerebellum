@@ -282,11 +282,11 @@ fn no_name_is_listed_twice_for_one_way_to_identify_an_app() {
 #[test]
 fn the_warning_names_the_fonso_when_its_name_is_known() {
     assert_eq!(
-        warning(Some("Cedar")),
+        warning(named("agent-cedar", "Cedar").as_ref()).english(),
         "In a terminal, Cedar can run any command as you."
     );
     assert_eq!(
-        warning(None),
+        warning(None).english(),
         "In a terminal, a Fonso can run any command as you."
     );
 }

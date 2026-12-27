@@ -2871,6 +2871,7 @@ pub(crate) fn browser_grant_option(
     hosts: &[String],
     severity: Severity,
 ) -> crate::consent_card::ConsentOption {
+    use crate::consent_card::{ConsentOption, Said};
     let level = browser_grant_level_words(severity.tier);
     let (label, detail) = match choice {
         BrowserGrantChoice::SiteThirtyMinutes => (
@@ -2896,8 +2897,8 @@ pub(crate) fn browser_grant_option(
             ALL_SITES_DETAIL.to_string(),
         ),
     };
-    let option =
-        crate::consent_card::ConsentOption::grant(choice.option_id(), label).with_detail(detail);
+    let option = ConsentOption::grant(choice.option_id(), Said::no_phrase_yet(label))
+        .with_detail(Said::no_phrase_yet(detail));
     if matches!(
         choice,
         BrowserGrantChoice::AllSitesThirtyMinutes | BrowserGrantChoice::AllSitesAlways
@@ -2931,19 +2932,22 @@ pub(crate) fn browser_grant_question(
         .collect();
     let mut facts = Vec::new();
     if choices.contains(&BrowserGrantChoice::OriginAlways) && standing_scopes != hosts {
-        facts.push(Fact::new("Standing access", standing_scopes.join(", ")));
+        facts.push(Fact::new(
+            Said::no_phrase_yet("Standing access"),
+            Said::as_written(standing_scopes.join(", ")),
+        ));
     }
     let message = browser_grant_message(&hosts, hazards, severity.tier);
     // Separate the capabilities from the headline without losing the ceiling's meaning.
     if let Some((_, capabilities)) = message.split_once("? ") {
         for sentence in capabilities.split(". ") {
             facts.push(Fact::new(
-                if sentence.contains("can't") {
+                Said::no_phrase_yet(if sentence.contains("can't") {
                     "Can't"
                 } else {
                     "Can"
-                },
-                sentence.trim_end_matches('.'),
+                }),
+                Said::no_phrase_yet(sentence.trim_end_matches('.')),
             ));
         }
     }
@@ -2953,14 +2957,20 @@ pub(crate) fn browser_grant_question(
             .enumerate()
             .any(|(i, h)| hosts[..i].contains(h))
     {
-        facts.push(Fact::new("Exact sites", origins.join(", ")));
+        facts.push(Fact::new(
+            Said::no_phrase_yet("Exact sites"),
+            Said::as_written(origins.join(", ")),
+        ));
     }
     ConsentCard {
-        title: "Allow browser access".into(),
-        prompt: format!("Allow use of {} in the Fonso browser?", hosts.join(", ")),
+        title: Said::no_phrase_yet("Allow browser access"),
+        prompt: Said::no_phrase_yet(format!(
+            "Allow use of {} in the Fonso browser?",
+            hosts.join(", ")
+        )),
         target: Target {
             kind: TargetKind::Site,
-            label: hosts.join(", "),
+            label: Said::as_written(hosts.join(", ")),
         },
         facts,
         grants: choices
@@ -2977,7 +2987,7 @@ pub(crate) fn browser_grant_question(
                 )
             })
             .collect(),
-        decline: ConsentOption::decline(BROWSER_GRANT_DECLINE, "Don't allow"),
+        decline: ConsentOption::decline(BROWSER_GRANT_DECLINE, Phrase::DontAllow),
         expires_in: PHONE_CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,
@@ -3014,19 +3024,28 @@ fn profile_root_rebind_card(
 ) -> Value {
     use crate::consent_card::*;
     ConsentCard {
-        title: "Browser profiles moved".into(),
-        prompt,
+        title: Said::no_phrase_yet("Browser profiles moved"),
+        prompt: Said::no_phrase_yet(prompt),
         target: Target {
             kind: TargetKind::Machine,
-            label: "the Fonso browser profiles".into(),
+            label: Said::no_phrase_yet("the Fonso browser profiles"),
         },
         facts: vec![
-            Fact::new("Location", root_path),
-            Fact::new("Profiles affected", record_count.to_string()),
-            Fact::new("Limit", "Only Fonso browser profiles are affected."),
+            Fact::new(Said::no_phrase_yet("Location"), Said::as_written(root_path)),
+            Fact::new(
+                Said::no_phrase_yet("Profiles affected"),
+                Said::no_phrase_yet(record_count.to_string()),
+            ),
+            Fact::new(
+                Said::no_phrase_yet("Limit"),
+                Said::no_phrase_yet("Only Fonso browser profiles are affected."),
+            ),
         ],
-        grants: vec![ConsentOption::grant("allow", "Use them here")],
-        decline: ConsentOption::decline("deny", "Don't allow"),
+        grants: vec![ConsentOption::grant(
+            "allow",
+            Said::no_phrase_yet("Use them here"),
+        )],
+        decline: ConsentOption::decline("deny", Phrase::DontAllow),
         expires_in: PHONE_CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,
@@ -3039,6 +3058,27 @@ fn profile_root_rebind_card(
 }
 
 const REBIND_PROMPT: &str = "Use the Fonso browser profiles at their new location?";
+
+/// The question on the Windows card, which has a second line.
+#[cfg(any(windows, test))]
+fn windows_rebind_prompt(record_count: usize) -> String {
+    format!("{REBIND_PROMPT}\nKeeps {record_count} browser profiles.")
+}
+
+/// The card about moved profiles as either system makes it, for tests of cards.
+#[cfg(test)]
+pub(crate) fn sample_rebind_question(root_path: &str, record_count: usize, windows: bool) -> Value {
+    let prompt = if windows {
+        windows_rebind_prompt(record_count)
+    } else {
+        REBIND_PROMPT.into()
+    };
+    let scope = crate::consent_card::Scope::new()
+        .with("old_identity", json!({"digest": "a1b2c3"}))
+        .with("new_identity", json!({"formula": 2, "inode": 42}))
+        .with("generation", 7);
+    profile_root_rebind_card(root_path, record_count, prompt, scope)
+}
 
 #[cfg(any(not(windows), test))]
 pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> Value {
@@ -3060,10 +3100,7 @@ fn windows_profile_root_rebind_question(root_path: &str, preview: &ActiveRebindR
     profile_root_rebind_card(
         root_path,
         preview.record_count,
-        format!(
-            "{REBIND_PROMPT}\nKeeps {} browser profiles.",
-            preview.record_count
-        ),
+        windows_rebind_prompt(preview.record_count),
         scope,
     )
 }
@@ -3095,29 +3132,31 @@ fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Sco
 pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     use crate::consent_card::*;
     ConsentCard {
-        title: "Fix the Fonso browser".into(),
-        prompt: "Clear the stuck record so the Fonso browser can open again?".into(),
+        title: Said::no_phrase_yet("Fix the Fonso browser"),
+        prompt: Said::no_phrase_yet("Clear the stuck record so the Fonso browser can open again?"),
         target: Target {
             kind: TargetKind::Machine,
-            label: "the Fonso browser profile".into(),
+            label: Said::no_phrase_yet("the Fonso browser profile"),
         },
         facts: vec![
             Fact::new(
-                "Browser launched",
-                preview
-                    .launched_at
-                    .as_deref()
-                    .unwrap_or("Time not recorded"),
+                Said::no_phrase_yet("Browser launched"),
+                Said::no_phrase_yet(
+                    preview
+                        .launched_at
+                        .as_deref()
+                        .unwrap_or("Time not recorded"),
+                ),
             ),
-            Fact::new("Checked", clearance_evidence_text(&preview.evidence)),
+            Fact::new(Said::no_phrase_yet("Checked"), Said::no_phrase_yet(clearance_evidence_text(&preview.evidence))),
             Fact::new(
-                "Why",
-                "After a restart, CortexKit couldn't confirm the last Fonso browser had closed.",
+                Said::no_phrase_yet("Why"),
+                Said::no_phrase_yet("After a restart, CortexKit couldn't confirm the last Fonso browser had closed."),
             ),
-            Fact::new("Before clearing", "These checks run again."),
+            Fact::new(Said::no_phrase_yet("Before clearing"), Said::no_phrase_yet("These checks run again.")),
         ],
-        grants: vec![ConsentOption::grant("clear", "Clear it")],
-        decline: ConsentOption::decline("keep", "Keep it locked"),
+        grants: vec![ConsentOption::grant("clear", Said::no_phrase_yet("Clear it"))],
+        decline: ConsentOption::decline("keep", Said::no_phrase_yet("Keep it locked")),
         expires_in: PHONE_CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,

@@ -240,6 +240,7 @@ async fn direct_block_revoke_keeps_the_rule_when_approvals_does_not_promise_the_
             permissions_sign: false,
             option_grant: false,
             own_cards: false,
+            card_words: false,
         },
     )))
     .await;

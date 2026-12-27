@@ -119,6 +119,7 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
                     permissions_sign: false,
                     option_grant: false,
                     own_cards: false,
+                    card_words: false,
                 });
                 assert_eq!(serde_json::to_vec(&card.params).unwrap(), expected);
             }

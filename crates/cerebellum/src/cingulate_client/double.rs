@@ -93,6 +93,7 @@ pub fn refusal(code: &str) -> CallError {
     CallError::Refused(Refusal {
         code: RefusalCode::parse(code),
         message: format!("scripted {code}"),
+        reason: None,
     })
 }
 
@@ -138,6 +139,7 @@ impl ScriptedCingulate {
             permissions_sign: false,
             option_grant: false,
             own_cards: false,
+            card_words: false,
         }));
         service
     }

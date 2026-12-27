@@ -9,7 +9,8 @@ use crate::cingulate_client::card::GrantCardRequest;
 use crate::cingulate_client::desk::{DeskSession, Ending, UserBrowserGrant};
 use crate::cingulate_client::subject;
 use crate::consent_card::{
-    ConsentCard, ConsentOption, Fact, LateExecution, Scope, Target, TargetKind, Urgency,
+    ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Scope, Target, TargetKind,
+    Urgency,
 };
 use crate::management::website_offer::{
     always_site_label, exact_site_label, website_access_copy, website_option, Counts, Subdomains,
@@ -145,19 +146,22 @@ fn site_question(
 ) -> Value {
     let (prompt, access_facts) = website_access_copy("Your Chrome", site, public, escalation);
     let mut facts = vec![
-        Fact::new("Browser", "Your own Chrome, signed in as you"),
-        Fact::new("Site", origin),
+        Fact::new(
+            Phrase::Browser,
+            Said::no_phrase_yet("Your own Chrome, signed in as you"),
+        ),
+        Fact::new(Said::no_phrase_yet("Site"), Said::as_written(origin)),
     ];
     facts.extend(access_facts);
     let exact = exact_site_label(origin);
     let always = always_site_label(origin);
     let subdomains = Subdomains::of(&[origin.to_string()]);
     ConsentCard {
-        title: "Allow access in your Chrome".into(),
+        title: Said::no_phrase_yet("Allow access in your Chrome"),
         prompt,
         target: Target {
             kind: TargetKind::Site,
-            label: origin.into(),
+            label: Said::as_written(origin),
         },
         facts,
         grants: choices
@@ -178,7 +182,7 @@ fn site_question(
                 ),
             })
             .collect(),
-        decline: ConsentOption::decline(SITE_DENY, "Don't allow"),
+        decline: ConsentOption::decline(SITE_DENY, Phrase::DontAllow),
         expires_in: CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,
