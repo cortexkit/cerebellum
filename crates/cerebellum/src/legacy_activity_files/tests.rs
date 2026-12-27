@@ -69,7 +69,8 @@ fn legacy_login_evidence_is_saved_without_marking_an_old_profile_complete() {
         .initialize_profile("fresh", "default", "fresh-uuid", true)
         .unwrap();
     let records = [
-        ("older", "older-uuid", "https://seen.example.com/login"),
+        ("older", "older-uuid", "https://seen.example.com"),
+        ("older", "older-uuid", "https://untrusted.example.edu/login"),
         ("older", "different-uuid", "https://ignored.example.net"),
         ("fresh", "fresh-uuid", "https://wrong.example.org"),
     ];
@@ -94,6 +95,7 @@ fn legacy_login_evidence_is_saved_without_marking_an_old_profile_complete() {
     assert!(saved.contains("example.com"));
     assert!(!saved.contains("example.net"));
     assert!(!saved.contains("example.org"));
+    assert!(!saved.contains("example.edu"));
     assert!(!saved.contains("/login"));
     let reopened = SignedInDomains::at_browser_root(home.path());
     assert!(reopened.is_signed_in("older", "default", "https://not-recorded.example.edu"));
