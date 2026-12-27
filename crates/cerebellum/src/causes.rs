@@ -26,6 +26,10 @@ const STORE: StaticValueSpec = StaticValueSpec::choice(
 macro_rules! causes {
     ($($name:ident = $code:literal, $group:ident $(, $values:tt)?: $about:literal,)+) => {
         /// The codes that can be sent.
+        #[cfg_attr(
+            not(windows),
+            allow(dead_code, reason = "only `ck doctor` on Windows sends some of them")
+        )]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum Code {
             $($name,)+
@@ -80,6 +84,8 @@ causes! {
         "Browser and Computer Use answers slowly at the moment, so Fonsos may have to wait. If it lasts, restarting it helps.",
     CalendarMissing = "calendar_missing", NOT_FOUND:
         "Linux only: there's no calendar on this computer that could be read. The person can install GNOME Calendar or Evolution and add a calendar.",
+    CalendarReaderMissing = "calendar_reader_missing", NOT_FOUND:
+        "The program that reads calendars, reminders and contacts is missing from this install. The person can run `ck setup cerebellum`, which puts it back.",
     CallsNotSaved = "calls_not_saved", DISK:
         "Browser and Computer Use can't save its records, so everything that Fonsos ask for is turned down. The person can free up disk space and restart it.",
     CardsNewer = "cards_newer", UPDATE:
@@ -94,6 +100,12 @@ causes! {
         "The person was asked to verify that it's them, but it wasn't finished: it took too long, or the question or the app was closed. They can try again.",
     CheckUnavailable = "check_unavailable", PERMISSION:
         "The person can't be asked to verify that it's them on this computer at the moment, for example because its screen is locked. They can unlock it and try again.",
+    ChromeFolderNotChecked = "chrome_folder_not_checked", OTHER:
+        "Windows only: it couldn't be checked whether other programs of the person can change the folder of the Chrome that Fonsos use. There's nothing to do unless it lasts.",
+    ChromeFolderOpen = "chrome_folder_open", OTHER:
+        "Windows only: other programs of the person can change the folder of the Chrome that Fonsos use. Its program file is checked, but the other files that it loads from there aren't.",
+    ChromeForEveryoneNotUsed = "chrome_for_everyone_not_used", OTHER:
+        "Windows only: a Chrome is installed for everyone on this computer, which is protected against changes, but the settings name another one for Fonsos. The person can choose the protected one.",
     ChromeNotListened = "chrome_not_listened", CONNECTION:
         "The connection for the Alfonso extension couldn't be opened, so Fonsos can't reach the person's own Chrome. If it lasts, restarting the computer helps.",
     ComputerIdMissing = "computer_id_missing", OTHER:
@@ -102,6 +114,12 @@ causes! {
         "Connected Devices doesn't answer, so this computer doesn't hear what the person allows, refuses or takes back on their other devices. If it lasts, restarting Connected Devices helps.",
     ContactsMissing = "contacts_missing", NOT_FOUND:
         "Linux only: there's no address book on this computer that could be read. The person can install GNOME Contacts or Evolution and add one.",
+    DataFolderOpen = "data_folder_open", OTHER:
+        "Other accounts on this computer can read the data folder of Browser and Computer Use. `ck doctor` can close it for them.",
+    DataNewer = "data_newer", UPDATE:
+        "A newer version of Browser and Computer Use saved its data, and this one can't open it. The person can run `ck upgrade`, which installs the newest release.",
+    DataUnreadable = "data_unreadable", DISK:
+        "A file with permissions or notes about private content can't be read, so actions that depend on it are turned down. The person can bring Browser and Computer Use back from a backup.",
     DeletedFonsoBrowserLeft = "deleted_fonso_browser_left", OTHER:
         "A Fonso was deleted, but its browser couldn't be removed yet, so its sign-ins may still be on this computer. Restarting the computer tries it again.",
     DenyNeedsYourDevice = "deny_needs_your_device", PERMISSION:
@@ -116,14 +134,24 @@ causes! {
         "The saved rules for sending email can't be read or changed at the moment, so none could be taken back. The person can check that the disk isn't full, and try again.",
     EmailStillHandedOver = "email_still_handed_over", WAIT:
         "What was allowed on cards doesn't count yet, because Apple Mail is still busy with an email. If it lasts, the person can quit Mail and open it again.",
+    FonsoBrowserMoved = "fonso_browser_moved", OTHER:
+        "The folder of the Fonso browser was moved or restored, so the browser won't open it. When a Fonso next wants to use its browser, the person gets a card where they can say that the folder is right.",
+    FonsoChromeLeftOpen = "fonso_chrome_left_open", OTHER:
+        "Windows only: a Chrome window that was started for a Fonso may still be open. The person can close it, or restart Browser and Computer Use.",
+    FonsoChromeNotChecked = "fonso_chrome_not_checked", OTHER:
+        "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. There's nothing to do unless it lasts.",
     MailMayStillFinish = "mail_may_still_finish", WAIT:
         "What the person switched off or took back is off, but Apple Mail may still finish an email or a draft that it had already been given. It ends by itself.",
     MailMissing = "mail_missing", NOT_FOUND:
         "Mac only: there's no mail in Apple Mail on this computer, mostly because it was never opened. The person can open it, add an account and wait until the mail is there.",
+    MailReaderMissing = "mail_reader_missing", NOT_FOUND:
+        "The program that reads Mail and Messages is missing from this install. The person can run `ck setup cerebellum`, which puts it back.",
     MailTextLeft = "mail_text_left", OTHER:
         "An email's text may be left in Mail as the signature \"Alfonso temporary text\". It's removed once the person opens Mail.",
     MailTextLeftNoPermission = "mail_text_left_no_permission", PERMISSION:
         "An email's text may be left in Mail as a signature, and Alfonso isn't allowed to remove it. The person can delete the signature \"Alfonso temporary text\" themselves.",
+    MailTextMayBeLeft = "mail_text_may_be_left", OTHER:
+        "An email's text may be left in Mail as the signature \"Alfonso temporary text\". It's removed when the person opens Mail, if Alfonso may control Mail. They can also delete it in Mail's settings.",
     MessageServiceUnreachable = "message_service_unreachable", CONNECTION:
         "CortexKit's message service can't be reached, so a permission that the person takes back may still count for a while. If it lasts, restarting the computer helps.",
     MessagesMissing = "messages_missing", NOT_FOUND:
@@ -138,6 +166,8 @@ causes! {
         "A permission, a removal or a \"Don't allow\" doesn't count here yet, because its date lies in the future. The person can check the clocks of their computers and phones.",
     PermissionFilesUnsafe = "permission_files_unsafe", PERMISSION:
         "The saved permissions don't count, because other accounts on this computer could change their files. `ck doctor` says what to do.",
+    PermissionFolderUnsafe = "permission_folder_unsafe", PERMISSION:
+        "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it, and restart Browser and Computer Use.",
     PermissionGone = "permission_gone", NOT_FOUND:
         "The permission that the person wanted to confirm isn't there any more, or it doesn't count on several computers. They can look at the list of permissions again.",
     PermissionNotRemoved = "permission_not_removed", DISK:

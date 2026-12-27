@@ -88,6 +88,11 @@
       "about": "Linux only: there's no calendar on this computer that could be read. The person can install GNOME Calendar or Evolution and add a calendar."
     },
     {
+      "code": "calendar_reader_missing",
+      "group": "not_found",
+      "about": "The program that reads calendars, reminders and contacts is missing from this install. The person can run `ck setup cerebellum`, which puts it back."
+    },
+    {
       "code": "calls_not_saved",
       "group": "disk",
       "about": "Browser and Computer Use can't save its records, so everything that Fonsos ask for is turned down. The person can free up disk space and restart it."
@@ -123,6 +128,21 @@
       "about": "The person can't be asked to verify that it's them on this computer at the moment, for example because its screen is locked. They can unlock it and try again."
     },
     {
+      "code": "chrome_folder_not_checked",
+      "group": "other",
+      "about": "Windows only: it couldn't be checked whether other programs of the person can change the folder of the Chrome that Fonsos use. There's nothing to do unless it lasts."
+    },
+    {
+      "code": "chrome_folder_open",
+      "group": "other",
+      "about": "Windows only: other programs of the person can change the folder of the Chrome that Fonsos use. Its program file is checked, but the other files that it loads from there aren't."
+    },
+    {
+      "code": "chrome_for_everyone_not_used",
+      "group": "other",
+      "about": "Windows only: a Chrome is installed for everyone on this computer, which is protected against changes, but the settings name another one for Fonsos. The person can choose the protected one."
+    },
+    {
       "code": "chrome_not_listened",
       "group": "connection",
       "about": "The connection for the Alfonso extension couldn't be opened, so Fonsos can't reach the person's own Chrome. If it lasts, restarting the computer helps."
@@ -141,6 +161,21 @@
       "code": "contacts_missing",
       "group": "not_found",
       "about": "Linux only: there's no address book on this computer that could be read. The person can install GNOME Contacts or Evolution and add one."
+    },
+    {
+      "code": "data_folder_open",
+      "group": "other",
+      "about": "Other accounts on this computer can read the data folder of Browser and Computer Use. `ck doctor` can close it for them."
+    },
+    {
+      "code": "data_newer",
+      "group": "update",
+      "about": "A newer version of Browser and Computer Use saved its data, and this one can't open it. The person can run `ck upgrade`, which installs the newest release."
+    },
+    {
+      "code": "data_unreadable",
+      "group": "disk",
+      "about": "A file with permissions or notes about private content can't be read, so actions that depend on it are turned down. The person can bring Browser and Computer Use back from a backup."
     },
     {
       "code": "deleted_fonso_browser_left",
@@ -178,6 +213,21 @@
       "about": "What was allowed on cards doesn't count yet, because Apple Mail is still busy with an email. If it lasts, the person can quit Mail and open it again."
     },
     {
+      "code": "fonso_browser_moved",
+      "group": "other",
+      "about": "The folder of the Fonso browser was moved or restored, so the browser won't open it. When a Fonso next wants to use its browser, the person gets a card where they can say that the folder is right."
+    },
+    {
+      "code": "fonso_chrome_left_open",
+      "group": "other",
+      "about": "Windows only: a Chrome window that was started for a Fonso may still be open. The person can close it, or restart Browser and Computer Use."
+    },
+    {
+      "code": "fonso_chrome_not_checked",
+      "group": "other",
+      "about": "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. There's nothing to do unless it lasts."
+    },
+    {
       "code": "mail_may_still_finish",
       "group": "wait",
       "about": "What the person switched off or took back is off, but Apple Mail may still finish an email or a draft that it had already been given. It ends by itself."
@@ -188,6 +238,11 @@
       "about": "Mac only: there's no mail in Apple Mail on this computer, mostly because it was never opened. The person can open it, add an account and wait until the mail is there."
     },
     {
+      "code": "mail_reader_missing",
+      "group": "not_found",
+      "about": "The program that reads Mail and Messages is missing from this install. The person can run `ck setup cerebellum`, which puts it back."
+    },
+    {
       "code": "mail_text_left",
       "group": "other",
       "about": "An email's text may be left in Mail as the signature \"Alfonso temporary text\". It's removed once the person opens Mail."
@@ -196,6 +251,11 @@
       "code": "mail_text_left_no_permission",
       "group": "permission",
       "about": "An email's text may be left in Mail as a signature, and Alfonso isn't allowed to remove it. The person can delete the signature \"Alfonso temporary text\" themselves."
+    },
+    {
+      "code": "mail_text_may_be_left",
+      "group": "other",
+      "about": "An email's text may be left in Mail as the signature \"Alfonso temporary text\". It's removed when the person opens Mail, if Alfonso may control Mail. They can also delete it in Mail's settings."
     },
     {
       "code": "message_service_unreachable",
@@ -231,6 +291,11 @@
       "code": "permission_files_unsafe",
       "group": "permission",
       "about": "The saved permissions don't count, because other accounts on this computer could change their files. `ck doctor` says what to do."
+    },
+    {
+      "code": "permission_folder_unsafe",
+      "group": "permission",
+      "about": "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it, and restart Browser and Computer Use."
     },
     {
       "code": "permission_gone",

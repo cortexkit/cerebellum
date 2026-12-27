@@ -765,6 +765,7 @@ fn a_confirmed_profile_fix_is_refused_and_leaves_the_registry_unchanged() {
         PROFILE_UNIDENTIFIED,
         Severity::Warning,
         reported.summary(),
+        Code::FonsoBrowserMoved,
         reported.evidence().to_vec(),
         Fix::risky(
             &id,
@@ -806,4 +807,34 @@ fn a_symlinked_data_tree_is_never_read_outside_the_runner_home() {
     let before = fs::read(&floor).unwrap();
     fixture.absent(FORMAT_NEWER, Mode::Quick);
     assert_eq!(fs::read(&floor).unwrap(), before);
+}
+
+/// An app shows the cause in the person's language where others read the summary. So it has to
+/// be the same trouble.
+#[test]
+fn every_finding_names_its_cause() {
+    let named: Vec<_> = WORDING
+        .iter()
+        .map(|wording| {
+            let finding = diagnosed(wording.id, Severity::Warning, Vec::new());
+            let [cause] = finding.causes() else {
+                panic!("{} has one cause", wording.id)
+            };
+            crate::causes::check(cause).unwrap();
+            (wording.id, cause.code.clone())
+        })
+        .collect();
+    let expected = [
+        (FORMAT_NEWER, "data_newer"),
+        (GRANTS_PENDING, "permission_change_interrupted"),
+        (PROFILE_UNIDENTIFIED, "fonso_browser_moved"),
+        (STORE_UNREADABLE, "data_unreadable"),
+        (CALENDAR_HELPER_MISSING, "calendar_reader_missing"),
+        (MAIL_HELPER_MISSING, "mail_reader_missing"),
+        (PERMISSIONS_OPEN, "data_folder_open"),
+        (PERMISSIONS_UNTRUSTED, "permission_folder_unsafe"),
+        (PERMISSIONS_WERE_OPEN, "permissions_were_open"),
+        (MAIL_TEXT_LEFT, "mail_text_may_be_left"),
+    ];
+    assert_eq!(named, expected.map(|(id, code)| (id, code.to_owned())));
 }
