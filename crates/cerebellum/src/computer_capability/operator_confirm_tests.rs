@@ -424,7 +424,10 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
     assert_eq!(app, AppUse::Foreground);
     assert_eq!(
         grant,
-        Check::Refused(json!({"outcome": "operator_confirmation_declined"}))
+        Check::Refused(json!({
+            "outcome": "operator_confirmation_declined",
+            "causes": [{"code": "check_declined", "group": "permission"}],
+        }))
     );
 }
 

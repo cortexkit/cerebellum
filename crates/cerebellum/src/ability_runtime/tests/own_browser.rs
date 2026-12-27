@@ -87,6 +87,13 @@ impl OwnedBrowserProcess for Driver {
         _: u64,
         tracker: &mut crate::browser::Tracker,
     ) -> Result<(), NavigationDriveError> {
+        // The real browser asks before it sends the page load.
+        if !crate::browser_session::pass_effect_gate_for_test() {
+            return Err(NavigationDriveError::CommandDeadline {
+                method: "Page.navigate".into(),
+                command_sent: false,
+            });
+        }
         self.launcher
             .navigations
             .lock()
