@@ -186,7 +186,7 @@ browser_sources = (
     "login*", "private_content.rs", "public_suffix.rs",
 )
 dispatch_sources = (
-    "lib.rs", "runtime/*", "wire.rs", "tool_provider.rs", "tool_result*", "flat_tools.rs",
+    "lib.rs", "planes.rs", "runtime/*", "wire.rs", "tool_provider.rs", "tool_result*", "flat_tools.rs",
     "manifest.rs", "authorization.rs", "agent_grants*", "grant_enforcement.rs",
     "permission*", "call_*", "blocking_permits.rs",
     "budgets.rs", "consent*", "cingulate_client/*", "terminal_arbiter.rs",
@@ -196,7 +196,7 @@ dispatch_sources = (
     "turn_ended.rs",
 )
 lifecycle_sources = (
-    "lib.rs", "runtime/*", "main.rs", "browser_session*", "browser_launch*", "user_browser*",
+    "lib.rs", "planes.rs", "runtime/*", "main.rs", "browser_session*", "browser_launch*", "user_browser*",
     "scope_watch.rs", "consent_drain.rs", "call_record_supervisor.rs",
     "terminal_arbiter.rs", "turn_ended.rs",
     "computer_capability/restore/*", "computer_capability/app_launch/*",
@@ -216,7 +216,7 @@ standalone_sources = {
     "bridge_peer_ci": ("lib.rs", "main.rs", "user_browser_bridge*"),
     "browser_own_golden": browser_sources + dispatch_sources,
     "browser_session_wire": browser_sources + dispatch_sources,
-    "computer_grant_store_health": ("lib.rs", "computer_grants*", "durable_formats.rs"),
+    "computer_grant_store_health": ("lib.rs", "planes.rs", "computer_grants*", "durable_formats.rs"),
     # Conformance spans HELLO, manifests, binds, health, dispatch and live daemon
     # registration, so it has no single narrow source area. Its Linux run takes
     # about 7 s once built, small enough to protect every cerebellum src change.
@@ -234,16 +234,16 @@ standalone_sources = {
     # Linux already runs format_floor unconditionally. Selecting its source
     # areas also exercises the platform-gated store tests in the Mac half.
     "format_floor": (
-        "lib.rs", "durable_formats.rs", "computer_grants*", "browser_standing_grants.rs",
+        "lib.rs", "planes.rs", "durable_formats.rs", "computer_grants*", "browser_standing_grants.rs",
         "profile/*", "profile_custody/*", "journal*",
     ),
-    "hardware_observer_health": ("lib.rs", "computer_capability/*"),
+    "hardware_observer_health": ("lib.rs", "planes.rs", "computer_capability/*"),
     # Scans every tracing record of the Mail commands and their approval card
     # for draft text. It compiles to nothing without the test-support feature
     # and an app-commands review revision, which scripts/lib/test-support-gate.sh
     # supplies.
     "mail_privacy": (
-        "lib.rs", "email_rules*", "ability/*", "ability_use/*",
+        "lib.rs", "planes.rs", "email_rules*", "ability/*", "ability_use/*",
         "ability_runtime/*", "cingulate_client/*", "test_support*",
     ),
     "manifest_flag": (

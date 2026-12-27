@@ -21,6 +21,10 @@ mod tool_dispatch;
 
 use control::*;
 use management_dispatch::*;
+use planes::isolated_test_planes;
+#[cfg(test)]
+use planes::RouteTestHandler;
+pub use planes::{JournalPersistence, PlaneJournalStorage, Planes};
 pub use runtime::bind_facts::{AcceptedBindFacts, RouteBindings};
 use runtime::clock::wall_clock_ms;
 pub use runtime::clock::wall_clock_ms_for_test;
@@ -3108,192 +3112,6 @@ fn decode_hello_ack(
     }
 }
 
-#[cfg(test)]
-type RouteTestHandler =
-    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
-
-/// The long-lived state a running module serves requests from.
-///
-/// Bundled rather than passed separately because these travel together
-/// everywhere: the loop, the frame dispatcher, and each surface's handler all
-/// need the same set, and threading them one by one meant every new one touched
-/// every signature in the chain.
-pub struct Planes {
-    agent_data: Arc<agent_data::Participant>,
-    catalog: Option<Arc<ability_catalog::Consumer>>,
-    deleted_fonsos: Arc<deleted_fonso::Ended>,
-    permission_setup: Arc<permission_setup::Signals>,
-    mail_address: Option<Arc<mail_address::MailWorker>>,
-    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
-    permission_notices: Arc<permission_notice::PermissionNotices>,
-    #[cfg(test)]
-    route_test_handler: Option<RouteTestHandler>,
-    /// A cursor coordinator for the frame loop's end signals, on every
-    /// platform, without building a computer plane.
-    #[cfg(test)]
-    cursor_for_test: Option<computer_capability::cursor::Coordinator>,
-    /// Explicit frame-loop fixture injection. Ordinary tests retain the native
-    /// plane and driver, rather than changing the platform for the whole suite.
-    #[cfg(all(test, target_os = "macos"))]
-    computer_for_test: Option<Arc<computer_capability::ScriptedComputerPlane>>,
-    pub health: Arc<HealthState>,
-    /// What the Fonsos did, to find faults. No action waits for it or is refused
-    /// because of it.
-    pub(crate) activity: cerebellum_core::activity::ActivityLog,
-    private_content: Arc<private_content::PrivateContent>,
-    /// Screenshot bytes a codemode program may hand to the model-call broker by handle.
-    image_handles: Arc<image_handles::ImageHandles>,
-    signed_in: Arc<browser_signed_in::SignedInDomains>,
-    cancellations: RequestCancellations,
-    operator_confirm: Arc<computer_capability::operator_confirm::Wire>,
-    run_calls: codemode::RunCalls,
-    browser_resumes: Arc<browser_held::Tasks>,
-    browser_queue: Arc<call_queue::ConversationQueue>,
-    draining: Arc<std::sync::atomic::AtomicBool>,
-    /// The same drain, as a signal a waiting task can await: a call parked on
-    /// a person's answer must stop at once when the module drains, not at the
-    /// end of its wait.
-    drain_signal: Arc<tokio::sync::watch::Sender<bool>>,
-    drain_notice: Arc<std::sync::OnceLock<(subc_protocol::RouteCloseReason, u64)>>,
-    pub routes: Arc<RouteBindings>,
-    pub browser: Arc<BrowserPlane>,
-    pub(crate) browser_choice: browser_choice::BrowserChoice,
-    browser_timing: browser_choice::BrowserTiming,
-    #[cfg(test)]
-    browser_detection_for_test: Option<management_dispatch::browser_detect::TestDetector>,
-    pub browser_config: Option<BrowserConfig>,
-    #[cfg(test)]
-    synthetic_browser_dispatch: bool,
-    runtime_browser: Option<BrowserSurface>,
-    pub sessions: browser_session::BrowserSessions,
-    pub user_browser: user_browser_bridge::UserBrowserBridge,
-    lease_clock: Arc<cerebellum_core::clock::SystemClock>,
-    pub launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>>,
-    pub management: Arc<ManagementPlane>,
-    /// Cards cerebellum raised and whether their answers have been acted on;
-    /// the registry is shared by routes and persisted by the configured store.
-    pub consent: Arc<cingulate_client::desk::ConsentDesk>,
-    /// Serializes answer-feed reads per session and calls each flow's adapter
-    /// to elect one caller to store the answer's permission or approval.
-    pub consent_drain: Arc<consent_drain::ConsentDrain>,
-    /// The user-browser site cards that calls in this process are raising or
-    /// waiting on. Only the waiting call acts on such a card's answer, so the
-    /// session drain must not withdraw these cards as abandoned.
-    pub(crate) user_browser_cards: Arc<user_browser::SiteCardHolders>,
-    approvals: Arc<std::sync::RwLock<settings::ApprovalSettings>>,
-    #[cfg(test)]
-    pub(crate) consent_test: Option<Arc<computer_grants::tests::CardService>>,
-    /// The computer plane or the single typed reason it was withheld.
-    ///
-    /// Keeping the outcome in one field prevents availability and its diagnostic
-    /// from drifting into contradictory states.
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    pub computer: Result<
-        Arc<computer_capability::RunningComputerPlane>,
-        computer_capability::ComputerPlaneUnavailable,
-    >,
-    /// The computer capabilities this build's release gates admit.
-    ///
-    /// Held so that DISPATCH can consult the same admission the manifest is
-    /// built from. Advertisement already derives from dispatchability; without
-    /// this the derivation runs one way only, and a build whose release
-    /// identifiers are unbound advertises nothing while still serving a
-    /// capability a caller names directly.
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    pub computer_admitted: Arc<std::collections::BTreeSet<String>>,
-    /// `browser.capture_login`: one capture at a time, and its residue.
-    pub capture: Arc<login_capture::CaptureModule>,
-    /// One record per call that arrived with a `call_key`, so a resend is
-    /// answered from it instead of running again.
-    pub calls: Arc<journal::call_records::CallRecords>,
-    /// Shared by keyed admissions and settlements on both tool planes. A timed
-    /// out blocking write keeps its permit until the write actually ends.
-    call_record_workers: Arc<CallRecordWorkers>,
-    egress_deadlines: Arc<ConnectionDeadlines>,
-    /// Session scopes whose routes closed and whose end is not yet settled,
-    /// and this module's channel-0 questions to the daemon about them.
-    pub scopes: Arc<scope_watch::ScopeRevocation>,
-}
-
-/// Where a plane's audit journal is written.
-///
-/// Stated at every construction site rather than defaulted. Wiring the journal
-/// with a durable default silently pointed the wire tests at the OPERATOR'S
-/// audit data -- a gate run left three real records in a directory enrolled for
-/// fleet backup, and every test passed. A default that is right for production
-/// and wrong for tests fails in the direction nobody inspects.
-///
-/// Live probes use `Isolated` too, unless they first require a scratch data
-/// home so a durability probe cannot mix its records with the operator's data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JournalPersistence {
-    /// The operator's journal under the data home.
-    Durable,
-    /// Held in memory and discarded with the plane. For tests.
-    Isolated,
-}
-
-impl JournalPersistence {
-    fn for_module(real_module: bool) -> Self {
-        if real_module {
-            Self::Durable
-        } else {
-            Self::Isolated
-        }
-    }
-
-    fn is_durable(&self) -> bool {
-        *self == Self::Durable
-    }
-}
-
-/// Where a journal that honours [`JournalPersistence`] keeps its state.
-///
-/// One storage type for both choices, so a plane's journal has the same type
-/// whichever the caller picked. The alternative, a type per choice, would have
-/// to be threaded through every plane that holds a journal, and a plane whose
-/// type only admits the filesystem is how an isolated plane kept writing to the
-/// operator's data home.
-#[derive(Clone, Debug)]
-pub enum PlaneJournalStorage {
-    /// The operator's journal file under the data home.
-    Filesystem(cerebellum_core::journal::FilesystemJournalStorage),
-    /// A journal that starts empty and is discarded with the plane.
-    InMemory(cerebellum_core::journal::InMemoryJournalStorage),
-}
-
-impl cerebellum_core::journal::JournalStorage for PlaneJournalStorage {
-    fn load(
-        &self,
-    ) -> Result<cerebellum_core::journal::DurableState, cerebellum_core::journal::StorageError>
-    {
-        match self {
-            Self::Filesystem(storage) => storage.load(),
-            Self::InMemory(storage) => storage.load(),
-        }
-    }
-
-    fn save(
-        &self,
-        state: &cerebellum_core::journal::DurableState,
-    ) -> Result<(), cerebellum_core::journal::StorageError> {
-        match self {
-            Self::Filesystem(storage) => storage.save(state),
-            Self::InMemory(storage) => storage.save(state),
-        }
-    }
-
-    fn raise_format(
-        &self,
-        format: cerebellum_core::format_floor::DurableFormat,
-    ) -> Result<(), cerebellum_core::journal::StorageError> {
-        match self {
-            Self::Filesystem(storage) => storage.raise_format(format),
-            Self::InMemory(storage) => storage.raise_format(format),
-        }
-    }
-}
-
 /// The computer capabilities a test module admits.
 ///
 /// Production reads this from the release gates. A test that went through those
@@ -4659,20 +4477,6 @@ pub async fn handle_tool_request_for_test_with_existing_planes(
             )
             .await
     }
-}
-
-/// The planes the tool-request test helpers drive: `Planes::new`'s short test
-/// browser config, with in-memory stores. A durable plane would write the
-/// launch journal into the operator's data home, where real browser profiles live.
-fn isolated_test_planes(health_state: &Arc<HealthState>) -> Planes {
-    let planes = Planes::with_browser_config_journaling(
-        Arc::clone(health_state),
-        Some(Planes::short_test_browser_config()),
-        JournalPersistence::Isolated,
-    );
-    #[cfg(test)]
-    let planes = planes.with_synthetic_browser_dispatch();
-    planes
 }
 
 pub async fn handle_tool_request_for_test(
