@@ -266,9 +266,12 @@ async fn install_check_package_reads_title_in_its_own_browser() {
     let frame = outgoing.try_recv().unwrap();
     assert_eq!(frame.header.ty, FrameType::Response);
     let result: Value = serde_json::from_slice(&frame.body).unwrap();
+    // The first line of a page sets its title in quotes, so that page text can't pass for
+    // our own words. The published 1.1.0 hands on whatever stands before the address.
+    let quoted = json!(TITLE).to_string();
     assert_eq!(
         result,
-        json!({"ability": ABILITY, "version":"1.1.0", "action":"page.title", "result":{"title":TITLE}})
+        json!({"ability": ABILITY, "version":"1.1.0", "action":"page.title", "result":{"title":quoted}})
     );
     assert_eq!(host_calls, 1);
     assert!(!acted);

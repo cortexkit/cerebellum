@@ -280,13 +280,14 @@ pub(crate) async fn query_scopes(
     planes.scopes = Arc::new(scope_watch::ScopeRevocation::default());
     let tuple = exact_scope(scope);
     let parent_tuple = parent.map(exact_scope);
-    Supervisor::connect(&planes)
-        .live(
-            scope,
-            parent,
-            query_wire(&planes, &tuple, parent_tuple.as_ref()),
-        )
-        .await
+    // Boxed: a test that asks many times would otherwise hold every call's state in its
+    // own frame, and an unoptimized build then needs more stack than a test thread has.
+    Box::pin(Supervisor::connect(&planes).live(
+        scope,
+        parent,
+        query_wire(&planes, &tuple, parent_tuple.as_ref()),
+    ))
+    .await
 }
 
 pub(crate) async fn query_wire(
@@ -306,14 +307,14 @@ pub(crate) async fn query_wire(
 
 async fn reply(planes: &Planes, facts: &AcceptedBindFacts, plane: ReplyPlane, payload: Value) {
     let (tx, mut rx) = mpsc::channel(1);
-    private_content::send_reply(
+    Box::pin(private_content::send_reply(
         planes,
         facts,
         plane,
         &tx,
         (PROTOCOL_VERSION, 2, 1, 1),
         payload.clone(),
-    )
+    ))
     .await
     .unwrap();
     let frame = rx.recv().await.unwrap();
@@ -759,7 +760,7 @@ async fn content_free_refusals_do_not_mark_a_known_live_scope() {
 async fn run_marks_reach_their_head_and_its_other_runs() {
     let scratch = Scratch::new();
     for scratch in [None, Some(&scratch)] {
-        check_sibling_inheritance(scratch).await;
+        Box::pin(check_sibling_inheritance(scratch)).await;
     }
 }
 
