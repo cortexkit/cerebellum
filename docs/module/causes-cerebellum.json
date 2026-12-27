@@ -130,7 +130,7 @@
     {
       "code": "chrome_folder_not_checked",
       "group": "other",
-      "about": "Windows only: it couldn't be checked whether other programs of the person can change the folder of the Chrome that Fonsos use. There's nothing to do unless it lasts."
+      "about": "Windows only: it couldn't be checked whether other programs of the person can change the folder of the Chrome that Fonsos use. Nothing is known to be wrong, and there's nothing to do."
     },
     {
       "code": "chrome_folder_open",
@@ -175,7 +175,7 @@
     {
       "code": "data_unreadable",
       "group": "disk",
-      "about": "A file with permissions or notes about private content can't be read, so actions that depend on it are turned down. The person can bring Browser and Computer Use back from a backup."
+      "about": "A file with permissions or notes about private content can't be read, so actions that depend on it are turned down. What is forbidden stays forbidden. The person can bring Browser and Computer Use back from a backup."
     },
     {
       "code": "deleted_fonso_browser_left",
@@ -220,12 +220,12 @@
     {
       "code": "fonso_chrome_left_open",
       "group": "other",
-      "about": "Windows only: a Chrome window that was started for a Fonso may still be open. The person can close it. Restarting Browser and Computer Use closes it, too."
+      "about": "Windows only: a Chrome window that was started for a Fonso may still be open. It has none of the person's bookmarks and sign-ins. They can close it. Restarting Browser and Computer Use closes it, too."
     },
     {
       "code": "fonso_chrome_not_checked",
       "group": "other",
-      "about": "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. There's nothing to do unless it lasts."
+      "about": "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. Nothing is known to be wrong. If it lasts, restarting Browser and Computer Use helps."
     },
     {
       "code": "mail_may_still_finish",
@@ -295,7 +295,14 @@
     {
       "code": "permission_folder_unsafe",
       "group": "permission",
-      "about": "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it. After that, restarting Browser and Computer Use makes them count again."
+      "about": "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it. After that, restarting Browser and Computer Use makes them count again.",
+      "values": [
+        {
+          "name": "folder",
+          "type": "name",
+          "optional": true
+        }
+      ]
     },
     {
       "code": "permission_gone",

@@ -23,10 +23,10 @@ fn the_list_keeps_the_rules_of_its_schema_and_stands_in_order() {
     assert_eq!(parsed.causes.len(), Code::ALL.len());
     for (definition, code) in DEFINITIONS.iter().zip(Code::ALL) {
         // A code and its place in the list belong together.
-        let sent = if definition.values.is_empty() {
-            code.cause()
-        } else {
+        let sent = if definition.values.iter().any(|value| value.name == "store") {
             code.about(Token::Mail)
+        } else {
+            code.cause()
         };
         assert_eq!(sent.code, definition.code);
         assert!(sent.group.known(), "{}", definition.code);
@@ -81,4 +81,16 @@ fn an_answer_and_an_error_keep_everything_that_they_had() {
         .detail
         .unwrap();
     assert_eq!(detail, json!({"retryable": true, "causes": [cause]}));
+}
+
+#[test]
+fn a_folder_is_named_only_if_it_can_be_shown() {
+    let folder = std::path::Path::new("/home/ada/.local/share/cortexkit/cerebellum");
+    let cause = Code::PermissionFolderUnsafe.in_folder(folder);
+    let sent = serde_json::to_value(&cause).unwrap();
+    assert_eq!(sent["values"], json!({"folder": folder}));
+    for unshowable in ["/home/a\nb".to_owned(), format!("/{}", "a".repeat(400))] {
+        let cause = Code::PermissionFolderUnsafe.in_folder(unshowable.as_ref());
+        assert_eq!(cause, Code::PermissionFolderUnsafe.cause());
+    }
 }

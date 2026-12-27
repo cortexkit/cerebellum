@@ -237,11 +237,15 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     output.extend(store_finding(doctor, &unreadable));
 
     if let Some(folder) = crate::permission_files::first_untrusted_folder(&doctor.module_root()) {
-        output.push(diagnosed(
+        let cause = Code::PermissionFolderUnsafe.in_folder(&native_separators(&folder));
+        let finding = diagnosed(
             PERMISSIONS_UNTRUSTED,
             Severity::Warning,
             vec![data_path(folder)],
-        ));
+        );
+        // A path that looks like a secret isn't accepted. The cause then names no folder.
+        let naming_it = finding.clone().with_causes(vec![cause]);
+        output.push(naming_it.unwrap_or(finding));
     }
 
     // Only a start on macOS or Linux closes folders and remembers it.

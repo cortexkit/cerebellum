@@ -12,7 +12,7 @@
 use cerebellum_ability::Token;
 use cortexkit_causes::{
     Cause, Causes, Group, StaticCauseDefinition, StaticCauseList, StaticValueSpec,
-    Value as CauseValue, MAX_CAUSES,
+    Value as CauseValue, ValueType, MAX_CAUSES,
 };
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
@@ -22,6 +22,9 @@ const STORE: StaticValueSpec = StaticValueSpec::choice(
     "store",
     &["calendar", "contacts", "mail", "messages", "reminders"],
 );
+
+/// The folder that the person has to put right. It isn't there if its path is too long to show.
+const FOLDER: StaticValueSpec = StaticValueSpec::new("folder", ValueType::Name).optional();
 
 macro_rules! causes {
     ($($name:ident = $code:literal, $group:ident $(, $values:tt)?: $about:literal,)+) => {
@@ -101,7 +104,7 @@ causes! {
     CheckUnavailable = "check_unavailable", PERMISSION:
         "The person can't be asked to verify that it's them on this computer at the moment, for example because its screen is locked. They can unlock it and try again.",
     ChromeFolderNotChecked = "chrome_folder_not_checked", OTHER:
-        "Windows only: it couldn't be checked whether other programs of the person can change the folder of the Chrome that Fonsos use. There's nothing to do unless it lasts.",
+        "Windows only: it couldn't be checked whether other programs of the person can change the folder of the Chrome that Fonsos use. Nothing is known to be wrong, and there's nothing to do.",
     ChromeFolderOpen = "chrome_folder_open", OTHER:
         "Windows only: other programs of the person can change the folder of the Chrome that Fonsos use. Its program file is checked, but the other files that it loads from there aren't.",
     ChromeForEveryoneNotUsed = "chrome_for_everyone_not_used", OTHER:
@@ -119,7 +122,7 @@ causes! {
     DataNewer = "data_newer", UPDATE:
         "A newer version of Browser and Computer Use saved its data, and this one can't open it. The person can run `ck upgrade`, which installs the newest release.",
     DataUnreadable = "data_unreadable", DISK:
-        "A file with permissions or notes about private content can't be read, so actions that depend on it are turned down. The person can bring Browser and Computer Use back from a backup.",
+        "A file with permissions or notes about private content can't be read, so actions that depend on it are turned down. What is forbidden stays forbidden. The person can bring Browser and Computer Use back from a backup.",
     DeletedFonsoBrowserLeft = "deleted_fonso_browser_left", OTHER:
         "A Fonso was deleted, but its browser couldn't be removed yet, so its sign-ins may still be on this computer. Restarting the computer tries it again.",
     DenyNeedsYourDevice = "deny_needs_your_device", PERMISSION:
@@ -137,9 +140,9 @@ causes! {
     FonsoBrowserMoved = "fonso_browser_moved", OTHER:
         "The folder of the Fonso browser was moved or restored, so the browser won't open it. When a Fonso next wants to use its browser, the person gets a card where they can say that the folder is right.",
     FonsoChromeLeftOpen = "fonso_chrome_left_open", OTHER:
-        "Windows only: a Chrome window that was started for a Fonso may still be open. The person can close it. Restarting Browser and Computer Use closes it, too.",
+        "Windows only: a Chrome window that was started for a Fonso may still be open. It has none of the person's bookmarks and sign-ins. They can close it. Restarting Browser and Computer Use closes it, too.",
     FonsoChromeNotChecked = "fonso_chrome_not_checked", OTHER:
-        "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. There's nothing to do unless it lasts.",
+        "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. Nothing is known to be wrong. If it lasts, restarting Browser and Computer Use helps.",
     MailMayStillFinish = "mail_may_still_finish", WAIT:
         "What the person switched off or took back is off, but Apple Mail may still finish an email or a draft that it had already been given. It ends by itself.",
     MailMissing = "mail_missing", NOT_FOUND:
@@ -166,7 +169,7 @@ causes! {
         "A permission, a removal or a \"Don't allow\" doesn't count here yet, because its date lies in the future. The person can check the clocks of their computers and phones.",
     PermissionFilesUnsafe = "permission_files_unsafe", PERMISSION:
         "The saved permissions don't count, because other accounts on this computer could change their files. `ck doctor` says what to do.",
-    PermissionFolderUnsafe = "permission_folder_unsafe", PERMISSION:
+    PermissionFolderUnsafe = "permission_folder_unsafe", PERMISSION, [FOLDER]:
         "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it. After that, restarting Browser and Computer Use makes them count again.",
     PermissionGone = "permission_gone", NOT_FOUND:
         "The permission that the person wanted to confirm isn't there any more, or it doesn't count on several computers. They can look at the list of permissions again.",
@@ -266,6 +269,17 @@ impl Code {
         };
         let cause = Cause::new(definition.code, definition.group);
         checked(cause.with_value("store", CauseValue::choice(store)))
+    }
+
+    /// The cause with this code, about a folder on this computer.
+    pub(crate) fn in_folder(self, folder: &std::path::Path) -> Cause {
+        let named = CauseValue::name(folder.to_string_lossy());
+        let cause = self.cause().with_value("folder", named);
+        // A path with a line break or of more than 400 characters is no value.
+        match cause.check() {
+            Ok(()) => checked(cause),
+            Err(_) => self.cause(),
+        }
     }
 }
 
