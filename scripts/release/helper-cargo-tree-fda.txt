@@ -1,9 +1,9 @@
 base64 v0.22.1
 bitflags v2.13.2
 block-buffer v0.10.4
-cerebellum-ability v0.1.0 (crates/cerebellum-ability)
-cerebellum-ability-fda v0.1.0 (crates/cerebellum-ability-fda)
-cerebellum-macos v0.1.0 (crates/cerebellum-macos)
+cerebellum-ability (crates/cerebellum-ability)
+cerebellum-ability-fda (crates/cerebellum-ability-fda)
+cerebellum-macos (crates/cerebellum-macos)
 cfg-if v1.0.4
 charset v0.1.5
 chrono v0.4.45
