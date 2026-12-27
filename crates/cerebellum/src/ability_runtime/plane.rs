@@ -464,11 +464,7 @@ impl<'a> PlaneCall<'a> {
                 grantee: &accepted_facts.identity.agent_project_id,
                 identity: cerebellum_core::journal::JournalIdentity {
                     witness: accepted_facts.identity.witness.clone(),
-                    principal: accepted_facts
-                        .principal
-                        .as_ref()
-                        .map(|principal| format!("{principal:?}"))
-                        .unwrap_or_default(),
+                    principal: crate::principal_label(&accepted_facts.principal),
                     conversation_key: accepted_facts.identity.conversation_key.clone(),
                     agent_project_id: accepted_facts.identity.agent_project_id.clone(),
                     session_kind: accepted_facts.identity.session_kind,

@@ -667,9 +667,18 @@ pub(crate) mod tests {
         pipe.wait_readable(SHORT).unwrap();
         assert_eq!(pipe.read(&mut bytes).unwrap(), PipeRead::WouldBlock);
         drop(chrome);
+        // A process that another test starts at this moment can hold a copy of the closed
+        // end until it runs its own program.
+        let closing = Instant::now();
         for _ in 0..2 {
             pipe.wait_readable(SHORT).unwrap();
-            assert_eq!(pipe.read(&mut bytes).unwrap(), PipeRead::Closed);
+            while pipe.read(&mut bytes).unwrap() != PipeRead::Closed {
+                assert!(
+                    closing.elapsed() < LIMIT,
+                    "the end of the pipe was never seen"
+                );
+                pipe.wait_readable(SHORT).unwrap();
+            }
         }
     }
 

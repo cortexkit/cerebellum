@@ -100,19 +100,17 @@ impl Script {
         let driver = computer_capability::linux::driver_for_scripted_app_state;
         #[cfg(not(target_os = "linux"))]
         let driver = computer_capability::NativeComputerPlatformDriver::default;
-        let plane = ComputerPlane::with_synthetic_driver(
-            driver,
-        )
-        .with_permission_liveness(PermissionLivenessReport::from_results([
-            PermissionProbeResult {
-                service: PermissionService::Accessibility,
-                liveness: PermissionLiveness::Live,
-                responsible_process: "fixture".into(),
-                off_main: true,
-            },
-        ]))
-        .with_app_state_source(Arc::new(Desktop(Arc::clone(&reads))))
-        .with_process_executable_reader(|_| Some("FixtureApp".into()));
+        let plane = ComputerPlane::with_synthetic_driver(driver)
+            .with_permission_liveness(PermissionLivenessReport::from_results([
+                PermissionProbeResult {
+                    service: PermissionService::Accessibility,
+                    liveness: PermissionLiveness::Live,
+                    responsible_process: "fixture".into(),
+                    off_main: true,
+                },
+            ]))
+            .with_app_state_source(Arc::new(Desktop(Arc::clone(&reads))))
+            .with_process_executable_reader(|_| Some("FixtureApp".into()));
         #[cfg(not(target_os = "linux"))]
         let plane = plane.with_session_lock_for_test(Some(false));
         #[cfg(windows)]
