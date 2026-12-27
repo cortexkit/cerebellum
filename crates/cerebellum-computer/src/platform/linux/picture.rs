@@ -535,7 +535,9 @@ impl Acquisition<'_> {
                 // redirected backing store: once in the redirect, and once more
                 // for the whole window in its next block handler. Only damage
                 // after that can come from the app.
-                let redirected = x.after_deferred_drawing()?;
+                let Some(redirected) = x.after_deferred_drawing()? else {
+                    return Err(missing(Missing::WindowCoveredMayBeStale));
+                };
                 let end = Instant::now() + REPAINT_LIMIT;
                 wait_repaint(
                     x,

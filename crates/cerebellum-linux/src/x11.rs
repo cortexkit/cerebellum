@@ -940,10 +940,11 @@ impl Connection {
     /// only after them. The value is relative, so that the server takes the
     /// present time itself; a time that we had read before could be over when
     /// the Await arrives, and the server would answer it at once.
-    pub fn after_deferred_drawing(&self) -> Result<u64, Error> {
+    ///
+    /// `None` for a server without that clock: there nothing proves it.
+    pub fn after_deferred_drawing(&self) -> Result<Option<u64>, Error> {
         let Some(clock) = self.server_clock()? else {
-            self.sync_sequence()?;
-            return self.sync_sequence();
+            return Ok(None);
         };
         let condition = sync::Waitcondition {
             trigger: sync::Trigger {
@@ -961,7 +962,7 @@ impl Connection {
         let waited = self.wire.sync_await_(&[condition])?;
         let after = waited.sequence_number() + 1;
         waited.check()?;
-        Ok(after)
+        Ok(Some(after))
     }
 
     /// The SYNC extension's counter of the server's time in milliseconds.
@@ -3179,7 +3180,7 @@ mod tests {
         for round in 0..200 {
             let damage = x.damage(client).unwrap();
             let redirect = x.redirect_automatic(frame).unwrap();
-            let from = x.after_deferred_drawing().unwrap();
+            let from = x.after_deferred_drawing().unwrap().unwrap();
             std::thread::sleep(Duration::from_millis(5));
             x.check().unwrap();
             while let Some(event) = x.poll_event().unwrap() {
