@@ -34,7 +34,15 @@
           "module": "cerebellum",
           "scope": "email_send",
           "scope_label": "Send email from this account",
-          "subject_label": "Send email"
+          "subject_label": "Send email",
+          "words": {
+            "scope_label": {
+              "code": "send_email_from_this_account"
+            },
+            "subject_label": {
+              "code": "send_email"
+            }
+          }
         }
       ]
     }

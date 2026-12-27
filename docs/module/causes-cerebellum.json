@@ -647,6 +647,42 @@
       "about": "The only row on the card for Messages: a yes covers every chat."
     },
     {
+      "code": "all_public_websites_in_browser",
+      "as": "sentence",
+      "about": "On the Permissions page: all public websites count, in the Fonso's own browser or the person's Chrome.",
+      "values": [
+        {
+          "name": "browser",
+          "type": "choice",
+          "options": [
+            "own",
+            "yours"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "all_public_websites_permission",
+      "as": "label",
+      "about": "On the Permissions page: the heading of a row for all public websites, with its level of access.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "browse",
+            "edit",
+            "full",
+            "read_only",
+            "read",
+            "read_and_click",
+            "read_and_type",
+            "read_and_change"
+          ]
+        }
+      ]
+    },
+    {
       "code": "allow",
       "as": "button",
       "about": "The answer that allows what the card asks, on a card with one such answer."
@@ -881,6 +917,17 @@
       "about": "In front of what identifies an app on this computer, such as com.example.Editor or a path."
     },
     {
+      "code": "app_by_identifier",
+      "as": "label",
+      "about": "On the Permissions page: below an app's name, which app the permission covers by its identifier.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "application_changed",
       "as": "label",
       "about": "In front of the warning that an app is no longer signed as it was when the person approved it."
@@ -1034,6 +1081,48 @@
       "code": "before_clearing",
       "as": "label",
       "about": "In front of what still happens after a yes, before the record is cleared."
+    },
+    {
+      "code": "block_email",
+      "as": "label",
+      "about": "On the Permissions page: the heading of a row that refuses sending email."
+    },
+    {
+      "code": "block_email_anywhere",
+      "as": "label",
+      "about": "On the Permissions page: sending email with Apple Mail is refused for all accounts and recipients, with no recipient named in the refusal."
+    },
+    {
+      "code": "block_email_anywhere_to",
+      "as": "label",
+      "about": "On the Permissions page: sending email with Apple Mail to this address is refused from any account.",
+      "values": [
+        {
+          "name": "to",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "block_email_anywhere_to_anyone",
+      "as": "label",
+      "about": "On the Permissions page: sending email with Apple Mail is refused to anyone, from any account."
+    },
+    {
+      "code": "block_email_anywhere_to_domain",
+      "as": "label",
+      "about": "On the Permissions page: sending email with Apple Mail to anyone at this domain is refused from any account.",
+      "values": [
+        {
+          "name": "domain",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "block_email_from_this_account",
+      "as": "label",
+      "about": "On the Permissions page: below the heading of an email refusal for one account on this computer."
     },
     {
       "code": "browser",
@@ -1378,6 +1467,45 @@
       "about": "What saving a login can do to the person's other browsers."
     },
     {
+      "code": "may_submit_forms",
+      "as": "sentence",
+      "about": "On the Permissions page: these are all the kinds of form the permission also allows submitting.",
+      "values": [
+        {
+          "name": "forms",
+          "type": "choices",
+          "options": [
+            "sign_in",
+            "payment",
+            "unchecked"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "mouse_by_identifier",
+      "as": "label",
+      "about": "On the Permissions page: below a mouse permission's heading, which app it covers by its identifier.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "mouse_control_in_app",
+      "as": "label",
+      "about": "On the Permissions page: the heading of a mouse permission for one app. The name can be missing.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
       "code": "mouse_in_app_covers",
       "as": "sentence",
       "about": "What the person allows on the card about the mouse in one app for the given time. The name can be missing.",
@@ -1506,6 +1634,11 @@
       "about": "Windows only: below an answer that counts until the app closes, as the reason why it can't count for longer."
     },
     {
+      "code": "permission_catching_up",
+      "as": "sentence",
+      "about": "On the Permissions page, below a permission that counts on several computers: it doesn't count yet, because this computer still catches up with the others."
+    },
+    {
       "code": "privacy",
       "as": "label",
       "about": "In front of the sentence that no Fonso reads the login that is copied."
@@ -1571,6 +1704,57 @@
       "about": "On the card with a whole email: the answer that sends it."
     },
     {
+      "code": "send_email",
+      "as": "label",
+      "about": "On the Permissions page: the heading of a row that allows sending email from one account on this computer."
+    },
+    {
+      "code": "send_email_from_this_account",
+      "as": "label",
+      "about": "On the Permissions page: below the heading of an email permission for one account on this computer."
+    },
+    {
+      "code": "send_email_from_to",
+      "as": "label",
+      "about": "On the Permissions page: sending email from this account to this address is allowed on several computers.",
+      "values": [
+        {
+          "name": "from",
+          "type": "name"
+        },
+        {
+          "name": "to",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "send_email_from_to_anyone",
+      "as": "label",
+      "about": "On the Permissions page: sending email from this account to anyone is allowed on several computers.",
+      "values": [
+        {
+          "name": "from",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "send_email_from_to_domain",
+      "as": "label",
+      "about": "On the Permissions page: sending email from this account to anyone at this domain is allowed on several computers.",
+      "values": [
+        {
+          "name": "domain",
+          "type": "name"
+        },
+        {
+          "name": "from",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "send_email_in_mail",
       "as": "label",
       "about": "A row to pick when an ability is switched on: it may send emails with Apple Mail."
@@ -1604,6 +1788,44 @@
       "code": "site_can_save_by_itself",
       "as": "sentence",
       "about": "The limit binds the Fonso and not the website: a site can save something as soon as somebody types."
+    },
+    {
+      "code": "site_with_subdomains_in_browser",
+      "as": "sentence",
+      "about": "On the Permissions page: this site and its subdomains count, in the Fonso's own browser or the person's Chrome.",
+      "values": [
+        {
+          "name": "browser",
+          "type": "choice",
+          "options": [
+            "own",
+            "yours"
+          ]
+        },
+        {
+          "name": "site",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "site_without_subdomains_in_browser",
+      "as": "sentence",
+      "about": "On the Permissions page: this site counts without its subdomains, in the Fonso's own browser or the person's Chrome.",
+      "values": [
+        {
+          "name": "browser",
+          "type": "choice",
+          "options": [
+            "own",
+            "yours"
+          ]
+        },
+        {
+          "name": "site",
+          "type": "name"
+        }
+      ]
     },
     {
       "code": "sites_are",
@@ -1740,6 +1962,39 @@
       "about": "In front of what the person should know before they allow a website."
     },
     {
+      "code": "website_permission",
+      "as": "label",
+      "about": "On the Permissions page: the heading of a row for one site, with or without its subdomains, and the level of access.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "browse",
+            "edit",
+            "full",
+            "read_only",
+            "read",
+            "read_and_click",
+            "read_and_type",
+            "read_and_change"
+          ]
+        },
+        {
+          "name": "reach",
+          "type": "choice",
+          "options": [
+            "exact",
+            "with_subdomains"
+          ]
+        },
+        {
+          "name": "site",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "what_access_covers",
       "as": "sentence",
       "about": "What a Fonso can do on a website with this kind of access.",
@@ -1756,6 +2011,16 @@
       ]
     },
     {
+      "code": "whole_computer",
+      "as": "label",
+      "about": "On the Permissions page: the heading of a permission that covers the whole computer."
+    },
+    {
+      "code": "whole_computer_with_mouse",
+      "as": "label",
+      "about": "On the Permissions page: a permission for the whole computer includes the person's mouse and keyboard."
+    },
+    {
       "code": "why",
       "as": "label",
       "about": "In front of the reason why the Fonso browser doesn't open."
@@ -1764,6 +2029,11 @@
       "code": "writing_in_apple_mail",
       "as": "label",
       "about": "Above what an ability may do in Apple Mail when it is switched on."
+    },
+    {
+      "code": "your_chrome",
+      "as": "label",
+      "about": "On the Permissions page: after the heading of a website permission in the person's own Chrome."
     },
     {
       "code": "your_mouse_and_keyboard",

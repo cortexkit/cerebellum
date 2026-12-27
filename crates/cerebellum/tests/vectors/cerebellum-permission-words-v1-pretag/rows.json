@@ -1,0 +1,1125 @@
+{
+  "grants": [
+    {
+      "agent_id": "agent-alf",
+      "email_scope": {
+        "account": {
+          "address": "me@example.com",
+          "mail_account_id": "work"
+        },
+        "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "from": [
+          "me@example.com"
+        ],
+        "method": "apple_mail",
+        "recipients": {
+          "kind": "exact",
+          "value": "anna@example.com"
+        }
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "email_rule_00000000000000000000000000000000",
+      "module": "cerebellum",
+      "scope": "email_send",
+      "scope_label": "Send email from this account",
+      "subject_label": "Send email",
+      "words": {
+        "scope_label": {
+          "code": "send_email_from_this_account"
+        },
+        "subject_label": {
+          "code": "send_email"
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "effect": "deny",
+      "email_scope": {
+        "account": {
+          "address": "me@example.com",
+          "mail_account_id": "work"
+        },
+        "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "from": [
+          "me@example.com"
+        ],
+        "method": "apple_mail",
+        "recipients": {
+          "kind": "exact",
+          "value": "anna@example.com"
+        }
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "email_rule_00000000000000000000000000000001",
+      "module": "cerebellum",
+      "scope": "email_send",
+      "scope_label": "Block email from this account",
+      "subject_label": "Block email",
+      "words": {
+        "scope_label": {
+          "code": "block_email_from_this_account"
+        },
+        "subject_label": {
+          "code": "block_email"
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "email_scope": {
+        "account": {
+          "address": "me@example.com",
+          "mail_account_id": "work"
+        },
+        "computer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "from": [
+          "me@example.com"
+        ],
+        "method": "apple_mail",
+        "recipients": {
+          "kind": "exact",
+          "value": "anna@example.com"
+        }
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "email_rule_00000000000000000000000000000002",
+      "module": "cerebellum",
+      "problem": {
+        "reason": "catching_up",
+        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked."
+      },
+      "scope": "email_send",
+      "scope_label": "Send email from this account",
+      "subject_label": "Send email",
+      "words": {
+        "problem": {
+          "code": "permission_catching_up"
+        },
+        "scope_label": {
+          "code": "send_email_from_this_account"
+        },
+        "subject_label": {
+          "code": "send_email"
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "fleet": {
+        "computers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "grant_id": "00000000000000000000000000000001",
+        "record_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+        "row_key": "agent:agent-alf|ability:browser|website:domain:github.com"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:00000000000000000000000000000001:0",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
+      "subject_label": "github.com and its subdomains: Browse",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_with_subdomains_in_browser",
+              "values": {
+                "browser": "own",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "only_over_https"
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "browse",
+            "reach": "with_subdomains",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "fleet": {
+        "computers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "grant_id": "00000000000000000000000000000002",
+        "record_digest": "0000000000000000000000000000000000000000000000000000000000000002",
+        "row_key": "agent:agent-alf|ability:browser|website:domain:github.com"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:00000000000000000000000000000002:0",
+      "module": "cerebellum",
+      "problem": {
+        "reason": "catching_up",
+        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked."
+      },
+      "scope": "site",
+      "scope_label": "github.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
+      "subject_label": "github.com and its subdomains: Browse",
+      "words": {
+        "problem": {
+          "code": "permission_catching_up"
+        },
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_with_subdomains_in_browser",
+              "values": {
+                "browser": "own",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "only_over_https"
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "browse",
+            "reach": "with_subdomains",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "fleet": {
+        "computers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "grant_id": "00000000000000000000000000000003",
+        "record_digest": "0000000000000000000000000000000000000000000000000000000000000003",
+        "row_key": "agent:agent-alf|ability:browser|website:domain:github.com"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:00000000000000000000000000000003:0",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
+      "subject_label": "github.com and its subdomains: Browse",
+      "waiting": {
+        "reason": "needs_check"
+      },
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_with_subdomains_in_browser",
+              "values": {
+                "browser": "own",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "only_over_https"
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "browse",
+            "reach": "with_subdomains",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "fleet": {
+        "computers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "grant_id": "0000000000000000000000000000000a",
+        "record_digest": "000000000000000000000000000000000000000000000000000000000000000a",
+        "row_key": "agent:agent-alf|connection:apple-mail:me@example.com|email:exact:anna@example.com"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:0000000000000000000000000000000a:0",
+      "module": "cerebellum",
+      "scope": "email_send",
+      "scope_label": "Send email from me@example.com to anna@example.com",
+      "subject_label": "Apple Mail (me@example.com)",
+      "words": {
+        "scope_label": {
+          "code": "send_email_from_to",
+          "values": {
+            "from": "me@example.com",
+            "to": "anna@example.com"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "fleet": {
+        "computers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "grant_id": "0000000000000000000000000000000b",
+        "record_digest": "000000000000000000000000000000000000000000000000000000000000000b",
+        "row_key": "agent:agent-alf|connection:apple-mail:me@example.com|email:domain:example.com"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:0000000000000000000000000000000b:0",
+      "module": "cerebellum",
+      "scope": "email_send",
+      "scope_label": "Send email from me@example.com to anyone at example.com",
+      "subject_label": "Apple Mail (me@example.com)",
+      "words": {
+        "scope_label": {
+          "code": "send_email_from_to_domain",
+          "values": {
+            "domain": "example.com",
+            "from": "me@example.com"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "fleet": {
+        "computers": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "grant_id": "0000000000000000000000000000000c",
+        "record_digest": "000000000000000000000000000000000000000000000000000000000000000c",
+        "row_key": "agent:agent-alf|connection:apple-mail:me@example.com|email:anyone"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:0000000000000000000000000000000c:0",
+      "module": "cerebellum",
+      "problem": {
+        "reason": "catching_up",
+        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked."
+      },
+      "scope": "email_send",
+      "scope_label": "Send email from me@example.com to anyone",
+      "subject_label": "Apple Mail (me@example.com)",
+      "words": {
+        "problem": {
+          "code": "permission_catching_up"
+        },
+        "scope_label": {
+          "code": "send_email_from_to_anyone",
+          "values": {
+            "from": "me@example.com"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "effect": "deny",
+      "fleet": {
+        "computers": "fleet",
+        "deny_id": "00000000000000000000000000000014",
+        "record_digest": "1eed6503840903f7a92957c5576c49c616b6e7696734bdd77d8b8fda370e27be",
+        "row_key": "agent:agent-alf|ability:apple-mail|email:exact:anna@example.com"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:00000000000000000000000000000014:0",
+      "module": "cerebellum",
+      "scope": "email_send",
+      "scope_label": "Block email to anna@example.com with Apple Mail, from any account",
+      "subject_label": "Block email",
+      "words": {
+        "scope_label": {
+          "code": "block_email_anywhere_to",
+          "values": {
+            "to": "anna@example.com"
+          }
+        },
+        "subject_label": {
+          "code": "block_email"
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "effect": "deny",
+      "fleet": {
+        "computers": "fleet",
+        "deny_id": "00000000000000000000000000000015",
+        "record_digest": "a4ec9c3eb8869930445a94beed03e4d95805ff276c1ad54aba606fd960c7e587",
+        "row_key": "agent:agent-alf|ability:apple-mail|email:domain:example.com"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:00000000000000000000000000000015:0",
+      "module": "cerebellum",
+      "scope": "email_send",
+      "scope_label": "Block email to anyone at example.com with Apple Mail, from any account",
+      "subject_label": "Block email",
+      "words": {
+        "scope_label": {
+          "code": "block_email_anywhere_to_domain",
+          "values": {
+            "domain": "example.com"
+          }
+        },
+        "subject_label": {
+          "code": "block_email"
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "effect": "deny",
+      "fleet": {
+        "computers": "fleet",
+        "deny_id": "00000000000000000000000000000016",
+        "record_digest": "0c0cf01368ab4de4967d6be58437debbbf9e464229dbfa23b1907b053747e4ac",
+        "row_key": "agent:agent-alf|ability:apple-mail|email:anyone"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:00000000000000000000000000000016:0",
+      "module": "cerebellum",
+      "scope": "email_send",
+      "scope_label": "Block email to anyone with Apple Mail, from any account",
+      "subject_label": "Block email",
+      "words": {
+        "scope_label": {
+          "code": "block_email_anywhere_to_anyone"
+        },
+        "subject_label": {
+          "code": "block_email"
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "effect": "deny",
+      "fleet": {
+        "computers": "fleet",
+        "deny_id": "00000000000000000000000000000017",
+        "record_digest": "9ec0a27ffec28009e5396f49b5e2aa55a19a388cbf36233a594196e4d2091099",
+        "row_key": "agent:agent-alf|ability:apple-mail|*"
+      },
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "fleet:00000000000000000000000000000017:0",
+      "module": "cerebellum",
+      "scope": "email_send",
+      "scope_label": "Block email with Apple Mail, from any account",
+      "subject_label": "Block email",
+      "words": {
+        "scope_label": {
+          "code": "block_email_anywhere"
+        },
+        "subject_label": {
+          "code": "block_email"
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_app",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_app",
+      "module": "cerebellum",
+      "scope": "app",
+      "scope_label": "The app com.apple.TextEdit",
+      "subject_label": "TextEdit",
+      "words": {
+        "scope_label": {
+          "code": "app_by_identifier",
+          "values": {
+            "app": "com.apple.TextEdit"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_app",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_app_by_id",
+      "module": "cerebellum",
+      "scope": "app",
+      "scope_label": "The app com.apple.TextEdit",
+      "subject_label": "com.apple.TextEdit",
+      "words": {
+        "scope_label": {
+          "code": "app_by_identifier",
+          "values": {
+            "app": "com.apple.TextEdit"
+          }
+        },
+        "subject_label": "as_written"
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_chrome",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com without its subdomains, in your Chrome.",
+      "subject_label": "github.com: Browse · Your Chrome",
+      "words": {
+        "scope_label": {
+          "code": "site_without_subdomains_in_browser",
+          "values": {
+            "browser": "yours",
+            "site": "github.com"
+          }
+        },
+        "subject_label": {
+          "join": "dots",
+          "of": [
+            {
+              "code": "website_permission",
+              "values": {
+                "access": "browse",
+                "reach": "exact",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "your_chrome"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "expires_at_ms": 2800000,
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_chrome_forms_timed",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com without its subdomains, in your Chrome. It may submit sign-in forms. Ends early if Browser and Computer Use restarts.",
+      "subject_label": "github.com: Read · Your Chrome",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_without_subdomains_in_browser",
+              "values": {
+                "browser": "yours",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "may_submit_forms",
+              "values": {
+                "forms": {
+                  "choices": [
+                    "sign_in"
+                  ],
+                  "total": 1
+                }
+              }
+            },
+            {
+              "code": "ends_early_after_a_restart"
+            }
+          ]
+        },
+        "subject_label": {
+          "join": "dots",
+          "of": [
+            {
+              "code": "website_permission",
+              "values": {
+                "access": "read",
+                "reach": "exact",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "your_chrome"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "expires_at_ms": 2800000,
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_chrome_timed",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com without its subdomains, in your Chrome. Ends early if Browser and Computer Use restarts.",
+      "subject_label": "github.com: Read only · Your Chrome",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_without_subdomains_in_browser",
+              "values": {
+                "browser": "yours",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "ends_early_after_a_restart"
+            }
+          ]
+        },
+        "subject_label": {
+          "join": "dots",
+          "of": [
+            {
+              "code": "website_permission",
+              "values": {
+                "access": "read_only",
+                "reach": "exact",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "your_chrome"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_computer",
+      "granted_at_ms": 1000000,
+      "group": "danger",
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_computer",
+      "module": "cerebellum",
+      "scope": "whole_computer",
+      "scope_label": "The whole computer, including your mouse and keyboard",
+      "subject_label": "Whole computer",
+      "words": {
+        "scope_label": {
+          "code": "whole_computer_with_mouse"
+        },
+        "subject_label": {
+          "code": "whole_computer"
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_exact",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com without its subdomains, in the Fonso's own browser.",
+      "subject_label": "github.com: Browse",
+      "words": {
+        "scope_label": {
+          "code": "site_without_subdomains_in_browser",
+          "values": {
+            "browser": "own",
+            "site": "github.com"
+          }
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "browse",
+            "reach": "exact",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_exact_forms",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com without its subdomains, in the Fonso's own browser. It may submit sign-in forms, payment forms and forms the browser can't fully check.",
+      "subject_label": "github.com: Full site access",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_without_subdomains_in_browser",
+              "values": {
+                "browser": "own",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "may_submit_forms",
+              "values": {
+                "forms": {
+                  "choices": [
+                    "sign_in",
+                    "payment",
+                    "unchecked"
+                  ],
+                  "total": 3
+                }
+              }
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "full",
+            "reach": "exact",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_older_edit",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com without its subdomains, in the Fonso's own browser.",
+      "subject_label": "github.com: Read, fill in forms and make lasting changes",
+      "words": {
+        "scope_label": {
+          "code": "site_without_subdomains_in_browser",
+          "values": {
+            "browser": "own",
+            "site": "github.com"
+          }
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "read_and_change",
+            "reach": "exact",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "granted_at_ms": 1000000,
+      "group": "danger",
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_public",
+      "module": "cerebellum",
+      "scope": "all_sites",
+      "scope_label": "All public websites, in the Fonso's own browser.",
+      "subject_label": "All public websites: Browse",
+      "words": {
+        "scope_label": {
+          "code": "all_public_websites_in_browser",
+          "values": {
+            "browser": "own"
+          }
+        },
+        "subject_label": {
+          "code": "all_public_websites_permission",
+          "values": {
+            "access": "browse"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "expires_at_ms": 2800000,
+      "granted_at_ms": 1000000,
+      "group": "danger",
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_public_timed",
+      "module": "cerebellum",
+      "scope": "all_sites",
+      "scope_label": "All public websites, in the Fonso's own browser. Ends early if Browser and Computer Use restarts.",
+      "subject_label": "All public websites: Edit",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "all_public_websites_in_browser",
+              "values": {
+                "browser": "own"
+              }
+            },
+            {
+              "code": "ends_early_after_a_restart"
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "all_public_websites_permission",
+          "values": {
+            "access": "edit"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_subdomains",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
+      "subject_label": "github.com and its subdomains: Edit",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_with_subdomains_in_browser",
+              "values": {
+                "browser": "own",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "only_over_https"
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "edit",
+            "reach": "with_subdomains",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_subdomains_forms",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com and its subdomains, in the Fonso's own browser. It may submit payment forms. Only over HTTPS on the standard port (443).",
+      "subject_label": "github.com and its subdomains: Read and use ordinary links and buttons",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_with_subdomains_in_browser",
+              "values": {
+                "browser": "own",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "may_submit_forms",
+              "values": {
+                "forms": {
+                  "choices": [
+                    "payment"
+                  ],
+                  "total": 1
+                }
+              }
+            },
+            {
+              "code": "only_over_https"
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "read_and_click",
+            "reach": "with_subdomains",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "expires_at_ms": 2800000,
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_subdomains_forms_timed",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com and its subdomains, in the Fonso's own browser. It may submit forms the browser can't fully check. Only over HTTPS on the standard port (443). Ends early if Browser and Computer Use restarts.",
+      "subject_label": "github.com and its subdomains: Read, type and change form fields",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_with_subdomains_in_browser",
+              "values": {
+                "browser": "own",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "may_submit_forms",
+              "values": {
+                "forms": {
+                  "choices": [
+                    "unchecked"
+                  ],
+                  "total": 1
+                }
+              }
+            },
+            {
+              "code": "only_over_https"
+            },
+            {
+              "code": "ends_early_after_a_restart"
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "read_and_type",
+            "reach": "with_subdomains",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "card_ref": "el_site",
+      "expires_at_ms": 2800000,
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "grt_subdomains_timed",
+      "module": "cerebellum",
+      "scope": "site",
+      "scope_label": "github.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443). Ends early if Browser and Computer Use restarts.",
+      "subject_label": "github.com and its subdomains: Edit",
+      "words": {
+        "scope_label": {
+          "join": "sentences",
+          "of": [
+            {
+              "code": "site_with_subdomains_in_browser",
+              "values": {
+                "browser": "own",
+                "site": "github.com"
+              }
+            },
+            {
+              "code": "only_over_https"
+            },
+            {
+              "code": "ends_early_after_a_restart"
+            }
+          ]
+        },
+        "subject_label": {
+          "code": "website_permission",
+          "values": {
+            "access": "edit",
+            "reach": "with_subdomains",
+            "site": "github.com"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "expires_at_ms": 2800000,
+      "granted_at_ms": 1000000,
+      "group": "danger",
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "takeover_1",
+      "module": "cerebellum",
+      "scope": "app",
+      "scope_label": "Using your mouse in the app com.apple.TextEdit",
+      "subject_label": "Mouse control in TextEdit",
+      "words": {
+        "scope_label": {
+          "code": "mouse_by_identifier",
+          "values": {
+            "app": "com.apple.TextEdit"
+          }
+        },
+        "subject_label": {
+          "code": "mouse_control_in_app",
+          "values": {
+            "app": "TextEdit"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "expires_at_ms": 2800000,
+      "granted_at_ms": 1000000,
+      "group": "danger",
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "takeover_2",
+      "module": "cerebellum",
+      "scope": "app",
+      "scope_label": "Using your mouse in the app com.example.Editor",
+      "subject_label": "Mouse control in an app without a readable name",
+      "words": {
+        "scope_label": {
+          "code": "mouse_by_identifier",
+          "values": {
+            "app": "com.example.Editor"
+          }
+        },
+        "subject_label": {
+          "code": "mouse_control_in_app"
+        }
+      }
+    }
+  ]
+}

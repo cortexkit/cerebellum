@@ -83,6 +83,10 @@ async fn shared_mail_rows_say_which_record_they_are_and_what_they_mean_by_themse
             "module": "cerebellum", "subject_label": "Apple Mail (ada@work.example)",
             "scope": "email_send",
             "scope_label": "Send email from ada@work.example to anyone at acme.com",
+            "words": {
+                "subject_label":"as_written",
+                "scope_label":{"code":"send_email_from_to_domain","values":{"from":ADA,"domain":"acme.com"}},
+            },
             "granted_at_ms": permission.issued_at_ms,
             // No call says in which project Cedar works, so the third one stops it, too,
             // and it says the most exactly whom it means.
@@ -102,6 +106,10 @@ async fn shared_mail_rows_say_which_record_they_are_and_what_they_mean_by_themse
             "module": "cerebellum", "subject_label": "Block email",
             "scope": "email_send",
             "scope_label": "Block email to boss@acme.com with Apple Mail, from any account",
+            "words": {
+                "subject_label":{"code":"block_email"},
+                "scope_label":{"code":"block_email_anywhere_to","values":{"to":"boss@acme.com"}},
+            },
             "granted_at_ms": boss.issued_at_ms,
             "fleet": {
                 "deny_id": id(9), "record_digest": boss.digest(),

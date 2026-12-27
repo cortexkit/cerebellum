@@ -97,6 +97,8 @@ With **Ask by level**, the card asks for the level the action needs. If a later 
 
 If the computer's clock moves back and Approvals can't establish which answer came last, Browser and Computer Use leaves the existing permission unchanged. You can still withdraw it in Permissions.
 
+On the Permissions page, a website row names the site and access level, for example **github.com: Browse · Your Chrome**. Its line says where it counts: "github.com without its subdomains, in your Chrome." For access across public websites, the heading can say **All public websites: Browse**. If it ends early after a restart, the row says so.
+
 An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
 
 Some programs run many different apps, such as Python, Java or Node. For those there's no **Always allow**, because one yes would count for every app that runs in them: on Windows the permission lasts until the program closes, on macOS 30 minutes. On Linux a Fonso can't use them as apps.
@@ -105,7 +107,7 @@ A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is diffe
 
 ### Approve a mouse takeover
 
-Moving, clicking, dragging and scrolling with your real pointer need your approval. The card asks, for example, "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. It ends earlier if the app closes or Browser and Computer Use restarts, and you can withdraw it on the Permissions page.
+Moving, clicking, dragging and scrolling with your real pointer need your approval. The card asks, for example, "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. You'll see **Mouse control in Notes** on the Permissions page, where you can withdraw it. It ends earlier if the app closes or Browser and Computer Use restarts.
 
 If you set **Takeover approval** in Settings to ask for every action, you get the **Allow mouse and keyboard control** card instead. **Allow this takeover once** covers that one action only; the next one asks again.
 

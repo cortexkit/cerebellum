@@ -263,7 +263,14 @@ async fn the_permissions_page_lists_a_shared_row_and_removes_it() {
         "module": "cerebellum",
         "subject_label": "example.com and its subdomains: Browse",
         "scope": "site",
-        "scope_label": "example.com and its subdomains in the Fonso browser. Only over HTTPS on the standard port (443).",
+        "scope_label": "example.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
+        "words": {
+            "subject_label":{"code":"website_permission","values":{"access":"browse","reach":"with_subdomains","site":"example.com"}},
+            "scope_label":{"join":"sentences","of":[
+                {"code":"site_with_subdomains_in_browser","values":{"browser":"own","site":"example.com"}},
+                {"code":"only_over_https"},
+            ]},
+        },
         "granted_at_ms": NOW - 999,
         "fleet": {
             "grant_id": id(1),
@@ -632,7 +639,20 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
             .filter(|row| row.get("fleet").is_none() && row.get("effect").is_none());
         let refused = rows.iter().filter(|row| row["effect"] == "deny");
         let all: Vec<_> = shared.chain(allowed).chain(refused).collect();
-        all.iter().map(|row| row["problem"].clone()).collect()
+        all.iter()
+            .map(|row| {
+                let problem = &row["problem"];
+                if problem.is_null() {
+                    assert!(row["words"].get("problem").is_none());
+                } else {
+                    assert_eq!(
+                        row["words"]["problem"],
+                        json!({"code":"permission_catching_up"})
+                    );
+                }
+                problem.clone()
+            })
+            .collect()
     };
     let before = listed(&desk).await;
     assert_eq!(problems(&before), vec![Value::Null; 4]);

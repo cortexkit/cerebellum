@@ -79,6 +79,8 @@ async fn a_retry_after_refusal_and_restart_sends_the_same_request_once_more() {
     .then(PERMISSIONS_REPORT_REMOVED, Reply::Result(success));
     let reports = Reports::at(home.path());
     reports.store.append([report.clone()], NOW);
+    let stored: Value = serde_json::from_slice(&fs::read(home.join(FILE)).unwrap()).unwrap();
+    assert!(stored["reports"][0]["rows"][0].get("words").is_none());
     reports.send(&desk, NOW).await;
     reports.send(&desk, NOW).await;
     drop(reports);
@@ -88,6 +90,9 @@ async fn a_retry_after_refusal_and_restart_sends_the_same_request_once_more() {
         peer.calls(),
         vec![(PERMISSIONS_REPORT_REMOVED.into(), report.params()); 3]
     );
+    for (_, params) in peer.calls() {
+        assert!(params["rows"][0].get("words").is_none());
+    }
     assert!(reopened.store.pending(NOW).is_empty());
     assert!(Reports::at(home.path()).store.pending(NOW).is_empty());
 }

@@ -96,6 +96,21 @@ pub(crate) struct SharedDeny {
 }
 
 impl SharedDeny {
+    #[cfg(test)]
+    pub(crate) fn for_test(input: DenyInput, denied_at_ms: u64) -> Self {
+        let alone = DenyPayload::encode(input).unwrap();
+        let deny_id = alone.deny_id().to_owned();
+        Self {
+            id: row_id(&deny_id, 0),
+            deny_id,
+            record_digest: cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint(
+                alone.canonical_bytes(),
+            ),
+            denied_at_ms: Some(denied_at_ms),
+            alone,
+        }
+    }
+
     fn new(
         deny: &DenyInForce,
         index: usize,

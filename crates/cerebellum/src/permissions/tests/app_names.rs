@@ -115,7 +115,7 @@ async fn listed(planes: &Planes) -> BTreeMap<String, (String, String)> {
 }
 
 fn shown(subject: &str, identity: &str) -> (String, String) {
-    (subject.into(), format!("the app {identity}"))
+    (subject.into(), format!("The app {identity}"))
 }
 
 #[tokio::test]

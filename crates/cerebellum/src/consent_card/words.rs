@@ -1,4 +1,4 @@
-//! What a card says: the English, and the same as facts from which an app makes the
+//! What a card or permission row says: the English, and the facts from which an app makes the
 //! sentences in the person's language.
 //!
 //! The English is made from the facts and never beside them. A text of ours is a
@@ -29,7 +29,7 @@ pub(crate) const EVERY_MAILBOX: &str = "all mailboxes except Junk, Spam and Tras
 /// The largest `words` that Approvals takes, as JSON.
 const MAX_WORDS_BYTES: usize = 262_144;
 
-/// One text on a card. It serializes as its English.
+/// One text on a card or permission row. It serializes as its English.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Said {
     english: String,
@@ -95,7 +95,7 @@ impl Said {
 
     /// The facts as they are sent, or `None` if they can't be, because a row has more than
     /// 32 parts or a value is longer than one can be.
-    fn sent(&self) -> Option<Value> {
+    pub(crate) fn sent(&self) -> Option<Value> {
         self.words.check().ok()?;
         serde_json::to_value(&self.words).ok()
     }
@@ -311,11 +311,15 @@ impl Names {
 /// "a", "a and b" or "a, b and c".
 impl fmt::Display for Names {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0[..] {
-            [] => Ok(()),
-            [only] => f.write_str(only),
-            [head @ .., last] => write!(f, "{} and {last}", head.join(", ")),
-        }
+        and_list(&self.0, f)
+    }
+}
+
+fn and_list<T: std::borrow::Borrow<str>>(items: &[T], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match items {
+        [] => Ok(()),
+        [only] => f.write_str(only.borrow()),
+        [head @ .., last] => write!(f, "{} and {}", head.join(", "), last.borrow()),
     }
 }
 
@@ -507,6 +511,110 @@ choice! {
     }
 }
 
+choice! {
+    /// What a listed permission allows, including partial access from older versions.
+    PermissionAccess {
+        Browse = "browse",
+        Edit = "edit",
+        Full = "full",
+        ReadOnly = "read_only",
+        Read = "read",
+        ReadAndClick = "read_and_click",
+        ReadAndType = "read_and_type",
+        ReadAndChange = "read_and_change",
+    }
+}
+
+impl PermissionAccess {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Browse => SiteAccess::Browse.name(),
+            Self::Edit => SiteAccess::Edit.name(),
+            Self::Full => SiteAccess::Full.name(),
+            Self::ReadOnly => "Read only",
+            Self::Read => "Read",
+            Self::ReadAndClick => "Read and use ordinary links and buttons",
+            Self::ReadAndType => "Read, type and change form fields",
+            Self::ReadAndChange => "Read, fill in forms and make lasting changes",
+        }
+    }
+}
+
+choice! {
+    /// Whether a website permission also covers the site's subdomains.
+    SiteReach {
+        Exact = "exact",
+        WithSubdomains = "with_subdomains",
+    }
+}
+
+impl WhichBrowser {
+    fn in_permission(self) -> &'static str {
+        match self {
+            Self::Own => "the Fonso's own browser",
+            Self::Yours => "your Chrome",
+        }
+    }
+}
+
+/// The types of form a permission may submit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    SignIn,
+    Payment,
+    Unchecked,
+}
+
+impl Form {
+    fn word(self) -> &'static str {
+        match self {
+            Self::SignIn => "sign_in",
+            Self::Payment => "payment",
+            Self::Unchecked => "unchecked",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::SignIn => "sign-in forms",
+            Self::Payment => "payment forms",
+            Self::Unchecked => "forms the browser can't fully check",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Forms(Vec<Form>);
+
+impl Forms {
+    pub(crate) fn any(forms: Vec<Form>) -> Option<Self> {
+        (!forms.is_empty()).then_some(Self(forms))
+    }
+}
+
+impl fmt::Display for Forms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<_> = self.0.iter().map(|form| form.name()).collect();
+        and_list(&names, f)
+    }
+}
+
+impl PhraseValue for Forms {
+    fn spec(name: &'static str) -> ValueSpec {
+        ValueSpec::choices(
+            name,
+            [Form::SignIn, Form::Payment, Form::Unchecked].map(Form::word),
+        )
+    }
+
+    fn sent(&self) -> Option<SentValue> {
+        Some(SentValue::choices(
+            self.0.iter().map(|form| form.word()),
+            self.0.len() as u64,
+        ))
+    }
+}
+
 impl SiteAccess {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -610,7 +718,7 @@ macro_rules! phrases {
         $name:ident $({ $($value:ident: $kind:ty),+ })? = $code:literal, $place:ident,
             $about:literal: $english:expr,
     )+) => {
-        /// The texts of ours that can stand on a card.
+        /// The texts of ours that can stand on a card or permission row.
         #[allow(dead_code, reason = "each operating system uses only some of them")]
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub(crate) enum Phrase {
@@ -687,6 +795,12 @@ phrases! {
     AllChats = "all_chats", LABEL,
         "The only row on the card for Messages: a yes covers every chat.":
         "All chats",
+    AllPublicWebsitesInBrowser { browser: WhichBrowser } = "all_public_websites_in_browser", SENTENCE,
+        "On the Permissions page: all public websites count, in the Fonso's own browser or the person's Chrome.":
+        format!("All public websites, in {}.", browser.in_permission()),
+    AllPublicWebsitesPermission { access: PermissionAccess } = "all_public_websites_permission", LABEL,
+        "On the Permissions page: the heading of a row for all public websites, with its level of access.":
+        format!("All public websites: {}", access.name()),
     Allow = "allow", BUTTON,
         "The answer that allows what the card asks, on a card with one such answer.":
         "Allow",
@@ -756,6 +870,9 @@ phrases! {
     App = "app", LABEL,
         "In front of what identifies an app on this computer, such as com.example.Editor or a path.":
         "App",
+    AppByIdentifier { app: Name } = "app_by_identifier", LABEL,
+        "On the Permissions page: below an app's name, which app the permission covers by its identifier.":
+        format!("The app {app}"),
     ApplicationChanged = "application_changed", LABEL,
         "In front of the warning that an app is no longer signed as it was when the person approved it.":
         "Application changed",
@@ -805,6 +922,24 @@ phrases! {
     BeforeClearing = "before_clearing", LABEL,
         "In front of what still happens after a yes, before the record is cleared.":
         "Before clearing",
+    BlockEmail = "block_email", LABEL,
+        "On the Permissions page: the heading of a row that refuses sending email.":
+        "Block email",
+    BlockEmailAnywhere = "block_email_anywhere", LABEL,
+        "On the Permissions page: sending email with Apple Mail is refused for all accounts and recipients, with no recipient named in the refusal.":
+        "Block email with Apple Mail, from any account",
+    BlockEmailAnywhereTo { to: Name } = "block_email_anywhere_to", LABEL,
+        "On the Permissions page: sending email with Apple Mail to this address is refused from any account.":
+        format!("Block email to {to} with Apple Mail, from any account"),
+    BlockEmailAnywhereToAnyone = "block_email_anywhere_to_anyone", LABEL,
+        "On the Permissions page: sending email with Apple Mail is refused to anyone, from any account.":
+        "Block email to anyone with Apple Mail, from any account",
+    BlockEmailAnywhereToDomain { domain: Name } = "block_email_anywhere_to_domain", LABEL,
+        "On the Permissions page: sending email with Apple Mail to anyone at this domain is refused from any account.":
+        format!("Block email to anyone at {domain} with Apple Mail, from any account"),
+    BlockEmailFromThisAccount = "block_email_from_this_account", LABEL,
+        "On the Permissions page: below the heading of an email refusal for one account on this computer.":
+        "Block email from this account",
     Browser = "browser", LABEL,
         "In front of the browser that the card is about.":
         "Browser",
@@ -985,6 +1120,15 @@ phrases! {
     MaySignYouOutElsewhere = "may_sign_you_out_elsewhere", SENTENCE,
         "What saving a login can do to the person's other browsers.":
         "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers.",
+    MaySubmitForms { forms: Forms } = "may_submit_forms", SENTENCE,
+        "On the Permissions page: these are all the kinds of form the permission also allows submitting.":
+        format!("It may submit {forms}."),
+    MouseByIdentifier { app: Name } = "mouse_by_identifier", LABEL,
+        "On the Permissions page: below a mouse permission's heading, which app it covers by its identifier.":
+        format!("Using your mouse in the app {app}"),
+    MouseControlInApp { app: Option<Name> } = "mouse_control_in_app", LABEL,
+        "On the Permissions page: the heading of a mouse permission for one app. The name can be missing.":
+        format!("Mouse control in {}", app_name(app)),
     MouseInAppCovers { app: Option<Name>, time: Duration } = "mouse_in_app_covers", SENTENCE,
         "What the person allows on the card about the mouse in one app for the given time. The name can be missing.":
         format!(
@@ -1049,6 +1193,9 @@ phrases! {
     OtherProgramsCanChangeIt = "other_programs_can_change_it", SENTENCE,
         "Windows only: below an answer that counts until the app closes, as the reason why it can't count for longer.":
         "Other programs can change this app's files",
+    PermissionCatchingUp = "permission_catching_up", SENTENCE,
+        "On the Permissions page, below a permission that counts on several computers: it doesn't count yet, because this computer still catches up with the others.":
+        "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
     Privacy = "privacy", LABEL,
         "In front of the sentence that no Fonso reads the login that is copied.":
         "Privacy",
@@ -1082,6 +1229,21 @@ phrases! {
     Send = "send", BUTTON,
         "On the card with a whole email: the answer that sends it.":
         "Send",
+    SendEmail = "send_email", LABEL,
+        "On the Permissions page: the heading of a row that allows sending email from one account on this computer.":
+        "Send email",
+    SendEmailFromThisAccount = "send_email_from_this_account", LABEL,
+        "On the Permissions page: below the heading of an email permission for one account on this computer.":
+        "Send email from this account",
+    SendEmailFromTo { from: Name, to: Name } = "send_email_from_to", LABEL,
+        "On the Permissions page: sending email from this account to this address is allowed on several computers.":
+        format!("Send email from {from} to {to}"),
+    SendEmailFromToAnyone { from: Name } = "send_email_from_to_anyone", LABEL,
+        "On the Permissions page: sending email from this account to anyone is allowed on several computers.":
+        format!("Send email from {from} to anyone"),
+    SendEmailFromToDomain { from: Name, domain: Name } = "send_email_from_to_domain", LABEL,
+        "On the Permissions page: sending email from this account to anyone at this domain is allowed on several computers.":
+        format!("Send email from {from} to anyone at {domain}"),
     SendEmailInMail = "send_email_in_mail", LABEL,
         "A row to pick when an ability is switched on: it may send emails with Apple Mail.":
         "Send an email in Mail",
@@ -1103,6 +1265,12 @@ phrases! {
     SiteCanSaveByItself = "site_can_save_by_itself", SENTENCE,
         "The limit binds the Fonso and not the website: a site can save something as soon as somebody types.":
         "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.",
+    SiteWithSubdomainsInBrowser { site: Name, browser: WhichBrowser } = "site_with_subdomains_in_browser", SENTENCE,
+        "On the Permissions page: this site and its subdomains count, in the Fonso's own browser or the person's Chrome.":
+        format!("{site} and its subdomains, in {}.", browser.in_permission()),
+    SiteWithoutSubdomainsInBrowser { site: Name, browser: WhichBrowser } = "site_without_subdomains_in_browser", SENTENCE,
+        "On the Permissions page: this site counts without its subdomains, in the Fonso's own browser or the person's Chrome.":
+        format!("{site} without its subdomains, in {}.", browser.in_permission()),
     SitesAre { sites: Names } = "sites_are", SENTENCE,
         "Below an answer whose button has no room for them: the sites that only count exactly.":
         format!("Sites: {sites}"),
@@ -1160,15 +1328,30 @@ phrases! {
     Warning = "warning", LABEL,
         "In front of what the person should know before they allow a website.":
         "Warning",
+    WebsitePermission { site: Name, reach: SiteReach, access: PermissionAccess } = "website_permission", LABEL,
+        "On the Permissions page: the heading of a row for one site, with or without its subdomains, and the level of access.":
+        match reach {
+            SiteReach::Exact => format!("{site}: {}", access.name()),
+            SiteReach::WithSubdomains => format!("{site} and its subdomains: {}", access.name()),
+        },
     WhatAccessCovers { access: SiteAccess } = "what_access_covers", SENTENCE,
         "What a Fonso can do on a website with this kind of access.":
         access.covers(),
+    WholeComputer = "whole_computer", LABEL,
+        "On the Permissions page: the heading of a permission that covers the whole computer.":
+        "Whole computer",
+    WholeComputerWithMouse = "whole_computer_with_mouse", LABEL,
+        "On the Permissions page: a permission for the whole computer includes the person's mouse and keyboard.":
+        "The whole computer, including your mouse and keyboard",
     Why = "why", LABEL,
         "In front of the reason why the Fonso browser doesn't open.":
         "Why",
     WritingInAppleMail = "writing_in_apple_mail", LABEL,
         "Above what an ability may do in Apple Mail when it is switched on.":
         "Writing in Apple Mail",
+    YourChrome = "your_chrome", LABEL,
+        "On the Permissions page: after the heading of a website permission in the person's own Chrome.":
+        "Your Chrome",
     YourMouseAndKeyboard = "your_mouse_and_keyboard", VALUE,
         "What the card is about, shown where another card has the name of an app.":
         "your mouse and keyboard",
