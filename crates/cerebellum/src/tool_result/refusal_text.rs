@@ -120,6 +120,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("state_changed_by_person", PAGE_USED),
     ("interaction_epoch_changed", PAGE_USED),
     ("target_moved", TARGET_MOVED),
+    ("target_changed", "Nothing was pressed: the target no longer says what it did when you read the page. Read the page and choose again."),
     ("interaction_continuity_lost", "It couldn't be confirmed that the person left the page alone since your last read, so nothing more was sent. Take a new snapshot before you act."),
     ("observer_unavailable", "It couldn't be confirmed that the person left the page or the app alone since your last read, so nothing more was sent. Read it again before you act. If this keeps happening, tell the person."),
     ("snapshot_scope_mismatch", "The snapshot this call refers to isn't available for this tab: it's too old, or it belongs to another tab or session. Take a new snapshot of this tab and use its snapshot_id and refs."),

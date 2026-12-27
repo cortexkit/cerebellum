@@ -58,6 +58,7 @@ impl Dropdowns {
                 ),
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Ok(Box::new(Self::classification(backend, epoch, origin))),
             });
         };

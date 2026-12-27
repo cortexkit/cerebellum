@@ -1596,6 +1596,7 @@ async fn a_wire_built_plane_names_the_undisclosed_target_hazard() {
                     ),
                     raw_role: Some("button".to_string()),
                     raw_name: Some("Sign in".to_string()),
+                    shown: None,
                     classification: Ok(Box::new(classification)),
                 },
                 crate::snapshot_store::RefRecord {
@@ -1611,6 +1612,7 @@ async fn a_wire_built_plane_names_the_undisclosed_target_hazard() {
                     ),
                     raw_role: Some("button".to_string()),
                     raw_name: Some("Continue".to_string()),
+                    shown: None,
                     classification: Err(
                         crate::classification::ClassificationUnavailable::NotCaptured,
                     ),

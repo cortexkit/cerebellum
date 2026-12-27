@@ -73,6 +73,7 @@ struct SignInPage {
     action: &'static str,
     changes_to: &'static str,
     receipt: &'static str,
+    entries: Option<(&'static str, &'static str)>,
     sent: Vec<String>,
     replies: VecDeque<Vec<u8>>,
 }
@@ -88,6 +89,17 @@ fn dom(action: &str) -> Value {
     ]})
 }
 
+fn entry_dom(entry: &str) -> Value {
+    json!({"nodes":[
+        {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+        {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":"ul","attributes":[]},
+        {"nodeId":3,"backendNodeId":3,"parentId":2,"nodeType":1,"localName":"li","attributes":[]},
+        {"nodeId":4,"backendNodeId":4,"parentId":3,"nodeType":1,"localName":"button","attributes":["aria-label","Delete"]},
+        {"nodeId":5,"backendNodeId":5,"parentId":3,"nodeType":3,"localName":"#text","nodeValue":entry},
+        {"nodeId":6,"backendNodeId":6,"parentId":2,"nodeType":1,"localName":"li","attributes":["aria-label","Cherry 3 Delete"]}
+    ]})
+}
+
 impl CdpPipeIo for SignInPage {
     fn write_frame(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
@@ -100,6 +112,9 @@ impl CdpPipeIo for SignInPage {
         let result = match method {
             "Network.enable" => {
                 self.action = self.changes_to;
+                if let Some((_, now)) = self.entries {
+                    self.entries = Some((now, now));
+                }
                 json!({})
             }
             "Page.getLayoutMetrics" => json!({"cssVisualViewport":{
@@ -108,7 +123,9 @@ impl CdpPipeIo for SignInPage {
             }}),
             "DOM.getNodeForLocation" => json!({"backendNodeId":4,"frameId":"frame-own"}),
             "DOM.getContentQuads" => json!({"quads":[[10,10,30,10,30,30,10,30]]}),
-            "DOM.getFlattenedDocument" => dom(self.action),
+            "DOM.getFlattenedDocument" => self
+                .entries
+                .map_or_else(|| dom(self.action), |(entry, _)| entry_dom(entry)),
             "Page.createIsolatedWorld" => json!({"executionContextId":7}),
             "DOM.resolveNode" => json!({"object":{"objectId":"option"}}),
             "Runtime.callFunctionOn" if command["params"]["arguments"][0]["value"] == "arm" => {
@@ -146,6 +163,7 @@ fn shows(changes_to: &'static str) -> CdpNavigationDriver<SignInPage> {
         action: "/in",
         changes_to,
         receipt: "reached",
+        entries: None,
         sent: Vec::new(),
         replies: VecDeque::new(),
     };
@@ -170,6 +188,46 @@ fn shows(changes_to: &'static str) -> CdpNavigationDriver<SignInPage> {
 }
 
 type Pressed = (Result<BrowserClickOutcome, ClickDriveError>, Vec<String>);
+
+#[test]
+fn reused_own_browser_entry_is_refused_before_any_input_goes_on_the_cdp_wire() {
+    let node = BackendNodeIdentity::new("target-own", "frame-own", 4).unwrap();
+    let capture = entry_dom("Acme 12");
+    let capture = capture.as_object().unwrap();
+    let classified = classify_flattened_document(capture, &node, 1, ORIGIN).unwrap();
+    let words = shown::one_from_capture(capture, 4).unwrap();
+    let mut driver = shows("/in");
+    driver.pipe.entries = Some(("Acme 12", "Beta 24"));
+    let result = driver.click_classified(
+        "route-own",
+        &node,
+        1,
+        ORIGIN,
+        (Some(&classified), Some(&words)),
+        5_000,
+        &mut |_| panic!("a reused entry did not receive any input"),
+    );
+    let Err(ClickDriveError::TargetChanged {
+        focused: false,
+        remedy,
+    }) = result
+    else {
+        panic!("expected a refusal for the changed entry: {result:?}");
+    };
+    assert!(
+        remedy.contains("Acme 12") && remedy.contains("Beta 24"),
+        "{remedy}"
+    );
+    assert!(
+        !driver
+            .pipe
+            .sent
+            .iter()
+            .any(|method| method.starts_with("Input.")),
+        "{:?}",
+        driver.pipe.sent
+    );
+}
 
 fn click_point(changes_to: &'static str) -> Pressed {
     let mut driver = shows(changes_to);
@@ -200,7 +258,7 @@ fn click_saved_login_button(changes_to: &'static str) -> Pressed {
         &button,
         1,
         ORIGIN,
-        Some(&seen),
+        (Some(&seen), None),
         5_000,
         &mut |_| {},
     );
@@ -271,7 +329,7 @@ fn press_guard_does_not_repeat_the_sign_in_press_approved_for_a_saved_login() {
             &node,
             1,
             ORIGIN,
-            Some(&classified),
+            (Some(&classified), None),
             5_000,
             &mut |_| {},
         )
@@ -304,7 +362,7 @@ fn a_choice_in_a_menu_looks_at_it_last_and_then_chooses() {
         &option,
         1,
         ORIGIN,
-        Some(&seen),
+        (Some(&seen), None),
         5_000,
         &mut |_| {},
     );

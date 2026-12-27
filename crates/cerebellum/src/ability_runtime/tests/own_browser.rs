@@ -148,7 +148,7 @@ impl OwnedBrowserProcess for Driver {
         _: &crate::snapshot_store::BackendNodeIdentity,
         _: u64,
         _: &str,
-        _: Option<&crate::classification::NonTypeClassificationRecord>,
+        _: crate::browser_session::ClickExpectation<'_>,
         _: u64,
         input: &mut dyn FnMut(crate::browser_session::BrowserInputEvent),
     ) -> Result<crate::browser_session::BrowserClickOutcome, crate::browser_session::ClickDriveError>

@@ -248,21 +248,29 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     return Err(ClickDriveError::ClassificationChanged);
                 }
             }
-            let live = self
-                .classify_click_before(
-                    context,
-                    &target.node,
+            let nodes = self
+                .flattened_dom_nodes_before(&attachment, deadline, &mut clock)
+                .map_err(ClickDriveError::Navigation)?
+                .map_err(|_| ClickDriveError::ClassificationChanged)?;
+            let node = BackendNodeIdentity {
+                backend_node_id: element_of_pseudo(&nodes, target.node.backend_node_id),
+                ..target.node.clone()
+            };
+            let live = document_origin(&target.origin).and_then(|origin| {
+                build_non_type_classification(
+                    &nodes,
+                    &node,
                     target.expected.document_epoch,
-                    &target.origin,
-                    deadline,
-                    &mut clock,
+                    &origin,
                 )
-                .map_err(ClickDriveError::Navigation)?;
+            });
             if !live
                 .is_ok_and(|record| target.key.matches_classification(&target.expected, &record))
             {
                 return Err(ClickDriveError::ClassificationChanged);
             }
+            shown::check(&nodes, target.node.backend_node_id, target.shown.as_ref())
+                .map_err(|change| ClickDriveError::words_changed(change, focused))?;
             if !focused {
                 let mut command = |method, params: Value| {
                     self.command(

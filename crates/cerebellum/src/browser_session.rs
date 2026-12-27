@@ -566,14 +566,8 @@ pub struct ViewportRefusal {
     pub viewport: InputRect,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum ClickDriveError {
-    NoPosition,
-    Intercepted(serde_json::Value),
-    ClassificationChanged,
-    OutsideViewportAfterScroll(ViewportRefusal),
-    Navigation(NavigationDriveError),
-}
+mod click_error;
+pub use click_error::{ClickDriveError, ClickExpectation};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClickPointDriveError {
@@ -942,7 +936,7 @@ pub trait OwnedBrowserProcess: Send {
         _identity: &BackendNodeIdentity,
         _document_epoch: u64,
         _current_origin: &str,
-        _expected: Option<&crate::classification::NonTypeClassificationRecord>,
+        _expected: ClickExpectation<'_>,
         _deadline_ms: u64,
         _input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -2252,7 +2246,7 @@ impl OperationGuard {
         identity: &BackendNodeIdentity,
         document_epoch: u64,
         current_origin: &str,
-        expected: Option<&crate::classification::NonTypeClassificationRecord>,
+        expected: ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {

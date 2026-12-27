@@ -80,6 +80,7 @@ pub(crate) async fn read_control_at(
             backend_identity: Some(node),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Ok(Box::new(classification)),
         })
         .collect();

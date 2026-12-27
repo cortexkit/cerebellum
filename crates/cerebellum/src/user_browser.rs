@@ -409,6 +409,7 @@ impl FrameReadFailure {
 
 #[derive(Clone)]
 struct ShownRef {
+    shown: Option<crate::browser::navigation::shown::Shown>,
     identity: BackendNodeIdentity,
     frame: FrameDocument,
     classification: Option<NonTypeClassificationRecord>,
@@ -3871,6 +3872,7 @@ async fn capture_attempt(
                     identity,
                     frame: frame.clone(),
                     classification: reference.classification.ok().map(|record| *record),
+                    shown: reference.shown,
                 },
             );
         }
@@ -4410,10 +4412,14 @@ async fn verify_input(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     identity: &BackendNodeIdentity,
-    expected: (&mut NonTypeClassificationRecord, &input::Destinations),
+    expected: (
+        &mut NonTypeClassificationRecord,
+        &input::Destinations,
+        Option<&crate::browser::navigation::shown::Shown>,
+    ),
     check: InputCheck,
-) -> Result<(), Value> {
-    let (expected, destinations) = expected;
+) -> Result<Option<Box<str>>, Value> {
+    let (expected, destinations, shown) = expected;
     let dispatched = !matches!(check, InputCheck::PreDispatch);
     let observed = input_document(context, tab, snapshot, dispatched).await?;
     if let Some(reason) = observed.unreadable_frames.get(&frame.frame_id) {
@@ -4475,6 +4481,11 @@ async fn verify_input(
         reply["input_dispatched"] = json!(dispatched);
         return Err(reply);
     }
+    let option_label = if matches!(check, InputCheck::PreInsertion) {
+        None
+    } else {
+        input::compare_words(dom, identity, shown, matches!(check, InputCheck::PostFocus))?
+    };
     // Enter must still open the address that was read when the call began. For
     // a click, `verify_click_position` checks that.
     if context.key.is_some()
@@ -4510,7 +4521,7 @@ async fn verify_input(
     if record != *expected {
         *expected = record;
     }
-    Ok(())
+    Ok(option_label)
 }
 
 fn quad_center(result: &Value, viewport: &Value) -> Result<(f64, f64), Value> {
@@ -4726,10 +4737,14 @@ async fn verify_click_position(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     requested: &BackendNodeIdentity,
-    expected: (&NonTypeClassificationRecord, Option<&str>),
+    expected: (
+        &NonTypeClassificationRecord,
+        Option<&str>,
+        Option<&crate::browser::navigation::shown::Shown>,
+    ),
     position: (f64, f64),
 ) -> Result<Value, Value> {
-    let (expected, destination) = expected;
+    let (expected, destination, words) = expected;
     let (x, y) = position;
     // User-agent shadow roots are excluded for the reason given at the own
     // browser's `document_hit_params`: an input button's centre would resolve
@@ -4794,6 +4809,7 @@ async fn verify_click_position(
         snapshot.interaction,
         CLICK_HIT_CLASSIFICATION_STEP,
     )?;
+    input::compare_words(capture, requested, words, false)?;
     if record.activation_target_identity == expected.activation_target_identity {
         // A label or child can resolve to the admitted activation target. The
         // node itself needn't match, but every field describing its effect must.

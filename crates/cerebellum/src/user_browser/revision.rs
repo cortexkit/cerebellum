@@ -37,6 +37,7 @@ const _: () = {
         NATIVE_SELECT_MIN_REVISION,
         BOUND_NATIVE_SELECT_MIN_REVISION,
         PRESS_GUARD_MIN_REVISION,
+        LABELLED_NATIVE_SELECT_MIN_REVISION,
     ];
     let mut index = 0;
     while index < minimums.len() {
@@ -70,6 +71,8 @@ pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
 pub(super) const BOUND_NATIVE_SELECT_MIN_REVISION: u64 = 43;
 /// Older extensions still use the verified hit test without an event guard.
 pub(crate) const PRESS_GUARD_MIN_REVISION: u64 = 45;
+/// Older contracts bind the option but cannot check its words in the same step.
+pub(super) const LABELLED_NATIVE_SELECT_MIN_REVISION: u64 = 45;
 
 pub(crate) fn needs_press_guard(command: &Value) -> bool {
     command["commands"].as_array().is_some_and(|commands| {

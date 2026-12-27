@@ -3,7 +3,7 @@ import { ServiceContract } from "./contract.mjs";
 import { MARK_ACK_MS, observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, DETACH_MS, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
-import { CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "./runtime-functions.mjs";
+import { CHOOSE_OPTION, LABELLED_CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
@@ -575,9 +575,10 @@ export class Agent {
 
   async prepare(route, command, epoch) {
     const boundNativeSelect = this.contract.has(43);
-    const plan = validatePlan(command, boundNativeSelect, this.contract.has(45));
+    const revision45 = this.contract.has(45);
+    const plan = validatePlan(command, boundNativeSelect, revision45);
     for (const item of plan.commands ?? []) await verifyRuntime(item);
-    const state = { plan, boundNativeSelect, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
+    const state = { plan, boundNativeSelect, revision45, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
     this.active.add(state);
     try {
       this.alive(state);
@@ -1363,13 +1364,13 @@ export class Agent {
     let readObservation = null;
     let preSampleAttempted = false;
     let readFailure;
-    const hasInput = state.plan.commands.some(command => classifyCommand(command, state.boundNativeSelect) === "input");
+    const hasInput = state.plan.commands.some(command => classifyCommand(command, state.boundNativeSelect, state.revision45) === "input");
     // A focus result can authorize later input, but taking the sample is not input.
     const needsInputBaseline = hasInput || state.plan.commands.some(command => [HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD].includes(command.method));
     const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
     const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
-    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect) === "read");
+    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect, state.revision45) === "read");
     const baseline = this.baselines.get(state.tabId);
     probeReadDiagnostic("plan_baseline", { tabId: state.tabId, hasInput, hasRead, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, commandCount: state.plan.commands.length });
     if (needsInputBaseline && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
@@ -1405,7 +1406,8 @@ export class Agent {
         previousCapture = undefined;
         continue;
       }
-      const kind = classifyCommand(command, state.boundNativeSelect);
+      const kind = classifyCommand(command, state.boundNativeSelect, state.revision45);
+      const labelledOption = state.revision45 && command.method === NATIVE_SELECT_METHOD;
       const checkInput = kind === "input" || focusCheck || clearState;
       const rootRead = kind === "read" && !needsInputBaseline;
       const scope = command.frame_id ? await state.frames.resolve(command, rootRead) : null;
@@ -1438,6 +1440,10 @@ export class Agent {
             if (typeof select?.objectId !== "string" || !select.objectId) throw new Error("Native select unavailable");
             params.arguments = [{ objectId: select.objectId }];
             params.functionDeclaration = CHOOSE_OPTION;
+            if (labelledOption) {
+              params.functionDeclaration = LABELLED_CHOOSE_OPTION;
+              params.arguments.push({ value: command.params.optionLabel });
+            }
           }
           await state.frames.resolve(command);
           command = { ...command, method: "Runtime.callFunctionOn", params };
@@ -1658,7 +1664,11 @@ export class Agent {
           if (click) state.clickObservation = click;
           if (kind === "input") state.navigationGuard?.popups.noteInput();
           try {
-            const params = stampedInput ? { ...command.params, timestamp: inputMark.timestamp } : command.params;
+            // Option text can have a space in its own node between two spans.
+            // The default DOM read omits that node, which would join the words.
+            const params = stampedInput ? { ...command.params, timestamp: inputMark.timestamp }
+              : state.revision45 && command.method === "DOM.enable" ? { ...command.params, includeWhitespace: "all" }
+              : command.params;
             result = await bounded(this.chrome.debugger.sendCommand(target, command.method, params), "reply");
           } finally {
             inputMark?.close();
@@ -1671,6 +1681,9 @@ export class Agent {
           }
         }
         if (discharged) state.held?.delete(discharged);
+        if (labelledOption && !result.exceptionDetails && result.result?.value?.optionLabelChanged === true) {
+          state.input = priorInput;
+        }
         if (pressed?.pressGuard) {
           let receipt = "unseen";
           try {

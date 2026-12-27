@@ -138,6 +138,7 @@ struct Shared {
     page: Mutex<String>,
     seen: Mutex<Vec<String>>,
     told: Mutex<bool>,
+    told_option: Mutex<bool>,
     changed: Condvar,
     stopped: AtomicBool,
 }
@@ -168,6 +169,11 @@ impl Site {
         *self.shared.page.lock().unwrap() = page;
         *self.shared.told.lock().unwrap() = false;
         self.shared.seen.lock().unwrap().clear();
+    }
+
+    fn tell(&self) {
+        *self.shared.told.lock().unwrap() = true;
+        self.shared.changed.notify_all();
     }
 
     fn seen(&self, what: &str) -> bool {
@@ -227,8 +233,13 @@ impl Shared {
             "embedded" => EMBEDDED.into(),
             _ => String::new(),
         };
-        if path == "when-told" {
-            let mut told = self.told.lock().unwrap();
+        if matches!(path.as_str(), "when-told" | "when-option") {
+            let gate = if path == "when-option" {
+                &self.told_option
+            } else {
+                &self.told
+            };
+            let mut told = gate.lock().unwrap();
             while !*told && !self.stopped.load(Ordering::Acquire) {
                 told = self
                     .changed
@@ -263,7 +274,10 @@ impl Pipe {
             || (command["method"] == "Input.dispatchKeyEvent"
                 && command["params"]["type"] == "keyDown")
             || (command["method"] == "Input.dispatchMouseEvent"
-                && command["params"]["type"] == "mousePressed");
+                && command["params"]["type"] == "mousePressed")
+            || (command["method"] == "Runtime.callFunctionOn"
+                && command["params"]["functionDeclaration"]
+                    == crate::user_browser::functions::LABELLED_CHOOSE_OPTION);
         if input {
             if let Some(step) = self.before_input.lock().unwrap().take() {
                 step();
@@ -389,6 +403,7 @@ impl Chrome {
     ) -> BrowserTypeResult {
         let field = read.field(label);
         let target = TypeDispatch {
+            shown: field.shown.clone(),
             identity: field.backend_identity.clone().unwrap(),
             classification: *field.classification.clone().unwrap(),
             frame: field.frame_document.clone(),
@@ -413,6 +428,7 @@ impl Chrome {
                 .unwrap());
         }
         let target = KeyTarget {
+            shown: field.shown.clone(),
             key,
             node: field.backend_identity.clone().unwrap(),
             origin: field
@@ -492,6 +508,111 @@ impl PageRead {
             .iter()
             .find(|field| field.captured.name == label)
             .unwrap_or_else(|| panic!("no field {label:?} in {:?}", self.refs))
+    }
+}
+
+#[test]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package"]
+fn linux_browser_real_click_binds_the_words_that_were_read() {
+    let sites = Sites {
+        main: Site::open(),
+        embedded: Site::open(),
+        embedded_host: "localhost",
+    };
+    let mut chrome = Chrome::start();
+    let page = concat!(
+        include_str!("../../../../tests/fixtures/browser_shown_words.html"),
+        r#"<iframe title="Fixture frame" src="EMBEDDED"></iframe>"#
+    );
+    let read = chrome.open(&sites, page);
+    let click = |chrome: &mut Chrome, read: &PageRead, name: &str| {
+        let control = read.field(name);
+        assert!(control.shown.is_some(), "snapshot has no words for {name}");
+        if let Some(frame) = &control.frame_document {
+            assert!(chrome
+                .driver
+                .prepare_frame(CONTEXT, frame, DEADLINE_MS)
+                .unwrap());
+        }
+        chrome.driver.click_classified(
+            CONTEXT,
+            control.backend_identity.as_ref().unwrap(),
+            1,
+            &read.origin,
+            (
+                control.classification.as_deref().ok(),
+                control.shown.as_ref(),
+            ),
+            DEADLINE_MS,
+            &mut |_| {},
+        )
+    };
+
+    sites.main.tell();
+    assert!(sites.main.waits_for("shown-ready", SETTLE));
+    for (name, old, now) in [
+        ("Delete indexed", "Alder 201", "Kestrel 965"),
+        ("Delete virtual", "Client0", "Client600"),
+        ("Follow", "Follow", "Following"),
+    ] {
+        let result = click(&mut chrome, &read, name);
+        let Err(ClickDriveError::TargetChanged {
+            focused: false,
+            remedy,
+        }) = result
+        else {
+            panic!("{name} acted on words it had not read: {result:?}");
+        };
+        assert!(remedy.contains(old) && remedy.contains(now), "{remedy}");
+    }
+    for (name, event) in [
+        ("Check invoice", "counter-pressed"),
+        ("Save for later", "saved"),
+        ("Cart (1)", "cart-pressed"),
+    ] {
+        let result = click(&mut chrome, &read, name);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert!(sites.main.waits_for(&format!("shown-{event}"), SETTLE));
+    }
+    let fresh = chrome.read(&read.origin);
+    assert!(click(&mut chrome, &fresh, "Following").is_ok());
+    assert!(sites.main.waits_for("shown-follow-pressed", SETTLE));
+
+    let site = sites.main.shared.clone();
+    *chrome.before_input.lock().unwrap() = Some(Box::new(move || {
+        *site.told_option.lock().unwrap() = true;
+        site.changed.notify_all();
+        let deadline = Instant::now() + SETTLE;
+        while !site
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request == "shown-option-label-changed")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "option label did not change before the choice"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let selection = click(&mut chrome, &fresh, "Size 42");
+    assert!(
+        matches!(selection, Err(ClickDriveError::TargetChanged { focused: false, ref remedy })
+        if remedy.contains("Size 43")),
+        "{selection:?}"
+    );
+    for event in [
+        "indexed-deleted",
+        "virtual-deleted",
+        "option-input",
+        "option-change",
+    ] {
+        assert!(
+            !sites.main.seen(&format!("shown-{event}")),
+            "unexpected {event}"
+        );
     }
 }
 
@@ -608,7 +729,7 @@ fn linux_browser_real_press_guard_stops_a_row_inserted_after_the_last_look() {
     let read = chrome.open(&sites, MOVING_ROW);
     let open = read.field("Open");
     let target = open.backend_identity.as_ref().unwrap();
-    let expected = Some(open.classification.as_deref().unwrap());
+    let expected = (open.classification.as_deref().ok(), open.shown.as_ref());
     chrome.move_focus_before_input(&sites);
     let first = chrome.driver.click_classified(
         CONTEXT,
@@ -668,7 +789,10 @@ fn linux_browser_real_press_guard_lets_ordinary_controls_be_pressed() {
             control.backend_identity.as_ref().unwrap(),
             1,
             &read.origin,
-            Some(control.classification.as_deref().unwrap()),
+            (
+                control.classification.as_deref().ok(),
+                control.shown.as_ref(),
+            ),
             DEADLINE_MS,
             &mut |_| {},
         );

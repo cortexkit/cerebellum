@@ -1412,6 +1412,7 @@ mod tests {
             frame_document: Some(frame.clone()),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         }
     }

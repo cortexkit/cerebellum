@@ -181,6 +181,7 @@ async fn composed_routes_include_browser_type_and_click_uses_one_lane() {
                 backend_identity: None,
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Ok(Box::new(plain_click_classification(0))),
             }],
             4096,
@@ -505,12 +506,12 @@ impl OwnedBrowserProcess for SnapshotProcess {
         identity: &BackendNodeIdentity,
         _: u64,
         _: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
         assert!(
-            expected.is_some(),
+            expected.0.is_some(),
             "this fixture represents a classified plain button"
         );
         self.click(context_key, identity, deadline_ms, input_dispatched)
@@ -747,12 +748,12 @@ impl OwnedBrowserProcess for ClickProcess {
         identity: &BackendNodeIdentity,
         _: u64,
         _: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
         assert!(
-            expected.is_some(),
+            expected.0.is_some(),
             "this fixture represents a classified plain button"
         );
         self.click(context_key, identity, deadline_ms, input_dispatched)
@@ -1361,6 +1362,7 @@ fn snapshot_observation(records: Vec<AxRecord>) -> BrowserSnapshotObservation {
                 ),
                 raw_role: Some(record.role.clone()),
                 raw_name: Some(record.name.clone()),
+                shown: None,
                 classification: Ok(Box::new(plain_click_classification(0))),
             })
         })
@@ -2447,7 +2449,7 @@ async fn read_page_returns_a_bounded_clickable_snapshot_in_the_navigation_reply(
     assert_eq!(
         text,
         format!(
-            "Structured fixture · requested.example.com/page · snapshot {}\n{reference} button Save profile\n",
+            "\"Structured fixture\" · requested.example.com/page · snapshot {}\n{reference} button Save profile\n",
             page["snapshot_id"].as_str().unwrap()
         ),
         "{result}"
@@ -2845,6 +2847,7 @@ async fn retain_click_snapshot(plane: &BrowserPlane, route: &RouteIdentity) -> S
                 ),
                 raw_role: Some("button".into()),
                 raw_name: Some("Save".into()),
+                shown: None,
                 classification: Ok(Box::new(plain_click_classification(0))),
             }],
             4096,

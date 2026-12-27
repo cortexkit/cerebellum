@@ -485,7 +485,7 @@ mod probe {
             identity: &BackendNodeIdentity,
             epoch: u64,
             origin: &str,
-            expected: Option<&NonTypeClassificationRecord>,
+            expected: cerebellum::browser_session::ClickExpectation<'_>,
             deadline: u64,
             dispatched: &mut dyn FnMut(BrowserInputEvent),
         ) -> Result<BrowserClickOutcome, ClickDriveError> {

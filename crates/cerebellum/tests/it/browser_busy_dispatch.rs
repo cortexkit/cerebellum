@@ -371,7 +371,7 @@ impl OwnedBrowserProcess for FixtureProcess {
         identity: &BackendNodeIdentity,
         epoch: u64,
         origin: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline: u64,
         input: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {

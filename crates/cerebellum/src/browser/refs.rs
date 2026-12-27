@@ -273,6 +273,7 @@ mod tests {
             }),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         }
     }

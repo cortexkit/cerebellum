@@ -118,6 +118,7 @@ fn press(
         context_key: "route-own".into(),
     });
     let target = KeyTarget {
+        shown: None,
         key: Key::Enter,
         expected: classify_flattened_document(dom().as_object().unwrap(), &node, 1, ORIGIN)
             .unwrap(),

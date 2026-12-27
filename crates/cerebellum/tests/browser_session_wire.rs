@@ -350,6 +350,7 @@ fn snapshot_observation(
             backend_identity: Some(BackendNodeIdentity::new("target", "frame-main", 42).unwrap()),
             raw_role: Some("button".into()),
             raw_name: Some("Sign in".into()),
+            shown: None,
             classification: Ok(Box::new(classification)),
         }],
         ax_truncated: false,
@@ -1003,7 +1004,7 @@ impl OwnedBrowserProcess for RecordingProcess {
         identity: &BackendNodeIdentity,
         epoch: u64,
         origin: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         _: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -1011,7 +1012,7 @@ impl OwnedBrowserProcess for RecordingProcess {
             dropdowns
                 .lock()
                 .unwrap()
-                .click(identity, epoch, origin, expected)?;
+                .click(identity, epoch, origin, expected.0)?;
         }
         let position = BrowserClickPosition {
             x_css: 12.0,
@@ -4535,6 +4536,7 @@ impl OwnedBrowserProcess for CdpClickProcess {
                 backend_identity: Some(identity),
                 raw_role: Some("link".into()),
                 raw_name: Some("Learn more".into()),
+                shown: None,
                 classification: Ok(Box::new(classification)),
             }],
             ax_truncated: false,
@@ -4549,7 +4551,7 @@ impl OwnedBrowserProcess for CdpClickProcess {
         identity: &BackendNodeIdentity,
         document_epoch: u64,
         current_origin: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {

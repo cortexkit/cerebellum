@@ -476,6 +476,7 @@ async fn retain_target(blocks: &Blocks, site: &SiteFixture, origin: &str) -> Val
         backend_identity: Some(BackendNodeIdentity::new("target", "child", 42).unwrap()),
         raw_role: None,
         raw_name: None,
+        shown: None,
         classification: Ok(Box::new(
             classify_non_type(&NonTypeClassificationInput::new(
                 1,

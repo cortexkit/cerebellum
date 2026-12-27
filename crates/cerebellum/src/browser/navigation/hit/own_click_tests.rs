@@ -60,7 +60,7 @@ fn classified_ref_click_accepts_single_control_outline_unless_a_clear_button_app
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, PAGE_URL, Some(&record))),
+            Some((7, PAGE_URL, Some(&record), None)),
             &mut FakeClock::new(),
         );
         if clear_button {
@@ -150,7 +150,7 @@ fn a_components_text_over_its_own_button_does_not_cover_the_button() {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, PAGE_URL, Some(&record))),
+            Some((7, PAGE_URL, Some(&record), None)),
             &mut FakeClock::new(),
         );
         assert_eq!(result.is_ok(), pressed, "{result:?}");

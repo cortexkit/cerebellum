@@ -395,7 +395,10 @@ print('cross-origin and opaque-frame pixels:', counts)
                     reference.backend_identity.as_ref().unwrap(),
                     1,
                     &frame.origin,
-                    reference.classification.as_deref().ok(),
+                    (
+                        reference.classification.as_deref().ok(),
+                        reference.shown.as_ref(),
+                    ),
                     DEADLINE,
                     &mut |_| {},
                 )
