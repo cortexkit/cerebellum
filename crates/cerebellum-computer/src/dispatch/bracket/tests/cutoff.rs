@@ -54,6 +54,38 @@ fn a_committed_press_counts_as_held_until_its_release() {
 }
 
 #[test]
+fn windows_confirmation_moves_only_restore_timing_and_closes_posting() {
+    let clock = crate::fronting_clock::FakeClock::frozen();
+    clock.run(|| {
+        let gate = CutoffGate::new();
+        let reserve = clock.now() + Duration::from_millis(450);
+        let deadline = clock.now() + Duration::from_millis(500);
+        let extra = Duration::from_millis(1_500);
+        gate.set_bound(reserve, deadline);
+        assert!(
+            !gate.begin_windows_confirmation(extra),
+            "nothing was posted"
+        );
+        assert_eq!(gate.deadline(), Some(deadline));
+        assert!(gate.begin_post(true));
+        assert!(gate.begin_windows_confirmation(extra));
+        assert!(!gate.input_held());
+        assert!(
+            !gate.begin_post(true),
+            "the original posting cutoff is still ahead"
+        );
+        assert!(!gate.begin_post(false));
+        assert!(
+            !gate.begin_windows_confirmation(extra),
+            "no second extension"
+        );
+        assert_eq!(gate.reserve_start(), Some(reserve));
+        assert_eq!(gate.restore_reserve_start(), Some(reserve + extra));
+        assert_eq!(gate.deadline(), Some(deadline + extra));
+    });
+}
+
+#[test]
 fn the_reserve_never_starts_after_the_deadline() {
     let gate = CutoffGate::new();
     let deadline = Instant::now() + Duration::from_secs(60);

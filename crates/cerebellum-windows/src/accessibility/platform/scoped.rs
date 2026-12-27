@@ -47,6 +47,22 @@ where
     T: Send + 'static,
     E: From<Failure> + Send + 'static,
 {
+    with_scoped_uia_while(pid, generation, end, None, run)
+}
+
+/// Like [`with_scoped_uia`], but the caller can stop waiting without releasing
+/// the slot or trying to cancel the worker's in-flight COM calls.
+pub fn with_scoped_uia_while<T, E>(
+    pid: u32,
+    generation: u64,
+    end: Instant,
+    stop: Option<&dyn Fn() -> bool>,
+    run: impl FnOnce(&ScopedUia) -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<Failure> + Send + 'static,
+{
     const MAX_WORKERS: usize = 4;
     static WORKERS: AtomicUsize = AtomicUsize::new(0);
     struct Slot;
@@ -56,7 +72,8 @@ where
         }
     }
     let remaining = || end.saturating_duration_since(Instant::now());
-    if remaining().is_zero() {
+    let stopped = || stop.is_some_and(|stop| stop());
+    if stopped() || remaining().is_zero() {
         #[cfg(test)]
         diagnostic::stage("deadline expired before worker admission");
         return Err(Failure::RetryableDeadlineExceeded.into());
@@ -103,26 +120,47 @@ where
             diagnostic::record(diagnostic::Detail::Spawn(_error.raw_os_error()));
             Failure::PlatformReadFailed
         })?;
-    let result = receive
-        .recv_timeout(remaining())
-        .map_err(|error| match error {
-            std::sync::mpsc::RecvTimeoutError::Timeout => {
-                #[cfg(test)]
-                diagnostic::stage("timed out waiting for worker reply");
-                Failure::RetryableDeadlineExceeded
-            }
-            std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                #[cfg(test)]
-                diagnostic::stage("worker disconnected before reply");
-                Failure::PlatformReadFailed
-            }
-        })?;
-    if remaining().is_zero() {
+    wait_for_reply(&receive, end, stop)?
+}
+
+fn wait_for_reply<T>(
+    receive: &std::sync::mpsc::Receiver<T>,
+    end: Instant,
+    stop: Option<&dyn Fn() -> bool>,
+) -> Result<T, Failure> {
+    let remaining = || end.saturating_duration_since(Instant::now());
+    let stopped = || stop.is_some_and(|stop| stop());
+    let result = loop {
+        let left = remaining();
+        let wait = if stop.is_some() {
+            left.min(std::time::Duration::from_millis(1))
+        } else {
+            left
+        };
+        match receive.recv_timeout(wait) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if !stopped() && !remaining().is_zero() => {}
+            result => break result,
+        }
+    }
+    .map_err(|error| match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout => {
+            #[cfg(test)]
+            diagnostic::stage("timed out waiting for worker reply");
+            Failure::RetryableDeadlineExceeded
+        }
+        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+            #[cfg(test)]
+            diagnostic::stage("worker disconnected before reply");
+            Failure::PlatformReadFailed
+        }
+    })?;
+    if stopped() || remaining().is_zero() {
         #[cfg(test)]
         diagnostic::stage("deadline expired after worker replied");
-        return Err(Failure::RetryableDeadlineExceeded.into());
+        return Err(Failure::RetryableDeadlineExceeded);
     }
-    result
+    Ok(result)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

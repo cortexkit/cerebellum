@@ -40,6 +40,7 @@ struct FakeDesk {
     restore_wait_ms: Option<u64>,
     restore_latencies: latency::RestoreLatencies,
     unit_ms: u64,
+    late_confirmation_ms: Option<u64>,
     /// Fronting requests for this pid are ignored.
     refuse_front_of: Option<u32>,
     /// Input from another source appears once this many units are posted.
@@ -127,6 +128,7 @@ impl FakeDesk {
             restore_wait_ms: None,
             restore_latencies,
             unit_ms: 4,
+            late_confirmation_ms: None,
             refuse_front_of: None,
             input_after_units: None,
             idle_ms: OBSERVED_DISPATCH_IDLE_MS + 500,
@@ -383,6 +385,20 @@ impl FrontingBracketHost for FakeDesk {
         }
         Ok(posted)
     }
+    fn post_observed_unit(
+        &mut self,
+        index: usize,
+        observation: ObservedUnit<'_, ()>,
+    ) -> Result<UnitPosted, SequencePostFailure> {
+        let posted = self.post_unit(index)?;
+        if let Some(wait) = self.late_confirmation_ms.take() {
+            assert!(self.now < observation.deadline_ms);
+            self.advance(wait);
+            assert!(self.now > observation.deadline_ms);
+            observation.confirmation_wait_ms.set(wait);
+        }
+        Ok(posted)
+    }
     fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
         self.snapshot_reads += 1;
         if self.snapshot_reads == 2 && self.switch_on_second_sample {
@@ -425,6 +441,35 @@ fn already_frontmost_units_still_report_their_bound_overrun() {
     assert_eq!(report.restore, RestoreStatus::NotNeeded);
     assert_eq!(report.longest_fronted_interval_ms, 101);
     assert!(!report.held(100));
+}
+
+#[test]
+fn late_confirmation_is_reported_but_does_not_make_later_posts_too_slow() {
+    let mut desk = FakeDesk::new();
+    desk.unit_costs = Some(latency::UnitPostCosts::new());
+    desk.late_confirmation_ms = Some(150);
+    let report = run(&mut desk, 2);
+    assert_eq!(report.stop, None, "{report:?}");
+    assert_eq!(report.slowest_unit_ms, 4);
+    assert_eq!((report.chunks, report.units_posted), (2, 2));
+    assert_eq!(desk.front_requests, [TARGET, PREVIOUS, TARGET, PREVIOUS]);
+    assert!(report.longest_fronted_interval_ms > 150, "{report:?}");
+    assert_eq!(desk.measured_unit_post_cost_ms(), Some(4));
+
+    let next_call = run(&mut desk, 1);
+    assert_eq!((next_call.stop, next_call.units_posted), (None, 1));
+}
+
+#[test]
+fn a_slow_unit_without_confirmation_allowance_still_stops_the_bracket() {
+    let mut desk = FakeDesk::new();
+    desk.unit_costs = Some(latency::UnitPostCosts::new());
+    desk.unit_ms = 150;
+    let report = run(&mut desk, 2);
+    assert_eq!(report.stop, Some(BracketStop::BoundExceeded));
+    assert_eq!((report.chunks, report.units_posted), (1, 1));
+    assert_eq!(report.slowest_unit_ms, 150);
+    assert_eq!(desk.measured_unit_post_cost_ms(), Some(150));
 }
 
 /// Sixty units at 4 ms each cannot fit one 100 ms interval, so the text is

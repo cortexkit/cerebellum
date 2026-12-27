@@ -6,8 +6,8 @@ use crate::platform::ProcessGrant;
 #[cfg(not(test))]
 use cerebellum_windows::with_scoped_uia;
 use cerebellum_windows::{
-    foreground_window_number, window_identity_facts, AccessibilityReadFailure,
-    RetainedProcessHandle, ScopedUia,
+    foreground_window_number, window_identity_facts, with_scoped_uia_while,
+    AccessibilityReadFailure, RetainedProcessHandle, ScopedUia,
 };
 use std::{
     any::Any,
@@ -197,10 +197,20 @@ fn operation<T: Send + 'static>(
     end: Instant,
     work: impl FnOnce(&ScopedUia, &RetainedProcessHandle) -> ReadResult<T> + Send + 'static,
 ) -> ReadResult<T> {
+    operation_while(pid, generation, end, None, work)
+}
+
+fn operation_while<T: Send + 'static>(
+    pid: u32,
+    generation: u64,
+    end: Instant,
+    stop: Option<&dyn Fn() -> bool>,
+    work: impl FnOnce(&ScopedUia, &RetainedProcessHandle) -> ReadResult<T> + Send + 'static,
+) -> ReadResult<T> {
     require_default_desktop()?;
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     let trace = cerebellum_windows::desk_trace::Context::capture();
-    with_scoped_uia(pid, generation, end, move |uia| {
+    let read = move |uia: &ScopedUia| {
         let run = || {
             let process = retain(pid, generation)?;
             let result = work(uia, &process)?;
@@ -216,7 +226,11 @@ fn operation<T: Send + 'static>(
             return trace.run(run);
         }
         run()
-    })
+    };
+    match stop {
+        Some(stop) => with_scoped_uia_while(pid, generation, end, Some(stop), read),
+        None => with_scoped_uia(pid, generation, end, read),
+    }
 }
 
 pub(super) struct InputFocus {
@@ -225,12 +239,14 @@ pub(super) struct InputFocus {
 }
 
 /// What a read of the focus is for.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct FocusRead {
     /// Read where the caret is, in a text of at most this many UTF-16 units.
     pub caret_limit: Option<u32>,
     /// The input can enter text, so it needs a field that says what it is.
     pub enters_text: bool,
+    /// Check that the input still went to the same window. Do this on the
+    /// worker so that a slow check cannot hold up an interrupted wait.
+    pub recheck: Option<Box<dyn FnOnce() -> bool + Send>>,
 }
 
 /// Resolve live Windows UI Automation focus inside the bound HWND. A
@@ -242,8 +258,9 @@ pub(super) fn input_focus(
     proof: FrameProof,
     read: FocusRead,
     end: Instant,
+    stop: Option<&dyn Fn() -> bool>,
 ) -> ReadResult<InputFocus> {
-    operation(pid, generation, end, move |uia, process| {
+    operation_while(pid, generation, end, stop, move |uia, process| {
         let window = bound_window(process, pid, hwnd, end)?
             .filter(|candidate| candidate.proof == proof)
             .ok_or(ReadError::Gone)?;
@@ -261,6 +278,9 @@ pub(super) fn input_focus(
         if cerebellum_windows::gui_thread_windows(thread)
             .is_ok_and(|current| current.focus == native.focus && current.active == native.active)
         {
+            if read.recheck.is_some_and(|recheck| !recheck()) {
+                return Err(ReadError::NotInspectable);
+            }
             Ok(InputFocus { element, caret })
         } else {
             Err(ReadError::Unreadable)

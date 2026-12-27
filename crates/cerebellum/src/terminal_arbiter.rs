@@ -843,7 +843,7 @@ impl RestoreCell {
         let write_deadline = deadline.filter(|_| timed).map(|deadline| {
             restore_preparation::WriteDeadline::new(
                 deadline,
-                self.gate.reserve_start(),
+                self.gate.restore_reserve_start(),
                 started,
                 native_overrun,
             )

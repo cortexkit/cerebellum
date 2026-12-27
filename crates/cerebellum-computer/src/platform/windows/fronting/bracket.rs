@@ -763,14 +763,7 @@ pub(in crate::platform::windows) fn run_native(
             hooks,
             cancelled,
             Work::Dispatch(&mut |binding, observed| {
-                input.post(
-                    index,
-                    binding,
-                    &observer,
-                    observed.deadline_ms,
-                    observed.cutoff,
-                    observed.cancelled,
-                )
+                input.post(index, binding, &observer, observed)
             }),
         );
         pieces.set(input.pieces());
