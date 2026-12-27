@@ -814,9 +814,11 @@ impl Driver {
         if token == Token::Messages {
             return self.read_messages(now_ms, out).await;
         }
-        let choices = self
+        let mut choices = self
             .choices(token, PickRequest::ChoicesWithoutSetup)
             .await?;
+        // A pick of a whole Mail account isn't a mailbox that can be listed.
+        choices.retain(|choice| !cerebellum_ability::mailboxes::is_account_id(&choice.id));
         line(out, format_args!("containers: {}", choices.len()))?;
         let mut all_passed = true;
         let mut body_totals = BodyTally::default();
