@@ -54,6 +54,14 @@ pub(crate) fn drive_context() -> Option<DriveContext> {
     DRIVE_CONTEXT.with(|context| context.borrow().clone())
 }
 
+/// What the real driver does right before it sends a command that changes something. The
+/// stand-in browsers of the integration tests call it, so that a stopped call is answered
+/// there as with a real browser.
+#[doc(hidden)]
+pub fn pass_effect_gate_for_test() -> bool {
+    drive_context().is_some_and(|context| context.admit().is_ok())
+}
+
 /// Installs a drive context for one driver call and restores the previous
 /// one when dropped.
 pub(crate) struct DriveScope(Option<DriveContext>);

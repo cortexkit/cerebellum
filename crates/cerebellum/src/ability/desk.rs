@@ -20,7 +20,6 @@ use crate::{
         Completion, ErrorCode, Failure, Manager, PermissionStatus, Reply, Request, TokenStatus,
     },
     ability_source::{UnitKind, SOURCE_LIMIT},
-    browser::BrowserPlane,
     terminal_arbiter::TerminalArbiter,
     AcceptedBindFacts,
 };
@@ -83,7 +82,7 @@ fn short_name(token: Token) -> &'static str {
 
 struct Driver {
     ability: AbilityPlane,
-    browser: BrowserPlane,
+    activity: cerebellum_core::activity::ActivityLog,
     grants: Arc<AbilityGrants>,
     facts: AcceptedBindFacts,
 }
@@ -634,7 +633,7 @@ impl Driver {
     fn new(ability: AbilityPlane) -> Self {
         Self {
             ability,
-            browser: BrowserPlane::default(),
+            activity: cerebellum_core::activity::ActivityLog::off(),
             grants: Arc::new(AbilityGrants::in_memory()),
             facts: AcceptedBindFacts {
                 identity: RouteIdentity {
@@ -735,7 +734,7 @@ impl Driver {
     async fn choices(&self, token: Token, request: PickRequest) -> Verdict<Vec<ScopeChoice>> {
         self.ability
             .offer_choices(
-                &self.browser,
+                &self.activity,
                 &self.facts,
                 gate(),
                 token,
@@ -804,7 +803,7 @@ impl Driver {
     ) -> Verdict<Value> {
         let call = StoreCall::prepare(token, op, &args, None).map_err(|(code, _)| code)?;
         self.ability
-            .read_guarded(&self.browser, &self.facts, gate(), call, guard, || ())
+            .read_guarded(gate(), call, guard, || ())
             .await
             .map_err(|(code, _)| code)?
             .ok_or("stopped")
@@ -1803,10 +1802,6 @@ mod tests {
             }
             assert_trace(&fake, &expected);
 
-            assert_eq!(
-                driver.browser.retained_journal_store_count_for_test().await,
-                0
-            );
             let rows = driver.grants.rows_for_agent(PROBE_ID).unwrap();
             assert_eq!(rows.len(), 1);
             assert!(!rows[0].durable());

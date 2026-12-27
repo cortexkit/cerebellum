@@ -132,7 +132,7 @@ async fn scan(log: Log) {
     let held_draft = replay(&f, draft_request, &draft).await;
     assert_eq!(f.record_count(), 3);
 
-    let audit = f.planes.browser.journal_export_for_test().await;
+    let audit = f.planes.activity_lines_for_test();
     let durable_calls = f.call_file.contents().unwrap();
     // First register this callsite on a thread outside the runtime, after the Mail flows.
     std::thread::spawn(|| tracing::debug!("{LATE_DEBUG_CONTROL}"))

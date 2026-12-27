@@ -323,7 +323,7 @@ async fn an_earlier_messages_grant_must_be_picked_again_and_matches_the_recorded
     assert_eq!(options.len(), 301);
     assert_eq!(options[0]["label"], "All chats");
     assert_eq!(section["exclusive"], json!([options[0]["id"]]));
-    assert_eq!(section["max"], 64);
+    assert_eq!(section["max"], 301);
 
     // "All chats" from an offer made before the change names no option now.
     let stale = serde_json::to_vec(&json!({"method": GRANT, "params": {

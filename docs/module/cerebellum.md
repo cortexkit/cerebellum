@@ -11,7 +11,7 @@ Your Fonso, the AI partner you work with in Alfonso, can use a separate browser,
 - **Reads your calendar, reminders and contacts on macOS and Linux, and your messages and mail on macOS**, when you turn that on for a Fonso and choose what it may read. It can't change anything there.
 - **Writes emails in Apple Mail on macOS**, when you turn that on for a Fonso: drafts, new emails, and replies to mail that came to one address you chose. You see each email on a card before it goes out, unless you always allow emails to that person.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and a Fonso can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
-- **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
+- **Keeps a log** of what your Fonsos do in browsers and apps: which Fonso, which site or app, which action and how it ended. It never keeps typed text or anything from a page or window.
 
 In both the Fonso's own browser and the Chrome tabs you hand over, a click, typing or a key press reports what changed in the page outline, which is the list of texts and controls that the Fonso reads: `+` new, `~` changed and `-` gone. A new document gets a new outline. The report is limited to 4 KB and withholds credential and payment field values. If the page is still settling, the reply says so. A text snapshot shows an open modal dialog first, with its text and controls expanded.
 
@@ -25,7 +25,7 @@ Other modules it works with:
 - **Chat Views** shows each browser and desktop action as a row in the conversation.
 - **Agents and Projects** supplies each Fonso's name and picture, which it shows on the Fonso's cursor.
 - **Automations** can run browser and app actions in a flow, within approvals you have already given, since nobody is there to answer a card.
-- **Backup and Restore** includes journals and approvals, but excludes browser profiles because they hold signed-in sessions.
+- **Backup and Restore** includes approvals, but leaves out the log of actions. It also leaves out browser profiles because they hold signed-in sessions.
 
 ## How to use it
 
@@ -210,7 +210,8 @@ On Linux with X11, desktop actions reach only the screen of your own signed-in s
 
 Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/share` on macOS and Linux, `%LOCALAPPDATA%` on Windows, or `XDG_DATA_HOME` when that is set. It holds:
 
-- **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
+- **A log of actions** in the `activity` folder: which Fonso, which site or app, which action and how it ended. It never keeps typed text or anything from a page or window. The log holds up to 10 MB and stays on this computer. You can delete the folder at any time. When you delete a Fonso, its lines stay in the log until newer ones push them out.
+- **Browser starts**, so Cerebellum knows which browser is running with which profile.
 - **Your approvals** for sites, apps, abilities and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions). For an ability, this includes what you chose, such as a calendar's internal number or a phone number in Messages.
 - **Which permissions were removed** for sites, apps and the whole computer (`journal/permission-removals.json`), with the Fonso, the site or app, and the time, so that no answer you gave earlier brings them back. A removal is kept for a week. After that it's deleted at the next start or with the next removal.
 - **Permissions that count on several of your computers** (`journal/fleet-permissions.json`): for websites and for sending emails with Apple Mail. They are signed by your phone or computer, and their removals are kept with them. For emails they hold the addresses. Beside them, in the folder `fleet-guard`, are two codes: one says which removals this computer knows, the other in which file, in which folder and on which computer it was written.
@@ -225,7 +226,7 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Fonsos that moved** to or from another computer: the steps of the move, and which Fonsos have left this computer.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit's backups include the audit journals, your approvals and which ones were removed, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, how long apps took to return to the front, and the list of permissions it restarted for.
+CortexKit's backups include the record of browser starts, your approvals and which ones were removed, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out the log of actions, browser profiles, installed abilities, the rows waiting to be shown, how long apps took to return to the front, and the list of permissions it restarted for.
 
 They also leave out the `fleet-guard` folder, and on macOS so does Time Machine. After you restore a backup, permissions that count on several computers therefore pause, and your Fonsos ask again, until Connected Devices has delivered every removal. Every other copy of this data folder pauses them as well, whichever program made it, and so does a new computer. Only two cases can't be noticed: a whole disk or virtual machine that is turned back, also to a snapshot, and a program that overwrites the files in place instead of making new ones. So a permission that you removed after the backup doesn't come back, if its removal had left this computer: Connected Devices had taken it over before you restored the backup. A removal that only this computer knew is lost with the restore, and you have to remove the permission again.
 

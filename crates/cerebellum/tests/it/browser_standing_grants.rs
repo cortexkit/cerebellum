@@ -2762,31 +2762,27 @@ async fn baseline_seeded_legacy_profiles_require_typing_permission_everywhere() 
         "https://seen.example.com",
     )
     .await;
-    use cerebellum::journal::{store::JournalStore, HandoffJournalOutcome, JournalConfig};
-    let mut legacy = JournalStore::new_in_memory(JournalConfig {
-        journal_retention_bytes: 1_000_000,
-        journal_max_entry_bytes: 100_000,
+    let export = [
+        (
+            "browser.present",
+            "login_observed",
+            "https://seen.example.com",
+        ),
+        (
+            "browser.import_login",
+            "transferred",
+            "https://imported.example.net",
+        ),
+    ]
+    .map(|(capability, outcome, origin)| {
+        json!({
+            "identity": {"agent_project_id": AGENT, "profile_name": "default"},
+            "capability": capability,
+            "payload": {"outcome": outcome, "origin": origin},
+        })
+        .to_string()
     })
-    .unwrap();
-    let identity = cerebellum::browser::journal_identity(&route.identity);
-    legacy
-        .commit_handoff(
-            identity.clone(),
-            "https://seen.example.com".into(),
-            HandoffJournalOutcome::LoginObserved,
-            Some(1),
-        )
-        .unwrap();
-    legacy
-        .commit_login_import(
-            identity,
-            "https://imported.example.net".into(),
-            "transferred".into(),
-            Some("chrome".into()),
-            1,
-        )
-        .unwrap();
-    let export = legacy.export();
+    .join("\n");
     let evidence = cerebellum::browser_signed_in::LoginJournalEvidence::from_export(
         &export,
         AGENT,

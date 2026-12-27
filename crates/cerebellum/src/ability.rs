@@ -8,15 +8,18 @@ use cerebellum_ability::{
     tokens::{Platform, ScopeCheck, Token},
     validate_args, validate_scope, BoundScope, ValidatedArgs, ValidationError,
 };
+use cerebellum_core::activity::{ActivityLog, Place};
 use serde_json::{json, Value};
+
+#[cfg(all(test, target_os = "macos"))]
+use crate::ability_source::UnitKind;
 
 use crate::{
     ability_grants::{
         card_picks::{PickError, PickRequest},
         card_text, GuardRefusal, InvocationGuard,
     },
-    ability_source::{QueueError, Source, SourceUnits, UnitKind},
-    browser::BrowserPlane,
+    ability_source::{QueueError, Source, SourceUnits},
     terminal_arbiter::TerminalArbiter,
     AcceptedBindFacts,
 };
@@ -29,7 +32,7 @@ mod helper;
 pub(crate) fn helper_failure_code(error: crate::ability_helper::Failure) -> &'static str {
     helper::failure(error).wire().0
 }
-mod journal;
+pub(crate) mod activity;
 mod outlook;
 mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
@@ -205,10 +208,9 @@ pub(crate) struct AbilityPlane {
     macos_14_or_newer: bool,
     units: SourceUnits,
     source: Arc<StatusAdapter>,
-    pending: Vec<(UnitKind, tokio::sync::Mutex<Option<u64>>)>,
     helpers: Option<helper::Helpers>,
     #[cfg(test)]
-    after_reserve: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    before_read: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) struct StoreCall<'a> {
@@ -323,13 +325,9 @@ impl AbilityPlane {
             macos_14_or_newer,
             units: SourceUnits::new(platform),
             source: Arc::new(StatusAdapter(source)),
-            pending: UnitKind::for_platform(platform)
-                .iter()
-                .map(|&kind| (kind, tokio::sync::Mutex::new(None)))
-                .collect(),
             helpers: None,
             #[cfg(test)]
-            after_reserve: None,
+            before_read: None,
         }
     }
 
@@ -343,36 +341,8 @@ impl AbilityPlane {
             && matches!(token, Token::Calendar | Token::Reminders)
     }
 
-    fn reserve(
-        &self,
-        store: Option<&mut crate::journal::store::JournalStore>,
-        pending: &mut Option<u64>,
-        facts: &AcceptedBindFacts,
-        detail: Value,
-    ) -> Result<journal::Reservation, crate::journal::JournalError> {
-        #[cfg(not(test))]
-        {
-            journal::reserve(store, pending, facts, detail)
-        }
-        #[cfg(test)]
-        {
-            let mut store = store;
-            let reservation = journal::reserve(store.as_deref_mut(), pending, facts, detail)?;
-            if let Some(hook) = &self.after_reserve {
-                hook(
-                    store
-                        .as_ref()
-                        .map_or(0, |s| s.status().active_reservation_count as usize),
-                );
-            }
-            Ok(reservation)
-        }
-    }
-
     pub(crate) async fn read_guarded(
         &self,
-        browser: &BrowserPlane,
-        facts: &AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
         call: StoreCall<'_>,
         guard: &InvocationGuard,
@@ -414,13 +384,12 @@ impl AbilityPlane {
         if self.os_unsupported(token) {
             return Err(Refusal::Unavailable("os_unsupported").wire());
         }
-        let detail = journal::read_detail(token, op, &scope);
         let operation = ReadOperation::Call {
             op: op.to_owned(),
             args,
             scope,
         };
-        self.journaled_read(browser, facts, detail, token, gate, operation, || {
+        self.read(token, gate, operation, || {
             guard
                 .check()
                 .map_err(GuardRefusal::code)
@@ -435,7 +404,7 @@ impl AbilityPlane {
 
     pub(crate) async fn offer_choices(
         &self,
-        browser: &BrowserPlane,
+        log: &ActivityLog,
         facts: &AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
         token: Token,
@@ -443,7 +412,7 @@ impl AbilityPlane {
         saved: Vec<String>,
     ) -> Result<Vec<ScopeChoice>, PickError> {
         let operation = ReadOperation::OfferChoices { request, saved };
-        match self.offer(browser, facts, gate, token, operation).await? {
+        match self.offer(log, facts, gate, token, operation).await? {
             ReadReply::OfferChoices(choices) => Ok(choices),
             _ => unreachable!("offer choices return internal records"),
         }
@@ -456,7 +425,7 @@ impl AbilityPlane {
     /// carry the names or addresses of the people they write with.
     pub(crate) async fn card_choices(
         &self,
-        browser: &BrowserPlane,
+        log: &ActivityLog,
         facts: &AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
         token: Token,
@@ -464,17 +433,17 @@ impl AbilityPlane {
     ) -> Result<Vec<ScopeChoice>, PickError> {
         let ScopeCheck::Covering { all } = token.info().scope_check else {
             return self
-                .offer_choices(browser, facts, gate, token, request, Vec::new())
+                .offer_choices(log, facts, gate, token, request, Vec::new())
                 .await;
         };
         let operation = ReadOperation::OfferReady(request);
-        self.offer(browser, facts, gate, token, operation).await?;
+        self.offer(log, facts, gate, token, operation).await?;
         Ok(vec![card_text::covering_choice(all)])
     }
 
     async fn offer(
         &self,
-        browser: &BrowserPlane,
+        log: &ActivityLog,
         facts: &AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
         token: Token,
@@ -489,18 +458,22 @@ impl AbilityPlane {
         if self.os_unsupported(token) {
             return Err(PickError::unavailable(token.as_str(), "os_unsupported"));
         }
-        let detail = journal::choices_detail(token);
-        let result = self
-            .journaled_read(
-                browser,
-                facts,
-                detail,
-                token,
-                gate.clone(),
-                operation,
-                || Ok(()),
-            )
-            .await;
+        let result = self.read(token, gate.clone(), operation, || Ok(())).await;
+        let (how, count) = match &result {
+            _ if gate.gate.stopped() => ("stopped", None),
+            Err(error) => (error.wire().0, None),
+            Ok(None) => ("stopped", None),
+            Ok(Some(ReadReply::OfferChoices(choices))) => ("ok", Some(choices.len())),
+            Ok(Some(_)) => ("ok", None),
+        };
+        activity::note(
+            log,
+            facts,
+            "ability.scope_choices",
+            Place::ability(token.as_str()),
+            how,
+            count,
+        );
         if gate.gate.stopped() {
             return Err(PickError::Stopped);
         }
@@ -512,12 +485,8 @@ impl AbilityPlane {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn journaled_read(
+    async fn read(
         &self,
-        browser: &BrowserPlane,
-        facts: &AcceptedBindFacts,
-        detail: Value,
         token: Token,
         gate: Arc<TerminalArbiter>,
         operation: ReadOperation,
@@ -532,44 +501,22 @@ impl AbilityPlane {
             Err(QueueError::Stopped) => Ok(None),
             Err(QueueError::SourceTimeout) => Err(Refusal::SourceTimeout),
             Ok(mut lease) => {
-                let mut pending = self
-                    .pending
-                    .iter()
-                    .find(|(kind, _)| *kind == unit.kind())
-                    .expect("unit recovery slot")
-                    .1
-                    .lock()
-                    .await;
-                let reservation = browser
-                    .with_ability_journal(|store| {
-                        if gate.gate.stopped() {
-                            return Ok(None);
-                        }
-                        self.reserve(store, &mut pending, facts, detail).map(Some)
-                    })
-                    .await
-                    .map_err(|_| Refusal::JournalUnavailable)?;
-                let Some(reservation) = reservation else {
-                    return Ok(None);
-                };
-                let result = if gate.gate.stopped() {
+                #[cfg(test)]
+                if let Some(hook) = &self.before_read {
+                    hook();
+                }
+                if gate.gate.stopped() {
                     Ok(None)
                 } else if let Err(refusal) = commit() {
                     Err(refusal)
                 } else {
                     let request = ReadRequest {
-                        _reservation: reservation.proof(),
                         token,
                         gate,
                         operation,
                     };
                     self.serve(&mut lease, request).await
-                };
-                browser
-                    .with_ability_journal(|store| reservation.commit(store, &mut pending, &result))
-                    .await
-                    .map_err(|_| Refusal::JournalUnavailable)?;
-                result
+                }
             }
         }
     }
@@ -615,7 +562,6 @@ enum Refusal {
     ScopeStale,
     ItemNotFound,
     RecurrenceUnsupported,
-    JournalUnavailable,
     OfferSetupDeclined,
     Unavailable(&'static str),
     UseRefused(&'static str),
@@ -649,10 +595,6 @@ impl Refusal {
             Self::RecurrenceUnsupported => (
                 "ability_recurrence_unsupported",
                 "the ability event recurrence or time zone is unsupported",
-            ),
-            Self::JournalUnavailable => (
-                "journal_unavailable",
-                "the ability request could not be audited",
             ),
             Self::OfferSetupDeclined => (
                 "ability_setup_declined",

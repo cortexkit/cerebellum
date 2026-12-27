@@ -18,6 +18,8 @@ use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition};
 
 mod drive_context;
 mod handoff;
+#[doc(hidden)]
+pub use drive_context::pass_effect_gate_for_test;
 pub(crate) use drive_context::{drive_context, DriveContext, DriveScope};
 pub(crate) use handoff::{handoff_close_deadline, handoff_present_deadline};
 

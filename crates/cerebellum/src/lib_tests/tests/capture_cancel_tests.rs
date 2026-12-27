@@ -36,7 +36,12 @@ pub(super) async fn wait_for_cancelled_capture(planes: &Planes) {
         }
     })
     .await
-    .expect("the capture ends and records itself")
+    .unwrap_or_else(|_| {
+        panic!(
+            "no end of the capture in:\n{}",
+            planes.activity_lines_for_test()
+        )
+    })
 }
 
 async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {

@@ -155,11 +155,8 @@ async fn native_option_preparation_error_is_refused_without_dispatch() {
         assert_eq!(reply["reason"], "cdp_error", "{method}: {reply}");
         assert_eq!(reply["input_dispatched"], false, "{method}: {reply}");
         let log = fixture.planes.activity_lines_for_test();
-        assert!(
-            log.lines()
-                .any(|line| line.contains("browser.click") && line.contains("\"how\":\"refused\"")),
-            "{log}"
-        );
+        let last = log.lines().last().unwrap();
+        assert!(last.contains("\"how\":\"refused\""), "{log}");
     }
 }
 

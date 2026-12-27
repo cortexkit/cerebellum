@@ -60,8 +60,6 @@ pub(in super::super) struct Card {
 /// Something the person should know before they answer.
 #[derive(Clone, Copy)]
 pub(in super::super) struct Note {
-    /// The journal's word for it.
-    pub(in super::super) code: &'static str,
     pub(in super::super) label: &'static str,
     pub(in super::super) text: &'static str,
 }
@@ -424,17 +422,14 @@ fn every_note_goes_into_one_fact_that_approvals_accepts() {
     let card = Card {
         note: vec![
             Note {
-                code: "answered",
                 label: texts::REPLY_NOTE,
                 text: texts::NOTE_ANSWERED,
             },
             Note {
-                code: "unchecked",
                 label: texts::REPLY_NOTE,
                 text: texts::NOTE_UNCHECKED,
             },
             Note {
-                code: "automatic",
                 label: texts::REPLY_NOTE,
                 text: texts::NOTE_AUTOMATIC,
             },

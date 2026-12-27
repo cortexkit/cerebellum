@@ -182,7 +182,7 @@ impl AgentGrants {
     async fn fleet_todo(&self) -> Option<Todo> {
         // The email rules first, then the records, as for every step.
         let mut mail = self.fleet.mail().lock().await;
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             if records.unusable.is_some() {
                 return None;

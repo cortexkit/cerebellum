@@ -16,7 +16,6 @@ use step::{Accounting, Change, Eviction};
 
 mod appended;
 pub mod codec;
-pub mod late_events;
 pub mod origin;
 pub mod redaction;
 pub mod refusal_ring;
@@ -43,10 +42,6 @@ pub mod storage;
 pub use codec::{
     CompletionInput, DispatchedInput, EncodedJournalState, JournalCodecError, PlaneJournalCodec,
     ProvisionalInput, RecoveryTerminalInput, ReducedTerminalInput, RejectionInput,
-};
-pub use late_events::{
-    DeliveryRoute, LateDelivery, LateEventCause, LateEventDescriptor, LateEventError,
-    LateEventQueue, LateEventSequence,
 };
 pub use origin::{
     message_position_from_request_member, message_position_invalid_count, origin_invalid_count,

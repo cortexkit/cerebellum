@@ -203,14 +203,9 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     if mode == Mode::Full {
         for (code, relative, decode) in [
             (
-                "browser_journal",
-                "journal/browser.json",
-                journal_snapshot as fn(&Path, &[u8]) -> bool,
-            ),
-            (
                 "launch_journal",
                 "journal/browser-launch.json",
-                journal_snapshot,
+                journal_snapshot as fn(&Path, &[u8]) -> bool,
             ),
             (
                 "call_records",

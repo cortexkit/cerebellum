@@ -301,7 +301,7 @@ impl Invocation<'_> {
                 crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
                     match kind {
                         CallKind::Store => BlockReply::answer(
-                            Box::pin(store(&planes, &facts, terminal, &guard, &args)).await,
+                            Box::pin(store(&planes, terminal, &guard, &args)).await,
                         ),
                         CallKind::Computer | CallKind::Browser => {
                             #[cfg(test)]
@@ -630,7 +630,6 @@ fn plane_reply(
 
 async fn store(
     planes: &Planes,
-    facts: &AcceptedBindFacts,
     terminal: Arc<TerminalArbiter>,
     guard: &InvocationGuard,
     args: &Value,
@@ -642,7 +641,7 @@ async fn store(
     match planes
         .management
         .abilities
-        .read_guarded(&planes.browser, facts, terminal, call, guard, || {})
+        .read_guarded(terminal, call, guard, || {})
         .await
     {
         Ok(Some(reply)) => Answer::Ok(reply),

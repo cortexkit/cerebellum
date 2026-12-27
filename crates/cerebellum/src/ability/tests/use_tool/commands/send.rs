@@ -142,9 +142,11 @@ fn fake_at(step: Step, change: Change) -> Fake {
 async fn assert_audit(f: &Fixture, outcome: &str, review: Option<&str>) {
     let rows = audit(f).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["command"], "send");
-    assert_eq!(rows[0]["outcome"], outcome);
-    assert_eq!(rows[0]["review_id"].as_str(), review);
+    assert_eq!(rows[0]["what"], "send");
+    assert_eq!(rows[0]["how"], outcome);
+    if let Some(review) = review {
+        assert!(!f.planes.activity_lines_for_test().contains(review));
+    }
     assert!(!rows[0].to_string().contains("private-account-id"));
 }
 

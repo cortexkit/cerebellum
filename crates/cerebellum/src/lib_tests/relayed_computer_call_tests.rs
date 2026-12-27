@@ -390,7 +390,7 @@ async fn flow_persistent_app_grant_reads_and_missing_grant_never_reads() {
             .unwrap();
             let answer: Value = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
             assert_eq!(answer["items"][0]["verdict"], "would_ask", "{answer}");
-            let journal = planes.browser.journal_export_for_test().await;
+            let journal = planes.activity_lines_for_test();
             assert!(!journal.is_empty());
             assert!(!journal.contains(token));
             assert!(!journal.contains(label));

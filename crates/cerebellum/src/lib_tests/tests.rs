@@ -307,7 +307,7 @@ async fn folded_management_actions_match_the_management_route_on_the_same_bind()
         let mut planes = management_bound_planes(channel, epoch);
         planes.browser_config = Some(browser_surface_config());
         planes.management = Arc::new(ManagementPlane::new(Arc::new(OneRunning)));
-        let facts = AcceptedBindFacts::from_bind(
+        let mut facts = AcceptedBindFacts::from_bind(
             &bind_identity_for_test(),
             session_caller_principal_for_test(),
             Some(&json!({
@@ -320,6 +320,7 @@ async fn folded_management_actions_match_the_management_route_on_the_same_bind()
                 module_id: "cerebellum".into(),
             },
         );
+        facts.identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
         planes.routes.insert(channel, epoch, facts.clone());
 
         let mut flat_arguments = params.clone();
@@ -758,19 +759,17 @@ mod would_ask_tests {
                 {"tool":"computer_use","target":"com.example.Session","verdict":"would_ask","reason":"no_standing_grant"}
             ]})
         );
-        let export = planes.browser.journal_export_for_test().await;
-        let entries: Vec<journal::JournalEntry> = export
+        let export = planes.activity_lines_for_test();
+        let entries: Vec<Value> = export
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].identity.principal, "reserved:prefrontal");
-        assert_eq!(
-            entries[0].detail,
-            Some(
-                json!({"event":"grants.would_ask","caller":{"agent_id":"owner","flow_id":"flow:test"},"counts":{"item_count":3,"yes":1,"no":0,"would_ask":2}})
-            )
-        );
+        assert_eq!(entries[0]["by"], "prefrontal");
+        assert_eq!(entries[0]["what"], "grants.would_ask");
+        assert_eq!(entries[0]["agent"], "owner");
+        assert_eq!(entries[0]["flow"], "flow:test");
+        assert_eq!(entries[0]["with"], json!({"items":3}));
         assert!(!export.contains("com.example"));
         let other = query(&planes, json!({"flow_id":"flow:test","agent_id":"other","items":[{"tool":"computer_use","target":"com.example.Always"}]})).await;
         assert_eq!(other["items"][0]["verdict"], "would_ask");
@@ -959,7 +958,7 @@ mod would_ask_tests {
             );
             let reply = query(&planes, json!({"flow_id":"flow:test","agent_id":"owner","items":[{"tool":"computer_use","target":"com.example.Always"}]})).await;
             assert_eq!(reply["code"], "principal_denied", "{reply}");
-            assert!(planes.browser.journal_export_for_test().await.is_empty());
+            assert!(planes.activity_lines_for_test().is_empty());
         }
     }
 }

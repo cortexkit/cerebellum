@@ -317,32 +317,17 @@ impl Planes {
                     computer_capability::ResultSchemaEnforcement::Withhold,
                 )
                 .with_shared_grants(browser_grants)
-                .with_activity(activity.clone())
-                .with_policy_journal(
-                    matches!(journal, JournalPersistence::Durable),
-                    journal::JournalConfig {
-                        journal_retention_bytes: BROWSER_DRIVE_JOURNAL_BYTES,
-                        journal_max_entry_bytes: BROWSER_DRIVE_JOURNAL_MAX_ENTRY_BYTES,
-                    },
-                ),
+                .with_activity(activity.clone()),
             )
         } else {
-            // An isolated management fixture can journal import refusals without
-            // installing a session gate for an unused action surface.
+            // Management fixtures need no session gate for an unused action surface.
             Arc::new(
                 BrowserPlane::new()
                     .with_result_schema_enforcement(
                         computer_capability::ResultSchemaEnforcement::Withhold,
                     )
                     .with_shared_grants(browser_grants)
-                    .with_activity(activity.clone())
-                    .with_policy_journal(
-                        matches!(journal, JournalPersistence::Durable),
-                        journal::JournalConfig {
-                            journal_retention_bytes: BROWSER_DRIVE_JOURNAL_BYTES,
-                            journal_max_entry_bytes: BROWSER_DRIVE_JOURNAL_MAX_ENTRY_BYTES,
-                        },
-                    ),
+                    .with_activity(activity.clone()),
             )
         };
         let calls = Arc::new(match journal {

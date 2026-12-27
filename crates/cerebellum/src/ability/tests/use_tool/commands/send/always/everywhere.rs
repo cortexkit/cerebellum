@@ -169,8 +169,8 @@ async fn a_signed_answer_counts_everywhere_and_the_email_goes_by_it() {
     let ids = in_force(&f).await;
     assert_eq!(ids.len(), 1);
     let row = audited(&f).await;
-    assert_eq!(row["rule_id"], ids[0]);
-    assert_eq!(row["rule_source"], "card_answer");
+    assert_eq!(row["how"], "sent");
+    assert!(row.get("rule_id").is_none());
     assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
     assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
     sends_without_a_card(&f, &fake, "next").await;
@@ -463,7 +463,7 @@ async fn a_rule_of_this_computer_that_is_saved_during_a_pause_still_sends_this_e
     assert_eq!(sent(&fake), 1);
     let saved = rules(&f).await;
     assert_eq!(saved.len(), 1);
-    assert_eq!(audited(&f).await["rule_id"], saved[0].rule_id);
+    assert!(audited(&f).await.get("rule_id").is_none());
     assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
 
     // The next email asks until the pause ends.

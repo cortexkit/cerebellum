@@ -882,7 +882,7 @@ async fn fork_tool_call_writes_no_call_record_or_journal_row() {
     planes.calls = Arc::new(CallRecords::open(Box::new(records.clone()), 0));
     bind(&planes, 9, "prefrontal").await;
     let pin = browser_status_pin(&planes).await;
-    let journal_before = planes.browser.journal_export_for_test().await;
+    let journal_before = planes.activity_lines_for_test();
     let records_before = records.contents();
     let reply = exchange(
         &planes,
@@ -897,10 +897,7 @@ async fn fork_tool_call_writes_no_call_record_or_journal_row() {
         }),
     )
     .await;
-    assert_eq!(
-        planes.browser.journal_export_for_test().await,
-        journal_before
-    );
+    assert_eq!(planes.activity_lines_for_test(), journal_before);
     assert!(
         records.contents() == records_before,
         "fork call wrote a call record: {}",

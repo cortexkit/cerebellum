@@ -330,12 +330,12 @@ impl OfferedPicks {
                     match surface {
                         Surface::Card | Surface::LayeredCard => {
                             plane
-                                .card_choices(&planes.browser, facts, gate, token, request)
+                                .card_choices(&planes.activity, facts, gate, token, request)
                                 .await
                         }
                         Surface::Settings => {
                             plane
-                                .offer_choices(&planes.browser, facts, gate, token, request, saved)
+                                .offer_choices(&planes.activity, facts, gate, token, request, saved)
                                 .await
                         }
                     }

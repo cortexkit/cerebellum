@@ -535,6 +535,13 @@ pub(super) fn health_report(
     }
     if let Some(planes) = planes {
         report = planes.call_record_workers.health_report(report);
+        if planes.activity.trouble().is_some() {
+            degrade_health(
+                &mut report,
+                cerebellum_core::activity::TROUBLE_SENTENCE,
+                Some(Sentence::ActivityLogUnavailable),
+            );
+        }
         if planes.calls.file_unavailable() {
             let message = "the call records cannot be saved";
             degrade_health(&mut report, message, Some(Sentence::CallsNotSaved));

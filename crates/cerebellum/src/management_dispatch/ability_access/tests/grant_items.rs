@@ -148,13 +148,11 @@ fn granted(ability: &str) -> Value {
 /// The operator.confirm outcomes recorded in the ability journal.
 async fn confirmations(f: &Fixture) -> Vec<Value> {
     f.planes
-        .browser
-        .journal_export_for_test()
-        .await
+        .activity_lines_for_test()
         .lines()
         .filter_map(|line| {
             let row: Value = serde_json::from_str(line).unwrap();
-            (row["detail"]["event"] == "operator.confirm").then(|| row["detail"]["outcome"].clone())
+            (row["what"] == "operator.confirm").then(|| row["how"].clone())
         })
         .collect()
 }

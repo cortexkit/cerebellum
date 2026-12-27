@@ -625,10 +625,7 @@ async fn ready_browser(planes: &mut Planes, identity: &crate::RouteIdentity) {
             Severity::new(1, false, false),
             [ORIGIN],
         )]))
-        .with_in_memory_journal(crate::journal::JournalConfig {
-            journal_retention_bytes: 1_000_000,
-            journal_max_entry_bytes: 64_000,
-        }),
+        .with_activity(cerebellum_core::activity::ActivityLog::in_memory()),
     );
     planes.browser.open_context(identity.clone()).await.unwrap();
 }

@@ -51,11 +51,8 @@ use crate::coordinate::{
     InvalidCoordinatesReason, ScreenshotPayload, TransformInputs, ViewportObservation,
     MAX_ENCODED_IMAGE_BYTES,
 };
-use crate::journal;
-use crate::journal::store::JournalStore;
-use crate::journal::{
-    JournalError, JournalIdentity, JournalReasonCode, SessionKind as JournalSessionKind,
-};
+pub use failure_code::FailureCode;
+mod failure_code;
 use crate::snapshot_store::{
     self, AxRecord, BrowserSnapshotStore, CommittedDocument, DocumentEpoch, DocumentTransition,
     SameDocumentChange, SnapshotError, SnapshotKind, TextSnapshot, AX_SCHEMA, DOM_SCHEMA, MAX_REFS,
@@ -310,7 +307,7 @@ pub enum BrowserError {
     },
     BrowserCrashed,
     Internal {
-        reason_code: JournalReasonCode,
+        reason_code: FailureCode,
     },
     /// The browser session table's lock is poisoned, so whether a session
     /// exists is unknown and no browser action can be admitted.
@@ -1287,25 +1284,6 @@ pub enum Operation {
     CloseContext,
 }
 
-/// Build the journal identity projection from the immutable route identity facts
-/// established during route binding.
-pub fn journal_identity(identity: &RouteIdentity) -> JournalIdentity {
-    JournalIdentity {
-        principal: "first_party".to_string(),
-        conversation_key: identity.conversation_key.clone(),
-        agent_project_id: identity.agent_project_id.clone(),
-        session_kind: match identity.session_kind {
-            SessionKind::Primary => JournalSessionKind::Primary,
-            SessionKind::Subagent => JournalSessionKind::Subagent,
-            SessionKind::Ephemeral => JournalSessionKind::Ephemeral,
-        },
-        profile_uuid: None,
-        profile_name: identity.resolve_profile().profile_name,
-        origin: identity.origin.clone(),
-        witness: identity.witness.clone(),
-    }
-}
-
 #[derive(Debug)]
 struct ContextState {
     identity: RouteIdentity,
@@ -1409,35 +1387,11 @@ struct BrowserState {
 
 const MAX_OPERATION_HISTORY: usize = 4096;
 
-#[derive(Clone, Copy, Default)]
-enum PolicyJournalSource {
-    #[default]
-    Disabled,
-    Durable(journal::JournalConfig),
-    InMemory(journal::JournalConfig),
-}
-
-impl PolicyJournalSource {
-    fn open_store(self) -> Result<Option<JournalStore>, JournalError> {
-        match self {
-            Self::Disabled => Ok(None),
-            Self::Durable(config) => JournalStore::new(config).map(Some),
-            Self::InMemory(config) => JournalStore::new_in_memory(config).map(Some),
-        }
-    }
-
-    fn is_enabled(self) -> bool {
-        !matches!(self, Self::Disabled)
-    }
-}
-
 pub struct BrowserPlane {
     state: Arc<Mutex<BrowserState>>,
     lanes: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     grants: Arc<Mutex<GrantStore>>,
     activity: cerebellum_core::activity::ActivityLog,
-    journal_mode: PolicyJournalSource,
-    journal: Arc<Mutex<PolicyJournal>>,
     session_gate: Option<(
         crate::browser_session::BrowserSessions,
         Arc<cerebellum_core::clock::SystemClock>,
@@ -1450,11 +1404,6 @@ pub struct BrowserPlane {
     login_material: Option<Arc<dyn fill::LoginMaterialSource>>,
     /// How long a tab stays in its window after a login fill at most.
     fill_window_cap: Duration,
-}
-
-#[derive(Default)]
-struct PolicyJournal {
-    store: Option<JournalStore>,
 }
 
 impl Default for BrowserPlane {
@@ -1476,48 +1425,6 @@ impl BrowserPlane {
                 false,
             );
         }
-        self.seed_legacy_profile(identity).await;
-    }
-
-    async fn seed_legacy_profile(&self, identity: &RouteIdentity) {
-        let signed_in = self.grants.lock().await.signed_in_domains().cloned();
-        let Some(signed_in) = signed_in else {
-            return;
-        };
-        let profile = crate::browser_signed_in::SignedInDomains::profile_name(identity);
-        let Some(uuid) = signed_in.needs_legacy_seed(&identity.agent_project_id, &profile) else {
-            return;
-        };
-        let export = match self.journal_mode {
-            PolicyJournalSource::Durable(_) => {
-                let export = tokio::task::spawn_blocking(|| {
-                    use cerebellum_core::journal::{journal_data_path, FilesystemJournalStorage};
-                    let path = journal_data_path("browser.json").ok()?;
-                    FilesystemJournalStorage::new(path)
-                        .load_finalized_export()
-                        .ok()
-                })
-                .await;
-                let Ok(Some(export)) = export else { return };
-                export
-            }
-            PolicyJournalSource::InMemory(_) => self
-                .journal
-                .lock()
-                .await
-                .store
-                .as_ref()
-                .map(JournalStore::export)
-                .unwrap_or_default(),
-            PolicyJournalSource::Disabled => String::new(),
-        };
-        let evidence = crate::browser_signed_in::LoginJournalEvidence::from_export(
-            &export,
-            &identity.agent_project_id,
-            &profile,
-            &uuid,
-        );
-        let _ = signed_in.seed_legacy(&identity.agent_project_id, &profile, &uuid, evidence);
     }
     pub async fn record_signed_in(&self, profile: &str, origin: &str) -> Result<(), String> {
         let grants = self.grants.lock().await;
@@ -1535,8 +1442,6 @@ impl BrowserPlane {
             lanes: Arc::new(Mutex::new(HashMap::new())),
             grants: Arc::new(Mutex::new(grants)),
             activity: cerebellum_core::activity::ActivityLog::off(),
-            journal_mode: PolicyJournalSource::Disabled,
-            journal: Arc::new(Mutex::new(PolicyJournal::default())),
             session_gate: None,
             result_schema_enforcement: ResultSchemaEnforcement::DetectOnly,
             result_schema_findings: StdMutex::new(BTreeMap::new()),
@@ -1614,115 +1519,9 @@ impl BrowserPlane {
         self.activity.lines()
     }
 
-    #[doc(hidden)]
-    pub async fn retained_journal_store_count_for_test(&self) -> usize {
-        usize::from(self.journal.lock().await.store.is_some())
-    }
-
-    /// Ability reads share the browser journal, including its disabled mode and
-    /// lazy-open failure. The closure keeps the reader's reservation and
-    /// commit under one hold of the journal lock.
-    pub(crate) async fn with_ability_journal<T>(
-        &self,
-        work: impl FnOnce(Option<&mut journal::store::JournalStore>) -> Result<T, JournalError>,
-    ) -> Result<T, JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return work(None);
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        work(journal.store.as_mut())
-    }
-
-    /// Record only aggregate permission answers, never targets or screen text.
-    pub(crate) async fn journal_would_ask(
-        &self,
-        identity: &RouteIdentity,
-        principal: String,
-        agent_id: &str,
-        flow_id: &str,
-        counts: Value,
-    ) -> Result<(), JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return Ok(());
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        journal
-            .store
-            .as_mut()
-            .expect("an enabled journal opens a store")
-            .commit_would_ask(
-                JournalIdentity {
-                    principal,
-                    ..journal_identity(identity)
-                },
-                agent_id,
-                flow_id,
-                counts,
-            )
-    }
-
-    /// The journal as a reader sees it, for tests that drive the lifecycle.
-    pub async fn journal_export_for_test(&self) -> String {
-        self.journal
-            .lock()
-            .await
-            .store
-            .as_ref()
-            .map(JournalStore::export)
-            .unwrap_or_default()
-    }
-
     #[cfg(test)]
     pub async fn grant_count_for_test(&self) -> usize {
         self.grants.lock().await.current_grants().count()
-    }
-
-    /// Install a journal on a plane that already has a session gate.
-    ///
-    /// Chainable for the reason `with_grants_installed` is: a driving capability
-    /// needs the session gate too, and a constructor reaching `Self::default()`
-    /// would discard it.
-    ///
-    /// It replaces a `with_journal` constructor that built a plane with NO
-    /// session gate, which could not drive anything and had zero callers -- so
-    /// every reserve, commit and finalize on this path was unreachable code
-    /// behind a flag nothing set. That is why the lifecycle test below is the
-    /// first execution any of it has had.
-    pub fn with_journal_installed(mut self, config: journal::JournalConfig) -> Self {
-        self.journal_mode = PolicyJournalSource::Durable(config);
-        self.journal = Arc::new(Mutex::new(PolicyJournal::default()));
-        self
-    }
-
-    /// Install a journal, durable or isolated as the caller states.
-    ///
-    /// One entry point taking a boolean rather than two constructors, because
-    /// the two differ only in where bytes land and a caller choosing between
-    /// them should see the choice at the call site rather than in a method
-    /// name it might not read.
-    pub fn with_policy_journal(self, durable: bool, config: journal::JournalConfig) -> Self {
-        if durable {
-            self.with_journal_installed(config)
-        } else {
-            self.with_in_memory_journal(config)
-        }
-    }
-
-    /// Install a journal that never touches the operator's durable audit data.
-    ///
-    /// Separate constructor rather than a parameter on the one above, so a
-    /// fixture cannot reach the production path by leaving an argument at its
-    /// default. The durable path is what a caller gets by asking for it.
-    pub fn with_in_memory_journal(mut self, config: journal::JournalConfig) -> Self {
-        self.journal_mode = PolicyJournalSource::InMemory(config);
-        self.journal = Arc::new(Mutex::new(PolicyJournal::default()));
-        self
     }
 
     pub async fn queue_event(&self, identity: &RouteIdentity, event: LateEvent) {
@@ -1762,7 +1561,7 @@ impl BrowserPlane {
         args: &Value,
     ) -> Value {
         let (what, detail) = activity::action_label(capability);
-        activity::record(
+        let reply = activity::record(
             &self.activity,
             identity,
             flow,
@@ -1770,7 +1569,13 @@ impl BrowserPlane {
             detail,
             Box::pin(self.dispatch_call(identity, capability, args)),
         )
-        .await
+        .await;
+        if reply["outcome"] == "ok" {
+            // A call that only read passes no gate. Its reply is a result all the same, and
+            // a call that is repeated must not hear that it never ran.
+            identity.witness.mark_committed();
+        }
+        reply
     }
 
     async fn dispatch_call(
@@ -1811,7 +1616,6 @@ impl BrowserPlane {
         // for direct first-party callers because it serializes all CDP operations
         // for a conversation and prevents concurrent invocations from interleaving them.
         let _lane = self.lane(&identity.conversation_key).await;
-        self.seed_legacy_profile(identity).await;
         if let Some((sessions, clock, _)) = &self.session_gate {
             if let Some(handoff) =
                 sessions.human_in_control(&identity.conversation_key, clock.as_ref())
@@ -2040,7 +1844,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         let (session_operation, tracker, drive_result, live) = driven;
         session_operation.finish();
@@ -2241,7 +2045,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         Ok((session_operation, live.map_err(map_navigation_drive_error)?))
     }
@@ -2794,7 +2598,7 @@ impl BrowserPlane {
             Err(_) => {
                 self.unpin_snapshot(identity, snapshot_id).await;
                 return Err(BrowserError::Internal {
-                    reason_code: JournalReasonCode::InternalFailure,
+                    reason_code: FailureCode::InternalFailure,
                 });
             }
         };
@@ -2914,7 +2718,7 @@ impl BrowserPlane {
             Err(_) => {
                 self.unpin_snapshot(identity, snapshot_id).await;
                 return Err(BrowserError::Internal {
-                    reason_code: JournalReasonCode::InternalFailure,
+                    reason_code: FailureCode::InternalFailure,
                 });
             }
         };
@@ -4577,7 +4381,7 @@ fn map_authorization_error(error: crate::authorization::AuthorizationError) -> B
             }
         }
         _ => BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         },
     }
 }
@@ -4657,7 +4461,7 @@ fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveErro
         crate::browser_session::NavigationDriveError::Unavailable
         | crate::browser_session::NavigationDriveError::ConnectorFailure => {
             BrowserError::Internal {
-                reason_code: JournalReasonCode::ConnectorFailure,
+                reason_code: FailureCode::ConnectorFailure,
             }
         }
         crate::browser_session::NavigationDriveError::CommandDeadline {
@@ -4674,7 +4478,7 @@ fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveErro
         crate::browser_session::NavigationDriveError::CdpFailure
         | crate::browser_session::NavigationDriveError::CommandFailed { .. } => {
             BrowserError::Internal {
-                reason_code: JournalReasonCode::CdpFailure,
+                reason_code: FailureCode::CdpFailure,
             }
         }
         crate::browser_session::NavigationDriveError::StateUnavailable => {
@@ -4698,7 +4502,7 @@ fn map_snapshot_error(error: SnapshotError) -> BrowserError {
             BrowserError::RefAmbiguous { candidate_count }
         }
         SnapshotError::RetentionFull => BrowserError::Internal {
-            reason_code: JournalReasonCode::ResultSerializationLimit,
+            reason_code: FailureCode::ResultSerializationLimit,
         },
         SnapshotError::EpochOverflow
         | SnapshotError::BoundExceeded
@@ -4707,7 +4511,7 @@ fn map_snapshot_error(error: SnapshotError) -> BrowserError {
         | SnapshotError::IdentityOutOfBounds
         | SnapshotError::Serialization
         | SnapshotError::Teardown => BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         },
     }
 }
@@ -4724,7 +4528,7 @@ fn map_coordinate_error(error: CoordinateError) -> BrowserError {
             bound_bytes,
         },
         CoordinateError::CdpFailure => BrowserError::Internal {
-            reason_code: JournalReasonCode::CdpFailure,
+            reason_code: FailureCode::CdpFailure,
         },
     }
 }
@@ -5862,7 +5666,7 @@ mod tests {
             (
                 "internal_error",
                 BrowserError::Internal {
-                    reason_code: JournalReasonCode::InternalFailure,
+                    reason_code: FailureCode::InternalFailure,
                 },
                 "internal_error",
                 "This tool hit an internal error, so it isn't certain what was done. Take a snapshot before you act again. If the same call fails again, stop and tell the person, with the code below.",
@@ -6179,7 +5983,7 @@ mod tests {
             },
             BrowserError::BrowserCrashed,
             BrowserError::Internal {
-                reason_code: JournalReasonCode::InternalFailure,
+                reason_code: FailureCode::InternalFailure,
             },
             BrowserError::SessionStateUnavailable,
         ];

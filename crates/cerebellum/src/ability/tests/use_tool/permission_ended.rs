@@ -106,8 +106,8 @@ async fn a_permission_withdrawn_or_replaced_during_the_read_withholds_the_answer
         }
         block.release();
         withheld(&call.await);
-        let audit = fixture.planes.browser.journal_export_for_test().await;
-        assert!(audit.contains(r#""outcome":"ability_grant_required""#));
+        let audit = fixture.planes.activity_lines_for_test();
+        assert!(audit.contains(r#""how":"ability_grant_required""#));
         assert!(!audit.contains(TITLE));
         nothing_is_kept(&fixture).await;
     }

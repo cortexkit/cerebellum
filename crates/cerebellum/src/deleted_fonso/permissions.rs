@@ -7,14 +7,14 @@ use super::Counts;
 use crate::{
     ability_catalog::reconcile::{self, Reconciler},
     ability_grants::StoreError,
-    journal::off_worker,
+    blocking_permits::block_in_place_if_supported,
     mail_handoffs::Drain,
     Planes,
 };
 
 pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
     let management = &planes.management;
-    let mut known = off_worker(|| {
+    let mut known = block_in_place_if_supported(|| {
         let mut known = management.agent_grants().agents_with_rows();
         if let Some(Ok(agents)) = management
             .ability_grants
@@ -59,7 +59,7 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
         .computer_grants()
         .revoke_timed_takeover_for_agent(agent);
 
-    let abilities = match off_worker(|| remove_abilities(planes, agent, counts)) {
+    let abilities = match block_in_place_if_supported(|| remove_abilities(planes, agent, counts)) {
         Ok((drain, complete)) => {
             settle(drain).await;
             complete

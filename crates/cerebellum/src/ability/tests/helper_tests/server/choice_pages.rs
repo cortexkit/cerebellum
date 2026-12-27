@@ -126,7 +126,7 @@ async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError
     ));
     let result = abilities
         .offer_choices(
-            &planes.browser,
+            &planes.activity,
             &facts("prefrontal"),
             Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
             Token::Calendar,

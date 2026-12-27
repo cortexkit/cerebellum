@@ -28,18 +28,10 @@ use std::{
     time::Duration,
 };
 
-use serde_json::json;
+use cerebellum_core::activity::{Code, Detail, Place, Who};
 use tokio::time::Instant;
 
-use crate::{
-    ability_catalog::route::CatalogOpener,
-    browser_session::BrowserSessions,
-    journal::{
-        GoverningObservation, GrantDecision, JournalEntry, JournalIdentity, Phase, SessionKind,
-        FORMAT_VERSION,
-    },
-    Planes,
-};
+use crate::{ability_catalog::route::CatalogOpener, browser_session::BrowserSessions, Planes};
 use identity::Fate;
 
 pub(crate) use ended::{EndedAgents, FILE as ENDED_FILE, FORMAT as ENDED_FORMAT};
@@ -83,8 +75,6 @@ struct State {
     /// The conversations in which each Fonso started a browser. A browser can
     /// outlive the route that started it.
     launches: BTreeMap<String, BTreeSet<String>>,
-    /// Removals whose journal row couldn't be written yet.
-    unjournaled: BTreeMap<String, Counts>,
     /// Gone Fonsos of which something is still to be removed. One whose file
     /// can't be read is found only here.
     unfinished: BTreeSet<String>,
@@ -192,7 +182,7 @@ impl Ended {
         self.has_browser_left()
             || {
                 let state = self.state();
-                state.unanswered || !state.unfinished.is_empty() || !state.unjournaled.is_empty()
+                state.unanswered || !state.unfinished.is_empty()
             }
             || !self.file().has_all(&self.agents)
     }
@@ -281,9 +271,8 @@ async fn after(wait: Option<Duration>) {
 }
 
 async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
-    write_missing_journal_rows(planes).await;
     let ended = &planes.deleted_fonsos;
-    crate::journal::off_worker(|| ended.save_ended());
+    crate::blocking_permits::block_in_place_if_supported(|| ended.save_ended());
     let Known {
         agents: mut known,
         browsers_read,
@@ -422,9 +411,11 @@ async fn ask(planes: &Planes, opener: &dyn CatalogOpener, agent: &str) -> Fate {
         }
     }
     match fate {
-        Fate::Gone => crate::journal::off_worker(|| ended.remember(agent)),
+        Fate::Gone => {
+            crate::blocking_permits::block_in_place_if_supported(|| ended.remember(agent))
+        }
         Fate::Live if ended.has_ended(agent) || ended.file().is_settled(agent) => {
-            crate::journal::off_worker(|| ended.forget(agent));
+            crate::blocking_permits::block_in_place_if_supported(|| ended.forget(agent));
         }
         Fate::Live | Fate::NoAnswer | Fate::Unclear => {}
     }
@@ -477,7 +468,9 @@ async fn remove(planes: &Planes, agent: &str) {
     };
     let mut finished = permissions && cards && !has_browser;
     if permissions && !has_browser {
-        match crate::journal::off_worker(|| planes.signed_in.remove_agent(agent)) {
+        match crate::blocking_permits::block_in_place_if_supported(|| {
+            planes.signed_in.remove_agent(agent)
+        }) {
             Ok(removed) => counts.add("signed_in_profiles", removed),
             Err(_) => finished = false,
         }
@@ -494,71 +487,18 @@ async fn remove(planes: &Planes, agent: &str) {
         mark(has_browser, |state| &mut state.browsers_left);
         mark(!finished, |state| &mut state.unfinished);
     }
-    if counts != Counts::default() {
-        {
-            let mut state = planes.deleted_fonsos.state();
-            let unjournaled = state.unjournaled.entry(agent.to_owned()).or_default();
-            for (kind, count) in counts.0 {
-                unjournaled.add(kind, count);
-            }
-        }
-        write_missing_journal_rows(planes).await;
+    if !counts.0.is_empty() {
+        planes.activity.note_with(
+            Who::module(Some(agent)),
+            Code::new("fonso_removed"),
+            Place::unknown(),
+            Code::new(if finished { "completed" } else { "incomplete" }),
+            &[Detail::ItemsRead(counts.0.values().sum())],
+        );
     }
 }
 
 #[cfg(test)]
 pub(crate) async fn remove_for_test(planes: &Planes, agent: &str) {
     remove(planes, agent).await;
-}
-
-async fn write_missing_journal_rows(planes: &Planes) {
-    let rows = planes.deleted_fonsos.state().unjournaled.clone();
-    for (agent, counts) in rows {
-        let entry = journal_entry(&agent, &counts);
-        let written = planes
-            .browser
-            .with_ability_journal(|store| match store {
-                Some(store) => store.commit_policy_event(entry),
-                None => Ok(()),
-            })
-            .await;
-        if written.is_ok() {
-            planes.deleted_fonsos.state().unjournaled.remove(&agent);
-        }
-    }
-}
-
-/// Counts only: no app, site or person is named.
-fn journal_entry(agent: &str, counts: &Counts) -> JournalEntry {
-    JournalEntry {
-        format_version: FORMAT_VERSION.into(),
-        sequence: 0,
-        phase: Phase::PolicyEvent,
-        identity: JournalIdentity {
-            principal: "reserved:cerebellum".into(),
-            conversation_key: "fonso_removed".into(),
-            agent_project_id: agent.into(),
-            session_kind: SessionKind::Primary,
-            profile_uuid: None,
-            profile_name: None,
-            origin: Default::default(),
-            witness: Default::default(),
-        },
-        capability: None,
-        intent_redacted: None,
-        requested_severity: None,
-        effective_severity: None,
-        grant_decision: GrantDecision::not_reached(),
-        governing_observation: GoverningObservation::observation_not_required(),
-        action: None,
-        locator: None,
-        snapshot_ids: Vec::new(),
-        outcome: None,
-        payload: None,
-        detail: Some(json!({
-            "event": "fonso_removed",
-            "agent_id": agent,
-            "removed": counts.0,
-        })),
-    }
 }

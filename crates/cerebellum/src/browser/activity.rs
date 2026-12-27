@@ -56,10 +56,11 @@ pub(crate) async fn record<T: ReplyOutcome>(
     let records = Records {
         call: CallLog::new(
             log,
-            Who::new(
-                &crate::journal::store::JournalStore::browser_identity(&super::journal_identity(
-                    identity,
-                )),
+            Who::for_call(
+                &identity.agent_project_id,
+                &identity.conversation_key,
+                "first_party",
+                &identity.origin,
                 flow,
             ),
             Code::new(what),
@@ -72,11 +73,6 @@ pub(crate) async fn record<T: ReplyOutcome>(
         witness: identity.witness.clone(),
     });
     let reply = ACTIVITY.scope(Arc::downgrade(&scope), future).await;
-    if reply.outcome() == Code::new("ok") {
-        // A call that only read passes no gate. Its reply is a result all the same, and a
-        // call that is repeated must not hear that it never ran.
-        scope.witness.mark_committed();
-    }
     if let Some(records) = scope
         .records
         .lock()
@@ -177,6 +173,19 @@ impl MutationGate for BrowserGate<'_> {
     }
 }
 
+/// Only asks whether the call was stopped, and leaves no sign that it acted.
+struct TakenBackGate<'a>(&'a DispatchGate);
+
+impl MutationGate for TakenBackGate<'_> {
+    fn begin_mutation(&self) -> bool {
+        !self.stopped()
+    }
+
+    fn stopped(&self) -> bool {
+        self.0.stopped()
+    }
+}
+
 pub(crate) fn admit(
     terminal: Option<&TerminalArbiter>,
     grants: Option<&CallGrants>,
@@ -206,6 +215,7 @@ pub(crate) struct EffectContext {
     grants: Option<Arc<CallGrants>>,
     witness: DispatchWitness,
     activity: Weak<Call>,
+    taken_back: bool,
 }
 
 impl EffectContext {
@@ -215,10 +225,28 @@ impl EffectContext {
             grants: grant_enforcement::current_grants(),
             witness: identity.witness.clone(),
             activity: current(),
+            taken_back: false,
         }
     }
 
+    /// For effects that the call itself takes back before it ends, such as the browser of a
+    /// sign-in capture: a call that is stopped after them was cancelled and left nothing.
+    pub(crate) fn taken_back_by_the_call(mut self) -> Self {
+        self.taken_back = true;
+        self
+    }
+
     pub(crate) fn admit(&self) -> Result<MayAct, MayNotAct> {
+        if self.taken_back {
+            let permitted = || self.grants.as_deref().is_none_or(CallGrants::is_live);
+            let nothing_stays = DispatchWitness::outside_tool_calls();
+            return match self.terminal.as_deref() {
+                Some(terminal) => {
+                    may_act(&TakenBackGate(&terminal.gate), permitted, &nothing_stays)
+                }
+                None => may_act(&OpenGate, permitted, &nothing_stays),
+            };
+        }
         admit(
             self.terminal.as_deref(),
             self.grants.as_deref(),

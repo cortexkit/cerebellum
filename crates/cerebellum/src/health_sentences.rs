@@ -95,6 +95,7 @@ sentences! {
     ActionTakesLong => cerebellum_core::health::ACTION_TAKES_LONG,
     AnswersSlowly => cerebellum_core::health::ANSWERS_SLOWLY,
     SavesSlowly => "Browser and Computer Use can save only very slowly, so some actions of your Fonsos are turned down. If this lasts, check that the disk isn't full, and restart the computer.",
+    ActivityLogUnavailable => cerebellum_core::activity::TROUBLE_SENTENCE,
 }
 
 /// Show this sentence, unless the report has one that matters more. A sentence that isn't in

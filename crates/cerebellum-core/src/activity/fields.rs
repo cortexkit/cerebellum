@@ -37,7 +37,7 @@ pub struct Place(PlaceKind);
 enum PlaceKind {
     Site(String),
     App(String),
-    Ability(&'static str),
+    Ability(String),
     Unknown(&'static str),
 }
 impl Place {
@@ -64,8 +64,11 @@ impl Place {
         let leaf = identifier.rsplit(['/', '\\']).next().unwrap_or_default();
         Self(PlaceKind::App(safe(leaf, LABEL, b"._-", true).into()))
     }
-    pub fn ability(token: &'static str) -> Self {
-        Self(PlaceKind::Ability(safe(token, LABEL, b"/_.@", false)))
+    /// Only pass the name of a resolved package or a declared ability token.
+    pub fn ability(token: &str) -> Self {
+        Self(PlaceKind::Ability(
+            safe(token, LABEL, b"/_.@-", false).into(),
+        ))
     }
     pub fn unknown() -> Self {
         Self(PlaceKind::Unknown("other"))
@@ -85,18 +88,43 @@ struct Attribution {
 impl Who {
     /// Attribute calls using the admitted identity and optional automation flow ID.
     pub fn new(identity: &JournalIdentity, flow: Option<&str>) -> Self {
-        let principal = &identity.principal;
-        let caller = match &identity.origin {
+        Self::for_call(
+            &identity.agent_project_id,
+            &identity.conversation_key,
+            &identity.principal,
+            &identity.origin,
+            flow,
+        )
+    }
+
+    /// Attribute a note from a call, as stamped on its admitted route.
+    pub fn for_call(
+        agent: &str,
+        session: &str,
+        principal: &str,
+        origin: &CallOriginRecord,
+        flow: Option<&str>,
+    ) -> Self {
+        let caller = match origin {
             CallOriginRecord::Relayed {
                 carrier: OriginCarrier::Reserved { module_id },
                 ..
             } => module_id,
             _ => principal.strip_prefix("reserved:").unwrap_or(principal),
         };
+        Self::attributed(agent, session, caller, flow)
+    }
+
+    /// Attribute maintenance done by the module, not by a live call.
+    pub fn module(agent: Option<&str>) -> Self {
+        Self::attributed(agent.unwrap_or("other"), "other", "cerebellum", None)
+    }
+
+    fn attributed(agent: &str, session: &str, caller: &str, flow: Option<&str>) -> Self {
         let id = |value, limit| safe(value, limit, b"_.:-", true).to_owned();
         Self(Box::new(Attribution {
-            agent: id(&identity.agent_project_id, LABEL),
-            session: id(&identity.conversation_key, SESSION),
+            agent: id(agent, LABEL),
+            session: id(session, SESSION),
             by: id(caller, LABEL),
             flow: flow.map(|value| id(value, LABEL)),
         }))
