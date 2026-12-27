@@ -212,45 +212,38 @@ pub(super) fn assert_no_effect(f: &Fixture, ability: &str) {
 
 async fn audit(f: &Fixture) -> Vec<Value> {
     f.planes
-        .browser
-        .journal_export_for_test()
-        .await
+        .activity_lines_for_test()
         .lines()
         .filter_map(|line| {
             let row: Value = serde_json::from_str(line).unwrap();
-            if row["detail"]["event"] != "operator.confirm" {
+            if row["what"] != "operator.confirm" {
                 return None;
             }
-            assert_eq!(row["detail"]["operation"], GRANT);
-            Some(row["detail"].clone())
+            Some(json!({"outcome":row["how"],"reason":row["with"]["reason"]}))
         })
         .collect()
 }
 
-/// The `detail` of every journal line about turning an ability on, in order.
+/// Notes about turning an ability on, in order, without the wall time.
 pub(super) async fn grant_lines(f: &Fixture) -> Vec<Value> {
-    f.planes
-        .browser
-        .journal_export_for_test()
-        .await
+    f.planes.activity_lines_for_test()
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].clone())
-        .filter(|detail| detail["operation"] == GRANT)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| matches!(row["what"].as_str(), Some("operator.confirm" | "ability_access.result")))
+        .map(|row| json!({"what":row["what"], "agent":row["agent"], "where":row["where"], "how":row["how"], "reason":row["with"]["reason"]}))
         .collect()
 }
 
 /// The two journal lines of a confirmed request: the answer, then the result.
 pub(super) fn confirmed_lines(abilities: &[&str], refused: Option<&str>) -> [Value; 2] {
-    let mut result = json!({"event": "ability_access.result", "operation": GRANT,
-        "agent_id": AGENT, "abilities": abilities, "outcome": "saved"});
-    if let Some(code) = refused {
-        result["outcome"] = json!("refused");
-        result["code"] = json!(code);
-    }
+    let place = match abilities {
+        [name] => *name,
+        _ => "other",
+    };
     [
-        json!({"event": "operator.confirm", "operation": GRANT, "agent_id": AGENT,
-            "abilities": abilities, "outcome": "confirmed"}),
-        result,
+        json!({"what":"operator.confirm", "agent":AGENT, "where":place, "how":"confirmed", "reason":null}),
+        json!({"what":"ability_access.result", "agent":AGENT, "where":place,
+            "how":if refused.is_some() { "refused" } else { "saved" }, "reason":refused}),
     ]
 }
 
@@ -543,19 +536,19 @@ async fn a_saved_grant_journals_its_target_and_then_its_result() {
     assert_eq!(grant_lines(&f).await, confirmed_lines(&[ABILITY], None));
 }
 
-/// Fail the journal's next write once the operator has confirmed, which is the
-/// line with the result.
 #[tokio::test]
-async fn a_result_line_that_cannot_be_written_leaves_the_grant_saved() {
+async fn an_unwritable_activity_log_does_not_hold_back_a_confirmed_grant() {
     let mut f = Fixture::new();
-    let browser = Arc::clone(&f.planes.browser);
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .ability_access_fixture
-        .before_grant_commit = Some(Arc::new(move || {
-        let browser = Arc::clone(&browser);
-        Box::pin(async move { browser.fail_next_user_journal_commit_for_test().await })
-    }));
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    f.planes.activity = cerebellum_core::activity::ActivityLog::with_test_writer(Full);
     let offer = choices(&f, ABILITY).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
@@ -566,10 +559,6 @@ async fn a_result_line_that_cannot_be_written_leaves_the_grant_saved() {
         json!({"result":{"state":"granted"}})
     );
     assert!(f.store().snapshot(AGENT, ABILITY).unwrap().row.is_some());
-    assert_eq!(
-        grant_lines(&f).await,
-        confirmed_lines(&[ABILITY], None)[..1]
-    );
 }
 
 #[tokio::test]

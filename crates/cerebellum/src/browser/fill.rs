@@ -39,8 +39,7 @@ use super::{
     bounded_call_reply_schema, browser_result_outcome_schema, closed_object,
     collect_result_violations, context_result_schema, enum_schema, integer_schema,
     map_navigation_drive_error, map_snapshot_error, refusal_detail_schema, required_string,
-    string_array_schema, string_schema, BrowserCapability, BrowserError, BrowserPlane,
-    JournalReasonCode,
+    string_array_schema, string_schema, BrowserCapability, BrowserError, BrowserPlane, FailureCode,
 };
 use crate::classification::{NonTypeClassificationRecord, TargetKind};
 use crate::snapshot_store::{self, BackendNodeIdentity, CommittedDocument, FrameDocument};
@@ -1005,7 +1004,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         let mut state = self.state.lock().await;
         let context = state
@@ -1520,7 +1519,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         operation.finish();
         match result.map_err(map_navigation_drive_error)? {
@@ -1681,7 +1680,7 @@ impl BrowserPlane {
             }
         }
         let (operation, result) = dispatched.map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         operation.finish();
         match result.map_err(map_navigation_drive_error)? {

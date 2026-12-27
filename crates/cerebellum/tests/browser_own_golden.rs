@@ -179,10 +179,7 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
                     ["https://example.com"],
                 ),
             ]))
-            .with_in_memory_journal(cerebellum::journal::JournalConfig {
-                journal_retention_bytes: 1_000_000,
-                journal_max_entry_bytes: 64_000,
-            }),
+            .with_activity(cerebellum_core::activity::ActivityLog::in_memory()),
         );
         planes
             .browser

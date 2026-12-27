@@ -412,7 +412,8 @@ mod tests {
     }
 
     fn identity_with_fresh_profile(planes: &Planes) -> RouteIdentity {
-        let identity = planes.routes.get(4, 1).unwrap().identity.clone();
+        let mut identity = planes.routes.get(4, 1).unwrap().identity.clone();
+        identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
         planes
             .signed_in
             .initialize_profile(
@@ -529,8 +530,9 @@ mod tests {
         };
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply.header.corr, 41);
-        assert_eq!(body["outcome"], "action_deadline_exceeded", "{body}");
-        assert_eq!(body["detail"]["dispatched"], false, "{body}");
+        // The window can still come forward after this answer.
+        assert_eq!(body["outcome"], "dispatch_outcome_unknown", "{body}");
+        assert_eq!(body["detail"]["dispatched"], true, "{body}");
 
         assert!(hold.holding("present"));
         assert!(

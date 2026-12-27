@@ -489,9 +489,9 @@ impl AgentGrants {
             }
         };
         match named {
-            Some(named) => {
-                crate::journal::off_worker(|| self.remove_older_answers(vec![named], asked_ms))
-            }
+            Some(named) => crate::blocking_permits::block_in_place_if_supported(|| {
+                self.remove_older_answers(vec![named], asked_ms)
+            }),
             None => Ok(()),
         }
     }
@@ -738,7 +738,7 @@ impl AgentGrants {
     /// The confirmation of this request was sent. If that can't be saved, the next start sends
     /// it once more, which does no harm.
     pub(crate) fn removal_confirmed(&self, revoke_id: &str) {
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             let Records { saved, place, .. } = &mut *records;
             let Some(saved) = saved else {

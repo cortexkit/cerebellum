@@ -30,7 +30,6 @@ use crate::browser_type::{
     browser_type_registration_eligible, EvidenceEligibilityInput,
     BROWSER_EVIDENCE_ELIGIBILITY_SHA256, BROWSER_TYPE_TOOL,
 };
-use crate::journal::JournalConfig;
 use subc_protocol::manifest::CapabilityDeclarations;
 use subc_protocol::manifest::{
     BuildGitShaAbsenceReason, Concurrency, ExecutionMode, IdentityScope, ManagementOperation,
@@ -750,25 +749,6 @@ pub fn serialize_with_browser_plane_pins(
     value
 }
 
-/// Evidence that the immutable B1 revision or contract-bundle vendors the B2A
-/// journal pin exactly (`b1_journal_pin_compatibility_gate`).
-///
-/// A tokenless trait, a B1 revision that defines `journal_entry_oversize` as a
-/// direct `reserve` result, or an implementation that invokes any journal
-/// transition after a failed marked attempt is incompatible and keeps the
-/// affected capability unadvertised.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct B1PinCompatibility {
-    /// The pinned immutable B1 revision or contract-bundle digest.
-    pub revision_or_digest: String,
-    /// Whether conformance proved every pin rule: invocation-bound reservation
-    /// handles and commitment tokens, the exact `reserve` result set,
-    /// post-reservation-only `journal_entry_oversize`, no invocation-side
-    /// journal transition after a failed marked attempt (recovery-exclusive
-    /// retry/cancellation), and matching-token `finalize_dispatched`.
-    pub conformance_passed: bool,
-}
-
 /// The external manifest-bound inputs required to advertise one unfenceable
 /// capability.
 ///
@@ -780,14 +760,6 @@ pub struct UnfenceableReleaseInputs {
     /// The browser evidence eligibility digests (manifest value, source lock,
     /// computed artifact).
     pub evidence: Option<EvidenceEligibilityInput>,
-    /// The immutable B1 revision or contract-bundle digest satisfying the
-    /// journal-pin compatibility gate.
-    pub b1_pin: Option<B1PinCompatibility>,
-    /// The positive journal deployment bounds.
-    pub journal_bounds: Option<JournalConfig>,
-    /// The computed maximum request-entry size for the capability
-    /// (`computed_max_entry_bytes`).
-    pub computed_max_entry_bytes: Option<u64>,
 }
 
 /// The outcome of evaluating one release gate.
@@ -865,53 +837,6 @@ pub fn evaluate_unfenceable_gates(inputs: &UnfenceableReleaseInputs) -> ReleaseR
             }
         }
     });
-
-    // Gate: immutable B1 journal-pin compatibility.
-    outcomes.push(match &inputs.b1_pin {
-        None => GateOutcome::MissingInput {
-            gate: "b1_journal_pin",
-        },
-        Some(pin) if !pin.revision_or_digest.is_empty() && pin.conformance_passed => {
-            GateOutcome::Pass
-        }
-        Some(_) => GateOutcome::ImplementationFailure {
-            gate: "b1_journal_pin",
-        },
-    });
-
-    // Gate: positive, ordered journal deployment bounds.
-    outcomes.push(match &inputs.journal_bounds {
-        None => GateOutcome::MissingInput {
-            gate: "journal_bounds",
-        },
-        Some(bounds) => {
-            if bounds.validate().is_ok() {
-                GateOutcome::Pass
-            } else {
-                GateOutcome::ImplementationFailure {
-                    gate: "journal_bounds",
-                }
-            }
-        }
-    });
-
-    // Gate: serialization fit (computed_max_entry_bytes <= journal_max_entry_bytes).
-    outcomes.push(
-        match (&inputs.computed_max_entry_bytes, &inputs.journal_bounds) {
-            (Some(max), Some(bounds)) => {
-                if *max <= bounds.journal_max_entry_bytes {
-                    GateOutcome::Pass
-                } else {
-                    GateOutcome::ImplementationFailure {
-                        gate: "serialization_fit",
-                    }
-                }
-            }
-            _ => GateOutcome::MissingInput {
-                gate: "serialization_fit",
-            },
-        },
-    );
 
     ReleaseReport { outcomes }
 }
@@ -1528,15 +1453,6 @@ mod tests {
     fn valid_inputs() -> UnfenceableReleaseInputs {
         UnfenceableReleaseInputs {
             evidence: Some(valid_evidence()),
-            b1_pin: Some(B1PinCompatibility {
-                revision_or_digest: "b1-rev-1".to_string(),
-                conformance_passed: true,
-            }),
-            journal_bounds: Some(JournalConfig {
-                journal_retention_bytes: 1_000_000,
-                journal_max_entry_bytes: 100_000,
-            }),
-            computed_max_entry_bytes: Some(100_000),
         }
     }
 
@@ -1628,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn unfenceable_advertisement_requires_every_gate_to_pass() {
+    fn unfenceable_advertisement_requires_connector_evidence() {
         // The release checks pass on their own, and the builder then advertises typing.
         assert!(evaluate_unfenceable_gates(&valid_inputs()).passed());
         assert!(has_browser_type(&build_with_unfenceable_evidence(
@@ -1637,92 +1553,32 @@ mod tests {
         let mut no_evidence = valid_inputs();
         no_evidence.evidence = None;
         assert!(!evaluate_unfenceable_gates(&no_evidence).passed());
-
-        let mut no_pin = valid_inputs();
-        no_pin.b1_pin = None;
-        assert!(!evaluate_unfenceable_gates(&no_pin).passed());
-
-        let mut no_bounds = valid_inputs();
-        no_bounds.journal_bounds = None;
-        assert!(!evaluate_unfenceable_gates(&no_bounds).passed());
-
-        let mut no_fit = valid_inputs();
-        no_fit.computed_max_entry_bytes = None;
-        assert!(!evaluate_unfenceable_gates(&no_fit).passed());
-    }
-
-    #[test]
-    fn digest_alone_never_authorizes_advertisement() {
-        // The legacy eligibility-digest-only path is superseded: a valid browser
-        // evidence artifact with no B1 pin, bounds, or fit input does NOT
-        // advertise browser.type.
-        let digest_only = UnfenceableReleaseInputs {
-            evidence: Some(valid_evidence()),
-            ..UnfenceableReleaseInputs::default()
-        };
         assert!(!has_browser_type(&build_with_unfenceable_evidence(
-            &digest_only
+            &no_evidence
         )));
-    }
-
-    #[test]
-    fn advertisement_suppressed_when_a_gate_fails() {
-        // A present-but-incompatible B1 pin (conformance not proved) suppresses
-        // advertisement and is reported as an implementation failure, not a
-        // missing input.
-        let mut failing_pin = valid_inputs();
-        failing_pin.b1_pin = Some(B1PinCompatibility {
-            revision_or_digest: "b1-rev-1".to_string(),
-            conformance_passed: false,
-        });
-        assert!(!has_browser_type(&build_with_unfenceable_evidence(
-            &failing_pin
-        )));
-        let report = evaluate_unfenceable_gates(&failing_pin);
-        assert_eq!(report.implementation_failures(), vec!["b1_journal_pin"]);
-        assert!(report.missing_inputs().is_empty());
     }
 
     #[test]
     fn release_report_distinguishes_missing_input_from_implementation_failure() {
-        let bounds = JournalConfig {
-            journal_retention_bytes: 1_000_000,
-            journal_max_entry_bytes: 100_000,
-        };
-
-        // Missing external input: the B1 pin is absent.
-        let missing = UnfenceableReleaseInputs {
-            evidence: Some(valid_evidence()),
-            b1_pin: None,
-            journal_bounds: Some(bounds),
-            computed_max_entry_bytes: Some(100_000),
-        };
+        let missing = UnfenceableReleaseInputs::default();
         let missing_report = evaluate_unfenceable_gates(&missing);
-        assert_eq!(missing_report.missing_inputs(), vec!["b1_journal_pin"]);
+        assert_eq!(missing_report.missing_inputs(), vec!["browser_evidence"]);
         assert!(missing_report.implementation_failures().is_empty());
         assert!(!missing_report.passed());
 
-        // Implementation failure: the B1 pin is present but conformance failed.
-        let failed = UnfenceableReleaseInputs {
-            evidence: Some(valid_evidence()),
-            b1_pin: Some(B1PinCompatibility {
-                revision_or_digest: "b1-rev-1".to_string(),
-                conformance_passed: false,
-            }),
-            journal_bounds: Some(bounds),
-            computed_max_entry_bytes: Some(100_000),
-        };
+        let mut failed = valid_inputs();
+        failed.evidence.as_mut().unwrap().manifest_digest = Some("wrong".into());
         let failed_report = evaluate_unfenceable_gates(&failed);
         assert_eq!(
             failed_report.implementation_failures(),
-            vec!["b1_journal_pin"]
+            vec!["browser_evidence"]
         );
         assert!(failed_report.missing_inputs().is_empty());
         assert!(!failed_report.passed());
 
-        // The two outcomes are distinct variants for the same gate (index 1).
+        // The two outcomes are distinct variants for the same gate.
         assert_ne!(
-            missing_report.outcomes[1], failed_report.outcomes[1],
+            missing_report.outcomes[0], failed_report.outcomes[0],
             "missing input and implementation failure must be distinct outcomes"
         );
     }

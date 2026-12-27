@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    ability_source::{SourceUnit, UnitStatus},
+    ability_source::{SourceUnit, UnitKind, UnitStatus},
+    browser::BrowserPlane,
     HealthState, Planes,
 };
 use cerebellum_ability::{address::Address, schema::token_schemas};
@@ -237,13 +238,6 @@ impl AbilityPlane {
 
 fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
-    planes.browser = Arc::new(crate::browser::BrowserPlane::default().with_policy_journal(
-        false,
-        crate::journal::JournalConfig {
-            journal_retention_bytes: 4 * 1024 * 1024,
-            journal_max_entry_bytes: 64 * 1024,
-        },
-    ));
     let mut management = crate::management::ManagementPlane::new(Arc::new(
         crate::management::PlatformResolver::new(),
     ));
@@ -281,8 +275,8 @@ fn request(body: Value) -> Frame {
 // internal operations without exercising a management envelope or admission.
 async fn dispatch(
     plane: &AbilityPlane,
-    browser: &BrowserPlane,
-    facts: &AcceptedBindFacts,
+    _browser: &BrowserPlane,
+    _facts: &AcceptedBindFacts,
     method: &str,
     request: &Map<String, Value>,
     gate: Arc<TerminalArbiter>,
@@ -296,7 +290,7 @@ async fn dispatch(
     if plane.os_unsupported(token) {
         return Err(Refusal::Unavailable("os_unsupported"));
     }
-    let (detail, operation) = match method {
+    let operation = match method {
         CALL => {
             let op = params["op"].as_str().unwrap();
             let scope =
@@ -310,30 +304,21 @@ async fn dispatch(
                     .map_err(|_| Refusal::ArgsInvalid)?;
             }
             check_message_scope(token, op, &args, &scope)?;
-            (
-                journal::read_detail(token, op, &scope),
-                ReadOperation::Call {
-                    op: op.into(),
-                    args,
-                    scope,
-                },
-            )
+            ReadOperation::Call {
+                op: op.into(),
+                args,
+                scope,
+            }
         }
-        SCOPE_CHOICES => (
-            journal::choices_detail(token),
-            ReadOperation::choices(params),
-        ),
+        SCOPE_CHOICES => ReadOperation::choices(params),
         SETUP => {
             assert!(plane.helpers.is_some(), "setup runs only on the helper");
-            (
-                json!({"event": "fixture.setup", "token": token.as_str()}),
-                ReadOperation::Setup,
-            )
+            ReadOperation::Setup
         }
         _ => unreachable!("unknown reader fixture"),
     };
     plane
-        .journaled_read(browser, facts, detail, token, gate, operation, || Ok(()))
+        .read(token, gate, operation, || Ok(()))
         .await
         .map(|result| result.map(wire_read))
 }
@@ -565,7 +550,7 @@ async fn default_adapters_never_advertise_available_and_manifest_is_unchanged() 
 async fn assert_pending(method: &str, route: AcceptedBindFacts, code: &str) {
     let source = Arc::new(FakeStatus::default());
     let planes = fixture(source.clone(), platform());
-    let before = planes.browser.journal_export_for_test().await;
+    let before = planes.activity_lines_for_test();
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method": method}))));
     let holder = planes
         .management
@@ -588,7 +573,7 @@ async fn assert_pending(method: &str, route: AcceptedBindFacts, code: &str) {
     assert_refusal(&reply, code);
     assert_eq!(start.elapsed(), std::time::Duration::from_secs(10),);
     assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(planes.browser.journal_export_for_test().await, before);
+    assert_eq!(planes.activity_lines_for_test(), before);
     drop(holder);
 }
 #[tokio::test(start_paused = true)]

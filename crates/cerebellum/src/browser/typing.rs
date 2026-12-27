@@ -232,7 +232,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         operation = returned;
         if let Err(error) = check_type_document(document.as_ref(), live) {
@@ -281,7 +281,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         operation.finish();
         let result =
@@ -327,7 +327,7 @@ impl BrowserPlane {
                 map_authorization_error(crate::authorization::AuthorizationError::NoGrant)
             }
             _ => BrowserError::Internal {
-                reason_code: JournalReasonCode::InternalFailure,
+                reason_code: FailureCode::InternalFailure,
             },
         })
     }

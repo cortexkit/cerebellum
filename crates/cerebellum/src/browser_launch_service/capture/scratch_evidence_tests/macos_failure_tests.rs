@@ -204,7 +204,7 @@ fn assert_no_follow_on_actions(fixture: &Fixture, native_actions: &[&str]) {
 
 async fn assert_profile_retained(outcome: NativeOutcome, native_actions: &[&str]) {
     let fixture = fixture_with_outcome(outcome);
-    let facts = accepted();
+    let facts = accepted_with_witness();
     let capture = run_approved_for_launch_test(&fixture.module, &facts, || false).await;
     assert_eq!(capture.reply["outcome"], "capture_launch_failed");
     assert_eq!(capture.reply["stage"], "reap", "{}", capture.reply);
@@ -241,6 +241,12 @@ async fn assert_profile_retained(outcome: NativeOutcome, native_actions: &[&str]
     assert_no_follow_on_actions(&fixture, native_actions);
 }
 
+fn accepted_with_witness() -> AcceptedBindFacts {
+    let mut facts = accepted();
+    facts.identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
+    facts
+}
+
 #[test]
 fn native_spawn_cleanup_unproven_keeps_capture_scratch() {
     with_watchdog(|| {
@@ -267,7 +273,8 @@ fn ordinary_native_spawn_failure_disposes_capture_scratch() {
         let fixture = fixture_with_outcome(NativeOutcome::SpawnFails(SpawnError::Spawn(
             SYNTHETIC_SPAWN_ENOENT,
         )));
-        let capture = run_approved_for_launch_test(&fixture.module, &accepted(), || false).await;
+        let capture =
+            run_approved_for_launch_test(&fixture.module, &accepted_with_witness(), || false).await;
         assert_eq!(capture.reply["outcome"], "capture_launch_failed");
         assert_eq!(capture.reply["stage"], "readiness_error_mapping");
         assert_eq!(fixture.fs.profile_delete_attempts.load(SeqCst), 1);

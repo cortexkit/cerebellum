@@ -52,9 +52,12 @@ an ordinary click or edit.
 Cerebellum refuses to type into password and payment fields and blocks key
 combinations that would end your session. You can revoke approvals in Alfonso.
 
-Every action is written to an audit journal before it runs, so an interrupted
-action leaves a record. The journal never stores typed text, page text or
-screen text.
+Cerebellum keeps a log of what your Fonsos do in browsers and apps: which
+Fonso, which site or app, which action and how it ended. It never keeps typed
+text or anything from a page or window. The log holds up to 10 MB, stays on
+this computer and isn't backed up. You can delete the `activity` folder in
+Cerebellum's data folder at any time. When you delete a Fonso, its lines stay
+in the log until newer ones push them out.
 
 ## Platforms
 

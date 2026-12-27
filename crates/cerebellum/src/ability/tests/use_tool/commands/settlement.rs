@@ -119,9 +119,9 @@ async fn a_running_key_and_a_restarted_started_record_never_run_a_second_send() 
     assert_eq!(sends.load(Ordering::SeqCst), 1);
     let rows = audit(&f).await;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["command"], "send");
-    assert_eq!(rows[0]["outcome"], "sent");
-    assert_eq!(rows[1]["outcome"], "ability_card_unsupported");
+    assert_eq!(rows[0]["what"], "send");
+    assert_eq!(rows[0]["how"], "sent");
+    assert_eq!(rows[1]["how"], "ability_card_unsupported");
 }
 
 #[tokio::test]
@@ -377,8 +377,8 @@ async fn late_worker_ends_its_guard_and_audits_actual_outcome_after_the_outer_te
     .await
     .unwrap();
     assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0]["command"], "send");
-    assert_eq!(audit[0]["outcome"], "withdrawn");
+    assert_eq!(audit[0]["what"], "send");
+    assert_eq!(audit[0]["how"], "withdrawn");
     assert_eq!(
         guard
             .lock()

@@ -12,15 +12,14 @@ use crate::{
     },
 };
 
-use super::{refusal, Audit, Call, Failure};
+use super::{refusal, Call, Failure};
 
 pub(super) async fn read(
     call: &Call<'_>,
     request: Request,
     guard: &Arc<InvocationGuard>,
-    audit: &mut Audit,
 ) -> Result<Value, Failure> {
-    let result = guarded(call, request, guard, audit).await;
+    let result = guarded(call, request, guard).await;
     guard.end(if result.is_ok() { "ok" } else { "refused" });
     result
 }
@@ -29,7 +28,6 @@ async fn guarded(
     call: &Call<'_>,
     request: Request,
     guard: &Arc<InvocationGuard>,
-    audit: &mut Audit,
 ) -> Result<Value, Failure> {
     let Some(worker) = call.planes.mail_address.as_ref() else {
         return Err(refusal("internal_error"));
@@ -46,7 +44,6 @@ async fn guarded(
             key,
         );
     }
-    audit.asked_mail = true;
     let reader = Reader {
         worker,
         address,

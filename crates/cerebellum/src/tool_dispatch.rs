@@ -183,23 +183,20 @@ async fn capture_browser_login_inner(
             module.note_detached();
         }
         // A capture stopped here ends as cancelled, which settles the saved
-        // hold as interrupted.
-        let outcome = if handed_over {
-            browser::activity::record(
-                &activity,
-                &identity,
-                flow.as_deref(),
-                "browser.capture_login",
-                None,
-                async {
-                    browser::activity::at(&capture_origin);
-                    running.await
-                },
-            )
-            .await
-        } else {
-            running.await
-        };
+        // hold as interrupted. The call's own record ended with the handover, so
+        // the capture's end gets one, too.
+        let outcome = browser::activity::record(
+            &activity,
+            &identity,
+            flow.as_deref(),
+            "browser.capture_login",
+            None,
+            async {
+                browser::activity::at(&capture_origin);
+                running.await
+            },
+        )
+        .await;
         let ending = if outcome.deposit_unknown {
             journal::call_records::HandoffEnding::Unknown
         } else {

@@ -250,7 +250,7 @@ async fn fill_released(
         .signed_in
         .record(&identity.agent_project_id, &profile, &plan.origin)
         .map_err(|_| BrowserError::Internal {
-            reason_code: crate::journal::JournalReasonCode::InternalFailure,
+            reason_code: crate::browser::FailureCode::InternalFailure,
         })?;
     planes
         .browser

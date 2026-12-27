@@ -270,7 +270,7 @@ async fn turn_ended_for_one_session_hides_its_badge_and_not_another() {
     assert_eq!(reply.header.ty, FrameType::Response);
     assert_eq!(body(&reply), json!({"acknowledged": true}));
     assert_eq!(hidden(&mut lines), ["agent-a"]);
-    assert!(planes.browser.journal_export_for_test().await.is_empty());
+    assert!(planes.activity_lines_for_test().is_empty());
     vectors::check(
         "acknowledged",
         "head-a drew agent-a's badge",

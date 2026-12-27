@@ -17,6 +17,7 @@ use crate::grant_revokes::FirstDrain;
 pub(crate) struct SavedRule {
     pub(crate) id: String,
     /// False when the same rule was there already.
+    #[cfg(test)]
     pub(crate) created: bool,
     /// False while the shared records pause: no permission lets an email go then, not even
     /// one of this computer. So the answer itself has to.
@@ -195,6 +196,7 @@ impl Store {
                 tie(&mut rules.state, &id);
                 Ok(SavedRule {
                     id,
+                    #[cfg(test)]
                     created: false,
                     counts,
                 })
@@ -227,6 +229,7 @@ impl Store {
         };
         Ok(SavedRule {
             id: rule.rule_id.clone(),
+            #[cfg(test)]
             created: true,
             counts,
         })

@@ -12,6 +12,7 @@ use cerebellum_ability::{
     package::{mail_address_texts::NEW_MAIL_TOOL, MAIL_ADDRESS},
     tokens::Platform,
 };
+use cerebellum_core::activity::Place;
 use serde_json::{json, Value};
 use subc_protocol::{
     call_mode::CallMode,
@@ -29,7 +30,6 @@ use crate::{
     ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard, StoreError},
     ability_runtime::{refusal, Failure},
     ability_use::{self, KeptGrant},
-    journal::JournalError,
     AcceptedBindFacts, ModuleError, Planes, TerminalArbiter,
 };
 
@@ -131,7 +131,6 @@ pub(crate) async fn handle(
     if let Some(permission) = &permission {
         permission.end(if result.is_ok() { "ok" } else { "refused" });
     }
-    let recorded = record(planes, facts, &result, started).await;
     #[cfg(test)]
     if let Some(hook) = &planes.management.ability_access_fixture.audit_written {
         hook();
@@ -139,9 +138,7 @@ pub(crate) async fn handle(
     if call.gate.gate.stopped() || planes.routes.get(h.channel, h.epoch).is_none() {
         return Ok(());
     }
-    // Writing the journal entry can take time, and the person can take the
-    // address away meanwhile. The entry keeps saying how the check ended; the
-    // address, the count and the cursor don't leave without the permission.
+    // The address, the count and the cursor don't leave without the permission.
     let result = match permission
         .as_ref()
         .map(|permission| permission.check_grant())
@@ -162,9 +159,9 @@ pub(crate) async fn handle(
             kept.clone(),
         );
     }
+    record(planes, facts, &result);
     let reply = match result {
-        Ok(new) if recorded.is_ok() => serde_json::to_value(new).map_err(ModuleError::Json)?,
-        Ok(_) => json!({"outcome": "journal_unavailable"}),
+        Ok(new) => serde_json::to_value(new).map_err(ModuleError::Json)?,
         Err(Failure::Reply(reply)) => reply,
         Err(Failure::Stopped) => return Ok(()),
         Err(Failure::CommitInProgress) => {
@@ -333,27 +330,23 @@ fn cursor(arguments: Option<&Value>) -> Result<Option<&str>, Failure> {
     read().ok_or_else(|| Failure::Reply(ability::args_invalid()))
 }
 
-async fn record(
-    planes: &Planes,
-    facts: &AcceptedBindFacts,
-    result: &Result<NewMail, Failure>,
-    started: Instant,
-) -> Result<(), JournalError> {
+fn record(planes: &Planes, facts: &AcceptedBindFacts, result: &Result<NewMail, Failure>) {
     let outcome = match result {
         Ok(_) => "ok",
         Err(Failure::Reply(reply)) => reply["outcome"].as_str().expect("typed refusal"),
         Err(Failure::CommitInProgress) => "unavailable",
         Err(Failure::Stopped) => "stopped",
     };
-    let mut detail = json!({
-        "event": NAME,
-        "ability": MAIL_ADDRESS,
-        "outcome": outcome,
-        "duration_ms": started.elapsed().as_millis() as u64,
-    });
-    if let Ok(new) = result {
-        detail["count"] = json!(new.count);
-        detail["more"] = json!(new.more);
-    }
-    ability_use::commit_audit(&planes.browser, ability_use::audit_identity(facts), detail).await
+    let count = result
+        .as_ref()
+        .ok()
+        .and_then(|new| usize::try_from(new.count).ok());
+    ability::activity::note(
+        &planes.activity,
+        facts,
+        NAME,
+        Place::ability(MAIL_ADDRESS),
+        outcome,
+        count,
+    );
 }

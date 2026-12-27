@@ -2066,7 +2066,8 @@ impl CaptureModule {
             return record.refused("consent_unavailable", json!({"reason":"grant_store_unavailable", "remedy":"The consent registry could not be saved; retry when storage is available."}));
         }
         let invocation = crate::grant_enforcement::current_invocation();
-        let effect = crate::browser::activity::EffectContext::capture(&call.accepted.identity);
+        let effect = crate::browser::activity::EffectContext::capture(&call.accepted.identity)
+            .taken_back_by_the_call();
         let slot = custody.clone();
         let launched = tokio::task::spawn_blocking(move || {
             // The Windows session can change while the person answers the card.
@@ -2139,7 +2140,8 @@ impl CaptureModule {
                 &origin,
                 &call.cancelled,
                 handoff,
-                crate::browser::activity::EffectContext::capture(&call.accepted.identity),
+                crate::browser::activity::EffectContext::capture(&call.accepted.identity)
+                    .taken_back_by_the_call(),
             )
             .await;
         let end = match end {

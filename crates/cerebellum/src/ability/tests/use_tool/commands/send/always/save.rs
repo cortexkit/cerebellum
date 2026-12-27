@@ -75,9 +75,10 @@ async fn a_verified_answer_saves_the_rule_before_the_message_is_made_and_then_se
         // A restart finds the same rule.
         assert_eq!(disk.open().list(None).await.unwrap(), saved);
         let row = audited(&f).await;
-        assert_eq!(row["rule_id"], rule.rule_id);
-        assert_eq!(row["rule_source"], "card_answer");
-        assert_eq!(row["review_id"], review);
+        assert_eq!(row["how"], "sent");
+        let log = f.planes.activity_lines_for_test();
+        assert!(!log.contains(&rule.rule_id));
+        assert!(!log.contains(&review));
 
         // The same call key repeats the reply and nothing else.
         assert_eq!(send(&f, TO_ZOE).await, reply);
@@ -282,7 +283,7 @@ pub(super) async fn assert_nothing_happened(f: &Fixture, fake: &Fake, outcome: &
     assert_eq!(fake.steps(), [Accounts, ReReadAccounts]);
     evidence(fake, false, false);
     let row = audited(f).await;
-    assert_eq!(row["outcome"], outcome);
+    assert_eq!(row["how"], outcome);
     assert!(row.get("rule_id").is_none());
 }
 
@@ -440,8 +441,11 @@ async fn a_send_that_fails_after_the_save_says_that_the_rule_stays() {
         let saved = disk.open().list(None).await.unwrap();
         assert_eq!(saved.len(), 1, "{step:?}");
         let row = audited(&f).await;
-        assert_eq!(row["outcome"], outcome);
-        assert_eq!(row["rule_id"], saved[0].rule_id);
+        assert_eq!(row["how"], outcome);
+        assert!(!f
+            .planes
+            .activity_lines_for_test()
+            .contains(&saved[0].rule_id));
         fake.clear_signatures();
         writes(&fake, usize::from(outcome == "uncertain"));
     }

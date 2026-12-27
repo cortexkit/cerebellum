@@ -332,7 +332,7 @@ impl AgentGrants {
         let id = read["record"]["id"].as_str().unwrap_or_default();
         // The email rules first, then the records, as for every step.
         let mut mail = self.fleet.mail().lock().await;
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             let asked = asked.map(|(tap, at)| match at.elapsed() {
                 since if since > TAP_ANSWER_LASTS => Tap::Unknown,
@@ -406,7 +406,7 @@ impl AgentGrants {
         // leave its group while this waits for them, so what was asked is looked at
         // only afterwards.
         let mut mail = self.fleet.mail().lock().await;
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             let answers = !from_before && records.is_answered_by(request);
             self.fleet_step_locked(&mut mail, &mut records, None, |work| {
