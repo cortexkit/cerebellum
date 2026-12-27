@@ -341,7 +341,7 @@ async fn the_fronting_lock_serializes_fronts_and_stops_busy_at_its_limit() {
     );
     assert_eq!(
         queued.elapsed(),
-        Duration::from_millis(crate::budgets::FRONTING_LOCK_WAIT_MS)
+        Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS)
     );
     assert_eq!(
         not_fronted_reason(FrontingStop::FrontingLockTimedOut),
@@ -613,7 +613,7 @@ impl Screen {
                 front_delay_ms: None,
                 pending_front_at: None,
                 late_watch_gate: None,
-                late_watch_after_ms: crate::budgets::FRONTING_BRACKET_MS
+                late_watch_after_ms: crate::computer_capability::budgets::FRONTING_BRACKET_MS
                     + cerebellum_computer::dispatch::RESTORE_WAIT_MS,
                 coverage_start_ms: 0,
                 restore_started: None,
@@ -1954,7 +1954,7 @@ async fn a_busy_lock_stops_a_front_at_its_limit_and_never_holds_an_ordinary_pres
     assert_eq!(reply["fronting"]["not_fronted_reason"], "fronting_busy");
     assert_eq!(
         started.elapsed(),
-        Duration::from_millis(crate::budgets::FRONTING_LOCK_WAIT_MS)
+        Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS)
     );
 
     let rig = rig.with_mode(AppUse::Background);
@@ -4475,7 +4475,8 @@ async fn a_new_app_call_before_watcher_start_still_ends_the_pending_watch() {
     assert_eq!(rig.screen.log(), ["front:4242"]);
     assert_eq!(
         rig.screen.state().now,
-        crate::budgets::FRONTING_BRACKET_MS + cerebellum_computer::dispatch::RESTORE_WAIT_MS
+        crate::computer_capability::budgets::FRONTING_BRACKET_MS
+            + cerebellum_computer::dispatch::RESTORE_WAIT_MS
     );
 }
 
@@ -4489,7 +4490,7 @@ async fn chord_landing_after_its_bound(
     rig.read().await;
     {
         let mut state = rig.screen.state();
-        state.front_delay_ms = Some(crate::budgets::FRONTING_BRACKET_MS + 9);
+        state.front_delay_ms = Some(crate::computer_capability::budgets::FRONTING_BRACKET_MS + 9);
         configure(&mut state);
     }
     let terminal = under_terminal();

@@ -1629,7 +1629,7 @@ where
     handle_frame(cancel(), &tx, &planes).await.unwrap();
     let reply = rx.recv().await.unwrap();
     assert!(
-        cancelled_at.elapsed() <= Duration::from_millis(budgets::RELEASE_BUDGET_MS),
+        cancelled_at.elapsed() <= Duration::from_millis(crate::budgets::RELEASE_BUDGET_MS),
         "release and restore share one RELEASE_BUDGET_MS"
     );
     serde_json::from_slice(&reply.body).unwrap()
@@ -1938,7 +1938,7 @@ async fn a_restore_unfinished_at_the_budget_is_reported_failed_and_its_owner_fin
     }
     // The decision is blocked in its restore request; let the shared
     // budget run out under it.
-    tokio::time::advance(Duration::from_millis(budgets::RELEASE_BUDGET_MS)).await;
+    tokio::time::advance(Duration::from_millis(crate::budgets::RELEASE_BUDGET_MS)).await;
     let reply = rx.recv().await.unwrap();
     let reply: Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(reply["outcome"], "restore_failed");

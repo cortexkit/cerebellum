@@ -190,6 +190,8 @@ dispatch_sources = (
     "manifest.rs", "authorization.rs", "agent_grants*", "grant_enforcement.rs",
     "permission*", "call_*", "blocking_permits.rs",
     "budgets.rs", "consent*", "cingulate_client/*", "terminal_arbiter.rs",
+    "ability/budgets.rs", "user_browser/budgets.rs",
+    "browser/budgets.rs", "computer_capability/budgets.rs",
     "computer_capability/restore/*", "computer_capability/app_launch/*",
     "turn_ended.rs",
 )

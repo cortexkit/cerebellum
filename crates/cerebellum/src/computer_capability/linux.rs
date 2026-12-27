@@ -2243,10 +2243,11 @@ pub(super) fn with_keyboard_readback<T>(
 
 #[cfg(feature = "desk-probe")]
 pub(super) fn trace_keyboard_bound(bound_ms: Option<u64>, app_grant: bool) {
-    let (path, line) = crate::budgets::FRONTING_BRACKET_SOURCE;
+    let (path, line) = crate::computer_capability::budgets::FRONTING_BRACKET_SOURCE;
     match (bound_ms, app_grant) {
-        (Some(ms @ crate::budgets::X11_TYPING_FRONTING_BRACKET_MS), true) => {
-            let (path, line) = crate::budgets::X11_TYPING_FRONTING_BRACKET_SOURCE;
+        (Some(ms @ crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS), true) => {
+            let (path, line) =
+                crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_SOURCE;
             desk_trace::note(
                 "keyboard",
                 "input bound source",
@@ -2650,10 +2651,10 @@ impl LinuxDriver {
             subscribe: &|deadline| focused.subscribe(selected_bus.as_ref()?, deadline),
             requires_focus_anchor: focused.requires_focus_anchor(),
             restore_request_reserve: (max_front_ms
-                == Some(crate::budgets::X11_TYPING_FRONTING_BRACKET_MS)
+                == Some(crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS)
                 && matches!(request.action, SyntheticAction::TypeText { .. }))
             .then_some(Duration::from_millis(
-                crate::budgets::RESTORE_PREPARATION_RESERVE_MS,
+                crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
             )),
         };
         if let (Some(bound), Some(hooks)) = (max_front_ms, hooks.as_mut()) {

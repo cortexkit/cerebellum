@@ -1,5 +1,7 @@
 //! Internal readers and pick listings for personal-data abilities.
 
+pub(crate) mod budgets;
+
 use std::sync::Arc;
 
 use cerebellum_ability::{

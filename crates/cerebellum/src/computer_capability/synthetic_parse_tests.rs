@@ -549,7 +549,7 @@ fn the_frozen_request_bounds_are_enforced() {
 
 #[test]
 fn paced_type_runtime_limit_counts_unicode_characters() {
-    let limit = crate::budgets::TYPE_MAX_CHARACTERS;
+    let limit = crate::computer_capability::budgets::TYPE_MAX_CHARACTERS;
     let accepted = "🦀".repeat(limit);
     assert!(parse(
         ComputerCapability::Type,

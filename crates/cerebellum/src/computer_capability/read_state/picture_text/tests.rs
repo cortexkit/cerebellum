@@ -288,7 +288,7 @@ impl Read {
 }
 
 fn tree_phase() -> Duration {
-    Duration::from_millis(crate::budgets::AX_TREE_PHASE_MS)
+    Duration::from_millis(crate::computer_capability::budgets::AX_TREE_PHASE_MS)
 }
 
 struct Request {

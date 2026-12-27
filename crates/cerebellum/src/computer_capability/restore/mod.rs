@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::budgets;
 use crate::egress::request_id;
 use crate::terminal_arbiter::{discard_panic, TerminalArbiter, TerminalCause, TerminalState};
-use crate::{budgets, wall_clock_ms};
+use crate::wall_clock_ms;
 
 pub(crate) mod computer_stop;
 mod late_fronting;

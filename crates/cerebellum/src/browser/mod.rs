@@ -8,6 +8,7 @@
 pub(crate) mod ability_reach;
 mod action_readback;
 pub(crate) mod activity;
+pub(crate) mod budgets;
 mod click;
 pub mod document_network;
 pub(crate) mod dom_layout;
@@ -32,12 +33,11 @@ mod user_result;
 pub(crate) use user_result::validate_user_browser_result;
 pub(crate) mod zoom;
 use crate::tool_result::refusal_text;
-use zoom::zoom_target;
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
+use zoom::zoom_target;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};

@@ -10,7 +10,7 @@ use cerebellum_computer::fronting_clock::{advance, now, FakeClock};
 use std::time::Instant;
 
 /// The production bracket bound, in milliseconds.
-const BOUND_MS: u64 = crate::budgets::FRONTING_BRACKET_MS;
+const BOUND_MS: u64 = crate::computer_capability::budgets::FRONTING_BRACKET_MS;
 
 fn cutoff_screen() -> Screen {
     Screen {

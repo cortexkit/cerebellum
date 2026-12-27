@@ -122,7 +122,13 @@ async fn a_focus_that_moves_behind_the_second_front_refuses() {
 /// shortcut and the way back.
 #[tokio::test]
 async fn an_answer_that_takes_too_long_sends_nothing() {
-    for (takes_ms, posts) in [(5, 1), (crate::budgets::FRONTING_BRACKET_MS + 1, 0)] {
+    for (takes_ms, posts) in [
+        (5, 1),
+        (
+            crate::computer_capability::budgets::FRONTING_BRACKET_MS + 1,
+            0,
+        ),
+    ] {
         let rig = mail_rig(AppUse::Background).await;
         let screen = rig.screen.clone();
         rig.desk.state().on_focus_read = Some(support::DeskHook(Arc::new(move || {

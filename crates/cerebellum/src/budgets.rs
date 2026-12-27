@@ -5,6 +5,50 @@ use std::time::{Duration, Instant};
 
 use crate::management;
 
+use crate::ability::budgets::ABILITY_GRANT_CONFIRM_MS;
+pub use crate::ability::budgets::{
+    MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS, MANAGEMENT_ABILITY_ACCESS_CHOICES,
+    MANAGEMENT_ABILITY_ACCESS_GET, MANAGEMENT_ABILITY_ACCESS_GRANT,
+    MANAGEMENT_ABILITY_ACCESS_GUIDES, MANAGEMENT_ABILITY_ACCESS_LIST,
+    MANAGEMENT_ABILITY_ACCESS_REVOKE,
+};
+use crate::browser::budgets::max_user_action_ms;
+pub use crate::browser::budgets::{
+    browser, user_browser, user_browser_call, user_consent_count, ATTACHMENT_MS,
+    AX_CHILDREN_PHASE_MS, BRIDGE_TURN_MS, BROWSER_ACTIONS, BROWSER_CLAIM_TAB, BROWSER_CLICK,
+    BROWSER_CLICK_POINT, BROWSER_CLOSE, BROWSER_DETECT_MS, BROWSER_LAUNCH, BROWSER_LAUNCH_MS,
+    BROWSER_NAVIGATE, BROWSER_NAVIGATE_ONLY, BROWSER_OPEN_TAB, BROWSER_RELEASE_TAB,
+    BROWSER_SCREENSHOT, BROWSER_SCROLL, BROWSER_SNAPSHOT, BROWSER_STATUS, BROWSER_TYPE,
+    CDP_RELEASE_MS, CDP_STEP_MS, CLICK_CANDIDATES_PHASE_MS, COMMITTED_DOCUMENT_MS,
+    DIALOG_DISMISS_PHASE_MS, EXIT_OBSERVATION_MS, FRAME_DISCOVERY_PHASE_MS, FRAME_POINT_PHASE_MS,
+    FRAME_SNAPSHOT_PHASE_MS, HANDOFF_CLOSE_MS, HANDOFF_OPEN_EVIDENCE_MS, HANDOFF_PRESENT_MS,
+    IMPORT_DISCOVERY_PHASE_MS, IMPORT_TRANSFER_MS, LOGIN_VERIFY_MS, MAX_BLOCKING_WORKERS_BROWSER,
+    NAVIGATION_SETTLE_MS, TEARDOWN_MS, TERMINATION_GRACE_MS, USER_BROWSER_ACTIONS, USER_CLAIM_TAB,
+    USER_CLICK, USER_CLICK_POINT, USER_CLOSE, USER_NAVIGATE, USER_OPEN_GRANT, USER_OPEN_TAB,
+    USER_PRESENT, USER_RESUME, USER_REVOKE_ACCESS, USER_SCREENSHOT, USER_SCROLL, USER_SNAPSHOT,
+    USER_STATUS, USER_TYPE, USER_UNSUPPORTED, VAULT_DEPOSIT_MS,
+};
+pub use crate::computer_capability::budgets::{
+    computer, AX_MENU_PHASE_MS, AX_STEP_MS, AX_TREE_PHASE_MS, CAPTURE_IMAGE_MS, COMPUTER_ACTIONS,
+    COMPUTER_KEYS, COMPUTER_LIST_APPS, COMPUTER_OBSERVE_MS, COMPUTER_OPEN_APP,
+    COMPUTER_PRESS_ELEMENT, COMPUTER_PRESS_POINT, COMPUTER_READ_STATE, COMPUTER_SETTLE_MS,
+    COMPUTER_TAKEOVER_CLICK, COMPUTER_TAKEOVER_DRAG, COMPUTER_TAKEOVER_MOVE,
+    COMPUTER_TAKEOVER_SCROLL, COMPUTER_TYPE, COMPUTER_WAIT, COMPUTER_WRITE_TEXT, CURSOR_ARRIVAL_MS,
+    DRAG_OBSERVE_MS, ENABLE_POLL_MS, FRONTING_BRACKET_MS, FRONTING_LOCK_WAIT_MS, FRONTING_READ_MS,
+    FRONT_WAIT_MS, INVENTORY_MS, KEYS_OBSERVE_MS, LATE_ACTIVATION_WATCH_MS,
+    MAX_BLOCKING_WORKERS_COMPUTER, MAX_ELEMENT_PRESSES, MOVE_OBSERVE_MS, OPEN_APP_LAUNCH_MS,
+    PICTURE_READ_LIFETIME_MS, RESOLUTION_LIMIT_MS, RESTORE_AX_MS,
+    RESTORE_PREPARATION_RESERVE_MAX_MS, RESTORE_PREPARATION_RESERVE_MS,
+    RESTORE_PREPARATION_SLACK_MS, SCROLL_OBSERVE_MS, SHELL_RETRY_PHASE_MS, SYNTHETIC_POST_PHASE_MS,
+    SYNTHETIC_RELEASE_MS, TYPE_CHARACTER_INTERVAL_MS, TYPE_MAX_CHARACTERS, TYPE_POST_PHASE_MS,
+    WAIT_MS,
+};
+pub use crate::user_browser::budgets::{
+    USER_CLICK_PLANS, USER_CLICK_POINT_PLANS, USER_CONSENT_MS, USER_NAVIGATE_PLANS,
+    USER_NAVIGATION_READ_MS, USER_PLAN_ALLOWANCE_MS, USER_QUEUE_MS, USER_REPLY_MS,
+    USER_SCREENSHOT_PLANS, USER_SCROLL_PLANS, USER_SNAPSHOT_PLANS, USER_TYPE_PLANS,
+};
+
 pub const CONSENT_PARK_LIMIT_MS: u64 = 120_000;
 pub const HANDOFF_DURATION_MS: u64 = 600_000;
 pub const COMPUTER_MAX_PARK_MS: u64 = CONSENT_PARK_LIMIT_MS;
@@ -14,155 +58,8 @@ pub const TARGET_CHECK_MS: u64 = 2_000;
 pub const CODE_IDENTITY_MS: u64 = 2_000;
 pub const GRANT_LOOKUP_MS: u64 = 1_000;
 pub const PREFLIGHT_MS: u64 = TARGET_CHECK_MS + CODE_IDENTITY_MS + GRANT_LOOKUP_MS;
-pub const AX_STEP_MS: u64 = 1_000;
-pub const AX_TREE_PHASE_MS: u64 = 1_000;
-pub const AX_MENU_PHASE_MS: u64 = 1_000;
-// A read that finds a window showing only its own buttons waits once and
-// reads that window again, bounded like the tree read.
-pub const SHELL_RETRY_PHASE_MS: u64 =
-    cerebellum_computer::app_state::source::SHELL_RETRY_DELAY_MS + AX_TREE_PHASE_MS;
-pub const COMPUTER_SETTLE_MS: u64 = 500;
-/// An action that shows the agent's badge waits for the badge to arrive on
-/// the element before it acts, so the click and the badge's tap animation
-/// happen together. This is the longest that wait can be: the badge's
-/// geometry read, then its longest animation (a first appearance's entry; a
-/// glide is shorter). Taken from the cursor's own timeline, so a change to
-/// the entry or glide timing changes this budget with it.
-pub const CURSOR_ARRIVAL_MS: u64 =
-    crate::computer_capability::cursor::ARRIVAL_CAP.as_millis() as u64;
-pub const COMPUTER_OBSERVE_MS: u64 = 1_000;
-pub const KEYS_OBSERVE_MS: u64 = 1_500;
-pub const MOVE_OBSERVE_MS: u64 = 200;
-pub const DRAG_OBSERVE_MS: u64 = 2_000;
-pub const SCROLL_OBSERVE_MS: u64 = 500;
-pub const FRONTING_READ_MS: u64 = 300;
-/// Needs-front app-grant bracket (shortcuts and pictures), counted from the
-/// front request to its deadline. After the deadline nothing new is posted
-/// or captured, and by the deadline the restore of the previous application
-/// has been requested. Whether and when that restore is confirmed is
-/// reported (the bracket's measured interval), not promised within this
-/// bound. The vocabulary row's `maximum_fronting_bracket_interval_ms`
-/// describes the takeover bracket; app-grant needs-front shortcuts use this
-/// budget instead.
-pub const FRONTING_BRACKET_MS: u64 = 200;
-#[cfg(all(target_os = "linux", feature = "desk-probe"))]
-pub(crate) const FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
-/// Linux X11 app-grant typing, from the front request to the deadline for
-/// requesting the restore. No new down is committed after +950 ms; its write
-/// uses the 1 s held-input I/O bound. The restore is conditional: it
-/// is declined on person input, on input the front may still hold, or when
-/// the target is no longer the proven active window, and its confirmation is
-/// reported rather than promised within this bound.
-#[cfg(target_os = "linux")]
-pub(crate) const X11_TYPING_FRONTING_BRACKET_MS: u64 = 1_000;
-#[cfg(all(target_os = "linux", feature = "desk-probe"))]
-pub(crate) const X11_TYPING_FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
-/// Windows app-grant typing and shortcuts, for each piece of up to 32 UTF-16
-/// units, from the front request to the deadline for sending new input.
-/// The driver can wait longer for input it has already sent and seen at the
-/// hook. Reading the field, sending its keys, and normally confirming the
-/// piece take more time on busy machines than `FRONTING_BRACKET_MS` allows.
-#[cfg(windows)]
-pub(crate) const WINDOWS_INPUT_FRONTING_BRACKET_MS: u64 = 500;
-/// How far before `FRONTING_BRACKET_MS` an app-use front's restore reserve
-/// starts, so that the restore request itself, not merely the start of the
-/// work leading to it, is made by the deadline. The work between the start
-/// of the owner's restore preparation and the native restore request is two
-/// frontmost readings (each a window-server window list), two reads of the
-/// hardware observer's timestamps, the previous application's start-time
-/// check and the accessibility write on an element resolved when the front
-/// was registered. The in-memory reserve adds the recent worst time spent
-/// finishing the action after the reserve starts and starting the restore
-/// thread to the recent worst preparation time through the native write.
-/// Measured on a desk
-/// (two window-list reads and a start-time read, 40 runs): median about
-/// 1 ms, 90th percentile about 5 ms, slowest 33 ms. This floor covers the
-/// slowest with room for scheduling; a preparation measured slower raises
-/// the reserve, up to `RESTORE_PREPARATION_RESERVE_MAX_MS`.
-pub const RESTORE_PREPARATION_RESERVE_MS: u64 = 50;
-/// Extra room above a measured preparation for variation in caller-side work.
-pub const RESTORE_PREPARATION_SLACK_MS: u64 = 10;
-/// The most the restore reserve starts early: half the bracket, to leave
-/// time to act. A key release unsettled at the deadline holds the restore
-/// until it settles confirmed. In-flight work may overrun the reserve or
-/// deadline, including window-server setup and focus,
-/// listing or visibility reads; event posts, auth preparation and
-/// `AXIsProcessTrusted`; a process lookup; capture or a pixel copy while
-/// holding the lock the caller needs to mark the capture `abandoned` on
-/// timeout; thread creation; and the restore's own write.
-/// An owner that never returns cannot restore or hand off the obligation.
-/// If it returns past the deadline before writing, the first restore write
-/// is refused and terminal cleanup can start the late watch.
-pub const RESTORE_PREPARATION_RESERVE_MAX_MS: u64 = 100;
-/// How long a fronted picture read may keep the fronting lock from its
-/// start. Its pixels are refused past `FRONTING_BRACKET_MS` anyway; this
-/// bounds only how long a read whose synchronous step never returns can
-/// keep every other front waiting. Past it the lock is released as for a
-/// read whose capture timed out, and module health counts the read
-/// (`pictureReadsPastLifetime`).
-pub const PICTURE_READ_LIFETIME_MS: u64 = 5_000;
-// Bringing the target app to the front, for an action that needs it there.
-// Only one call fronts an app at a time, process-wide; a caller waits this
-// long for that lock, then stops with `fronting_busy`.
-pub const FRONTING_LOCK_WAIT_MS: u64 = 1_000;
-// The longest an action waits for its target to come to the front, whether it
-// stays there (foreground mode) or is put back afterwards.
-pub const FRONT_WAIT_MS: u64 = 300;
-// A press on an element that is disabled while its app is in the background
-// fronts the app, then polls the element for this long until it is enabled.
-pub const ENABLE_POLL_MS: u64 = 500;
-// Putting the previously frontmost app back has its own accessibility budget,
-// so a call whose work time has run out can still restore.
-pub const RESTORE_AX_MS: u64 = 300;
-// A task for one pending activation, never an idle timer. The desk probe's
-// request-to-landing latency distribution will determine this allowance.
-pub const LATE_ACTIVATION_WATCH_MS: u64 = 5_000;
-pub const SYNTHETIC_POST_PHASE_MS: u64 = 5_000;
-// An editor whose content is controlled by page script (Discord's search box,
-// for one) re-renders after each character; a character that arrives before
-// that render lands at the caret's old position, so fast typing comes out
-// reversed. Twenty milliseconds leaves more than one 60-Hz render frame
-// between character pairs.
-pub const TYPE_CHARACTER_INTERVAL_MS: u64 = 20;
-// Callers give up on a call after about 60 seconds. The typing itself must
-// leave room within that for admission, the on-screen agent cursor gliding to
-// the field before the first key, and reading the field back afterwards, so
-// pacing plus the existing posting overhead get 45 seconds.
-pub const TYPE_POST_PHASE_MS: u64 = 45_000;
-pub const TYPE_MAX_CHARACTERS: usize =
-    ((TYPE_POST_PHASE_MS - SYNTHETIC_POST_PHASE_MS) / TYPE_CHARACTER_INTERVAL_MS) as usize;
-pub const CAPTURE_IMAGE_MS: u64 = 2_000;
-pub const INVENTORY_MS: u64 = 2_000;
-pub const OPEN_APP_LAUNCH_MS: u64 = 120_000;
-pub const WAIT_MS: u64 = 30_000;
-pub const RESOLUTION_LIMIT_MS: u64 = 2_000;
-pub const MAX_ELEMENT_PRESSES: u64 = 8;
 
-// A command has its own cap as well as the enclosing phase and call caps.
-// Variable traversals share one phase deadline; no iteration renews it.
-pub const CDP_STEP_MS: u64 = 5_000;
-pub const NAVIGATION_SETTLE_MS: u64 = 30_000;
-// Origin, evidence and fronting share the present phase. The evidence gets
-// less time so a missing reading cannot use up the time to show the window.
-pub const HANDOFF_PRESENT_MS: u64 = NAVIGATION_SETTLE_MS;
-pub const HANDOFF_OPEN_EVIDENCE_MS: u64 = 10_000;
-pub const HANDOFF_CLOSE_MS: u64 = 10_000;
-pub const FRAME_DISCOVERY_PHASE_MS: u64 = 30_000;
-pub const FRAME_SNAPSHOT_PHASE_MS: u64 = 30_000;
-pub const AX_CHILDREN_PHASE_MS: u64 = 30_000;
-pub const DIALOG_DISMISS_PHASE_MS: u64 = 30_000;
-pub const CLICK_CANDIDATES_PHASE_MS: u64 = 30_000;
-pub const FRAME_POINT_PHASE_MS: u64 = 30_000;
-pub const BROWSER_LAUNCH_MS: u64 = 30_000;
-pub const BROWSER_DETECT_MS: u64 = 10_000;
-pub const TERMINATION_GRACE_MS: u64 = 5_000;
-pub const EXIT_OBSERVATION_MS: u64 = 5_000;
-pub const TEARDOWN_MS: u64 = TERMINATION_GRACE_MS + EXIT_OBSERVATION_MS;
-pub const IMPORT_DISCOVERY_PHASE_MS: u64 = 60_000;
-pub const IMPORT_TRANSFER_MS: u64 = 60_000;
 pub const EXCLUSION_COMMAND_MS: u64 = 10_000;
-pub const LOGIN_VERIFY_MS: u64 = 10_000;
-pub const VAULT_DEPOSIT_MS: u64 = 15_000;
 
 // One store operation reserves a write, possible compaction, and sync_all.
 pub const RECORD_WRITE_MS: u64 = 2_000;
@@ -183,24 +80,9 @@ pub const SHARED_STORE_MS: u64 = STORE_MS + 3 * EXCLUSION_COMMAND_MS;
 // Admission includes waiting for a record worker and its begin write under one deadline.
 pub const CALL_RECORD_BEGIN_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 pub const CALL_RECORD_SETTLE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
-// Five keyboard releases (four modifiers and a key), plus a mouse release.
-pub const SYNTHETIC_RELEASE_MS: u64 = 6 * AX_STEP_MS;
-pub const CDP_RELEASE_MS: u64 = CDP_STEP_MS;
 pub const RELEASE_BUDGET_MS: u64 = max(SYNTHETIC_RELEASE_MS, CDP_RELEASE_MS);
 pub const BOUNDARY_SLACK_MS: u64 = 5_000;
 pub const IN_FLIGHT_MARGIN_MS: u64 = 5_000;
-// Each executing computer call holds two permits (work and release), so 8
-// lets four calls on different applications run at once, as computer calls
-// on different applications could before permits existed.
-// The bound exists to cap the threads stuck applications can hold, not to
-// serialize healthy ones; no budget or reply formula depends on it.
-pub const MAX_BLOCKING_WORKERS_COMPUTER: usize = 8;
-// A browser call likewise holds a work and a release permit from the moment it
-// acquires its conversation's lane. Each conversation drives its own session,
-// so before permits existed calls in different conversations ran in parallel;
-// with two per call, 8 lets four conversations' calls run at once. The closing of a session in execution
-// quarantine uses a control permit kept outside this pool.
-pub const MAX_BLOCKING_WORKERS_BROWSER: usize = 8;
 pub const MAX_CALL_RECORD_WORKERS: usize = 2;
 
 pub const EGRESS_BUFFER: usize = 64;
@@ -267,551 +149,11 @@ macro_rules! budget {
         pub const $id: ActionBudget = ActionBudget {
             action: $action,
             work_ms: 0 $(+ $cap * $count)+,
-            phases: &[$(Phase { name: $phase, cap_ms: $cap, count: $count }),+],
+            phases: &[$($crate::budgets::Phase { name: $phase, cap_ms: $cap, count: $count }),+],
         };
     };
 }
-
-budget!(
-    COMPUTER_READ_STATE,
-    "read_state",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("fronting_lock", FRONTING_LOCK_WAIT_MS, 1),
-        ("front", FRONT_WAIT_MS, 1),
-        ("focus", AX_STEP_MS, 1),
-        ("tree", AX_TREE_PHASE_MS, 1),
-        ("shell_retry", SHELL_RETRY_PHASE_MS, 1),
-        ("menubar", AX_MENU_PHASE_MS, 1),
-        ("fronting_read", FRONTING_READ_MS, 1),
-        ("settle", COMPUTER_SETTLE_MS, 1),
-        ("image", CAPTURE_IMAGE_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_WAIT,
-    "wait",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("poll", WAIT_MS, 1),
-        ("final_read", AX_STEP_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_OPEN_APP,
-    "open_app",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("inventory", INVENTORY_MS, 1),
-        ("url_scheme", TARGET_CHECK_MS, 1),
-        ("fronting_lock", FRONTING_LOCK_WAIT_MS, 1),
-        ("front", FRONT_WAIT_MS, 1),
-        ("launch", OPEN_APP_LAUNCH_MS, 1),
-        ("ready_read", AX_STEP_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_LIST_APPS,
-    "list_apps",
-    [
-        ("running_apps", AX_STEP_MS, 1),
-        ("installed_apps", INVENTORY_MS, 1),
-    ]
-);
-// Actions that may bring their target app to the front reserve the fronting
-// lock wait and the front wait once per call. A press also reserves, for each
-// press, the read that decides whether the element needs its app in front,
-// the poll for the element to become enabled there, and putting the
-// previously frontmost app back.
-budget!(
-    COMPUTER_PRESS_ELEMENT,
-    "press_element",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("needs_front_read", AX_STEP_MS, MAX_ELEMENT_PRESSES),
-        ("cursor_arrival", CURSOR_ARRIVAL_MS, MAX_ELEMENT_PRESSES),
-        ("fronting_lock", FRONTING_LOCK_WAIT_MS, 1),
-        ("front", FRONT_WAIT_MS, 1),
-        ("enable_poll", ENABLE_POLL_MS, MAX_ELEMENT_PRESSES),
-        ("press", AX_STEP_MS, MAX_ELEMENT_PRESSES),
-        ("settle", COMPUTER_SETTLE_MS, MAX_ELEMENT_PRESSES),
-        ("restore", RESTORE_AX_MS, MAX_ELEMENT_PRESSES),
-        ("observe", COMPUTER_OBSERVE_MS, MAX_ELEMENT_PRESSES),
-    ]
-);
-budget!(
-    COMPUTER_PRESS_POINT,
-    "press_point",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("hit_test", AX_STEP_MS, 1),
-        ("needs_front_read", AX_STEP_MS, 1),
-        ("cursor_arrival", CURSOR_ARRIVAL_MS, 1),
-        ("fronting_lock", FRONTING_LOCK_WAIT_MS, 1),
-        ("front", FRONT_WAIT_MS, 1),
-        ("enable_poll", ENABLE_POLL_MS, 1),
-        ("press", AX_STEP_MS, 1),
-        ("settle", COMPUTER_SETTLE_MS, 1),
-        ("restore", RESTORE_AX_MS, 1),
-        ("observe", COMPUTER_OBSERVE_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_WRITE_TEXT,
-    "write_text",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("target", AX_STEP_MS, 1),
-        ("cursor_arrival", CURSOR_ARRIVAL_MS, 1),
-        ("fronting_lock", FRONTING_LOCK_WAIT_MS, 1),
-        ("front", FRONT_WAIT_MS, 1),
-        ("write", AX_STEP_MS, 1),
-        ("web_post", TYPE_POST_PHASE_MS, 1),
-        ("read_back", AX_STEP_MS, 1),
-        ("settle", COMPUTER_SETTLE_MS, 1),
-        ("observe", COMPUTER_OBSERVE_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_TYPE,
-    "type",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("security", AX_STEP_MS, 1),
-        ("cursor_arrival", CURSOR_ARRIVAL_MS, 1),
-        ("fronting_lock", FRONTING_LOCK_WAIT_MS, 1),
-        ("front", FRONT_WAIT_MS, 1),
-        ("fronting", FRONTING_BRACKET_MS, 1),
-        ("focus", AX_STEP_MS, 1),
-        ("post", TYPE_POST_PHASE_MS, 1),
-        ("read_back", AX_STEP_MS, 1),
-        ("settle", COMPUTER_SETTLE_MS, 1),
-        ("observe", COMPUTER_OBSERVE_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_KEYS,
-    "keys",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("cursor_arrival", CURSOR_ARRIVAL_MS, 1),
-        ("fronting_lock", FRONTING_LOCK_WAIT_MS, 1),
-        ("front", FRONT_WAIT_MS, 1),
-        ("fronting", FRONTING_BRACKET_MS, 1),
-        ("focus", AX_STEP_MS, 1),
-        ("post", SYNTHETIC_POST_PHASE_MS, 1),
-        ("settle", COMPUTER_SETTLE_MS, 1),
-        ("observe", KEYS_OBSERVE_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_TAKEOVER_MOVE,
-    "takeover_move",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("placement", AX_STEP_MS, 2),
-        ("focus", AX_STEP_MS, 1),
-        ("post", SYNTHETIC_POST_PHASE_MS, 1),
-        ("observe", MOVE_OBSERVE_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_TAKEOVER_DRAG,
-    "takeover_drag",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("placement", AX_STEP_MS, 2),
-        ("focus", AX_STEP_MS, 1),
-        ("post", SYNTHETIC_POST_PHASE_MS, 1),
-        ("observe", DRAG_OBSERVE_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_TAKEOVER_SCROLL,
-    "takeover_scroll",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("placement", AX_STEP_MS, 2),
-        ("focus", AX_STEP_MS, 1),
-        ("post", SYNTHETIC_POST_PHASE_MS, 1),
-        ("observe", SCROLL_OBSERVE_MS, 1),
-    ]
-);
-budget!(
-    COMPUTER_TAKEOVER_CLICK,
-    "takeover_click",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("placement", AX_STEP_MS, 2),
-        ("fronting_lock", FRONTING_LOCK_WAIT_MS, 1),
-        ("focus", AX_STEP_MS, 1),
-        ("post", SYNTHETIC_POST_PHASE_MS, 1),
-        ("observe", MOVE_OBSERVE_MS, 1),
-    ]
-);
-pub const COMPUTER_ACTIONS: [ActionBudget; 13] = [
-    COMPUTER_TAKEOVER_CLICK,
-    COMPUTER_READ_STATE,
-    COMPUTER_WAIT,
-    COMPUTER_OPEN_APP,
-    COMPUTER_LIST_APPS,
-    COMPUTER_PRESS_ELEMENT,
-    COMPUTER_PRESS_POINT,
-    COMPUTER_WRITE_TEXT,
-    COMPUTER_TYPE,
-    COMPUTER_KEYS,
-    COMPUTER_TAKEOVER_MOVE,
-    COMPUTER_TAKEOVER_DRAG,
-    COMPUTER_TAKEOVER_SCROLL,
-];
-
-budget!(
-    BROWSER_LAUNCH,
-    "launch",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("launch", BROWSER_LAUNCH_MS, 1),
-        ("sign_in_record", STORE_MS, 1),
-    ]
-);
-budget!(BROWSER_STATUS, "status", [("metadata", GRANT_LOOKUP_MS, 1)]);
-// Tab requests use one bridge turn. The user's multi-plan actions below have
-// shared phase allowances instead: a slow plan spends the time left in the
-// action, rather than renewing every transport timeout for every plan.
-pub const BRIDGE_TURN_MS: u64 = crate::user_browser_bridge::QUEUE_DEADLINE.as_millis() as u64
-    + crate::user_browser_bridge::REPLY_DEADLINE.as_millis() as u64;
-budget!(
-    BROWSER_OPEN_TAB,
-    "open_tab",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("bridge_turn", BRIDGE_TURN_MS, 1),
-    ]
-);
-budget!(
-    BROWSER_CLAIM_TAB,
-    "claim_tab",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("bridge_turn", BRIDGE_TURN_MS, 1),
-    ]
-);
-budget!(
-    BROWSER_RELEASE_TAB,
-    "release_tab",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("bridge_turn", BRIDGE_TURN_MS, 2),
-        ("store", STORE_MS, 1),
-    ]
-);
-budget!(
-    BROWSER_CLOSE,
-    "close",
-    [("preflight", PREFLIGHT_MS, 1), ("teardown", TEARDOWN_MS, 1),]
-);
-// Cold attachment: deny downloads, create target, attach to target.
-pub const ATTACHMENT_MS: u64 = 3 * CDP_STEP_MS;
-// committed_document: Page.getNavigationHistory and Page.getFrameTree.
-pub const COMMITTED_DOCUMENT_MS: u64 = 2 * CDP_STEP_MS;
-budget!(
-    BROWSER_SNAPSHOT,
-    "snapshot",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("attachment", CDP_STEP_MS, 3),
-        ("committed_document", CDP_STEP_MS, 2),
-        ("prepare_frame", FRAME_DISCOVERY_PHASE_MS, 1),
-        ("Accessibility.enable", CDP_STEP_MS, 1),
-        // An element-directed snapshot uses getPartialAXTree instead of
-        // getRootAXNode. Both root lookups share this one CDP setup allowance.
-        ("Accessibility.getRootAXNode", CDP_STEP_MS, 1),
-        ("AX_children", AX_CHILDREN_PHASE_MS, 1),
-        ("DOM.enable", CDP_STEP_MS, 1),
-        ("DOM.getFlattenedDocument", CDP_STEP_MS, 1),
-        ("DOM.getDocument", CDP_STEP_MS, 1),
-        ("DOM.pushNodesByBackendIdsToFrontend", CDP_STEP_MS, 1),
-        ("DOM.querySelector", CDP_STEP_MS, 1),
-        ("DOM.getOuterHTML", CDP_STEP_MS, 1),
-        ("frame_snapshots", FRAME_SNAPSHOT_PHASE_MS, 1),
-    ]
-);
-budget!(
-    BROWSER_NAVIGATE_ONLY,
-    "navigate",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("attachment", CDP_STEP_MS, 3),
-        ("Page.enable", CDP_STEP_MS, 1),
-        ("Network.enable", CDP_STEP_MS, 1),
-        ("Page.navigate", CDP_STEP_MS, 1),
-        ("settle", NAVIGATION_SETTLE_MS, 1),
-        ("dialogs", DIALOG_DISMISS_PHASE_MS, 1),
-    ]
-);
-// browser_use permits navigate with read_page=true, so its maximum includes
-// both the navigation and the snapshot that reads the resulting page.
-budget!(
-    BROWSER_NAVIGATE,
-    "navigate",
-    [
-        ("navigation", BROWSER_NAVIGATE_ONLY.work_ms, 1),
-        ("read_page", BROWSER_SNAPSHOT.work_ms, 1),
-    ]
-);
-budget!(
-    BROWSER_SCREENSHOT,
-    "screenshot",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("attachment", CDP_STEP_MS, 3),
-        ("committed_document", CDP_STEP_MS, 2),
-        ("Page.getLayoutMetrics", CDP_STEP_MS, 2),
-        ("Runtime.evaluate", CDP_STEP_MS, 2),
-        ("Page.captureScreenshot", CDP_STEP_MS, 1),
-    ]
-);
-budget!(
-    BROWSER_CLICK,
-    "click",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("attachment", CDP_STEP_MS, 3),
-        ("committed_document", CDP_STEP_MS, 2),
-        ("prepare_frame", FRAME_DISCOVERY_PHASE_MS, 1),
-        ("classification_DOM.enable", CDP_STEP_MS, 1),
-        ("classification_DOM.getFlattenedDocument", CDP_STEP_MS, 1),
-        ("label_candidates", CLICK_CANDIDATES_PHASE_MS, 1),
-        ("Page.getLayoutMetrics", CDP_STEP_MS, 1),
-        ("DOM.getNodeForLocation", CDP_STEP_MS, 1),
-        ("DOM.describeNode", CDP_STEP_MS, 1),
-        ("Accessibility.getPartialAXTree", CDP_STEP_MS, 1),
-        ("recheck_DOM.enable", CDP_STEP_MS, 1),
-        ("recheck_DOM.getFlattenedDocument", CDP_STEP_MS, 1),
-        ("Page.enable", CDP_STEP_MS, 1),
-        ("Network.enable", CDP_STEP_MS, 1),
-        ("Input.mousePressed", CDP_STEP_MS, 1),
-        ("Input.mouseReleased", CDP_STEP_MS, 1),
-        ("settle", NAVIGATION_SETTLE_MS, 1),
-        ("dialogs", DIALOG_DISMISS_PHASE_MS, 1),
-    ]
-);
-// Each of the two typing observations reads the document, resolves the
-// frame, reads DOM classification and obtains content quads. Replacement
-// is the longer tail: select, re-observe, Backspace, verify empty, insert.
-budget!(
-    BROWSER_TYPE,
-    "type",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("attachment", CDP_STEP_MS, 3),
-        ("committed_document", CDP_STEP_MS, 4),
-        ("prepare_frame", FRAME_DISCOVERY_PHASE_MS, 2),
-        ("DOM.enable", CDP_STEP_MS, 2),
-        ("DOM.getFlattenedDocument", CDP_STEP_MS, 2),
-        ("DOM.getContentQuads", CDP_STEP_MS, 2),
-        ("Emulation.setFocusEmulationEnabled", CDP_STEP_MS, 1),
-        ("DOM.focus", CDP_STEP_MS, 1),
-        ("Runtime.enable", CDP_STEP_MS, 1),
-        ("DOM.resolveNode", CDP_STEP_MS, 2),
-        ("Runtime.select", CDP_STEP_MS, 1),
-        ("Runtime.focus_check", CDP_STEP_MS, 1),
-        ("Input.BackspaceDown", CDP_STEP_MS, 1),
-        ("Input.BackspaceUp", CDP_STEP_MS, 1),
-        ("Runtime.empty_check", CDP_STEP_MS, 1),
-        ("Input.insertText", CDP_STEP_MS, 1),
-    ]
-);
-// Coordinate classification runs twice (admission and dispatch recheck).
-budget!(
-    BROWSER_CLICK_POINT,
-    "click_point",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("attachment", CDP_STEP_MS, 3),
-        ("committed_document", CDP_STEP_MS, 2),
-        ("classification_Page.getLayoutMetrics", CDP_STEP_MS, 2),
-        ("classification_DOM.getNodeForLocation", CDP_STEP_MS, 2),
-        ("frame_point", FRAME_POINT_PHASE_MS, 2),
-        ("classification_DOM.enable", CDP_STEP_MS, 2),
-        ("classification_DOM.getFlattenedDocument", CDP_STEP_MS, 2),
-        ("Page.getLayoutMetrics", CDP_STEP_MS, 1),
-        ("Page.enable", CDP_STEP_MS, 1),
-        ("Network.enable", CDP_STEP_MS, 1),
-        ("Input.mousePressed", CDP_STEP_MS, 1),
-        ("Input.mouseReleased", CDP_STEP_MS, 1),
-        ("settle", NAVIGATION_SETTLE_MS, 1),
-        ("dialogs", DIALOG_DISMISS_PHASE_MS, 1),
-    ]
-);
-budget!(
-    BROWSER_SCROLL,
-    "scroll",
-    [
-        ("preflight", PREFLIGHT_MS, 1),
-        ("attachment", CDP_STEP_MS, 3),
-        ("committed_document", CDP_STEP_MS, 2),
-        ("prepare_frame", FRAME_DISCOVERY_PHASE_MS, 1),
-        ("scroll", CDP_STEP_MS, 3),
-        ("draw", 2_000, 1),
-    ]
-);
-pub const BROWSER_ACTIONS: [ActionBudget; 13] = [
-    BROWSER_LAUNCH,
-    BROWSER_OPEN_TAB,
-    BROWSER_CLAIM_TAB,
-    BROWSER_RELEASE_TAB,
-    BROWSER_STATUS,
-    BROWSER_CLOSE,
-    BROWSER_NAVIGATE,
-    BROWSER_SNAPSHOT,
-    BROWSER_SCREENSHOT,
-    BROWSER_SCROLL,
-    BROWSER_CLICK,
-    BROWSER_TYPE,
-    BROWSER_CLICK_POINT,
-];
-
-// These count baseline top-level debugger attachments, not CDP commands.
-// Child captures and retries spend this same fixed action allowance; attaching
-// another session never supplies a fresh allowance. A top-level snapshot uses:
-// initial document + post-consent document + AX/DOM + optional HTML + confirm = 5.
-pub const USER_SNAPSHOT_PLANS: u64 = 2 + 2 + 1;
-// Screenshot: two document reads, image capture, a document recheck, and a
-// top-document read for sign-in prompts.
-pub const USER_SCREENSHOT_PLANS: u64 = 2 + 1 + 1 + 1;
-// Input first gives the page focus (document + focus) and may try once more if
-// the page then replaced the element. Those plans spend this allowance as well.
-// Click: document + classify + quad + verify(document, DOM) + position(hit,
-// DOM) + input + landed document = 9. Press and release share one attachment.
-pub const USER_CLICK_PLANS: u64 = 1 + 1 + 1 + 2 + 2 + 1 + 1;
-// Point input replaces the quad with separate viewport and hit-test plans.
-pub const USER_CLICK_POINT_PLANS: u64 = USER_CLICK_PLANS - 1 + 2;
-// Type: document + classify + three steps each with verify(document, DOM) and
-// dispatch + focus check + another verify before insert + landed document = 15.
-pub const USER_TYPE_PLANS: u64 = 1 + 1 + 3 * (2 + 1) + 1 + 2 + 1;
-// Navigation: initial/rechecked document + navigate + optional page read
-// (AX/DOM, confirm). Navigation cannot request dom_full. Commit polling is
-// variable-length and shares one phase cap.
-pub const USER_NAVIGATE_PLANS: u64 = 2 + 1 + 2;
-// Scroll: document, root element and viewport, scroll, and a top-document read
-// for sign-in prompts. Scrolling to a snapshot ref does not read the root element.
-pub const USER_SCROLL_PLANS: u64 = 1 + 1 + 1 + 1;
-pub const USER_NAVIGATION_READ_MS: u64 =
-    crate::user_browser::NAVIGATION_READ_DEADLINE.as_millis() as u64;
-// Reserve one queue wait, two acknowledgement caps per planned attachment,
-// and one shared reply-transfer allowance. Socket writes and all reply waits
-// spend this same action allowance; these are not promises that every stage
-// of every plan can simultaneously use its independent transport maximum.
-pub const USER_PLAN_ALLOWANCE_MS: u64 = crate::user_browser_bridge::ATTACH_DEADLINE.as_millis()
-    as u64
-    + crate::user_browser_bridge::DISPATCH_DEADLINE.as_millis() as u64;
-pub const USER_QUEUE_MS: u64 = crate::user_browser_bridge::QUEUE_DEADLINE.as_millis() as u64;
-pub const USER_REPLY_MS: u64 = crate::user_browser_bridge::REPLY_DEADLINE.as_millis() as u64;
-pub const USER_CONSENT_MS: u64 = crate::user_browser::CONSENT_DEADLINE.as_millis() as u64;
-
-macro_rules! user_budget {
-    ($id:ident, $action:literal, $plans:expr, $poll:expr) => {
-        budget!(
-            $id,
-            $action,
-            [
-                ("bridge_queue", USER_QUEUE_MS, 1),
-                ("plan_acknowledgements", USER_PLAN_ALLOWANCE_MS, $plans),
-                ("reply_transfer", USER_REPLY_MS, 1),
-                ("commit_poll", USER_NAVIGATION_READ_MS, $poll),
-                // What the call itself has to keep: a claimed tab, or the
-                // person's answer on a card.
-                ("store", STORE_MS, 1),
-            ]
-        );
-    };
-}
-user_budget!(USER_OPEN_TAB, "open_tab", 1, 0);
-user_budget!(USER_CLAIM_TAB, "claim_tab", 1, 0);
-user_budget!(USER_STATUS, "status", 1, 0);
-user_budget!(USER_CLOSE, "close", 1, 0);
-user_budget!(USER_PRESENT, "present", 1, 0);
-budget!(USER_RESUME, "resume", [("metadata", GRANT_LOOKUP_MS, 1)]);
-user_budget!(USER_SNAPSHOT, "snapshot", USER_SNAPSHOT_PLANS, 0);
-user_budget!(USER_SCREENSHOT, "screenshot", USER_SCREENSHOT_PLANS, 0);
-user_budget!(USER_NAVIGATE, "navigate", USER_NAVIGATE_PLANS, 1);
-user_budget!(USER_SCROLL, "scroll", USER_SCROLL_PLANS, 0);
-user_budget!(USER_CLICK, "click", USER_CLICK_PLANS, 0);
-user_budget!(USER_CLICK_POINT, "click_point", USER_CLICK_POINT_PLANS, 0);
-user_budget!(USER_TYPE, "type", USER_TYPE_PLANS, 0);
-budget!(USER_OPEN_GRANT, "open_grant", [("store", STORE_MS, 2)]);
-budget!(
-    USER_REVOKE_ACCESS,
-    "revoke_access",
-    [("store", STORE_MS, 2)]
-);
-budget!(
-    USER_UNSUPPORTED,
-    "unsupported",
-    [("metadata", GRANT_LOOKUP_MS, 1)]
-);
-pub const USER_BROWSER_ACTIONS: [ActionBudget; 16] = [
-    USER_OPEN_TAB,
-    USER_CLAIM_TAB,
-    BROWSER_RELEASE_TAB,
-    USER_STATUS,
-    USER_CLOSE,
-    USER_PRESENT,
-    USER_RESUME,
-    USER_SNAPSHOT,
-    USER_SCREENSHOT,
-    USER_NAVIGATE,
-    USER_SCROLL,
-    USER_CLICK,
-    USER_CLICK_POINT,
-    USER_TYPE,
-    USER_OPEN_GRANT,
-    USER_REVOKE_ACCESS,
-];
-
-pub fn user_browser(action: &str) -> Option<&'static ActionBudget> {
-    // Keys keep all focus and revalidation stages inside the existing action
-    // deadline rather than extending the published browser reply bound.
-    let action = if action == "press_key" {
-        "click_point"
-    } else {
-        action
-    };
-    lookup(&USER_BROWSER_ACTIONS, action).or_else(|| {
-        matches!(action, "launch" | "import_login" | "capture_login").then_some(&USER_UNSUPPORTED)
-    })
-}
-
-/// The budget for one user-browser call with its `arguments`. An `open_tab`
-/// with a page URL also navigates the new tab, with its own site card, so it
-/// runs on navigate's budget: the opening plan takes the place of navigate's
-/// optional page read, which this call never makes.
-pub fn user_browser_call(
-    action: &str,
-    arguments: &serde_json::Value,
-) -> Option<&'static ActionBudget> {
-    if action == "open_tab"
-        && arguments
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|url| url != "about:blank")
-    {
-        return Some(&USER_NAVIGATE);
-    }
-    user_browser(action)
-}
-
-pub const fn user_consent_count(action: &str) -> u64 {
-    // A click can ask once to inspect its page, again for a sensitive control
-    // (for example a submit button), and once for a link to a different site.
-    // Typing only edits a field, so it needs no link-destination approval.
-    match action.as_bytes() {
-        b"click" | b"click_point" | b"press_key" => 3,
-        b"snapshot" | b"screenshot" | b"navigate" | b"scroll" | b"type" | b"open_grant" => 1,
-        _ => 0,
-    }
-}
+pub(crate) use budget;
 
 budget!(
     MANAGEMENT_WOULD_ASK,
@@ -966,48 +308,6 @@ budget!(
     cortexkit_role_tool_display::DISPLAY_READ,
     [("catalog", 3_000, 1), ("lookup", GRANT_LOOKUP_MS, 1)]
 );
-use crate::management_dispatch::ability_access;
-
-budget!(
-    MANAGEMENT_ABILITY_ACCESS_CHOICES,
-    ability_access::CHOICES,
-    [("source", 10_000, 1), ("store", STORE_MS, 1)]
-);
-const ABILITY_GRANT_CONFIRM_MS: u64 = 290_000;
-budget!(
-    MANAGEMENT_ABILITY_ACCESS_GRANT,
-    ability_access::GRANT,
-    [(
-        "validation_and_commit",
-        300_000 - ABILITY_GRANT_CONFIRM_MS - CALL_RECORD_BEGIN_MS,
-        1
-    )]
-);
-budget!(
-    MANAGEMENT_ABILITY_ACCESS_REVOKE,
-    ability_access::REVOKE,
-    [("store", STORE_MS, 2)]
-);
-budget!(
-    MANAGEMENT_ABILITY_ACCESS_GET,
-    ability_access::GET,
-    [("store", STORE_MS, 1)]
-);
-budget!(
-    MANAGEMENT_ABILITY_ACCESS_LIST,
-    ability_access::LIST,
-    [("store", STORE_MS, 1)]
-);
-budget!(
-    MANAGEMENT_ABILITY_ACCESS_GUIDES,
-    ability_access::GUIDES,
-    [("store", STORE_MS, 1)]
-);
-budget!(
-    MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS,
-    ability_access::AUTOMATIONS,
-    [("store", STORE_MS, 1)]
-);
 
 budget!(
     MANAGEMENT_DETECT_BROWSER,
@@ -1071,20 +371,11 @@ const fn max_work(actions: &[ActionBudget]) -> u64 {
     result
 }
 
-fn lookup(actions: &'static [ActionBudget], action: &str) -> Option<&'static ActionBudget> {
+pub(crate) fn lookup(
+    actions: &'static [ActionBudget],
+    action: &str,
+) -> Option<&'static ActionBudget> {
     actions.iter().find(|entry| entry.action == action)
-}
-
-pub fn computer(action: &str) -> Option<&'static ActionBudget> {
-    lookup(&COMPUTER_ACTIONS, action)
-}
-
-pub fn browser(action: &str) -> Option<&'static ActionBudget> {
-    if action == "press_key" {
-        Some(&BROWSER_CLICK)
-    } else {
-        lookup(&BROWSER_ACTIONS, action)
-    }
 }
 
 pub fn management(method: &str) -> Option<&'static ActionBudget> {
@@ -1096,19 +387,6 @@ pub const BROWSER_MAX_WORK_MS: u64 = max(
     max(max_work(&BROWSER_ACTIONS), max_work(&USER_BROWSER_ACTIONS)),
     max_work(&FLAT_MANAGEMENT_ACTIONS),
 );
-const fn max_user_action_ms() -> u64 {
-    let mut result = 0;
-    let mut i = 0;
-    while i < USER_BROWSER_ACTIONS.len() {
-        let action = USER_BROWSER_ACTIONS[i];
-        result = max(
-            result,
-            action.work_ms + user_consent_count(action.action) * USER_CONSENT_MS,
-        );
-        i += 1;
-    }
-    result
-}
 // Keep work and consent from the same action together when finding the reply
 // maximum. The action with the longest work need not ask the most questions.
 pub const BROWSER_MAX_ACTION_MS: u64 = max(
@@ -1263,15 +541,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 27] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shared_keyboard_fronting_stays_at_200_ms() {
-        assert_eq!(FRONTING_BRACKET_MS, 200);
-        #[cfg(target_os = "linux")]
-        assert_eq!(X11_TYPING_FRONTING_BRACKET_MS, 1_000);
-        #[cfg(windows)]
-        assert_eq!(WINDOWS_INPUT_FRONTING_BRACKET_MS, 500);
-    }
+    use crate::management_dispatch::ability_access;
 
     #[test]
     fn paced_text_limit_reserves_posting_overhead_within_45_seconds() {
@@ -1978,23 +1248,4 @@ mod tests {
         assert!(BROWSER_REPLY_MAX_MS < 30 * 60 * 1_000,
             "Prefrontal's caller deadline is about 31 minutes; browser reply.max_ms must stay below 30 minutes");
     }
-}
-#[test]
-fn release_tab_funds_the_probe_and_dispatch_without_consent() {
-    let args = serde_json::json!({"tab":"tab-1"});
-    for budget in [
-        browser("release_tab").unwrap(),
-        user_browser_call("release_tab", &args).unwrap(),
-    ] {
-        assert_eq!(budget.action, "release_tab");
-        assert_eq!(
-            budget
-                .phases
-                .iter()
-                .map(|phase| (phase.name, phase.count))
-                .collect::<Vec<_>>(),
-            [("preflight", 1), ("bridge_turn", 2), ("store", 1)]
-        );
-    }
-    assert_eq!(user_consent_count("release_tab"), 0);
 }

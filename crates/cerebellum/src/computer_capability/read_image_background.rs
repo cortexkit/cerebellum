@@ -51,14 +51,17 @@ impl PicturePlan {
         // timeout is observed and admission is checked.
         const HANDOFF: Duration = Duration::from_millis(25);
         self.end
-            .checked_sub(Duration::from_millis(crate::budgets::FRONTING_READ_MS) + HANDOFF)
+            .checked_sub(
+                Duration::from_millis(crate::computer_capability::budgets::FRONTING_READ_MS)
+                    + HANDOFF,
+            )
             .unwrap_or_else(Instant::now)
     }
 
     fn fallback_stop(&self, now: Instant) -> Option<FrontingStop> {
         let admission = self.fallback?;
         if self.end.saturating_duration_since(now)
-            < Duration::from_millis(crate::budgets::FRONTING_READ_MS)
+            < Duration::from_millis(crate::computer_capability::budgets::FRONTING_READ_MS)
         {
             return None;
         }
@@ -126,7 +129,7 @@ fn capture_fronted<B: CaptureBackend, D: PlatformDriver>(
     use cerebellum_core::config::AppUse;
 
     let _front_unwind = fronting::ForgoFrontOnUnwind(Some(hooks));
-    let bound = crate::budgets::FRONTING_READ_MS;
+    let bound = crate::computer_capability::budgets::FRONTING_READ_MS;
     trace.fronting_bound_ms.set(Some(bound));
     let mut driver = make_driver();
     if !driver.accept_fronted_dispatch_hooks(fronting::boxed_hooks(hooks)) {
@@ -204,7 +207,11 @@ mod tests {
             Some(FrontingStop::ObserverUnavailable)
         );
         assert_eq!(
-            plan.fallback_stop(end - Duration::from_millis(crate::budgets::FRONTING_READ_MS - 1)),
+            plan.fallback_stop(
+                end - Duration::from_millis(
+                    crate::computer_capability::budgets::FRONTING_READ_MS - 1
+                )
+            ),
             None
         );
     }

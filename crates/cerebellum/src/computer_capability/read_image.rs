@@ -64,7 +64,7 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
         .hooks
         .as_ref()
         .ok_or(ImageUnavailable::FrontingUnavailable)?;
-    let bound = crate::budgets::FRONTING_BRACKET_MS;
+    let bound = crate::computer_capability::budgets::FRONTING_BRACKET_MS;
     if backend.screen_recording_liveness() != PermissionLiveness::Live {
         return Err(ImageUnavailable::ScreenRecordingNotLive);
     }

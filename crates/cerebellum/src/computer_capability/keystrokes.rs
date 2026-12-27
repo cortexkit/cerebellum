@@ -43,11 +43,11 @@ pub(super) fn parse_type_request(
     }
     // The tool schema limit stays at 4096; the paced runtime limit leaves
     // room for readback before the caller cancels its request.
-    if text.chars().count() > crate::budgets::TYPE_MAX_CHARACTERS {
+    if text.chars().count() > crate::computer_capability::budgets::TYPE_MAX_CHARACTERS {
         let mut refused = invalid_synthetic_request("text", "exceeds_maximum");
         refused["remedy"] = json!(format!(
             "Type at most {} characters per call; split longer text into several calls.",
-            crate::budgets::TYPE_MAX_CHARACTERS,
+            crate::computer_capability::budgets::TYPE_MAX_CHARACTERS,
         ));
         return Err(refused);
     }

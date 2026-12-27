@@ -176,7 +176,8 @@ impl TypedTextGuard for TypedFocus {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), &'static str> {
         let posting_end = *self.posting_end.get_or_insert_with(|| {
-            let phase = Duration::from_millis(crate::budgets::TYPE_POST_PHASE_MS);
+            let phase =
+                Duration::from_millis(crate::computer_capability::budgets::TYPE_POST_PHASE_MS);
             (fronting_now() + phase).min(self.work.dispatch_deadline())
         });
         let total = self.total;

@@ -8,6 +8,8 @@
 //! and marks the call as dispatched so it cannot be run again. The activity
 //! log does not hold up the call.
 
+pub(crate) mod budgets;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -971,7 +973,7 @@ where
                 .enter(admitted.app.clone(), capability_id, terminal.clone());
         let budget = capability_id
             .strip_prefix("computer.")
-            .and_then(crate::budgets::computer)
+            .and_then(crate::computer_capability::budgets::computer)
             .map_or(crate::budgets::MAX_ACTION_WORK_MS, |budget| budget.work_ms);
         let screen = screen_lock::ScreenWatch::new(self.session_lock_reader());
         let work = quarantine::CallWork::new(
@@ -1937,7 +1939,9 @@ where
                 driver.accept_typed_text_guard(Box::new(guard));
             }
             let mut dispatcher = Dispatcher::new(driver, &cancelled).with_typing_interval(
-                std::time::Duration::from_millis(crate::budgets::TYPE_CHARACTER_INTERVAL_MS),
+                std::time::Duration::from_millis(
+                    crate::computer_capability::budgets::TYPE_CHARACTER_INTERVAL_MS,
+                ),
             );
             let posting =
                 own_input.begin_posting(person::last_input_instant(input_source.as_ref()));

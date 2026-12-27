@@ -57,7 +57,7 @@ impl Default for Serializer {
             conversations: ConversationQueue::default(),
             registry: Arc::default(),
             permits: crate::blocking_permits::PermitPool::new(
-                crate::budgets::MAX_BLOCKING_WORKERS_COMPUTER,
+                crate::computer_capability::budgets::MAX_BLOCKING_WORKERS_COMPUTER,
             ),
             quarantine: Arc::default(),
             #[cfg(test)]
@@ -2276,7 +2276,8 @@ mod tests {
         let mut rig = rig(false, None);
         rig.grant(7, APP).await;
         let plane = rig.planes.computer.as_ref().unwrap().clone();
-        let mut held: Vec<_> = (0..crate::budgets::MAX_BLOCKING_WORKERS_COMPUTER / 2)
+        let mut held: Vec<_> = (0
+            ..crate::computer_capability::budgets::MAX_BLOCKING_WORKERS_COMPUTER / 2)
             .map(|_| plane.serializer.permits.try_call().unwrap())
             .collect();
         let queries = rig.desk.running_queries.load(Ordering::SeqCst);

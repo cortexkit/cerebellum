@@ -271,7 +271,8 @@ async fn without_the_review_a_background_chord_is_refused_without_waiting_on_the
         "{reply}"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(crate::budgets::FRONTING_LOCK_WAIT_MS),
+        started.elapsed()
+            < Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS),
         "the chord waited on the fronting lock: {:?}",
         started.elapsed()
     );
@@ -322,7 +323,8 @@ async fn without_the_app_use_review_a_bring_to_front_read_requests_no_front() {
         .await;
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert!(
-        started.elapsed() < Duration::from_millis(crate::budgets::FRONTING_LOCK_WAIT_MS),
+        started.elapsed()
+            < Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS),
         "the read waited for focus ownership: {:?}",
         started.elapsed()
     );

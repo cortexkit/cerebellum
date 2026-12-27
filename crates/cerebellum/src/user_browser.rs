@@ -7,6 +7,8 @@
 //! interaction epoch; the extension rechecks it and group membership atomically
 //! before dispatch. No path in this adapter closes a tab or terminates Chrome.
 
+pub(crate) mod budgets;
+
 use crate::tool_result::refusal_text;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

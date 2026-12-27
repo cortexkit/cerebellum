@@ -8,7 +8,7 @@
 //! of front:
 //!
 //! - takes the process-wide fronting lock first, after the call's app lane,
-//!   waiting at most [`crate::budgets::FRONTING_LOCK_WAIT_MS`];
+//!   waiting at most [`crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS`];
 //! - then runs three guards in order: no release of held input from an
 //!   earlier call is still unconfirmed, the person has not changed the target
 //!   since the agent last read it, and the idle gate with the observer
@@ -40,7 +40,7 @@ use cerebellum_computer::platform::{
 use cerebellum_core::config::AppUse;
 use serde_json::{json, Value};
 
-use crate::budgets::{FRONTING_LOCK_WAIT_MS, FRONT_WAIT_MS, RESTORE_AX_MS};
+use crate::computer_capability::budgets::{FRONTING_LOCK_WAIT_MS, FRONT_WAIT_MS, RESTORE_AX_MS};
 use crate::computer_capability::restore::{
     FrontingLockGuard, FrontingMode, FrontingPurpose, RestoreCell, RestoreDecided, RestoreHost,
     RestoreObligation,
@@ -1174,7 +1174,7 @@ impl CellHooks {
         &self,
     ) -> Option<crate::computer_capability::restore::ReadLockHold> {
         self.cell()?.hold_lock_for_read(Duration::from_millis(
-            crate::budgets::PICTURE_READ_LIFETIME_MS,
+            crate::computer_capability::budgets::PICTURE_READ_LIFETIME_MS,
         ))
     }
 
@@ -1599,15 +1599,15 @@ where
     pub(super) fn app_grant_keyboard_bound(&self, capability: ComputerCapability) -> u64 {
         #[cfg(target_os = "linux")]
         if self.linux_session.is_some() && capability == ComputerCapability::Type {
-            return crate::budgets::X11_TYPING_FRONTING_BRACKET_MS;
+            return crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = capability;
         #[cfg(windows)]
         if D::uses_windows_input_bracket() {
-            return crate::budgets::WINDOWS_INPUT_FRONTING_BRACKET_MS;
+            return crate::computer_capability::budgets::WINDOWS_INPUT_FRONTING_BRACKET_MS;
         }
-        crate::budgets::FRONTING_BRACKET_MS
+        crate::computer_capability::budgets::FRONTING_BRACKET_MS
     }
 
     pub(super) fn keyboard_row(&self, capability: &str) -> Option<FrozenDispatchRow> {
