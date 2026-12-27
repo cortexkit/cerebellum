@@ -265,6 +265,30 @@ fn debian_chromium_rejects_an_rpm_owner_even_if_name_and_checksum_match() {
 }
 
 #[test]
+fn a_missing_program_below_a_folder_that_anyone_may_change_is_absent_not_unverified() {
+    let scratch = Scratch::new();
+    fs::set_permissions(&scratch.0, Permissions::from_mode(0o777)).unwrap();
+    let path: &'static Path = Box::leak(scratch.0.join("chrome").into_boxed_path());
+    let candidate = Candidate {
+        path,
+        package: "google-chrome-stable",
+        packages: PackageSource::DpkgOrRpm,
+    };
+    let kind = || {
+        IdentityReader::new()
+            .unwrap()
+            .image(&candidate, Instant::now() + Duration::from_secs(10))
+            .err()
+            .map(|error| error.kind())
+    };
+
+    assert_eq!(kind(), Some(io::ErrorKind::NotFound));
+    // A program that is there stays refused: anyone could have replaced it.
+    fs::write(path, VERSION_A).unwrap();
+    assert_eq!(kind(), Some(io::ErrorKind::PermissionDenied));
+}
+
+#[test]
 fn held_image_changed_after_package_readings_is_unverified() {
     let scratch = Scratch::new();
     let path = scratch.0.join("image");
