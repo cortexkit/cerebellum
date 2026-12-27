@@ -40,6 +40,7 @@ fn print_usage() {
         "  --subc <connection-file>  Use the daemon connection file (required to run).\n",
         "  --version                 Print the version and exit.\n",
         "  --manifest                Print the module manifest as JSON and exit.\n",
+        "  --causes                  Print the list of what can go wrong, for translators, as JSON and exit.\n",
         "  doctor ...                Check the browser setup without starting the module; see 'ck-cerebellum doctor --help'.\n",
         "  --agent-cursor            Run the helper that draws the Fonso's cursor (started by the module itself).\n",
         "  --help, -h                Print this usage and exit."
@@ -61,6 +62,13 @@ fn refuse_unknown(option: &std::ffi::OsStr) -> std::process::ExitCode {
 fn print_manifest() {
     let manifest = cerebellum::manifest_for_inspection();
     println!("{manifest}");
+}
+
+/// Print every cause that a reply can name, for those who write the sentences. Starts and
+/// reads nothing. A release has the same bytes as a file, so no line break is added.
+fn print_causes() {
+    let causes = cerebellum::printed_causes();
+    print!("{causes}");
 }
 
 fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
@@ -113,7 +121,11 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
                 if arg.to_str().is_some_and(|text| text.starts_with("--subc=")) {
                     continue;
                 }
-                if arg == "--version" || arg == "--manifest" || arg == "--agent-cursor" {
+                if arg == "--version"
+                    || arg == "--manifest"
+                    || arg == "--causes"
+                    || arg == "--agent-cursor"
+                {
                     continue;
                 }
                 if arg.to_str().is_some_and(|text| text.starts_with('-')) {
@@ -135,6 +147,10 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
     }
     if std::env::args().skip(1).any(|arg| arg == "--manifest") {
         print_manifest();
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    if std::env::args().skip(1).any(|arg| arg == "--causes") {
+        print_causes();
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if std::env::args().skip(1).any(|arg| arg == "--agent-cursor") {

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Check the exact release inventory and verify each ZIP, and the public module
-# page, against its .sha256 file.
+# Check the exact release inventory and verify each ZIP, the public module page and
+# the list of causes against its .sha256 file.
 set -euo pipefail
 
 # The documentation site fetches this page from each release.
 module_page=module-cerebellum.md
+# What can go wrong, for the shared words of the apps. It has the bytes that
+# `ck-cerebellum --causes` prints, which a test of the program holds.
+causes_list=causes-cerebellum.json
 
 case ${1:-} in
   --module-page)
@@ -15,6 +18,16 @@ case ${1:-} in
     [[ -f "$page" && ! -L "$page" && -s "$page" ]] || { echo "Not a regular, non-empty page: $page" >&2; exit 1; }
     cp -- "$page" "$assets_dir/$module_page"
     (cd "$assets_dir" && shasum -a 256 "$module_page" > "$module_page.sha256")
+    exit ;;
+  --causes-list)
+    # The same for the list of causes. A list without an entry isn't one of ours.
+    assets_dir=${2:?missing asset directory}
+    list=${3:?missing list of causes}
+    [[ -f "$list" && ! -L "$list" && -s "$list" ]] || { echo "Not a regular, non-empty list of causes: $list" >&2; exit 1; }
+    jq -e '.schema == "cortexkit.causes/v1" and .owner == "cerebellum" and (.causes | length > 0)' "$list" >/dev/null ||
+      { echo "Not the list of causes of cerebellum: $list" >&2; exit 1; }
+    cp -- "$list" "$assets_dir/$causes_list"
+    (cd "$assets_dir" && shasum -a 256 "$causes_list" > "$causes_list.sha256")
     exit ;;
   --checked-zips)
     # Compare the ZIPs with the hashes that the build jobs wrote as outputs when they
@@ -227,12 +240,13 @@ expected=$(jq -r --argjson open "$open" --arg readers "$readers" '.include[] | .
     (if .os == "darwin" and $readers == "yes" then "ck-cerebellum-pim", "ck-cerebellum-fda" else empty end)) + "-" + $platform + ".zip"' <<< "$matrix")
 archives=()
 while IFS= read -r archive; do archives+=("$archive"); done <<< "$expected"
-# The module page is checked like an archive: it must be present with its sidecar.
-archives+=("$module_page")
+# The module page and the list of causes are checked like an archive: each must be
+# present with its sidecar.
+archives+=("$module_page" "$causes_list")
 shopt -s nullglob dotglob
 files=(*)
 if [[ ${#files[@]} != $((2 * ${#archives[@]} + 1)) ]]; then
-  printf 'Unexpected asset count: expected exactly %s ZIPs, %s and their sidecars, and release-manifest.json.\n' "$((${#archives[@]} - 1))" "$module_page" >&2
+  printf 'Unexpected asset count: expected exactly %s ZIPs, %s, %s and their sidecars, and release-manifest.json.\n' "$((${#archives[@]} - 2))" "$module_page" "$causes_list" >&2
   exit 1
 fi
 
