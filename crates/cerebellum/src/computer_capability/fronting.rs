@@ -991,11 +991,8 @@ impl CellHooks {
         })))
     }
 
-    /// Hooks for a picture read. On every platform its restore decision runs
-    /// on the scoped restore worker, which records a failed or panicking
-    /// restore. Decided inline, a panic would unwind through the capture and
-    /// leave the read's audit row unfinalized, so the whole read would be
-    /// withheld as unrecorded.
+    /// Hooks for a picture read. Its scoped restore worker contains a panic
+    /// and reports a failed restore instead of unwinding through the capture.
     pub(super) fn picture(parts: ObligationParts) -> Self {
         let hooks = Self::new(parts);
         #[cfg(any(windows, test))]
