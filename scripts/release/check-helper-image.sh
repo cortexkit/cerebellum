@@ -55,9 +55,10 @@ def check_cargo_tree(role):
                       "--target", "aarch64-apple-darwin", "-e", "normal", "--prefix", "none",
                       "--format", "{p}", "--color", "never").decode().splitlines()
     # Keep names, versions and non-workspace origins. Strip only Cargo's
-    # repeated-edge marker and the absolute portion of local package paths.
-    observed = sorted({line.removesuffix(" (*)").replace(f" ({ROOT}/", " (")
-                       for line in packages})
+    # repeated-edge marker, and from this repository's own packages the absolute part
+    # of the path and the version, which changes with every release.
+    own = re.compile(r"^(\S+) v\S+ \(" + re.escape(f"{ROOT}/"))
+    observed = sorted({own.sub(r"\1 (", line.removesuffix(" (*)")) for line in packages})
     exact_allowlist(HERE / f"helper-cargo-tree-{role}.txt", observed, "Darwin Cargo tree")
     print(f"helper Cargo tree: {role} matches the Darwin allowlist")
 

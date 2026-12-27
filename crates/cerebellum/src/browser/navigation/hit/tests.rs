@@ -79,6 +79,8 @@ fn a_second_control_or_embedded_content_in_the_field_refuses() {
         ("button", vec!["aria-label", "Clear"]),
         ("a", vec!["href", "/another"]),
         ("div", vec!["role", "slider"]),
+        ("div", vec!["role", "menuitemcheckbox"]),
+        ("div", vec!["role", "unknown-role MENUITEMRADIO"]),
         ("span", vec!["tabindex", "  +0x"]),
         ("div", vec!["contenteditable", "plaintext-only"]),
         ("summary", vec![]),

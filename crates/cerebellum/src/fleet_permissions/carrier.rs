@@ -42,9 +42,9 @@ pub(crate) type Answered<'a> = Later<'a, Result<Value, NoAnswer>>;
 pub(crate) trait Carrier: Send + Sync {
     fn call(&self, method: &'static str, params: Value) -> Answered<'_>;
 
-    /// Whether [`RESYNC`] may carry a name now. `None` when nobody can tell. Ask each
+    /// Whether [`RESYNC`] may carry a name now, and `false` when nobody answers. Ask each
     /// time: Connected Devices can be updated or put back while this program runs.
-    fn names_resync(&self) -> Later<'_, Option<bool>>;
+    fn names_resync(&self) -> Later<'_, bool>;
 
     fn watch_key_book(&self) -> Later<'_, Result<Box<dyn KeyBookWatch>, NoAnswer>>;
 }
@@ -87,11 +87,13 @@ impl Carrier for ConnectedDevices {
         })
     }
 
-    fn names_resync(&self) -> Later<'_, Option<bool>> {
+    fn names_resync(&self) -> Later<'_, bool> {
         Box::pin(async move {
             let provides = read_module_provides(&self.connection_file, MODULE, [NAMED_RESYNC]);
-            let [named_resync] = tokio::time::timeout(LIMIT, provides).await.ok()??;
-            Some(named_resync)
+            matches!(
+                tokio::time::timeout(LIMIT, provides).await,
+                Ok(Some([true]))
+            )
         })
     }
 

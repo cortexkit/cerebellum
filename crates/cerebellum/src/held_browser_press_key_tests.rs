@@ -451,7 +451,7 @@ async fn own_press_key_on_a_filled_page_that_came_back_is_reported_as_sent() {
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(
         reply["state_text"],
-        "Sent; no change on the page yet. Don't repeat the action; read the page again.\nThe page could not be read after input. Take a snapshot before acting again.\n",
+        "Sent, but not confirmed. Don't repeat the action; read the page again.\nThe page could not be read after input. Take a snapshot before acting again.\n",
         "{reply}"
     );
     assert!(!reply.to_string().contains(PAGE_TEXT), "{reply}");

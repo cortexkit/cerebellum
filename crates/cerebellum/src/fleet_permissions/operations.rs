@@ -37,7 +37,7 @@ use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::{Asked, Problem, Records};
+use super::{Problem, Records};
 use crate::agent_grants::shared_rows::{RecordOf, ID_PREFIX};
 use crate::agent_grants::AgentGrants;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
@@ -98,16 +98,8 @@ impl Records {
     /// Whether a `fleet.records_caught_up` with this `request` answers the last question for
     /// everything that Connected Devices took over.
     fn is_answered_by(&self, request: Option<&str>) -> bool {
-        match &self.asked {
-            // The book forgets its question when the group changes and when the watch ends.
-            Some(Asked::Named(name)) => {
-                request == Some(name.as_str()) && self.book.answered(request)
-            }
-            Some(Asked::Unnamed(group)) => {
-                request.is_none() && self.book.fleet_id() == Some(group.as_str())
-            }
-            None => false,
-        }
+        // The book forgets its question when the group changes and when the watch ends.
+        self.asked.is_some() && request == self.asked.as_deref() && self.book.answered(request)
     }
 
     /// See [`Records::asked_for_all`].
@@ -396,19 +388,13 @@ impl AgentGrants {
         fleet_id: Option<&str>,
         request: Option<&str>,
     ) -> Result<Value, Problem> {
-        let unnamed = matches!(self.fleet.records().asked, Some(Asked::Unnamed(_)));
-        // Connected Devices can have been updated since that question. The new version
-        // doesn't know of it and says by its own books that everything was delivered. If
-        // nobody can say whether it's the new one, this counts as if it were.
-        let from_before =
-            unnamed && request.is_none() && self.fleet.names_resync().await != Some(false);
         // The email rules first, then the records, as for every step. The computer can
         // leave its group while this waits for them, so what was asked is looked at
         // only afterwards.
         let mut mail = self.fleet.mail().lock().await;
         crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
-            let answers = !from_before && records.is_answered_by(request);
+            let answers = records.is_answered_by(request);
             self.fleet_step_locked(&mut mail, &mut records, None, |work| {
                 work.in_a_group()?;
                 if !answers || work.env.keys.is_none() {

@@ -157,8 +157,7 @@ async fn a_computer_removed_from_the_account_stops_counting_shared_permissions_a
     desk.deliver(&email).await.unwrap();
     // The outbox has asked for everything by now, as after every first start.
     a_while().await;
-    let caught_up = desk.grants.shared_caught_up(1, Some(GROUP), None);
-    caught_up.await.unwrap();
+    desk.answered(GROUP).await;
     assert_eq!(counts(&desk).await, (true, 1));
 
     says(&desk, "removed");
@@ -171,8 +170,7 @@ async fn a_computer_removed_from_the_account_stops_counting_shared_permissions_a
     a_while().await;
     assert_eq!(counts(&desk).await, (false, 0), "removals may be missing");
     a_while().await;
-    let caught_up = desk.grants.shared_caught_up(2, Some(GROUP), None);
-    caught_up.await.unwrap();
+    desk.answered(GROUP).await;
     assert_eq!(counts(&desk).await, (true, 1), "the records were kept");
 
     // After a stop, too, and before anybody has said it again.

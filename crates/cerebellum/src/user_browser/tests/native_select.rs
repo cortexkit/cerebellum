@@ -84,13 +84,32 @@ async fn native_option_uses_pinned_runtime_and_reports_value_without_geometry() 
         .find(|step| step["method"] == input::NATIVE_SELECT_METHOD)
         .unwrap();
     assert_eq!(selection["frame_id"], "main");
-    assert_eq!(selection["params"], json!({"backendNodeId":4}));
+    assert_eq!(
+        selection["params"],
+        json!({"backendNodeId":4,"selectBackendNodeId":3})
+    );
     assert!(!state
         .commands
         .iter()
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
         .any(|command| command["method"] == "DOM.scrollIntoViewIfNeeded"
             || command["method"] == "DOM.getContentQuads"));
+}
+
+#[tokio::test]
+async fn revision_42_retains_the_original_native_option_command() {
+    let fixture = legacy_fixture(42);
+    let (_, _, args) = prepare(&fixture).await;
+    let (reply, _) = fixture.call(1, args, "allow_30m").await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    let state = fixture.state.lock().unwrap();
+    let selection = state
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .find(|step| step["method"] == input::NATIVE_SELECT_METHOD)
+        .unwrap();
+    assert_eq!(selection["params"], json!({"backendNodeId":4}));
 }
 
 #[tokio::test]

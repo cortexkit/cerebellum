@@ -90,12 +90,13 @@ async fn connected_devices_delivers_reads_back_and_ends_the_pause() {
         !desk.allows(SITE, COMPOSE),
         "a new guard has to catch up first"
     );
-    let caught_up = || json!({"through": 43, "fleet_id": FLEET});
-    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up()).await;
+    let mut caught_up = json!({"through": 43, "fleet_id": FLEET});
+    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up.clone()).await;
     assert_eq!(reply, ok(json!({})));
     assert!(!desk.allows(SITE, COMPOSE), "nobody has asked for it yet");
     desk.outbox(false).await;
-    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up()).await;
+    caught_up["request"] = json!(desk.devices.last_question());
+    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up).await;
     assert_eq!(reply, ok(json!({})));
     assert!(desk.allows(SITE, COMPOSE));
     let reply = call(&planes, route("callosum"), HELD, json!({})).await;
@@ -480,7 +481,15 @@ async fn a_removal_isnt_answered_while_nobody_can_tell_what_is_there() {
             desk.deliver(&record).await.unwrap();
         }
         desk.caught_up().await;
-        assert!(desk.allows(SITE, COMPOSE), "{case}: it counts again");
+        assert!(
+            desk.grants.shared_rows().iter().any(|row| !row.is_paused()),
+            "{case}: the fleet has the permission again"
+        );
+        assert_eq!(
+            desk.allows(SITE, COMPOSE),
+            desk.grants.revoke_drain.ready(),
+            "{case}: an unfinished queued removal still holds back use"
+        );
         let after = planes(&desk);
         for row in &ids {
             let confirmation = confirmed(&after, row, None).await;
@@ -540,10 +549,9 @@ async fn health_says_that_permissions_from_cards_wait_and_why() {
                 "row_key": row_key(CEDAR, EXAMPLE),
             })
         });
-        comes_again(&planes, &row, fleet.clone()).await;
-        assert!(!health(&planes).contains(WAITS), "nothing waits for it");
-        drain.begin();
+        assert!(drain.ready());
         comes_again(&planes, &row, fleet).await;
+        assert!(!drain.ready());
         let said = health(&planes);
         assert!(said.contains(WAITS), "{said}");
         assert_eq!(said.matches("can't be read").count(), 1, "{said}");
@@ -563,7 +571,14 @@ async fn health_says_when_a_removal_from_the_queue_couldnt_be_saved() {
     let unblock = super::durable::block(&desk.file());
     comes_again(&planes, &row, None).await;
     let said = health(&planes);
-    assert!(said.contains(crate::fleet_permissions::NOT_SAVED), "{said}");
+    assert!(
+        said.contains("What you allowed on cards doesn't count yet"),
+        "{said}"
+    );
+    assert!(
+        said.contains("The change to the shared permissions couldn't be saved"),
+        "{said}"
+    );
     unblock();
     confirmed(&planes, &row, None).await;
     let said = health(&planes);

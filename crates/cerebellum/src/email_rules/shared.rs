@@ -381,6 +381,11 @@ pub(crate) struct Publisher<'a> {
 }
 
 impl Publisher<'_> {
+    /// Ask about each email while a refusal may be missing after a restore.
+    pub(crate) fn pause_allows(&mut self) {
+        self.state.shared.paused = true;
+    }
+
     /// Let no email leave until the records could be read.
     pub(crate) fn hold_back(&mut self, why: &'static str) {
         self.state.shared.unavailable = Some(why);

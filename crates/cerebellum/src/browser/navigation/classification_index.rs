@@ -287,6 +287,19 @@ impl DomClassificationContext<'_> {
             },
         )?;
         let mut record = record.with_native_input_tag(&hit.local_name);
+        if record.native_option {
+            let parent = |node: &RawDomNode| {
+                let index = self.by_node_id.get(&node.parent_id?)?;
+                Some(&self.nodes[*index])
+            };
+            record.native_option_select = parent(hit)
+                .and_then(|node| match node.local_name.as_str() {
+                    "optgroup" => parent(node),
+                    _ => Some(node),
+                })
+                .filter(|node| node.local_name == "select")
+                .map(|node| node.backend_node_id);
+        }
         record.native_multiline = match node.local_name.as_str() {
             "textarea" => {
                 !node.attributes.contains_key("readonly")

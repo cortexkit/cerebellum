@@ -231,7 +231,11 @@ impl AgentGrants {
                 done.stopped
             }
             // It never held a record, and it's in no group.
-            Err(Problem::Refused(Refusal::NoCurrentFleet)) => self.publish_shared(None, &ids),
+            Err(Problem::Refused(Refusal::NoCurrentFleet)) => {
+                self.note_removed(self.shared_taken_away(None, &ids))
+                    .map_err(|_| not_removed(Problem::NotSaved))?;
+                self.publish_shared(None, &ids)
+            }
             Err(problem) => return Err(not_removed(problem)),
         };
         Ok(Removed {

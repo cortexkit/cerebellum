@@ -2612,7 +2612,7 @@ async fn input_that_ends_on_a_filled_page_is_reported_as_sent() {
             assert_eq!(reply["outcome"], "ok", "{case}");
             assert_eq!(
                 reply["state_text"],
-                "Sent; no change on the page yet. Don't repeat the action; read the page again.\nThe page could not be read after input. Take a snapshot before acting again.\n",
+                "Sent, but not confirmed. Don't repeat the action; read the page again.\nThe page could not be read after input. Take a snapshot before acting again.\n",
                 "{case}"
             );
             assert!(!contains_password(&reply), "{case}");

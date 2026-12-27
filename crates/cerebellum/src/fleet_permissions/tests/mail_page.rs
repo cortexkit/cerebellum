@@ -366,9 +366,8 @@ async fn a_no_of_another_group_needs_a_signature_as_well() {
             if group == two {
                 // The new group begins with a pause. During one, the removal of a lifted
                 // "Don't allow" could be refused only because this computer is catching up.
-                desk.grants.fleet.ask_for_all(two).await;
-                let caught_up = desk.grants.shared_caught_up(1, Some(two), None);
-                caught_up.await.unwrap();
+                desk.grants.fleet.ask_for_all().await;
+                desk.answered(two).await;
             }
             let planes = page(&desk, true);
             assert!(list(&planes, json!({})).await.is_empty(), "{case}");

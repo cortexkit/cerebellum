@@ -116,7 +116,8 @@ async fn after_a_restore_it_asks_again_a_minute_after_the_last_delivery() {
     assert_eq!(asked(), 2, "it broke off");
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(asked(), 3, "nothing comes");
-    desk.caught_up().await;
+    desk.hear().await;
+    desk.answered(FLEET).await;
     tokio::time::sleep(Duration::from_secs(600)).await;
     assert_eq!(asked(), 3);
     assert!(desk.allows(SITE, COMPOSE));

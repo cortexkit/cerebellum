@@ -1,5 +1,4 @@
-//! The question for everything again, with a name if Connected Devices gives it back, and
-//! which "caught up" is the answer to it.
+//! The question for everything again, and which "caught up" is the answer to it.
 
 use std::time::Duration;
 
@@ -14,26 +13,12 @@ use crate::authorization::COMPOSE;
 const SITE: &str = "https://www.example.com";
 const MINUTE: Duration = Duration::from_secs(60);
 
-fn gives_names_back(desk: &Desk, gives: bool) {
-    desk.devices.names_resync.store(gives, Ordering::SeqCst);
-}
-
-/// A computer after a restore, whose Connected Devices gives the name back.
-async fn restored_with_names() -> Desk {
-    let desk = restored().await;
-    gives_names_back(&desk, true);
-    desk
-}
-
 fn questions(desk: &Desk) -> Vec<Value> {
     desk.devices.calls_of(carrier::RESYNC)
 }
 
 fn last_name(desk: &Desk) -> String {
-    let last = questions(desk).pop().unwrap();
-    let name = last["request"].as_str().unwrap();
-    assert_eq!(last, json!({"request": name}));
-    name.to_owned()
+    desk.devices.last_question().unwrap()
 }
 
 /// A question is asked at most once a minute.
@@ -68,7 +53,7 @@ async fn ends_the_pause(desk: &Desk, request: Option<&str>) -> bool {
 /// with the restore hasn't come yet.
 #[tokio::test(start_paused = true)]
 async fn an_answer_that_was_on_its_way_before_the_question_ends_no_pause() {
-    let desk = restored_with_names().await;
+    let desk = restored().await;
     desk.outbox(false).await;
     assert!(!ends_the_pause(&desk, None).await);
     assert!(!ends_the_pause(&desk, Some("somebody-else")).await);
@@ -83,7 +68,7 @@ async fn an_answer_that_was_on_its_way_before_the_question_ends_no_pause() {
 
 #[tokio::test(start_paused = true)]
 async fn a_named_question_counts_only_once_it_was_taken_over() {
-    let desk = restored_with_names().await;
+    let desk = restored().await;
     desk.devices.takes.store(false, Ordering::SeqCst);
     desk.outbox(false).await;
     let name = last_name(&desk);
@@ -105,7 +90,7 @@ async fn a_named_question_counts_only_once_it_was_taken_over() {
 /// While it was away, nobody brought it the removals of its group.
 #[tokio::test(start_paused = true)]
 async fn an_answer_to_a_question_from_before_the_computer_was_away_counts_for_nothing() {
-    let desk = restored_with_names().await;
+    let desk = restored().await;
     desk.outbox(false).await;
     let first = last_name(&desk);
     goes_away_and_comes_back(&desk).await;
@@ -118,7 +103,7 @@ async fn an_answer_to_a_question_from_before_the_computer_was_away_counts_for_no
     // The same when the reply to the question comes only after the return.
     desk.devices.slow.store(true, Ordering::SeqCst);
     tokio::join!(
-        desk.grants.fleet.ask_for_all(FLEET),
+        desk.grants.fleet.ask_for_all(),
         goes_away_and_comes_back(&desk)
     );
     assert_eq!(questions(&desk).len(), 3);
@@ -131,7 +116,7 @@ async fn an_answer_to_a_question_from_before_the_computer_was_away_counts_for_no
 /// Without the watch nobody hears that the computer has left its group and come back.
 #[tokio::test(start_paused = true)]
 async fn an_answer_to_a_question_from_before_the_watch_was_lost_counts_for_nothing() {
-    let desk = restored_with_names().await;
+    let desk = restored().await;
     desk.outbox(false).await;
     let first = last_name(&desk);
     desk.devices.go_silent();
@@ -146,78 +131,24 @@ async fn an_answer_to_a_question_from_before_the_watch_was_lost_counts_for_nothi
     assert!(ends_the_pause(&desk, Some(&second)).await);
 }
 
-/// An older Connected Devices refuses the whole question because of the name.
+/// An answer without the name could have been sent before the question, so an older
+/// Connected Devices isn't asked at all.
 #[tokio::test(start_paused = true)]
-async fn an_older_connected_devices_is_asked_as_before() {
+async fn nothing_is_asked_and_nothing_ends_the_pause_while_names_dont_come_back() {
     let desk = restored().await;
-    desk.outbox(false).await;
-    let asked = questions(&desk).pop().unwrap();
-    assert_eq!(
-        carrier::request(carrier::RESYNC, &asked),
-        br#"{"method":"callosum.fleet_resync","params":{}}"#
-    );
-    assert!(!ends_the_pause(&desk, Some("somebody-else")).await);
-    assert!(ends_the_pause(&desk, None).await);
-}
-
-/// What was sent before Connected Devices went away can't be told from an answer to that
-/// question. So it's asked again, like one with a name.
-#[tokio::test(start_paused = true)]
-async fn a_question_without_a_name_ends_with_the_watch_and_is_asked_again() {
-    let desk = restored().await;
-    desk.outbox(false).await;
-    desk.devices.go_silent();
-    desk.hear().await;
-    desk.devices.say(|_| {});
-    desk.hear().await;
-    assert!(!ends_the_pause(&desk, None).await);
-    asks_a_minute_later(&desk).await;
-    assert!(ends_the_pause(&desk, None).await);
-}
-
-/// Nobody can say whether Connected Devices is a new one that gives names back.
-#[tokio::test(start_paused = true)]
-async fn without_an_answer_about_names_nothing_is_asked_and_nothing_ends_the_pause() {
-    let desk = restored_with_names().await;
-    let answers = |answers: bool| desk.devices.names_unknown.store(!answers, Ordering::SeqCst);
-    answers(false);
+    let names = &desk.devices.names_resync;
+    names.store(false, Ordering::SeqCst);
     desk.outbox(false).await;
     assert!(questions(&desk).is_empty());
     assert!(!ends_the_pause(&desk, None).await);
-    answers(true);
-    asks_a_minute_later(&desk).await;
-    assert!(ends_the_pause(&desk, Some(&last_name(&desk))).await);
 
-    // The same if it's silent only when the call comes.
-    let desk = restored().await;
-    desk.outbox(false).await;
-    desk.devices.names_unknown.store(true, Ordering::SeqCst);
-    assert!(!ends_the_pause(&desk, None).await);
-    desk.devices.names_unknown.store(false, Ordering::SeqCst);
-    assert!(ends_the_pause(&desk, None).await);
-}
-
-/// Connected Devices is updated and put back while a question is open. Each time it knows
-/// nothing of that question and says by its own books that everything was delivered.
-#[tokio::test(start_paused = true)]
-async fn each_question_goes_by_what_connected_devices_can_do_just_then() {
-    let desk = restored().await;
-    desk.outbox(false).await;
-    gives_names_back(&desk, true);
-    assert!(!ends_the_pause(&desk, None).await, "updated");
+    names.store(true, Ordering::SeqCst);
     asks_a_minute_later(&desk).await;
     let name = last_name(&desk);
-
-    gives_names_back(&desk, false);
-    assert!(!ends_the_pause(&desk, None).await, "put back");
-    asks_a_minute_later(&desk).await;
-    assert_eq!(questions(&desk).pop().unwrap(), json!({}));
-    gives_names_back(&desk, true);
-    asks_a_minute_later(&desk).await;
-    assert_eq!(last_name(&desk), name);
-    gives_names_back(&desk, false);
-    asks_a_minute_later(&desk).await;
-    assert!(ends_the_pause(&desk, None).await);
+    // It's put back to the older version while the question is open.
+    names.store(false, Ordering::SeqCst);
+    assert!(!ends_the_pause(&desk, None).await);
+    assert!(ends_the_pause(&desk, Some(&name)).await);
 }
 
 #[tokio::test]
@@ -239,7 +170,7 @@ async fn a_name_that_no_question_can_have_is_refused() {
     for name in ["a", &longest] {
         assert!(!ends_the_pause(&desk, Some(name)).await);
     }
-    assert!(ends_the_pause(&desk, None).await);
+    assert!(ends_the_pause(&desk, Some(&last_name(&desk))).await);
 }
 
 /// Reads the real catalog entry, and again each time.
@@ -254,17 +185,17 @@ async fn only_connected_devices_itself_says_whether_it_gives_the_name_back() {
         (
             "callosum",
             vec!["other/v1", "fleet-resync-request/v1"],
-            Some(true),
+            true,
         ),
-        ("callosum", vec!["fleet-resync-request/v10"], Some(false)),
-        ("callosum", vec![], Some(false)),
-        ("cingulate", vec!["fleet-resync-request/v1"], None),
-        ("callosum", vec!["fleet-resync-request/v1"], Some(true)),
+        ("callosum", vec!["fleet-resync-request/v10"], false),
+        ("callosum", vec![], false),
+        ("cingulate", vec!["fleet-resync-request/v1"], false),
+        ("callosum", vec!["fleet-resync-request/v1"], true),
     ];
     let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-resync-names");
     let path = scratch.path().join("connection.json");
     let devices = ConnectedDevices::supervised(path.clone(), "cerebellum".into());
-    assert_eq!(devices.names_resync().await, None, "nobody is there");
+    assert!(!devices.names_resync().await, "nobody is there");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let info = ConnectionInfo {
