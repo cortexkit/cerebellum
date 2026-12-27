@@ -1838,7 +1838,7 @@ impl MacOs26PlatformDriver {
 
     /// Mark a request surface that cannot express an expected post-condition.
     ///
-    /// The semantic action still runs and is journaled, but effect observation
+    /// The semantic action still runs, but effect observation
     /// must not invent a predicate and then report that invented claim as the
     /// caller's. The existing vocabulary represents this as an indeterminate
     /// effect with an undeclarable post-condition.

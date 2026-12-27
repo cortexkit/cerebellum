@@ -210,7 +210,7 @@ pub(crate) fn capacity_exhausted_reply(step: &str, call: &str) -> Value {
 
 /// The reply a worker returns when its call was stopped before the action
 /// could start. The call's terminal decision has already been sent, so this
-/// reply is evidence for the journal and for direct callers of the plane.
+/// reply tells direct callers of the plane that no action was dispatched.
 pub(crate) fn stopped_before_dispatch_reply() -> Value {
     json!({
         "outcome": "action_deadline_exceeded",

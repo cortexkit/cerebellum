@@ -1236,8 +1236,8 @@ fn carries_content(reply: &Value) -> bool {
 /// - `screen_locked`: `mod.rs` `screen_locked_reply` and, for a call the lock
 ///   stopped part-way, `screen_lock.rs`; fixed text, at most with the names of
 ///   the keys the caller asked for.
-/// - `audit_unavailable` {remedy}: retained replies can still replay this
-///   refusal, whose remedy is fixed text.
+/// - `audit_unavailable` {remedy}: when a caller retries a request under the
+///   same identifier, it can receive this saved refusal. Its remedy is fixed text.
 /// - `permission_missing`: `permissions.rs` `refusal`; the permission and its
 ///   state are fixed vocabulary, the remedy names a System Settings pane.
 /// - `blocking_capacity_exhausted`: `quarantine.rs` `capacity_exhausted_reply`;
