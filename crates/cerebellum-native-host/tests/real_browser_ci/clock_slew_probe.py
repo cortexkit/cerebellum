@@ -42,7 +42,6 @@ class SlewClock:
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
         security = ctypes.WinDLL("advapi32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
         boolean, handle, dword = wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD
-        u64 = ctypes.c_uint64
         ptr = ctypes.POINTER
         current_process = api(kernel, "GetCurrentProcess", handle)
         close = api(kernel, "CloseHandle", boolean, handle)
@@ -60,12 +59,24 @@ class SlewClock:
             check(ctypes.get_last_error() == 0)  # pyright: ignore[reportAttributeAccessIssue]
         finally:
             check(close(token))
-        self.get_adjustment = api(kernel, "GetSystemTimeAdjustmentPrecise", boolean, ptr(u64), ptr(u64), ptr(boolean))
-        self.set_adjustment = api(kernel, "SetSystemTimeAdjustmentPrecise", boolean, u64, boolean)
+        # The precise calls are exported by the system information API set,
+        # not kernel32. Older Windows images can use the original calls.
+        try:
+            precise = ctypes.WinDLL("api-ms-win-core-sysinfo-l1-2-4.dll", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+            kind = ctypes.c_uint64
+            self.get_adjustment = api(precise, "GetSystemTimeAdjustmentPrecise", boolean, ptr(kind), ptr(kind), ptr(boolean))
+            self.set_adjustment = api(precise, "SetSystemTimeAdjustmentPrecise", boolean, kind, boolean)
+            self.api_name = "SetSystemTimeAdjustmentPrecise"
+        except (OSError, AttributeError):
+            kind = dword  # Units are 100 ns per clock update.
+            self.get_adjustment = api(kernel, "GetSystemTimeAdjustment", boolean, ptr(kind), ptr(kind), ptr(boolean))
+            self.set_adjustment = api(kernel, "SetSystemTimeAdjustment", boolean, kind, boolean)
+            self.api_name = "SetSystemTimeAdjustment"
+        self.adjustment_type = kind
         self.read_wall = api(kernel, "GetSystemTimePreciseAsFileTime", None, ptr(wintypes.FILETIME))
 
     def read(self):
-        rate, increment, disabled = ctypes.c_uint64(), ctypes.c_uint64(), wintypes.BOOL()
+        rate, increment, disabled = self.adjustment_type(), self.adjustment_type(), wintypes.BOOL()
         check(self.get_adjustment(ctypes.byref(rate), ctypes.byref(increment), ctypes.byref(disabled)))
         return rate.value, increment.value, bool(disabled.value)
 
@@ -165,7 +176,7 @@ def run(call, exited, wait_for):
             measure("baseline", BASELINE_SECONDS, clock, page, evaluate, exited, wait_for)
             rate = increment + round(increment * SLEW_PPM / 1_000_000)
             clock.set(rate, False)
-            emit("applied", {"requestedPpm": SLEW_PPM, "adjustment": clock.read()})
+            emit("applied", {"api": clock.api_name, "requestedPpm": SLEW_PPM, "adjustment": clock.read()})
             measure("slewing", SLEW_SECONDS, clock, page, evaluate, exited, wait_for)
         finally:
             try:
