@@ -278,9 +278,9 @@ impl FirstDrain {
             return fallback;
         };
         Some(match &unfinished.why {
-            Why::EmailOutstanding => ("What you allowed on cards doesn't count yet, because Apple Mail is still being handed an email under a permission that you have removed since. This ends by itself once Mail has answered. If it lasts longer than a few minutes, quit Mail and open it again.".to_owned(), Sentence::EmailStillHandedOver),
+            Why::EmailOutstanding => ("What you allowed on cards doesn't count yet, because Apple Mail is still being handed an email under a permission that you have revoked since. This ends by itself once Mail has answered. If it lasts longer than a few minutes, quit Mail and open it again.".to_owned(), Sentence::EmailStillHandedOver),
             Why::Shared(why) => (format!(
-                "What you allowed on cards doesn't count yet, because a removal of a permission shared between your computers comes first and isn't finished. {}",
+                "What you allowed on cards doesn't count yet, because a permission shared between your computers has to be revoked first, and that isn't finished. {}",
                 why.message()
             ), sentence_of(why)),
             Why::NotSaved => return fallback,

@@ -296,7 +296,7 @@ async fn health_says_when_connected_devices_hasnt_answered_for_five_minutes() {
         tokio::time::sleep(3 * MINUTE).await;
         assert_eq!(
             desk.health(),
-            ["Connected Devices hasn't answered for a while, so this computer doesn't hear what you allow, don't allow or remove on your other computers. If this lasts, restart Connected Devices."],
+            ["Connected Devices hasn't answered for a while, so this computer doesn't hear what you allow, don't allow or revoke on your other computers. If this lasts, restart Connected Devices."],
             "{start}"
         );
         desk.devices.say(|_| {});

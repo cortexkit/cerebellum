@@ -652,7 +652,7 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     assert_eq!(during["incomplete"], true);
     let health = desk.health();
     assert_eq!(health.len(), 1, "{health:?}");
-    assert!(health[0].contains("delivered every removal"), "{health:?}");
+    assert!(health[0].contains("delivered all of it"), "{health:?}");
 
     desk.caught_up().await;
     let after = listed(&desk).await;

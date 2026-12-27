@@ -134,7 +134,7 @@ async fn an_answer_that_a_removal_has_overtaken_says_so() {
     );
     assert_eq!(
         reply["remedy"],
-        "The person removed a permission for this site after this question was asked, so this answer doesn't count. Retry the action to ask again."
+        "The person revoked a permission for this site after this question was asked, so this answer doesn't count. Retry the action to ask again."
     );
     assert_eq!(module.navigations(), 0);
     assert!(desk.grants.shared_rows().is_empty());

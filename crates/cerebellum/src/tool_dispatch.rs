@@ -2894,7 +2894,7 @@ pub(super) fn in_call_grant_remedy(decision: &str) -> Option<&'static str> {
         "not_put_to_anyone" => Some("the question was shown to no one, and repeating this action puts it to no one either until the caller's consent route can put it to a person"),
         "undeliverable" => Some("the question could not be sent; retry once, and if it fails again the module needs attention"),
         "unrecognized_answer" => Some("the answer was not one this question offered; retry this action to ask again"),
-        "removed_since_asked" => Some("The person removed a permission for this site after this question was asked, so this answer doesn't count. Retry the action to ask again."),
+        "removed_since_asked" => Some("The person revoked a permission for this site after this question was asked, so this answer doesn't count. Retry the action to ask again."),
         _ => None,
     }
 }

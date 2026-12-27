@@ -445,7 +445,7 @@
     {
       "code": "shared_permissions_paused",
       "group": "permission",
-      "about": "Permissions shared between the person's computers don't count here until every removal has arrived, so Fonsos ask again. It ends by itself while this computer is online."
+      "about": "Permissions shared between the person's computers don't count here until everything that you revoked has arrived, so Fonsos ask again. It ends by itself while this computer is online."
     },
     {
       "code": "shared_permissions_unreadable",

@@ -50,34 +50,34 @@ macro_rules! sentences {
 // 4. Something is slow. That often ends by itself.
 sentences! {
     // 1. What still happens.
-    RemovalRefused => "A permission that you removed still counts on this computer, because the removal couldn't be saved, and trying again won't help. Ask for help.",
+    RemovalRefused => "A permission that you revoked still counts on this computer, because that couldn't be saved, and trying again won't help. Ask for help.",
     ChangeNotSaved => "A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full.",
-    RemovalUnfinished => "A permission that you removed may still count on this computer, and what you allowed on cards waits for that. If this lasts longer than a few minutes, restart Connected Devices.",
+    RemovalUnfinished => "A permission that you revoked may still count on this computer, and what you allowed on cards waits for that. If this lasts longer than a few minutes, restart Connected Devices.",
     DenyUnread => "A \"Don't allow\" for several computers isn't applied on this one, because this version of Browser and Computer Use can't read it. Update Browser and Computer Use.",
     DenyOfAnotherGroup => "A \"Don't allow\" that you gave for several computers no longer counts on this one, because it isn't in that group of computers any more.",
     DenyWithoutEffect => "A \"Don't allow\" for several computers has no effect here, or only in part. For several computers you can only refuse emails with Apple Mail, and only from all accounts at once.",
 
     // What may still happen.
     PermissionsWereOpen => "Other accounts on this computer could change your saved permissions. That is closed now. Look through your permissions in Alfonso, because another account may have changed them.",
-    SignerUnread => "What you allow, don't allow or remove with one of your phones or computers may not count here yet, because this version can't check it. Update Browser and Computer Use.",
-    KeyBookGone => "Connected Devices hasn't answered for a while, so this computer doesn't hear what you allow, don't allow or remove on your others. If this lasts, restart Connected Devices.",
-    DatedAhead => "A permission, a removal or a \"Don't allow\" doesn't count here yet, because its date lies ahead. Check that the clocks of your computers and phones are right.",
+    SignerUnread => "What you allow, don't allow or revoke with one of your phones or computers may not count here yet, because this version can't check it. Update Browser and Computer Use.",
+    KeyBookGone => "Connected Devices hasn't answered for a while, so this computer doesn't hear what you allow, don't allow or revoke on your others. If this lasts, restart Connected Devices.",
+    DatedAhead => "Something that you allowed, revoked or don't allow doesn't count here yet, because its date lies ahead. Check that the clocks of your computers and phones are right.",
     /// Removals come from Approvals over the message service.
-    BusUnreachable => "Browser and Computer Use can't reach CortexKit's message service, so a permission that you remove may still count for a while. If this lasts, restart the computer.",
+    BusUnreachable => "Browser and Computer Use can't reach CortexKit's message service, so a permission that you revoke may still count for a while. If this lasts, restart the computer.",
 
     // What the person allowed and what doesn't count.
     PermissionsUnsafe => "Your saved permissions don't count at the moment, because other accounts on this computer could change their files. To see what to do: `ck doctor`",
     PermissionsUnreadable => "Your saved permissions can't be read, so your Fonsos ask again for what you had allowed. To see what's wrong: `ck doctor`",
-    RemovalNewer => "What you allowed on cards doesn't count here, because this version can't read something that you removed. Update Browser and Computer Use.",
-    RemovalNotSaved => "What you allowed on cards doesn't count yet, because something that you removed couldn't be saved. Check that the disk isn't full.",
-    RemovalsUnreachable => "What you allowed on cards doesn't count yet, because Browser and Computer Use can't find out what you removed. If this lasts, restart the computer.",
-    RemovalsStillChecked => "What you allowed on cards doesn't count yet, because Browser and Computer Use is still checking what you removed. If this lasts, restart the computer.",
+    RemovalNewer => "What you allowed on cards doesn't count here, because this version can't read something that you revoked. Update Browser and Computer Use.",
+    RemovalNotSaved => "What you allowed on cards doesn't count yet, because something that you revoked couldn't be saved. Check that the disk isn't full.",
+    RemovalsUnreachable => "What you allowed on cards doesn't count yet, because Browser and Computer Use can't find out what you revoked. If this lasts, restart the computer.",
+    RemovalsStillChecked => "What you allowed on cards doesn't count yet, because Browser and Computer Use is still checking what you revoked. If this lasts, restart the computer.",
     PermissionChangeInterrupted => "A change to your permissions was interrupted, so what you allow for websites and apps has to wait. Restart Browser and Computer Use: `ck module restart cerebellum`",
     SharedUnreadable => "Permissions shared between your computers can't be read, so none counts here, and on a Mac no email goes out. Restart Browser and Computer Use: `ck module restart cerebellum`",
     SharedNewer => "A newer version saved the permissions shared between your computers, so none of them counts here, and on a Mac no Fonso can send emails. Update Browser and Computer Use.",
     SharedNotOpened => "The permissions shared between your computers couldn't be saved, so none of them counts here, and on a Mac no Fonso can send emails. Check that the disk isn't full.",
     SharedFileMissing => "The permissions shared between your computers are missing here, so none of them counts, and on a Mac no Fonso can send emails. If this lasts longer than a few minutes, restart Connected Devices.",
-    SharedPaused => "Permissions shared between your computers don't count here until every removal has arrived, so your Fonsos ask again. If this lasts, check that this computer is online.",
+    SharedPaused => "Permissions shared between your computers don't count here until everything that you revoked has arrived, so your Fonsos ask again. If this lasts, check that this computer is online.",
     EmailStillHandedOver => "What you allowed on cards doesn't count yet, because Apple Mail is still busy with an email. If this lasts longer than a few minutes, quit Mail and open it again.",
 
     // 2. What was left behind.
@@ -97,7 +97,7 @@ sentences! {
     ChromeNotListened => "Your Fonsos can't reach your Chrome, because the connection for the Alfonso extension couldn't be opened. If this lasts, restart the computer.",
     PrivateRecordUnreadable => "The record of private content that your Fonsos have read can't be read, so everything counts as private for now. To see what's wrong: `ck doctor`",
     PermissionsCantBeSaved => "Nothing that you allow can be saved, because the ID of this computer can't be read, so your Fonsos ask every time. Restart the computer. If that doesn't help, ask for help.",
-    SharedNearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Removing permissions frees no room, so ask for help before it's full.",
+    SharedNearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Revoking permissions frees no room, so ask for help before it's full.",
 
     // 4. What is slow.
     ActionDoesntEnd => cerebellum_core::health::ACTION_DOESNT_END,

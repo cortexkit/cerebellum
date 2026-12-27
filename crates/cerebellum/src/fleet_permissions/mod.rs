@@ -299,19 +299,19 @@ impl Problem {
             Self::NotOpened => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here. Check that the disk has free space. Saving is tried again by itself.",
             Self::CatchingUp => "This computer is still catching up with your other computers, so it isn't known yet whether this permission is gone. It doesn't count until then. Try again in a minute.",
             Self::LiftRequired => "This \"Don't allow\" counts on several of your computers. Choose \"Allow again\" for it on the Permissions page and confirm that it's you.",
-            Self::StillCounts => "Only a part of this permission could be removed at once, so it still counts. The rest is removed by itself in a moment.",
-            Self::SendOutstanding => "The permission is removed. Apple Mail may still finish an email that was already handed to it.",
+            Self::StillCounts => "Only a part of this permission could be revoked at once, so it still counts. The rest is revoked by itself in a moment.",
+            Self::SendOutstanding => "The permission is revoked. Apple Mail may still finish an email that was already handed to it.",
             Self::Refused(refusal) => match refusal {
                 Refusal::NoCurrentFleet => "This computer shares no permissions, because it isn't in a group with other computers. Pair it with another computer, then try again.",
                 Refusal::FleetMismatch => "This permission belongs to another group of computers than the one this computer is in. Try again when this computer is in that group.",
                 Refusal::RecordUnsettled => "Another permission with the same id still waits for its check. Try again later.",
-                Refusal::StateFull => "There is no more room on this computer for changes to shared permissions. What counted before still counts. Removing permissions frees no room, so ask for help.",
+                Refusal::StateFull => "There is no more room on this computer for changes to shared permissions. What counted before still counts. Revoking permissions frees no room, so ask for help.",
                 Refusal::CursorInvalid => "This list has no such position. Start again from the beginning.",
                 _ => "This computer can't use this permission, and trying again won't help.",
             },
             Self::NotRemoved(refusal) => match refusal {
-                Refusal::StateFull => "There is no room to save this removal, so the permission still counts. Removing other permissions frees no room. Ask for help.",
-                _ => "This removal was refused, so the permission still counts. Trying again won't help. Ask for help.",
+                Refusal::StateFull => "There is no room to save this, so the permission still counts. Revoking other permissions frees no room. Ask for help.",
+                _ => "Revoking this permission was refused, so it still counts. Trying again won't help. Ask for help.",
             },
         }
     }

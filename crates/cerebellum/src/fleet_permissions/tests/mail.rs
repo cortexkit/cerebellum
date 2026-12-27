@@ -1236,7 +1236,7 @@ async fn health_says_everything_the_most_serious_first() {
         "update Browser and Computer Use",
         "its date lies ahead",
         "has no effect on this computer",
-        "delivered every removal",
+        "delivered all of it",
     ];
     assert_eq!(health.len(), parts.len(), "{health:?}");
     for (text, part) in health.iter().zip(parts) {

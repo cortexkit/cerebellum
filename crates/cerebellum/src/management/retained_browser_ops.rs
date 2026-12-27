@@ -23,7 +23,7 @@ fn reason(error: &AgentGrantStoreError) -> &'static str {
 }
 
 /// Added when some of the access also counts on the person's other computers.
-const OTHER_COMPUTERS_REMAIN: &str = "This access is removed on this computer only. The person can remove it on their other computers under Permissions.";
+const OTHER_COMPUTERS_REMAIN: &str = "This access is revoked on this computer only. The person can revoke it on their other computers under Permissions.";
 
 /// What `own` gives up in the browser that agents have for themselves. The holder is known by
 /// name, so a site can be closed for it also while nobody can say what is shared for the site.
