@@ -1,16 +1,73 @@
 //! Card effects publish to the same machine-bound store used by dispatch.
 
-use super::{AnsweredQuestion, ComputerGrants, GrantCaller, GrantNeed};
+use super::{
+    AnsweredQuestion, AppCode, ComputerGrants, ConsentContext, GrantAdmission, GrantCaller,
+    GrantNeed,
+};
 use crate::agent_grants::{
     AgentGrant, AgentGrantStoreError, GrantHolder, GrantSubject, GrantUse, SETTING_APP_APPROVAL,
 };
 
 impl ComputerGrants {
+    pub(super) async fn admit_signed_app(
+        &self,
+        context: &ConsentContext,
+        need: &GrantNeed,
+        cancel: &crate::CancelHandle,
+    ) -> Option<GrantAdmission> {
+        let pending = self.agent_grants.signed_apps_unconfirmed();
+        if pending {
+            // Only try the wider setting on a live session where it could replace
+            // a card. Failing to confirm leaves the ordinary card path available.
+            context.carrier.as_ref()?.live().ok()?;
+            let (candidate, code) = self.signed_app_candidate(&context.caller, need)?;
+            if !self
+                .agent_grants
+                .signed_apps_could_spare_card(&candidate, |signer| {
+                    code.satisfies(signer).unwrap_or(false)
+                })
+            {
+                return None;
+            }
+            let _parked = context
+                .park_guard
+                .as_ref()
+                .map(|guard| guard.park_on_consent());
+            let _park_clock = crate::computer_capability::park_clock();
+            if !self.agent_grants.confirm_signed_apps(cancel).await {
+                return None;
+            }
+        }
+        let used = self.grant_signed_app(&context.caller, need)?;
+        crate::grant_enforcement::track(&used);
+        Some(GrantAdmission {
+            row: Some(used),
+            waited: pending,
+            ..GrantAdmission::default()
+        })
+    }
+
     pub(super) fn grant_signed_app(
         &self,
         caller: &GrantCaller,
         need: &GrantNeed,
     ) -> Option<GrantUse> {
+        if !self.agent_grants.signed_apps_need_no_card() {
+            return None;
+        }
+        let (candidate, _) = self.signed_app_candidate(caller, need)?;
+        let now = candidate.granted_at_ms;
+        self.agent_grants
+            .issue_from_app_setting(candidate, now)
+            .ok()?;
+        self.authorizing_row(caller, need)
+    }
+
+    fn signed_app_candidate<'a>(
+        &self,
+        caller: &GrantCaller,
+        need: &'a GrantNeed,
+    ) -> Option<(AgentGrant, &'a dyn AppCode)> {
         let GrantNeed::App {
             bundle_identity,
             code,
@@ -34,27 +91,21 @@ impl ComputerGrants {
         {
             return None;
         }
-        let now = self.agent_grants.now_ms();
-        self.agent_grants
-            .issue_from_app_setting(
-                AgentGrant {
-                    id: String::new(),
-                    holder: holder.clone(),
-                    subject: GrantSubject::App(bundle_identity.clone()),
-                    browser_target: None,
-                    machine_uuid: self.agent_grants.machine_uuid()?.into(),
-                    granted_at_ms: now,
-                    expires_at_ms: None,
-                    card_ref: Some(SETTING_APP_APPROVAL.into()),
-                    max_level: 4,
-                    hazards: vec![],
-                    team_id: identity.team_id,
-                    designated_requirement: Some(identity.designated_requirement),
-                },
-                now,
-            )
-            .ok()?;
-        self.authorizing_row(caller, need)
+        let candidate = AgentGrant {
+            id: String::new(),
+            holder: holder.clone(),
+            subject: GrantSubject::App(bundle_identity.clone()),
+            browser_target: None,
+            machine_uuid: self.agent_grants.machine_uuid()?.into(),
+            granted_at_ms: self.agent_grants.now_ms(),
+            expires_at_ms: None,
+            card_ref: Some(SETTING_APP_APPROVAL.into()),
+            max_level: 4,
+            hazards: vec![],
+            team_id: identity.team_id,
+            designated_requirement: Some(identity.designated_requirement),
+        };
+        Some((candidate, code.as_ref()))
     }
 
     pub(super) fn write_agent_answer(

@@ -10,10 +10,14 @@ use cerebellum_core::config::AppUse;
 
 use crate::settings::LiveSettings;
 
+use super::app_use_approval::Approval;
+
+pub(super) const SUMMARY: &str = "Let Fonsos bring apps to the front and type into them";
+
 #[derive(Default)]
 pub(crate) struct LiveAppUse {
     settings: Mutex<LiveSettings>,
-    approval: super::app_use_approval::Approval,
+    approval: Approval<AppUse>,
 }
 
 impl LiveAppUse {
@@ -36,7 +40,7 @@ impl LiveAppUse {
                 approved: false,
                 ..Default::default()
             }),
-            approval: super::app_use_approval::Approval::foreground_fixture(),
+            approval: Approval::approved_fixture(AppUse::Foreground),
         }
     }
 
@@ -70,6 +74,24 @@ impl LiveAppUse {
             settings.app_use
         } else {
             self.approval.resolve(settings.app_use, cancel).await
+        }
+    }
+}
+
+impl Approval<AppUse> {
+    pub(super) async fn resolve(&self, mode: AppUse, cancel: &crate::CancelHandle) -> AppUse {
+        if mode == AppUse::Background {
+            return mode;
+        }
+        match self.confirm(mode, SUMMARY, cancel, || {}).await {
+            Ok(()) => AppUse::Foreground,
+            Err(reason) => {
+                crate::tool_result::app_use_note(format!(
+                    "Using background mode: {}.",
+                    reason.line()
+                ));
+                AppUse::Background
+            }
         }
     }
 }

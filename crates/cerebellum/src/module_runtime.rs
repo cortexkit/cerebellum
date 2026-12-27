@@ -490,14 +490,13 @@ fn settings_unreadable(planes: &Planes) {
 }
 
 fn apply_live(planes: &Planes, settings: LiveSettings) {
-    planes
-        .management
-        .agent_grants()
-        .apply_app_approval(if settings.approvals.signed_apps {
-            AppApproval::SignedApps
-        } else {
-            AppApproval::EachApp
-        });
+    planes.management.agent_grants().apply_app_approval(
+        match (settings.approvals.signed_apps, settings.approved) {
+            (true, true) => AppApproval::SignedApps,
+            (true, false) => AppApproval::UnconfirmedSignedApps,
+            (false, _) => AppApproval::EachApp,
+        },
+    );
     #[cfg(takeover_timed_approval_reviewed)]
     planes
         .management

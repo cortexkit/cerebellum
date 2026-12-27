@@ -4,6 +4,9 @@ use subc_transport::frame_io::write_frame;
 
 #[path = "module_runtime_tests/browser_startup.rs"]
 mod browser_startup;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[path = "module_runtime_tests/signed_app_approval.rs"]
+mod signed_app_approval;
 
 fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, value: Value) -> Frame {
     Frame::build(

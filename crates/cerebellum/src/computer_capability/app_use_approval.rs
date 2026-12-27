@@ -1,21 +1,20 @@
-//! Process-memory authority for widening app use, independent of release admission.
+//! Process-memory confirmation for settings that widen computer access.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cerebellum_core::config::AppUse;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::operator_confirm::{self, Cause, Failure, CONFIRM_LIMIT};
 
-pub(super) const SUMMARY: &str = "Let agents bring apps to the front and type into them";
 const DECLINE_HOLD: Duration = Duration::from_secs(30);
 
-fn app_use_failure(cause: Cause) -> Failure {
+fn failure(cause: Cause, decline_hold: DeclineHold) -> Failure {
     match cause {
         // The daemon reports withdrawal as a decline. App use keeps treating
         // that reply as a decline, distinct from the tool call's own Cancel.
+        Cause::Cancelled if decline_hold == DeclineHold::UntilSettingChanges => Failure::Cancelled,
         Cause::Declined | Cause::Cancelled => Failure::Declined,
         Cause::Backoff { retry_after_ms } => Failure::Backoff { retry_after_ms },
         Cause::PresenceUnavailable | Cause::NotConfirmed | Cause::Timeout | Cause::RouteClosed => {
@@ -27,18 +26,46 @@ fn app_use_failure(cause: Cause) -> Failure {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Approval {
-    state: Mutex<State>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclineHold {
+    Timed,
+    UntilSettingChanges,
 }
 
-#[derive(Default)]
-struct State {
-    observed: Option<AppUse>,
-    approved: Option<AppUse>,
+pub(crate) struct Approval<T> {
+    state: Mutex<State<T>>,
+    decline_hold: DeclineHold,
+}
+
+struct State<T> {
+    observed: Option<T>,
+    approved: bool,
     generation: u64,
     attempt: Option<Arc<Attempt>>,
     backoff: Option<Instant>,
+    declined: bool,
+}
+
+impl<T> Default for State<T> {
+    fn default() -> Self {
+        Self {
+            observed: None,
+            approved: false,
+            generation: 0,
+            attempt: None,
+            backoff: None,
+            declined: false,
+        }
+    }
+}
+
+impl<T> Default for Approval<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            decline_hold: DeclineHold::Timed,
+        }
+    }
 }
 
 struct Attempt {
@@ -47,61 +74,77 @@ struct Attempt {
     stop: watch::Sender<bool>,
 }
 
-impl Approval {
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+impl<T: Copy + Eq> Approval<T> {
+    pub(crate) fn new(decline_hold: DeclineHold) -> Self {
+        Self {
+            decline_hold,
+            ..Self::default()
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State<T>> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn observe(&self, value: Option<AppUse>) {
+    pub(super) fn observe(&self, value: Option<T>) {
+        self.observe_with(value, || {});
+    }
+
+    /// Publish the value dispatch checks under the same lock as observation
+    /// and confirmation, so a late reply cannot put a withdrawn setting back.
+    pub(crate) fn observe_with(&self, value: Option<T>, changed: impl FnOnce()) -> bool {
         let mut state = self.lock();
-        if state.observed != value {
-            state.observed = value;
-            state.approved = None;
-            state.generation += 1;
-            if let Some(attempt) = &state.attempt {
-                attempt.stop.send_replace(true);
-            }
+        if state.observed == value {
+            return false;
         }
+        state.observed = value;
+        state.approved = false;
+        state.generation += 1;
+        changed();
+        if let Some(attempt) = &state.attempt {
+            attempt.stop.send_replace(true);
+        }
+        if self.decline_hold == DeclineHold::UntilSettingChanges {
+            state.declined = false;
+            state.backoff = None;
+            // A new setting need not wait for the withdrawn question to unwind.
+            state.attempt = None;
+        }
+        true
     }
 
     /// Explicit desk fixtures have no operator route and never read live config.
-    pub(super) fn foreground_fixture() -> Self {
+    pub(super) fn approved_fixture(value: T) -> Self {
         Self {
             state: Mutex::new(State {
-                observed: Some(AppUse::Foreground),
-                approved: Some(AppUse::Foreground),
+                observed: Some(value),
+                approved: true,
                 ..State::default()
             }),
+            ..Self::default()
         }
     }
 
-    pub(super) async fn resolve(&self, mode: AppUse, cancel: &crate::CancelHandle) -> AppUse {
-        if mode == AppUse::Background {
-            return mode;
-        }
-        match self.confirm(cancel).await {
-            Ok(()) => AppUse::Foreground,
-            Err(reason) => {
-                crate::tool_result::app_use_note(format!(
-                    "Using background mode: {}.",
-                    reason.line()
-                ));
-                AppUse::Background
-            }
-        }
-    }
-
-    async fn confirm(&self, cancel: &crate::CancelHandle) -> Result<(), Failure> {
+    pub(crate) async fn confirm(
+        &self,
+        value: T,
+        summary: &str,
+        cancel: &crate::CancelHandle,
+        approved: impl FnOnce(),
+    ) -> Result<(), Failure> {
         let deadline = crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok();
         let (attempt, leader) = {
             let mut state = self.lock();
-            if state.observed != Some(AppUse::Foreground) {
+            if state.observed != Some(value) {
                 return Err(Failure::SettingChanged);
             }
-            if state.approved == Some(AppUse::Foreground) {
+            if state.approved {
                 return Ok(());
+            }
+            if state.declined {
+                return Err(Failure::Declined);
             }
             if let Some(until) = state.backoff.filter(|until| *until > Instant::now()) {
                 return Err(Failure::Backoff {
@@ -145,12 +188,12 @@ impl Approval {
                 _ = tokio::time::sleep_until(end) => Err(Failure::TimeLimit { remaining_ms: 0 }),
                 result = async {
                     let call = operator_confirm::CALL.try_with(Clone::clone).ok();
-                    operator_confirm::confirm(call.as_ref(), SUMMARY)
+                    operator_confirm::confirm(call.as_ref(), summary)
                         .await
-                        .map_err(app_use_failure)
+                        .map_err(|cause| failure(cause, self.decline_hold))
                 } => result,
             };
-            guard.finish(result)
+            guard.finish(result, approved)
         } else {
             let mut receiver = attempt.result.subscribe();
             loop {
@@ -166,7 +209,7 @@ impl Approval {
             }
         };
         let state = self.lock();
-        if state.generation != attempt.generation || state.observed != Some(AppUse::Foreground) {
+        if state.generation != attempt.generation {
             return Err(Failure::SettingChanged);
         }
         result
@@ -181,39 +224,57 @@ fn remaining_ms(end: Instant) -> u64 {
 
 // The initiating call owns the confirm future. Dropping it publishes a result
 // to waiters and drops the wire guard, which withdraws the person's prompt.
-struct Leader<'a> {
-    approval: &'a Approval,
+struct Leader<'a, T: Copy + Eq> {
+    approval: &'a Approval<T>,
     attempt: Arc<Attempt>,
     finished: bool,
 }
 
-impl Leader<'_> {
-    fn finish(mut self, mut result: Result<(), Failure>) -> Result<(), Failure> {
+impl<T: Copy + Eq> Leader<'_, T> {
+    fn remove_attempt(&self, state: &mut State<T>) {
+        if state
+            .attempt
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &self.attempt))
+        {
+            state.attempt = None;
+        }
+    }
+
+    fn finish(
+        mut self,
+        mut result: Result<(), Failure>,
+        approved: impl FnOnce(),
+    ) -> Result<(), Failure> {
         let mut state = self.approval.lock();
         if state.generation != self.attempt.generation {
             result = Err(Failure::SettingChanged);
         }
         if result.is_ok() {
-            state.approved = Some(AppUse::Foreground);
+            state.approved = true;
+            approved();
         }
         match &result {
-            Err(Failure::Declined) => state.backoff = Some(Instant::now() + DECLINE_HOLD),
+            Err(Failure::Declined) => match self.approval.decline_hold {
+                DeclineHold::Timed => state.backoff = Some(Instant::now() + DECLINE_HOLD),
+                DeclineHold::UntilSettingChanges => state.declined = true,
+            },
             Err(Failure::Backoff { retry_after_ms }) => {
                 state.backoff = Some(Instant::now() + Duration::from_millis(*retry_after_ms))
             }
             _ => {}
         }
-        state.attempt = None;
+        self.remove_attempt(&mut state);
         self.attempt.result.send_replace(Some(result.clone()));
         self.finished = true;
         result
     }
 }
 
-impl Drop for Leader<'_> {
+impl<T: Copy + Eq> Drop for Leader<'_, T> {
     fn drop(&mut self) {
         if !self.finished {
-            self.approval.lock().attempt = None;
+            self.remove_attempt(&mut self.approval.lock());
             self.attempt
                 .result
                 .send_replace(Some(Err(Failure::Cancelled)));
