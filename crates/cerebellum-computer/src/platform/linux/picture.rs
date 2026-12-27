@@ -529,17 +529,14 @@ impl Acquisition<'_> {
             check_fence(fence)?;
             let damage = x.damage(selected.client)?;
             let redirect = x.redirect_automatic(selected.top())?;
-            let end = Instant::now() + REPAINT_LIMIT;
             if !before.is_empty() {
                 decision = ImageDecision::CoveredByWindow;
-                // The server itself damages the client while it initializes
-                // the redirected backing store: once in the redirect, and once
-                // more for the whole window when it next has no request to
-                // serve. That's usually before it reads our next request, but
-                // a server that was interrupted at that moment reads on first.
-                // So start counting at the second round trip after the redirect.
-                x.sync_sequence()?;
-                let redirected = x.sync_sequence()?;
+                // The server itself damages the client while it fills the
+                // redirected backing store: once in the redirect, and once more
+                // for the whole window in its next block handler. Only damage
+                // after that can come from the app.
+                let redirected = x.after_deferred_drawing()?;
+                let end = Instant::now() + REPAINT_LIMIT;
                 wait_repaint(
                     x,
                     selected,
