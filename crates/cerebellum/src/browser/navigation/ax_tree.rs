@@ -391,7 +391,7 @@ where
                 }
                 Err(NavigationDriveError::CommandDeadline { .. }) => {
                     // A stalled subtree does not invalidate observed siblings.
-                    // Continue through cached nodes under the same phase deadline.
+                    // Continue through cached nodes under the same deadline.
                     ax_truncated = true;
                     refs_truncated = true;
                     continue;
