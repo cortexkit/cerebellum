@@ -591,3 +591,58 @@ fn after_the_removal_of_a_row_that_is_gone_no_older_answer_counts() {
     let newer = computer.next();
     assert!(answer(&store, site, newer, Raised::BeforeStart));
 }
+
+/// The person brings a backup of this computer back that is older than some removals.
+#[test]
+fn what_was_removed_since_a_backup_doesnt_come_back_with_it() {
+    let computer = Computer::new();
+    let store = computer.start();
+    let row = |name: &str, at: Moment| AgentGrant {
+        granted_at_ms: at.wall_ms,
+        ..grant(OWN, &domain(name), name)
+    };
+    let allow = |store: &AgentGrants, name: &str| {
+        let row = row(name, computer.next());
+        (store.upsert(row.clone(), store.now_ms()).unwrap(), row)
+    };
+    let (removed_id, removed) = allow(&store, "example.com");
+    let (_, kept) = allow(&store, "example.org");
+    let (first, _) = allow(&store, "example.net");
+    computer.next();
+    assert!(store.revoke(&first, store.now_ms()).unwrap());
+    let (_, again) = allow(&store, "example.net");
+    drop(store);
+
+    let backup = Scratch::new();
+    for file in [AGENT_GRANT_STORE_FILE, REMOVALS_FILE] {
+        std::fs::copy(computer.scratch.0.join(file), backup.0.join(file)).unwrap();
+    }
+    let store = computer.start();
+    computer.next();
+    assert!(store.revoke(&removed_id, store.now_ms()).unwrap());
+    drop(store);
+    // The backup stands where the data was, and that is set aside.
+    let earlier = Scratch::new();
+    for file in [AGENT_GRANT_STORE_FILE, REMOVALS_FILE] {
+        std::fs::rename(computer.scratch.0.join(file), earlier.0.join(file)).unwrap();
+        std::fs::copy(backup.0.join(file), computer.scratch.0.join(file)).unwrap();
+    }
+    assert!(has(&computer.start(), &removed), "in the backup it's there");
+    crate::agent_grants::take_over_restored(&computer.scratch.0, &earlier.0).unwrap();
+
+    let store = computer.start();
+    assert!(!has(&store, &removed));
+    assert!(has(&store, &kept));
+    assert!(has(&store, &again), "allowed again after that removal");
+    drop(store);
+
+    // Without the earlier list everything is as it was at the time of the backup.
+    std::fs::copy(
+        backup.0.join(AGENT_GRANT_STORE_FILE),
+        computer.scratch.0.join(AGENT_GRANT_STORE_FILE),
+    )
+    .unwrap();
+    std::fs::remove_file(earlier.0.join(REMOVALS_FILE)).unwrap();
+    crate::agent_grants::take_over_restored(&computer.scratch.0, &earlier.0).unwrap();
+    assert!(has(&computer.start(), &removed));
+}
