@@ -6,6 +6,5 @@ mod c1_s3_grounding;
 mod c1_s3_grounding_degeneracy;
 mod c1_s4_containment;
 mod c1_s5_dispatch;
-mod c2_s2_audit;
 mod vocabulary_agreement;
 mod vocabulary_mint;

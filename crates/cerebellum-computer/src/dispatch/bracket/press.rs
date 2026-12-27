@@ -176,15 +176,9 @@ pub trait FrontingPressHost: FrontingBracketHost {
         previous: u32,
         target: u32,
     ) -> Result<(), FrontingStop>;
-    /// The front request is about to be made at `front_instant_ms`. `false`
-    /// when cleanup already took the obligation, so no front may happen.
-    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool;
-    fn front_press_target(&mut self, pid: u32, at: u64) -> Result<bool, FrontingStop> {
-        if !self.begin_front_attempt(at) {
-            return Err(FrontingStop::CleanupTookObligation);
-        }
-        Ok(self.front_target(pid, &|| false))
-    }
+    /// Authorize and request the target front, unless cleanup already took
+    /// the restore obligation.
+    fn front_press_target(&mut self, pid: u32, at: u64) -> Result<bool, FrontingStop>;
     /// The front request and its wait returned.
     fn front_attempt_returned(&mut self);
     fn front_confirmed(&mut self) {}
@@ -204,7 +198,7 @@ pub trait FrontingPressHost: FrontingBracketHost {
     /// did not close itself. Must return without waiting for the application,
     /// because the restore of the previous application comes next.
     fn close_menus(&mut self) {}
-    /// Step 8: journal the press intent and press step `step`'s element.
+    /// Step 8: authorize and press step `step`'s element.
     /// `true` when the press took effect.
     fn press(&mut self, step: usize) -> bool;
     /// Step 9: let step `step`'s press settle, for at most `bound_ms`.

@@ -45,15 +45,6 @@ pub enum PerProcessTransport {
     PrivateSkyLight,
 }
 
-impl PerProcessTransport {
-    pub fn journal_name(self) -> &'static str {
-        match self {
-            Self::PublicCoreGraphics => "public_core_graphics",
-            Self::PrivateSkyLight => "private_skylight",
-        }
-    }
-}
-
 /// Private keyboard posting wakes background renderers. Public posting is a
 /// fallback only when the private entry point is unavailable, never a retry
 /// after a post whose delivery is uncertain.
@@ -111,9 +102,7 @@ impl PostCallFailure {
 
 /// A refusal to call, or a failure reported by, the per-process transport.
 ///
-/// Serialized into dispatch refusals, which are audit material: a failure that
-/// stopped a sequence mid-flight is recorded with the same fidelity it is
-/// answered with.
+/// A sequence can report this refusal after some of its events were sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "refusal", rename_all = "snake_case")]
 pub enum ProcessEventRefusal {
@@ -824,9 +813,7 @@ pub struct SequencePostReport {
 
 /// What a failed sequence did about input state its posted events left held.
 ///
-/// Serialized into dispatch refusals for the same reason
-/// [`ProcessEventRefusal`] is: `Unknown` in an audit record is the difference
-/// between a target that may still have a key down and one that does not.
+/// `Unknown` means a key or button may still be down and may need cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum HeldStateDisposition {

@@ -599,6 +599,10 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
     // Every front is bound to the admitted process generation, whatever the
     // unit: a picture or a keystroke is never fronted for a process that has
     // since taken over the pid.
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // HookedHost authorizes fronting before calling request_front.
+        false
+    }
     fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
         let mut leave = Some(leave);
         self.request_front_while(pid, &mut || leave.take())
@@ -1871,7 +1875,7 @@ impl MacOs26PlatformDriver {
         id: &str,
         context: &CapabilityAdvertisementContext,
     ) -> CapabilityDeclaration {
-        let capability = crate::audit::ComputerCapability::parse(id)
+        let capability = crate::capability::ComputerCapability::parse(id)
             .unwrap_or_else(|| panic!("{id} is not a current capability"));
         capability_declaration(capability, context, true)
     }
@@ -2973,10 +2977,12 @@ mod tests {
             startup: driver.startup_probe().clone(),
         };
 
-        // A retired capability is one the vocabulary no longer lists, so its
-        // permission lookup fails the way any unlisted capability's would.
-        let declaration =
-            capability_declaration(crate::audit::ComputerCapability::Click, &context, true);
+        let declaration = super::super::declare_capability(
+            crate::capability::ComputerCapability::PressElement,
+            "computer.not_listed",
+            &context,
+            true,
+        );
 
         assert!(
             !declaration.advertised,

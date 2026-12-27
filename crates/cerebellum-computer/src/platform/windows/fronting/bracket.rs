@@ -201,6 +201,10 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
             None
         }
     }
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // HookedHost authorizes fronting before calling request_front.
+        false
+    }
     fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
         let mut leave = Some(leave);
         self.request_front_while(pid, &mut || leave.take())

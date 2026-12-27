@@ -228,6 +228,16 @@ impl FrontingBracketHost for FakeDesk {
         }
         self.frontmost
     }
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
     fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
         self.return_to_previous(pid)
     }
@@ -713,6 +723,16 @@ fn a_post_failure_is_reported_with_what_it_left_held() {
         fn frontmost_pid(&mut self) -> Option<u32> {
             self.0.frontmost_pid()
         }
+        fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+            self.request_front_while(pid, &mut || {
+                crate::dispatch::may_act(
+                    &crate::dispatch::OpenGate,
+                    || !stopped(),
+                    &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+                )
+                .ok()
+            })
+        }
         fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
             self.return_to_previous(pid)
         }
@@ -795,6 +815,16 @@ impl FrontingBracketHost for FailingDesk {
     }
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.desk.frontmost_pid()
+    }
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
     }
     fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
         self.return_to_previous(pid)

@@ -211,18 +211,9 @@ pub trait FrontingBracketHost {
     ) -> bool {
         permitted().is_some_and(|leave| self.request_front(pid, leave))
     }
-    /// Ask for a new target front. Calls using bracket hooks register their
-    /// restore before the native host asks for permission at its write boundary.
-    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
-        self.request_front_while(pid, &mut || {
-            super::may_act(
-                &super::OpenGate,
-                || !stopped(),
-                &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
-            )
-            .ok()
-        })
-    }
+    /// Ask for a new target front. The host must authorize the native write
+    /// and register the restore before requesting the front.
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool;
     /// Restore the previous application of this bracket, not a new target.
     fn return_to_previous(&mut self, _previous: u32) -> bool {
         false

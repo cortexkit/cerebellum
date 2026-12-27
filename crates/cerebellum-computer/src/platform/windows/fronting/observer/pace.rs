@@ -1,7 +1,7 @@
 //! How long the parts of noticing the person may take.
 //!
 //! The person's key or mouse move has to stop us within
-//! [`FRONT_SEIZE_LATENCY_MS`], which every action also records in the journal.
+//! [`FRONT_SEIZE_LATENCY_MS`].
 //! Two things can use that time up one after the other: the hook callback that
 //! hears the event, and the wait after which the acting thread looks again.
 
