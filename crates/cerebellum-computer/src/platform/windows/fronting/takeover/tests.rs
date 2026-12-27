@@ -399,3 +399,15 @@ fn takeover_refuses_a_held_button_as_soon_as_the_observer_runs() {
     })
     .is_ok());
 }
+
+#[test]
+fn windows_a_check_that_ran_out_of_time_does_not_say_that_the_window_changed() {
+    assert_eq!(Stop::Route.unless_late(false), Stop::Route);
+    assert_eq!(Stop::Route.unless_late(true), Stop::Late);
+    assert_eq!(Stop::Person.unless_late(true), Stop::Person);
+    assert!(matches!(
+        Stop::Late.refusal(),
+        ProcessEventRefusal::PostCallFailed(ref failure)
+            if format!("{failure:?}").contains("took too long")
+    ));
+}
