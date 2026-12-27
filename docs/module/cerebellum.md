@@ -331,6 +331,8 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/app_approval`
 
+If Settings protection is off, `signed_apps` counts only after you confirmed it with "Verify it's you". A Fonso's first use of a signed app asks for that. Without it, each new app asks as with `each_app`.
+
 **App approval.** With `each_app` (the default), each new app asks. The card names the app and, on lines of their own, its publisher and its identifier. The app chooses its name, but not those lines. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. Every app that a Fonso has used this way is listed for it on the Permissions page, but it's allowed only while the setting says `signed_apps`. When you switch back to `each_app`, or when your settings can't be read, these apps ask again at once, also one that a Fonso is using at that moment. What you allowed on a card stays. An app that you remove there asks from then on with `signed_apps`, too, until you allow it on a card. This also holds for an app that you had allowed on a card, and after you switch the setting back and forth. Unsigned and ad-hoc-signed apps still ask, terminal apps and programs that different apps run in, such as Python or Java, always ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring, Phone Link or approval windows. Switching to `signed_apps` applies from the next call on.
 
 ### `/computer_use/takeover_approval`

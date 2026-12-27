@@ -150,6 +150,11 @@ pub(crate) fn plane(
     }))
 }
 
+#[cfg(test)]
+pub(crate) fn driver_for_scripted_app_state() -> LinuxDriver {
+    Arc::new(LinuxSession::new(false, Arc::default())).driver()
+}
+
 // Bound both contention for the latch and all endpoint discovery. A call can
 // hold its conversation's lane during a check, so a stalled local service must
 // not strand the calls behind it.

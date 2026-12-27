@@ -1960,12 +1960,10 @@ impl ComputerGrants {
             Standing::Unasked
                 if context.approvals.signed_apps && !context.unattended && !context.agent_run =>
             {
-                if let Some(used) = self.grant_signed_app(caller, need) {
-                    crate::grant_enforcement::track(&used);
-                    return Ok(GrantAdmission {
-                        row: Some(used),
-                        ..GrantAdmission::default()
-                    });
+                if let Some(admission) =
+                    Box::pin(self.admit_signed_app(context, need, cancel)).await
+                {
+                    return Ok(admission);
                 }
             }
             Standing::Asking | Standing::Unasked => {}
