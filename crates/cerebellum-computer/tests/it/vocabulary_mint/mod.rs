@@ -3247,6 +3247,15 @@ pub fn v46_from_v45(previous: &Value, revision: &str) -> Value {
                 .unwrap()
                 .push(json!(reason.0));
         }
+        if id == "computer.list_apps" {
+            let outcome = &mut fields["outcome"];
+            outcome["enum"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("cancelled"));
+            let description = outcome["description"].as_str().unwrap();
+            outcome["description"] = json!(format!("{description} cancelled means the inventory call stopped before it returned a list."));
+        }
     }
     next
 }

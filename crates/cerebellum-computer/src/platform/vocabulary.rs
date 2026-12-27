@@ -35,7 +35,7 @@ const IMPLEMENTATION_SOURCE_LOCK: &[u8] =
 /// frozen. Keeping the value in the source-lock, rather than another lock file,
 /// makes the browser and computer artifacts share one release authority.
 pub const COMPUTER_ACTION_VOCABULARY_SHA256: &str =
-    "9e17592508ce3e1bb6e8bcefe081e8d7d453415ca1443b7a39b1196f5aec1b79";
+    "6e7afbf217eef45db36843b33b8a45ab0c97c153cfe533553b82146352f07016";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VocabularyValidationError {
