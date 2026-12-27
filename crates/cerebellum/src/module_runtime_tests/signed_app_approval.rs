@@ -333,18 +333,25 @@ async fn signed_apps_falls_back_to_the_same_calls_card_when_confirmation_is_unav
 #[tokio::test(start_paused = true)]
 async fn signed_apps_uses_the_same_calls_card_when_the_deadline_cannot_fit_confirmation() {
     let mut service = Script::new();
+    let reached = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     service.planes.route_test_handler = Some(Arc::new({
-        let release = Arc::clone(&release);
+        let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
         move || {
-            let release = Arc::clone(&release);
-            Box::pin(async move { release.notified().await })
+            let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+            Box::pin(async move {
+                reached.notify_one();
+                release.notified().await;
+            })
         }
     }));
     service.settings(true, false);
     service.start(1, APPS[0]).await;
+    reached.notified().await;
+    // "Verify it's you" needs 295 seconds, so 290 are too few. The call hasn't waited longer
+    // than it may, which is 242 seconds.
     tokio::time::advance(Duration::from_millis(
-        crate::budgets::COMPUTER_ENVELOPE_MS - 90_000,
+        crate::budgets::COMPUTER_ENVELOPE_MS - 290_000,
     ))
     .await;
     tokio::time::resume();
