@@ -4121,6 +4121,18 @@ impl CdpPipeIo for ChromeLikePipe {
                 self.reply(id, json!({}));
             }
             "Page.createIsolatedWorld" => self.reply(id, json!({"executionContextId":7})),
+            // The look at whether a press reached its element.
+            "DOM.resolveNode" if command["params"]["objectGroup"] == "cerebellum-press-guard" => {
+                self.reply(id, json!({"object":{"objectId":"pressed"}}));
+            }
+            "Runtime.callFunctionOn" if command["params"]["objectId"] == "pressed" => {
+                let value = match command["params"]["arguments"][0]["value"].as_str() {
+                    Some("arm") => json!(true),
+                    _ => json!("reached"),
+                };
+                self.reply(id, json!({"result":{"value":value}}));
+            }
+            "Runtime.releaseObjectGroup" => self.reply(id, json!({})),
             "DOM.resolveNode" => {
                 let page = self.typing.as_ref().unwrap();
                 if page.cold_runtime && !*page.runtime_enabled.lock().unwrap() {
