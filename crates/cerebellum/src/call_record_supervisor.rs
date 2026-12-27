@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use subc_protocol::{session::ModuleControlResponse, Frame};
 
-use crate::health_sentences::Sentence;
+use crate::health_sentences::{Report, Sentence};
 use crate::{budgets, build_error_frame, journal, wall_clock_ms, Planes};
 
 #[cfg(test)]
@@ -99,11 +99,11 @@ impl CallRecordWorkers {
         }
     }
 
-    pub(crate) fn health_report(&self, mut report: ModuleControlResponse) -> ModuleControlResponse {
+    pub(crate) fn annotate_health(&self, report: &mut Report) {
         let detached = self.detached.load(std::sync::atomic::Ordering::SeqCst);
         if let ModuleControlResponse::HealthCheck {
             status, metrics, ..
-        } = &mut report
+        } = &mut report.response
         {
             if detached > 0 {
                 *status = subc_protocol::session::HealthStatus::Degraded;
@@ -115,9 +115,8 @@ impl CallRecordWorkers {
         if detached > 0 {
             // A record takes longer to write or to read than any call waits for it. A call
             // whose first record can't be written in time is turned down.
-            crate::health_sentences::show(&mut report, Sentence::SavesSlowly);
+            report.show(Sentence::SavesSlowly);
         }
-        report
     }
 }
 
@@ -1105,15 +1104,14 @@ mod call_record_deadline_tests {
             planes.call_record_workers.detached.load(Ordering::SeqCst),
             2
         );
-        let report = planes
-            .call_record_workers
-            .health_report(planes.health.report());
+        let mut report = Report::of(&planes.health);
+        planes.call_record_workers.annotate_health(&mut report);
         let ModuleControlResponse::HealthCheck {
             status,
             metrics,
             summary,
             ..
-        } = report
+        } = report.into_response()
         else {
             panic!()
         };

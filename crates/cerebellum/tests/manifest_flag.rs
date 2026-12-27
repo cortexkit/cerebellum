@@ -57,12 +57,18 @@ fn binary() -> &'static Path {
 }
 
 fn inspect(home: &Path) -> Value {
+    let stdout = printed("--manifest", home);
+    serde_json::from_slice(&stdout).expect("stdout is one JSON manifest, without logs")
+}
+
+/// What the program prints for one flag, without a daemon and with nothing in its homes.
+fn printed(flag: &str, home: &Path) -> Vec<u8> {
     #[allow(
         clippy::disallowed_methods,
         reason = "this CLI probe only launches daemon children; it cannot launch a browser in-process"
     )]
     let mut child = Command::new(binary())
-        .arg("--manifest")
+        .arg(flag)
         .env_clear()
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
@@ -78,7 +84,7 @@ fn inspect(home: &Path) -> Value {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("start --manifest");
+        .expect("start the program");
     let mut stdout = child.stdout.take().unwrap();
     let out = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -99,15 +105,15 @@ fn inspect(home: &Path) -> Value {
         if started.elapsed() > Duration::from_secs(3) {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("--manifest exceeded three seconds without a daemon");
+            panic!("{flag} exceeded three seconds without a daemon");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     let stdout = out.join().unwrap();
     let stderr = err.join().unwrap();
-    assert!(status.success(), "--manifest failed: {stderr:?}");
-    assert!(stderr.is_empty(), "--manifest wrote stderr: {stderr:?}");
-    serde_json::from_slice(&stdout).expect("stdout is one JSON manifest, without logs")
+    assert!(status.success(), "{flag} failed: {stderr:?}");
+    assert!(stderr.is_empty(), "{flag} wrote stderr: {stderr:?}");
+    stdout
 }
 
 #[test]
@@ -133,6 +139,22 @@ fn manifest_flag_is_isolated_and_reports_build_provenance() {
         0,
         "inspection created home/store directories"
     );
+}
+
+/// A release publishes the file, so it has to be what the program says about itself.
+#[test]
+fn causes_flag_prints_the_published_list_and_reads_no_settings() {
+    let home = TestHome::new();
+    let config_dir = home.path().join("config/cortexkit");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(config_dir.join("cerebellum.jsonc"), "{ invalid").unwrap();
+    let list = String::from_utf8(printed("--causes", home.path())).unwrap();
+    assert_eq!(
+        list,
+        include_str!("../../../docs/module/causes-cerebellum.json")
+    );
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&config_dir).unwrap().count(), 1);
 }
 
 #[test]
@@ -222,6 +244,7 @@ fn help_prints_usage_without_a_daemon_or_homes() {
         "--subc <connection-file>",
         "--version",
         "--manifest",
+        "--causes",
         "--help, -h",
         "The CortexKit daemon starts it",
     ] {

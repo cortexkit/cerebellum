@@ -480,7 +480,7 @@ impl AbilityPlane {
         match result {
             Ok(Some(reply)) => Ok(reply),
             Ok(None) => Err(PickError::Stopped),
-            Err(Refusal::OfferSetupDeclined) => Err(PickError::SetupDeclined),
+            Err(Refusal::OfferSetupDeclined) => Err(PickError::SetupDeclined { store: token }),
             Err(refusal) => Err(PickError::unavailable(token.as_str(), refusal.wire().0)),
         }
     }

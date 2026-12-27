@@ -1,0 +1,1 @@
+{"code":"permissions_unavailable","message":"the email rule store is unavailable","detail":{"causes":[{"code":"email_permissions_unavailable","group":"disk"}]}}

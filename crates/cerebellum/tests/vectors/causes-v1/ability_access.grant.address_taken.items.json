@@ -1,0 +1,1 @@
+{"causes":[{"code":"address_taken","group":"input","started":"no"}],"detail":{"abilities":["@cortexkit/ability-mail-address"],"ability":"@cortexkit/ability-mail-address","agent_id":"fonso-lin"},"outcome":"address_taken"}

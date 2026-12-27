@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::ability_grants::{AccessState, CommittedChange};
+use crate::health_sentences::{Report, Sentence};
 
 mod access_notice;
 mod health;
@@ -172,15 +173,15 @@ pub(crate) fn unix_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-pub(crate) fn annotate_bus_unreachable(report: &mut subc_protocol::session::ModuleControlResponse) {
+pub(crate) fn annotate_bus_unreachable(report: &mut Report) {
     const REASON: &str = "bus_unreachable";
-    if matches!(report, subc_protocol::session::ModuleControlResponse::HealthCheck {
+    if matches!(&report.response, subc_protocol::session::ModuleControlResponse::HealthCheck {
         detail: Some(detail), ..
     } if detail.split("; ").any(|reason| reason == REASON))
     {
         return;
     }
-    let sentence = crate::health_sentences::Sentence::BusUnreachable;
+    let sentence = Sentence::BusUnreachable;
     crate::control::degrade_health(report, REASON, Some(sentence));
 }
 
@@ -208,19 +209,11 @@ impl Gauges {
         }
     }
 
-    pub(crate) fn annotate_health(
-        &self,
-        report: &mut subc_protocol::session::ModuleControlResponse,
-    ) {
+    pub(crate) fn annotate_health(&self, report: &mut Report) {
         self.annotate_health_at(report, Instant::now(), unix_now_ms());
     }
 
-    fn annotate_health_at(
-        &self,
-        report: &mut subc_protocol::session::ModuleControlResponse,
-        now: Instant,
-        unix_now_ms: u64,
-    ) {
+    fn annotate_health_at(&self, report: &mut Report, now: Instant, unix_now_ms: u64) {
         let failed_open_run = *self
             .failed_open_run
             .lock()

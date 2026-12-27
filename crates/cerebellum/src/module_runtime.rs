@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::agent_grants::AppApproval;
-use crate::health_sentences::Sentence;
+use crate::health_sentences::{Report, Sentence};
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
 pub(crate) mod shared_bus;
@@ -74,7 +74,7 @@ pub(super) struct ConnectionControl<'a> {
 }
 
 impl ConnectionControl<'_> {
-    fn annotate_health(self, report: &mut ModuleControlResponse) {
+    fn annotate_health(self, report: &mut Report) {
         if !self.missing_features.is_empty() {
             let sentence = Some(Sentence::CortexKitTooOld);
             control::degrade_health(report, self.missing_features, sentence);
@@ -381,13 +381,14 @@ where
             incoming = incoming.read() => {
                 let Some(frame) = incoming.map_err(ModuleError::Message)? else { return Ok(None) };
                 if control::is_health_request(&frame) {
-                    let mut report = health.report();
+                    let mut report = Report::of(&health);
                     if session.is_none() {
                         // The first moments of a start. Nobody notices them.
                         control::degrade_health(&mut report, "startup_in_progress", None);
                     }
                     event_publish::gauges().annotate_health(&mut report);
                     connection_control.annotate_health(&mut report);
+                    let report = report.into_response();
                     control::send_control_response(&frame, writer, report).await?;
                     continue;
                 }
@@ -468,9 +469,9 @@ pub(super) async fn offer_control(
         return Ok(true);
     }
     if control::is_health_request(frame) {
-        let mut report = control::health_report(&planes.health, &planes.routes, Some(planes));
+        let mut report = control::collected_health(&planes.health, &planes.routes, Some(planes));
         connection_control.annotate_health(&mut report);
-        control::send_control_response(frame, writer, report).await?;
+        control::send_control_response(frame, writer, report.into_response()).await?;
         return Ok(true);
     }
     if let Some(session) = session.filter(|session| session.is_review(frame)) {

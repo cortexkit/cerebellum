@@ -11,7 +11,7 @@ use cerebellum_ability::{
 };
 use serde_json::{json, Value};
 
-use super::{invalid, AbilityVersion, GrantRow};
+use super::{invalid, why, AbilityVersion, GrantRow};
 use crate::ability_grants::{card_text, AbilityGrants, Picks, StoreError};
 use crate::mail_address::Unavailable;
 use crate::Planes;
@@ -92,7 +92,7 @@ pub(super) fn picks(raw: Option<&Value>) -> Result<Picks, Value> {
     let Some(address) = address else {
         let mut reply = invalid("picks", "address_invalid");
         reply["message"] = json!(INVALID);
-        return Err(reply);
+        return Err(why::invalid_address(reply));
     };
     Ok(Picks {
         mail_address: Some(address.into()),
@@ -114,7 +114,7 @@ pub(super) fn conflict(
 }
 
 pub(super) fn taken(agent_id: String) -> Value {
-    json!({"outcome": "address_taken", "detail": {"agent_id": agent_id}})
+    why::taken_address(&agent_id)
 }
 
 pub(super) fn name_in_batch(mut reply: Value) -> Value {

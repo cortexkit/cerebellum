@@ -452,7 +452,12 @@ async fn declined_or_unanswered_setup_never_lists_choices() {
             ..Config::default()
         });
         let error = offer(&planes, PickRequest::AttendedCall).await.unwrap_err();
-        assert_eq!(error, PickError::SetupDeclined);
+        assert_eq!(
+            error,
+            PickError::SetupDeclined {
+                store: Token::Calendar
+            }
+        );
         assert_eq!(error.code(), Some("ability_setup_declined"));
         assert_eq!(methods(&fake), ["status", "setup", "proceed"]);
     }

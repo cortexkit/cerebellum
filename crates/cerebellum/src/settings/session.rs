@@ -8,12 +8,12 @@ use std::{
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use subc_client_rs::config::*;
-use subc_protocol::{session::ModuleControlResponse, ErrorBody, Frame, FrameType};
+use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::time::Instant;
 
 use super::{config_apply, config_review, has_unknown_source, LiveSettings, StartupSettings};
-use crate::health_sentences::Sentence;
+use crate::health_sentences::{Report, Sentence};
 use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange};
 use crate::{control_flags, ModuleError};
 
@@ -132,7 +132,7 @@ impl Session {
     }
 
     /// Without settings nothing starts, and every call is refused with `not_ready`.
-    pub(crate) fn annotate_health(&self, response: &mut ModuleControlResponse) {
+    pub(crate) fn annotate_health(&self, response: &mut Report) {
         let health = self.health.try_lock().ok();
         let (reason, code, sentence) = match health.as_deref() {
             Some(SettingsHealth::Applied) => return,
@@ -526,6 +526,8 @@ fn is_op(frame: &Frame, expected: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use subc_protocol::session::ModuleControlResponse;
+
     use super::*;
 
     /// What the person reads. In the first seconds of a start that is nothing.
@@ -533,9 +535,9 @@ mod tests {
     async fn a_person_reads_that_the_settings_are_missing_once_that_can_be_noticed() {
         let session = Session::new(subc_protocol::PROTOCOL_VERSION);
         let summary = || {
-            let mut report = crate::HealthState::new().report();
+            let mut report = Report::of(&crate::HealthState::new());
             session.annotate_health(&mut report);
-            let ModuleControlResponse::HealthCheck { summary, .. } = report else {
+            let ModuleControlResponse::HealthCheck { summary, .. } = report.response else {
                 panic!("not a health report");
             };
             summary

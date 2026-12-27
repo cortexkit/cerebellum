@@ -1,0 +1,502 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "cerebellum",
+  "causes": [
+    {
+      "code": "abilities_being_checked",
+      "group": "wait",
+      "about": "The list of installed abilities is being checked or changed just now, so the ability can't be shown or switched. The person can try again in a minute."
+    },
+    {
+      "code": "ability_changed",
+      "group": "input",
+      "about": "The ability, or what can be chosen for it, changed after the person had opened its choices, so it wasn't switched on. They can look at the choices again."
+    },
+    {
+      "code": "ability_copy_invalid",
+      "group": "other",
+      "about": "The files of an installed ability are missing on this computer or were changed. The person can remove the ability and install it again."
+    },
+    {
+      "code": "ability_host_unavailable",
+      "group": "update",
+      "about": "This version of Browser and Computer Use can't run installed abilities. The person can use a built-in one, or update Browser and Computer Use."
+    },
+    {
+      "code": "ability_not_installed",
+      "group": "not_found",
+      "about": "The person had allowed this ability before, but it isn't installed any more. They can install it again."
+    },
+    {
+      "code": "ability_permissions_newer",
+      "group": "update",
+      "about": "A newer version saved which abilities are switched on, and this one can't read that. Updating Browser and Computer Use helps."
+    },
+    {
+      "code": "ability_permissions_not_saved",
+      "group": "disk",
+      "about": "Switching an ability on or off couldn't be saved. The person can check that the disk isn't full and look whether the change was made."
+    },
+    {
+      "code": "ability_permissions_unreadable",
+      "group": "disk",
+      "about": "It can't be read which abilities are switched on, so none can be used or switched. `ck doctor` says what is wrong."
+    },
+    {
+      "code": "ability_unknown",
+      "group": "not_found",
+      "about": "There's no ability with this name on this computer, for example because it was never installed here. The person can look at the list of abilities again."
+    },
+    {
+      "code": "ability_version_revoked",
+      "group": "other",
+      "about": "The publisher withdrew the installed version of this ability. The person can remove it, or install a fixed version."
+    },
+    {
+      "code": "action_doesnt_end",
+      "group": "other",
+      "about": "An action in an app or a browser was given up but doesn't end, so the next ones may have to wait. If it lasts, restarting Browser and Computer Use helps."
+    },
+    {
+      "code": "action_takes_long",
+      "group": "wait",
+      "about": "An action in an app or a browser takes unusually long, so others may have to wait. It mostly ends by itself; if not, restarting Browser and Computer Use helps."
+    },
+    {
+      "code": "activity_not_saved",
+      "group": "disk",
+      "about": "The log of what Fonsos do in browsers and apps can't be written. They can go on working. The person can check that the disk isn't full."
+    },
+    {
+      "code": "address_invalid",
+      "group": "input",
+      "about": "What the person typed for Mail Address isn't one complete email address. They can correct it."
+    },
+    {
+      "code": "address_taken",
+      "group": "input",
+      "about": "Another Fonso already has the email address that the person typed, and an address can belong to one Fonso only. They can type another one, or switch the ability off for the other Fonso."
+    },
+    {
+      "code": "answers_slowly",
+      "group": "wait",
+      "about": "Browser and Computer Use answers slowly at the moment, so Fonsos may have to wait. If it lasts, restarting it helps."
+    },
+    {
+      "code": "calendar_missing",
+      "group": "not_found",
+      "about": "Linux only: there's no calendar on this computer that could be read. The person can install GNOME Calendar or Evolution and add a calendar."
+    },
+    {
+      "code": "calls_not_saved",
+      "group": "disk",
+      "about": "Browser and Computer Use can't save its records, so everything that Fonsos ask for is turned down. The person can free up disk space and restart it."
+    },
+    {
+      "code": "cards_newer",
+      "group": "update",
+      "about": "A newer version saved the list of open approval cards, so Fonsos can't ask for anything new. Updating Browser and Computer Use helps."
+    },
+    {
+      "code": "cards_unreadable",
+      "group": "disk",
+      "about": "The list of open approval cards can't be read, so Fonsos can't ask for anything new. `ck doctor` says what is wrong."
+    },
+    {
+      "code": "check_declined",
+      "group": "permission",
+      "about": "The person was asked to verify that it's them and said no, or it failed so often that it has to wait. They can try again."
+    },
+    {
+      "code": "check_failed",
+      "group": "defect",
+      "about": "The person couldn't be asked to verify that it's them, because of a fault in Browser and Computer Use or in the app. Trying again or updating may help."
+    },
+    {
+      "code": "check_not_completed",
+      "group": "permission",
+      "about": "The person was asked to verify that it's them, but it wasn't finished: it took too long, or the question or the app was closed. They can try again."
+    },
+    {
+      "code": "check_unavailable",
+      "group": "permission",
+      "about": "The person can't be asked to verify that it's them on this computer at the moment, for example because its screen is locked. They can unlock it and try again."
+    },
+    {
+      "code": "chrome_not_listened",
+      "group": "connection",
+      "about": "The connection for the Alfonso extension couldn't be opened, so Fonsos can't reach the person's own Chrome. If it lasts, restarting the computer helps."
+    },
+    {
+      "code": "computer_id_missing",
+      "group": "other",
+      "about": "The ID of this computer can't be read, so permissions can't be saved or taken back for good. Restarting the computer mostly helps; if not, the person needs help from somebody."
+    },
+    {
+      "code": "connected_devices_silent",
+      "group": "connection",
+      "about": "Connected Devices doesn't answer, so this computer doesn't hear what the person allows, refuses or takes back on their other devices. If it lasts, restarting Connected Devices helps."
+    },
+    {
+      "code": "contacts_missing",
+      "group": "not_found",
+      "about": "Linux only: there's no address book on this computer that could be read. The person can install GNOME Contacts or Evolution and add one."
+    },
+    {
+      "code": "deleted_fonso_browser_left",
+      "group": "other",
+      "about": "A Fonso was deleted, but its browser couldn't be removed yet, so its sign-ins may still be on this computer. Restarting the computer tries it again."
+    },
+    {
+      "code": "deny_needs_your_device",
+      "group": "permission",
+      "about": "A \"Don't allow\" for several computers can't simply be taken back. The person has to choose \"Allow again\" for it and verify that it's them."
+    },
+    {
+      "code": "deny_of_another_group",
+      "group": "permission",
+      "about": "A \"Don't allow\" for several computers no longer counts on this one, because it left that group of computers. The person can give it again."
+    },
+    {
+      "code": "deny_unread",
+      "group": "update",
+      "about": "A \"Don't allow\" for several computers isn't applied on this one, because this version can't read it. Updating Browser and Computer Use helps."
+    },
+    {
+      "code": "deny_without_effect",
+      "group": "permission",
+      "about": "A \"Don't allow\" for several computers does nothing here, or only in part. Only emails with Apple Mail can be refused that way, and only from all accounts at once."
+    },
+    {
+      "code": "email_permissions_unavailable",
+      "group": "disk",
+      "about": "The saved rules for sending email can't be read or changed at the moment, so none could be taken back. The person can check that the disk isn't full, and try again."
+    },
+    {
+      "code": "email_still_handed_over",
+      "group": "wait",
+      "about": "What was allowed on cards doesn't count yet, because Apple Mail is still busy with an email. If it lasts, the person can quit Mail and open it again."
+    },
+    {
+      "code": "mail_may_still_finish",
+      "group": "wait",
+      "about": "What the person switched off or took back is off, but Apple Mail may still finish an email or a draft that it had already been given. It ends by itself."
+    },
+    {
+      "code": "mail_missing",
+      "group": "not_found",
+      "about": "Mac only: there's no mail in Apple Mail on this computer, mostly because it was never opened. The person can open it, add an account and wait until the mail is there."
+    },
+    {
+      "code": "mail_text_left",
+      "group": "other",
+      "about": "An email's text may be left in Mail as the signature \"Alfonso temporary text\". It's removed once the person opens Mail."
+    },
+    {
+      "code": "mail_text_left_no_permission",
+      "group": "permission",
+      "about": "An email's text may be left in Mail as a signature, and Alfonso isn't allowed to remove it. The person can delete the signature \"Alfonso temporary text\" themselves."
+    },
+    {
+      "code": "message_service_unreachable",
+      "group": "connection",
+      "about": "CortexKit's message service can't be reached, so a permission that the person takes back may still count for a while. If it lasts, restarting the computer helps."
+    },
+    {
+      "code": "messages_missing",
+      "group": "not_found",
+      "about": "Mac only: there are no chats in Messages on this computer, mostly because it was never opened. The person can open it, sign in and wait until the chats are there."
+    },
+    {
+      "code": "moves_unreadable",
+      "group": "disk",
+      "about": "The record of Fonsos that moved to another computer can't be read, so everything that Fonsos ask for is turned down. If it lasts, the person needs help from somebody."
+    },
+    {
+      "code": "nothing_to_pick",
+      "group": "not_found",
+      "about": "There's nothing on this computer that could be chosen for this ability, for example no calendar. The person can add something first."
+    },
+    {
+      "code": "permission_change_interrupted",
+      "group": "permission",
+      "about": "A change to the permissions was interrupted, so websites and apps can't be allowed or taken back for now. Restarting Browser and Computer Use finishes it."
+    },
+    {
+      "code": "permission_dated_ahead",
+      "group": "permission",
+      "about": "A permission, a removal or a \"Don't allow\" doesn't count here yet, because its date lies in the future. The person can check the clocks of their computers and phones."
+    },
+    {
+      "code": "permission_files_unsafe",
+      "group": "permission",
+      "about": "The saved permissions don't count, because other accounts on this computer could change their files. `ck doctor` says what to do."
+    },
+    {
+      "code": "permission_gone",
+      "group": "not_found",
+      "about": "The permission that the person wanted to confirm isn't there any more, or it doesn't count on several computers. They can look at the list of permissions again."
+    },
+    {
+      "code": "permission_not_removed",
+      "group": "disk",
+      "about": "The permission that the person wants to take back may still count, because the removal couldn't be written to the disk. With removal_not_saved it's the other way round: what was allowed on cards stops counting. They can check that the disk isn't full and try again."
+    },
+    {
+      "code": "permissions_unreadable",
+      "group": "disk",
+      "about": "The permissions saved on this computer can't be read, so Fonsos ask again for what was allowed, and none can be taken back. `ck doctor` says what is wrong."
+    },
+    {
+      "code": "permissions_were_open",
+      "group": "permission",
+      "about": "Other accounts on this computer could change the saved permissions. That is closed now. The person should look through what is allowed."
+    },
+    {
+      "code": "platform_unlisted",
+      "group": "other",
+      "about": "The publisher doesn't offer this ability for the system of this computer. The person can use it on a computer that it supports."
+    },
+    {
+      "code": "private_record_unreadable",
+      "group": "disk",
+      "about": "The record of the private content that Fonsos have read can't be read, so everything counts as private for now. `ck doctor` says what is wrong."
+    },
+    {
+      "code": "reach_unenforceable",
+      "group": "other",
+      "about": "This ability has limits that Browser and Computer Use can't enforce on the system of this computer, so it stays off. The person can use it on another computer."
+    },
+    {
+      "code": "reader_unverified",
+      "group": "defect",
+      "about": "The program that reads this store isn't the one that belongs to this version, so it isn't started. Updating or installing Browser and Computer Use again may help.",
+      "values": [
+        {
+          "name": "store",
+          "type": "choice",
+          "options": [
+            "calendar",
+            "contacts",
+            "mail",
+            "messages",
+            "reminders"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "reminders_missing",
+      "group": "not_found",
+      "about": "Linux only: there's no task list on this computer that could be read. The person can install Evolution and add one."
+    },
+    {
+      "code": "removal_newer",
+      "group": "update",
+      "about": "What was allowed on cards doesn't count, because this version can't read something that the person took back. Updating Browser and Computer Use helps."
+    },
+    {
+      "code": "removal_not_saved",
+      "group": "disk",
+      "about": "What was allowed on cards doesn't count yet, because something that the person took back couldn't be written. They can check that the disk isn't full."
+    },
+    {
+      "code": "removal_refused",
+      "group": "permission",
+      "about": "A permission that the person took back still counts on this computer, because the removal was refused. Trying again doesn't help, so they need help from somebody."
+    },
+    {
+      "code": "removal_unfinished",
+      "group": "permission",
+      "about": "A permission that the person took back may still count on this computer, because the removal isn't finished. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps."
+    },
+    {
+      "code": "removals_still_checked",
+      "group": "wait",
+      "about": "What was allowed on cards doesn't count yet, because it's still being checked what the person took back. It ends by itself; if it lasts, restarting the computer helps."
+    },
+    {
+      "code": "removals_unreachable",
+      "group": "connection",
+      "about": "What was allowed on cards doesn't count yet, because it can't be asked what the person took back. If it lasts, restarting the computer helps."
+    },
+    {
+      "code": "saves_slowly",
+      "group": "disk",
+      "about": "Browser and Computer Use can save only very slowly, so some actions are turned down. The person can check that the disk isn't full, and restart the computer."
+    },
+    {
+      "code": "service_too_old",
+      "group": "update",
+      "about": "CortexKit is older than Browser and Computer Use needs, so a part of it doesn't work. `ck upgrade` updates it."
+    },
+    {
+      "code": "settings_missing",
+      "group": "settings",
+      "about": "Browser and Computer Use didn't get its settings, so everything that Fonsos ask for is turned down until they arrive. `ck config status` says why."
+    },
+    {
+      "code": "settings_refused",
+      "group": "settings",
+      "about": "The settings of Browser and Computer Use were refused, so everything that Fonsos ask for is turned down. `ck config status` says what is wrong with them."
+    },
+    {
+      "code": "shared_change_not_saved",
+      "group": "disk",
+      "about": "A change to the permissions shared between the person's computers couldn't be written, so this computer still goes by the older ones. They can check that the disk isn't full."
+    },
+    {
+      "code": "shared_permission_unusable",
+      "group": "other",
+      "about": "This computer can't use a permission that is shared between the person's computers, for example because it isn't in their group any more. Trying again rarely helps."
+    },
+    {
+      "code": "shared_permissions_missing",
+      "group": "permission",
+      "about": "The permissions shared between the person's computers are missing here, so none counts. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps."
+    },
+    {
+      "code": "shared_permissions_nearly_full",
+      "group": "limit",
+      "about": "The room for changes to the permissions shared between the person's computers is nearly full. Taking permissions back frees no room, so they need help from somebody before it's full."
+    },
+    {
+      "code": "shared_permissions_newer",
+      "group": "update",
+      "about": "A newer version saved the permissions shared between the person's computers, so none counts here, and on a Mac no email goes out. Updating Browser and Computer Use helps."
+    },
+    {
+      "code": "shared_permissions_not_opened",
+      "group": "permission",
+      "about": "The permissions shared between the person's computers couldn't be saved at the start, so none counts here, and on a Mac no email goes out. They can check that the disk isn't full."
+    },
+    {
+      "code": "shared_permissions_paused",
+      "group": "permission",
+      "about": "Permissions shared between the person's computers don't count here until every removal has arrived, so Fonsos ask again. It ends by itself while this computer is online."
+    },
+    {
+      "code": "shared_permissions_unreadable",
+      "group": "disk",
+      "about": "The permissions shared between the person's computers can't be read, so none counts here, and on a Mac no email goes out. Restarting Browser and Computer Use reads them again."
+    },
+    {
+      "code": "signer_unread",
+      "group": "update",
+      "about": "What the person allows, refuses or takes back with one of their phones or computers may not count here yet, because this version can't check its signature. Updating Browser and Computer Use helps."
+    },
+    {
+      "code": "still_starting",
+      "group": "wait",
+      "about": "Browser and Computer Use takes long to start, so everything that Fonsos ask for is turned down until then. `ck config status` says whether it waits for its settings."
+    },
+    {
+      "code": "store_failed",
+      "group": "other",
+      "about": "The store couldn't be read, and it isn't known why. The person can try again, and look whether the app that belongs to it still works.",
+      "values": [
+        {
+          "name": "store",
+          "type": "choice",
+          "options": [
+            "calendar",
+            "contacts",
+            "mail",
+            "messages",
+            "reminders"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "store_format_unknown",
+      "group": "update",
+      "about": "The store has a form that this version doesn't know, mostly after an update of the system. A newer version of Browser and Computer Use may read it.",
+      "values": [
+        {
+          "name": "store",
+          "type": "choice",
+          "options": [
+            "calendar",
+            "contacts",
+            "mail",
+            "messages",
+            "reminders"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "store_setup_declined",
+      "group": "permission",
+      "about": "The system asked whether Browser and Computer Use may read this store, and the answer was no or none. The person can allow it in the settings of the system.",
+      "values": [
+        {
+          "name": "store",
+          "type": "choice",
+          "options": [
+            "calendar",
+            "contacts",
+            "mail",
+            "messages",
+            "reminders"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "store_setup_needed",
+      "group": "permission",
+      "about": "The system doesn't let Browser and Computer Use read this store yet. The person has to allow it on that computer itself, which can't be done from a phone.",
+      "values": [
+        {
+          "name": "store",
+          "type": "choice",
+          "options": [
+            "calendar",
+            "contacts",
+            "mail",
+            "messages",
+            "reminders"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "store_slow",
+      "group": "wait",
+      "about": "The store didn't answer in time. That happens with a lot of data, or while its app is busy. The person can try again.",
+      "values": [
+        {
+          "name": "store",
+          "type": "choice",
+          "options": [
+            "calendar",
+            "contacts",
+            "mail",
+            "messages",
+            "reminders"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "store_unsupported",
+      "group": "other",
+      "about": "This store can't be read on the system of this computer. Updating the system may help, or the person can use another computer.",
+      "values": [
+        {
+          "name": "store",
+          "type": "choice",
+          "options": [
+            "calendar",
+            "contacts",
+            "mail",
+            "messages",
+            "reminders"
+          ]
+        }
+      ]
+    }
+  ]
+}

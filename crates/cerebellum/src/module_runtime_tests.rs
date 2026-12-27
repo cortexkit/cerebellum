@@ -731,9 +731,9 @@ async fn settings_declare_refusal_waits_for_a_complete_view() {
         )));
         let get = sent.recv().await.unwrap();
         assert_eq!(body(&get)["op"], "config.get");
-        let mut health = HealthState::new().report();
+        let mut health = Report::of(&HealthState::new());
         session.annotate_health(&mut health);
-        let health = serde_json::to_value(health).unwrap();
+        let health = serde_json::to_value(health.response).unwrap();
         assert_eq!(health["status"], "degraded");
         assert_eq!(
             health["detail"],
@@ -775,9 +775,12 @@ async fn settings_declare_refusal_waits_for_a_complete_view() {
         }
     );
     assert!(report.unwrap().request.result.is_ack());
-    let mut health = HealthState::new().report();
+    let mut health = Report::of(&HealthState::new());
     session.annotate_health(&mut health);
-    assert_eq!(serde_json::to_value(health).unwrap()["status"], "ok");
+    assert_eq!(
+        serde_json::to_value(health.response).unwrap()["status"],
+        "ok"
+    );
 }
 
 #[tokio::test]

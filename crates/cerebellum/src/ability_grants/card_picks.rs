@@ -41,7 +41,9 @@ pub enum PickError {
     CardUnsupported,
     CardTooLarge,
     NothingToPick,
-    SetupDeclined,
+    SetupDeclined {
+        store: Token,
+    },
     StoreUnavailable {
         token: String,
         reason: &'static str,
@@ -55,7 +57,7 @@ impl PickError {
         match self {
             Self::CardUnsupported | Self::CardTooLarge => Some("ability_card_unsupported"),
             Self::NothingToPick => Some("ability_nothing_to_pick"),
-            Self::SetupDeclined => Some("ability_setup_declined"),
+            Self::SetupDeclined { .. } => Some("ability_setup_declined"),
             Self::StoreUnavailable { .. } => Some("ability_store_unavailable"),
             Self::Stopped => None,
         }

@@ -319,6 +319,8 @@ async fn only_a_lift_ends_a_shared_no_and_every_removal_is_refused() {
     let (ty, reply) = ask(&planes, REVOKE, json!({"id": row_id(9, 0)})).await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(reply["code"], "lift_required");
+    let name = "permissions.revoke.lift_required";
+    crate::test_support::cause_samples::sample(name, ty, &reply);
     let message = reply["message"].as_str().unwrap();
     assert!(message.contains("Allow again"), "{message}");
 

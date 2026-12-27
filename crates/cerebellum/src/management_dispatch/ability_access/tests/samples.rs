@@ -5,6 +5,7 @@ use super::grant::FIRST_CALENDAR as SUMMARY;
 use super::*;
 use crate::call_context::CALL_DEADLINE;
 use crate::management_dispatch::handle_management_request;
+use crate::test_support::cause_samples::{self, without_causes};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::time::Instant;
@@ -12,6 +13,39 @@ use tokio::time::Instant;
 const CHANNEL: u16 = 19;
 const EPOCH: u32 = 1;
 const CORR: u64 = 7;
+
+/// The refusals of this set that also say as facts what went wrong, and how they are named
+/// in the set of those.
+const WITH_CAUSES: [(&str, &str); 19] = [
+    ("ability_changed", "grant.ability_changed"),
+    ("ability_grants_unavailable", "list.permissions_unreadable"),
+    ("ability_not_installed", "get.ability_not_installed"),
+    ("ability_nothing_to_pick", "choices.nothing_to_pick"),
+    ("ability_setup_declined", "choices.setup_declined"),
+    (
+        "ability_store_unavailable.setup_needed",
+        "choices.setup_needed_on_a_phone",
+    ),
+    (
+        "ability_store_unavailable.source_missing",
+        "choices.source_missing",
+    ),
+    ("ability_unknown", "get.ability_unknown"),
+    ("cancelled", "grant.cancelled"),
+    ("deadline_too_short", "grant.deadline_too_short"),
+    ("no_channel", "grant.no_channel"),
+    ("not_confirmed", "grant.not_confirmed"),
+    ("not_permitted", "grant.not_permitted"),
+    (
+        "operator_confirmation_declined",
+        "grant.operator_confirmation_declined",
+    ),
+    ("presence_unavailable", "grant.presence_unavailable"),
+    ("route_closed", "grant.route_closed"),
+    ("summary_invalid", "grant.summary_invalid"),
+    ("timeout", "grant.check_timeout"),
+    ("unsupported", "grant.unsupported"),
+];
 
 fn vector(name: &str) -> Vec<u8> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ability-access-v1");
@@ -60,14 +94,18 @@ async fn expect_reply(outgoing: &mut mpsc::Receiver<Frame>, name: &str, ty: Fram
         "{name}: {}",
         String::from_utf8_lossy(&reply.body)
     );
+    let mut sent = String::from_utf8(reply.body.clone()).unwrap();
+    let mut body = serde_json::from_slice(&reply.body).unwrap();
+    if let Some((_, named)) = WITH_CAUSES.iter().find(|(known, _)| *known == name) {
+        // This set is from before the causes. They are the only thing that came since.
+        cause_samples::sample(&format!("ability_access.{named}"), ty, &body);
+        body = without_causes(body);
+        sent = body.to_string();
+    }
     let expected = vector(&format!("{name}.reply"));
-    assert_eq!(
-        std::str::from_utf8(&reply.body).unwrap(),
-        std::str::from_utf8(&expected).unwrap(),
-        "{name}"
-    );
+    assert_eq!(sent, std::str::from_utf8(&expected).unwrap(), "{name}");
     assert!(outgoing.try_recv().is_err(), "{name}: unexpected frame");
-    serde_json::from_slice(&reply.body).unwrap()
+    body
 }
 
 async fn sample(f: &Fixture, request: &str, reply: &str) -> Value {

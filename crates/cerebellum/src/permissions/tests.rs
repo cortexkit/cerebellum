@@ -7,7 +7,7 @@ use crate::browser_standing_grants::WallClock;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use crate::email_rules::DenialCheck;
 use crate::management;
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{cause_samples, HANG_GUARD};
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -260,10 +260,11 @@ async fn call(
     )
 }
 
+/// The reply without its causes, which the recorded samples check.
 pub(crate) async fn operator_revoke_response(planes: &Planes, id: &str) -> Value {
     let (kind, reply) = call(planes, aggregator(), REVOKE, json!({"id": id})).await;
     assert_eq!(kind, FrameType::Response);
-    reply
+    cause_samples::without_causes(reply)
 }
 
 fn vector(name: &str) -> Value {
@@ -719,6 +720,9 @@ async fn provider_reports_unreadable_and_write_failed_stores_as_errors() {
         .await;
         assert_eq!(ty, FrameType::Error);
         assert_eq!(reply["code"], "permissions_unavailable");
+        if method == REVOKE {
+            cause_samples::sample("permissions.revoke.unreadable", ty, &reply);
+        }
     }
     let store = Arc::new(
         AgentGrants::open(
@@ -736,6 +740,7 @@ async fn provider_reports_unreadable_and_write_failed_stores_as_errors() {
     let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":"grt_01"})).await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(reply["code"], "permissions_unavailable");
+    cause_samples::sample("permissions.revoke.not_saved", ty, &reply);
     // The rows with an end ended with the module that saved them.
     let (mut ended, unchanged): (Vec<_>, _) = corpus_rows()
         .into_iter()
@@ -854,4 +859,67 @@ async fn timestamped_revoke_ignores_request_time_from_another_clock() {
         (RevokeOutcome::Revoked, false)
     );
     assert!(store.live_rows(None, NOW).unwrap().is_empty());
+}
+
+/// Where health says the same, it's the same code. "Try again" is offered only for what is
+/// found before anything is removed.
+#[test]
+fn a_removal_that_failed_says_what_is_wrong() {
+    use crate::fleet_permissions::Unusable;
+    use cortexkit_fleet_guard::Refusal::{NoCurrentFleet, StateFull};
+    let store = AgentGrants::in_memory(Some(MACHINE.into()));
+    let shared = StoreError::Shared;
+    for (error, code, nothing_changed) in [
+        (
+            shared(Problem::Unusable(Unusable::Damaged)),
+            "shared_permissions_unreadable",
+            true,
+        ),
+        (
+            shared(Problem::Unusable(Unusable::Newer)),
+            "shared_permissions_newer",
+            true,
+        ),
+        (
+            shared(Problem::NotOpened),
+            "shared_permissions_not_opened",
+            true,
+        ),
+        (
+            shared(Problem::ConnectedDevicesSilent),
+            "connected_devices_silent",
+            true,
+        ),
+        (
+            shared(Problem::LiftRequired),
+            "deny_needs_your_device",
+            true,
+        ),
+        (shared(Problem::NotSaved), "shared_change_not_saved", false),
+        (
+            shared(Problem::NotRemoved(StateFull)),
+            "removal_refused",
+            false,
+        ),
+        (shared(Problem::StillCounts), "removal_unfinished", false),
+        (
+            shared(Problem::CatchingUp),
+            "shared_permissions_paused",
+            false,
+        ),
+        (
+            shared(Problem::Refused(NoCurrentFleet)),
+            "shared_permission_unusable",
+            false,
+        ),
+        (
+            StoreError::Agent(AgentGrantStoreError::NoMachineIdentity),
+            "computer_id_missing",
+            false,
+        ),
+    ] {
+        let cause = error.cause_of_removal(&store);
+        assert_eq!(cause.code, code, "{error:?}");
+        assert_eq!(cause.started.is_some(), nothing_changed, "{error:?}");
+    }
 }

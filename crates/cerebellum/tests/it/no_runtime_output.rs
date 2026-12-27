@@ -30,6 +30,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/cerebellum/src/main.rs",
+        "print!(\"{causes}\");",
+        "`--causes` answers before module startup, for the release and those who translate",
+    ),
+    (
+        "crates/cerebellum/src/main.rs",
         "println!(\"{usage}\");",
         "`--help` prints one-shot usage before startup, for the person reading the binary",
     ),

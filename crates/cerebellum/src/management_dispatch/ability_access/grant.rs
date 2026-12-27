@@ -1,8 +1,7 @@
 use super::{
-    catalog_refusal,
     chosen::{self, Chosen},
-    desktop_operator, invalid, mail_address, pick_refusal, refusal, resolve_named, GrantItem,
-    GrantParams, RequestedPicks,
+    desktop_operator, invalid, mail_address, resolve_named, why, GrantItem, GrantParams,
+    RequestedPicks,
 };
 use crate::ability_catalog::{
     lookup::{self, ResolvedPackage},
@@ -87,7 +86,7 @@ impl Call<'_> {
     ) -> Result<Checked, Option<Value>> {
         let version = AbilityVersion::from_package(package);
         if request.reach_digest != version.reach_digest {
-            return Err(Some(refusal("ability_changed")));
+            return Err(Some(why::changed()));
         }
         let selections = match &request.picks {
             RequestedPicks::Options(selections) => selections,
@@ -111,7 +110,7 @@ impl Call<'_> {
                 };
                 return Err(Some(invalid("picks", reason)));
             }
-            Err(error) => return Err(pick_refusal(error)),
+            Err(error) => return Err(why::unoffered(error)),
         };
         match map_picks(&offer, selections) {
             Ok(picks) => Ok(Checked {
@@ -185,7 +184,7 @@ impl Call<'_> {
         }: &Checked,
         requested: &RequestedPicks<'_>,
     ) -> Result<AbilityVersion, Option<Value>> {
-        let changed = || Err(Some(refusal("ability_changed")));
+        let changed = || Err(Some(why::changed()));
         // Rechecking a confirmed request must not clean up rows or publish a
         // notice. The stamp detects a removal observed by another request,
         // even if the package is back by the time we recheck.
@@ -208,7 +207,7 @@ impl Call<'_> {
         let offer = match self.choices(&current, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => return changed(),
-            Err(error) => return Err(pick_refusal(error)),
+            Err(error) => return Err(why::unoffered(error)),
         };
         if !map_picks(&offer, selections).is_ok_and(|fresh| fresh == *picks) {
             return changed();
@@ -300,7 +299,7 @@ impl Call<'_> {
             refused.is_none()
         });
         if let Some(error) = refused {
-            return Ok(Some(catalog_refusal(error.code())));
+            return Ok(Some(why::unselected(&error)));
         }
         let committed = match committed {
             Err(StoreError::AddressTaken { agent_id }) => {
@@ -319,7 +318,7 @@ impl Call<'_> {
                 self.ask_for_mail(&checked.picks);
                 Ok(Some(json!({"result": {"state": state}})))
             }
-            GrantCommit::Stale => Ok(Some(refusal("ability_changed"))),
+            GrantCommit::Stale => Ok(Some(why::changed())),
             GrantCommit::Stopped => Ok(None),
         }
     }
@@ -456,7 +455,7 @@ impl Call<'_> {
             if refused.is_none() {
                 *refused = verify_catalog(catalog, item.identity(), item.ability)
                     .err()
-                    .map(|error| catalog_refusal(error.code()));
+                    .map(|error| why::unselected(&error));
             }
         }
         let mut live = true;
@@ -464,7 +463,7 @@ impl Call<'_> {
             live = self.live();
             for (refused, stale) in refusals.iter_mut().zip(stale) {
                 if *stale {
-                    refused.get_or_insert_with(|| refusal("ability_changed"));
+                    refused.get_or_insert_with(why::changed);
                 }
             }
             live && refusals.iter().all(Option::is_none)

@@ -7,14 +7,23 @@
 //!
 //! A sentence says what it means for the person and what to do, and it's the same on every
 //! system.
+//!
+//! Every sentence also has a code, from which an app makes the sentence in the person's
+//! language. Several things can be wrong at once: the sentence is only about the worst, and
+//! the codes are about all of them.
 
+use std::collections::BTreeSet;
+
+use cortexkit_causes::Causes;
 use subc_protocol::session::ModuleControlResponse;
+
+use crate::causes::{self, Code};
 
 macro_rules! sentences {
     ($($(#[$about:meta])* $name:ident => $text:expr,)+) => {
         /// A sentence for the person. **The order decides:** if several things are wrong at
         /// once, the first one in this list is shown.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub(crate) enum Sentence {
             $($(#[$about])* $name,)+
         }
@@ -98,16 +107,118 @@ sentences! {
     ActivityLogUnavailable => cerebellum_core::activity::TROUBLE_SENTENCE,
 }
 
-/// Show this sentence, unless the report has one that matters more. A sentence that isn't in
-/// the list matters less than any that is.
-pub(crate) fn show(report: &mut ModuleControlResponse, sentence: Sentence) {
-    let ModuleControlResponse::HealthCheck { summary, .. } = report else {
-        return;
-    };
-    let place = |text: &str| Sentence::ALL.iter().position(|other| other.text() == text);
-    let shown = summary.as_deref().and_then(place);
-    if shown.is_none_or(|shown| (sentence as usize) < shown) {
-        *summary = Some(sentence.text().to_owned());
+impl Sentence {
+    /// The same trouble as a fact. Each sentence has a code of its own.
+    pub(crate) const fn code(self) -> Code {
+        match self {
+            Self::RemovalRefused => Code::RemovalRefused,
+            Self::ChangeNotSaved => Code::SharedChangeNotSaved,
+            Self::RemovalUnfinished => Code::RemovalUnfinished,
+            Self::DenyUnread => Code::DenyUnread,
+            Self::DenyOfAnotherGroup => Code::DenyOfAnotherGroup,
+            Self::DenyWithoutEffect => Code::DenyWithoutEffect,
+            Self::PermissionsWereOpen => Code::PermissionsWereOpen,
+            Self::SignerUnread => Code::SignerUnread,
+            Self::KeyBookGone => Code::ConnectedDevicesSilent,
+            Self::DatedAhead => Code::PermissionDatedAhead,
+            Self::BusUnreachable => Code::MessageServiceUnreachable,
+            Self::PermissionsUnsafe => Code::PermissionFilesUnsafe,
+            Self::PermissionsUnreadable => Code::PermissionsUnreadable,
+            Self::RemovalNewer => Code::RemovalNewer,
+            Self::RemovalNotSaved => Code::RemovalNotSaved,
+            Self::RemovalsUnreachable => Code::RemovalsUnreachable,
+            Self::RemovalsStillChecked => Code::RemovalsStillChecked,
+            Self::PermissionChangeInterrupted => Code::PermissionChangeInterrupted,
+            Self::SharedUnreadable => Code::SharedPermissionsUnreadable,
+            Self::SharedNewer => Code::SharedPermissionsNewer,
+            Self::SharedNotOpened => Code::SharedPermissionsNotOpened,
+            Self::SharedFileMissing => Code::SharedPermissionsMissing,
+            Self::SharedPaused => Code::SharedPermissionsPaused,
+            Self::EmailStillHandedOver => Code::EmailStillHandedOver,
+            Self::BrowserLeft => Code::DeletedFonsoBrowserLeft,
+            Self::MailTextLeftWithoutPermission => Code::MailTextLeftNoPermission,
+            Self::MailTextLeft => Code::MailTextLeft,
+            Self::CortexKitTooOld => Code::ServiceTooOld,
+            Self::SettingsRefused => Code::SettingsRefused,
+            Self::SettingsMissing => Code::SettingsMissing,
+            Self::StillStarting => Code::StillStarting,
+            Self::MovesUnreadable => Code::MovesUnreadable,
+            Self::CallsNotSaved => Code::CallsNotSaved,
+            Self::CardsNewer => Code::CardsNewer,
+            Self::CardsUnreadable => Code::CardsUnreadable,
+            Self::ChromeNotListened => Code::ChromeNotListened,
+            Self::PrivateRecordUnreadable => Code::PrivateRecordUnreadable,
+            Self::PermissionsCantBeSaved => Code::ComputerIdMissing,
+            Self::SharedNearlyFull => Code::SharedPermissionsNearlyFull,
+            Self::ActionDoesntEnd => Code::ActionDoesntEnd,
+            Self::ActionTakesLong => Code::ActionTakesLong,
+            Self::AnswersSlowly => Code::AnswersSlowly,
+            Self::SavesSlowly => Code::SavesSlowly,
+            Self::ActivityLogUnavailable => Code::ActivityNotSaved,
+        }
+    }
+}
+
+/// A health report while it's put together, with everything in it that is wrong for the
+/// person. The report itself has only one sentence for them.
+#[derive(Clone, Debug)]
+pub(crate) struct Report {
+    pub(crate) response: ModuleControlResponse,
+    holding: BTreeSet<Sentence>,
+}
+
+impl From<ModuleControlResponse> for Report {
+    fn from(response: ModuleControlResponse) -> Self {
+        Self {
+            response,
+            holding: BTreeSet::new(),
+        }
+    }
+}
+
+impl Report {
+    /// The report of the core crate, which has three sentences of its own.
+    pub(crate) fn of(health: &crate::HealthState) -> Self {
+        let (response, sentences) = health.report_with_sentences();
+        let of_text = |text: &&str| Sentence::ALL.iter().find(|other| other.text() == *text);
+        let holding = sentences.iter().filter_map(of_text).copied().collect();
+        Self { response, holding }
+    }
+
+    /// Show this sentence, unless the report has one that matters more. A sentence that isn't
+    /// in the list matters less than any that is.
+    pub(crate) fn show(&mut self, sentence: Sentence) {
+        self.also(sentence);
+        let ModuleControlResponse::HealthCheck { summary, .. } = &mut self.response else {
+            return;
+        };
+        let place = |text: &str| Sentence::ALL.iter().position(|other| other.text() == text);
+        let shown = summary.as_deref().and_then(place);
+        if shown.is_none_or(|shown| (sentence as usize) < shown) {
+            *summary = Some(sentence.text().to_owned());
+        }
+    }
+
+    /// This is wrong as well, and the report already has a sentence that matters more.
+    pub(crate) fn also(&mut self, sentence: Sentence) {
+        self.holding.insert(sentence);
+    }
+
+    /// Everything that is wrong for the person, the worst first, or `None` if nothing is. The
+    /// first one says the same as the `summary`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the health report has no member for it yet")
+    )]
+    pub(crate) fn causes(&self) -> Option<Causes> {
+        causes::of_codes(self.holding.iter().map(|sentence| sentence.code()))
+    }
+
+    /// The report as it's sent.
+    pub(crate) fn into_response(self) -> ModuleControlResponse {
+        // SET `causes` HERE. The health report of `subc-protocol` has no such member before
+        // 0.40.18. With it, this is `*causes = self.causes()` on the response.
+        self.response
     }
 }
 
