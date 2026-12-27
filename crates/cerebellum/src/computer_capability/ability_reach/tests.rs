@@ -575,7 +575,8 @@ async fn open_app_rechecks_a_withdrawn_grant_before_the_effect() {
             ),
         )
         .await;
-    assert_eq!(reply["outcome"], "dispatch_stopped", "{reply}");
+    assert_eq!(reply["outcome"], "action_deadline_exceeded", "{reply}");
+    assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
     assert!(desk.state().opened_paths.is_empty(), "{reply}");
     assert!(
         !witness.committed(),

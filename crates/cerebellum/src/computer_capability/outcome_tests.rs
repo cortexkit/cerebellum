@@ -555,7 +555,10 @@ fn check_outcomes(capability: ComputerCapability, additional: &[&str]) {
         .map(|word| word.as_str().unwrap())
         .collect();
     if synthetic {
-        assert_eq!(declared, expected);
+        // The published schema still accepts this refusal, but dispatch no
+        // longer produces it. Keep every other outcome checked in both directions.
+        let declared_outcomes = expected.into_iter().chain(["audit_unavailable"]).collect();
+        assert_eq!(declared, declared_outcomes);
     } else {
         assert!(
             expected.is_subset(&declared),
