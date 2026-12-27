@@ -17,8 +17,10 @@ use sha2::{Digest, Sha256};
 
 use super::{card_text, card_text::SectionKind, scope_keys, AppCommandReach, GrantRow, Reach};
 use crate::{
-    cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
-    Planes,
+    cingulate_client::desk::DeskSession,
+    consent_card::{words, Phrase, Said},
+    terminal_arbiter::TerminalArbiter,
+    AcceptedBindFacts, Planes,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,16 +94,16 @@ impl PickError {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct CardPicks {
     pub sections: Vec<Section>,
 }
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Section {
     pub key: &'static str,
     pub kind: String,
-    pub label: &'static str,
+    pub(crate) label: Said,
     pub min: usize,
     pub max: usize,
     pub options: Vec<PickOption>,
@@ -117,13 +119,31 @@ pub struct Section {
     /// Shown when `options` holds no person entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub empty: Option<&'static str>,
-    item_noun: &'static str,
+    item_noun: Said,
+    /// Only the settings pages get it, see [`OfferedPicks::settings_sections`].
+    #[serde(skip)]
+    item_kind: &'static str,
 }
 
 impl Section {
     /// One of the listed items, such as "calendar".
-    pub(crate) fn item_noun(&self) -> &'static str {
-        self.item_noun
+    pub(crate) fn item_noun(&self) -> &str {
+        self.item_noun.english()
+    }
+
+    fn words(&self) -> words::Section<'_> {
+        fn row(option: &PickOption) -> (&str, words::Members<'_>) {
+            let mut texts = vec![("label", &option.label)];
+            texts.extend(option.detail.iter().map(|text| ("detail", text)));
+            texts.extend(option.layers.name.iter().map(|text| ("name", text)));
+            (&option.id, texts)
+        }
+        words::Section {
+            key: self.key,
+            label: &self.label,
+            item_noun: &self.item_noun,
+            rows: self.options.iter().map(row).collect(),
+        }
     }
 }
 
@@ -131,20 +151,20 @@ impl Section {
 /// listing first (by recent activity); this keeps the apps' bound regardless.
 pub const MAX_SECTION_OPTIONS: usize = 1_000;
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct PickOption {
     pub id: String,
-    pub label: String,
+    pub(crate) label: Said,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    pub(crate) detail: Option<Said>,
     #[serde(flatten)]
     pub layers: PickLayers,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct PickLayers {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub(crate) name: Option<Said>,
     #[serde(rename = "in", skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -161,7 +181,7 @@ pub enum Target {
     AppCommand(AppCommandReach),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OfferedPicks {
     pub card_picks: CardPicks,
     pub picks_digest: String,
@@ -172,6 +192,26 @@ pub struct OfferedPicks {
 impl OfferedPicks {
     pub(crate) fn choice_sections(&self) -> Vec<&Section> {
         self.card_picks.sections.iter().collect()
+    }
+
+    /// The sections as the settings pages get them. Approvals refuses a card with a member
+    /// that it doesn't know, so the kind of the items never stands on one.
+    pub(crate) fn settings_sections(&self) -> Vec<serde_json::Value> {
+        let section = |section: &Section| {
+            let mut sent = serde_json::to_value(section).expect("a section serializes");
+            sent["item_kind"] = section.item_kind.into();
+            sent
+        };
+        self.card_picks.sections.iter().map(section).collect()
+    }
+
+    /// The texts of the sections for the facts of a card.
+    pub(crate) fn words(&self) -> Vec<words::Section<'_>> {
+        self.card_picks
+            .sections
+            .iter()
+            .map(Section::words)
+            .collect()
     }
 
     pub fn target(&self, section: &str, id: &str) -> Option<&Target> {
@@ -188,7 +228,7 @@ impl OfferedPicks {
                 token: Token::Mail,
                 id,
             }) if cerebellum_ability::mailboxes::is_account_id(id) => {
-                layers::account_summary(&option.label)
+                layers::account_summary(option.label.english())
             }
             _ => None,
         }
@@ -409,7 +449,7 @@ impl Surface {
 #[derive(Default)]
 struct SectionShape {
     min: usize,
-    label: Option<&'static str>,
+    label: Option<Phrase>,
     empty: Option<&'static str>,
     default: Vec<String>,
     exclusive: Vec<String>,
@@ -456,7 +496,7 @@ impl Sections {
         self.sections.push(Section {
             key,
             kind,
-            label: shape.label.unwrap_or(text.label),
+            label: shape.label.unwrap_or(text.label).into(),
             min: shape.min,
             max,
             options,
@@ -464,7 +504,8 @@ impl Sections {
             exclusive: shape.exclusive,
             searchable: shape.searchable,
             empty: shape.empty,
-            item_noun: text.item_noun,
+            item_noun: text.item_noun.into(),
+            item_kind: text.item_kind,
         });
         self.targets.insert(key, targets);
         true
@@ -593,7 +634,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 (
                     PickOption {
                         id: index.to_string(),
-                        label,
+                        label: Said::as_written(label),
                         detail: None,
                         layers: PickLayers::default(),
                     },
@@ -615,7 +656,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 (
                     PickOption {
                         id: index.to_string(),
-                        label: site.clone(),
+                        label: Said::as_written(site),
                         detail: None,
                         layers: PickLayers::default(),
                     },
@@ -652,7 +693,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             shape.empty = Some(card_text::NO_CHATS);
         }
         if token == Token::Mail && platform == Platform::MacOs {
-            shape.label = Some("Mail it may read");
+            shape.label = Some(Phrase::MailItMayRead);
             if !sections.add(
                 SectionKind::Store(token),
                 shape,
@@ -670,6 +711,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             SectionKind::Store(token),
             shape,
             choices.into_iter().zip(labels).map(|(choice, label)| {
+                let label = card_text::store_row(token, &choice, label);
                 // The labels are settled first: this line is the same for
                 // every unmatched address, so it tells none of them apart.
                 let unmatched = covering.is_some_and(|all| choice.id != all);
@@ -688,7 +730,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                     PickOption {
                         id: store_option_id(token, platform, &choice.id),
                         label,
-                        detail,
+                        detail: detail.map(Said::as_written),
                         layers: PickLayers::default(),
                     },
                     Target::Store {
@@ -713,8 +755,8 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             return Err(PickError::NothingToPick);
         };
         let label = match command {
-            AppCommand::MailCreateDraft => "Create a draft email in Mail",
-            AppCommand::MailSend => "Send an email in Mail",
+            AppCommand::MailCreateDraft => Phrase::CreateDraftInMail,
+            AppCommand::MailSend => Phrase::SendEmailInMail,
         };
         commands.push((
             PickOption {

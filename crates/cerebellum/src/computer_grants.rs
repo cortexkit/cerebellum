@@ -3314,11 +3314,11 @@ fn question_body_for_scope(
         GrantNeed::App { display_name, .. } => (
             Phrase::AllowAppControl,
             Phrase::AskForApp {
-                app: Name::new(display_name),
+                app: Name::of_app(display_name),
             },
             Target {
                 kind: TargetKind::App,
-                label: Said::as_written(display_name),
+                label: Said::app(display_name),
             },
             APP_QUESTION_DEADLINE,
         ),

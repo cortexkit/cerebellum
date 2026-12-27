@@ -36,6 +36,7 @@ use tokio::{
 
 use crate::{
     agent_grants::shared_rows::row_id,
+    consent_card::{words::Where, Said},
     email_rules::{
         from_card::NotSaved,
         matching::{Evaluation, Path, SendScope},
@@ -80,7 +81,7 @@ impl Services {
         if !sender.can_have_rule {
             return None;
         }
-        let label = card::always_label(recipient)?;
+        let label = card::always_label(recipient, Where::Unsaid)?;
         let store = &self.management.email_rules;
         let rules = store.lock_commit_rules(cutoff).await.ok()?;
         let current_self = timeout_at(cutoff, self.computer()).await.ok()?;
@@ -102,7 +103,7 @@ impl Services {
             return Some(Offer { always, cutoff });
         }
         // The card then says where each answer counts, or doesn't have it.
-        let here = card::always_here_label(recipient)?;
+        let here = card::always_label(recipient, Where::ThisComputer)?;
         let everywhere = if can_be_signed {
             let everywhere = self.for_every_computer(sender, recipient, &here);
             timeout_at(cutoff, everywhere).await.ok()?
@@ -119,14 +120,14 @@ impl Services {
         &self,
         sender: &Sender,
         recipient: &str,
-        local_label: &str,
+        local_label: &Said,
     ) -> Option<card::Everywhere> {
         let grants = self.management.agent_grants();
         let choice = MailChoice::new(&self.agent, &sender.address, recipient)?;
         let computers = grants.computers_to_offer().await?;
         Some(card::Everywhere {
             grant: grants.offer_emails(&choice, &computers).await?,
-            local_label: local_label.to_owned(),
+            local_label: local_label.clone(),
             choice,
             grants: Arc::clone(grants),
         })

@@ -138,6 +138,13 @@ fn computer_cards() -> Vec<Sample> {
             Some("Ce\u{202e}dar\n[OK]"),
         ),
         card(
+            "app-without-a-readable-name",
+            app("\u{200b}", "\u{200b}"),
+            &all,
+            false,
+            None,
+        ),
+        card(
             "app-with-a-long-name",
             app(&"Editor ".repeat(60), "com.example.Editor"),
             &all,
@@ -205,6 +212,16 @@ fn computer_cards() -> Vec<Sample> {
             kind: Some(CardKind::Takeover),
             body: computer_grants::sample_timed_question(
                 "Editor",
+                "com.example.Editor",
+                &["allow_once", "computer_30m", "deny"],
+            ),
+        },
+        #[cfg(takeover_timed_approval_reviewed)]
+        Sample {
+            name: "mouse-in-an-app-without-a-readable-name",
+            kind: Some(CardKind::Takeover),
+            body: computer_grants::sample_timed_question(
+                &app_name_or_identity("\u{200b}", ""),
                 "com.example.Editor",
                 &["allow_once", "computer_30m", "deny"],
             ),
@@ -372,10 +389,10 @@ pub(super) fn all() -> Vec<Sample> {
     cards.extend(
         crate::ability_use::host_command::mail::sample_cards()
             .into_iter()
-            .map(|(name, params)| Sample {
+            .map(|(name, body)| Sample {
                 name,
                 kind: None,
-                body: json!({ "params": params }),
+                body,
             }),
     );
     cards.extend(abilities::cards());
@@ -390,6 +407,40 @@ pub(super) fn all() -> Vec<Sample> {
 pub(super) const TOO_MANY_SITES: &str = "websites-too-many";
 /// A card with as many mailboxes as Approvals takes, and more left out.
 pub(super) const TOO_MANY_MAILBOXES: &str = "ability-mailboxes-too-many";
+
+/// Write every sample as Approvals serves it to the apps, one file for each, into the
+/// folder in `CEREBELLUM_WRITE_SERVED_CARDS`. The shared sentences of the apps are compared
+/// with them. Without the variable nothing is written.
+#[test]
+fn served_cards_can_be_written_for_the_apps() {
+    let served = |sample: &Sample| {
+        let mut card = sample.body["params"].clone();
+        if let Some(words) = sample.body.get("words") {
+            card["words"] = words.clone();
+        }
+        card["module"] = json!("cerebellum");
+        let terminal = computer_grants::terminal_apps::FIXTURE;
+        let text = serde_json::to_string_pretty(&card).unwrap();
+        text.replace(terminal, TERMINAL) + "\n"
+    };
+    let samples = all();
+    let cards: Map<String, Value> = samples
+        .iter()
+        .map(|sample| {
+            let card = serde_json::from_str(&served(sample)).unwrap();
+            (sample.name.to_owned(), card)
+        })
+        .collect();
+    assert_eq!(cards.len(), samples.len(), "two samples have the same name");
+    if let Some(folder) = std::env::var_os("CEREBELLUM_WRITE_SERVED_CARDS") {
+        let folder = std::path::Path::new(&folder);
+        std::fs::create_dir_all(folder).unwrap();
+        for sample in &samples {
+            let file = folder.join(format!("{}.json", sample.name));
+            std::fs::write(file, served(sample)).unwrap();
+        }
+    }
+}
 
 fn shown(sample: &Sample) -> Value {
     let params = sample.body["params"].to_string();

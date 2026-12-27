@@ -9,7 +9,7 @@ use std::{
 use cerebellum_ability::{
     label::{
         clean_app_description, clean_label, clean_mail_label, cut_label, is_address_label,
-        mailbox_option_label, ANOTHER_MAIL_ACCOUNT, MAX_LABEL_BYTES,
+        mail_account_parts, mailbox_option_label, ANOTHER_MAIL_ACCOUNT, MAX_LABEL_BYTES,
     },
     page::ScopeChoice,
     tokens::ScopeCheck,
@@ -20,11 +20,13 @@ use super::{LinuxIdentity, MacosIdentity, WindowsIdentity};
 use crate::{
     ability_catalog::wording::{acts_sentence, audit_sentence},
     computer_capability::cursor::agent_names::Names,
+    consent_card::{
+        words::{Ability, EVERY_MAILBOX},
+        Fonso, Name, Phrase, Said,
+    },
     login_capture::vault::{ClaustrumVault, CookieVault},
 };
 
-pub const ALLOW: &str = "Allow";
-pub const DECLINE: &str = "Decline";
 pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.";
 pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try again.";
 
@@ -63,12 +65,6 @@ pub(crate) fn covering_choice(all: &str) -> ScopeChoice {
     }
 }
 
-/// The card's line for such a store: the card can't list people, so it says
-/// where they can be picked. Provisional: this wording is not final.
-pub fn specific_picks_line(ability_title: &str) -> String {
-    format!("To choose specific people instead, turn {ability_title} on in Abilities.")
-}
-
 pub(crate) enum SectionKind {
     Apps,
     Sites,
@@ -77,23 +73,47 @@ pub(crate) enum SectionKind {
 }
 
 pub(crate) struct SectionText {
-    pub label: &'static str,
-    pub item_noun: &'static str,
+    pub label: Phrase,
+    /// One of the listed items, such as "calendar".
+    pub item_noun: Phrase,
+    /// A fixed name for the kind of the listed items, such as "contact_group". The
+    /// settings pages choose a whole sentence by it.
+    pub item_kind: &'static str,
 }
 
 impl SectionKind {
     pub(crate) fn text(&self) -> SectionText {
-        let (label, item_noun) = match self {
-            Self::Apps => ("Apps it may use", "app"),
-            Self::Sites => ("Sites it may open", "site"),
-            Self::AppCommands => ("Writing in Apple Mail", "command"),
-            Self::Store(Token::Calendar) => ("Calendars it may read", "calendar"),
-            Self::Store(Token::Reminders) => ("Reminder lists it may read", "reminder list"),
-            Self::Store(Token::Contacts) => ("Contact groups it may read", "contact group"),
-            Self::Store(Token::Messages) => ("Chats it may read", "chat"),
-            Self::Store(Token::Mail) => ("Mailboxes it may read", "mailbox"),
+        let (label, item_noun, item_kind) = match self {
+            Self::Apps => (Phrase::AppsItMayUse, Phrase::NounApp, "app"),
+            Self::Sites => (Phrase::SitesItMayOpen, Phrase::NounSite, "site"),
+            Self::AppCommands => (
+                Phrase::WritingInAppleMail,
+                Phrase::NounMailCommand,
+                "mail_command",
+            ),
+            Self::Store(Token::Calendar) => {
+                (Phrase::CalendarsItMayRead, Phrase::NounCalendar, "calendar")
+            }
+            Self::Store(Token::Reminders) => (
+                Phrase::ReminderListsItMayRead,
+                Phrase::NounReminderList,
+                "reminder_list",
+            ),
+            Self::Store(Token::Contacts) => (
+                Phrase::ContactGroupsItMayRead,
+                Phrase::NounContactGroup,
+                "contact_group",
+            ),
+            Self::Store(Token::Messages) => (Phrase::ChatsItMayRead, Phrase::NounChat, "chat"),
+            Self::Store(Token::Mail) => {
+                (Phrase::MailboxesItMayRead, Phrase::NounMailbox, "mailbox")
+            }
         };
-        SectionText { label, item_noun }
+        SectionText {
+            label,
+            item_noun,
+            item_kind,
+        }
     }
 }
 
@@ -149,11 +169,11 @@ fn alfonso_name(name: Option<&str>) -> &str {
     name.unwrap_or("this Fonso")
 }
 
-pub fn title(ability_title: &str, name: Option<&str>) -> String {
-    match name {
-        Some(name) => format!("Let {name} use {ability_title}?"),
+pub(crate) fn title(ability: Ability, fonso: Option<Fonso>) -> Phrase {
+    match fonso {
+        Some(fonso) => Phrase::LetFonsoUseAbility { fonso, ability },
         // The card's own header names the Fonso, so a missing name needs no stand-in here.
-        None => format!("Allow {ability_title}?"),
+        None => Phrase::AllowAbility { ability },
     }
 }
 
@@ -161,12 +181,13 @@ pub fn summary(ability_title: &str, name: Option<&str>) -> String {
     format!("Turn on {ability_title} for {}", alfonso_name(name))
 }
 
-pub fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<String> {
-    let mut lines = vec![format!("{publisher_scope} · version {version}")];
-    if let Some(sentence) = audit_sentence(publisher_scope) {
-        lines.push(sentence.into());
-    }
-    lines.push(acts_sentence(acts).into());
+pub(crate) fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<Phrase> {
+    let mut lines = vec![Phrase::PublisherAndVersion {
+        publisher: Name::new(publisher_scope),
+        version: Name::new(version),
+    }];
+    lines.extend(audit_sentence(publisher_scope));
+    lines.push(acts_sentence(acts));
     lines
 }
 
@@ -250,6 +271,63 @@ pub(super) fn presentable(token: Token, mut choice: ScopeChoice) -> Option<Scope
             .or_else(|| clean_label(&choice.id))?;
     }
     Some(choice)
+}
+
+/// Which account without a readable name this is, if it's one. The program that reads
+/// mail numbers them if there are several.
+fn unnamed_account(name: &str) -> Option<Phrase> {
+    let rest = name.strip_prefix(ANOTHER_MAIL_ACCOUNT)?;
+    let number = match rest.strip_prefix(' ') {
+        None if rest.is_empty() => None,
+        None => return None,
+        Some(digits) => Some(digits.parse().ok()?),
+    };
+    let phrase = Phrase::AnotherAccount { number };
+    (phrase.english() == name).then_some(phrase)
+}
+
+/// The name of a mail account in its own row.
+pub(super) fn account_name(name: &str) -> Said {
+    unnamed_account(name).map_or_else(|| Said::as_written(name), Said::from)
+}
+
+/// The row that covers a whole mail account. `suffix` tells rows apart that would look
+/// the same.
+pub(super) fn account_row(name: &str, address: Option<&str>, suffix: Option<usize>) -> Said {
+    let suffix = suffix.map(|suffix| suffix.to_string());
+    let after = suffix.as_ref().map_or(0, |text| " · ".len() + text.len());
+    let room = MAX_LABEL_BYTES - " · ".len() - EVERY_MAILBOX.len() - after;
+    let (name, address) = mail_account_parts(name, address, room);
+    let address = address.map(Name::new);
+    let row = match unnamed_account(&name) {
+        Some(Phrase::AnotherAccount { number }) => Phrase::AccountWithoutJunk {
+            account: None,
+            address,
+            number,
+        },
+        _ => Phrase::AccountWithoutJunk {
+            account: Some(Name::new(name)),
+            address,
+            number: None,
+        },
+    };
+    Said::dots(std::iter::once(row.into()).chain(suffix.map(Said::as_written)))
+}
+
+/// A choice of a store with its label from [`store_options`].
+pub(super) fn store_row(token: Token, choice: &ScopeChoice, label: String) -> Said {
+    if token.info().scope_check.covering_id() == Some(&choice.id) && label == ALL_CHATS {
+        return Phrase::AllChats.into();
+    }
+    if token == Token::Mail {
+        let account = choice.account.as_deref().unwrap_or(ANOTHER_MAIL_ACCOUNT);
+        let mailbox = label.strip_prefix(account);
+        let mailbox = mailbox.and_then(|rest| rest.strip_prefix(" · "));
+        if let Some((account, mailbox)) = unnamed_account(account).zip(mailbox) {
+            return Said::dots([account.into(), Said::as_written(mailbox)]);
+        }
+    }
+    Said::as_written(label)
 }
 
 fn mail_option(choice: &ScopeChoice, suffix: &str) -> String {

@@ -111,9 +111,6 @@ fn list_of_phrases() -> cortexkit_causes::CauseList {
 #[test]
 fn the_facts_cover_every_text_of_each_card() {
     for sample in samples::all() {
-        let Some(kind) = sample.kind else {
-            continue;
-        };
         let words = sample.body.get("words");
         if sample.name == samples::TOO_MANY_SITES {
             assert_eq!(words, None);
@@ -121,6 +118,10 @@ fn the_facts_cover_every_text_of_each_card() {
         }
         let words = words.unwrap_or_else(|| panic!("{}: only in English", sample.name));
         assert_words_cover(sample.name, &sample.body["params"], words);
+        // Only these cards are filed from a body.
+        let Some(kind) = sample.kind else {
+            continue;
+        };
 
         // The same for what a service gets that can't take every choice.
         for option_group in [true, false] {
@@ -156,19 +157,6 @@ fn card(prompt: Said, facts: Vec<Fact>) -> Value {
         scope: Scope::new(),
     }
     .render()
-}
-
-#[test]
-fn one_text_without_facts_leaves_the_whole_card_in_english() {
-    let whole = card(Phrase::Storage.into(), vec![]);
-    assert_words_cover("whole", &whole["params"], &whole["words"]);
-
-    let prompt = Said::sentences([
-        Phrase::Storage.into(),
-        Said::no_phrase_yet("Only in English."),
-    ]);
-    assert_eq!(prompt.english(), "Storage Only in English.");
-    assert!(card(prompt, vec![]).get("words").is_none());
 }
 
 #[test]
@@ -222,12 +210,13 @@ fn a_fact_added_later_is_covered_too_or_ends_it_for_the_card() {
     assert_words_cover("covered", &body["params"], &body["words"]);
 
     let mut body = whole();
-    let english = Fact::new(Phrase::Account, Said::no_phrase_yet("Only in English."));
-    super::super::add_fact(&mut body, &english);
+    let part = |_| Said::as_written("shop.example");
+    let too_many = Fact::new(Phrase::Account, Said::sentences((0..33).map(part)));
+    super::super::add_fact(&mut body, &too_many);
     assert!(body.get("words").is_none());
     assert_eq!(
         body["params"]["facts"],
-        json!([{"label": "Account", "value": "Only in English."}])
+        json!([{"label": "Account", "value": too_many.value.english()}])
     );
 }
 
@@ -236,7 +225,7 @@ fn a_fact_added_later_is_covered_too_or_ends_it_for_the_card() {
 fn a_strangers_name_stands_in_the_value_exactly_as_in_the_english() {
     let name = app_name_or_identity(samples::HOSTILE_NAME, "com.example.Editor");
     let said = Said::from(Phrase::UseAppForAWhile {
-        app: Name::new(&name),
+        app: Name::of_app(&name),
         time: Duration::from_secs(30 * 60),
     });
     assert_eq!(said.english(), format!("Use {name} for 30 minutes"));
@@ -335,8 +324,10 @@ fn numbers_and_moments_stand_in_the_values() {
     let launched = Phrase::LaunchedAt {
         at: UNIX_EPOCH + Duration::from_millis(1_700_000_000_250),
     };
-    assert_eq!(launched.english(), "2023-11-14 22:13 UTC");
+    assert_eq!(launched.english(), "14 Nov 2023, 22:13 UTC");
     assert_eq!(sent(launched), json!({"at": 1_700_000_000_250_u64}));
+    let second_of_january = UNIX_EPOCH + Duration::from_secs(1_704_153_600);
+    assert_eq!(moment(&second_of_january), "2 Jan 2024, 00:00 UTC");
     assert_eq!(minutes(&Duration::from_secs(60)), "1 minute");
 }
 
@@ -416,7 +407,10 @@ fn sources() -> BTreeMap<String, String> {
 /// The translators work on each entry, so none stands there for nothing.
 #[test]
 fn every_phrase_of_the_list_is_used_on_a_card() {
-    let sources = sources();
+    let mut sources = sources();
+    // The type itself uses one of them. In the list the names stand without `Phrase::`.
+    let own = include_str!("../words.rs");
+    sources.insert("consent_card/words.rs".into(), own.to_owned());
     for name in NAMES {
         let used = format!("Phrase::{name}");
         let is_used = |text: &String| {
@@ -429,26 +423,81 @@ fn every_phrase_of_the_list_is_used_on_a_card() {
     }
 }
 
-/// The texts that are only in English, by file. A card with one of them can't be shown
-/// in another language, so a new one needs a phrase, and the numbers only go down.
+/// The words that stand for a missing name are ours. They're never sent as a name,
+/// because an app would show them in English.
 #[test]
-fn texts_without_a_phrase_are_counted() {
-    let mut left = BTreeMap::new();
-    for (name, text) in sources() {
-        let count =
-            text.matches("no_phrase_yet(").count() + text.matches("no_phrase_yet_in(").count();
-        if count > 0 {
-            left.insert(name, count);
+fn our_words_for_a_missing_name_never_stand_as_one() {
+    let nameless = [UNNAMED_APP, ANOTHER_MAIL_ACCOUNT];
+    let mut seen = 0;
+    for sample in samples::all() {
+        let words = sample.body["words"].to_string();
+        for ours in nameless {
+            assert!(!words.contains(ours), "{}", sample.name);
+            seen += sample.body["params"].to_string().matches(ours).count();
         }
     }
-    let expected = [
-        ("ability_use/host_command/mail/send/card.rs", 11),
-        ("cingulate_client/card.rs", 6),
-    ];
+    assert!(seen > 5, "no sample has them any more");
+
+    let app = |name| {
+        Said::from(Phrase::AskForApp {
+            app: Name::of_app(name),
+        })
+    };
+    let unnamed = app(UNNAMED_APP);
     assert_eq!(
-        left,
-        expected
-            .map(|(name, count)| (name.to_owned(), count))
-            .into()
+        unnamed.english(),
+        "Allow access to an app without a readable name?"
+    );
+    assert_eq!(unnamed.sent(), Some(json!({"code": "ask_for_app"})));
+    let editor = app("Editor").sent().unwrap();
+    assert_eq!(editor["values"], json!({"app": "Editor"}));
+}
+
+#[test]
+fn a_row_for_a_mail_account_has_its_name_and_address_as_values() {
+    let samples = samples::all();
+    let sample = |name| {
+        let sample = samples.iter().find(|sample| sample.name == name);
+        &sample.unwrap().body
+    };
+    let body = sample("ability-mailboxes");
+    let section = &body["params"]["card_picks"]["sections"][0];
+    let rows = &body["words"]["picks"]["mailbox"]["rows"];
+    let words = |label: &str| {
+        let options = section["options"].as_array().unwrap();
+        let row = options.iter().find(|row| row["label"] == label);
+        let id = row.unwrap_or_else(|| panic!("{label}"))["id"]
+            .as_str()
+            .unwrap();
+        &rows[id]
+    };
+    let every = "all mailboxes except Junk, Spam and Trash";
+    let covers = |values: Value| json!({"code": "account_without_junk", "values": values});
+    assert_eq!(
+        words(&format!("iCloud (ada@example.com) · {every}")),
+        &json!({
+            "label": covers(json!({"account": "iCloud", "address": "ada@example.com"})),
+            "detail": "as_written",
+            "name": "as_written",
+        })
+    );
+    // Two accounts look the same, so the second row has a number.
+    assert_eq!(
+        words(&format!("Google · {every} · 2"))["label"],
+        json!({"join": "dots", "of": [covers(json!({"account": "Google"})), {"written": "2"}]})
+    );
+    assert_eq!(
+        words(&format!("Another account 2 · {every}")),
+        &json!({
+            "label": covers(json!({"number": 2})),
+            "name": {"code": "another_account", "values": {"number": 2}},
+        })
+    );
+    assert_eq!(
+        words("Another account 1 · Inbox")["label"],
+        json!({"join": "dots", "of": [
+            {"code": "another_account", "values": {"number": 1}},
+            {"written": "Inbox"},
+        ]})
     );
 }

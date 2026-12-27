@@ -117,7 +117,7 @@ fn sample(
     Sample {
         name,
         kind: None,
-        body: json!({"params": request.into_details().params}),
+        body: json!({"params": request.params, "words": request.words()}),
     }
 }
 

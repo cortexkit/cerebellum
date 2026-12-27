@@ -31,7 +31,10 @@ use cerebellum_ability::package::Package;
 use serde_json::{json, Map, Value};
 
 use crate::ability_grants::{card_picks::OfferedPicks, card_text};
-use crate::consent_card::{words::no_phrase_yet_in, Said};
+use crate::consent_card::{
+    words::{Ability, Texts},
+    Fonso, Phrase, Said,
+};
 
 use super::{subject, wire};
 
@@ -156,6 +159,11 @@ impl CardDetails {
         self.params["require_presence"] == Value::Bool(true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn words(&self) -> Option<&Value> {
+        self.words.as_ref()
+    }
+
     /// Take the facts of the texts out of the request, so that the card is shown
     /// in English. Says whether there were any.
     pub(super) fn drop_words(&mut self) -> bool {
@@ -243,22 +251,50 @@ pub fn ability_turn_on(
         .expect("validated ability version");
     let (publisher, _) = ability.split_once('/').expect("validated publisher scope");
     let acts = ability_acts(package);
+    let named = Ability {
+        id: ability.to_owned(),
+        title: title.to_owned(),
+    };
     let mut prompt = card_text::prompt(publisher, version, acts);
     if offer.covers_a_whole_store() {
-        prompt.push(card_text::specific_picks_line(title));
+        // The card can't list people, so it says where they can be picked.
+        prompt.push(Phrase::ChoosePeopleInAbilities {
+            ability: named.clone(),
+        });
     }
+    let prompt = Said::lines(prompt.into_iter().map(Said::from));
+    let fonso = alfonso_name.map(|name| Fonso {
+        id: agent_id.to_owned(),
+        name: name.to_owned(),
+    });
+    let title = Said::from(card_text::title(named.clone(), fonso));
+    let target = Said::from(Phrase::TheAbility { ability: named });
+    let (allow, decline) = (Said::from(Phrase::Allow), Said::from(Phrase::Decline));
+    let words = Texts {
+        title: &title,
+        prompt: &prompt,
+        target: &target,
+        facts: &[],
+        options: vec![
+            ("allow", vec![("label", &allow)]),
+            ("decline", vec![("label", &decline)]),
+        ],
+        transient_preview: None,
+        picks: offer.words(),
+    }
+    .words();
     let subject = subject::ability_turn_on(agent_id, ability, package.reach_digest(), acts);
     let card = CardRequest(CardDetails {
         kind: CardKind::AbilityTurnOn,
         params: json!({
             "kind": wire::KIND_CONSENT,
-            "title": Said::no_phrase_yet(card_text::title(title, alfonso_name)),
-            "prompt": Said::no_phrase_yet(prompt.join("\n")),
+            "title": title,
+            "prompt": prompt,
             "scope": {"ability": ability},
-            "target": {"kind": "ability", "label": Said::no_phrase_yet(title)},
+            "target": {"kind": "ability", "label": target},
             "options": [
-                {"id": "allow", "effect": "grant", "label": Said::no_phrase_yet(card_text::ALLOW)},
-                {"id": "decline", "effect": "decline", "label": Said::no_phrase_yet(card_text::DECLINE)},
+                {"id": "allow", "effect": "grant", "label": allow},
+                {"id": "decline", "effect": "decline", "label": decline},
             ],
             "default": "decline",
             "on_expiry": "deny",
@@ -267,14 +303,14 @@ pub fn ability_turn_on(
             "urgency": "normal",
             "late_execution": "notify_only",
             "dedup_key": &subject,
-            "card_picks": no_phrase_yet_in(&offer.card_picks),
+            "card_picks": &offer.card_picks,
             "picks_digest": offer.picks_digest,
         }),
         grant_ids: vec!["allow".into()],
         decline_id: "decline".into(),
         next_steps: BTreeMap::new(),
         everyday: None,
-        words: None,
+        words,
     })
     .with_device_check();
     (subject, card)

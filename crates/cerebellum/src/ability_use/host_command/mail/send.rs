@@ -7,9 +7,6 @@ mod rule;
 #[cfg(all(test, mail_reviewed))]
 pub(crate) use card::samples as sample_cards;
 pub(super) use card::Card;
-#[cfg(mail_address_reviewed)]
-pub(super) use card::Note;
-
 use std::{sync::Arc, time::Duration};
 
 use tokio::{sync::oneshot, task::spawn_blocking, time::Instant};

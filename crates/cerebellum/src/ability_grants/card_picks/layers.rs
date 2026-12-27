@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use cerebellum_ability::{
-    label::{mail_account_label, MAX_LABEL_BYTES},
     mailboxes::{account_id, covering_account, is_account_id},
     page::ScopeChoice,
     Platform, Token,
@@ -11,8 +10,9 @@ use super::{
     card_text, store_option_id, PickError, PickLayers, PickOption, Sections, Surface, Target,
 };
 
+use crate::consent_card::{words::EVERY_MAILBOX, Said};
+
 const MAX_OPTIONS: usize = 500;
-const ACCOUNT_REACH: &str = "all mailboxes except Junk, Spam and Trash";
 
 pub(super) fn mail(
     choices: Vec<ScopeChoice>,
@@ -37,10 +37,11 @@ pub(super) fn mail(
     let mut standalone = Vec::new();
     for choice in boxes {
         let label = labels.next().expect("one label per mailbox");
+        let label = card_text::store_row(Token::Mail, &choice, label);
         let parent = account_id(&choice.id).filter(|id| accounts.contains_key(id));
         if let Some(parent) = parent {
             let layers = PickLayers {
-                name: Some(choice.label),
+                name: Some(Said::as_written(choice.label)),
                 parent: Some(store_option_id(Token::Mail, platform, &parent)),
                 stays_out: covering_account(&choice.id).is_none(),
                 more: None,
@@ -83,34 +84,26 @@ pub(super) fn mail(
             .detail
             .as_deref()
             .filter(|address| name_counts[&name] > 1 && *address != name);
-        let flat_label = |suffix: &str| {
-            let room = MAX_LABEL_BYTES - " · ".len() - ACCOUNT_REACH.len() - suffix.len();
-            let name = mail_account_label(&name, address, room);
-            format!("{name} · {ACCOUNT_REACH}{suffix}")
-        };
-        let base = flat_label("");
-        let label = if labels.insert(base.clone()) {
-            base
-        } else {
-            (2..)
-                .map(|i| flat_label(&format!(" · {i}")))
-                .find(|label| labels.insert(label.clone()))
-                .expect("there is an unused suffix")
-        };
+        let label = std::iter::once(None)
+            .chain((2..).map(Some))
+            .map(|suffix| card_text::account_row(&name, address, suffix))
+            .find(|label| labels.insert(label.english().to_owned()))
+            .expect("there is an unused suffix");
         let mut group = children.remove(&choice.id).expect("account has mailboxes");
         group.sort_by(|(a, _), (b, _)| {
-            a.layers
-                .name
-                .cmp(&b.layers.name)
-                .then_with(|| a.id.cmp(&b.id))
+            let name = |option: &PickOption| {
+                let name = option.layers.name.as_ref();
+                name.map(|name| name.english().to_owned())
+            };
+            name(a).cmp(&name(b)).then_with(|| a.id.cmp(&b.id))
         });
         result.push(entry(
             platform,
             choice.id,
             label,
-            choice.detail,
+            choice.detail.map(Said::as_written),
             PickLayers {
-                name: Some(name),
+                name: Some(card_text::account_name(&name)),
                 ..Default::default()
             },
         ));
@@ -123,8 +116,8 @@ pub(super) fn mail(
 fn entry(
     platform: Platform,
     source_id: String,
-    label: String,
-    detail: Option<String>,
+    label: Said,
+    detail: Option<Said>,
     layers: PickLayers,
 ) -> (PickOption, Target) {
     (
@@ -220,6 +213,6 @@ pub(super) fn cut(
 }
 
 pub(super) fn account_summary(label: &str) -> Option<String> {
-    let (account, suffix) = label.rsplit_once(&format!(" · {ACCOUNT_REACH}"))?;
+    let (account, suffix) = label.rsplit_once(&format!(" · {EVERY_MAILBOX}"))?;
     Some(format!("{account}{suffix} (all mailboxes)"))
 }

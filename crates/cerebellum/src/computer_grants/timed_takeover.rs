@@ -166,7 +166,7 @@ impl Question {
     }
 
     pub(super) fn card_fields(&self) -> (Phrase, Phrase, Target, Scope) {
-        let app = Name::new(self.app());
+        let app = Name::of_app(self.app());
         let time = THIRTY_MINUTES;
         (
             Phrase::AllowMouseInApp {
@@ -176,7 +176,7 @@ impl Question {
             Phrase::AskForMouseInApp { app, time },
             Target {
                 kind: TargetKind::App,
-                label: Said::as_written(self.app()),
+                label: Said::app(self.app()),
             },
             Scope::new()
                 .with("app", self.key.bundle.as_str())
@@ -188,7 +188,7 @@ impl Question {
     pub(super) fn disclosure(&self) -> Phrase {
         // Cingulate displays the requester separately from these card facts.
         Phrase::MouseInAppCovers {
-            app: Name::new(self.app()),
+            app: Name::of_app(self.app()),
             time: THIRTY_MINUTES,
         }
     }

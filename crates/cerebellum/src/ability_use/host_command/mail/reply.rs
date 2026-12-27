@@ -18,11 +18,12 @@ use tokio::time::Instant;
 use super::{
     kind::{Kind, Request},
     place::{self, Drafts},
-    send::{Card, Note},
+    send::Card,
     Adapter, Budget, Context, MailDraft, MailError, Refusal, Window,
 };
 use crate::{
     ability_grants::{GuardRefusal, InvocationGuard},
+    consent_card::Phrase,
     mail_address::{
         cursor::GrantDigest,
         reads::{Limits, Reader},
@@ -167,26 +168,20 @@ impl Reply {
 pub(super) fn card(signs: &[Sign], quoted: bool) -> Card {
     let note = signs
         .iter()
-        .map(|sign| {
-            let text = match sign {
-                Sign::Unchecked => texts::NOTE_UNCHECKED,
-                Sign::NotProven => texts::NOTE_NOT_PROVEN,
-                Sign::Automatic => texts::NOTE_AUTOMATIC,
-                Sign::Answered => texts::NOTE_ANSWERED,
-            };
-            Note {
-                label: texts::REPLY_NOTE,
-                text,
-            }
+        .map(|sign| match sign {
+            Sign::Unchecked => Phrase::EmailNotChecked,
+            Sign::NotProven => Phrase::EmailSenderNotProven,
+            Sign::Automatic => Phrase::EmailLooksAutomatic,
+            Sign::Answered => Phrase::EmailAlreadyAnswered,
         })
         .collect();
-    let original = (texts::REPLY_ORIGINAL, texts::REPLY_ORIGINAL_BELOW);
+    let original = (Phrase::OriginalEmail, Phrase::MailAddsItBelow);
     Card {
-        title: texts::REPLY_TITLE,
-        prompt: texts::REPLY_PROMPT,
+        title: Phrase::ReplyToThisEmail,
+        prompt: Phrase::AskToSendThisReply,
         operation: "mail.reply",
-        send: texts::REPLY_SEND,
-        decline: texts::REPLY_DECLINE,
+        send: Phrase::Reply,
+        decline: Phrase::DontReply,
         lifetime: Duration::from_secs(30 * 60),
         note,
         facts: quoted.then_some(original).into_iter().collect(),

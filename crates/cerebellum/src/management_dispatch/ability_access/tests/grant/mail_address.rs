@@ -45,6 +45,7 @@ fn item(mut params: Value) -> Value {
 fn section(options: Value) -> Value {
     json!({
         "key": "address", "label": "Email address", "item_noun": "email address",
+        "item_kind": "email_address",
         "options": options, "min": 1, "max": 1,
         "input": {"kind": "email", "max_bytes": 100,
             "hint": "The Fonso gets mail to this address when it arrives in Mail."}

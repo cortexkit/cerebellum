@@ -21,17 +21,18 @@ fn the_pick_digest_covers_every_layer_member() {
         sections: vec![Section {
             key: "mailbox",
             kind: "ability.store.mailbox".into(),
-            label: "Mail it may read",
+            label: Phrase::MailItMayRead.into(),
             min: 0,
             max: 1,
             default: vec![],
             exclusive: vec![],
             searchable: false,
             empty: None,
-            item_noun: "mailbox",
+            item_noun: Phrase::NounMailbox.into(),
+            item_kind: "mailbox",
             options: vec![PickOption {
                 id: "parent".into(),
-                label: "Account".into(),
+                label: Said::as_written("Account"),
                 detail: None,
                 layers: PickLayers::default(),
             }],
@@ -39,8 +40,8 @@ fn the_pick_digest_covers_every_layer_member() {
     };
     let digest = picks_digest(&original);
     let changes: [fn(&mut PickOption); 5] = [
-        |option| option.detail = Some("ada@example.test".into()),
-        |option| option.layers.name = Some("Account".into()),
+        |option| option.detail = Some(Said::as_written("ada@example.test")),
+        |option| option.layers.name = Some(Said::as_written("Account")),
         |option| option.layers.parent = Some("another".into()),
         |option| option.layers.stays_out = true,
         |option| option.layers.more = Some(3),
@@ -159,7 +160,7 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
 }
 
 #[tokio::test]
-async fn every_choice_section_serializes_its_singular_item_noun() {
+async fn every_settings_section_has_a_noun_and_a_kind_for_its_items() {
     let reach = Reach {
         mail_address: false,
         app_commands: vec![],
@@ -196,25 +197,31 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
     )
     .await
     .unwrap();
-    let choices = json!(offer.choice_sections());
+    let choices = json!(offer.settings_sections());
     let kinds_and_nouns: Vec<_> = choices
         .as_array()
         .unwrap()
         .iter()
-        .map(|section| (section["kind"].as_str(), section["item_noun"].as_str()))
+        .map(|section| {
+            let word = |member: &str| section[member].as_str().unwrap();
+            (word("kind"), word("item_noun"), word("item_kind"))
+        })
         .collect();
     assert_eq!(
         kinds_and_nouns,
         [
-            (Some("ability.apps"), Some("app")),
-            (Some("ability.sites"), Some("site")),
-            (Some("ability.store.calendar"), Some("calendar")),
-            (Some("ability.store.group"), Some("contact group")),
-            (Some("ability.store.mailbox"), Some("mailbox")),
-            (Some("ability.store.conversation"), Some("chat")),
-            (Some("ability.store.list"), Some("reminder list")),
+            ("ability.apps", "app", "app"),
+            ("ability.sites", "site", "site"),
+            ("ability.store.calendar", "calendar", "calendar"),
+            ("ability.store.group", "contact group", "contact_group"),
+            ("ability.store.mailbox", "mailbox", "mailbox"),
+            ("ability.store.conversation", "chat", "chat"),
+            ("ability.store.list", "reminder list", "reminder_list"),
         ]
     );
+    // Approvals refuses a card with a member that it doesn't know.
+    let filed = json!(offer.card_picks).to_string();
+    assert!(filed.contains("item_noun") && !filed.contains("item_kind"));
 }
 
 #[tokio::test]
@@ -283,7 +290,12 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
     ]) {
         let source_id = format!("{key}_id");
         assert_eq!(
-            (section.key, section.label, section.min, section.max),
+            (
+                section.key,
+                section.label.english(),
+                section.min,
+                section.max
+            ),
             (key, label, 0, 1)
         );
         assert_eq!(section.kind, format!("ability.store.{key}"));
@@ -291,7 +303,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
             panic!("expected one option")
         };
         assert_eq!(
-            option.label,
+            option.label.english(),
             if token == Token::Mail {
                 "Account · Work"
             } else {
@@ -378,7 +390,7 @@ async fn mail_card_names_the_account_first_without_exposing_uuid() {
     assert_eq!(
         options
             .iter()
-            .map(|option| option.label.as_str())
+            .map(|option| option.label.english())
             .collect::<Vec<_>>(),
         [
             "iCloud · Archive",
@@ -731,8 +743,11 @@ async fn a_covering_store_section_never_offers_more_than_a_thousand_options() {
     assert_eq!(section.options.len(), MAX_SECTION_OPTIONS);
     // Every option is listed, but a grant binds at most `MAX_BOUND_IDS` of them.
     assert_eq!(section.max, MAX_BOUND_IDS);
-    assert_eq!(section.options[0].label, "All chats");
-    assert_eq!(section.options[MAX_SECTION_OPTIONS - 1].label, "0998");
+    assert_eq!(section.options[0].label.english(), "All chats");
+    assert_eq!(
+        section.options[MAX_SECTION_OPTIONS - 1].label.english(),
+        "0998"
+    );
 }
 
 #[test]
@@ -847,7 +862,7 @@ async fn a_store_section_lists_every_option_but_asks_for_at_most_the_bound_limit
         let people: Vec<_> = section(key)
             .options
             .iter()
-            .filter(|option| option.label != "All chats")
+            .filter(|option| option.label.english() != "All chats")
             .map(|option| option.id.clone())
             .collect();
         let picks = |count: usize| [(key.to_owned(), people[..count].to_vec())].into();
@@ -1019,9 +1034,18 @@ async fn every_settings_label_and_detail_can_be_shown_and_unshowable_addresses_a
             .options
             .iter()
             .find(|option| option.id == id)?;
-        assert!(is_label(&option.label), "{:?}", option.label);
-        assert!(option.detail.as_deref().is_none_or(is_label));
-        Some((option.label.clone(), option.detail.clone()))
+        assert!(is_label(option.label.english()), "{:?}", option.label);
+        assert!(option
+            .detail
+            .as_ref()
+            .is_none_or(|detail| is_label(detail.english())));
+        Some((
+            option.label.english().to_owned(),
+            option
+                .detail
+                .as_ref()
+                .map(|detail| detail.english().to_owned()),
+        ))
     };
 
     let mut listed = named(Token::Messages);
@@ -1114,7 +1138,15 @@ async fn an_address_in_no_contact_says_so_without_changing_any_label() {
         let options = &offer.card_picks.sections[0].options;
         options
             .iter()
-            .map(|option| (option.label.clone(), option.detail.clone()))
+            .map(|option| {
+                (
+                    option.label.english().to_owned(),
+                    option
+                        .detail
+                        .as_ref()
+                        .map(|detail| detail.english().to_owned()),
+                )
+            })
             .collect::<Vec<_>>()
     };
     let shown = |rows: &[(&str, Option<&str>)]| -> Vec<_> {
@@ -1172,7 +1204,7 @@ async fn long_repeated_names_stay_distinct_within_the_label_limit() {
     let labels: std::collections::BTreeSet<_> = offer.card_picks.sections[0]
         .options
         .iter()
-        .map(|option| option.label.as_str())
+        .map(|option| option.label.english())
         .collect();
     assert_eq!(labels.len(), 12);
     assert!(labels.iter().all(|label| is_label(label)), "{labels:?}");

@@ -1405,6 +1405,69 @@
     "title": "Allow app control",
     "urgency": "high"
   },
+  "app-without-a-readable-name": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "unknown"
+      },
+      {
+        "label": "Covers",
+        "value": "Reading and acting inside this app."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Use an app without a readable name for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow an app without a readable name"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_always",
+        "label": "Always allow the whole computer"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow access to an app without a readable name?",
+    "scope": {
+      "app": "​"
+    },
+    "target": {
+      "kind": "app",
+      "label": "an app without a readable name"
+    },
+    "title": "Allow app control",
+    "urgency": "high"
+  },
   "browser-profiles-moved": {
     "default": "deny",
     "expires_in_ms": 1800000,
@@ -2151,6 +2214,63 @@
     "title": "Allow mouse and keyboard control",
     "urgency": "high"
   },
+  "mouse-in-an-app-without-a-readable-name": {
+    "default": "deny",
+    "expires_in_ms": 300000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Fixture Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      },
+      {
+        "label": "Covers",
+        "value": "This covers the use of your mouse in an app without a readable name for the next 30 minutes. an app without a readable name may come to the front during that time."
+      },
+      {
+        "label": "To stop",
+        "value": "Touch your mouse or keyboard."
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_once",
+        "label": "Allow in an app without a readable name for 30 minutes"
+      },
+      {
+        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Use the whole computer for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Allow use of your mouse in an app without a readable name for 30 minutes?",
+    "scope": {
+      "app": "com.example.Editor",
+      "duration_ms": 1800000,
+      "takeover": "mouse"
+    },
+    "target": {
+      "kind": "app",
+      "label": "an app without a readable name"
+    },
+    "title": "Allow mouse control in an app without a readable name for 30 minutes",
+    "urgency": "high"
+  },
   "mouse-in-one-app": {
     "default": "deny",
     "expires_in_ms": 300000,
@@ -2405,7 +2525,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -2454,7 +2574,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -2503,7 +2623,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -2552,7 +2672,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",
@@ -2650,7 +2770,7 @@
     "facts": [
       {
         "label": "Browser launched",
-        "value": "2023-11-14 22:13 UTC"
+        "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "Checked",

@@ -8,7 +8,7 @@ use crate::ability_grants::card_picks::{OfferedPicks, Target};
 /// The picks from one personal store.
 pub(super) struct Chosen {
     /// One of them, such as "calendar".
-    noun: &'static str,
+    noun: String,
     /// As the settings page shows them.
     labels: Vec<String>,
 }
@@ -49,20 +49,21 @@ pub(super) fn of(offer: &OfferedPicks, selections: &BTreeMap<String, Vec<String>
                         .as_ref()
                         .is_some_and(|parent| picked.contains(parent.as_str()))
                 {
-                    boxes.push(option.layers.name.as_ref().unwrap_or(&option.label).clone());
+                    let name = option.layers.name.as_ref().unwrap_or(&option.label);
+                    boxes.push(name.english().to_owned());
                 } else {
-                    boxes.push(option.label.clone());
+                    boxes.push(option.label.english().to_owned());
                 }
             }
             if !accounts.is_empty() {
                 chosen.push(Chosen {
-                    noun: "mail account",
+                    noun: "mail account".into(),
                     labels: accounts,
                 });
             }
             if !boxes.is_empty() {
                 chosen.push(Chosen {
-                    noun: section.item_noun(),
+                    noun: section.item_noun().to_owned(),
                     labels: boxes,
                 });
             }
@@ -75,11 +76,11 @@ pub(super) fn of(offer: &OfferedPicks, selections: &BTreeMap<String, Vec<String>
                     if token.info().scope_check.covering_id() != Some(id.as_str()))
             })
             .filter_map(|id| section.options.iter().find(|option| option.id == *id))
-            .map(|option| option.label.clone())
+            .map(|option| option.label.english().to_owned())
             .collect();
         if !labels.is_empty() {
             chosen.push(Chosen {
-                noun: section.item_noun(),
+                noun: section.item_noun().to_owned(),
                 labels,
             });
         }
@@ -120,7 +121,7 @@ pub(super) fn line(
 
 /// "3 calendars".
 fn count(chosen: &Chosen) -> String {
-    number(chosen.noun, chosen.labels.len())
+    number(&chosen.noun, chosen.labels.len())
 }
 
 pub(super) fn number(noun: &str, count: usize) -> String {
@@ -144,9 +145,9 @@ mod tests {
 
     const LIMIT: usize = 200;
 
-    fn picked(noun: &'static str, labels: &[&str]) -> Chosen {
+    fn picked(noun: &str, labels: &[&str]) -> Chosen {
         Chosen {
-            noun,
+            noun: noun.into(),
             labels: labels.iter().map(|label| (*label).to_owned()).collect(),
         }
     }
