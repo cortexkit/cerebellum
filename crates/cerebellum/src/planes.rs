@@ -404,7 +404,10 @@ impl Planes {
             consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
                 consent_drain::UnconfiguredCingulate,
             ))),
-            consent_drain: Arc::new(consent_drain::ConsentDrain::default()),
+            consent_drain: Arc::new(match journal {
+                JournalPersistence::Durable => consent_drain::ConsentDrain::production(),
+                JournalPersistence::Isolated => consent_drain::ConsentDrain::default(),
+            }),
             user_browser_cards: Arc::default(),
             approvals: Arc::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]

@@ -382,6 +382,7 @@ impl cerebellum::cingulate_client::route::CingulateRoute for FixtureRoute {
             permissions_sign: false,
             option_grant: false,
             own_cards: false,
+            history_removals: None,
         })
     }
     fn call<'a>(

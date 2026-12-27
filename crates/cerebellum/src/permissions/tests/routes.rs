@@ -76,6 +76,7 @@ async fn cingulate_management_bind_reaches_permissions_list_and_revoke() {
     .await;
     assert_eq!(revoked.header.ty, FrameType::Response);
     assert_eq!(body(&revoked), json!({"outcome":"revoked"}));
+    assert!(planes.consent_drain.history.pending_for_test().is_empty());
     assert!(!store
         .live_rows(None, NOW)
         .unwrap()

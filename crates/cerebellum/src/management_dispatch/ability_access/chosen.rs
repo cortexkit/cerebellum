@@ -120,15 +120,18 @@ pub(super) fn line(
 
 /// "3 calendars".
 fn count(chosen: &Chosen) -> String {
-    let (count, noun) = (chosen.labels.len(), chosen.noun);
+    number(chosen.noun, chosen.labels.len())
+}
+
+pub(super) fn number(noun: &str, count: usize) -> String {
     match count {
         1 => format!("1 {noun}"),
-        _ if noun.ends_with('x') => format!("{count} {noun}es"),
+        _ if noun.ends_with(['x', 's']) => format!("{count} {noun}es"),
         _ => format!("{count} {noun}s"),
     }
 }
 
-fn listed(mut items: Vec<String>) -> String {
+pub(super) fn listed(mut items: Vec<String>) -> String {
     match items.pop() {
         Some(last) if !items.is_empty() => format!("{} and {last}", items.join(", ")),
         last => last.unwrap_or_default(),

@@ -5,6 +5,7 @@ mod causes;
 mod grant;
 mod grant_items;
 mod grant_items_vectors;
+mod history_reports;
 mod mail_layers_vectors;
 mod paired_devices;
 mod samples;

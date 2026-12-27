@@ -3,6 +3,7 @@
 mod automations;
 mod chosen;
 mod grant;
+mod history;
 mod listing;
 mod mail_address;
 mod why;
@@ -511,6 +512,7 @@ async fn dispatch(
     params: Params<'_>,
     (frame, writer): (&Frame, &mpsc::Sender<Frame>),
 ) -> Result<Option<Value>, StoreError> {
+    let pressed_at = crate::wall_clock_ms();
     crate::ability_catalog::reconcile_in_call(planes).await;
     let store = planes
         .management
@@ -540,6 +542,7 @@ async fn dispatch(
         facts,
         planes,
         gate: gate.clone(),
+        pressed_at,
     };
     if let Some(items) = params.items {
         return call.run_items(store, params.agent_id, items).await;
@@ -550,20 +553,41 @@ async fn dispatch(
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
     if method == REVOKE {
-        let capture_mail = || {
-            hands_over_to_mail(params.ability).then(|| {
-                planes
-                    .management
-                    .email_rules
-                    .handoffs
-                    .for_ability(params.agent_id, params.ability)
-            })
+        let capture_mail = |removed| {
+            (
+                removed,
+                hands_over_to_mail(params.ability).then(|| {
+                    planes
+                        .management
+                        .email_rules
+                        .handoffs
+                        .for_ability(params.agent_id, params.ability)
+                }),
+            )
+        };
+        let report = |title: Option<&str>| {
+            history::report_off(
+                planes,
+                facts,
+                (params.agent_id, params.ability),
+                title,
+                pressed_at,
+            );
         };
         let (owed, drain) = {
             let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
             if let Some(catalog) = catalog.filter(|catalog| catalog.installed(params.ability)) {
-                let (change, drain) =
+                let (change, (removed, drain)) =
                     store.revoke_then(params.agent_id, params.ability, capture_mail)?;
+                if removed {
+                    let applied = catalog.applied_snapshot();
+                    report(
+                        applied
+                            .packages
+                            .get(params.ability)
+                            .map(|p| p.title.as_str()),
+                    );
+                }
                 if let Some(change) = change {
                     if change.row_removed {
                         publish(change);
@@ -572,14 +596,27 @@ async fn dispatch(
                 }
                 (None, drain)
             } else {
-                store.revoke_named_then(
+                let mut package = None;
+                let (owed, (removed, drain)) = store.revoke_named_then(
                     params.agent_id,
                     params.ability,
-                    || lookup::find(planes, params.ability),
+                    || {
+                        lookup::find(planes, params.ability).map(|resolved| {
+                            package = Some(resolved);
+                        })
+                    },
                     invalidate_external,
                     publish,
                     capture_mail,
-                )?
+                )?;
+                if removed {
+                    report(
+                        package
+                            .as_ref()
+                            .map(|resolved| grant::title(resolved.package())),
+                    );
+                }
+                (owed, drain)
             }
         };
         if hands_over_to_mail(params.ability) {

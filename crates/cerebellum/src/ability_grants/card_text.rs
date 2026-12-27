@@ -69,20 +69,20 @@ pub fn specific_picks_line(ability_title: &str) -> String {
     format!("To choose specific people instead, turn {ability_title} on in Abilities.")
 }
 
-pub(super) enum SectionKind {
+pub(crate) enum SectionKind {
     Apps,
     Sites,
     Store(Token),
     AppCommands,
 }
 
-pub(super) struct SectionText {
+pub(crate) struct SectionText {
     pub label: &'static str,
     pub item_noun: &'static str,
 }
 
 impl SectionKind {
-    pub(super) fn text(&self) -> SectionText {
+    pub(crate) fn text(&self) -> SectionText {
         let (label, item_noun) = match self {
             Self::Apps => ("Apps it may use", "app"),
             Self::Sites => ("Sites it may open", "site"),

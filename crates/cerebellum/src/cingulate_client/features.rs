@@ -41,6 +41,8 @@ pub struct CingulateFeatures {
     /// Our module can read the answers to all of its cards on a route of its own,
     /// without the session that asked.
     pub own_cards: bool,
+    /// `None` when Approvals has no entry, not when it has an older entry.
+    pub history_removals: Option<bool>,
 }
 
 impl CingulateFeatures {
@@ -89,6 +91,10 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         permissions_sign: provides("permissions-sign/v1"),
         option_grant: provides("option-grant/v1"),
         own_cards: provides("consent-own-cards/v1"),
+        history_removals: modules
+            .iter()
+            .any(|entry| entry.module_id == "cingulate")
+            .then(|| provides("history-removals/v1")),
     })
 }
 
@@ -234,6 +240,19 @@ mod tests {
             subc_ops: vec![],
         })
         .unwrap()
+    }
+
+    #[test]
+    fn history_removals_distinguishes_an_old_approvals_from_no_approvals() {
+        let read = |module, names: &[&str]| {
+            from_catalog(&catalog(module, names))
+                .unwrap()
+                .history_removals
+        };
+        assert_eq!(read("cingulate", &["history-removals/v1"]), Some(true));
+        assert_eq!(read("cingulate", &["history-removals/v10"]), Some(false));
+        assert_eq!(read("cingulate", &[]), Some(false));
+        assert_eq!(read("unrelated", &["history-removals/v1"]), None);
     }
 
     #[test]

@@ -77,6 +77,7 @@ impl ConsentDrain {
     /// Read the answers soon. It says nothing about what they are.
     pub(crate) fn look(&self) {
         self.own.wanted.notify_one();
+        self.history.look();
     }
 
     /// Read and apply the answers to all of this module's cards. `None` when
@@ -181,7 +182,7 @@ pub(crate) async fn keep_reading(planes: Planes) {
     let drain = Arc::clone(&planes.consent_drain);
     let mut stop = planes.drain_signal.subscribe();
     let reading = async {
-        drain.look();
+        drain.own.wanted.notify_one();
         loop {
             drain.own.wanted.notified().await;
             let removals = &planes.management.agent_grants().revoke_drain;
@@ -200,11 +201,12 @@ pub(crate) async fn keep_reading(planes: Planes) {
                 () = planes.consent.let_go(&waiting), if !waiting.is_empty() => {}
                 () = removals.until_ready(), if held_back => {}
             }
-            drain.look();
+            drain.own.wanted.notify_one();
         }
     };
     tokio::select! {
         () = reading => {}
+        () = drain.history.keep_sending(&planes.consent) => {}
         _ = stop.wait_for(|stopping| *stopping) => {}
     }
 }

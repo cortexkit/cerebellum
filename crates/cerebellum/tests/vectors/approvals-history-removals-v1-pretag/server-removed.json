@@ -1,0 +1,848 @@
+{
+  "history": {
+    "call": {
+      "method": "consent.history",
+      "params": {}
+    },
+    "reply": {
+      "result": {
+        "entries": [
+          {
+            "about": [
+              "agent-cedar",
+              "agent-birch",
+              "agent-alder"
+            ],
+            "answeredAtMs": 1798355470000,
+            "answeredBy": {
+              "kind": "person"
+            },
+            "choice": {
+              "answer": "Removed",
+              "effect": "remove",
+              "id": "all_computers",
+              "label": "Removed"
+            },
+            "details": [
+              {
+                "label": "Removed with",
+                "value": "Removing the tool server"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 1"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 2"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 3"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 4"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 5"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 6"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 7"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 8"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 9"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 10"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 11"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 12"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 13"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 14"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 15"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 16"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 17"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 18"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 19"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 20"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 21"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 22"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 23"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 24"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 25"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 26"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 27"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 28"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 29"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 30"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 31"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 32"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 33"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 34"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 35"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 36"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 37"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 38"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 39"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 40"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 41"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 42"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 43"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 44"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 45"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 46"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 47"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 48"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 49"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 50"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 51"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 52"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 53"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 54"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 55"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 56"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 57"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 58"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 59"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 60"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 61"
+              },
+              {
+                "label": "Permission",
+                "value": "Birch may use Map tool 62"
+              },
+              {
+                "label": "Permission",
+                "value": "Alder may use Map tool 63"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Map tool 64"
+              },
+              {
+                "label": "Permission",
+                "value": "and 6 more"
+              },
+              {
+                "label": "Kept by",
+                "value": "Service Connections"
+              },
+              {
+                "label": "Removed on",
+                "value": "All computers"
+              }
+            ],
+            "id": "rm_report_plexus:server-removed",
+            "kind": "permission_removed",
+            "summary": "Removed: Cedar may use Map tool 1, and 69 more"
+          }
+        ],
+        "names": {},
+        "servedAtMs": 1798355500000
+      }
+    }
+  },
+  "reporter": {
+    "harness": "",
+    "principal": "reserved:plexus",
+    "scoped": false
+  },
+  "reports": [
+    {
+      "call": {
+        "method": "permissions.report_removed",
+        "params": {
+          "id": "server-removed",
+          "more": 6,
+          "pressed": "server_removed",
+          "removed_at_ms": 1798355470000,
+          "rows": [
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-1",
+              "scope_label": "Cedar may use Map tool 1"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-2",
+              "scope_label": "Birch may use Map tool 2"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-3",
+              "scope_label": "Alder may use Map tool 3"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-4",
+              "scope_label": "Cedar may use Map tool 4"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-5",
+              "scope_label": "Birch may use Map tool 5"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-6",
+              "scope_label": "Alder may use Map tool 6"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-7",
+              "scope_label": "Cedar may use Map tool 7"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-8",
+              "scope_label": "Birch may use Map tool 8"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-9",
+              "scope_label": "Alder may use Map tool 9"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-10",
+              "scope_label": "Cedar may use Map tool 10"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-11",
+              "scope_label": "Birch may use Map tool 11"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-12",
+              "scope_label": "Alder may use Map tool 12"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-13",
+              "scope_label": "Cedar may use Map tool 13"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-14",
+              "scope_label": "Birch may use Map tool 14"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-15",
+              "scope_label": "Alder may use Map tool 15"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-16",
+              "scope_label": "Cedar may use Map tool 16"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-17",
+              "scope_label": "Birch may use Map tool 17"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-18",
+              "scope_label": "Alder may use Map tool 18"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-19",
+              "scope_label": "Cedar may use Map tool 19"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-20",
+              "scope_label": "Birch may use Map tool 20"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-21",
+              "scope_label": "Alder may use Map tool 21"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-22",
+              "scope_label": "Cedar may use Map tool 22"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-23",
+              "scope_label": "Birch may use Map tool 23"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-24",
+              "scope_label": "Alder may use Map tool 24"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-25",
+              "scope_label": "Cedar may use Map tool 25"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-26",
+              "scope_label": "Birch may use Map tool 26"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-27",
+              "scope_label": "Alder may use Map tool 27"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-28",
+              "scope_label": "Cedar may use Map tool 28"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-29",
+              "scope_label": "Birch may use Map tool 29"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-30",
+              "scope_label": "Alder may use Map tool 30"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-31",
+              "scope_label": "Cedar may use Map tool 31"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-32",
+              "scope_label": "Birch may use Map tool 32"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-33",
+              "scope_label": "Alder may use Map tool 33"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-34",
+              "scope_label": "Cedar may use Map tool 34"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-35",
+              "scope_label": "Birch may use Map tool 35"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-36",
+              "scope_label": "Alder may use Map tool 36"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-37",
+              "scope_label": "Cedar may use Map tool 37"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-38",
+              "scope_label": "Birch may use Map tool 38"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-39",
+              "scope_label": "Alder may use Map tool 39"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-40",
+              "scope_label": "Cedar may use Map tool 40"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-41",
+              "scope_label": "Birch may use Map tool 41"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-42",
+              "scope_label": "Alder may use Map tool 42"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-43",
+              "scope_label": "Cedar may use Map tool 43"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-44",
+              "scope_label": "Birch may use Map tool 44"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-45",
+              "scope_label": "Alder may use Map tool 45"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-46",
+              "scope_label": "Cedar may use Map tool 46"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-47",
+              "scope_label": "Birch may use Map tool 47"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-48",
+              "scope_label": "Alder may use Map tool 48"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-49",
+              "scope_label": "Cedar may use Map tool 49"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-50",
+              "scope_label": "Birch may use Map tool 50"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-51",
+              "scope_label": "Alder may use Map tool 51"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-52",
+              "scope_label": "Cedar may use Map tool 52"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-53",
+              "scope_label": "Birch may use Map tool 53"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-54",
+              "scope_label": "Alder may use Map tool 54"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-55",
+              "scope_label": "Cedar may use Map tool 55"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-56",
+              "scope_label": "Birch may use Map tool 56"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-57",
+              "scope_label": "Alder may use Map tool 57"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-58",
+              "scope_label": "Cedar may use Map tool 58"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-59",
+              "scope_label": "Birch may use Map tool 59"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-60",
+              "scope_label": "Alder may use Map tool 60"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-61",
+              "scope_label": "Cedar may use Map tool 61"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-birch",
+                "kind": "agent"
+              },
+              "id": "tool-62",
+              "scope_label": "Birch may use Map tool 62"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "tool-63",
+              "scope_label": "Alder may use Map tool 63"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "tool-64",
+              "scope_label": "Cedar may use Map tool 64"
+            }
+          ],
+          "scope": "all_computers"
+        }
+      },
+      "reply": {
+        "result": {
+          "recorded": true
+        }
+      }
+    }
+  ]
+}
