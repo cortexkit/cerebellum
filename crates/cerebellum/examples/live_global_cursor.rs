@@ -370,7 +370,11 @@ mod probe {
             {
                 Ok(child) => child,
                 Err(error) => {
-                    return Arm::unmeasurable(ONE, ONE_NAME, reason);
+                    return Arm::unmeasurable(
+                        ONE,
+                        ONE_NAME,
+                        format!("the poke didn't start: {error}"),
+                    );
                 }
             };
             {

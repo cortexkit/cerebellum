@@ -581,6 +581,7 @@ async fn whole_computer_permission_keeps_its_own_enforcement_without_seeding_tim
         },
         offered: vec![COMPUTER_30M],
         identity: None,
+        restored: false,
     };
     assert!(matches!(
         grants.apply_answer(

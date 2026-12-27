@@ -394,10 +394,9 @@ async fn flow_persistent_app_grant_reads_and_missing_grant_never_reads() {
             assert!(!journal.is_empty());
             assert!(!journal.contains(token));
             assert!(!journal.contains(label));
-            let audit = serde_json::to_value(audit_storage.load().unwrap()).unwrap();
             assert!(
-                audit["entries"].as_object().unwrap().is_empty(),
-                "a refused computer action must not create an action journal record"
+                !journal.contains("\"do\":\"begin\""),
+                "asking about a permission acts on nothing: {journal}"
             );
         }
         assert_no_card_raised(&planes);

@@ -875,7 +875,7 @@ mod desk {
             let shown_id = element(&json!({"tree":shown_line}),"")?;
             // The close button has no label of its own, so an empty one is
             // expected; it is printed as evidence, not checked.
-            let shown_label = tree_labels(shown_line)?.into_iter().next().unwrap_or_default();
+            let shown_label = shown_line.split('"').nth(1).unwrap_or_default();
             let ElementResolution::Live { handle: shown_handle, pid: shown_pid, .. } = p.planes.management.app_state_sessions().resolve(&p.conversation,&shown_id) else { return Err("shown Close id is not live".into()); };
             check(close_frame(grant.pid)? == bounds, "Close button frame changed while covered")?;
             let desktop = image.mapping.pixel_to_desktop(x as f64,y as f64);
