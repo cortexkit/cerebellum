@@ -89,7 +89,12 @@ async fn cold_open_tab_needs_the_approval_and_the_fields_that_navigate_needs() {
         let incomplete = browser_call(&planes, 3, arguments).await;
         assert_eq!(incomplete["detail"]["field"], "severity", "{incomplete}");
         assert_eq!(*launcher.launches.lock().unwrap(), 0, "{action}");
-        replies.push((unapproved["outcome"].clone(), incomplete));
+        let refused = [
+            &unapproved["outcome"],
+            &incomplete["outcome"],
+            &incomplete["detail"],
+        ];
+        replies.push(refused.map(Clone::clone));
     }
     assert_eq!(replies[0], replies[1]);
 }

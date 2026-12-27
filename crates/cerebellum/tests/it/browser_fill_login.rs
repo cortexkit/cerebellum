@@ -454,6 +454,12 @@ impl Page {
                 json!({"object": {"objectId": format!("node-{node}")}})
             }
             "Runtime.callFunctionOn" => {
+                // The look at whether a press reached its element.
+                match params["arguments"][0]["value"].as_str() {
+                    Some("arm") => return Ok(json!({"result":{"value":true}})),
+                    Some("read") => return Ok(json!({"result":{"value":"reached"}})),
+                    _ => {}
+                }
                 let node = Self::object_node(params).ok_or("Cannot find context")?;
                 let function = params["functionDeclaration"].as_str().unwrap_or_default();
                 if function == "function() { return this.ownerDocument; }" {

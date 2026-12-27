@@ -606,7 +606,7 @@ async fn late_results_declared_pull_renders_each_ending_without_changing_storage
     let sentences = [
         format!("Sign-in on {ORIGIN} was observed. Continue with snapshot."),
         format!("The sign-in window on {ORIGIN} expired before a login was seen. Call present again if still needed."),
-        format!("The sign-in handoff on {ORIGIN} was interrupted by a restart. Call present again."),
+        format!("The sign-in handoff on {ORIGIN} ended early: its window was closed, or Browser and Computer Use restarted. Navigate to the page to see whether the person is signed in. If not, call present again."),
         format!("Sign-in on {ORIGIN} was captured in the vault. Continue with the authenticated request."),
         format!("The captured sign-in on {ORIGIN} could not be verified. Call capture_login again."),
         format!("The sign-in window on {ORIGIN} expired before a login was seen. Call present again if still needed."),
