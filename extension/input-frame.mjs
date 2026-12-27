@@ -147,6 +147,24 @@ const WAIT_FOR_PAINT = `(${HAS_PAINT}) || new Promise(resolve => {
 
 const notReady = () => new Refusal("viewport_not_ready", "The tab has not drawn its page yet, so input would be lost. Take a snapshot, then act on it. If it happens again, ask the person to bring the tab to the front, or use present.");
 
+const ONE_PIXEL = { format: "jpeg", quality: 1, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } };
+
+// Chrome draws a page that loaded in a background tab only seconds after focus
+// emulation starts, and one that keeps changing not at all (measured with 156 and
+// 159). A picture makes it draw within a tenth of a second. It has to come before the
+// emulation: after it, the picture itself can take 15 seconds. Nobody reads this one.
+export async function drawBeforeFocus(chrome, tabId, target, frame, guard) {
+  try {
+    await requirePaintedFrame(chrome, target, frame, guard, false);
+    return;
+  } catch (error) {
+    if (!(error instanceof Refusal) || error.reason !== "viewport_not_ready") throw error;
+  }
+  await guard();
+  // Whether it worked shows when the emulation is on and the page has to be drawn.
+  await bounded(chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", ONE_PIXEL), "reply", 1000).catch(() => {});
+}
+
 export async function requirePaintedFrame(chrome, target, frame, guard, wait) {
   let live = true;
   const send = async (method, params) => {

@@ -533,6 +533,7 @@ test("focus-only preparation awaits a frame and does not claim input", async () 
   f.chrome.debugger.sendCommand = (target, method, params) => {
     if (method === "Page.createIsolatedWorld") return Promise.resolve({ executionContextId: 55 });
     if (method !== "Runtime.evaluate") return send(target, method, params);
+    if (!params.awaitPromise) return Promise.resolve({ result: { value: true } });
     wait.push(params);
     return frame.promise;
   };
@@ -549,6 +550,31 @@ test("focus-only preparation awaits a frame and does not claim input", async () 
     await pending;
   }
   assert.equal(input(f).length, 0);
+});
+
+test("a page not drawn yet gets a picture of one pixel before focus emulation, a drawn one none", async () => {
+  for (const drawn of [false, true]) {
+    for (const shot of [() => ({ data: "" }), () => { throw new Error("no picture"); }]) {
+      const f = await setup();
+      const epoch = (await f.fresh()).interaction_epoch;
+      const send = f.chrome.debugger.sendCommand;
+      const order = [];
+      f.chrome.debugger.sendCommand = async (target, method, params) => {
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 55 };
+        if (method === "Runtime.evaluate") return { result: { value: drawn || params.awaitPromise } };
+        if (method === "Page.captureScreenshot") {
+          assert.deepEqual(Object.keys(target), ["tabId"], "only a tab gives pictures, not a frame's session");
+          assert.deepEqual([params.clip.width, params.clip.height], [1, 1]);
+          order.push("picture");
+          return shot();
+        }
+        if (method === focus.method) order.push("focus");
+        return send(target, method, params);
+      };
+      await f.run({ ...f.cdp([focus]), interaction_epoch: epoch });
+      assert.deepEqual(order, drawn ? ["focus"] : ["picture", "focus"]);
+    }
+  }
 });
 
 test("frame preparation times out with a remedy and no dispatched pointer", { timeout: 3000 }, async () => {

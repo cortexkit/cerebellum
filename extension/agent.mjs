@@ -8,7 +8,7 @@ import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsKey, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, frameTypeClearState, frameWatchesKey, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
+import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsKey, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, frameTypeClearState, frameWatchesKey, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, drawBeforeFocus, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal, LEAVE_WITH_NAVIGATE } from "./attach-errors.mjs";
 import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
@@ -1368,6 +1368,8 @@ export class Agent {
     // A focus result can authorize later input, but taking the sample is not input.
     const needsInputBaseline = hasInput || state.plan.commands.some(command => [HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD].includes(command.method));
     const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
+    // The steps of one input follow each other at once: a page that isn't drawn by then refuses them.
+    const drawsFirst = !state.plan.commands.some(command => FRAME_INPUT_METHODS.has(command.method));
     const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
     const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect, state.revision45) === "read");
@@ -1669,6 +1671,7 @@ export class Agent {
             const params = stampedInput ? { ...command.params, timestamp: inputMark.timestamp }
               : state.revision45 && command.method === "DOM.enable" ? { ...command.params, includeWhitespace: "all" }
               : command.params;
+            if (drawsFirst && command.method === FOCUS_EMULATION) await drawBeforeFocus(this.chrome, state.tabId, target, scope?.frame, () => this.guard(state));
             result = await bounded(this.chrome.debugger.sendCommand(target, command.method, params), "reply");
           } finally {
             inputMark?.close();
