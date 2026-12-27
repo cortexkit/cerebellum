@@ -7,7 +7,6 @@ use cerebellum_computer::app_state::picture_text::{
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementHandle, ElementReadError, RawAppState, ReadBounds,
 };
-use cerebellum_computer::audit::ComputerAudit;
 use cerebellum_computer::capture::*;
 use cerebellum_computer::platform::PermissionLiveness;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -339,25 +338,15 @@ async fn windows_picture_restore_panic_completes_the_claimed_obligation() {
     assert!(matches!(result, Ok(Err(ImageUnavailable::RestoreFailed))));
 }
 
-async fn read<S: cerebellum_core::journal::JournalStorage + Send + 'static>(
-    reading: Reading,
-    argument: Option<bool>,
-    recording: bool,
-    bracket: bool,
-    audit: ComputerAudit<support::TestRedactor, ValidatedSeverityTaxonomy, S>,
-) -> Served {
-    read_with_backend::<S, true>(reading, argument, recording, bracket, audit).await
+async fn read(reading: Reading, argument: Option<bool>, recording: bool, bracket: bool) -> Served {
+    read_with_backend::<true>(reading, argument, recording, bracket).await
 }
 
-async fn read_with_backend<
-    S: cerebellum_core::journal::JournalStorage + Send + 'static,
-    const BACKGROUND: bool,
->(
+async fn read_with_backend<const BACKGROUND: bool>(
     reading: Reading,
     argument: Option<bool>,
     recording: bool,
     bracket: bool,
-    audit: ComputerAudit<support::TestRedactor, ValidatedSeverityTaxonomy, S>,
 ) -> Served {
     let desk = mail_desk();
     let screen = Screen::new(&desk);
@@ -388,7 +377,6 @@ async fn read_with_backend<
         desk.source()
     };
     let mut plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit,
         ResultSchemaEnforcement::Withhold,
         move || FakeDriver {
             screen: driver_screen.clone(),
@@ -577,7 +565,7 @@ async fn recognition_never_recaptures_or_uses_a_background_fallback() {
         (Reading::FallbackJpeg { scoped: true }, 1, 2, 0),
         (Reading::FallbackJpeg { scoped: false }, 0, 2, 0),
     ] {
-        let served = read(reading, Some(true), true, true, support::audit()).await;
+        let served = read(reading, Some(true), true, true).await;
         assert_eq!(
             (
                 served.constructions,
@@ -631,7 +619,7 @@ async fn recognition_never_recaptures_or_uses_a_background_fallback() {
 
 #[tokio::test]
 async fn a_withheld_background_picture_has_no_image_or_recognition_job() {
-    let served = read(Reading::Withheld, Some(true), true, true, support::audit()).await;
+    let served = read(Reading::Withheld, Some(true), true, true).await;
     assert_eq!(
         (
             served.constructions,
@@ -654,14 +642,7 @@ async fn a_withheld_background_picture_has_no_image_or_recognition_job() {
 
 #[tokio::test]
 async fn a_one_way_foreground_picture_needs_no_restore() {
-    let served = read(
-        Reading::OneWayJpeg,
-        Some(true),
-        true,
-        true,
-        support::audit(),
-    )
-    .await;
+    let served = read(Reading::OneWayJpeg, Some(true), true, true).await;
     assert_eq!(
         (served.observed_numbers, served.attempts, served.jobs),
         (1, 1, 1)
@@ -679,8 +660,7 @@ async fn a_one_way_foreground_picture_needs_no_restore() {
 async fn legacy_capture_keeps_a_restored_picture_and_withholds_a_failed_restore() {
     use cerebellum_computer::dispatch::RestoreStatus;
 
-    let read =
-        |reading| read_with_backend::<_, false>(reading, Some(true), true, true, support::audit());
+    let read = |reading| read_with_backend::<false>(reading, Some(true), true, true);
     let restored = read(Reading::TemporaryJpeg).await;
     assert_eq!(
         (restored.observed_numbers, restored.attempts, restored.jobs),
@@ -713,14 +693,7 @@ async fn legacy_capture_keeps_a_restored_picture_and_withholds_a_failed_restore(
 /// from a window another process owned gets no recognized text.
 #[tokio::test]
 async fn a_picture_whose_window_had_another_owner_at_capture_gets_no_text() {
-    let served = read_with_backend::<_, false>(
-        Reading::OtherOwnerJpeg,
-        Some(true),
-        true,
-        true,
-        support::audit(),
-    )
-    .await;
+    let served = read_with_backend::<false>(Reading::OtherOwnerJpeg, Some(true), true, true).await;
     assert_eq!(served.reply["outcome"], "completed", "{}", served.reply);
     assert_eq!((served.attempts, served.jobs), (1, 0));
     assert!(!served.supplemented);
@@ -732,14 +705,8 @@ async fn a_picture_whose_window_had_another_owner_at_capture_gets_no_text() {
 /// this also shows that the reason is optional there.
 #[tokio::test]
 async fn an_already_frontmost_picture_is_delivered_without_a_not_fronted_reason() {
-    let served = read_with_backend::<_, false>(
-        Reading::AlreadyFrontJpeg,
-        Some(true),
-        true,
-        true,
-        support::audit(),
-    )
-    .await;
+    let served =
+        read_with_backend::<false>(Reading::AlreadyFrontJpeg, Some(true), true, true).await;
     assert_eq!(served.reply["outcome"], "completed", "{}", served.reply);
     assert_eq!(
         served.reply["fronting"],
@@ -924,7 +891,7 @@ fn missing(served: &Served, reason: &str) {
 
 #[tokio::test]
 async fn unbound_recording_does_not_construct_the_picture_backend_or_attempt_fronting() {
-    let served = read(Reading::Picture, Some(true), false, true, support::audit()).await;
+    let served = read(Reading::Picture, Some(true), false, true).await;
     missing(&served, "screen_recording_not_live");
     assert_eq!((served.constructions, served.attempts), (0, 0));
     assert!(served.reply.get("fronting").is_none());
@@ -932,7 +899,7 @@ async fn unbound_recording_does_not_construct_the_picture_backend_or_attempt_fro
 
 #[tokio::test]
 async fn successful_picture_registers_the_exact_window_and_rounds_axes_independently() {
-    let served = read(Reading::Picture, Some(true), true, true, support::audit()).await;
+    let served = read(Reading::Picture, Some(true), true, true).await;
     assert_eq!(served.reply["outcome"], "completed", "{}", served.reply);
     assert!(served.reply.get("fronting").is_none());
     let image = &served.reply["image"];
@@ -954,14 +921,7 @@ async fn successful_picture_registers_the_exact_window_and_rounds_axes_independe
 }
 
 async fn terminal(reason: ImageUnavailable, wire_reason: &str) {
-    let served = read(
-        Reading::Missing(reason),
-        Some(true),
-        true,
-        true,
-        support::audit(),
-    )
-    .await;
+    let served = read(Reading::Missing(reason), Some(true), true, true).await;
     missing(&served, wire_reason);
     assert_eq!((served.constructions, served.attempts), (1, 1));
     assert!(served.reply.get("fronting").is_none());
@@ -990,7 +950,6 @@ async fn failed_background_picture_with_opt_out_or_no_opt_in_never_fronts() {
             argument,
             true,
             true,
-            support::audit(),
         )
         .await;
         missing(&served, "capture_failed");
@@ -1005,7 +964,6 @@ async fn failed_background_picture_returns_the_shared_admission_refusal() {
         Some(true),
         true,
         false,
-        support::audit(),
     )
     .await;
     missing(&served, "fronting_unavailable");
@@ -1017,7 +975,7 @@ async fn failed_background_picture_returns_the_shared_admission_refusal() {
 
 #[tokio::test]
 async fn a_picture_arriving_after_its_share_has_no_id_even_if_fronting_is_reviewed() {
-    let served = read(Reading::Late, Some(true), true, true, support::audit()).await;
+    let served = read(Reading::Late, Some(true), true, true).await;
     assert_eq!((served.constructions, served.attempts), (1, 1));
     assert_eq!(served.reply["outcome"], "completed", "{}", served.reply);
     // Timer overshoot may consume the handoff reserve. Either result must

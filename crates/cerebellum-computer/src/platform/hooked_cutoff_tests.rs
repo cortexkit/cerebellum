@@ -133,6 +133,16 @@ impl FrontingBracketHost for ShortcutHost {
     fn frontmost_pid(&mut self) -> Option<u32> {
         desk(&self.shared).frontmost
     }
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
     fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
         self.return_to_previous(pid)
     }
@@ -282,7 +292,7 @@ impl FrontedDispatchHooks for Hooks {
         crate::dispatch::may_act(
             &crate::dispatch::OpenGate,
             || true,
-            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+            &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
         )
         .ok()
     }
@@ -466,7 +476,7 @@ impl FrontedDispatchHooks for GoesOn {
         crate::dispatch::may_act(
             &crate::dispatch::OpenGate,
             || true,
-            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+            &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
         )
         .ok()
     }

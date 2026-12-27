@@ -533,11 +533,8 @@ impl BookedKeys {
 }
 
 #[cfg(windows)]
-impl<B, R, T, S, D> super::ComputerPlane<B, R, T, S, D>
+impl<B, D> super::ComputerPlane<B, D>
 where
-    R: super::Redactor,
-    T: super::SeverityTaxonomy,
-    S: super::JournalStorage,
     D: PlatformDriver + 'static,
 {
     /// This plane's bookings, for whoever releases them outside a call.

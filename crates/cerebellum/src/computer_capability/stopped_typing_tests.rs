@@ -68,10 +68,9 @@ async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
     let script = sequence.clone();
     let activity = cerebellum_core::activity::ActivityLog::in_memory();
     let plane = Arc::new(
-        ComputerPlane::with_synthetic_driver(
-            computer_audit(crate::JournalPersistence::Isolated).unwrap(),
-            move || turn_stop_driver::Driver::scripted(script.clone()),
-        )
+        ComputerPlane::with_synthetic_driver(move || {
+            turn_stop_driver::Driver::scripted(script.clone())
+        })
         .with_permission_liveness(live_for_test())
         .with_session_lock_for_test(Some(false))
         .with_app_state_source(Arc::new(NoFocusedField))

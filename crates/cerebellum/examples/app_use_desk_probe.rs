@@ -1326,13 +1326,13 @@ mod desk {
     use cerebellum::computer_capability::cursor::{pin_helper_for_probe, HelperExecutableGuard};
     use cerebellum::computer_capability::mac_driver::{mac_driver_factory, MacDriverReviews};
     use cerebellum::computer_capability::{
-        computer_audit, servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
+        servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
     use cerebellum::computer_grants::{
         AlwaysOpenRoute, ConsentContext, GrantCaller, QuestionCarrier,
     };
     use cerebellum::management::{ManagementPlane, PlatformResolver, TargetResolver};
-    use cerebellum::{HealthState, JournalPersistence};
+    use cerebellum::HealthState;
     use cerebellum_computer::platform::native::NativeCaptureBackend;
     use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
     use cerebellum_core::clock::SystemClock;
@@ -3192,13 +3192,6 @@ mod desk {
             }
         }
         let target_pid = scratch.pid();
-        let audit = match computer_audit(JournalPersistence::Isolated) {
-            Ok(audit) => audit,
-            Err(error) => {
-                eprintln!("UNMEASURABLE: no isolated journal: {error}");
-                return 2;
-            }
-        };
         // This scratch plane admits the fronting the needs-front chord uses
         // as an unreviewed desk build. A release build admits it only when
         // both the takeover-dispatch review and the app-use fronting review
@@ -3206,8 +3199,7 @@ mod desk {
         let review = Some("app-use-desk-probe-unreviewed".to_string());
         let pointer_arm = arm.is_some_and(DeskArm::uses_pointer);
         let pointer_review = if pointer_arm { review.clone() } else { None };
-        let plane = Arc::new(ComputerPlane::<NativeCaptureBackend, _, _, _, _>::with_synthetic_driver_and_result_schema_enforcement(
-            audit,
+        let plane = Arc::new(ComputerPlane::<NativeCaptureBackend, _>::with_synthetic_driver_and_result_schema_enforcement(
             ResultSchemaEnforcement::Withhold,
             mac_driver_factory(MacDriverReviews {
                 global_dispatch: pointer_review.clone(),

@@ -1,5 +1,5 @@
 use cerebellum_ability::Token;
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use serde_json::json;
 use subc_protocol::{
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},
@@ -186,11 +186,10 @@ async fn computer_refusal(facts: AcceptedBindFacts, signals: Arc<Signals>) -> Fr
         responsible_process: "fixture".into(),
         off_main: true,
     }]);
-    let audit = computer_capability::computer_audit(JournalPersistence::Isolated).unwrap();
     // The synthetic plane uses its supplied permission report; it has no
     // Linux desktop session and must refuse before constructing a driver.
     planes.computer = Ok(Arc::new(
-        computer_capability::ComputerPlane::with_synthetic_driver(audit, || {
+        computer_capability::ComputerPlane::with_synthetic_driver(|| {
             panic!("a permission refusal must not construct a platform driver")
         })
         .with_permission_liveness(report),

@@ -51,9 +51,6 @@ impl CaptureLeakageFlag {
     ];
 }
 
-/// Every field is public so a journal adapter can serialize the exact closed
-/// vocabulary without converting through an unbounded string-keyed map.
-///
 /// ONE OF THESE REACHES A CALLER, and the other four are recorded here with the
 /// reason they do not, so the next reader does not rediscover the question.
 /// The test each was measured against: does its value change what a caller
@@ -122,7 +119,7 @@ impl CaptureLeakageReport {
         self
     }
 
-    /// Return the flags as a closed, stable map for generic journal encoders.
+    /// Return the flags keyed by the closed capture vocabulary.
     pub fn as_map(&self) -> BTreeMap<CaptureLeakageFlag, LeakageValue> {
         CaptureLeakageFlag::ALL
             .into_iter()

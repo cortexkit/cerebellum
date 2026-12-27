@@ -117,6 +117,11 @@ floor "$home/cortexkit/cerebellum/browser/format-floor.json" 'dict(supported)'
 expect "floors equal to what the build reads pass" 0 "$home"
 
 new_data_home
+floor "$home/cortexkit/cerebellum/journal/format-floor.json" \
+  '{"browser-journal-entry": 9, "computer-journal-entry": 4}'
+expect "a floor left by browser and desktop action journals passes" 0 "$home"
+
+new_data_home
 floor "$home/cortexkit/cerebellum/journal/format-floor.json" 'dict(supported)'
 expect "one floor file present and the other missing passes" 0 "$home"
 

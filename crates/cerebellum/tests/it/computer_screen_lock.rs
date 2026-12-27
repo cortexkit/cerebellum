@@ -37,11 +37,10 @@ use cerebellum_computer::platform::{
     SyntheticAction, SyntheticDispatchRequest, TargetResolution,
 };
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, LifecycleState, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, caller, focused_text_desk, grant, identity, relayed, Desk, InjectedCode,
-    ScriptedCarrier, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    caller, focused_text_desk, grant, identity, relayed, Desk, InjectedCode, ScriptedCarrier,
+    GRANTEE, TARGET_BUNDLE_ID,
 };
 
 /// What the platform reports about the screen, shared by every driver the
@@ -259,13 +258,7 @@ impl TargetResolver for CountingResolver {
     }
 }
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    LockDriver,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend, LockDriver>;
 
 struct Rig {
     lock: LockState,
@@ -292,7 +285,6 @@ fn rig(lock: Option<bool>) -> Rig {
     };
     let activity = cerebellum_core::activity::ActivityLog::in_memory();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit(),
         ResultSchemaEnforcement::Withhold,
         move || driver.clone(),
     )
@@ -449,7 +441,7 @@ fn prepare_scroll_recipient(desk: &Desk) {
 
 /// A locked screen refuses every row by name, and the refusal comes first:
 /// no application is resolved, nobody is asked, no element is read, pressed,
-/// written or hit-tested, nothing is posted and nothing is journaled.
+/// written or hit-tested, nothing is posted, and each call logs only a refusal.
 ///
 /// The carrier would answer every question with an allow, so a call that did
 /// reach the consent step would be admitted and show up here as a question
@@ -459,8 +451,6 @@ async fn a_locked_screen_refuses_every_row_before_resolving_asking_or_posting() 
     let rig = rig(Some(true));
     prepare_scroll_recipient(&rig.desk);
     let carrier = ScriptedCarrier::answering(&["allow_30m"; 20]);
-    let journal_before = rig.plane.journal_entry_count().await;
-
     for (name, arguments) in every_row() {
         let reply = serve(&rig, name, &arguments, relayed(&carrier)).await;
         assert_screen_locked(name, &reply);
@@ -495,11 +485,13 @@ async fn a_locked_screen_refuses_every_row_before_resolving_asking_or_posting() 
             "a locked call prepared the recipient helper"
         );
     }
-    assert_eq!(
-        rig.plane.journal_entry_count().await,
-        journal_before,
-        "a locked call was journaled as an action"
-    );
+    let rows = super::support::computer::activity_rows(&rig.activity);
+    for (name, _) in every_row() {
+        let notes: Vec<_> = rows.iter().filter(|row| row["what"] == name).collect();
+        assert_eq!(notes.len(), 1, "{name}: {notes:?}");
+        assert_eq!(notes[0]["do"], "note");
+        assert_eq!(notes[0]["how"], "screen_locked");
+    }
 }
 
 /// The screen locks while the call waits for the person's answer: the answer
@@ -764,31 +756,27 @@ async fn an_unreadable_lock_state_proceeds_and_is_disclosed() {
 }
 
 /// Serve one call while the screen starts unlocked, and check that every
-/// journal row it opened was closed.
+/// effect it began has an end with the call's outcome.
 async fn serve_recorded(rig: &Rig, name: &str, arguments: &Value) -> Value {
-    let before = rig.plane.journal_entry_count().await;
+    let before = activity_for(rig, name).len();
     let carrier = ScriptedCarrier::answering(&["computer_30m"]);
     let reply = serve(rig, name, arguments, relayed(&carrier)).await;
-    for sequence in before..rig.plane.journal_entry_count().await {
-        assert!(
-            matches!(
-                rig.plane.obligation_lifecycle(sequence).await,
-                Some(LifecycleState::Finalized | LifecycleState::Rejected)
-            ),
-            "{name}: row {sequence} was left open"
-        );
+    let activity = activity_for(rig, name);
+    let rows = &activity[before..];
+    assert!(!rows.is_empty(), "{name} wrote no activity");
+    for begin in rows.iter().filter(|row| row["do"] == "begin") {
+        let ends: Vec<_> = rows
+            .iter()
+            .filter(|row| row["do"] == "end" && row["id"] == begin["id"])
+            .collect();
+        assert_eq!(ends.len(), 1, "{name}: unmatched effect: {rows:?}");
+        assert_eq!(ends[0]["how"], reply["outcome"], "{name}: {rows:?}");
     }
     reply
 }
 
 fn activity_for(rig: &Rig, capability: &str) -> Vec<Value> {
-    assert!(rig.activity.flush(std::time::Duration::from_secs(1)));
-    let rows: Vec<_> = rig
-        .activity
-        .lines()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect();
+    let rows = super::support::computer::activity_rows(&rig.activity);
     rows.iter()
         .filter(|line| {
             line["what"] == capability

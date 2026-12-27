@@ -28,11 +28,10 @@ use cerebellum_computer::platform::{
     ProcessGrant, TargetResolution, UnreadableReason, UnsupportedPlatformDriver,
 };
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, focused_text_desk, grant, identity, live_permissions, relayed, Desk, InjectedCode,
-    ScriptedCarrier, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    focused_text_desk, grant, identity, live_permissions, relayed, Desk, InjectedCode,
+    ScriptedCarrier, GRANTEE, TARGET_BUNDLE_ID,
 };
 
 /// The person's daily desktop app, whose bundle identity is always refused.
@@ -140,13 +139,7 @@ impl TargetResolver for Desktop {
     }
 }
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    UnsupportedPlatformDriver,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend, UnsupportedPlatformDriver>;
 
 struct Rig {
     desk: Desk,
@@ -190,13 +183,12 @@ fn fixture() -> Rig {
         ];
     }
     let executables = executables();
-    let plane =
-        ComputerPlane::with_result_schema_enforcement(audit(), ResultSchemaEnforcement::Withhold)
-            .with_permission_liveness(live_permissions())
-            .with_app_state_source(desk.source())
-            .with_process_executable_reader(move |process| {
-                executables.get(&process.pid).map(|name| name.to_string())
-            });
+    let plane = ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
+        .with_permission_liveness(live_permissions())
+        .with_app_state_source(desk.source())
+        .with_process_executable_reader(move |process| {
+            executables.get(&process.pid).map(|name| name.to_string())
+        });
     Rig {
         desk,
         plane,
@@ -647,31 +639,17 @@ async fn an_ordinary_app_still_reaches_its_grant_question() {
 }
 
 #[tokio::test]
-async fn each_refusal_is_recorded_in_the_refusal_ring() {
-    let rig = fixture();
+async fn each_operator_app_refusal_has_one_activity_note() {
+    let activity = cerebellum_core::activity::ActivityLog::in_memory();
+    let mut rig = fixture();
+    rig.plane = rig.plane.with_activity(activity.clone());
     assert_refused(&rig, "computer.read_state", json!({"target": ALFONSO})).await;
     assert_refused(&rig, "computer.read_state", json!({"target": "Helper"})).await;
-    let history = rig
-        .plane
-        .refusal_history_for_test(GRANTEE)
-        .await
-        .expect("the refusals were recorded");
-    assert_eq!(history.total_count, 2);
-    let records: Vec<_> = history
-        .records
-        .iter()
-        .map(|record| {
-            (
-                record.claimed_addressing.as_str(),
-                record.reason.reason.as_str(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        records,
-        [
-            (ALFONSO, "operator_app_blocked"),
-            ("Helper", "operator_app_blocked")
-        ]
-    );
+    let rows = support::computer::activity_rows(&activity);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in rows {
+        assert_eq!(row["what"], "computer.read_state");
+        assert_eq!(row["do"], "note");
+        assert_eq!(row["how"], "authorization_denied");
+    }
 }

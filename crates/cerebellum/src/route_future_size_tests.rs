@@ -196,7 +196,6 @@ async fn linux_serve_and_dispatch_future_sizes() {
     let computer = computer_capability::linux::plane(
         &inputs,
         Arc::default(),
-        JournalPersistence::Isolated,
         cerebellum_core::activity::ActivityLog::off(),
     )
     .unwrap();

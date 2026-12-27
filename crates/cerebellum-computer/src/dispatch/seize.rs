@@ -167,9 +167,7 @@ impl SeizeWatcher {
     /// pid and never from pid 0 -- the driver intercepts the wheel and
     /// re-posts it as synthetic. A rule that aborted only on pid 0 was blind
     /// to the user scrolling while we drove the cursor. So the only input
-    /// that does not abort is our own; the classification is returned so the
-    /// journal can say WHICH pid seized, and an operator can tell a driver
-    /// utility from another agent after the fact.
+    /// that does not abort is our own.
     ///
     /// The cost is stated rather than hidden: another agent posting global
     /// synthetic input on the same desk aborts us. Two global drivers on one
@@ -198,8 +196,7 @@ impl SeizeWatcher {
     }
 }
 
-/// How soon the person's own input must stop an action, in milliseconds. Every
-/// action records it in the journal as its longest detection latency.
+/// How soon the person's own input must stop an action, in milliseconds.
 pub const FRONT_SEIZE_LATENCY_MS: u32 = 50;
 
 /// Bound within which a posted heartbeat marker must reappear in the observed
@@ -337,11 +334,6 @@ pub enum SourcedInputKind {
 }
 
 /// Classify a source pid against ours.
-///
-/// The three kinds are kept distinct for the journal even though two of them
-/// abort: which pid seized is the difference between "the user scrolled
-/// through a driver utility" and "another agent is driving this desk", and
-/// only the record can tell an operator which.
 pub fn classify_sourced_input(source_unix_process_id: i64, our_pid: i64) -> SourcedInputKind {
     if source_unix_process_id == HARDWARE_INPUT_SOURCE_PID {
         SourcedInputKind::Hardware
@@ -848,8 +840,7 @@ mod tests {
         assert_eq!(posts.get(), 1);
     }
 
-    /// Another process's synthetic input aborts, and the journal still learns
-    /// which process.
+    /// Another process's synthetic input aborts and identifies the source.
     ///
     /// Measured on the desk: the user's scroll wheel arrives from the Logi
     /// Options+ agent's pid, never from pid 0. The first version of this rule

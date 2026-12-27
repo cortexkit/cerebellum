@@ -1402,6 +1402,10 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
         self.probe_timing.frontmost_observed(frontmost);
         frontmost
     }
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // This host only restores the previous application.
+        false
+    }
     fn request_front(&mut self, _pid: u32, _leave: crate::computer::dispatch::MayAct) -> bool {
         false
     }
@@ -1582,7 +1586,7 @@ mod ability_blocks;
 mod consent_execution;
 mod late_fronting;
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use late_fronting::x11_watch_stop_for_test;
+pub(crate) use late_fronting::{x11_watch_stop_for_test, X11WatchObserver};
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
 mod restore_claim;
@@ -2310,7 +2314,7 @@ impl TerminalArbiter {
                 .ok()
                 .and_then(|request| computer_stop_capability(&request))
                 .is_some_and(|row| {
-                    row.capability() == crate::computer::audit::ComputerCapability::ListApps
+                    row.capability() == crate::computer::capability::ComputerCapability::ListApps
                 })
         {
             return;

@@ -12,6 +12,11 @@ const COMPUTER: &str = "computer.json";
 pub(crate) const BROWSER_ENTRY_READ_FORMAT: cerebellum_core::format_floor::DurableFormat =
     cerebellum_core::format_floor::DurableFormat::new("browser-journal-entry", 9);
 
+/// Accept the desktop entry floor left by an earlier release. Staging checks
+/// that floor even when this version removes the data file.
+pub(crate) const COMPUTER_ENTRY_READ_FORMAT: cerebellum_core::format_floor::DurableFormat =
+    cerebellum_core::format_floor::DurableFormat::new("computer-journal-entry", 4);
+
 /// Called only at the production entry point with the module lock held. A
 /// failed write or unlink leaves its file available to try again next start.
 pub(crate) fn retire(data_home: &Path) {

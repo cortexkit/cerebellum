@@ -18,12 +18,9 @@ pub(super) struct ParsedWait {
 /// Every field `computer.wait` accepts. All three are required.
 pub(super) const WAIT_REQUEST_FIELDS: [&str; 3] = ["app", "predicate", "timeout_ms"];
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     /// Poll one accessibility predicate until it settles, expires, or is cancelled.

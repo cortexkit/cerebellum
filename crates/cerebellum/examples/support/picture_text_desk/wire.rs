@@ -33,23 +33,19 @@ const EPOCH: u32 = 1;
 const REPLY_WAIT: Duration = Duration::from_secs(60);
 
 #[cfg(target_os = "macos")]
-fn mac_picture_plane() -> Result<cerebellum::computer_capability::RunningComputerPlane, String> {
+fn mac_picture_plane() -> cerebellum::computer_capability::RunningComputerPlane {
     use cerebellum::computer_capability::mac_driver::{mac_driver_factory, MacDriverReviews};
-    use cerebellum::computer_capability::{computer_audit, ComputerPlane};
+    use cerebellum::computer_capability::ComputerPlane;
 
-    let audit = computer_audit(JournalPersistence::Isolated).map_err(|error| error.to_string())?;
     // The native picture bracket checks the driver's takeover review as well
     // as the plane's admission. Give only this isolated driver a desk binding;
     // the route below admits read_state, not any input capability.
-    Ok(ComputerPlane::with_synthetic_driver(
-        audit,
-        mac_driver_factory(MacDriverReviews {
-            takeover_dispatch: Some("picture-text-desk-unreviewed".into()),
-            ..MacDriverReviews::default()
-        }),
-    )
+    ComputerPlane::with_synthetic_driver(mac_driver_factory(MacDriverReviews {
+        takeover_dispatch: Some("picture-text-desk-unreviewed".into()),
+        ..MacDriverReviews::default()
+    }))
     .with_fronting_bracket_admitted(true)
-    .with_app_use_fronting_admitted(true))
+    .with_app_use_fronting_admitted(true)
 }
 
 #[cfg(windows)]
@@ -107,7 +103,7 @@ impl Wire {
         );
         #[cfg(target_os = "macos")]
         {
-            planes.computer = Ok(Arc::new(mac_picture_plane()?));
+            planes.computer = Ok(Arc::new(mac_picture_plane()));
         }
         #[cfg(windows)]
         if !planes.computer_admitted.contains("computer.read_state") {

@@ -16,7 +16,6 @@ pub mod input_route;
 pub mod key_layout;
 pub mod open_menu;
 pub mod process_event;
-pub mod severity;
 pub mod synthetic;
 #[path = "windows/identity/principal.rs"]
 pub mod windows_principal;
@@ -348,11 +347,11 @@ impl LinuxReleaseInputs {
     }
 
     pub fn row_reviewed(
-        capability: crate::audit::ComputerCapability,
+        capability: crate::capability::ComputerCapability,
         bound: impl Fn(&str) -> bool,
         down_gesture_measured: bool,
     ) -> bool {
-        use crate::audit::ComputerCapability::*;
+        use crate::capability::ComputerCapability::*;
         bound(Self::IDENTITY)
             && match capability {
                 ListApps | Wait | ReadState | PressElement | WriteText => bound(Self::SEMANTIC),
@@ -366,7 +365,7 @@ impl LinuxReleaseInputs {
                             || down_gesture_measured)
                         && (capability != TakeoverClick || bound(Self::FRONTING))
                 }
-                PressPoint | Click | Scroll | Move | Drag | Screenshot => false,
+                PressPoint => false,
             }
     }
 }
@@ -442,7 +441,7 @@ pub fn capability_declarations(
     context: &CapabilityAdvertisementContext,
     platform_available: bool,
 ) -> Vec<CapabilityDeclaration> {
-    crate::audit::ComputerCapability::ALL
+    crate::capability::ComputerCapability::ALL
         .into_iter()
         .map(|capability| capability_declaration(capability, context, platform_available))
         .collect()
@@ -456,12 +455,26 @@ pub fn capability_declarations(
 /// reported fact; it decides nothing.
 #[cfg(not(target_os = "linux"))]
 fn capability_declaration(
-    capability: crate::audit::ComputerCapability,
+    capability: crate::capability::ComputerCapability,
     context: &CapabilityAdvertisementContext,
     platform_available: bool,
 ) -> CapabilityDeclaration {
-    use crate::audit::ComputerCapability;
-    let id = capability.capability_id();
+    declare_capability(
+        capability,
+        capability.capability_id(),
+        context,
+        platform_available,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn declare_capability(
+    capability: crate::capability::ComputerCapability,
+    id: &str,
+    context: &CapabilityAdvertisementContext,
+    platform_available: bool,
+) -> CapabilityDeclaration {
+    use crate::capability::ComputerCapability;
     let action_kind = capability.action_kind();
     let retry_class = match capability {
         ComputerCapability::ReadState | ComputerCapability::Wait | ComputerCapability::ListApps => {
@@ -757,11 +770,11 @@ fn capability_declaration(
 
 #[cfg(target_os = "linux")]
 fn capability_declaration(
-    capability: crate::audit::ComputerCapability,
+    capability: crate::capability::ComputerCapability,
     context: &CapabilityAdvertisementContext,
     _platform_available: bool,
 ) -> CapabilityDeclaration {
-    use crate::audit::ComputerCapability::*;
+    use crate::capability::ComputerCapability::*;
     let id = capability.capability_id();
     let inputs = &context.inputs;
     let permissions = vocabulary::required_permission_services(id);
@@ -1487,10 +1500,8 @@ pub struct InputObservationResult {
 
 /// Milliseconds since last input, or a reason the idle table could not be read.
 ///
-/// Integer milliseconds rather than the float CoreGraphics reports, so the
-/// reading and every refusal built from it stay `Eq` and can sit inside audit
-/// records that are compared whole. Sub-millisecond idleness is not a
-/// distinction this gate makes.
+/// This gate uses whole milliseconds. That also keeps the reading and the
+/// refusals built from it comparable with `Eq`.
 ///
 /// Unreadable is a first-class state: collapsing it to zero would look like
 /// "just now" and collapsing it to infinity would look like "idle forever".
@@ -1680,7 +1691,7 @@ pub enum DriverError {
     /// Observed dispatch stopped before all of its events could be posted.
     ObservedDispatchAborted(crate::dispatch::AbortDecision),
     /// An observed stop whose paired release could not be confirmed. Keep
-    /// both the stop evidence and held-state disposition for audit and cleanup.
+    /// both the stop evidence and held-state disposition for the reply and cleanup.
     ObservedSequenceFailed {
         abort: crate::dispatch::AbortDecision,
         failure: Box<SequencePostFailure>,
@@ -2198,6 +2209,10 @@ impl crate::dispatch::FrontingBracketHost for Box<dyn FrontingSession> {
     }
     fn frontmost_pid(&mut self) -> Option<u32> {
         (**self).frontmost_pid()
+    }
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // HookedHost authorizes fronting before calling request_front.
+        false
     }
     fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
         (**self).request_front(pid, leave)
@@ -3446,6 +3461,16 @@ mod hooked_fronted_tests {
         fn frontmost_pid(&mut self) -> Option<u32> {
             self.0.lock().unwrap().frontmost
         }
+        fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+            self.request_front_while(pid, &mut || {
+                crate::dispatch::may_act(
+                    &crate::dispatch::OpenGate,
+                    || !stopped(),
+                    &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+                )
+                .ok()
+            })
+        }
         fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
             self.return_to_previous(pid)
         }
@@ -3529,7 +3554,7 @@ mod hooked_fronted_tests {
             crate::dispatch::may_act(
                 &crate::dispatch::OpenGate,
                 || true,
-                &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
             )
             .ok()
         }

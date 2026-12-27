@@ -1154,7 +1154,7 @@ mod tests {
     /// Every capability this module serves, which is every one production
     /// could admit into the flat tool.
     fn computer_names() -> Vec<String> {
-        cerebellum_computer::audit::ComputerCapability::ALL
+        cerebellum_computer::capability::ComputerCapability::ALL
             .into_iter()
             .map(|capability| capability.capability_id().to_string())
             .filter(|name| crate::computer_capability::servable(name).is_some())
@@ -1414,7 +1414,7 @@ mod tests {
 
         let mut advertised_union: BTreeSet<String> = BTreeSet::from(["action".to_string()]);
         for (action, properties, required) in &fields {
-            let capability = cerebellum_computer::audit::ComputerCapability::parse(&format!(
+            let capability = cerebellum_computer::capability::ComputerCapability::parse(&format!(
                 "computer.{action}"
             ))
             .expect("a served action names a current capability");
@@ -2517,20 +2517,15 @@ mod tests {
         planes.management = std::sync::Arc::new(crate::management::ManagementPlane::new(
             std::sync::Arc::new(NothingRuns),
         ));
-        planes.computer = crate::computer_capability::computer_audit(
-            crate::JournalPersistence::Isolated,
-        )
-        .map(|audit| {
-            std::sync::Arc::new(
-                ComputerPlane::with_synthetic_driver(audit, || {
-                    NativeComputerPlatformDriver::default().without_expected_post_condition()
-                })
-                .with_permission_liveness(crate::computer_capability::live_for_test())
-                .with_takeover_pointer_fronting_admitted(true)
-                .with_measured_pointer_recovery_for_test()
-                .with_session_lock_for_test(Some(false)),
-            )
-        });
+        planes.computer = Ok(std::sync::Arc::new(
+            ComputerPlane::with_synthetic_driver(|| {
+                NativeComputerPlatformDriver::default().without_expected_post_condition()
+            })
+            .with_permission_liveness(crate::computer_capability::live_for_test())
+            .with_takeover_pointer_fronting_admitted(true)
+            .with_measured_pointer_recovery_for_test()
+            .with_session_lock_for_test(Some(false)),
+        ));
         planes.computer_admitted = std::sync::Arc::new(computer_names().into_iter().collect());
 
         let app = "com.example.FlatToolProbeNotInstalled";

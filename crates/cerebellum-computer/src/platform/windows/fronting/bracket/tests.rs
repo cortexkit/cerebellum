@@ -171,7 +171,7 @@ impl FrontedDispatchHooks for Hooks {
         crate::dispatch::may_act(
             &crate::dispatch::OpenGate,
             || true,
-            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+            &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
         )
         .ok()
     }

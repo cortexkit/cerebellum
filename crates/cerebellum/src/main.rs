@@ -163,10 +163,6 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         .build()
         .expect("the module runtime can be constructed");
     let result = runtime.block_on(cerebellum::run_entry());
-    let audit = cerebellum_computer::audit::process_audit_shutdown();
-    audit.stop_waiting();
-    drop(runtime);
-    audit.drain(std::time::Duration::from_millis(250));
     result.map(|()| std::process::ExitCode::SUCCESS)
 }
 

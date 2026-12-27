@@ -25,11 +25,10 @@ use cerebellum_computer::platform::{
     PlatformDriver, ProcessGrant, SemanticDispatchRequest, SyntheticDispatchRequest,
 };
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, facts, grant, granted_management, identity, no_relay, Desk, DeskElement, DeskFocus,
-    DeskHook, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    facts, grant, granted_management, identity, no_relay, Desk, DeskElement, DeskFocus, DeskHook,
+    GRANTEE, TARGET_BUNDLE_ID,
 };
 
 /// The pid the desk's input count gives this module's own posts.
@@ -183,13 +182,7 @@ impl PlatformDriver for PostingDriver {
     }
 }
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    PostingDriver,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend, PostingDriver>;
 
 /// The Send button's token, and the composer's.
 const SEND: u64 = 10;
@@ -247,7 +240,6 @@ async fn rig() -> Rig {
         }
     };
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit(),
         ResultSchemaEnforcement::Withhold,
         factory,
     )

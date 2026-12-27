@@ -33,11 +33,10 @@ use cerebellum_computer::platform::{
     TargetResolution,
 };
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, grant, identity, team_identity, Fixed, FixedWithCode, InjectedCode, ScriptedCarrier,
-    TestRedactor, FIXTURE_TEAM, GRANTEE,
+    grant, identity, team_identity, Fixed, FixedWithCode, InjectedCode, ScriptedCarrier,
+    FIXTURE_TEAM, GRANTEE,
 };
 
 const APP: &str = "com.apple.Safari";
@@ -151,19 +150,13 @@ impl PlatformDriver for CountingDriver {
     }
 }
 
-type TestPlane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    CountingDriver,
->;
+type TestPlane = ComputerPlane<InMemoryCaptureBackend, CountingDriver>;
 
 /// A plane whose target is frontmost with a plain text field focused, so a
 /// keystroke call that is admitted reaches the driver.
 fn plane(driver: &CountingDriver) -> TestPlane {
     let driver = driver.clone();
-    ComputerPlane::with_synthetic_driver(audit(), move || driver.clone())
+    ComputerPlane::with_synthetic_driver(move || driver.clone())
         .with_permission_liveness(super::support::computer::live_permissions())
         .with_app_state_source(support::computer::focused_text_desk().source())
 }

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use cerebellum_computer::app_state::person::{ActsOn, SeenMarks};
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::app_state::source::AppStateSource;
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::dispatch::{
     begin_marker_sequence, finish_marker_sequence, heartbeat_liveness, not_fronted_reason,
     AbortReason, BracketOutcome, BracketReport, DeferredRestore, DispatchError,
@@ -1526,22 +1526,19 @@ impl ForegroundFront {
     }
 }
 
-impl<B, R, T, S, D> super::ComputerPlane<B, R, T, S, D>
+impl<B, D> super::ComputerPlane<B, D>
 where
     B: super::CaptureBackend + Send + 'static,
-    R: super::Redactor + Send + 'static,
-    T: super::SeverityTaxonomy + Send + 'static,
-    S: super::JournalStorage + Send + 'static,
     D: super::PlatformDriver + 'static,
 {
     pub(super) fn parse_keyboard_request(
         &self,
-        capability: cerebellum_computer::audit::ComputerCapability,
+        capability: cerebellum_computer::capability::ComputerCapability,
         arguments: &Value,
     ) -> Result<super::ParsedSynthetic, Value> {
         #[cfg(target_os = "linux")]
         if self.linux_session.is_some()
-            && capability == cerebellum_computer::audit::ComputerCapability::Keys
+            && capability == cerebellum_computer::capability::ComputerCapability::Keys
             && arguments
                 .get("keys")
                 .is_some_and(|keys| keys == &json!(["command"]))
@@ -1869,12 +1866,9 @@ pub(crate) fn target_unchanged_since_seen(
     }
 }
 
-impl<B, R, T, S, D> super::ComputerPlane<B, R, T, S, D>
+impl<B, D> super::ComputerPlane<B, D>
 where
     B: super::CaptureBackend + Send + 'static,
-    R: super::Redactor + Send + 'static,
-    T: super::SeverityTaxonomy + Send + 'static,
-    S: super::JournalStorage + Send + 'static,
     D: super::PlatformDriver + 'static,
 {
     /// Everything a temporary front needs before the blocking work that
@@ -2074,7 +2068,6 @@ where
         let conversation_key = call.conversation_key.to_owned();
         let grant = call.grant.clone();
         tokio::task::spawn_blocking(move || {
-            let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
             target_unchanged_since_seen(
                 source.as_ref(),
                 &sessions,

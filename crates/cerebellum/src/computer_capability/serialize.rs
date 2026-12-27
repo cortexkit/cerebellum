@@ -24,7 +24,6 @@ use cerebellum_computer::platform::{PlatformDriver, SyntheticPoint};
 use cerebellum_core::clock::MonotonicClock;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use cerebellum_core::journal::message_position_from_request_member;
-use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
 use serde_json::Value;
 
 use super::{ComputerPlane, Servable, ServeContext, Served};
@@ -256,19 +255,16 @@ pub(crate) fn arrive(
     Some(serializer.arrive(conversation, position))
 }
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     pub(super) async fn serialize<C: MonotonicClock>(
         &self,
         capability: Servable,
         arguments: &Value,
-        context: &mut ServeContext<'_, C>,
+        context: &ServeContext<'_, C>,
     ) -> Result<Admitted, QueueRefusal> {
         if valid_request(capability, arguments).is_err() {
             return Ok(Admitted::unserialized());
@@ -290,10 +286,9 @@ where
         });
         let deadline = ticket.wait_deadline(QUEUE_WAIT_LIMIT);
         let enter = async {
-            let (conversation, order) = ticket.acquire().await;
-            context.identity.computer_order = order.positioned();
+            let (conversation, _order) = ticket.acquire().await;
             #[cfg(test)]
-            self.serializer.entered.lock().unwrap().push(order);
+            self.serializer.entered.lock().unwrap().push(_order);
             // A Linux endpoint can need its proof again even if it was ready
             // at this call's first check. Resolve the session in the same order
             // as target resolution, and before either target queries or consent.
@@ -1078,13 +1073,10 @@ mod tests {
             desk: desk.clone(),
         })));
         planes.computer = Ok(Arc::new(
-            ComputerPlane::with_synthetic_driver(
-                super::super::computer_audit(JournalPersistence::Isolated).unwrap(),
-                || {
-                    super::super::NativeComputerPlatformDriver::default()
-                        .without_expected_post_condition()
-                },
-            )
+            ComputerPlane::with_synthetic_driver(|| {
+                super::super::NativeComputerPlatformDriver::default()
+                    .without_expected_post_condition()
+            })
             .with_permission_liveness(super::super::live_for_test())
             .with_session_lock_for_test(Some(false))
             .with_app_state_source(desk.clone()),

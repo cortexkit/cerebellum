@@ -4,7 +4,6 @@ use super::{operator_apps, windows_identity, ComputerPlane};
 use cerebellum_computer::app_state::source::{AppStateReadError, InstalledApps, RunningApps};
 use cerebellum_computer::platform::windows::app_state::WindowsAppStateSource;
 use cerebellum_computer::platform::PlatformDriver;
-use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
 use cerebellum_windows::{desk_note, desk_step};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,11 +54,8 @@ pub(super) async fn read_installed(
     .unwrap_or_default()
 }
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
     D: PlatformDriver + 'static,
 {
     pub(crate) fn configure_windows_desktop(

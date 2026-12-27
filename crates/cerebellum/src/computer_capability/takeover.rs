@@ -36,7 +36,7 @@ use cerebellum_computer::app_state::pointer_sensitivity::{
 };
 use cerebellum_computer::app_state::session::RegisteredImage;
 use cerebellum_computer::app_state::source::{AppStateSource, HitScope};
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::dispatch::post_condition::PostCondition;
 use cerebellum_computer::dispatch::{
     AttendanceContext, DispatchError, DispatchRequest, Dispatcher, ExpectedPostCondition,
@@ -47,7 +47,7 @@ use cerebellum_computer::platform::{
     SyntheticAction, SyntheticPoint, SyntheticScrollAxis, SyntheticScrollUnit,
 };
 use cerebellum_core::clock::MonotonicClock;
-use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
+use cerebellum_core::journal::JournalIdentity;
 use serde_json::{json, Value};
 
 #[cfg(target_os = "linux")]
@@ -613,12 +613,9 @@ fn windows_pointer_refusal(refusal: &DispatchError) -> Value {
     })
 }
 
-impl<B, R, T, S, D> super::ComputerPlane<B, R, T, S, D>
+impl<B, D> super::ComputerPlane<B, D>
 where
     B: cerebellum_computer::capture::CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     fn windows_pointer_for_takeover() -> bool {
@@ -741,7 +738,7 @@ where
             .await
         {
             Ok(placed) => placed,
-            Err(refusal) => return self.placement_refused(grantee, &request, refusal).await,
+            Err(refusal) => return refusal,
         };
         #[cfg(not(takeover_timed_approval_reviewed))]
         let admission = management
@@ -801,7 +798,7 @@ where
                     action = placed_action;
                     scroll_window = placed_window;
                 }
-                Err(refusal) => return self.placement_refused(grantee, &request, refusal).await,
+                Err(refusal) => return refusal,
             }
         }
         let admission = takeover.admission().clone();
@@ -836,27 +833,6 @@ where
             .await;
         admission.decorate(&mut reply);
         reply
-    }
-
-    /// A placement's refusal, recorded in the refusal ring when it refused
-    /// an application no agent may use, addressed as the request named it.
-    async fn placement_refused(
-        &self,
-        grantee: &str,
-        request: &TakeoverRequest,
-        refusal: Value,
-    ) -> Value {
-        if !super::operator_apps::is_refusal(&refusal) {
-            return refusal;
-        }
-        let claimed = match request {
-            TakeoverRequest::Move { image_id, .. }
-            | TakeoverRequest::Click { image_id, .. }
-            | TakeoverRequest::Drag { image_id, .. } => image_id,
-            TakeoverRequest::Scroll { target, .. } => target,
-        };
-        self.operator_app_refused(grantee, claimed).await;
-        refusal
     }
 
     #[cfg(takeover_timed_approval_reviewed)]

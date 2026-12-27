@@ -391,7 +391,6 @@ async fn a_served_read_says_in_its_text_to_close_the_notifications() {
     let screen = Screen::new(&mail_desk());
     let driver_screen = screen.clone();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        support::audit(),
         ResultSchemaEnforcement::Withhold,
         move || FakeDriver {
             screen: driver_screen.clone(),

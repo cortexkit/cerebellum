@@ -1,18 +1,13 @@
 //! Exercise reply builders through the same withholding boundary used by serving.
 
 use super::*;
-use cerebellum_computer::audit::redaction::ExcludeApplicationText;
 use cerebellum_computer::capture::InMemoryCaptureBackend;
-use cerebellum_computer::capture_custody::{
-    CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-};
 use cerebellum_computer::dispatch::IdleGateRefusal;
 use cerebellum_computer::platform::{
     AccessibilityKeyForm, IdleUnreadable, ProcessEventRefusal, SemanticActionIntent,
     SemanticActionPlatform, SessionProvenanceRefusal, TargetDisposition, TargetResolution,
     UnreadableReason,
 };
-use cerebellum_core::journal::{InMemoryJournalStorage, JournalConfig};
 use std::collections::BTreeSet;
 
 // These literals are independent of both the artifact and the reply builders.
@@ -53,7 +48,6 @@ const COMMON_OUTCOMES: &[&str] = &[
     "observation_primitive_unavailable",
     "background_unsupported_target",
     "platform_error",
-    "audit_unavailable",
     "consent_pending",
     "consent_denied",
     "consent_granted_not_executed",
@@ -325,7 +319,6 @@ fn dispatch_refusals() -> Vec<DispatchError> {
         EffectObservationUnavailable,
         BackgroundUnsupportedTarget,
         Platform,
-        DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
     ]
 }
 
@@ -465,31 +458,8 @@ fn replies(capability: ComputerCapability) -> Vec<Value> {
 }
 
 fn check_outcomes(capability: ComputerCapability, additional: &[&str]) {
-    let custody = CaptureCustody::new(
-        CustodyBounds {
-            maximum_verification_duration_ms: 100,
-            maximum_pin_lifetime_ms: 100,
-            maximum_concurrently_pinned_artifacts: 2,
-            maximum_total_pinned_artifact_bytes: 1000,
-            maximum_custody_attachment_bytes: 1000,
-        },
-        InMemoryGrantAuthority::default(),
-        InMemoryCustodyStorage::new(),
-    )
-    .unwrap();
-    let audit = ComputerAudit::new(
-        ExcludeApplicationText,
-        cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-        JournalConfig {
-            journal_retention_bytes: 20000,
-            journal_max_entry_bytes: 4000,
-        },
-        InMemoryJournalStorage::default(),
-        custody,
-    )
-    .unwrap();
-    let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
-        ComputerPlane::with_result_schema_enforcement(audit, ResultSchemaEnforcement::Withhold);
+    let plane: ComputerPlane<InMemoryCaptureBackend> =
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
     let synthetic = matches!(
         capability,
         ComputerCapability::Type | ComputerCapability::Keys
@@ -585,7 +555,10 @@ fn check_outcomes(capability: ComputerCapability, additional: &[&str]) {
         .map(|word| word.as_str().unwrap())
         .collect();
     if synthetic {
-        assert_eq!(declared, expected);
+        // The published schema still accepts this refusal, but dispatch no
+        // longer produces it. Keep every other outcome checked in both directions.
+        let declared_outcomes = expected.into_iter().chain(["audit_unavailable"]).collect();
+        assert_eq!(declared, declared_outcomes);
     } else {
         assert!(
             expected.is_subset(&declared),

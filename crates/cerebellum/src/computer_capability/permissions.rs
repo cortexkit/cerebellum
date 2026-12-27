@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::platform::{
     vocabulary::required_permission_services, PermissionLiveness, PermissionLivenessReport,
     PermissionService,

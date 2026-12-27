@@ -1,4 +1,4 @@
-//! Identify a stale-cover refusal without changing the image decision or audit row.
+//! Identify a stale-cover refusal without changing the image decision.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;

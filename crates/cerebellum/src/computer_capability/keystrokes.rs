@@ -803,7 +803,7 @@ pub(crate) enum FocusRefusal {
 }
 
 impl FocusRefusal {
-    /// The reason, as the reply and the action's journal row name it.
+    /// The reason code used in the reply.
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Secure => "secure_field_focused",

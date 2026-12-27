@@ -311,6 +311,16 @@ impl FrontingBracketHost for Desk {
     fn frontmost_pid(&mut self) -> Option<u32> {
         Some(self.front())
     }
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
     fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
         self.return_to_previous(pid)
     }
@@ -455,8 +465,8 @@ impl FrontingPressHost for Desk {
     ) -> Result<(), FrontingStop> {
         Ok(())
     }
-    fn begin_front_attempt(&mut self, _front_instant_ms: u64) -> bool {
-        true
+    fn front_press_target(&mut self, pid: u32, _at: u64) -> Result<bool, FrontingStop> {
+        Ok(self.front_target(pid, &|| false))
     }
     fn front_attempt_returned(&mut self) {}
     fn admit_fronted_step(&mut self, _step: usize) -> bool {
@@ -977,7 +987,7 @@ impl FrontedDispatchHooks for Hooks {
         crate::dispatch::may_act(
             &crate::dispatch::OpenGate,
             || true,
-            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+            &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
         )
         .ok()
     }

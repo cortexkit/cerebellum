@@ -50,8 +50,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::browser_standing_grants::STANDING_GRANT_STORE_FORMAT,
         crate::browser_launch::LAUNCH_ENTRY_FORMAT,
         crate::browser_launch::LAUNCH_RECOVERY_CLEAR_FORMAT,
-        cerebellum_computer::audit::COMPUTER_ENTRY_FORMAT,
         crate::legacy_activity_files::BROWSER_ENTRY_READ_FORMAT,
+        crate::legacy_activity_files::COMPUTER_ENTRY_READ_FORMAT,
         crate::journal::call_records::CALL_RECORD_FORMAT,
         crate::cingulate_client::desk::CINGULATE_RAISED_FORMAT,
         #[cfg(windows)]
@@ -175,6 +175,10 @@ mod tests {
             (
                 "browser-journal-entry",
                 crate::legacy_activity_files::BROWSER_ENTRY_READ_FORMAT,
+            ),
+            (
+                "computer-journal-entry",
+                crate::legacy_activity_files::COMPUTER_ENTRY_READ_FORMAT,
             ),
             (
                 "windows-profile-root-rebind-pending",

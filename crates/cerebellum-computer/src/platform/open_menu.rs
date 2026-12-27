@@ -52,7 +52,7 @@ impl OpenMenus {
 }
 
 /// The refusal for a key stopped by an open menu. The platforms name such a
-/// cause in this variant's reason, which the audit record keeps.
+/// cause in this variant's reason.
 pub fn menu_open_refusal() -> ProcessEventRefusal {
     ProcessEventRefusal::WindowServerUnreadable {
         reason: MENU_OPEN.to_owned(),

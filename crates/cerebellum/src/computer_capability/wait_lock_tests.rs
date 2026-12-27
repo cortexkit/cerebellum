@@ -23,14 +23,11 @@ async fn wait_for(
     timeout_ms: u64,
 ) -> (Value, Vec<Value>) {
     let activity = ActivityLog::in_memory();
-    let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
-        ComputerPlane::with_result_schema_enforcement(
-            support::audit(),
-            ResultSchemaEnforcement::Withhold,
-        )
-        .with_activity(activity.clone())
-        .with_permission_liveness(permissions::live_for_test())
-        .with_session_locks_for_test(states);
+    let plane: ComputerPlane<InMemoryCaptureBackend> =
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
+            .with_activity(activity.clone())
+            .with_permission_liveness(permissions::live_for_test())
+            .with_session_locks_for_test(states);
     let management = support::granted_management().await;
     let clock = FakeClock::new();
     let reply = plane

@@ -374,9 +374,7 @@ pub(crate) fn verify_grant(pid: u32, grant: &ProcessGrant) -> GrantVerification 
     if pid != grant.pid {
         return GrantVerification::DifferentProcess;
     }
-    // Every failure here refuses; they are told apart because the caller and
-    // anyone reading the journal afterwards act differently on each. In
-    // particular a mismatch between this build and the running kernel would
+    // Every failure here refuses. A mismatch between this build and the running kernel would
     // otherwise present as every target having exited at once, which points an
     // investigation at the applications instead of at this module.
     let generation = match cerebellum_macos::process_start_time(pid) {
@@ -646,13 +644,8 @@ impl CaptureBackend for NativeCaptureBackend {
             )
         })?;
 
-        // Encoded here rather than downstream, because this is the last point
-        // that holds raw pixels and everything past it accounts for what it is
-        // given. The journal charges an artifact by its size against a
-        // retention budget, so admitting ~31MB of raw pixels where ~1MB of PNG
-        // would do distorts every eviction decision made afterwards. The wire
-        // also refuses an image over 16 MiB outright, which raw pixels for one
-        // large window exceed.
+        // The wire refuses images over 16 MiB; raw pixels for a large window
+        // can exceed that limit even when the encoded PNG fits.
         let png = cerebellum_macos::encode_png(&capture.bgra, capture.width, capture.height)
             .map_err(BackendError::Capture)?;
 
@@ -1012,7 +1005,7 @@ mod tests {
         }
 
         let mut required = BTreeSet::new();
-        for capability in crate::audit::ComputerCapability::ALL {
+        for capability in crate::capability::ComputerCapability::ALL {
             let services = crate::platform::vocabulary::required_permission_services(
                 capability.capability_id(),
             )

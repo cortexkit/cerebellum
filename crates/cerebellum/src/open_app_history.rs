@@ -3,14 +3,13 @@
 
 use crate::computer_grants::AppIdentity;
 use cerebellum_computer::app_state::source::OpenAppBounds;
-use cerebellum_computer::audit::{process_audit_shutdown, AuditPending, AuditShutdown};
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, LazyLock, Mutex};
+use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const LAUNCH_HISTORY_FORMAT: DurableFormat = DurableFormat::new("open-app-launch-history", 1);
@@ -218,26 +217,88 @@ pub(crate) struct LaunchHistory {
     test_writer: Option<HistoryWriter>,
 }
 
-type HistoryJob = (Box<dyn FnOnce() + Send>, AuditPending);
+type HistoryJob = (Box<dyn FnOnce() + Send>, PendingHistoryJob);
 const HISTORY_QUEUE_CAPACITY: usize = 64;
+const HISTORY_DRAIN_LIMIT: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct HistoryShutdown {
+    state: Mutex<HistoryQueueState>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct HistoryQueueState {
+    stopped: bool,
+    pending: usize,
+}
+
+impl HistoryShutdown {
+    fn admit(self: &Arc<Self>) -> Option<PendingHistoryJob> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return None;
+        }
+        state.pending += 1;
+        Some(PendingHistoryJob(self.clone()))
+    }
+
+    fn stop(&self) {
+        self.state.lock().unwrap().stopped = true;
+    }
+
+    fn drain(&self, limit: Duration) -> bool {
+        let (state, _) = self
+            .finished
+            .wait_timeout_while(self.state.lock().unwrap(), limit, |state| {
+                state.pending != 0
+            })
+            .unwrap();
+        state.pending == 0
+    }
+}
+
+struct PendingHistoryJob(Arc<HistoryShutdown>);
+
+impl Drop for PendingHistoryJob {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.pending -= 1;
+        if state.pending == 0 {
+            self.0.finished.notify_all();
+        }
+    }
+}
+
+static HISTORY_SHUTDOWN: LazyLock<Arc<HistoryShutdown>> = LazyLock::new(Arc::default);
+
+pub(crate) fn stop_accepting_jobs() {
+    HISTORY_SHUTDOWN.stop();
+}
+
+pub(crate) fn drain_accepted_jobs() {
+    stop_accepting_jobs();
+    HISTORY_SHUTDOWN.drain(HISTORY_DRAIN_LIMIT);
+}
 
 struct HistoryWriter {
     jobs: mpsc::SyncSender<HistoryJob>,
     failed: Arc<AtomicBool>,
-    shutdown: Arc<AuditShutdown>,
+    shutdown: Arc<HistoryShutdown>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum QueueError {
     Full,
     Failed,
+    Stopped,
 }
 
 static HISTORY_WRITER: LazyLock<Option<HistoryWriter>> =
-    LazyLock::new(|| HistoryWriter::start(process_audit_shutdown(), HISTORY_QUEUE_CAPACITY).ok());
+    LazyLock::new(|| HistoryWriter::start(HISTORY_SHUTDOWN.clone(), HISTORY_QUEUE_CAPACITY).ok());
 
 impl HistoryWriter {
-    fn start(shutdown: Arc<AuditShutdown>, capacity: usize) -> io::Result<Self> {
+    fn start(shutdown: Arc<HistoryShutdown>, capacity: usize) -> io::Result<Self> {
         let (jobs, queue) = mpsc::sync_channel::<HistoryJob>(capacity);
         let failed = Arc::new(AtomicBool::new(false));
         let worker_failed = failed.clone();
@@ -259,11 +320,12 @@ impl HistoryWriter {
     }
 
     fn submit(&self, record: impl FnOnce() + Send + 'static) -> Result<(), QueueError> {
+        let pending = self.shutdown.admit().ok_or(QueueError::Stopped)?;
         if self.failed.load(Ordering::Acquire) {
             return Err(QueueError::Failed);
         }
         self.jobs
-            .try_send((Box::new(record), self.shutdown.track()))
+            .try_send((Box::new(record), pending))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => QueueError::Full,
                 mpsc::TrySendError::Disconnected(_) => QueueError::Failed,
@@ -333,7 +395,7 @@ impl LaunchHistory {
 
     #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
     pub(crate) fn with_stalled_writer_for_test(mut self) -> (Self, mpsc::Sender<()>) {
-        let writer = HistoryWriter::start(Arc::new(AuditShutdown::default()), 2).unwrap();
+        let writer = HistoryWriter::start(Arc::new(HistoryShutdown::default()), 2).unwrap();
         let (release, stalled) = mpsc::channel();
         writer
             .submit(move || {
@@ -746,7 +808,7 @@ mod tests {
         let root = scratch("drain");
         let path = root.join(FILE_NAME);
         let history = Arc::new(LaunchHistory::at(path.clone()));
-        let shutdown = Arc::new(AuditShutdown::default());
+        let shutdown = Arc::new(HistoryShutdown::default());
         let writer = HistoryWriter::start(shutdown.clone(), 1).unwrap();
         let app = key("com.editor", "REALTEAM");
         let (entered, saving) = mpsc::channel();
@@ -784,10 +846,11 @@ mod tests {
             Err(QueueError::Full),
             "work beyond capacity was accepted"
         );
-        shutdown.stop_waiting();
+        shutdown.stop();
         assert!(!shutdown.drain(Duration::ZERO));
         release.send(()).unwrap();
         assert!(shutdown.drain(HANG_GUARD));
+        assert_eq!(writer.submit(|| ()), Err(QueueError::Stopped));
 
         let reopened = LaunchHistory::at(path).snapshot().unwrap();
         let observations: Vec<_> = reopened.apps[0]
@@ -849,7 +912,6 @@ mod outcome_tests {
             "module_draining",
             "route_closed",
             "url_scheme_refused",
-            "audit_unavailable",
             "consent_unavailable",
             "invalid_request",
         ] {

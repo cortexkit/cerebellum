@@ -34,7 +34,7 @@ use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementHandle,
     RawAppState, RawElement, ReadBounds, TextAttribute,
 };
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::dispatch::{may_act, MayAct, MutationGate};
 use cerebellum_computer::platform::vocabulary::{
     frozen_row_bound_ms, frozen_row_effect_deadline_ms,
@@ -42,7 +42,7 @@ use cerebellum_computer::platform::vocabulary::{
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::activity::Detail;
 use cerebellum_core::dispatch_witness::DispatchWitness;
-use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
+use cerebellum_core::journal::JournalIdentity;
 use serde_json::{json, Value};
 
 use super::action_effects::{append_lines, ActionEffects};
@@ -2247,12 +2247,9 @@ pub(crate) fn point_in_another_window_reply(application_name: &str, posted: &str
     })
 }
 
-impl<B, R, T, S, D> super::ComputerPlane<B, R, T, S, D>
+impl<B, D> super::ComputerPlane<B, D>
 where
     B: cerebellum_computer::capture::CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: cerebellum_computer::platform::PlatformDriver + 'static,
 {
     /// `computer.press_element`: press an element named by a state read.
@@ -3006,7 +3003,6 @@ where
         let conversation_key = conversation_key.to_string();
         let checked = grant.clone();
         let check = move || {
-            let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(checked.pid, None);
             person_check_before_action(
                 source.as_ref(),
                 &sessions,
@@ -3689,12 +3685,7 @@ mod tests {
         log: &ActivityLog,
         capability: &str,
     ) -> (Arc<super::super::activity::Activity>, ElementEffects) {
-        let identity = cerebellum_computer::audit::journal_identity(
-            "prefrontal",
-            "desktop-test",
-            "test-agent",
-            cerebellum_core::identity::SessionKind::Primary,
-        );
+        let identity = super::super::activity::test_identity();
         let activity = Arc::new(super::super::activity::Activity::new(
             log, &identity, capability,
         ));

@@ -239,7 +239,7 @@ pub(super) async fn run(
             let mut draining = planes.drain_signal.subscribe();
             tokio::spawn(async move {
                 if draining.wait_for(|draining| *draining).await.is_ok() {
-                    cerebellum_computer::audit::process_audit_shutdown().stop_waiting();
+                    crate::open_app_history::stop_accepting_jobs();
                 }
             });
         }
@@ -273,7 +273,7 @@ pub(super) async fn run(
     let ending = ModuleEnding::Disconnected(serving.await);
 
     if real_module {
-        cerebellum_computer::audit::process_audit_shutdown().stop_waiting();
+        crate::open_app_history::stop_accepting_jobs();
     }
 
     // A blocking startup worker cannot be cancelled mid-recovery. Join it if

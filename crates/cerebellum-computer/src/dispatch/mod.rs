@@ -25,7 +25,7 @@ pub use retry::*;
 pub use seize::*;
 pub use wait::*;
 
-use crate::audit::ComputerCapability;
+use crate::capability::ComputerCapability;
 use crate::platform::containment::{
     finalize_containment, ContainmentEvidence, ContainmentFinalization, ContainmentRefusal,
     ContainmentRung as FinalizedContainmentRung, DeliveryPrimitive, FrontingComparisonEvidence,
@@ -94,11 +94,6 @@ impl FrozenDispatchRow {
                 | ComputerCapability::Wait
                 | ComputerCapability::ListApps
                 | ComputerCapability::OpenApp => (false, false, false),
-                ComputerCapability::Click
-                | ComputerCapability::Scroll
-                | ComputerCapability::Move
-                | ComputerCapability::Drag
-                | ComputerCapability::Screenshot => return None,
             };
         let input = action_kind != ActionKind::Observe;
         Some(Self {
@@ -397,18 +392,6 @@ pub enum DispatchError {
     DispatchOutcomeUnknown {
         posts_returned: u64,
     },
-    /// The journal failed. When it failed after input was sent, this replaces
-    /// what the sequence reported, so it carries the one part of that report
-    /// that someone still has to act on.
-    AuditUnavailable {
-        /// What the input sent before the failure left held.
-        ///
-        /// In memory only: the module acts on it, and neither the journal nor
-        /// a reply shows it. An error that was read back says nothing about
-        /// the keys, so it counts as unknown.
-        #[serde(skip, default = "unknown_held_state")]
-        held_state: HeldStateDisposition,
-    },
     /// The call reached its terminal decision (deadline, cancel, closed
     /// route or drain) before this action could start, so nothing was sent.
     DispatchStopped,
@@ -478,7 +461,6 @@ mod reason_code_tests {
             DispatchError::BackgroundUnsupportedTarget,
             DispatchError::Platform,
             DispatchError::DispatchOutcomeUnknown { posts_returned: 1 },
-            DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
             DispatchError::DispatchStopped,
         ];
 
@@ -504,23 +486,12 @@ mod reason_code_tests {
     }
 }
 
-const fn unknown_held_state() -> HeldStateDisposition {
-    HeldStateDisposition::Unknown
-}
-
 impl DispatchError {
-    /// The journal failed while nothing was held: before anything was sent, or
-    /// after a sequence that sent every release with its press.
-    pub const AUDIT_UNAVAILABLE_NONE_HELD: Self = Self::AuditUnavailable {
-        held_state: HeldStateDisposition::NoneHeld,
-    };
-
     /// What this error says about keys and buttons its input left held.
     pub const fn held_state(&self) -> HeldStateDisposition {
         match self {
             Self::Cancelled { held_state, .. }
-            | Self::SyntheticSequenceFailed { held_state, .. }
-            | Self::AuditUnavailable { held_state } => *held_state,
+            | Self::SyntheticSequenceFailed { held_state, .. } => *held_state,
             // Every other error stopped before a press, or between sequences
             // that had each sent their releases.
             _ => HeldStateDisposition::NoneHeld,
@@ -565,7 +536,6 @@ impl DispatchError {
             Self::BackgroundUnsupportedTarget => "background_unsupported_target",
             Self::Platform => "platform_error",
             Self::DispatchOutcomeUnknown { .. } => "dispatch_outcome_unknown",
-            Self::AuditUnavailable { .. } => "audit_unavailable",
             Self::DispatchStopped => "dispatch_stopped",
         }
     }

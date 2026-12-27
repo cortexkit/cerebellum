@@ -408,7 +408,7 @@ impl Planes {
             user_browser_cards: Arc::default(),
             approvals: Arc::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            computer: computer_capability::computer_audit(journal).map(|audit| {
+            computer: {
                 #[cfg(target_os = "macos")]
                 let make_driver = computer_capability::mac_driver::mac_driver_factory(
                     computer_capability::mac_driver::MacDriverReviews::of_this_build(),
@@ -427,9 +427,8 @@ impl Planes {
                             .with_shared_user_idle(Arc::clone(&user_idle))
                     }
                 };
-                Arc::new(
+                Ok(Arc::new(
                     computer_capability::ComputerPlane::with_synthetic_driver(
-                        audit,
                         // Built fresh per dispatch: each platform driver caches
                         // accessibility trees, and a stale cache may name a process
                         // generation that is gone. Synthetic requests declare no
@@ -457,13 +456,12 @@ impl Planes {
                     // and the app-use review both bind; otherwise every
                     // preview shows the application's icon.
                     .with_native_preview_capture(preview_capture),
-                )
-            }),
+                ))
+            },
             #[cfg(target_os = "linux")]
             computer: computer_capability::linux::plane(
                 &computer_context.inputs,
                 Arc::clone(&computer_admitted),
-                journal,
                 activity,
             ),
             #[cfg(target_os = "linux")]

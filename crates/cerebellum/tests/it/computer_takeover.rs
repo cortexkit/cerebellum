@@ -46,11 +46,10 @@ use cerebellum_computer::platform::{
     TargetResolution,
 };
 use cerebellum_core::clock::{FakeClock, MonotonicClock};
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, facts, grant, grant_app, identity, no_relay, relayed, Desk, DeskElement, InjectedCode,
-    ScriptedCarrier, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    facts, grant, grant_app, identity, no_relay, relayed, Desk, DeskElement, InjectedCode,
+    ScriptedCarrier, GRANTEE, TARGET_BUNDLE_ID,
 };
 
 /// A second application, with no grant unless a test gives it one.
@@ -406,13 +405,7 @@ impl PlatformDriver for PointerDriver {
     }
 }
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    PointerDriver,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend, PointerDriver>;
 
 struct Rig {
     desk: Desk,
@@ -456,7 +449,6 @@ fn rig() -> Rig {
         ..Pointer::default()
     }));
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit(),
         ResultSchemaEnforcement::Withhold,
         {
             let pointer = Arc::clone(&pointer);

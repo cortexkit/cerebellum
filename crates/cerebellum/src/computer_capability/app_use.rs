@@ -114,26 +114,14 @@ mod serve_tests {
     use crate::computer_capability::{
         permissions, servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
-    use cerebellum_computer::audit::redaction::ExcludeApplicationText;
-    use cerebellum_computer::audit::ComputerAudit;
     use cerebellum_computer::capture::InMemoryCaptureBackend;
-    use cerebellum_computer::capture_custody::{
-        CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-    };
     use cerebellum_computer::platform::TargetResolution;
     use cerebellum_core::clock::FakeClock;
-    use cerebellum_core::journal::{
-        InMemoryJournalStorage, JournalConfig, JournalIdentity, ValidatedSeverityTaxonomy,
-    };
+    use cerebellum_core::journal::JournalIdentity;
     use serde_json::{json, Value};
     use std::sync::Arc;
 
-    type Plane = ComputerPlane<
-        InMemoryCaptureBackend,
-        ExcludeApplicationText,
-        ValidatedSeverityTaxonomy,
-        InMemoryJournalStorage,
-    >;
+    type Plane = ComputerPlane<InMemoryCaptureBackend>;
 
     struct MissingTarget;
 
@@ -143,36 +131,8 @@ mod serve_tests {
         }
     }
 
-    fn audit(
-    ) -> ComputerAudit<ExcludeApplicationText, ValidatedSeverityTaxonomy, InMemoryJournalStorage>
-    {
-        let custody = CaptureCustody::new(
-            CustodyBounds {
-                maximum_verification_duration_ms: 100,
-                maximum_pin_lifetime_ms: 100,
-                maximum_concurrently_pinned_artifacts: 2,
-                maximum_total_pinned_artifact_bytes: 1000,
-                maximum_custody_attachment_bytes: 1000,
-            },
-            InMemoryGrantAuthority::default(),
-            InMemoryCustodyStorage::new(),
-        )
-        .unwrap();
-        ComputerAudit::new(
-            ExcludeApplicationText,
-            cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-            JournalConfig {
-                journal_retention_bytes: 20000,
-                journal_max_entry_bytes: 4000,
-            },
-            InMemoryJournalStorage::default(),
-            custody,
-        )
-        .unwrap()
-    }
-
     fn plane(live: LiveAppUse) -> Plane {
-        ComputerPlane::with_result_schema_enforcement(audit(), ResultSchemaEnforcement::DetectOnly)
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::DetectOnly)
             .with_permission_liveness(permissions::live_for_test())
             .with_app_use(live)
     }
@@ -180,13 +140,9 @@ mod serve_tests {
     #[test]
     fn a_plane_from_any_constructor_defaults_to_background() {
         let planes: [Plane; 3] = [
-            ComputerPlane::new(audit()),
-            ComputerPlane::with_result_schema_enforcement(
-                audit(),
-                ResultSchemaEnforcement::Withhold,
-            ),
+            ComputerPlane::new(),
+            ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold),
             ComputerPlane::with_synthetic_driver(
-                audit(),
                 cerebellum_computer::platform::UnsupportedPlatformDriver::new,
             ),
         ];

@@ -3,13 +3,7 @@ use crate::test_support::HANG_GUARD;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, RawAppState, ReadBounds,
 };
-use cerebellum_computer::capture_custody::{
-    CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-};
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
-use cerebellum_core::journal::{
-    CallOriginRecord, InMemoryJournalStorage, JournalConfig, JournalStorage, OriginCarrier,
-};
 
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 1;
@@ -31,9 +25,7 @@ impl management::TargetResolver for Running {
     }
 }
 
-/// An application whose state cannot be read. The plane journals such a
-/// read before it answers, so the call writes a row without touching a
-/// real application.
+/// A fixture application whose state cannot be read.
 struct Unreadable;
 
 impl AppStateSource for Unreadable {
@@ -46,49 +38,26 @@ impl AppStateSource for Unreadable {
     }
 }
 
-/// Planes whose computer journal is held in `storage`, in memory, with one
-/// tool route for the session caller that can relay a question.
-fn planes(storage: &InMemoryJournalStorage) -> Planes {
-    planes_with_source(storage, Arc::new(Unreadable))
+/// A computer plane with one route that can relay a question.
+fn planes() -> Planes {
+    planes_with_source(Arc::new(Unreadable))
 }
 
-fn planes_with_source(storage: &InMemoryJournalStorage, source: Arc<dyn AppStateSource>) -> Planes {
+fn planes_with_source(source: Arc<dyn AppStateSource>) -> Planes {
     let mut planes = Planes::with_browser_config_journaling(
         Arc::new(HealthState::default()),
         None,
         JournalPersistence::Isolated,
     );
     planes.management = Arc::new(ManagementPlane::new(Arc::new(Running)));
-    let custody = CaptureCustody::new(
-        CustodyBounds {
-            maximum_verification_duration_ms: 5_000,
-            maximum_pin_lifetime_ms: 30_000,
-            maximum_concurrently_pinned_artifacts: 8,
-            maximum_total_pinned_artifact_bytes: 64 * 1024 * 1024,
-            maximum_custody_attachment_bytes: 16 * 1024 * 1024,
-        },
-        InMemoryGrantAuthority::default(),
-        InMemoryCustodyStorage::new(),
-    )
-    .unwrap();
-    let audit = cerebellum_computer::audit::ComputerAudit::new(
-        cerebellum_computer::audit::redaction::ExcludeApplicationText,
-        cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-        JournalConfig {
-            journal_retention_bytes: 8 * 1024 * 1024,
-            journal_max_entry_bytes: 64 * 1024,
-        },
-        PlaneJournalStorage::InMemory(storage.clone()),
-        custody,
-    )
-    .unwrap();
     // The screen is pinned unlocked: a locked developer machine would
     // refuse the call before it reads anything.
     planes.computer = Ok(Arc::new(
-        computer_capability::ComputerPlane::with_synthetic_driver(audit, || {
+        computer_capability::ComputerPlane::with_synthetic_driver(|| {
             computer_capability::NativeComputerPlatformDriver::default()
                 .without_expected_post_condition()
         })
+        .with_activity(planes.activity.clone())
         .with_permission_liveness(computer_capability::live_for_test())
         .with_session_lock_for_test(Some(false))
         .with_app_state_source(source),
@@ -114,11 +83,10 @@ fn planes_with_source(storage: &InMemoryJournalStorage, source: Arc<dyn AppState
     computer_grants::tests::CardService::install(planes, CHANNEL, EPOCH)
 }
 
-/// Send one `computer_use` read of the application, allow the app when
-/// the call asks, and return the computer journal's decoded entries.
-async fn read_state_rows(origin: Option<Value>) -> Vec<Value> {
-    let storage = InMemoryJournalStorage::new();
-    let planes = planes(&storage);
+/// Read the fixture application, allow the request when asked, and return its
+/// activity lines.
+async fn read_activity(origin: Option<Value>) -> Vec<Value> {
+    let planes = planes();
     let mut request = json!({
         "name": flat_tools::COMPUTER_USE,
         "arguments": {"action": "read_state", "target": APP},
@@ -164,16 +132,12 @@ async fn read_state_rows(origin: Option<Value>) -> Vec<Value> {
     );
     assert_eq!(frame.header.corr, 42);
 
-    let state = serde_json::to_value(storage.load().unwrap()).unwrap();
-    state["entries"]
-        .as_object()
-        .into_iter()
-        .flat_map(|entries| entries.values())
-        .map(|entry| {
-            let bytes =
-                cerebellum_core::serde_base64::decode(entry["bytes"].as_str().unwrap()).unwrap();
-            serde_json::from_slice(&bytes).unwrap()
-        })
+    assert!(planes.activity.flush(Duration::from_secs(1)));
+    planes
+        .activity
+        .lines()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
 
@@ -270,8 +234,7 @@ async fn flow_persistent_app_grant_reads_and_missing_grant_never_reads() {
     }
     for granted in [false, true] {
         let reads = Arc::new(AtomicUsize::new(0));
-        let audit_storage = InMemoryJournalStorage::new();
-        let mut planes = planes_with_source(&audit_storage, Arc::new(CountReads(reads.clone())));
+        let mut planes = planes_with_source(Arc::new(CountReads(reads.clone())));
         let storage = Arc::new(InMemoryGrantStorage::new());
         storage
             .save(&GrantStoreState {
@@ -481,7 +444,7 @@ async fn flow_persistent_app_grant_reads_and_missing_grant_never_reads() {
 
 #[tokio::test]
 async fn flow_takeover_refuses_even_with_existing_takeover_grant() {
-    let mut planes = planes(&InMemoryJournalStorage::new());
+    let mut planes = planes();
     planes.computer_admitted = Arc::new(
         [
             "computer.takeover_move".into(),
@@ -576,8 +539,7 @@ async fn flow_scope_admission_blocks_computer_reads_before_consent() {
         }
     }
     let reads = Arc::new(AtomicUsize::new(0));
-    let storage = InMemoryJournalStorage::new();
-    let planes = planes_with_source(&storage, Arc::new(CountReads(reads.clone())));
+    let planes = planes_with_source(Arc::new(CountReads(reads.clone())));
     let (tx, mut rx) = mpsc::channel(8);
     for flow_id in [Some("flow-1".to_string()), None] {
         let stamp = subc_protocol::scope::ScopeStamp::new(
@@ -694,39 +656,30 @@ async fn flow_scope_admission_blocks_computer_reads_before_consent() {
 }
 
 #[tokio::test]
-async fn a_relayed_computer_call_names_its_origin_on_its_journal_row() {
-    let rows = read_state_rows(Some(json!({
+async fn a_relayed_computer_call_attributes_the_read_to_its_carrier() {
+    let rows = read_activity(Some(json!({
         "carrier": {"kind": "reserved", "module_id": "agent-host"},
         "call_key": "agent:read-1",
     })))
     .await;
-    assert!(!rows.is_empty(), "the read wrote no journal row");
-    let expected = serde_json::to_value(CallOriginRecord::Relayed {
-        carrier: OriginCarrier::Reserved {
-            module_id: "agent-host".to_string(),
-        },
-        call_key: "agent:read-1".to_string(),
-    })
-    .unwrap();
-    for row in &rows {
-        assert_eq!(row["codec_version"], "ck-computer-journal/v3", "{row}");
-        assert_eq!(row["identity"]["origin"], expected, "{row}");
-        // Still the route's own principal: the origin names who it acted
-        // for, never who acted.
-        assert!(
-            row["identity"]["principal"]
-                .as_str()
-                .is_some_and(|principal| principal.contains("prefrontal")),
-            "{row}"
-        );
-    }
+    assert_read_attribution(&rows, "agent-host");
+    assert!(!format!("{rows:?}").contains("agent:read-1"));
 }
 
 #[tokio::test]
-async fn a_computer_call_naming_no_origin_writes_none_on_its_journal_row() {
-    let rows = read_state_rows(None).await;
-    assert!(!rows.is_empty(), "the read wrote no journal row");
-    for row in &rows {
-        assert!(row["identity"].get("origin").is_none(), "{row}");
+async fn an_unrelayed_computer_call_attributes_the_read_to_its_caller() {
+    assert_read_attribution(&read_activity(None).await, "prefrontal");
+}
+
+fn assert_read_attribution(rows: &[Value], by: &str) {
+    let reads: Vec<_> = rows
+        .iter()
+        .filter(|row| row["what"] == "computer.read_state")
+        .collect();
+    assert!(!reads.is_empty(), "the read wrote no activity: {rows:?}");
+    for row in reads {
+        assert_eq!(row["where"], APP, "{row}");
+        assert_eq!(row["agent"], "test-project", "{row}");
+        assert_eq!(row["by"], by, "{row}");
     }
 }
