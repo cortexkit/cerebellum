@@ -597,6 +597,10 @@ impl LinuxSession {
                     hidden_app_remedy(self.accessibility_switch().await, can_ask, false)
                 {
                     refusal["remedy"] = json!(note);
+                } else if !cerebellum_linux::identity::is_subject(target.trim()) {
+                    // Nothing says that an app of this name exists, so "start
+                    // it" would send the agent the wrong way.
+                    *refusal = super::target_resolution::not_named(target.trim());
                 }
             }
         }
@@ -630,7 +634,13 @@ impl LinuxSession {
                             .as_ref()
                             .is_some_and(|grant| grant.bundle_identity == target)
                     } else {
+                        // "gnome-clocks" is the package of the app that calls itself Clocks.
                         app.name.eq_ignore_ascii_case(&target)
+                            || app.grant.as_ref().is_some_and(|grant| {
+                                cerebellum_linux::identity::is_package_subject(&grant.bundle_identity)
+                                    && grant.bundle_identity.split_once(':').map(|(_, name)| name)
+                                        == Some(target.as_str())
+                            })
                     }
                 })
                 .collect();

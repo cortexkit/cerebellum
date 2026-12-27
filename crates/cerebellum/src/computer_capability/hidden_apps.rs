@@ -12,9 +12,9 @@ pub(crate) const SOME_ARE_HIDDEN: &str = "Some open apps can't be seen because t
 pub(crate) const APP_MAY_BE_HIDDEN: &str = "The app isn't open, or it can't be seen because the desktop's accessibility support is off. To change that, the person runs `gsettings set org.gnome.desktop.interface toolkit-accessibility true` once in a terminal, then closes the app and opens it again.";
 
 #[cfg(target_os = "linux")]
-pub(super) const OPEN_HIDDEN_APP: &str = "The app isn't open, or it can't be seen because the desktop's accessibility support is off. Call `open_app` for the installed app so the person can allow it and switch the support on.";
+pub(super) const OPEN_HIDDEN_APP: &str = "The app isn't open, or it can't be seen because the desktop's accessibility support is off. Call `open_app` for the app you want. If the person still has to allow it, their yes also switches the support on. If they already did, open_app says what they can do.";
 #[cfg(target_os = "linux")]
-pub(super) const OPEN_SOME_HIDDEN_APPS: &str = "Some open apps can't be seen because the desktop's accessibility support is off. Call `open_app` for the installed app so the person can allow it and switch the support on.";
+pub(super) const OPEN_SOME_HIDDEN_APPS: &str = "Some open apps can't be seen because the desktop's accessibility support is off. Call `open_app` for the app you want. If the person still has to allow it, their yes also switches the support on. If they already did, open_app says what they can do.";
 #[cfg(target_os = "linux")]
 pub(super) const APP_MAY_NEED_REOPENING: &str = "The app isn't open, or it was opened before the desktop's accessibility support was switched on. If it's already open, ask the person to close it and open it again.";
 #[cfg(target_os = "linux")]

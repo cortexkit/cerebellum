@@ -1759,7 +1759,10 @@ async fn native_gtk_semantic_actions() {
             "{unregistered}"
         ),
         SessionKind::Wayland => {
-            assert_eq!(unregistered["outcome"], "not_running", "{unregistered}")
+            assert_eq!(
+                unregistered["outcome"], "no_running_app_named",
+                "{unregistered}"
+            )
         }
     }
 

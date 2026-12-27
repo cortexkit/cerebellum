@@ -22,7 +22,7 @@ const SOURCES: &[(&str, &str, Option<&str>, Option<&str>)] = &[
 
 fn sample(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/vectors/consent-card-picks-v3-pretag")
+        .join("tests/vectors/consent-card-picks-v3")
         .join(format!("{name}.json"));
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
