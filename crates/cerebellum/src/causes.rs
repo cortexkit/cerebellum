@@ -149,7 +149,7 @@ causes! {
     MailReaderMissing = "mail_reader_missing", NOT_FOUND:
         "The program that reads Mail and Messages is missing from this install. The person can run `ck setup cerebellum`, which puts it back.",
     MailTextLeft = "mail_text_left", OTHER:
-        "An email's text may be left in Mail as the signature \"Alfonso temporary text\". It's removed once the person opens Mail.",
+        "An email's text may be left in Mail as the signature \"Alfonso temporary text\". The signature is removed once the person opens Mail.",
     MailTextLeftNoPermission = "mail_text_left_no_permission", PERMISSION:
         "An email's text may be left in Mail as a signature, and Alfonso isn't allowed to remove it. The person can delete the signature \"Alfonso temporary text\" themselves.",
     MailTextMayBeLeft = "mail_text_may_be_left", OTHER:
@@ -165,15 +165,15 @@ causes! {
     PermissionChangeInterrupted = "permission_change_interrupted", PERMISSION:
         "A change to the permissions was interrupted, so websites and apps can't be allowed or taken back for now. Restarting Browser and Computer Use finishes it.",
     PermissionDatedAhead = "permission_dated_ahead", PERMISSION:
-        "A permission, a removal or a \"Don't allow\" doesn't count here yet, because its date lies in the future. The person can check the clocks of their computers and phones.",
+        "Something that was allowed, revoked or refused doesn't count here yet, because its date lies in the future. The person can check the clocks of their computers and phones.",
     PermissionFilesUnsafe = "permission_files_unsafe", PERMISSION:
         "The saved permissions don't count, because other accounts on this computer could change their files. `ck doctor` says what to do.",
     PermissionFolderUnsafe = "permission_folder_unsafe", PERMISSION, [FOLDER]:
         "The saved permissions don't count, because other accounts on this computer could change their folder. The person can make sure that only their own account can change it. After that, restarting Browser and Computer Use makes them count again.",
     PermissionGone = "permission_gone", NOT_FOUND:
-        "The permission that the person wanted to confirm isn't there any more, or it doesn't count on several computers. They can look at the list of permissions again.",
+        "The permission that the person wanted to confirm isn't there any more, or it counts on one computer only. They can look at the list of permissions again.",
     PermissionNotRemoved = "permission_not_removed", DISK:
-        "The permission that the person wants to take back may still count, because the removal couldn't be written to the disk. With removal_not_saved it's the other way round: what was allowed on cards stops counting. They can check that the disk isn't full and try again.",
+        "The permission that the person wants to revoke may still count, because that couldn't be written to the disk. With removal_not_saved it's the other way round: what was allowed on cards stops counting. They can check that the disk isn't full and try again.",
     PermissionsUnreadable = "permissions_unreadable", DISK:
         "The permissions saved on this computer can't be read, so Fonsos ask again for what was allowed, and none can be taken back. `ck doctor` says what is wrong.",
     PermissionsWereOpen = "permissions_were_open", PERMISSION:
@@ -193,9 +193,9 @@ causes! {
     RemovalNotSaved = "removal_not_saved", DISK:
         "What was allowed on cards doesn't count yet, because something that the person took back couldn't be written. They can check that the disk isn't full.",
     RemovalRefused = "removal_refused", PERMISSION:
-        "A permission that the person took back still counts on this computer, because the removal was refused. Trying again doesn't help, so they need help from somebody.",
+        "A permission that the person revoked still counts on this computer, because that was refused. Trying again doesn't help, so they need help from somebody.",
     RemovalUnfinished = "removal_unfinished", PERMISSION:
-        "A permission that the person took back may still count on this computer, because the removal isn't finished. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps.",
+        "A permission that the person revoked may still count on this computer, because that isn't finished. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps.",
     RemovalsStillChecked = "removals_still_checked", WAIT:
         "What was allowed on cards doesn't count yet, because it's still being checked what the person took back. It ends by itself; if it lasts, restarting the computer helps.",
     RemovalsUnreachable = "removals_unreachable", CONNECTION:
@@ -276,6 +276,13 @@ impl Code {
     }
 
     /// The cause with this code, about a folder on this computer.
+    #[cfg_attr(
+        windows,
+        allow(
+            dead_code,
+            reason = "only the folder check on macOS and Linux names a folder"
+        )
+    )]
     pub(crate) fn in_folder(self, folder: &std::path::Path) -> Cause {
         let named = CauseValue::name(folder.to_string_lossy());
         let cause = self.cause().with_value("folder", named);

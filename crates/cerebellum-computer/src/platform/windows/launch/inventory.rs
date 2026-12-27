@@ -235,6 +235,27 @@ fn next_job(cache: &Mutex<VerificationCache>) -> Option<VerifyWork> {
     cache.lock().ok()?.jobs.start()
 }
 
+/// One read may wait behind the running one. A further one waits here until `end` for
+/// that place, so two calls at the same moment don't make one of them fail, and no
+/// queue grows behind a blocked filesystem or COM call.
+fn enqueue_until(
+    reader: &mpsc::SyncSender<ReadWork>,
+    mut read: ReadWork,
+    end: Instant,
+) -> Result<(), &'static str> {
+    loop {
+        match reader.try_send(read) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Full(back)) if Instant::now() < end => {
+                read = back;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(mpsc::TrySendError::Full(_)) => return Err("busy until the deadline"),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err("the reader has ended"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LaunchInventory {
     cache: Arc<Mutex<VerificationCache>>,
@@ -330,10 +351,9 @@ impl LaunchInventory {
                 None => read(walk),
             }
         };
-        // Do not queue stale reads behind a blocked filesystem or COM call.
         desk_step!(
             "installed.reader.enqueue",
-            self.reader.try_send(Box::new(read))
+            enqueue_until(&self.reader, Box::new(read), end)
         )
         .ok()?;
         desk_step!(
@@ -1152,6 +1172,32 @@ mod wait_tests {
         assert_eq!(cache.take_hash(stamps[1].0).offset(), 0);
         assert_eq!(cache.take_hash(stamps[0].0).offset(), 512);
         assert!(cache.paused.is_empty());
+    }
+
+    #[test]
+    fn windows_a_read_waits_for_its_place_behind_two_others() {
+        let (reader, receive) = mpsc::sync_channel::<ReadWork>(1);
+        let end = Instant::now() + Duration::from_secs(5);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let read = |name: &'static str| -> ReadWork {
+            let ran = ran.clone();
+            Box::new(move |_| ran.lock().unwrap().push(name))
+        };
+        enqueue_until(&reader, read("waiting"), end).unwrap();
+        let soon = Instant::now() + Duration::from_millis(20);
+        assert!(enqueue_until(&reader, read("too late"), soon).is_err());
+        assert!(Instant::now() >= soon, "it gave up before its deadline");
+        std::thread::scope(|scope| {
+            let next = read("next");
+            let sent = scope.spawn(|| enqueue_until(&reader, next, end));
+            std::thread::sleep(Duration::from_millis(20));
+            let mut walk = ShortcutWalk::default();
+            for _ in 0..2 {
+                receive.recv_timeout(Duration::from_secs(5)).unwrap()(&mut walk);
+            }
+            sent.join().unwrap().unwrap();
+        });
+        assert_eq!(*ran.lock().unwrap(), ["waiting", "next"]);
     }
 
     #[test]

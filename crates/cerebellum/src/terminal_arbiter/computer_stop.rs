@@ -125,32 +125,6 @@ pub(super) fn computer_stop_capability(request: &Value) -> Option<Servable> {
     crate::computer_capability::servable(name)
 }
 
-pub(super) fn pre_dispatch_stop_body(
-    request: &Frame,
-    capability: Servable,
-    cause: TerminalCause,
-) -> Result<Value, Frame> {
-    if capability.capability() == ComputerCapability::ListApps
-        && matches!(cause, TerminalCause::Cancelled)
-    {
-        // The inventory schema admits module_draining but not cancelled.
-        let header = &request.header;
-        return Err(crate::build_error_frame(
-            header.ver,
-            header.channel,
-            header.epoch,
-            header.corr,
-            cause.name(),
-            "the application listing was cancelled",
-        )
-        .expect("terminal error frame fits"));
-    }
-    Ok(crate::computer_capability::stop_before_dispatch(
-        capability,
-        cause.name(),
-    ))
-}
-
 /// A stop can answer without the computer plane's worker returning. Check the
 /// result after held-input release and restore have added their disclosures.
 pub(super) fn finish_computer_stop_reply(request: &Frame, reply: Frame, planes: &Planes) -> Frame {

@@ -79,7 +79,8 @@ fn config() -> BrowserConfig {
         termination_grace_period_ms: 100,
         browser_idle_timeout_ms: 30_000,
         browser_exit_observation_deadline_ms: 100,
-        navigation_settle_deadline_ms: 100,
+        // Also the time for `present`, which saves on the disk first: a busy Windows computer needs more than 100 ms.
+        navigation_settle_deadline_ms: 5_000,
     }
 }
 

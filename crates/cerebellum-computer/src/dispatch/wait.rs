@@ -192,6 +192,7 @@ fn readback_failure_reason(error: &DriverError) -> &'static str {
             "observed_dispatch_aborted"
         }
         DriverError::Semantic(_) => "semantic_read_failed",
+        DriverError::AdministratorWindow => super::DispatchError::AdministratorWindow.reason_code(),
     }
 }
 

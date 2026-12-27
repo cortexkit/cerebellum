@@ -359,6 +359,8 @@ pub enum DispatchError {
     EnvelopeUnrecognized,
     UnsupportedMode,
     ObserverUnavailable,
+    #[serde(rename = "administrator_window_in_front")]
+    AdministratorWindow,
     SeizeLatencyBoundExceeded,
     /// The machine is in use, or its idleness could not be read. Carries the
     /// refusal so the wire shows the threshold and the observed milliseconds
@@ -443,6 +445,7 @@ mod reason_code_tests {
             DispatchError::EnvelopeUnrecognized,
             DispatchError::UnsupportedMode,
             DispatchError::ObserverUnavailable,
+            DispatchError::AdministratorWindow,
             DispatchError::SeizeLatencyBoundExceeded,
             DispatchError::UserSeizedControl {
                 sourced_input_kind: None,
@@ -518,6 +521,7 @@ impl DispatchError {
             Self::EnvelopeUnrecognized => "envelope_unrecognized",
             Self::UnsupportedMode => "unsupported_mode",
             Self::ObserverUnavailable => "observer_unavailable",
+            Self::AdministratorWindow => NotFrontedReason::AdministratorWindowInFront.as_str(),
             Self::SeizeLatencyBoundExceeded => "seize_latency_bound_exceeded",
             Self::IdleGateRefused(IdleGateRefusal::Unreadable(_)) => "idle_unreadable",
             Self::IdleGateRefused(IdleGateRefusal::BelowThreshold { .. }) => "not_idle",
@@ -1147,6 +1151,9 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                         let refusal = Self::dispatch_error_for_abort(abort);
                         return Err(refusal);
                     }
+                    Err(DriverError::AdministratorWindow) => {
+                        return Err(DispatchError::AdministratorWindow);
+                    }
                     Err(_) => {
                         let refusal = DispatchError::SyntheticUnavailable;
                         return Err(refusal);
@@ -1247,6 +1254,9 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             Some(BracketStop::ObserverUnavailable) => {
                 Some((DispatchError::ObserverUnavailable, None))
             }
+            Some(BracketStop::AdministratorWindow) => {
+                Some((DispatchError::AdministratorWindow, None))
+            }
             Some(BracketStop::BoundExceeded) => Some((DispatchError::FrontingBoundExceeded, None)),
             Some(BracketStop::RestoreFailed) => Some((DispatchError::FrontingRestoreFailed, None)),
         };
@@ -1331,6 +1341,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             DriverError::WindowVisibilityUnknown { pid } => {
                 DispatchError::WindowVisibilityUnknown { pid }
             }
+            DriverError::AdministratorWindow => DispatchError::AdministratorWindow,
             DriverError::Unsupported(_)
             | DriverError::InvalidRequest(_)
             | DriverError::StartupRefused(_)

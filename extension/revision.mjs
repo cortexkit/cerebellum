@@ -89,6 +89,8 @@
 // clock. The plans and answers are unchanged; older copies still work without
 // this repair.
 // Revision 45 guards verified mouse input at the control it was sent to.
+// It also makes Chrome draw a page in a background tab before focus emulation, so
+// the first click there doesn't wait seconds or get refused.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 45;

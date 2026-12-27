@@ -2399,6 +2399,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
 
     /// Whether the browser has any tab. Asked of the browser itself, so it needs
     /// no page that still answers.
+    #[cfg_attr(
+        all(windows, not(windows_agent_browser_reviewed)),
+        allow(
+            dead_code,
+            reason = "a build without the review key has no sign-in window to watch"
+        )
+    )]
     pub(crate) fn has_open_tab(&mut self, deadline_ms: u64) -> Result<bool, NavigationDriveError> {
         let mut clock = SystemNavigationClock;
         let deadline = clock

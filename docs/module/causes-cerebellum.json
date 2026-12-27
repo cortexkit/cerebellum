@@ -245,7 +245,7 @@
     {
       "code": "mail_text_left",
       "group": "other",
-      "about": "An email's text may be left in Mail as the signature \"Alfonso temporary text\". It's removed once the person opens Mail."
+      "about": "An email's text may be left in Mail as the signature \"Alfonso temporary text\". The signature is removed once the person opens Mail."
     },
     {
       "code": "mail_text_left_no_permission",
@@ -285,7 +285,7 @@
     {
       "code": "permission_dated_ahead",
       "group": "permission",
-      "about": "A permission, a removal or a \"Don't allow\" doesn't count here yet, because its date lies in the future. The person can check the clocks of their computers and phones."
+      "about": "Something that was allowed, revoked or refused doesn't count here yet, because its date lies in the future. The person can check the clocks of their computers and phones."
     },
     {
       "code": "permission_files_unsafe",
@@ -307,12 +307,12 @@
     {
       "code": "permission_gone",
       "group": "not_found",
-      "about": "The permission that the person wanted to confirm isn't there any more, or it doesn't count on several computers. They can look at the list of permissions again."
+      "about": "The permission that the person wanted to confirm isn't there any more, or it counts on one computer only. They can look at the list of permissions again."
     },
     {
       "code": "permission_not_removed",
       "group": "disk",
-      "about": "The permission that the person wants to take back may still count, because the removal couldn't be written to the disk. With removal_not_saved it's the other way round: what was allowed on cards stops counting. They can check that the disk isn't full and try again."
+      "about": "The permission that the person wants to revoke may still count, because that couldn't be written to the disk. With removal_not_saved it's the other way round: what was allowed on cards stops counting. They can check that the disk isn't full and try again."
     },
     {
       "code": "permissions_unreadable",
@@ -375,12 +375,12 @@
     {
       "code": "removal_refused",
       "group": "permission",
-      "about": "A permission that the person took back still counts on this computer, because the removal was refused. Trying again doesn't help, so they need help from somebody."
+      "about": "A permission that the person revoked still counts on this computer, because that was refused. Trying again doesn't help, so they need help from somebody."
     },
     {
       "code": "removal_unfinished",
       "group": "permission",
-      "about": "A permission that the person took back may still count on this computer, because the removal isn't finished. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps."
+      "about": "A permission that the person revoked may still count on this computer, because that isn't finished. It mostly ends by itself in a few minutes; if not, restarting Connected Devices helps."
     },
     {
       "code": "removals_still_checked",

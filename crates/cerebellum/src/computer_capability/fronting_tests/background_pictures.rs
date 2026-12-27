@@ -28,6 +28,7 @@ enum Reading {
     FallbackJpeg {
         scoped: bool,
     },
+    AdministratorForeground,
     Withheld,
 }
 
@@ -41,6 +42,7 @@ impl Reading {
                 | Self::OtherOwnerJpeg
                 | Self::AlreadyFrontJpeg
                 | Self::FallbackJpeg { .. }
+                | Self::AdministratorForeground
                 | Self::Withheld
         )
     }
@@ -88,6 +90,13 @@ impl<const BACKGROUND: bool> CaptureBackend for PictureBackend<BACKGROUND> {
                 });
             }
             Reading::Missing(reason) => return Err(reason),
+            Reading::AdministratorForeground => {
+                assert_eq!(
+                    earlier_attempts, 0,
+                    "preflight must prevent the fronted capture"
+                );
+                return Err(ImageUnavailable::CaptureFailed);
+            }
             Reading::TemporaryJpeg | Reading::OtherOwnerJpeg | Reading::AlreadyFrontJpeg => {
                 panic!("expected the legacy capture")
             }
@@ -352,6 +361,9 @@ async fn read_with_backend<const BACKGROUND: bool>(
     let screen = Screen::new(&desk);
     if matches!(reading, Reading::Withheld) {
         screen.state().panic_in_restore_focus = true;
+    }
+    if matches!(reading, Reading::AdministratorForeground) {
+        screen.state().administrator_in_front = true;
     }
     if matches!(reading, Reading::AlreadyFrontJpeg) {
         desk.state().frontmost = Some(TARGET);
@@ -887,6 +899,31 @@ fn missing(served: &Served, reason: &str) {
     );
     assert_eq!(reply["image_unavailable"]["reason"], reason, "{reply}");
     assert!(reply.get("image").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn administrator_foreground_picture_reply_names_the_refusal_and_keeps_the_tree() {
+    let served = read(Reading::AdministratorForeground, Some(true), true, true).await;
+    missing(&served, "administrator_window_in_front");
+    assert_eq!(served.attempts, 1);
+    assert_eq!(served.reply["fronting"]["fronted"], false);
+    assert_eq!(
+        served.reply["fronting"]["not_fronted_reason"],
+        "administrator_window_in_front"
+    );
+    let encoded: Value =
+        serde_json::from_slice(&crate::tool_result::encode(served.reply).unwrap()).unwrap();
+    let remedy = "A window with administrator rights is in front, for example Task Manager. Windows hides what the person types there, so nothing was sent and no app was brought forward. Ask the person to minimize it or click another window, then try again.";
+    assert!(
+        encoded["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| part["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(remedy))),
+        "{encoded}"
+    );
 }
 
 #[tokio::test]

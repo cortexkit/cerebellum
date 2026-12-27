@@ -88,8 +88,17 @@ impl Browser<'_> {
             .and_then(|line| line.split_whitespace().next())
             .filter(|reference| reference.starts_with('e'))
             .unwrap_or_else(|| panic!("the snapshot has no ref for {label}: {text}"));
-        self.call(json!({"action":"click","snapshot_id":read["snapshot_id"],"ref":reference,
-            "intent":"exercise the synthetic fixture button","severity":{"tier":2,"credential":false,"financial":false}})).await
+        // A busy computer can take seconds to draw a new tab. Nothing is pressed
+        // before that, so the same press can be asked for again.
+        let end = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let reply = self.call(json!({"action":"click","snapshot_id":read["snapshot_id"],"ref":reference,
+                "intent":"exercise the synthetic fixture button","severity":{"tier":2,"credential":false,"financial":false}})).await;
+            if reply["reason"] != "viewport_not_ready" || tokio::time::Instant::now() >= end {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 }
 
@@ -122,7 +131,8 @@ pub(super) async fn real_chrome_user_click_binds_the_words_that_were_read(
                 browser_target: Some(BrowserTarget::UserBrowser),
                 machine_uuid: store.machine_uuid().unwrap().into(),
                 granted_at_ms: now,
-                expires_at_ms: Some(now + 120_000),
+                // A website permission that ends counts only for the card that gave it.
+                expires_at_ms: None,
                 card_ref: Some("fixture-shown-words".into()),
                 max_level: 3,
                 hazards: Vec::new(),

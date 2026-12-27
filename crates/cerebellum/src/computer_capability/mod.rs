@@ -3072,6 +3072,13 @@ fn synthetic_dispatch_refusal(refusal: &DispatchError) -> Value {
     if *refusal == DispatchError::DispatchStopped {
         return quarantine::stopped_before_dispatch_reply();
     }
+    if *refusal == DispatchError::AdministratorWindow {
+        return json!({
+            "outcome": "observer_unavailable",
+            "reason": refusal.reason_code(),
+            "remedy": cerebellum_computer::dispatch::NotFrontedReason::AdministratorWindowInFront.remedy(),
+        });
+    }
     if let DispatchError::Cancelled {
         posts_returned,
         held_state,

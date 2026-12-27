@@ -171,6 +171,9 @@ fn capture_fronted<B: CaptureBackend, D: PlatformDriver>(
     let fronting =
         fronting::hooked_fronting(AppUse::Background, fronting::Purpose::NeedsFront, &ending);
     trace.background_fronting.set(Some(fronting));
+    if report.stop == Some(BracketStop::AdministratorWindow) {
+        return Err(ImageUnavailable::AdministratorWindow);
+    }
     if report.stop == Some(BracketStop::BoundExceeded)
         || (ending.refusal != Some(FrontingStop::FrontFailed)
             && (hooks.cutoff_fired()

@@ -163,11 +163,13 @@ pub(super) fn person_stopped_the_bracket(
 }
 
 pub(super) fn late_restore_settled(record: &Value) -> bool {
-    record["cleanup"] == "restore"
-        && matches!(
-            record["restore"].as_str(),
-            Some("restored" | "skipped_person" | "skipped_coverage")
+    // The late watch hands over its `RestoreStatus` as Rust prints it.
+    record["restore"].as_str().is_some_and(|restore| {
+        matches!(
+            restore.split([' ', '{']).next(),
+            Some("Restored" | "SkippedPerson")
         )
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -444,19 +446,17 @@ mod tests {
 
     #[test]
     fn windows_desk_bracket_expiry_requires_a_definite_late_restore_decision() {
-        for restore in ["restored", "skipped_person", "skipped_coverage"] {
-            assert!(late_restore_settled(&serde_json::json!({
-                "cleanup": "restore", "restore": restore
-            })));
-        }
-        for rejected in [
-            serde_json::json!({"cleanup": "restore", "restore": "failed"}),
-            serde_json::json!({"cleanup": "restore", "restore": "not_needed"}),
-            serde_json::json!({"restore": "restored"}),
-            Value::Null,
-        ] {
-            assert!(!late_restore_settled(&rejected));
-        }
+        use cerebellum_computer::dispatch::RestoreStatus;
+        let settled = |restore: RestoreStatus| {
+            late_restore_settled(&serde_json::json!({"restore": format!("{restore:?}")}))
+        };
+        assert!(settled(RestoreStatus::Restored));
+        assert!(settled(RestoreStatus::SkippedPerson { now_front: Some(7) }));
+        assert!(!settled(RestoreStatus::Failed {
+            left_in_front: Some(7)
+        }));
+        assert!(!settled(RestoreStatus::NotNeeded));
+        assert!(!late_restore_settled(&Value::Null));
     }
 
     #[test]

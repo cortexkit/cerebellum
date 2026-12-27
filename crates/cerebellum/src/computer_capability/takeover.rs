@@ -463,6 +463,11 @@ fn refusal_reply(refusal: &DispatchError) -> Value {
                        the pointer was not taken and nothing more was posted; the request was \
                        not at fault, so retry it unchanged, and report it if it persists",
         }),
+        DispatchError::AdministratorWindow => json!({
+            "outcome": "dispatch_failed",
+            "reason": refusal.reason_code(),
+            "remedy": cerebellum_computer::dispatch::NotFrontedReason::AdministratorWindowInFront.remedy(),
+        }),
         DispatchError::UserSeizedControl { .. } => json!({
             "outcome": "user_seized_control",
             "remedy": "the person used the mouse or keyboard, so the action stopped at once \
@@ -1752,6 +1757,7 @@ where
                             cerebellum_computer::dispatch::BracketStop::FrontFailed
                                 | cerebellum_computer::dispatch::BracketStop::PreviousUnknown
                                 | cerebellum_computer::dispatch::BracketStop::ObserverUnavailable
+                                | cerebellum_computer::dispatch::BracketStop::AdministratorWindow
                                 | cerebellum_computer::dispatch::BracketStop::BoundExceeded
                         )
                     )
@@ -1916,6 +1922,7 @@ mod tests {
             DispatchError::EnvelopeUnrecognized,
             DispatchError::UnsupportedMode,
             DispatchError::ObserverUnavailable,
+            DispatchError::AdministratorWindow,
             DispatchError::SeizeLatencyBoundExceeded,
             DispatchError::IdleGateRefused(IdleGateRefusal::BelowThreshold {
                 threshold_ms: 1_000,
@@ -1953,6 +1960,9 @@ mod tests {
         let observer = refusal_reply(&DispatchError::ObserverUnavailable);
         assert_eq!(observer["outcome"], "dispatch_failed");
         assert_eq!(observer["reason"], "observer_unavailable");
+        let administrator = refusal_reply(&DispatchError::AdministratorWindow);
+        assert_eq!(administrator["outcome"], observer["outcome"]);
+        assert_eq!(administrator["reason"], "administrator_window_in_front");
         let platform = refusal_reply(&DispatchError::Platform);
         assert_eq!(platform["outcome"], "dispatch_failed");
         assert_eq!(platform["reason"], "platform_error");
