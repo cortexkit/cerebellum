@@ -151,10 +151,7 @@ fn record_front(events: Arc<std::sync::Mutex<Vec<&'static str>>>) -> Arc<Picture
             // This test is about the order of the steps. A real bound would end the front
             // early on a test computer that stands still for a moment.
             assert!(bound > 0);
-            gate.set_bound(
-                now + Duration::from_secs(10),
-                now + Duration::from_secs(11),
-            );
+            gate.set_bound(now + Duration::from_secs(10), now + Duration::from_secs(11));
             assert!(hooks.register(
                 previous,
                 target.pid,
