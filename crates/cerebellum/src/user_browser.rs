@@ -4678,7 +4678,7 @@ mod tab_site;
 mod typing;
 mod unconfirmed_read;
 mod unproven;
-mod website_offer;
+pub(crate) mod website_offer;
 
 #[cfg(test)]
 pub(crate) mod tests;

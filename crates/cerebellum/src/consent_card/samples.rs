@@ -1,6 +1,5 @@
-//! One card of every kind and choice about apps, the whole computer, the mouse,
-//! logins and the Fonso's own browser, built by the functions that production
-//! calls, with made-up names.
+//! One card of every kind and choice, built by the functions that production calls,
+//! with made-up names.
 //!
 //! `tests/fixtures/consent-card-samples-v1.json` holds what each card said when it
 //! was recorded. A person decides by these texts, so none may change by accident.
@@ -19,6 +18,9 @@ use crate::computer_grants::{
 };
 use crate::launch_recovery::{ClearPreview, ProcessReading, ProfileEvidence, SingletonLockReading};
 
+mod abilities;
+mod websites;
+
 const RECORDED: &str = include_str!("../../tests/fixtures/consent-card-samples-v1.json");
 
 /// The id under which a macOS terminal is known. The samples show it on every
@@ -27,7 +29,8 @@ const TERMINAL: &str = "com.mitchellh.ghostty";
 
 pub(super) struct Sample {
     pub name: &'static str,
-    pub kind: CardKind,
+    /// `None` for a card that isn't made from a body: an email or an ability.
+    pub kind: Option<CardKind>,
     pub body: Value,
 }
 
@@ -90,10 +93,10 @@ fn computer_cards() -> Vec<Sample> {
     let runtime = "com.apple.python3";
     let card = |name, need: GrantNeed, offered: &[&'static str], changed, fonso| Sample {
         name,
-        kind: match need {
+        kind: Some(match need {
             GrantNeed::App { .. } => CardKind::AppControl,
             GrantNeed::Takeover => CardKind::Takeover,
-        },
+        }),
         body: computer_grants::sample_question(&need, offered, changed, fonso),
     };
     let all = [
@@ -199,7 +202,7 @@ fn computer_cards() -> Vec<Sample> {
         #[cfg(takeover_timed_approval_reviewed)]
         Sample {
             name: "mouse-in-one-app",
-            kind: CardKind::Takeover,
+            kind: Some(CardKind::Takeover),
             body: computer_grants::sample_timed_question(
                 "Editor",
                 "com.example.Editor",
@@ -209,7 +212,7 @@ fn computer_cards() -> Vec<Sample> {
         #[cfg(target_os = "linux")]
         Sample {
             name: "app-with-accessibility",
-            kind: CardKind::AppControl,
+            kind: Some(CardKind::AppControl),
             body: computer_grants::linux_accessibility::with_disclosure(
                 computer_grants::sample_question(&editor(), &["allow_30m", "deny"], false, None),
                 Some(false),
@@ -260,7 +263,7 @@ fn login_cards() -> Vec<Sample> {
     vec![
         Sample {
             name: "login-import-from-every-browser",
-            kind: CardKind::LoginImport,
+            kind: Some(CardKind::LoginImport),
             body: crate::login_import::import_question(
                 "https://shop.example",
                 "shop.example",
@@ -269,7 +272,7 @@ fn login_cards() -> Vec<Sample> {
         },
         Sample {
             name: "login-import-by-hand-only",
-            kind: CardKind::LoginImport,
+            kind: Some(CardKind::LoginImport),
             body: crate::login_import::import_question(
                 "https://shop.example",
                 "shop.example",
@@ -278,12 +281,12 @@ fn login_cards() -> Vec<Sample> {
         },
         Sample {
             name: "login-capture",
-            kind: CardKind::LoginCapture,
+            kind: Some(CardKind::LoginCapture),
             body: capture("https://shop.example/login", "https://shop.example/"),
         },
         Sample {
             name: "login-capture-with-other-pages",
-            kind: CardKind::LoginCapture,
+            kind: Some(CardKind::LoginCapture),
             body: capture(
                 "https://accounts.shop.example/login",
                 "https://shop.example/orders?id=1234",
@@ -295,7 +298,7 @@ fn login_cards() -> Vec<Sample> {
 fn browser_cards() -> Vec<Sample> {
     let stuck = |name, launched_at: Option<u64>, processes, singleton_lock| Sample {
         name,
-        kind: CardKind::StuckProfileClearance,
+        kind: Some(CardKind::StuckProfileClearance),
         body: crate::management::launch_recovery_clear_question(&ClearPreview {
             agent_project_id: "project-1".into(),
             profile_uuid: "7f0c2a8e-0000-4000-8000-000000000001".into(),
@@ -313,12 +316,12 @@ fn browser_cards() -> Vec<Sample> {
     vec![
         Sample {
             name: "browser-profiles-moved",
-            kind: CardKind::ProfileReidentification,
+            kind: Some(CardKind::ProfileReidentification),
             body: crate::management::sample_rebind_question("/home/ada/browser/profiles", 3, false),
         },
         Sample {
             name: "browser-profiles-moved-on-windows",
-            kind: CardKind::ProfileReidentification,
+            kind: Some(CardKind::ProfileReidentification),
             body: crate::management::sample_rebind_question("C:\\ada\\browser\\profiles", 1, true),
         },
         stuck(
@@ -364,17 +367,39 @@ pub(super) fn all() -> Vec<Sample> {
     let mut cards = computer_cards();
     cards.extend(login_cards());
     cards.extend(browser_cards());
+    cards.extend(websites::cards());
+    #[cfg(mail_reviewed)]
+    cards.extend(
+        crate::ability_use::host_command::mail::sample_cards()
+            .into_iter()
+            .map(|(name, params)| Sample {
+                name,
+                kind: None,
+                body: json!({ "params": params }),
+            }),
+    );
+    cards.extend(abilities::cards());
     // A Windows build that contains the Fonso browser says one more sentence about
     // capturing a login. Its card is in `login-capture-windows-release.json`.
     #[cfg(all(windows, windows_agent_browser_reviewed))]
-    cards.retain(|sample| sample.kind != CardKind::LoginCapture);
+    cards.retain(|sample| sample.kind != Some(CardKind::LoginCapture));
     cards
 }
+
+/// A card with more sites than one value can name.
+pub(super) const TOO_MANY_SITES: &str = "websites-too-many";
+/// A card with as many mailboxes as Approvals takes, and more left out.
+pub(super) const TOO_MANY_MAILBOXES: &str = "ability-mailboxes-too-many";
 
 fn shown(sample: &Sample) -> Value {
     let params = sample.body["params"].to_string();
     let terminal = computer_grants::terminal_apps::FIXTURE;
-    serde_json::from_str(&params.replace(terminal, TERMINAL)).unwrap()
+    let params = params.replace(terminal, TERMINAL);
+    if sample.name == TOO_MANY_MAILBOXES {
+        // Its 500 rows would only make the recording hard to read.
+        return json!({ "sha256": super::tests::sha256_hex(params.as_bytes()) });
+    }
+    serde_json::from_str(&params).unwrap()
 }
 
 #[test]

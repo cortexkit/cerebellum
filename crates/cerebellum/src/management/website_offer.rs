@@ -525,6 +525,52 @@ pub(crate) fn website_option(
     }
 }
 
+/// The public sites that a card with these choices offers beside its own sites.
+#[cfg(test)]
+pub(crate) fn public_of(
+    site: WebsiteAccessOffer,
+    choices: &[BrowserGrantChoice],
+) -> Option<WebsiteAccessOffer> {
+    let ids: Vec<_> = choices.iter().map(|choice| choice.option_id()).collect();
+    let hazards = site.hazards().iter().copied().collect();
+    all_public_offer(site.severity(), &hazards, &ids).unwrap()
+}
+
+/// The card that production files for these sites and choices, for tests of cards.
+#[cfg(test)]
+pub(crate) fn sample_question(
+    origins: &[&str],
+    site: WebsiteAccessOffer,
+    choices: &[BrowserGrantChoice],
+    escalation: bool,
+    reach: &Reach,
+    embedded_local_page: bool,
+) -> Value {
+    let pending = PendingBrowserGrant {
+        can_record: true,
+        holder: None,
+        conversation_key: "conversation".into(),
+        authorized_origins: origins.iter().map(|&origin| origin.into()).collect(),
+        disclosed_hazards: site.hazards().iter().copied().collect(),
+        severity: site.severity(),
+        choices: choices.to_vec(),
+        frozen_subject: None,
+        reach: reach.clone(),
+        standing_agent: None,
+        embedded_local_page,
+    };
+    let lasting = choices.iter().copied().filter(|one| one.lasting());
+    let offers = match reach {
+        Reach::Unsaid => Offers::new(),
+        Reach::ThisComputer => lasting.map(|one| (one, Counts::ThisComputer)).collect(),
+        Reach::AllComputers(computers) => lasting
+            .map(|one| (one, Counts::AllComputers(json!({"computers": computers}))))
+            .collect(),
+    };
+    let public = public_of(site, choices);
+    render_question(&pending, site, public, Urgency::High, escalation, offers)
+}
+
 fn render_question(
     pending: &PendingBrowserGrant,
     site: WebsiteAccessOffer,

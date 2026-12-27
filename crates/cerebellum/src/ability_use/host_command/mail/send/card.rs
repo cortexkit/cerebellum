@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
+#[cfg(all(test, mail_address_reviewed))]
+use cerebellum_ability::mail_reply::Sign;
 use serde_json::{json, Value};
 use tokio::{sync::oneshot, time::Instant};
 
@@ -191,6 +193,71 @@ pub(super) async fn open(
         return Err(Refusal::new("consent_unavailable"));
     }
     Ok(route)
+}
+
+/// Each card about an email, for tests of cards.
+#[cfg(all(test, mail_reviewed))]
+pub(crate) fn samples() -> Vec<(&'static str, Value)> {
+    let recipient = "anna@example.com";
+    let label = || always_label(recipient).unwrap();
+    let here = || always_here_label(recipient).unwrap();
+    let text = "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve.";
+    let shown = |card: Card, always| {
+        let preview = Preview {
+            review_id: "00000000000000000000000000000001".into(),
+            text: text.into(),
+            always,
+        };
+        preview.render(&card, 10_000)
+    };
+    let once = |label| {
+        Some(Always {
+            label,
+            everywhere: None,
+        })
+    };
+    let everywhere = Always {
+        label: label(),
+        everywhere: Some(Everywhere {
+            grant: json!({"computers": ["studio", "laptop"]}),
+            local_label: here(),
+            choice: MailChoice::new("agent-cedar", "ada@example.com", recipient).unwrap(),
+            grants: Arc::new(AgentGrants::in_memory(None)),
+        }),
+    };
+    vec![
+        ("email", shown(Card::SEND, None)),
+        ("email-always", shown(Card::SEND, once(label()))),
+        (
+            "email-always-on-this-computer",
+            shown(Card::SEND, once(here())),
+        ),
+        (
+            "email-always-on-all-computers",
+            shown(Card::SEND, Some(everywhere)),
+        ),
+        #[cfg(mail_address_reviewed)]
+        (
+            "email-reply",
+            shown(super::super::reply::card(&[], false), None),
+        ),
+        #[cfg(mail_address_reviewed)]
+        (
+            "email-reply-with-notes",
+            shown(
+                super::super::reply::card(
+                    &[Sign::Answered, Sign::Unchecked, Sign::Automatic],
+                    true,
+                ),
+                None,
+            ),
+        ),
+        #[cfg(mail_address_reviewed)]
+        (
+            "email-reply-not-proven",
+            shown(super::super::reply::card(&[Sign::NotProven], false), None),
+        ),
+    ]
 }
 
 /// What a granting answer allows.

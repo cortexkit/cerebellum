@@ -111,6 +111,9 @@ fn list_of_phrases() -> cortexkit_causes::CauseList {
 #[test]
 fn the_facts_cover_every_text_of_each_card() {
     for sample in samples::all() {
+        let Some(kind) = sample.kind else {
+            continue;
+        };
         let words = sample.body.get("words");
         let words = words.unwrap_or_else(|| panic!("{}: only in English", sample.name));
         assert_words_cover(sample.name, &sample.body["params"], words);
@@ -123,7 +126,7 @@ fn the_facts_cover_every_text_of_each_card() {
                 ..Default::default()
             };
             let deadline = Duration::from_secs(60);
-            let filed = FixtureCard::from_body(sample.kind, &sample.body, deadline, None, None)
+            let filed = FixtureCard::from_body(kind, &sample.body, deadline, None, None)
                 .unwrap_or_else(|error| panic!("{}: {error:?}", sample.name))
                 .for_features(features);
             assert_words_cover(sample.name, &filed.params, &filed.params["words"]);

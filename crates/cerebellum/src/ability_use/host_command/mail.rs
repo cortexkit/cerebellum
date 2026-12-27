@@ -53,6 +53,8 @@ use kind::{Kind, NewEmail};
 #[cfg(mail_address_reviewed)]
 pub(crate) use reply::ReplyRequest;
 pub(super) use restart::{add_restarted_first, AUTOMATION_TIME};
+#[cfg(all(test, mail_reviewed))]
+pub(crate) use send::sample_cards;
 pub(super) use send::Services as SendServices;
 use text::hold;
 pub(super) use text::Temporary;

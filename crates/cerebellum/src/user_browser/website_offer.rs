@@ -137,7 +137,7 @@ impl Context<'_> {
     }
 }
 
-fn site_question(
+pub(crate) fn site_question(
     origin: &str,
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,
