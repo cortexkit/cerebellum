@@ -23,6 +23,13 @@ extern "C" {
 /// Read the major component of the running macOS product version, not the
 /// Darwin kernel version or the SDK version.
 pub fn macos_major_version() -> io::Result<u32> {
+    macos_version().map(|(major, _)| major)
+}
+
+/// Read the major and minor component of the running macOS product version. The
+/// first release of a major version has no minor component of its own on some
+/// systems; it's read as 0.
+pub fn macos_version() -> io::Result<(u32, u32)> {
     let mut buffer = [0u8; 64];
     let mut len = buffer.len();
     // SAFETY: the name is NUL-terminated, the buffer has `len` writable bytes,
@@ -39,7 +46,7 @@ pub fn macos_major_version() -> io::Result<u32> {
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
-    buffer.get(..len).and_then(product_major).ok_or_else(|| {
+    buffer.get(..len).and_then(product_version).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "unreadable macOS product version",
@@ -47,13 +54,16 @@ pub fn macos_major_version() -> io::Result<u32> {
     })
 }
 
-fn product_major(version: &[u8]) -> Option<u32> {
+fn product_version(version: &[u8]) -> Option<(u32, u32)> {
     let version = CStr::from_bytes_with_nul(version).ok()?.to_str().ok()?;
-    let major = version.split('.').next()?;
-    if !major.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    major.parse::<u32>().ok().filter(|major| *major > 0)
+    let mut parts = version.split('.');
+    let number = |part: &str| {
+        // `parse` takes a sign, too.
+        let digits = part.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| part.parse::<u32>().ok()).flatten()
+    };
+    let major = number(parts.next()?).filter(|major| *major > 0)?;
+    Some((major, parts.next().map_or(Some(0), number)?))
 }
 
 /// Read the name of the current default time zone. This is the system zone
@@ -73,11 +83,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_the_product_version_major_without_a_kernel_version_conversion() {
-        assert_eq!(product_major(b"14.6.1\0"), Some(14));
-        assert_eq!(product_major(b"26.0\0"), Some(26));
-        for version in [b"\0".as_slice(), b"0.1\0", b"+14.2\0", b"14.2", b"\xff\0"] {
-            assert_eq!(product_major(version), None);
+    fn parses_the_product_version_without_a_kernel_version_conversion() {
+        assert_eq!(product_version(b"14.6.1\0"), Some((14, 6)));
+        assert_eq!(product_version(b"27.3\0"), Some((27, 3)));
+        assert_eq!(product_version(b"27\0"), Some((27, 0)));
+        for version in [
+            b"\0".as_slice(),
+            b"0.1\0",
+            b"+14.2\0",
+            b"27.+3\0",
+            b"27.\0",
+            b"14.2",
+            b"\xff\0",
+        ] {
+            assert_eq!(product_version(version), None);
         }
     }
 

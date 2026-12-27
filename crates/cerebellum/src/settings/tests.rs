@@ -509,7 +509,8 @@ fn permission_notices_are_on_by_default_and_only_in_reviewed_builds() {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
             pane,
-            "Device Control and Data Access (called Accessibility before macOS 27)"
+            "System & App Protection Override (Device Control and Data Access before macOS 27.3, \
+             Accessibility before macOS 27)"
         );
         assert!(config_apply(&view).unwrap().permission_notices);
         view.effective["computer_use"]["permission_notices"] = json!(false);
