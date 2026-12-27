@@ -8233,7 +8233,7 @@ async fn an_invalid_origin_is_recorded_absent_with_its_marker_and_never_refuses_
     let record = stored_record(&storage, "pf:invalid-1");
     assert_eq!(
         record["origin"],
-        json!({"status": cerebellum_core::journal::ORIGIN_INVALID_MARKER}),
+        json!({"status": "origin_invalid"}),
         "{record}"
     );
     // Other tests in this binary may count too, so only growth is checked.

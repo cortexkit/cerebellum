@@ -133,7 +133,7 @@ fn a_file_cut_at_any_byte_holds_every_complete_step() {
         let state = read.unwrap_or_else(|error| panic!("cut at {cut}: {error:?}"));
         assert_eq!(state, states[complete], "cut at {cut}");
         let next = state.next_sequence;
-        let mut reopened = JournalBinding::new_without_policies(
+        let mut reopened = JournalBinding::new(
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 100_000,
@@ -164,7 +164,7 @@ fn the_step_after_an_unfinished_line_writes_the_older_form() {
     std::fs::write(&path, torn).unwrap();
 
     let storage = FilesystemJournalStorage::new(&path);
-    let mut journal = JournalBinding::new_without_policies(
+    let mut journal = JournalBinding::new(
         FixtureCodec,
         JournalConfig {
             journal_retention_bytes: 100_000,

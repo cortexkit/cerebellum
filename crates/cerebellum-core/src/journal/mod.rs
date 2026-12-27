@@ -1,8 +1,7 @@
-//! Neutral journal lifecycle, accounting, recovery, and publication.
+//! Durable reservations and recovery for browser launches.
 //!
-//! The lifecycle owns durable state transitions and stores opaque adapter
-//! material. Codecs, redactors, and severity tables remain policy bindings; the
-//! types in this module do not interpret their bytes.
+//! The journal accounts for every retained record and stores launch payloads
+//! as opaque bytes. Recovery and retention use the same state as the writer.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -12,59 +11,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::SessionKind;
 
+use legacy_metadata::{SeverityInputs, SeverityRecord};
 use step::{Accounting, Change, Eviction};
 
 mod appended;
-pub mod codec;
-pub mod origin;
-pub mod redaction;
-pub mod refusal_ring;
-pub mod recovery {
-    pub use super::{CoreRecoveryOutcome, RecoveryAction, RecoveryClassification, TerminalKind};
-}
-pub mod reservation {
-    pub use super::{
-        Committed, CompletedResult, DispatchCommitmentToken, DispatchMaterial,
-        FinalContextAssociation, RejectionMaterial, ReservationHandle,
-    };
-}
-pub mod store {
-    pub use super::{
-        BindingError, DurableState, JournalBinding, JournalConfig, JournalError, JournalStatus,
-    };
-    pub type JournalStore<C, R = (), T = (), S = super::InMemoryJournalStorage> =
-        super::JournalBinding<C, R, T, S>;
-}
-pub mod severity;
+mod codec;
+mod legacy_metadata;
+mod origin;
 mod step;
-pub mod storage;
+mod storage;
 
-pub use codec::{
-    CompletionInput, DispatchedInput, EncodedJournalState, JournalCodecError, PlaneJournalCodec,
-    ProvisionalInput, RecoveryTerminalInput, ReducedTerminalInput, RejectionInput,
-};
+pub use codec::{EncodedJournalState, JournalCodecError, PlaneJournalCodec};
 pub use origin::{
     message_position_from_request_member, message_position_invalid_count, origin_invalid_count,
-    CallOriginRecord, ComputerOrderRecord, ComputerOrdering, OriginCarrier, MESSAGE_INDEX_MAX,
-    ORIGIN_INVALID_MARKER, ORIGIN_MODULE_ID_MAX_LEN,
-};
-pub use redaction::{redact_then_truncate, RedactionUnavailable, Redactor};
-pub use refusal_ring::{
-    CallerRefusalHistory, RefusalRecord, RefusalRing, RefusalRingConfig, RefusalRingError,
-    RefusalRingState, REFUSAL_RING_FORMAT,
-};
-pub use severity::{
-    taxonomy_digest, EffectClass, IsolationClass, ObservabilityClass, SeverityInputs,
-    SeverityRecord, SeverityTaxonomy, TaxonomyError, ValidatedSeverityTaxonomy,
+    CallOriginRecord, ComputerOrderRecord, ComputerOrdering, OriginCarrier,
 };
 pub use storage::{
     journal_data_path, FilesystemJournalStorage, InMemoryJournalStorage, JournalStorage,
     AUDIT_JOURNAL_FORMAT,
 };
-
-pub type ActionObligationId = u64;
-pub type AttachmentRevision = u64;
-pub type PublicationCursor = u64;
 
 /// The neutral identity stamped before an obligation is created.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,8 +50,8 @@ pub struct JournalIdentity {
     /// model message identifier is persisted.
     #[serde(default, skip_serializing_if = "ComputerOrderRecord::is_legacy")]
     pub computer_order: Option<ComputerOrderRecord>,
-    /// The request this obligation serves, marked when its dispatch is
-    /// committed. Never persisted; a reloaded identity carries a detached one.
+    /// Marks tool effects at the call site. Because the witness isn't stored,
+    /// reloading a record cannot mark any live request.
     #[serde(skip)]
     pub witness: crate::dispatch_witness::DispatchWitness,
 }
@@ -254,8 +219,7 @@ pub enum LifecycleState {
     Cancelled,
 }
 
-/// Durable terminal transition kinds. The publication cursor is independent of
-/// the obligation identifier.
+/// Durable terminal transition kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalKind {
@@ -283,19 +247,6 @@ pub enum RecoveryAction {
     DispatchFinalized,
 }
 
-pub type CoreRecoveryClassification = RecoveryClassification;
-pub type CoreRecoveryAction = RecoveryAction;
-
-/// Recovery result returned without exposing adapter payload types.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreRecoveryOutcome {
-    pub action_obligation_id: u64,
-    pub classification: RecoveryClassification,
-    pub terminal_kind: TerminalKind,
-    pub recovery_action: RecoveryAction,
-    pub attachments: Vec<ObligationAttachment>,
-}
-
 /// Opaque attachment stored against one obligation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObligationAttachment {
@@ -313,19 +264,18 @@ pub struct ObligationAuditRecord {
     pub descriptor_bytes: Vec<u8>,
     pub codec_id: String,
     pub attachment_slots: Vec<ObligationAttachment>,
-    pub severity_inputs: Option<SeverityInputs>,
-    pub severity: Option<SeverityRecord>,
     pub reason: Option<JournalReason>,
     pub recovery_supplied_terminal: bool,
 }
 
-/// Durable position in the terminal publication feed.
+/// A terminal change charged to retention, even when cancellation leaves no
+/// entry. The cursor orders changes independently of reservation numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TerminalTransition {
-    pub cursor: u64,
-    pub action_obligation_id: u64,
-    pub kind: TerminalKind,
+struct TerminalTransition {
+    cursor: u64,
+    action_obligation_id: u64,
+    kind: TerminalKind,
 }
 
 /// The value returned by a successful reservation.
@@ -335,10 +285,6 @@ pub struct ReservationHandle {
 }
 
 impl ReservationHandle {
-    pub fn action_obligation_id(self) -> u64 {
-        self.action_obligation_id
-    }
-
     pub fn sequence(self) -> u64 {
         self.action_obligation_id
     }
@@ -351,49 +297,30 @@ pub struct DispatchCommitmentToken {
 }
 
 impl DispatchCommitmentToken {
-    pub fn action_obligation_id(self) -> u64 {
-        self.action_obligation_id
-    }
-
     pub fn sequence(self) -> u64 {
         self.action_obligation_id
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Committed;
-
-/// Opaque dispatch material and normalized policy inputs.
+/// Dispatch payload and the metadata carried with it in the stored record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DispatchMaterial {
+struct DispatchMaterial {
     #[serde(with = "crate::serde_base64::bytes")]
-    pub dispatch_material: Vec<u8>,
-    pub severity_inputs: Option<SeverityInputs>,
+    dispatch_material: Vec<u8>,
+    severity_inputs: Option<SeverityInputs>,
     #[serde(with = "crate::serde_base64::bytes")]
-    pub grant_decision: Vec<u8>,
+    grant_decision: Vec<u8>,
     #[serde(with = "crate::serde_base64::optional_bytes")]
-    pub governing_observation: Option<Vec<u8>>,
-}
-
-/// Opaque completed result and final-context association.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompletedResult {
-    pub completed_result: Vec<u8>,
-}
-
-/// Opaque final-context association captured at completion time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FinalContextAssociation {
-    pub final_context: Vec<u8>,
+    governing_observation: Option<Vec<u8>>,
 }
 
 /// Opaque pre-dispatch rejection material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RejectionMaterial {
+struct RejectionMaterial {
     #[serde(with = "crate::serde_base64::bytes")]
-    pub rejection_material: Vec<u8>,
+    rejection_material: Vec<u8>,
 }
 
 /// What an earlier build saved on a reservation right before the step that
@@ -480,43 +407,29 @@ impl DurableState {
     }
 }
 
-/// Durable journal mechanics bound to one codec, policy set, and storage.
-pub struct JournalBinding<C, R = (), T = (), S = InMemoryJournalStorage> {
+/// Durable journal mechanics bound to one codec and storage.
+pub struct JournalBinding<C, S = InMemoryJournalStorage> {
     codec: C,
-    redactor: Option<R>,
-    severity_taxonomy: Option<T>,
     config: JournalConfig,
     storage: S,
     state: DurableState,
     sums: Accounting,
-    /// Failures armed by tests, by the point that fails.
-    faults: BTreeMap<String, usize>,
+    fail_next_finalization: bool,
 }
 
-impl<C, R, T, S> JournalBinding<C, R, T, S>
+impl<C, S> JournalBinding<C, S>
 where
     C: PlaneJournalCodec,
-    R: Redactor,
-    T: SeverityTaxonomy,
     S: JournalStorage,
 {
-    /// Open the binding over durable state. Policy bindings are optional and do
-    /// not disable unrelated lifecycle operations when absent.
-    pub fn new(
-        codec: C,
-        redactor: Option<R>,
-        severity_taxonomy: Option<T>,
-        config: JournalConfig,
-        storage: S,
-    ) -> Result<Self, BindingError> {
+    pub fn new(codec: C, config: JournalConfig, storage: S) -> Result<Self, BindingError> {
         config.validate()?;
         let mut state = storage.load().map_err(BindingError::Storage)?;
         if state.next_sequence == 0 {
             state = DurableState::fresh();
             storage.save(&state).map_err(BindingError::Storage)?;
         }
-        // Older writers did not charge the terminal feed. Apply the same
-        // retention policy on reopen before writing that history on each step.
+        // Reopening may find more history than the configured budget permits.
         let mut sums = Accounting::of(&state);
         let eviction = step::trim(&state, &sums, config);
         if !eviction.is_empty() {
@@ -532,18 +445,12 @@ where
         }
         Ok(Self {
             codec,
-            redactor,
-            severity_taxonomy,
             config,
             storage,
             state,
             sums,
-            faults: BTreeMap::new(),
+            fail_next_finalization: false,
         })
-    }
-
-    pub fn config(&self) -> JournalConfig {
-        self.config
     }
 
     /// Raise the storage's format floor for a format the caller is about to
@@ -557,32 +464,6 @@ where
         self.storage
             .raise_format(format)
             .map_err(|_| JournalError::StorageUnavailable)
-    }
-
-    pub fn redactor_available(&self) -> bool {
-        self.redactor.as_ref().is_some_and(Redactor::available)
-    }
-
-    pub fn taxonomy_version(&self) -> Option<&str> {
-        self.severity_taxonomy
-            .as_ref()
-            .map(SeverityTaxonomy::version)
-    }
-
-    pub fn taxonomy_digest(&self) -> Option<&str> {
-        self.severity_taxonomy
-            .as_ref()
-            .map(SeverityTaxonomy::digest)
-    }
-
-    pub fn resolve_severity(&self, inputs: SeverityInputs) -> Option<SeverityRecord> {
-        self.severity_taxonomy
-            .as_ref()
-            .and_then(|taxonomy| taxonomy.resolve(inputs))
-    }
-
-    pub fn redact(&self, input: &str, max_bytes: usize) -> Result<String, RedactionUnavailable> {
-        redact_then_truncate(self.redactor.as_ref(), input, max_bytes)
     }
 
     pub fn next_sequence(&self) -> u64 {
@@ -619,91 +500,14 @@ where
         self.sums.reserved()
     }
 
-    pub fn active_pre_dispatch_count(&self) -> usize {
-        self.state
-            .reservations
-            .values()
-            .filter(|record| record.state == LifecycleState::Active)
-            .count()
-    }
-
-    /// Reservations that were committed and never closed out.
-    ///
-    /// This is the state startup recovery reads as a process that died between
-    /// dispatching and finalizing, so it must be observable independently of
-    /// the export -- which merges finalized entries with `Dispatched`
-    /// reservations and therefore cannot tell the two apart. Byte accounting
-    /// cannot either: a committed reservation and a finalized entry both leave
-    /// nothing held.
-    ///
-    /// Without this, a regression that stopped finalizing would produce phantom
-    /// recovery cases with no test able to notice. Measured: breaking all three
-    /// finalization call sites in the browser plane left its crash-path test
-    /// green.
-    pub fn unfinalized_dispatch_count(&self) -> usize {
-        self.state
-            .reservations
-            .values()
-            .filter(|record| record.state == LifecycleState::Dispatched)
-            .count()
-    }
-
-    pub fn set_oversize_flag(&mut self) {
-        self.state.oversize_flag = true;
-        let _ = self.save();
-    }
-
-    pub fn status(&self) -> JournalStatus {
-        let mut sequences: Vec<u64> = self.state.entries.keys().copied().collect();
-        sequences.extend(
-            self.state
-                .reservations
-                .iter()
-                .filter(|(_, record)| record.state == LifecycleState::Dispatched)
-                .map(|(sequence, _)| *sequence),
-        );
-        sequences.sort_unstable();
-        JournalStatus {
-            entry_count: sequences.len(),
-            oldest_retained_sequence: sequences.first().copied(),
-            newest_retained_sequence: sequences.last().copied(),
-            retained_bytes: self.sums.retained(),
-            active_reservation_count: self.state.reservations.len(),
-            active_reserved_bytes: self.sums.reserved(),
-            oversize_flag: self.state.oversize_flag,
-        }
-    }
-
-    /// Allocate and persist the next sequence number without reserving or
-    /// committing a journal entry for it.
-    pub fn allocate_sequence(&mut self) -> Result<u64, JournalError> {
-        if self.take_fault("advance_allocator") {
-            return Err(JournalError::ReservationFailed);
-        }
-        let sequence = self.state.next_sequence;
-        self.commit(Change {
-            next_sequence: Some(sequence.saturating_add(1)),
-            ..Change::default()
-        })?;
-        Ok(sequence)
-    }
-
     /// Reserve capacity through the codec's provisional representation.
     pub fn reserve(
         &mut self,
         identity: JournalIdentity,
         invocation_descriptor: Vec<u8>,
     ) -> Result<ReservationHandle, JournalError> {
-        if self.take_fault("advance_allocator") {
-            return Err(JournalError::ReservationFailed);
-        }
         let action_obligation_id = self.state.next_sequence;
-        let input = ProvisionalInput {
-            action_obligation_id,
-            identity: identity.clone(),
-            invocation_descriptor: invocation_descriptor.clone(),
-        };
-        let provisional = match self.encode(|codec| codec.encode_provisional(&input)) {
+        let provisional = match self.encode(&invocation_descriptor) {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.skip_sequence(action_obligation_id);
@@ -741,7 +545,8 @@ where
     pub fn commit_dispatched(
         &mut self,
         handle: ReservationHandle,
-        material: DispatchMaterial,
+        payload: Vec<u8>,
+        grant_decision: Vec<u8>,
     ) -> Result<DispatchCommitmentToken, JournalError> {
         let sequence = handle.action_obligation_id;
         let record = self
@@ -758,25 +563,17 @@ where
         if record.state != LifecycleState::Active || record.marker.is_some() {
             return Err(JournalError::InvalidHandle);
         }
-        let input = DispatchedInput {
-            action_obligation_id: sequence,
-            identity: record.identity.clone(),
-            invocation_descriptor: record.invocation_descriptor.clone(),
-            dispatch_material: material.dispatch_material.clone(),
-            severity_inputs: material.severity_inputs,
-            grant_decision: material.grant_decision.clone(),
-            governing_observation: material.governing_observation.clone(),
-        };
-        let encoded = self.encode(|codec| codec.encode_dispatched(&input))?;
-        if self.take_fault("commit_dispatch") {
-            return Err(JournalError::ReservationFailed);
-        }
-        let witness = record.identity.witness.clone();
+        let encoded = self.encode(&payload)?;
         let old_charge = record.charge;
         let mut dispatched_record = record;
         dispatched_record.state = LifecycleState::Dispatched;
         dispatched_record.provisional = encoded;
-        dispatched_record.dispatch = Some(material);
+        dispatched_record.dispatch = Some(DispatchMaterial {
+            dispatch_material: payload,
+            severity_inputs: None,
+            grant_decision,
+            governing_observation: None,
+        });
         let dispatched_charge = refresh_reservation_charge(&mut dispatched_record)?;
         let eviction = self
             .make_room(old_charge, dispatched_charge)
@@ -786,21 +583,17 @@ where
             eviction,
             ..Change::default()
         })?;
-        // Every journal's dispatch commitment passes here, so a commit made for
-        // a request marks that request's witness, and one made under a
-        // detached witness is counted as unattributed.
-        witness.mark_committed();
         Ok(DispatchCommitmentToken {
             action_obligation_id: sequence,
         })
     }
 
-    /// Finalize a pre-dispatch rejection and publish its terminal transition.
+    /// Finalize a pre-dispatch rejection.
     pub fn finalize_rejected(
         &mut self,
         handle: ReservationHandle,
-        material: RejectionMaterial,
-    ) -> Result<Committed, JournalError> {
+        payload: Vec<u8>,
+    ) -> Result<(), JournalError> {
         let sequence = handle.action_obligation_id;
         let record = self
             .state
@@ -811,16 +604,7 @@ where
         if record.state != LifecycleState::Active || record.marker.is_some() {
             return Err(JournalError::InvalidHandle);
         }
-        let input = RejectionInput {
-            action_obligation_id: sequence,
-            identity: record.identity.clone(),
-            invocation_descriptor: record.invocation_descriptor.clone(),
-            rejection_material: material.rejection_material.clone(),
-        };
-        let encoded = self.encode(|codec| codec.encode_rejection(&input))?;
-        if self.take_fault("commit_rejection") {
-            return Err(JournalError::ReservationFailed);
-        }
+        let encoded = self.encode(&payload)?;
         self.finish(TerminalCommit {
             sequence,
             record,
@@ -828,90 +612,7 @@ where
             kind: TerminalKind::RejectedCommitted,
             reason: None,
             recovered: false,
-        })?;
-        Ok(Committed)
-    }
-
-    /// Record something that is already over when it is written, such as an
-    /// event no effect depends on: one save, with the same terminal record as
-    /// reserving first and rejecting next. `material` builds the bytes from
-    /// the sequence number they are stored under. When nothing reached the
-    /// file, the number wasn't used and goes to the next record.
-    pub fn record_finished(
-        &mut self,
-        identity: JournalIdentity,
-        invocation_descriptor: Vec<u8>,
-        material: impl FnOnce(u64) -> Vec<u8>,
-    ) -> Result<u64, JournalError> {
-        if self.take_fault("advance_allocator") {
-            return Err(JournalError::ReservationFailed);
-        }
-        let sequence = self.state.next_sequence;
-        let input = RejectionInput {
-            action_obligation_id: sequence,
-            identity,
-            invocation_descriptor,
-            rejection_material: material(sequence),
-        };
-        let encoded = self.encode(|codec| codec.encode_rejection(&input))?;
-        if self.take_fault("commit_rejection") {
-            return Err(JournalError::ReservationFailed);
-        }
-        let terminal = TerminalRecord {
-            identity: input.identity,
-            invocation_descriptor: input.invocation_descriptor,
-            bytes: encoded.durable_bytes,
-            accounted_size: 0,
-            codec_id: encoded.codec_version,
-            kind: TerminalKind::RejectedCommitted,
-            reason: None,
-            severity_inputs: None,
-            severity: None,
-            attachments: BTreeMap::new(),
-            recovered: false,
-        };
-        self.commit_terminal(sequence, terminal, None)?;
-        Ok(sequence)
-    }
-
-    /// Publish a reduced terminal record without retaining adapter material.
-    pub fn finalize_reduced(
-        &mut self,
-        handle: ReservationHandle,
-        reason: JournalReason,
-    ) -> Result<Committed, JournalError> {
-        let sequence = handle.action_obligation_id;
-        let record = self
-            .state
-            .reservations
-            .get(&sequence)
-            .cloned()
-            .ok_or(JournalError::ObligationUnknown)?;
-        if record.state != LifecycleState::Active || record.marker.is_some() {
-            return Err(JournalError::InvalidHandle);
-        }
-        let input = ReducedTerminalInput {
-            action_obligation_id: sequence,
-            identity: record.identity.clone(),
-            reason,
-            severity_inputs: record
-                .dispatch
-                .as_ref()
-                .and_then(|material| material.severity_inputs),
-        };
-        let encoded = self.encode(|codec| codec.encode_reduced_terminal(&input))?;
-        if self.take_fault("commit_rejection") {
-            return Err(JournalError::ReservationFailed);
-        }
-        self.finish(TerminalCommit {
-            sequence,
-            record,
-            encoded,
-            kind: TerminalKind::RejectedCommitted,
-            reason: Some(reason),
-            recovered: false,
-        })?;
-        Ok(Committed)
+        })
     }
 
     /// Finalize a committed dispatch. A failed write leaves the dispatched
@@ -919,9 +620,8 @@ where
     pub fn finalize_dispatched(
         &mut self,
         token: DispatchCommitmentToken,
-        result: CompletedResult,
-        final_context: FinalContextAssociation,
-    ) -> Result<Committed, JournalError> {
+        result: Vec<u8>,
+    ) -> Result<(), JournalError> {
         let sequence = token.action_obligation_id;
         let record = self
             .state
@@ -932,22 +632,11 @@ where
         if record.state != LifecycleState::Dispatched {
             return Err(JournalError::InvalidHandle);
         }
-        let dispatch = record.dispatch.clone().ok_or(JournalError::InvalidHandle)?;
-        let input = CompletionInput {
-            action_obligation_id: sequence,
-            identity: record.identity.clone(),
-            dispatch_material: dispatch.dispatch_material,
-            completed_result: result.completed_result,
-            final_context: final_context.final_context,
-            severity_inputs: dispatch.severity_inputs,
-            attachments: record
-                .attachments
-                .values()
-                .map(|attachment| attachment.opaque_bytes.clone())
-                .collect(),
-        };
-        let encoded = self.encode(|codec| codec.encode_completion(&input))?;
-        if self.take_fault("commit_finalization") {
+        if record.dispatch.is_none() {
+            return Err(JournalError::InvalidHandle);
+        }
+        let encoded = self.encode(&result)?;
+        if std::mem::take(&mut self.fail_next_finalization) {
             return Err(JournalError::FinalizationPending);
         }
         self.finish(TerminalCommit {
@@ -957,8 +646,7 @@ where
             kind: TerminalKind::FinalizedCommitted,
             reason: None,
             recovered: false,
-        })?;
-        Ok(Committed)
+        })
     }
 
     /// A handle for a reservation that is still active in the durable state,
@@ -1027,7 +715,7 @@ where
         Ok(revision)
     }
 
-    /// Recover every active reservation from durable opaque material.
+    /// Identify the durable state of a reservation before attempting recovery.
     pub fn classify(&self, action_obligation_id: u64) -> Option<RecoveryClassification> {
         let record = self.state.reservations.get(&action_obligation_id)?;
         if record.state == LifecycleState::Dispatched {
@@ -1044,30 +732,13 @@ where
         }
     }
 
-    pub fn recover_one(&mut self, action_obligation_id: u64) -> Option<CoreRecoveryOutcome> {
-        self.recover_active()
-            .into_iter()
-            .find(|outcome| outcome.action_obligation_id == action_obligation_id)
-    }
-
-    pub fn recover_active(&mut self) -> Vec<CoreRecoveryOutcome> {
-        let sequences: Vec<u64> = self.state.reservations.keys().copied().collect();
-        sequences
-            .into_iter()
-            .filter_map(|sequence| self.recover_record(sequence))
-            .collect()
-    }
-
     /// Terminalize exactly one active reservation, leaving every other active
     /// reservation untouched.
     ///
-    /// A plane whose recovery can fail for one record and succeed for another
-    /// needs this: a record whose external effect could not be settled must
-    /// stay active so the next start retries it, while its neighbours are
-    /// consumed. `None` means the sequence is not active or could not be
-    /// terminalized durably. Unlike `recover_one`, which recovers every active
-    /// record and reports one, this consumes only the named record.
-    pub fn recover_record(&mut self, sequence: u64) -> Option<CoreRecoveryOutcome> {
+    /// A browser that may still be running must keep its reservation so the
+    /// next start retries recovery, even when its neighbours can be consumed.
+    /// `None` means the sequence is not active or could not be settled durably.
+    pub fn recover_record(&mut self, sequence: u64) -> Option<RecoveryAction> {
         self.recover_record_with_cancelled_evidence(sequence, false)
     }
 
@@ -1077,7 +748,7 @@ where
     pub fn recover_record_preserving_cancelled_evidence(
         &mut self,
         sequence: u64,
-    ) -> Option<CoreRecoveryOutcome> {
+    ) -> Option<RecoveryAction> {
         self.recover_record_with_cancelled_evidence(sequence, true)
     }
 
@@ -1085,21 +756,9 @@ where
         &mut self,
         sequence: u64,
         preserve_cancelled_evidence: bool,
-    ) -> Option<CoreRecoveryOutcome> {
+    ) -> Option<RecoveryAction> {
+        let classification = self.classify(sequence)?;
         let record = self.state.reservations.get(&sequence).cloned()?;
-        let classification = if record.state == LifecycleState::Dispatched {
-            RecoveryClassification::ProvisionalDispatched
-        } else {
-            match record.marker {
-                None => RecoveryClassification::UnmarkedOrphan,
-                Some(ReservationMarker::Rejection(_)) | Some(ReservationMarker::Reduced(_)) => {
-                    RecoveryClassification::FailedRejection
-                }
-                Some(ReservationMarker::DispatchCommitment) => {
-                    RecoveryClassification::FailedCommitment
-                }
-            }
-        };
         match classification {
             RecoveryClassification::ProvisionalDispatched => {
                 self.recover_dispatched(sequence, record)
@@ -1108,10 +767,10 @@ where
             RecoveryClassification::UnmarkedOrphan | RecoveryClassification::FailedCommitment
                 if preserve_cancelled_evidence =>
             {
-                self.cancel_recovery_preserving_evidence(sequence, record, classification)
+                self.cancel_recovery_preserving_evidence(sequence, record)
             }
             RecoveryClassification::UnmarkedOrphan | RecoveryClassification::FailedCommitment => {
-                self.cancel_recovery(sequence, record, classification)
+                self.cancel_recovery(sequence, record.charge)
             }
         }
     }
@@ -1131,15 +790,6 @@ where
                 descriptor_bytes: record.invocation_descriptor.clone(),
                 codec_id: record.codec_id.clone(),
                 attachment_slots: attachments_from(&record.attachments),
-                severity_inputs: record
-                    .dispatch
-                    .as_ref()
-                    .and_then(|material| material.severity_inputs),
-                severity: record
-                    .dispatch
-                    .as_ref()
-                    .and_then(|material| material.severity_inputs)
-                    .and_then(|inputs| self.resolve_severity(inputs)),
                 reason: None,
                 recovery_supplied_terminal: false,
             });
@@ -1147,180 +797,68 @@ where
         Err(JournalError::ObligationUnknown)
     }
 
-    pub fn read_obligation_record(
-        &self,
-        action_obligation_id: u64,
-    ) -> Result<ObligationAuditRecord, JournalError> {
-        self.read_obligation_audit(action_obligation_id)
+    /// Inject a finalization failure for the browser launch retry test.
+    #[doc(hidden)]
+    pub fn fail_next_finalization_for_test(&mut self) {
+        self.fail_next_finalization = true;
     }
 
-    pub fn terminal_transitions(
-        &self,
-        after_cursor: u64,
-    ) -> Result<Vec<TerminalTransition>, JournalError> {
-        Ok(self
-            .state
-            .transitions
-            .iter()
-            .filter(|transition| transition.cursor > after_cursor)
-            .copied()
-            .collect())
-    }
-
-    /// Make the next `count` passes through `point` fail, for tests. The
-    /// schedule belongs to this binding and never reaches storage.
-    pub fn arm_fault(&mut self, point: impl Into<String>, count: usize) {
-        self.faults.insert(point.into(), count);
-    }
-
-    pub fn oversize_flag(&self) -> bool {
-        self.state.oversize_flag
-    }
-
-    pub fn export_bytes(&self) -> Vec<u8> {
-        let mut records: Vec<(u64, &[u8])> = self
-            .state
+    /// Read the exact result bytes for browser launch round-trip tests.
+    #[doc(hidden)]
+    pub fn terminal_bytes_for_test(&self, sequence: u64) -> Option<&[u8]> {
+        self.state
             .entries
-            .iter()
-            .map(|(sequence, entry)| (*sequence, entry.bytes.as_slice()))
-            .collect();
-        records.extend(
-            self.state
-                .reservations
-                .iter()
-                .filter(|(_, record)| record.state == LifecycleState::Dispatched)
-                .map(|(sequence, record)| (*sequence, record.provisional.durable_bytes.as_slice())),
-        );
-        records.sort_by_key(|(sequence, _)| *sequence);
-        records
-            .into_iter()
-            .flat_map(|(_, bytes)| bytes.iter().copied())
-            .collect()
-    }
-
-    pub fn export(&self) -> String {
-        String::from_utf8_lossy(&self.export_bytes()).into_owned()
-    }
-
-    pub fn retention_get(&self) -> JournalConfig {
-        self.config
-    }
-
-    pub fn retention_set(&mut self, config: JournalConfig) -> Result<JournalConfig, JournalError> {
-        config
-            .validate()
-            .map_err(|_| JournalError::StorageUnavailable)?;
-        let eviction = step::make_room(&self.state, &self.sums, 0, 0, config)
-            .ok_or(JournalError::ReservationFailed)?;
-        self.commit(Change {
-            eviction,
-            oversize_flag: Some(false),
-            ..Change::default()
-        })?;
-        self.config = config;
-        Ok(config)
+            .get(&sequence)
+            .map(|entry| entry.bytes.as_slice())
     }
 
     fn recover_dispatched(
         &mut self,
         sequence: u64,
         record: ReservationRecord,
-    ) -> Option<CoreRecoveryOutcome> {
-        let dispatch = record.dispatch.clone()?;
-        let input = RecoveryTerminalInput {
-            action_obligation_id: sequence,
-            identity: record.identity.clone(),
-            dispatch_material: dispatch.dispatch_material,
-            invocation_descriptor: record.invocation_descriptor.clone(),
-            severity_inputs: dispatch.severity_inputs,
-            attachments: record
-                .attachments
-                .values()
-                .map(|attachment| attachment.opaque_bytes.clone())
-                .collect(),
-            classification: RecoveryClassification::ProvisionalDispatched,
-        };
-        let encoded = self
-            .encode(|codec| codec.encode_recovery_terminal(&input))
-            .ok()?;
+    ) -> Option<RecoveryAction> {
+        let dispatch = record.dispatch.as_ref()?;
+        let encoded = self.encode(&dispatch.dispatch_material).ok()?;
         self.finish(TerminalCommit {
             sequence,
-            record: record.clone(),
+            record,
             encoded,
             kind: TerminalKind::RecoveryDispatchFinalized,
             reason: Some(JournalReason::InterruptedAfterDispatch),
             recovered: true,
         })
         .ok()?;
-        Some(CoreRecoveryOutcome {
-            action_obligation_id: sequence,
-            classification: RecoveryClassification::ProvisionalDispatched,
-            terminal_kind: TerminalKind::RecoveryDispatchFinalized,
-            recovery_action: RecoveryAction::DispatchFinalized,
-            attachments: attachments_from(&record.attachments),
-        })
+        Some(RecoveryAction::DispatchFinalized)
     }
 
     fn recover_rejection(
         &mut self,
         sequence: u64,
         record: ReservationRecord,
-    ) -> Option<CoreRecoveryOutcome> {
-        let marker = record.marker.clone()?;
-        let (material, reason) = match marker {
-            ReservationMarker::Rejection(material) => (material, None),
-            ReservationMarker::Reduced(reason) => (
-                RejectionMaterial {
-                    rejection_material: Vec::new(),
-                },
-                Some(reason),
-            ),
+    ) -> Option<RecoveryAction> {
+        let (payload, reason) = match record.marker.as_ref()? {
+            ReservationMarker::Rejection(material) => {
+                (material.rejection_material.as_slice(), None)
+            }
+            ReservationMarker::Reduced(reason) => (reason.as_str().as_bytes(), Some(*reason)),
             ReservationMarker::DispatchCommitment => return None,
         };
-        let encoded = if let Some(reason) = reason {
-            let input = ReducedTerminalInput {
-                action_obligation_id: sequence,
-                identity: record.identity.clone(),
-                reason,
-                severity_inputs: None,
-            };
-            self.encode(|codec| codec.encode_reduced_terminal(&input))
-                .ok()?
-        } else {
-            let input = RejectionInput {
-                action_obligation_id: sequence,
-                identity: record.identity.clone(),
-                invocation_descriptor: record.invocation_descriptor.clone(),
-                rejection_material: material.rejection_material,
-            };
-            self.encode(|codec| codec.encode_rejection(&input)).ok()?
-        };
+        let encoded = self.encode(payload).ok()?;
         self.finish(TerminalCommit {
             sequence,
-            record: record.clone(),
+            record,
             encoded,
             kind: TerminalKind::RecoveryRejectionCommitted,
             reason,
             recovered: true,
         })
         .ok()?;
-        Some(CoreRecoveryOutcome {
-            action_obligation_id: sequence,
-            classification: RecoveryClassification::FailedRejection,
-            terminal_kind: TerminalKind::RecoveryRejectionCommitted,
-            recovery_action: RecoveryAction::RejectionCommitted,
-            attachments: attachments_from(&record.attachments),
-        })
+        Some(RecoveryAction::RejectionCommitted)
     }
 
-    fn cancel_recovery(
-        &mut self,
-        sequence: u64,
-        record: ReservationRecord,
-        classification: RecoveryClassification,
-    ) -> Option<CoreRecoveryOutcome> {
+    fn cancel_recovery(&mut self, sequence: u64, charge: u64) -> Option<RecoveryAction> {
         let transition = self.next_transition(sequence, TerminalKind::RecoveryCancelled);
-        let eviction = self.make_room(record.charge, transition.1)?;
+        let eviction = self.make_room(charge, transition.1)?;
         self.commit(Change {
             released: vec![sequence],
             transition: Some(transition),
@@ -1328,39 +866,24 @@ where
             ..Change::default()
         })
         .ok()?;
-        Some(CoreRecoveryOutcome {
-            action_obligation_id: sequence,
-            classification,
-            terminal_kind: TerminalKind::RecoveryCancelled,
-            recovery_action: RecoveryAction::Cancelled,
-            attachments: attachments_from(&record.attachments),
-        })
+        Some(RecoveryAction::Cancelled)
     }
 
     fn cancel_recovery_preserving_evidence(
         &mut self,
         sequence: u64,
         record: ReservationRecord,
-        classification: RecoveryClassification,
-    ) -> Option<CoreRecoveryOutcome> {
-        let attachments = attachments_from(&record.attachments);
-        let kind = TerminalKind::RecoveryCancelled;
+    ) -> Option<RecoveryAction> {
         self.finish(TerminalCommit {
             sequence,
             encoded: record.provisional.clone(),
             record,
-            kind,
+            kind: TerminalKind::RecoveryCancelled,
             reason: None,
             recovered: true,
         })
         .ok()?;
-        Some(CoreRecoveryOutcome {
-            action_obligation_id: sequence,
-            classification,
-            terminal_kind: kind,
-            recovery_action: RecoveryAction::Cancelled,
-            attachments,
-        })
+        Some(RecoveryAction::Cancelled)
     }
 
     fn audit_from_terminal(&self, sequence: u64, entry: &TerminalRecord) -> ObligationAuditRecord {
@@ -1377,19 +900,20 @@ where
             descriptor_bytes: entry.invocation_descriptor.clone(),
             codec_id: entry.codec_id.clone(),
             attachment_slots: attachments_from(&entry.attachments),
-            severity_inputs: entry.severity_inputs,
-            severity: entry.severity,
             reason: entry.reason,
             recovery_supplied_terminal: entry.recovered,
         }
     }
 
-    fn encode<F>(&self, operation: F) -> Result<EncodedJournalState, JournalError>
-    where
-        F: Fn(&C) -> Result<EncodedJournalState, JournalCodecError>,
-    {
-        let first = operation(&self.codec).map_err(map_codec_error)?;
-        let second = operation(&self.codec).map_err(map_codec_error)?;
+    fn encode(&self, bytes: &[u8]) -> Result<EncodedJournalState, JournalError> {
+        let first = self
+            .codec
+            .encode(bytes)
+            .map_err(|_| JournalError::CodecFailed)?;
+        let second = self
+            .codec
+            .encode(bytes)
+            .map_err(|_| JournalError::CodecFailed)?;
         if first != second {
             return Err(JournalError::CodecFailed);
         }
@@ -1419,8 +943,7 @@ where
             .dispatch
             .as_ref()
             .and_then(|material| material.severity_inputs);
-        let severity = severity_inputs.and_then(|inputs| self.resolve_severity(inputs));
-        let terminal = TerminalRecord {
+        let mut terminal = TerminalRecord {
             identity: record.identity,
             invocation_descriptor: record.invocation_descriptor,
             bytes: encoded.durable_bytes,
@@ -1429,33 +952,17 @@ where
             kind,
             reason,
             severity_inputs,
-            severity,
+            severity: None,
             attachments: record.attachments,
             recovered,
         };
-        self.commit_terminal(sequence, terminal, Some(record.charge))
-    }
-
-    /// Save a terminal record with its transition as one step. `released` is
-    /// the charge of the reservation it ends; `None` records something that
-    /// never had one, and takes the next sequence number for it.
-    fn commit_terminal(
-        &mut self,
-        sequence: u64,
-        mut terminal: TerminalRecord,
-        released: Option<u64>,
-    ) -> Result<(), JournalError> {
         let terminal_charge = refresh_terminal_charge(&mut terminal)?;
         let transition = self.next_transition(sequence, terminal.kind);
         let eviction = self
-            .make_room(
-                released.unwrap_or(0),
-                terminal_charge.saturating_add(transition.1),
-            )
+            .make_room(record.charge, terminal_charge.saturating_add(transition.1))
             .ok_or(JournalError::ReservationFailed)?;
         self.commit(Change {
-            next_sequence: released.is_none().then_some(sequence.saturating_add(1)),
-            released: released.map(|_| sequence).into_iter().collect(),
+            released: vec![sequence],
             entries: vec![(sequence, terminal)],
             transition: Some(transition),
             eviction,
@@ -1485,16 +992,6 @@ where
         });
     }
 
-    fn take_fault(&mut self, point: &str) -> bool {
-        match self.faults.get_mut(point) {
-            Some(count) if *count > 0 => {
-                *count -= 1;
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Make one step durable. The step is taken back when it can't be saved,
     /// so the state in memory never says more than the disk.
     fn commit(&mut self, change: Change) -> Result<(), JournalError> {
@@ -1522,27 +1019,7 @@ where
         // Raise the entry format's floor before saving. Otherwise an entry
         // could reach disk in a version the floor does not record, and staging
         // would accept a build that cannot read it.
-        // The codec's default format protects legacy writes. A conditional
-        // newer format is floored only when an actual record carries it, not
-        // merely because this build can read or encode that version.
-        let versions = self
-            .state
-            .reservations
-            .values()
-            .map(|record| record.provisional.codec_version.as_str())
-            .chain(
-                self.state
-                    .entries
-                    .values()
-                    .map(|record| record.codec_id.as_str()),
-            );
-        let format = self
-            .codec
-            .entry_format()
-            .into_iter()
-            .chain(versions.filter_map(|version| self.codec.entry_format_for(version)))
-            .max_by_key(|format| format.version);
-        if let Some(format) = format {
+        if let Some(format) = self.codec.entry_format() {
             self.raise_format_floor(format)?;
         }
         self.storage.save(&self.state).map_err(SaveError::Storage)
@@ -1568,30 +1045,6 @@ impl From<SaveError> for JournalError {
             SaveError::Refused(error) => error,
             SaveError::Storage(_) => Self::StorageUnavailable,
         }
-    }
-}
-
-impl<C, S> JournalBinding<C, (), (), S>
-where
-    C: PlaneJournalCodec,
-    S: JournalStorage,
-{
-    pub fn new_without_policies(
-        codec: C,
-        config: JournalConfig,
-        storage: S,
-    ) -> Result<Self, BindingError> {
-        Self::new(codec, None, None, config, storage)
-    }
-}
-
-fn map_codec_error(error: JournalCodecError) -> JournalError {
-    match error {
-        JournalCodecError::InvalidAccounting | JournalCodecError::VersionUnavailable => {
-            JournalError::CodecFailed
-        }
-        JournalCodecError::DescriptorRefused => JournalError::CodecFailed,
-        JournalCodecError::Failed => JournalError::CodecFailed,
     }
 }
 
@@ -1636,111 +1089,26 @@ fn attachments_from(attachments: &BTreeMap<String, AttachmentState>) -> Vec<Obli
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JournalStatus {
-    pub entry_count: usize,
-    pub oldest_retained_sequence: Option<u64>,
-    pub newest_retained_sequence: Option<u64>,
-    pub retained_bytes: u64,
-    pub active_reservation_count: usize,
-    pub active_reserved_bytes: u64,
-    pub oversize_flag: bool,
-}
-
-/// A policy object that is explicitly unavailable rather than a permissive
-/// copy-through implementation.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UnavailablePolicy;
-
-impl Redactor for UnavailablePolicy {
-    fn available(&self) -> bool {
-        false
-    }
-
-    fn redact(&self, _input: &str, _max_bytes: usize) -> Result<String, RedactionUnavailable> {
-        Err(RedactionUnavailable)
-    }
-}
-
-impl SeverityTaxonomy for UnavailablePolicy {
-    fn version(&self) -> &str {
-        "unavailable"
-    }
-
-    fn digest(&self) -> &str {
-        "unavailable"
-    }
-
-    fn resolve(&self, _inputs: SeverityInputs) -> Option<SeverityRecord> {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::codec::{
-        CompletionInput, DispatchedInput, EncodedJournalState, ProvisionalInput,
-        RecoveryTerminalInput, ReducedTerminalInput, RejectionInput,
-    };
-
     #[derive(Debug, Clone, Copy)]
     pub(super) struct FixtureCodec;
 
     impl PlaneJournalCodec for FixtureCodec {
-        fn encode_provisional(
-            &self,
-            input: &ProvisionalInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            Ok(encoded(format!("p:{}", input.action_obligation_id)))
-        }
-
-        fn encode_dispatched(
-            &self,
-            input: &DispatchedInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            Ok(encoded(format!("d:{}", input.action_obligation_id)))
-        }
-
-        fn encode_rejection(
-            &self,
-            input: &RejectionInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            Ok(encoded(format!("r:{}", input.action_obligation_id)))
-        }
-
-        fn encode_completion(
-            &self,
-            input: &CompletionInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            Ok(encoded(format!("c:{}", input.action_obligation_id)))
-        }
-
-        fn encode_reduced_terminal(
-            &self,
-            input: &ReducedTerminalInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            Ok(encoded(format!("x:{}", input.action_obligation_id)))
-        }
-
-        fn encode_recovery_terminal(
-            &self,
-            input: &RecoveryTerminalInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            Ok(encoded(format!("y:{}", input.action_obligation_id)))
+        fn encode(&self, bytes: &[u8]) -> Result<EncodedJournalState, JournalCodecError> {
+            if bytes.is_empty() {
+                return Err(JournalCodecError::DescriptorRefused);
+            }
+            Ok(EncodedJournalState {
+                accounted_serialized_size: bytes.len() as u64,
+                durable_bytes: bytes.to_vec(),
+                codec_version: "fixture-v1".to_string(),
+            })
         }
 
         fn entry_format(&self) -> Option<crate::format_floor::DurableFormat> {
             None
-        }
-    }
-
-    fn encoded(text: String) -> EncodedJournalState {
-        let durable_bytes = text.into_bytes();
-        EncodedJournalState {
-            accounted_serialized_size: durable_bytes.len() as u64,
-            durable_bytes,
-            codec_version: "fixture-v1".to_string(),
         }
     }
 
@@ -1756,8 +1124,8 @@ mod tests {
         }
     }
 
-    fn binding() -> JournalBinding<FixtureCodec, (), (), InMemoryJournalStorage> {
-        JournalBinding::new_without_policies(
+    fn binding() -> JournalBinding<FixtureCodec> {
+        JournalBinding::new(
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 1000,
@@ -1773,14 +1141,7 @@ mod tests {
         let mut journal = binding();
         for sequence in 1..=200 {
             let handle = journal.reserve(identity(), vec![1]).unwrap();
-            journal
-                .finalize_rejected(
-                    handle,
-                    RejectionMaterial {
-                        rejection_material: vec![2],
-                    },
-                )
-                .unwrap();
+            journal.finalize_rejected(handle, vec![2]).unwrap();
             let feed_bytes: u64 = journal
                 .state
                 .transitions
@@ -1793,22 +1154,24 @@ mod tests {
                 .values()
                 .map(|entry| entry.accounted_size)
                 .sum();
-            assert!(entry_bytes + feed_bytes <= journal.config().journal_retention_bytes);
+            assert!(entry_bytes + feed_bytes <= journal.config.journal_retention_bytes);
             assert_eq!(journal.retained_bytes(), entry_bytes + feed_bytes);
-            let recent = journal.terminal_transitions(sequence - 1).unwrap();
-            assert_eq!(recent.len(), 1);
-            assert_eq!(recent[0].action_obligation_id, sequence);
-            assert_eq!(recent[0].cursor, sequence);
+            let recent = journal.state.transitions.last().unwrap();
+            assert_eq!(recent.action_obligation_id, sequence);
+            assert_eq!(recent.cursor, sequence);
         }
-        assert!(journal.terminal_transitions(0).unwrap().len() < 200);
+        assert!(journal.state.transitions.len() < 200);
     }
 
     #[test]
     fn audit_cancelled_feed_is_bounded_without_terminal_records() {
         let mut journal = binding();
         for cursor in 1..=200 {
-            journal.reserve(identity(), vec![1]).unwrap();
-            assert_eq!(journal.recover_active().len(), 1);
+            let handle = journal.reserve(identity(), vec![1]).unwrap();
+            assert_eq!(
+                journal.recover_record(handle.sequence()),
+                Some(RecoveryAction::Cancelled)
+            );
             assert!(journal.state.entries.is_empty());
             let feed_bytes: u64 = journal
                 .state
@@ -1816,46 +1179,25 @@ mod tests {
                 .iter()
                 .map(|transition| serde_json::to_vec(transition).unwrap().len() as u64)
                 .sum();
-            assert!(feed_bytes <= journal.config().journal_retention_bytes);
-            assert_eq!(journal.terminal_transitions(cursor - 1).unwrap().len(), 1);
+            assert!(feed_bytes <= journal.config.journal_retention_bytes);
+            assert_eq!(journal.state.transitions.last().unwrap().cursor, cursor);
         }
         let storage = journal.storage.clone();
-        let reopened =
-            JournalBinding::new_without_policies(FixtureCodec, journal.config(), storage).unwrap();
-        assert_eq!(reopened.terminal_transitions(199).unwrap()[0].cursor, 200);
-        assert!(reopened.terminal_transitions(0).unwrap().len() < 200);
+        let reopened = JournalBinding::new(FixtureCodec, journal.config, storage).unwrap();
+        assert_eq!(reopened.state.transitions.last().unwrap().cursor, 200);
+        assert!(reopened.state.transitions.len() < 200);
     }
 
     #[test]
     fn codec_accounting_and_feed_are_durable() {
         let mut journal = binding();
         let handle = journal.reserve(identity(), vec![1]).unwrap();
-        let token = journal
-            .commit_dispatched(
-                handle,
-                DispatchMaterial {
-                    dispatch_material: vec![2],
-                    severity_inputs: None,
-                    grant_decision: vec![],
-                    governing_observation: None,
-                },
-            )
-            .unwrap();
-        journal
-            .finalize_dispatched(
-                token,
-                CompletedResult {
-                    completed_result: vec![3],
-                },
-                FinalContextAssociation {
-                    final_context: vec![4],
-                },
-            )
-            .unwrap();
-        let transitions = journal.terminal_transitions(0).unwrap();
+        let token = journal.commit_dispatched(handle, vec![2], vec![]).unwrap();
+        journal.finalize_dispatched(token, b"c:1".to_vec()).unwrap();
+        let transitions = &journal.state.transitions;
         assert_eq!(transitions[0].action_obligation_id, 1);
         assert_eq!(transitions[0].cursor, 1);
-        assert_eq!(journal.export_bytes(), b"c:1");
+        assert_eq!(journal.state.entries[&1].bytes, b"c:1");
     }
 
     /// The fixture codec with an entry format declared, standing in for a
@@ -1867,41 +1209,8 @@ mod tests {
         crate::format_floor::DurableFormat::new("fixture-entry", 4);
 
     impl PlaneJournalCodec for DecodedEntryCodec {
-        fn encode_provisional(
-            &self,
-            input: &ProvisionalInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            FixtureCodec.encode_provisional(input)
-        }
-        fn encode_dispatched(
-            &self,
-            input: &DispatchedInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            FixtureCodec.encode_dispatched(input)
-        }
-        fn encode_rejection(
-            &self,
-            input: &RejectionInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            FixtureCodec.encode_rejection(input)
-        }
-        fn encode_completion(
-            &self,
-            input: &CompletionInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            FixtureCodec.encode_completion(input)
-        }
-        fn encode_reduced_terminal(
-            &self,
-            input: &ReducedTerminalInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            FixtureCodec.encode_reduced_terminal(input)
-        }
-        fn encode_recovery_terminal(
-            &self,
-            input: &RecoveryTerminalInput,
-        ) -> Result<EncodedJournalState, JournalCodecError> {
-            FixtureCodec.encode_recovery_terminal(input)
+        fn encode(&self, bytes: &[u8]) -> Result<EncodedJournalState, JournalCodecError> {
+            FixtureCodec.encode(bytes)
         }
         fn entry_format(&self) -> Option<crate::format_floor::DurableFormat> {
             Some(DECODED_ENTRY)
@@ -1928,9 +1237,7 @@ mod tests {
             journal_retention_bytes: 1000,
             journal_max_entry_bytes: 100,
         };
-        let mut journal =
-            JournalBinding::new_without_policies(DecodedEntryCodec, config, storage.clone())
-                .unwrap();
+        let mut journal = JournalBinding::new(DecodedEntryCodec, config, storage.clone()).unwrap();
         // Opening writes no entry, so the entry format's floor is not raised.
         assert_eq!(
             crate::format_floor::read_floors(&floor_path)
@@ -1956,8 +1263,7 @@ mod tests {
         let blocked = FilesystemJournalStorage::new(&blocked_journal_path).with_format_floor(
             crate::format_floor::FormatFloor::at(blocked_floor.join("format-floor.json")),
         );
-        let mut blocked_journal =
-            JournalBinding::new_without_policies(DecodedEntryCodec, config, blocked).unwrap();
+        let mut blocked_journal = JournalBinding::new(DecodedEntryCodec, config, blocked).unwrap();
         std::fs::remove_dir_all(&blocked_floor).unwrap();
         std::fs::write(&blocked_floor, b"now a file").unwrap();
         assert!(matches!(
@@ -1991,7 +1297,7 @@ mod tests {
     #[test]
     fn recovery_does_not_allocate_a_new_sequence() {
         let storage = InMemoryJournalStorage::new();
-        let mut journal = JournalBinding::new_without_policies(
+        let mut journal = JournalBinding::new(
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 1000,
@@ -2001,22 +1307,19 @@ mod tests {
         )
         .unwrap();
         let handle = journal.reserve(identity(), vec![1]).unwrap();
-        journal.arm_fault("commit_rejection", 1);
-        journal
-            .finalize_rejected(
-                handle,
-                RejectionMaterial {
-                    rejection_material: vec![2],
-                },
-            )
-            .unwrap_err();
+        assert_eq!(
+            journal.finalize_rejected(handle, vec![]),
+            Err(JournalError::CodecFailed)
+        );
         let next = journal.next_sequence();
-        let outcomes = journal.recover_active();
-        assert_eq!(outcomes[0].action_obligation_id, 1);
+        assert_eq!(
+            journal.recover_record(handle.sequence()),
+            Some(RecoveryAction::Cancelled)
+        );
         assert_eq!(journal.next_sequence(), next);
-        let reopened =
-            JournalBinding::new_without_policies(FixtureCodec, journal.config(), storage).unwrap();
-        assert_eq!(reopened.terminal_transitions(0).unwrap().len(), 1);
+        let reopened = JournalBinding::new(FixtureCodec, journal.config, storage).unwrap();
+        assert_eq!(reopened.state.transitions.len(), 1);
+        assert_eq!(reopened.state.transitions[0].action_obligation_id, 1);
     }
 
     /// Recovering one record must leave its active neighbours active, durably,
@@ -2025,7 +1328,7 @@ mod tests {
     #[test]
     fn recover_record_consumes_only_the_named_record() {
         let storage = InMemoryJournalStorage::new();
-        let mut journal = JournalBinding::new_without_policies(
+        let mut journal = JournalBinding::new(
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 1000,
@@ -2039,9 +1342,19 @@ mod tests {
         let first = first.action_obligation_id;
         let second = second.action_obligation_id;
 
-        let outcome = journal.recover_record(second).expect("recover second");
-        assert_eq!(outcome.action_obligation_id, second);
-        assert_eq!(outcome.recovery_action, RecoveryAction::Cancelled);
+        assert_eq!(
+            journal.recover_record(second),
+            Some(RecoveryAction::Cancelled)
+        );
+        assert_eq!(
+            journal
+                .state
+                .transitions
+                .last()
+                .unwrap()
+                .action_obligation_id,
+            second
+        );
         assert_eq!(journal.classify(second), None);
         assert_eq!(
             journal.classify(first),
@@ -2049,22 +1362,26 @@ mod tests {
         );
         assert_eq!(journal.recover_record(second), None, "already consumed");
 
-        let mut reopened =
-            JournalBinding::new_without_policies(FixtureCodec, journal.config(), storage).unwrap();
+        let mut reopened = JournalBinding::new(FixtureCodec, journal.config, storage).unwrap();
         assert_eq!(
             reopened.classify(first),
             Some(RecoveryClassification::UnmarkedOrphan)
         );
         assert_eq!(reopened.classify(second), None);
-        let remaining = reopened.recover_active();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].action_obligation_id, first);
+        assert_eq!(
+            reopened.active_reservation_sequences().collect::<Vec<_>>(),
+            [first]
+        );
+        assert_eq!(
+            reopened.recover_record(first),
+            Some(RecoveryAction::Cancelled)
+        );
     }
 
     #[test]
     fn ordinary_recovery_cancellation_still_writes_only_the_cancellation_transition() {
         let storage = InMemoryJournalStorage::new();
-        let mut journal = JournalBinding::new_without_policies(
+        let mut journal = JournalBinding::new(
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 4096,
@@ -2078,7 +1395,7 @@ mod tests {
             .attach_obligation_material(handle, "proof", 0, b"evidence".to_vec())
             .unwrap();
         let outcome = journal.recover_record(handle.sequence()).unwrap();
-        assert_eq!(outcome.recovery_action, RecoveryAction::Cancelled);
+        assert_eq!(outcome, RecoveryAction::Cancelled);
         assert_eq!(
             serde_json::to_string(&storage.load().unwrap()).unwrap(),
             concat!(

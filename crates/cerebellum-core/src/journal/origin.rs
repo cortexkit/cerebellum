@@ -1,5 +1,5 @@
-//! Who really asked for a tool call that another module relayed, as the audit
-//! records write it down.
+//! Caller attribution and conversation ordering shared by tool calls and
+//! durable records.
 //!
 //! A relaying module (the supervisor, for agent calls) is the route's own
 //! principal, so without this every relayed call reads as that module's call.
@@ -22,24 +22,20 @@ use subc_protocol::tool_call::{
 };
 use subc_protocol::Principal;
 
-/// The marker an audit record carries when a call arrived with an origin
-/// that failed validation. The origin itself is then not recorded at all.
-pub const ORIGIN_INVALID_MARKER: &str = "origin_invalid";
-
 /// The longest carrier `module_id` recorded, in bytes.
 ///
 /// The wire crate bounds an origin's `call_key` and leaves the carrier's
 /// module id to the daemon, which refuses to register a module id longer
 /// than 255 bytes. Nothing longer can name a real module, so a longer one is
 /// refused here rather than written into an audit record.
-pub const ORIGIN_MODULE_ID_MAX_LEN: usize = 255;
+const ORIGIN_MODULE_ID_MAX_LEN: usize = 255;
 
 static ORIGIN_INVALID_COUNT: AtomicU64 = AtomicU64::new(0);
 static MESSAGE_POSITION_INVALID_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Indices larger than a small integer are not useful for a bounded ordering
 /// window. Reject only the hint, never the call or its caller attribution.
-pub const MESSAGE_INDEX_MAX: u32 = u16::MAX as u32;
+const MESSAGE_INDEX_MAX: u32 = u16::MAX as u32;
 
 pub fn message_position_invalid_count() -> u64 {
     MESSAGE_POSITION_INVALID_COUNT.load(Ordering::Relaxed)
@@ -95,7 +91,7 @@ impl ComputerOrderRecord {
 }
 
 /// How many requests in this process carried an origin that failed
-/// validation and were recorded with [`ORIGIN_INVALID_MARKER`] instead.
+/// validation and were recorded as [`CallOriginRecord::OriginInvalid`].
 pub fn origin_invalid_count() -> u64 {
     ORIGIN_INVALID_COUNT.load(Ordering::Relaxed)
 }
@@ -279,7 +275,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_value(CallOriginRecord::OriginInvalid).unwrap(),
-            json!({"status": ORIGIN_INVALID_MARKER})
+            json!({"status": "origin_invalid"})
         );
     }
 

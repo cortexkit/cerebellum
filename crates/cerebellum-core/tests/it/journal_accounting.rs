@@ -3,71 +3,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cerebellum_core::identity::SessionKind;
-use cerebellum_core::journal::codec::{
-    CompletionInput, DispatchedInput, EncodedJournalState, PlaneJournalCodec, ProvisionalInput,
-    RecoveryTerminalInput, ReducedTerminalInput, RejectionInput,
-};
-use cerebellum_core::journal::store::JournalStore;
 use cerebellum_core::journal::{
-    CompletedResult, DispatchMaterial, FilesystemJournalStorage, FinalContextAssociation,
-    InMemoryJournalStorage, JournalConfig, JournalError, JournalIdentity, RejectionMaterial,
+    EncodedJournalState, FilesystemJournalStorage, InMemoryJournalStorage, JournalBinding,
+    JournalCodecError, JournalConfig, JournalError, JournalIdentity, PlaneJournalCodec,
 };
 
 #[derive(Debug, Clone, Copy)]
 struct AccountingCodec;
 
-impl AccountingCodec {
-    fn encoded(prefix: &str, action_obligation_id: u64) -> EncodedJournalState {
-        let durable_bytes = format!("{prefix}:{action_obligation_id}").into_bytes();
-        EncodedJournalState {
-            accounted_serialized_size: durable_bytes.len() as u64,
-            durable_bytes,
-            codec_version: "accounting-test-v1".to_string(),
-        }
-    }
-}
-
 impl PlaneJournalCodec for AccountingCodec {
-    fn encode_provisional(
-        &self,
-        input: &ProvisionalInput,
-    ) -> Result<EncodedJournalState, cerebellum_core::journal::JournalCodecError> {
-        Ok(Self::encoded("p", input.action_obligation_id))
-    }
-
-    fn encode_dispatched(
-        &self,
-        input: &DispatchedInput,
-    ) -> Result<EncodedJournalState, cerebellum_core::journal::JournalCodecError> {
-        Ok(Self::encoded("dispatch", input.action_obligation_id))
-    }
-
-    fn encode_rejection(
-        &self,
-        input: &RejectionInput,
-    ) -> Result<EncodedJournalState, cerebellum_core::journal::JournalCodecError> {
-        Ok(Self::encoded("reject", input.action_obligation_id))
-    }
-
-    fn encode_completion(
-        &self,
-        input: &CompletionInput,
-    ) -> Result<EncodedJournalState, cerebellum_core::journal::JournalCodecError> {
-        Ok(Self::encoded("done", input.action_obligation_id))
-    }
-
-    fn encode_reduced_terminal(
-        &self,
-        input: &ReducedTerminalInput,
-    ) -> Result<EncodedJournalState, cerebellum_core::journal::JournalCodecError> {
-        Ok(Self::encoded("reduced", input.action_obligation_id))
-    }
-
-    fn encode_recovery_terminal(
-        &self,
-        input: &RecoveryTerminalInput,
-    ) -> Result<EncodedJournalState, cerebellum_core::journal::JournalCodecError> {
-        Ok(Self::encoded("recovered", input.action_obligation_id))
+    fn encode(&self, bytes: &[u8]) -> Result<EncodedJournalState, JournalCodecError> {
+        Ok(EncodedJournalState {
+            accounted_serialized_size: bytes.len() as u64,
+            durable_bytes: bytes.to_vec(),
+            codec_version: "accounting-test-v1".to_string(),
+        })
     }
 
     fn entry_format(&self) -> Option<cerebellum_core::format_floor::DurableFormat> {
@@ -94,11 +44,9 @@ fn config(retention_bytes: u64) -> JournalConfig {
     }
 }
 
-fn store(retention_bytes: u64) -> JournalStore<AccountingCodec> {
-    JournalStore::new(
+fn store(retention_bytes: u64) -> JournalBinding<AccountingCodec> {
+    JournalBinding::new(
         AccountingCodec,
-        None,
-        None,
         config(retention_bytes),
         InMemoryJournalStorage::new(),
     )
@@ -134,11 +82,9 @@ impl Drop for TemporaryDirectory {
 fn filesystem_store(
     retention_bytes: u64,
     path: &Path,
-) -> JournalStore<AccountingCodec, (), (), FilesystemJournalStorage> {
-    JournalStore::new(
+) -> JournalBinding<AccountingCodec, FilesystemJournalStorage> {
+    JournalBinding::new(
         AccountingCodec,
-        None,
-        None,
         config(retention_bytes),
         FilesystemJournalStorage::new(path),
     )
@@ -180,9 +126,7 @@ fn active_reservation_charge_matches_the_full_serialized_record() {
     let actual = compact_record_size(&path, "reservations", 1);
     assert_eq!(journal.active_reserved_bytes(), actual);
     assert_eq!(journal.retained_bytes(), actual);
-    assert_eq!(journal.status().active_reserved_bytes, actual);
-    assert_eq!(journal.status().retained_bytes, actual);
-    assert_eq!(handle.action_obligation_id(), 1);
+    assert_eq!(handle.sequence(), 1);
 }
 
 #[test]
@@ -213,15 +157,7 @@ fn dispatch_and_finalization_reaccount_each_full_record() {
     );
 
     let token = journal
-        .commit_dispatched(
-            handle,
-            DispatchMaterial {
-                dispatch_material: b"dispatch-material".to_vec(),
-                severity_inputs: None,
-                grant_decision: b"allowed".to_vec(),
-                governing_observation: None,
-            },
-        )
+        .commit_dispatched(handle, b"dispatch-material".to_vec(), b"allowed".to_vec())
         .unwrap();
     assert_eq!(
         journal.active_reserved_bytes(),
@@ -230,22 +166,14 @@ fn dispatch_and_finalization_reaccount_each_full_record() {
     assert_eq!(journal.retained_bytes(), journal.active_reserved_bytes());
 
     journal
-        .finalize_dispatched(
-            token,
-            CompletedResult {
-                completed_result: b"result".to_vec(),
-            },
-            FinalContextAssociation {
-                final_context: b"context".to_vec(),
-            },
-        )
+        .finalize_dispatched(token, b"result".to_vec())
         .unwrap();
     assert_eq!(journal.active_reserved_bytes(), 0);
     assert_eq!(
         journal.retained_bytes(),
         compact_record_size(&path, "entries", 1) + compact_transition_bytes(&path)
     );
-    assert_eq!(journal.status().entry_count, 1);
+    assert_eq!(journal.retained_descriptors().count(), 1);
 }
 
 #[test]
@@ -256,12 +184,7 @@ fn terminal_accounting_matches_serialized_record_not_payload() {
     let handle = journal.reserve(identity(), b"invoke-1".to_vec()).unwrap();
 
     journal
-        .finalize_rejected(
-            handle,
-            RejectionMaterial {
-                rejection_material: b"denied".to_vec(),
-            },
-        )
+        .finalize_rejected(handle, b"denied".to_vec())
         .unwrap();
 
     let entry_bytes = compact_record_size(&path, "entries", 1);
@@ -273,16 +196,11 @@ fn terminal_accounting_matches_serialized_record_not_payload() {
 /// Finalize one small record, then hold a large reservation. Returns the bytes
 /// the finalized record retains and the held reservation's charge.
 fn finalized_record_then_held_reservation<S: cerebellum_core::journal::JournalStorage>(
-    journal: &mut JournalStore<AccountingCodec, (), (), S>,
+    journal: &mut JournalBinding<AccountingCodec, S>,
 ) -> (u64, u64) {
     let handle = journal.reserve(identity(), b"invoke-1".to_vec()).unwrap();
     journal
-        .finalize_rejected(
-            handle,
-            RejectionMaterial {
-                rejection_material: b"denied".to_vec(),
-            },
-        )
+        .finalize_rejected(handle, b"denied".to_vec())
         .unwrap();
     let finalized = journal.retained_bytes();
     journal.reserve(identity(), vec![0; 2_000]).unwrap();
@@ -313,9 +231,9 @@ fn an_impossible_reservation_keeps_retained_history() {
         journal.reserve(identity(), vec![0; 2_000]),
         Err(JournalError::ReservationFailed)
     );
-    assert_eq!(journal.status().entry_count, 1);
+    assert!(journal.read_obligation_audit(1).is_ok());
     drop(journal);
     let reopened = filesystem_store(budget, &path);
-    assert_eq!(reopened.status().entry_count, 1);
+    assert!(reopened.read_obligation_audit(1).is_ok());
     assert_eq!(reopened.retained_bytes(), finalized + held);
 }

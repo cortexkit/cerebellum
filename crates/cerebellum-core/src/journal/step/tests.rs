@@ -7,10 +7,9 @@ use super::*;
 use crate::format_floor::DurableFormat;
 use crate::journal::tests::{identity, FixtureCodec};
 use crate::journal::{
-    CompletedResult, DispatchCommitmentToken, DispatchMaterial, FinalContextAssociation,
-    InMemoryJournalStorage, IoDiagnostic, JournalBinding, JournalError, JournalStorage,
-    RecoveryAction, RejectionMaterial, ReservationHandle, ReservationMarker, StorageError,
-    TerminalKind,
+    DispatchCommitmentToken, InMemoryJournalStorage, IoDiagnostic, JournalBinding, JournalError,
+    JournalStorage, RecoveryAction, RejectionMaterial, ReservationHandle, ReservationMarker,
+    StorageError, TerminalKind,
 };
 
 /// Keeps every saved state. Refuses to save while `fail` is set, and reports one
@@ -71,11 +70,10 @@ impl JournalStorage for RecordingStorage {
     }
 }
 
-pub(in crate::journal) type RecordedJournal =
-    JournalBinding<FixtureCodec, (), (), RecordingStorage>;
+pub(in crate::journal) type RecordedJournal = JournalBinding<FixtureCodec, RecordingStorage>;
 
 pub(in crate::journal) fn journal(storage: &RecordingStorage, budget: u64) -> RecordedJournal {
-    JournalBinding::new_without_policies(FixtureCodec, config(budget), storage.clone()).unwrap()
+    JournalBinding::new(FixtureCodec, config(budget), storage.clone()).unwrap()
 }
 
 fn config(budget: u64) -> JournalConfig {
@@ -85,30 +83,16 @@ fn config(budget: u64) -> JournalConfig {
     }
 }
 
-fn dispatch() -> DispatchMaterial {
-    DispatchMaterial {
-        dispatch_material: vec![2; 20],
-        severity_inputs: None,
-        grant_decision: Vec::new(),
-        governing_observation: None,
-    }
+fn dispatch() -> Vec<u8> {
+    vec![2; 20]
 }
 
-fn rejection() -> RejectionMaterial {
-    RejectionMaterial {
-        rejection_material: vec![3],
-    }
+fn rejection() -> Vec<u8> {
+    b"r:1".to_vec()
 }
 
-fn completed() -> (CompletedResult, FinalContextAssociation) {
-    (
-        CompletedResult {
-            completed_result: vec![4],
-        },
-        FinalContextAssociation {
-            final_context: Vec::new(),
-        },
-    )
+fn completed() -> Vec<u8> {
+    vec![4]
 }
 
 fn retained_bytes(state: &DurableState) -> u64 {
@@ -215,12 +199,12 @@ fn a_step_on_a_full_journal_measures_only_its_own_transition() {
     TRANSITION_MEASUREMENTS.with(|count| count.set(0));
 
     let handle = journal.reserve(identity(), vec![1]).unwrap();
-    let token = journal.commit_dispatched(handle, dispatch()).unwrap();
-    let (result, context) = completed();
-    journal.finalize_dispatched(token, result, context).unwrap();
-    journal
-        .record_finished(identity(), vec![1], |_| vec![5])
+    let token = journal
+        .commit_dispatched(handle, dispatch(), vec![])
         .unwrap();
+    journal.finalize_dispatched(token, completed()).unwrap();
+    let handle = journal.reserve(identity(), vec![1]).unwrap();
+    journal.finalize_rejected(handle, rejection()).unwrap();
 
     assert_eq!(TRANSITION_MEASUREMENTS.with(std::cell::Cell::get), 2);
     assert!(
@@ -231,25 +215,21 @@ fn a_step_on_a_full_journal_measures_only_its_own_transition() {
 }
 
 #[test]
-fn an_action_is_three_saves_a_rejection_two_and_an_event_one() {
+fn a_dispatch_and_completion_take_three_saves_and_a_rejection_two() {
     let storage = RecordingStorage::default();
     let mut journal = journal(&storage, 100_000);
     storage.take_saves();
 
     let handle = journal.reserve(identity(), vec![1]).unwrap();
-    let token = journal.commit_dispatched(handle, dispatch()).unwrap();
-    let (result, context) = completed();
-    journal.finalize_dispatched(token, result, context).unwrap();
+    let token = journal
+        .commit_dispatched(handle, dispatch(), vec![])
+        .unwrap();
+    journal.finalize_dispatched(token, completed()).unwrap();
     assert_eq!(storage.take_saves(), 3, "a dispatched action");
 
     let handle = journal.reserve(identity(), vec![1]).unwrap();
     journal.finalize_rejected(handle, rejection()).unwrap();
     assert_eq!(storage.take_saves(), 2, "a rejected action");
-
-    journal
-        .record_finished(identity(), vec![1], |_| vec![5])
-        .unwrap();
-    assert_eq!(storage.take_saves(), 1, "an event");
 }
 
 /// The dispatch has reached storage when its token is returned, which is what
@@ -258,48 +238,23 @@ fn an_action_is_three_saves_a_rejection_two_and_an_event_one() {
 fn a_dispatch_is_saved_before_its_token_is_returned() {
     let storage = RecordingStorage::default();
     let mut journal = journal(&storage, 100_000);
-    let committed = identity();
-    let handle = journal.reserve(committed.clone(), vec![1]).unwrap();
+    let handle = journal.reserve(identity(), vec![1]).unwrap();
 
     storage.fail.store(true, Ordering::SeqCst);
     assert_eq!(
-        journal.commit_dispatched(handle, dispatch()),
+        journal.commit_dispatched(handle, dispatch(), vec![]),
         Err(JournalError::StorageUnavailable)
-    );
-    assert!(
-        !committed.witness.committed(),
-        "a dispatch that wasn't saved marked its request"
     );
 
     storage.fail.store(false, Ordering::SeqCst);
-    journal.commit_dispatched(handle, dispatch()).unwrap();
+    journal
+        .commit_dispatched(handle, dispatch(), vec![])
+        .unwrap();
     let saved = storage.load().unwrap();
     assert_eq!(
         saved.reservations[&handle.sequence()].state,
         crate::journal::LifecycleState::Dispatched
     );
-    assert!(committed.witness.committed());
-}
-
-/// An event in one save leaves the same journal as one that reserved first.
-#[test]
-fn a_finished_event_stores_the_record_of_a_reserved_and_rejected_one() {
-    let mut reserved = journal(&RecordingStorage::default(), 100_000);
-    let handle = reserved.reserve(identity(), vec![7; 8]).unwrap();
-    reserved.finalize_rejected(handle, rejection()).unwrap();
-
-    let mut finished = journal(&RecordingStorage::default(), 100_000);
-    let mut stamped = None;
-    let sequence = finished
-        .record_finished(identity(), vec![7; 8], |sequence| {
-            stamped = Some(sequence);
-            rejection().rejection_material
-        })
-        .unwrap();
-
-    assert_eq!(stamped, Some(sequence));
-    assert_eq!(finished.state, reserved.state);
-    assert_eq!(finished.export_bytes(), reserved.export_bytes());
 }
 
 /// Each kind of step that can't be saved leaves the state and its sums as they
@@ -307,25 +262,18 @@ fn a_finished_event_stores_the_record_of_a_reserved_and_rejected_one() {
 #[test]
 fn a_step_that_was_not_saved_changes_nothing() {
     type Step = fn(&mut RecordedJournal, ReservationHandle, DispatchCommitmentToken) -> bool;
-    let steps: [Step; 7] = [
-        |journal, _, _| journal.allocate_sequence().is_ok(),
+    let steps: [Step; 5] = [
         |journal, _, _| journal.reserve(identity(), vec![1; 90]).is_ok(),
-        |journal, active, _| journal.commit_dispatched(active, dispatch()).is_ok(),
-        |journal, active, _| journal.finalize_rejected(active, rejection()).is_ok(),
-        |journal, _, dispatched| {
-            let (result, context) = completed();
+        |journal, active, _| {
             journal
-                .finalize_dispatched(dispatched, result, context)
+                .commit_dispatched(active, dispatch(), vec![])
                 .is_ok()
         },
+        |journal, active, _| journal.finalize_rejected(active, rejection()).is_ok(),
+        |journal, _, dispatched| journal.finalize_dispatched(dispatched, completed()).is_ok(),
         |journal, active, _| {
             journal
                 .attach_obligation_material(active, "slot", 0, vec![6; 90])
-                .is_ok()
-        },
-        |journal, _, _| {
-            journal
-                .record_finished(identity(), vec![1], |_| vec![5])
                 .is_ok()
         },
     ];
@@ -334,9 +282,11 @@ fn a_step_that_was_not_saved_changes_nothing() {
         let mut open = journal(&storage, 100_000);
         let active = open.reserve(identity(), vec![1]).unwrap();
         let dispatched = open.reserve(identity(), vec![1]).unwrap();
-        let dispatched = open.commit_dispatched(dispatched, dispatch()).unwrap();
+        let dispatched = open
+            .commit_dispatched(dispatched, dispatch(), vec![])
+            .unwrap();
         // Leave no free byte, so a step that needs one has to evict.
-        open.retention_set(config(open.retained_bytes())).unwrap();
+        let mut open = journal(&storage, open.retained_bytes());
         let before = open.state.clone();
         let sums = Accounting::of(&before);
 
@@ -365,25 +315,21 @@ fn a_step_refused_after_the_file_was_replaced_is_taken_out_of_the_file() {
     let before = open.state.clone();
 
     storage.fail_after_replacing.store(true, Ordering::SeqCst);
-    assert!(open.commit_dispatched(active, dispatch()).is_err());
+    assert!(open.commit_dispatched(active, dispatch(), vec![]).is_err());
     assert_eq!(open.state, before);
     assert_eq!(storage.load().unwrap(), before);
 
     storage.take_saves();
     storage.fail_after_replacing.store(true, Ordering::SeqCst);
-    let mut seen = 0;
-    let refused = open.record_finished(identity(), vec![1], |sequence| {
-        seen = sequence;
-        vec![5]
-    });
+    let seen = open.next_sequence();
+    let refused = open.reserve(identity(), vec![1]);
     assert!(refused.is_err());
     assert_eq!(storage.take_saves(), 2);
     assert_eq!(open.state.entries, before.entries);
+    assert_eq!(open.state.reservations, before.reservations);
     assert_eq!(open.sums, Accounting::of(&open.state));
     assert_eq!(storage.load().unwrap(), open.state);
-    let next = open
-        .record_finished(identity(), vec![1], |_| vec![5])
-        .unwrap();
+    let next = open.reserve(identity(), vec![1]).unwrap().sequence();
     assert_eq!(next, seen + 1);
 }
 
@@ -398,7 +344,9 @@ fn a_marker_from_an_earlier_build_is_read_and_recovered() {
     }
     let mut state = open.state.clone();
     state.reservations.get_mut(&1).unwrap().marker =
-        Some(ReservationMarker::Rejection(rejection()));
+        Some(ReservationMarker::Rejection(RejectionMaterial {
+            rejection_material: rejection(),
+        }));
     state.reservations.get_mut(&2).unwrap().marker = Some(ReservationMarker::DispatchCommitment);
     let file =
         serde_json::to_vec(&serde_json::json!({"schema_version": 3, "state": state})).unwrap();
@@ -410,11 +358,7 @@ fn a_marker_from_an_earlier_build_is_read_and_recovered() {
     assert_eq!(read, state);
 
     let mut reopened = journal(&RecordingStorage::holding(read), 100_000);
-    let actions: Vec<_> = reopened
-        .recover_active()
-        .into_iter()
-        .map(|outcome| outcome.recovery_action)
-        .collect();
+    let actions = [1, 2, 3].map(|id| reopened.recover_record(id).unwrap());
     assert_eq!(
         actions,
         [
@@ -423,7 +367,7 @@ fn a_marker_from_an_earlier_build_is_read_and_recovered() {
             RecoveryAction::Cancelled,
         ]
     );
-    assert_eq!(reopened.export_bytes(), b"r:1");
+    assert_eq!(reopened.state.entries[&1].bytes, b"r:1");
 }
 
 /// Repeatable made-up choices.
@@ -456,7 +400,7 @@ pub(in crate::journal) fn step(
     let dispatched = (!open.dispatched.is_empty()).then(|| choices.below(open.dispatched.len()));
     match (choices.below(8), active, dispatched) {
         (0, Some(index), _) => {
-            if let Ok(token) = journal.commit_dispatched(open.active[index], dispatch()) {
+            if let Ok(token) = journal.commit_dispatched(open.active[index], dispatch(), vec![]) {
                 open.active.remove(index);
                 open.dispatched.push(token);
             }
@@ -470,9 +414,8 @@ pub(in crate::journal) fn step(
             }
         }
         (2 | 3, _, Some(index)) => {
-            let (result, context) = completed();
             if journal
-                .finalize_dispatched(open.dispatched[index], result, context)
+                .finalize_dispatched(open.dispatched[index], completed())
                 .is_ok()
             {
                 open.dispatched.remove(index);
@@ -480,9 +423,6 @@ pub(in crate::journal) fn step(
         }
         (4, Some(index), _) => {
             let _ = journal.attach_obligation_material(open.active[index], "slot", 0, descriptor);
-        }
-        (5, _, _) => {
-            let _ = journal.record_finished(identity(), descriptor, |_| vec![5]);
         }
         (6, Some(index), _) => {
             let sequence = open.active[index].sequence();
