@@ -190,12 +190,14 @@ dispatch_sources = (
     "manifest.rs", "authorization.rs", "agent_grants*", "grant_enforcement.rs",
     "permission*", "call_*", "blocking_permits.rs",
     "budgets.rs", "consent*", "cingulate_client/*", "terminal_arbiter.rs",
+    "computer_capability/restore/*", "computer_capability/app_launch/*",
     "turn_ended.rs",
 )
 lifecycle_sources = (
     "lib.rs", "main.rs", "browser_session*", "browser_launch*", "user_browser*",
     "scope_watch.rs", "consent_drain.rs", "call_record_supervisor.rs",
     "terminal_arbiter.rs", "turn_ended.rs",
+    "computer_capability/restore/*", "computer_capability/app_launch/*",
 )
 doctor_entry_sources = ("lib.rs", "main.rs", "doctor.rs")
 management_sources = (

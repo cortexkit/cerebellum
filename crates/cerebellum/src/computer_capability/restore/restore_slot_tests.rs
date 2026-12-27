@@ -2,10 +2,13 @@ use super::*;
 use crate::computer::dispatch::{
     not_fronted_reason, HardwareInputSnapshot, NotFrontedReason, RestoreStatus,
 };
-use crate::{handle_frame, management, PROTOCOL_VERSION};
+use crate::terminal_arbiter::{run_arbitrated_route, CallStep, HeldState, ReleaseJob};
+use crate::{control_flags, handle_frame, management, ModuleError, Planes, PROTOCOL_VERSION};
 use cerebellum_computer::fronting_clock::{advance, FakeClock};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
+use subc_protocol::{Frame, FrameType};
+use tokio::sync::mpsc;
 
 const PREVIOUS: u32 = 10;
 const TARGET: u32 = 20;
@@ -359,7 +362,7 @@ fn late_reply_fixture_with_unwind(
             let reply =
                 Frame::build_with_version(PROTOCOL_VERSION, ty, control_flags(), 1, 1, 1, body)
                     .unwrap();
-            assert!(terminal.complete(reply));
+            assert!(terminal.complete_for_test(reply));
         })
     }));
     planes
@@ -779,7 +782,7 @@ async fn abort_before_restore_handoff(terminal: Arc<TerminalArbiter>) {
         release_started.send(()).unwrap();
         std::future::pending::<HeldState>().await
     });
-    assert!(terminal.complete(
+    assert!(terminal.complete_for_test(
         Frame::build_with_version(
             PROTOCOL_VERSION,
             FrameType::Response,
@@ -2055,7 +2058,7 @@ async fn a_worker_decision_reaches_its_own_reply_with_one_restore_request() {
                 br#"{"outcome":"ok"}"#.to_vec(),
             )
             .unwrap();
-            assert!(terminal.complete(ok));
+            assert!(terminal.complete_for_test(ok));
             std::future::pending::<()>().await;
         })
     }));

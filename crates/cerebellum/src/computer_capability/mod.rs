@@ -84,6 +84,9 @@ use serde_json::{json, Value};
 
 mod action_effects;
 mod activity;
+#[cfg(any(windows, test))]
+pub(crate) mod app_launch;
+pub mod restore;
 mod wait;
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod wait_lock_tests;
@@ -1658,7 +1661,7 @@ where
                 conversation_key: &identity.conversation_key,
                 input_follows: true,
             };
-            let purpose = crate::terminal_arbiter::FrontingPurpose::NeedsFront;
+            let purpose = crate::computer_capability::restore::FrontingPurpose::NeedsFront;
             let prepared = if front_with_app_grant {
                 #[cfg(windows)]
                 let prepared = if D::uses_windows_input_bracket() {

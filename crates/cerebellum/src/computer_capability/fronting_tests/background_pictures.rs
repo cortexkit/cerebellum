@@ -284,7 +284,7 @@ struct Served {
     observed_numbers: usize,
     jobs: usize,
     supplemented: bool,
-    restore: Option<crate::terminal_arbiter::RestoreDecided>,
+    restore: Option<crate::computer_capability::restore::RestoreDecided>,
 }
 
 #[tokio::test]
@@ -493,7 +493,7 @@ async fn recognize_in_read_scope<T>(
     T,
     usize,
     bool,
-    Option<crate::terminal_arbiter::RestoreDecided>,
+    Option<crate::computer_capability::restore::RestoreDecided>,
 ) {
     use crate::tool_result::{PictureTextSlot, PICTURE_TEXT, PICTURE_TEXT_TEST, RESULT_BIND};
     use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};

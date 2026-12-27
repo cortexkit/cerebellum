@@ -372,15 +372,17 @@ async fn legacy_pending_cancel_and_new_call_outrank_route_close() {
             caller.assert_failed(&reply);
             terminal.stop(crate::TerminalCause::RouteClosed);
             if stop == "cancel" {
-                crate::terminal_arbiter::cancel_late_fronting_request(
+                crate::computer_capability::restore::cancel_late_fronting_request(
                     namespace(&terminal),
                     (1, 1, 1),
                 );
             } else {
-                assert!(crate::terminal_arbiter::cancel_late_fronting_target(
-                    rig.lock.domain(),
-                    TARGET
-                ));
+                assert!(
+                    crate::computer_capability::restore::cancel_late_fronting_target(
+                        rig.lock.domain(),
+                        TARGET
+                    )
+                );
             }
             {
                 let mut state = rig.screen.state();
@@ -422,7 +424,11 @@ async fn legacy_route_close_only_restores_an_already_landed_quiet_target() {
                 rig.desk.state().frontmost =
                     Some(if evidence == "third_app" { 999 } else { TARGET });
             }
-            crate::terminal_arbiter::cancel_late_fronting_route(namespace(&terminal), 1, 1);
+            crate::computer_capability::restore::cancel_late_fronting_route(
+                namespace(&terminal),
+                1,
+                1,
+            );
             let finished = terminal.observe_late_watch_for_test();
             terminal.start_late_fronting(None);
             let record = cleanup(finished).await;
@@ -508,12 +514,16 @@ async fn legacy_running_watch_cancel_and_route_close_reach_the_same_obligation()
             let finished = terminal.observe_late_watch_for_test();
             terminal.start_late_fronting(None);
             if stop == "cancel" {
-                crate::terminal_arbiter::cancel_late_fronting_request(
+                crate::computer_capability::restore::cancel_late_fronting_request(
                     namespace(&terminal),
                     (1, 1, 1),
                 );
             } else {
-                crate::terminal_arbiter::cancel_late_fronting_route(namespace(&terminal), 1, 1);
+                crate::computer_capability::restore::cancel_late_fronting_route(
+                    namespace(&terminal),
+                    1,
+                    1,
+                );
             }
             gate.store(true, Ordering::Release);
             assert!(matches!(

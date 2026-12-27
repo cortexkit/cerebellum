@@ -404,7 +404,7 @@ async fn prepare(rig: &Rig) -> Result<(), PrepareStop> {
                     conversation_key: &who.identity.conversation_key,
                     input_follows: false,
                 },
-                crate::terminal_arbiter::FrontingPurpose::BringToFront,
+                crate::computer_capability::restore::FrontingPurpose::BringToFront,
                 true,
             )
             .await

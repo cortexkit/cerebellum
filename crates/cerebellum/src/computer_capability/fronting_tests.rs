@@ -1742,7 +1742,7 @@ fn terminal_for(request: Value) -> Arc<crate::TerminalArbiter> {
 }
 
 async fn restore_parts(lock: &FrontingLock) -> ObligationParts {
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose};
+    use crate::computer_capability::restore::{FrontingMode, FrontingPurpose};
     ObligationParts {
         terminal: under_terminal(),
         lock: Some(Box::new(
@@ -1759,7 +1759,7 @@ async fn restore_parts(lock: &FrontingLock) -> ObligationParts {
 async fn generic_restore_cell(
     lock: &FrontingLock,
     screen: &Screen,
-) -> Arc<crate::terminal_arbiter::RestoreCell> {
+) -> Arc<crate::computer_capability::restore::RestoreCell> {
     let (cell, bound) = restore_parts(lock)
         .await
         .register(
@@ -2388,7 +2388,7 @@ impl Drop for CountedLock {
 
 #[test]
 fn only_app_use_needs_front_hooks_opt_into_restore_calibration() {
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose};
+    use crate::computer_capability::restore::{FrontingMode, FrontingPurpose};
     for (purpose, restore_fallback, expected) in [
         (FrontingPurpose::NeedsFront, true, true),
         (FrontingPurpose::NeedsFront, false, false),
@@ -2418,8 +2418,8 @@ fn cleanup_before_the_front_leaves_the_worker_unfronted() {
         terminal: under_terminal(),
         lock: Some(Box::new(CountedLock(Arc::clone(&releases)))),
         target_name: "Mail".into(),
-        mode: crate::terminal_arbiter::FrontingMode::Background,
-        purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+        mode: crate::computer_capability::restore::FrontingMode::Background,
+        purpose: crate::computer_capability::restore::FrontingPurpose::NeedsFront,
         restore_fallback: true,
         front_effects: None,
     });
@@ -2465,8 +2465,8 @@ fn a_front_refused_while_the_person_is_active_says_so() {
         terminal: under_terminal(),
         lock: None,
         target_name: "Mail".into(),
-        mode: crate::terminal_arbiter::FrontingMode::Background,
-        purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+        mode: crate::computer_capability::restore::FrontingMode::Background,
+        purpose: crate::computer_capability::restore::FrontingPurpose::NeedsFront,
         restore_fallback: true,
         front_effects: None,
     });
@@ -3399,7 +3399,7 @@ async fn a_release_that_settles_after_the_reply_still_restores() {
     assert_eq!(rig.screen.log(), ["front:4242", "post", "release"]);
     assert!(rig.lock.held(), "kept while the release may still settle");
     let (held_for_releases, oldest, _) =
-        crate::terminal_arbiter::unsettled_release_fronting_locks();
+        crate::computer_capability::restore::unsettled_release_fronting_locks();
     assert!(
         held_for_releases >= 1 && oldest.is_some(),
         "module health shows the lock kept for the unsettled release"
@@ -4463,10 +4463,9 @@ async fn a_new_app_call_before_watcher_start_still_ends_the_pending_watch() {
         .await;
     assert_eq!(reply["fronting"]["restore"], "failed");
     let finished = terminal.observe_late_watch_for_test();
-    assert!(crate::terminal_arbiter::cancel_late_fronting_target(
-        rig.lock.domain(),
-        TARGET
-    ));
+    assert!(
+        crate::computer_capability::restore::cancel_late_fronting_target(rig.lock.domain(), TARGET)
+    );
     terminal.start_late_fronting(None);
     let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
         .await

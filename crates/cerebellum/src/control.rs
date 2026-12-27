@@ -962,45 +962,48 @@ fn add_process_gauges(report: &mut Report) {
         };
         metrics.insert("hardwareInputObserver".to_string(), observer);
         let (count, oldest_since_ms, total) =
-            crate::terminal_arbiter::unsettled_release_fronting_locks();
+            crate::computer_capability::restore::unsettled_release_fronting_locks();
         metrics.insert(
             "frontingLockHeldForUnsettledRelease".to_string(),
             json!({"count": count, "oldest_since_ms": oldest_since_ms, "total": total}),
         );
         metrics.insert(
             "frontingRestoreForgone".to_string(),
-            json!(crate::terminal_arbiter::restore_forgone()),
+            json!(crate::computer_capability::restore::restore_forgone()),
         );
-        let (count, oldest_age_ms) = crate::terminal_arbiter::deciding_restores();
+        let (count, oldest_age_ms) = crate::computer_capability::restore::deciding_restores();
         metrics.insert(
             "frontingRestoreInProgress".to_string(),
             json!({"count": count, "oldest_age_ms": oldest_age_ms}),
         );
-        let (native, other) = crate::terminal_arbiter::restore_preparation::held_release_counts();
+        let (native, other) =
+            crate::computer_capability::restore::restore_preparation::held_release_counts();
         metrics.insert(
             "frontingRestoreAfterHeldRelease".to_string(),
             json!({"count": native.saturating_add(other), "native_overrun": native, "no_native_overrun": other}),
         );
-        let (stalled, stalled_total) = crate::terminal_arbiter::stalled_picture_reads();
+        let (stalled, stalled_total) = crate::computer_capability::restore::stalled_picture_reads();
         metrics.insert(
             "pictureReadsPastLifetime".to_string(),
             json!({"still_running": stalled, "total": stalled_total}),
         );
         metrics.insert(
             "frontingPreviousBindFailed".to_string(),
-            json!(crate::terminal_arbiter::restore_preparation::previous_bind_failures()),
+            json!(
+                crate::computer_capability::restore::restore_preparation::previous_bind_failures()
+            ),
         );
         metrics.insert(
             "frontingRestoreExpiredAtWrite".to_string(),
-            json!(crate::terminal_arbiter::restore_preparation::expired_writes()),
+            json!(crate::computer_capability::restore::restore_preparation::expired_writes()),
         );
         metrics.insert(
             "frontingRestoreExpiredAtWriteOsDelay".to_string(),
-            json!(crate::terminal_arbiter::restore_preparation::expired_os_delay()),
+            json!(crate::computer_capability::restore::restore_preparation::expired_os_delay()),
         );
         metrics.insert(
             "frontingRestoreExpiredAtWriteInternal".to_string(),
-            json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
+            json!(crate::computer_capability::restore::restore_preparation::expired_internal()),
         );
     }
     if crate::permission_files::degraded() {

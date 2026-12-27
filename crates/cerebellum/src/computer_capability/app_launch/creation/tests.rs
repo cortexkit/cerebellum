@@ -1,12 +1,12 @@
 use super::*;
 use crate::agent_grants::{AgentGrant, AgentGrants, GrantDemand, GrantHolder, GrantSubject};
 use crate::browser_standing_grants::ManualWallClock;
-use crate::grant_enforcement;
-use crate::terminal_arbiter::windows_launch::{
+use crate::computer_capability::app_launch::{
     finalize_stop,
     tests::{open_app_terminal, reply},
     CreationCleanup,
 };
+use crate::grant_enforcement;
 use std::sync::{atomic::AtomicUsize, mpsc};
 use tokio::sync::{mpsc as writer, oneshot};
 

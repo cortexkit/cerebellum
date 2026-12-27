@@ -1,16 +1,19 @@
-use super::{
-    rebuild_body, unknown_dispatch_reply, Frame, FrameType, HeldState, Planes, TerminalArbiter,
-    TerminalCause, TerminalState, Value,
+use crate::terminal_arbiter::{
+    rebuild_body, unknown_dispatch_reply, HeldState, TerminalArbiter, TerminalCause, TerminalState,
 };
-use crate::{computer::capability::ComputerCapability, computer_capability::Servable, flat_tools};
+use crate::{
+    computer::capability::ComputerCapability, computer_capability::Servable, flat_tools, Planes,
+};
+use serde_json::Value;
+use subc_protocol::{Frame, FrameType};
 
 impl TerminalState {
-    pub(super) fn stop_open_app_launch(&mut self) -> Option<bool> {
+    pub(crate) fn stop_open_app_launch(&mut self) -> Option<bool> {
         let launch = self.open_app_launch.as_ref()?;
         let dispatched = launch.stop();
         #[cfg(any(windows, test))]
         if self.daemon_creation {
-            use super::windows_launch::{CreationCleanup, WindowsLaunch};
+            use crate::computer_capability::app_launch::{CreationCleanup, WindowsLaunch};
             if matches!(
                 self.creation_cleanup,
                 CreationCleanup::NotStarted | CreationCleanup::Pending
@@ -27,7 +30,7 @@ impl TerminalState {
         Some(dispatched)
     }
 
-    pub(super) fn stop_refusal_fixed(&self) -> bool {
+    pub(crate) fn stop_refusal_fixed(&self) -> bool {
         #[cfg(any(windows, test))]
         if self.daemon_creation {
             return true;
@@ -35,7 +38,7 @@ impl TerminalState {
         self.reply_finalized || self.possibly_dispatched
     }
 
-    pub(super) fn unknown_stop_dispatch_reply(&self, cause: TerminalCause) -> Value {
+    pub(crate) fn unknown_stop_dispatch_reply(&self, cause: TerminalCause) -> Value {
         let reply = unknown_dispatch_reply(Some(cause), self.step, self.release.is_some());
         #[cfg(any(windows, test))]
         if self.daemon_creation {
@@ -106,14 +109,14 @@ impl TerminalArbiter {
 }
 
 #[cfg(any(windows, test))]
-pub(super) fn uncertain_open_app_reply(mut reply: Value) -> Value {
+pub(crate) fn uncertain_open_app_reply(mut reply: Value) -> Value {
     reply["remedy"] = Value::String(
         "The initial thread may have run; read the current application state.".into(),
     );
     reply
 }
 
-pub(super) fn computer_stop_capability(request: &Value) -> Option<Servable> {
+pub(crate) fn computer_stop_capability(request: &Value) -> Option<Servable> {
     let name = request["name"].as_str()?;
     let translated;
     let name = if name == flat_tools::COMPUTER_USE {
@@ -127,7 +130,7 @@ pub(super) fn computer_stop_capability(request: &Value) -> Option<Servable> {
 
 /// A stop can answer without the computer plane's worker returning. Check the
 /// result after held-input release and restore have added their disclosures.
-pub(super) fn finish_computer_stop_reply(request: &Frame, reply: Frame, planes: &Planes) -> Frame {
+pub(crate) fn finish_computer_stop_reply(request: &Frame, reply: Frame, planes: &Planes) -> Frame {
     use crate::computer::platform::vocabulary::validate_capability_result;
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     use crate::computer_capability::ResultSchemaEnforcement::Withhold;

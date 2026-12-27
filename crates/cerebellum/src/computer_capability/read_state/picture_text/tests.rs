@@ -704,7 +704,7 @@ impl BoundaryChange {
 
 struct BoundaryRestoreHost(u32);
 
-impl crate::terminal_arbiter::RestoreHost for BoundaryRestoreHost {
+impl crate::computer_capability::restore::RestoreHost for BoundaryRestoreHost {
     fn now_ms(&mut self) -> u64 {
         5
     }
@@ -734,7 +734,7 @@ impl crate::terminal_arbiter::RestoreHost for BoundaryRestoreHost {
 }
 
 fn register_boundary_restore(terminal: &TerminalArbiter) {
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, RestoreObligation};
+    use crate::computer_capability::restore::{FrontingMode, FrontingPurpose, RestoreObligation};
 
     // The picture was captured without fronting. Add an independent, fake
     // restore obligation before the arbiter chooses the genuine handler frame.

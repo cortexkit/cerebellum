@@ -1,5 +1,7 @@
-use super::{rebuild_body, TerminalArbiter, TerminalCause, TerminalState};
+//! Windows application launch, resume admission, and cleanup evidence.
+
 use crate::cingulate_client::wire::Execution;
+use crate::terminal_arbiter::{rebuild_body, TerminalArbiter, TerminalCause, TerminalState};
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -9,7 +11,7 @@ pub(crate) mod creation;
 pub(crate) mod in_job;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum WindowsLaunch {
+pub(crate) enum WindowsLaunch {
     OtherCall,
     Preparing,
     ImageRefused,
@@ -19,7 +21,7 @@ pub(super) enum WindowsLaunch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CreationCleanup {
+pub(crate) enum CreationCleanup {
     NotStarted,
     Pending,
     Released(Instant),
@@ -27,7 +29,7 @@ pub(super) enum CreationCleanup {
 }
 
 impl WindowsLaunch {
-    pub(super) fn may_have_resumed(self) -> Option<bool> {
+    pub(crate) fn may_have_resumed(self) -> Option<bool> {
         match self {
             Self::OtherCall => None,
             Self::Preparing | Self::ImageRefused | Self::ResumeFailed => Some(false),
@@ -35,7 +37,7 @@ impl WindowsLaunch {
         }
     }
 
-    pub(super) fn execution(self) -> Option<Execution> {
+    pub(crate) fn execution(self) -> Option<Execution> {
         match self {
             Self::OtherCall => None,
             Self::Preparing | Self::ImageRefused | Self::ResumeFailed => {
@@ -46,7 +48,7 @@ impl WindowsLaunch {
         }
     }
 
-    pub(super) fn refusal_reply(self) -> Option<Value> {
+    pub(crate) fn refusal_reply(self) -> Option<Value> {
         match self {
             Self::ImageRefused => Some(image_refusal_reply()),
             Self::ResumeFailed => Some(resume_failure_reply()),
@@ -86,7 +88,7 @@ pub(crate) fn apply_open_app_resume_evidence(
     }
 }
 
-pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>, inner: bool) {
+pub(crate) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>, inner: bool) {
     let daemon_no_request = state.daemon_creation
         && state
             .open_app_launch
@@ -483,7 +485,7 @@ mod tests {
                 body["detail"]["exit_confirmed"] = json!(false);
             },
         );
-        terminal.preserve_stop_refusal(worker);
+        terminal.preserve_stop_refusal_for_test(worker);
         assert_eq!(reply(&terminal), chosen);
 
         terminal.acknowledge_daemon_creation(permit, false);
@@ -515,12 +517,12 @@ mod tests {
                 .unwrap();
                 if worker_first {
                     terminal.acknowledge_daemon_creation(permit, true);
-                    assert!(terminal.complete(worker));
+                    assert!(terminal.complete_for_test(worker));
                     assert!(!terminal.stop(TerminalCause::Deadline));
                 } else {
                     assert!(terminal.stop(TerminalCause::Deadline));
                     terminal.acknowledge_daemon_creation(permit, true);
-                    assert!(!terminal.complete(worker));
+                    assert!(!terminal.complete_for_test(worker));
                 }
                 {
                     let mut state = terminal.state.lock().unwrap();

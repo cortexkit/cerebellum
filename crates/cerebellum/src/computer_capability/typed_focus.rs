@@ -21,7 +21,7 @@ use cerebellum_computer::platform::{ProcessGrant, TypedTextGuard};
 
 use super::keystrokes::{ordinary_focus, FocusRefusal, TypedPart};
 use super::quarantine::CallWork;
-use crate::terminal_arbiter::fronting_now;
+use crate::computer_capability::restore::fronting_now;
 
 /// How long an application may take to move its focus after a Tab. Measured on
 /// macOS 27: native fields named the new focus after 5 to 19 ms, and Safari in

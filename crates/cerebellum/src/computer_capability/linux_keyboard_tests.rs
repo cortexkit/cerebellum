@@ -1520,7 +1520,8 @@ async fn native_x11_binding_during_revalidation_stops_the_return_write() {
 }
 
 fn await_x11_watch_stop(domain: usize, bound: Duration) {
-    let stop = crate::terminal_arbiter::x11_watch_stop_for_test(domain).expect("live X11 watch");
+    let stop = crate::computer_capability::restore::x11_watch_stop_for_test(domain)
+        .expect("live X11 watch");
     let end = Instant::now() + bound;
     while stop.load(AtomicOrdering::Acquire) == 0 {
         assert!(
@@ -1633,7 +1634,7 @@ struct KeyboardRig {
     listener: x11::Connection,
     devices: x11::InputDevices,
     app: Arc<cerebellum_linux::atspi::fixture::TestAtspiApp>,
-    restore_reports: crate::terminal_arbiter::X11WatchObserver,
+    restore_reports: crate::computer_capability::restore::X11WatchObserver,
     bus: TestAtspiBus,
 }
 
@@ -1716,8 +1717,9 @@ impl KeyboardRig {
         );
         let computer = Arc::get_mut(wire.computer.as_mut().unwrap()).unwrap();
         computer.fronting_lock = crate::computer_capability::fronting::FrontingLock::isolated();
-        let restore_reports =
-            crate::terminal_arbiter::X11WatchObserver::new(computer.fronting_lock.domain());
+        let restore_reports = crate::computer_capability::restore::X11WatchObserver::new(
+            computer.fronting_lock.domain(),
+        );
         let rig = Self {
             restore_reports,
             desk,

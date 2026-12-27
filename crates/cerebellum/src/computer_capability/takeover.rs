@@ -1483,13 +1483,13 @@ where
                 target_name,
                 mode: match mode {
                     cerebellum_core::config::AppUse::Background => {
-                        crate::terminal_arbiter::FrontingMode::Background
+                        crate::computer_capability::restore::FrontingMode::Background
                     }
                     cerebellum_core::config::AppUse::Foreground => {
-                        crate::terminal_arbiter::FrontingMode::Foreground
+                        crate::computer_capability::restore::FrontingMode::Foreground
                     }
                 },
-                purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+                purpose: crate::computer_capability::restore::FrontingPurpose::NeedsFront,
                 front_effects: Some(super::element_actions::ElementEffects::new(
                     work.clone(),
                     work.gate(),
@@ -1510,9 +1510,9 @@ where
             let scopes = scopes.clone();
             hooks.allow_second_front(super::fronting::SecondFront {
                 relock: Box::new(move || {
-                    held_lock
-                        .upgrade()
-                        .map(|lock| Box::new(lock) as crate::terminal_arbiter::FrontingLockGuard)
+                    held_lock.upgrade().map(|lock| {
+                        Box::new(lock) as crate::computer_capability::restore::FrontingLockGuard
+                    })
                 }),
                 approved: Box::new(move || {
                     if !gate.begin_mutation() || !admission.commit() {

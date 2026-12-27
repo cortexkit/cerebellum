@@ -676,7 +676,7 @@ fn quarantine_checks_do_not_wait_for_another_bind_to_finish_late_cleanup() {
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
     call.fronting_domain.store(domain, Ordering::Release);
-    let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
+    let watch = crate::computer_capability::restore::hold_watch_for_test(domain, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call));
     let binding = std::thread::spawn(move || lease.bind(&grant(42, EDITOR)));
     let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
@@ -708,7 +708,7 @@ async fn binding_awaits_late_cleanup_without_blocking_the_tokio_worker() {
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
     call.fronting_domain.store(domain, Ordering::Release);
-    let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
+    let watch = crate::computer_capability::restore::hold_watch_for_test(domain, 42);
     let lease = registry.enter(
         Some(EDITOR.into()),
         "computer.keys",
@@ -738,9 +738,11 @@ async fn late_fronting_bind_uses_admission_for_pending_watches() {
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
     call.fronting_domain.store(domain, Ordering::Release);
-    let older_stopped = crate::terminal_arbiter::hold_pending_watch_for_test(domain, 43, 42);
+    let older_stopped =
+        crate::computer_capability::restore::hold_pending_watch_for_test(domain, 43, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
-    let younger_stopped = crate::terminal_arbiter::hold_pending_watch_for_test(domain, 44, 42);
+    let younger_stopped =
+        crate::computer_capability::restore::hold_pending_watch_for_test(domain, 44, 42);
     let work = CallWork::new(Some(call), Duration::from_secs(30), Some(lease), None);
 
     assert_eq!(work.bind(&registry, &grant(42, EDITOR)).await, None);
@@ -770,7 +772,7 @@ async fn assert_late_fronting_bind_deadline(
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
     call.fronting_domain.store(domain, Ordering::Release);
-    let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
+    let watch = crate::computer_capability::restore::hold_watch_for_test(domain, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
     let binding = async {
         let work = CallWork::new(Some(call.clone()), work_budget, Some(lease), None);
@@ -831,7 +833,7 @@ fn late_fronting_bind_after_the_terminal_leaves_a_younger_watch_alone() {
         })
         .await;
         call.stop(TerminalCause::Cancelled);
-        let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
+        let watch = crate::computer_capability::restore::hold_watch_for_test(domain, 42);
         release.send(()).unwrap();
         blocker.await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), binding).await;
@@ -849,7 +851,7 @@ async fn late_fronting_bind_stops_waiting_on_call_cancel() {
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
     call.fronting_domain.store(domain, Ordering::Release);
-    let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
+    let watch = crate::computer_capability::restore::hold_watch_for_test(domain, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
     let cancel = crate::CancelHandle::pending();
     let work = CallWork::new(

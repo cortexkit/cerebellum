@@ -41,10 +41,11 @@ use cerebellum_core::config::AppUse;
 use serde_json::{json, Value};
 
 use crate::budgets::{FRONTING_LOCK_WAIT_MS, FRONT_WAIT_MS, RESTORE_AX_MS};
-use crate::terminal_arbiter::{
+use crate::computer_capability::restore::{
     FrontingLockGuard, FrontingMode, FrontingPurpose, RestoreCell, RestoreDecided, RestoreHost,
-    RestoreObligation, TerminalArbiter,
+    RestoreObligation,
 };
+use crate::terminal_arbiter::TerminalArbiter;
 
 /// How fast the observer must report input that is not ours while a front is
 /// prepared, in milliseconds: the bound the fronted image read uses.
@@ -729,7 +730,7 @@ fn with_restore_budget(
     cell: &RestoreCell,
     decide: impl Fn(&RestoreCell, Instant) -> RestoreDecided + Sync,
 ) -> RestoreDecided {
-    let entered = crate::terminal_arbiter::fronting_now();
+    let entered = crate::computer_capability::restore::fronting_now();
     #[cfg(test)]
     let clock = cerebellum_computer::fronting_clock::FakeClock::current();
     std::thread::scope(|scope| {
@@ -817,7 +818,7 @@ impl ObligationParts {
         // too.
         let bound = previous == target || host.remember_previous(previous);
         if !bound {
-            crate::terminal_arbiter::restore_preparation::previous_bind_failed();
+            crate::computer_capability::restore::restore_preparation::previous_bind_failed();
             if let Some(gate) = &gate {
                 gate.stop_front();
             }
@@ -1120,7 +1121,7 @@ impl CellHooks {
         let decided = if scoped {
             decide_with_restore_budget(&cell)
         } else {
-            cell.decide_entered(crate::terminal_arbiter::fronting_now())
+            cell.decide_entered(crate::computer_capability::restore::fronting_now())
         };
         self.state().decided = Some(decided);
         HookedRestore {
@@ -1169,7 +1170,9 @@ impl CellHooks {
 
     /// Keep the fronting lock for a picture read under way, until the hold
     /// is dropped; see [`RestoreCell::hold_lock_for_read`].
-    pub(crate) fn hold_lock_for_read(&self) -> Option<crate::terminal_arbiter::ReadLockHold> {
+    pub(crate) fn hold_lock_for_read(
+        &self,
+    ) -> Option<crate::computer_capability::restore::ReadLockHold> {
         self.cell()?.hold_lock_for_read(Duration::from_millis(
             crate::budgets::PICTURE_READ_LIFETIME_MS,
         ))
@@ -1451,14 +1454,14 @@ impl FrontedDispatchHooks for CellHooks {
     /// App-use fronts (shortcuts and pictures under the app's own grant)
     /// get an absolute restore deadline, with the restore reserve starting
     /// early by the restore's measured preparation time
-    /// ([`crate::terminal_arbiter::restore_preparation`]). Fronts made under
+    /// ([`crate::computer_capability::restore::restore_preparation`]). Fronts made under
     /// the takeover (mouse-and-keyboard) grant keep their existing bounds.
     fn restore_reserve_ms(&self) -> Option<u64> {
         self.state()
             .parts
             .as_ref()
             .is_some_and(|parts| parts.restore_fallback)
-            .then(crate::terminal_arbiter::restore_preparation::reserve_ms)
+            .then(crate::computer_capability::restore::restore_preparation::reserve_ms)
     }
 }
 

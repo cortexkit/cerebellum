@@ -256,7 +256,7 @@ struct RestoringHost(u32);
 const FRONTED_APP: u32 = 41;
 const PREVIOUS_APP: u32 = 40;
 
-impl crate::terminal_arbiter::RestoreHost for RestoringHost {
+impl crate::computer_capability::restore::RestoreHost for RestoringHost {
     fn now_ms(&mut self) -> u64 {
         5
     }
@@ -286,7 +286,8 @@ impl crate::terminal_arbiter::RestoreHost for RestoringHost {
 /// permission that ends during the wait must still withhold a stored page.
 #[tokio::test]
 async fn a_stored_page_that_waits_for_a_restore_is_still_checked_before_it_leaves() {
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, HeldState, RestoreObligation};
+    use crate::computer_capability::restore::{FrontingMode, FrontingPurpose, RestoreObligation};
+    use crate::terminal_arbiter::HeldState;
 
     let (mut fixture, store, clock) = fixture();
     fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));

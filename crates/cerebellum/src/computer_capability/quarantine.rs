@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 
 use super::screen_lock::ScreenWatch;
 use crate::blocking_permits::CallPermits;
-use crate::terminal_arbiter::{capture_watch_generation, WatchGeneration};
+use crate::computer_capability::restore::{capture_watch_generation, WatchGeneration};
 use crate::{CancelHandle, TerminalArbiter, TerminalCause};
 
 /// The call's terminal decision as a dispatch gate for blocking workers.
@@ -166,7 +166,7 @@ impl WorkerLease {
         // The cleanup wait owns no quarantine lock: another application must
         // still be able to enter, leave, or check this registry immediately.
         terminal.is_none_or(|terminal| {
-            crate::terminal_arbiter::stop_late_fronting_target(
+            crate::computer_capability::restore::stop_late_fronting_target(
                 terminal.fronting_domain.load(Ordering::Acquire),
                 grant.pid,
                 self.watch_cutoff,

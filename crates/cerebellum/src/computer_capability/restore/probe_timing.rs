@@ -573,7 +573,7 @@ fn drain(attempts: &Mutex<Vec<Arc<Mutex<State>>>>) -> Vec<FrontingTiming> {
 mod tests {
     use super::*;
     use crate::computer::dispatch::{watch_late_activation, HardwareInputSnapshot, LateWatch};
-    use crate::terminal_arbiter::{RestoreDecisionHost, RestoreHost};
+    use crate::computer_capability::restore::{RestoreDecisionHost, RestoreHost};
 
     #[test]
     fn record_format_names_routes_confirmations_and_watch_results() {

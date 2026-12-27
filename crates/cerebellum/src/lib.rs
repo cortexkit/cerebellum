@@ -3507,7 +3507,7 @@ async fn handle_frame(
             // Signal cancellation without touching call-record storage; its
             // journal settlement runs after, off this loop, behind the latch.
             planes.calls.latch_correlation(address);
-            terminal_arbiter::cancel_late_fronting_request(
+            crate::computer_capability::restore::cancel_late_fronting_request(
                 planes.cancellations.namespace(),
                 address,
             );

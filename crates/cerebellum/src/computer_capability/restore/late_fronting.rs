@@ -329,13 +329,13 @@ pub(super) fn note_landing(target: u32, latency: u64) {
     LANDINGS.lock().unwrap().push((target, latency));
 }
 
-pub(super) struct Delivery {
+pub(crate) struct Delivery {
     runtime: tokio::runtime::Handle,
     flushed: crate::egress::FlushReceipt,
 }
 
 impl Delivery {
-    pub(super) fn new(flushed: crate::egress::FlushReceipt) -> Self {
+    pub(crate) fn new(flushed: crate::egress::FlushReceipt) -> Self {
         Self {
             runtime: tokio::runtime::Handle::current(),
             flushed,
@@ -345,20 +345,20 @@ impl Delivery {
 
 /// Owns the restore slot until terminal cleanup has handed it to the watch.
 /// Dropping the arbiter must not leave the late host and lock in the cell.
-pub(super) struct TakenRestore {
-    pub(super) cell: Arc<RestoreCell>,
+pub(crate) struct TakenRestore {
+    pub(crate) cell: Arc<RestoreCell>,
     terminal: Option<Arc<TerminalArbiter>>,
 }
 
 impl TakenRestore {
-    pub(super) fn take(state: &mut TerminalState, terminal: &Arc<TerminalArbiter>) -> Option<Self> {
+    pub(crate) fn take(state: &mut TerminalState, terminal: &Arc<TerminalArbiter>) -> Option<Self> {
         state.restore.take().map(|cell| Self {
             cell,
             terminal: Some(Arc::clone(terminal)),
         })
     }
 
-    pub(super) fn handoff(&mut self, delivery: Option<Delivery>) {
+    pub(crate) fn handoff(&mut self, delivery: Option<Delivery>) {
         if let Some(terminal) = &self.terminal {
             terminal.handoff_late_fronting(Some(&self.cell), delivery);
             self.terminal = None;

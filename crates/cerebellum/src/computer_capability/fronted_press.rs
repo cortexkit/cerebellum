@@ -24,7 +24,7 @@ use crate::computer_capability::fronting::{
     stop_ends_call, target_unchanged_since_seen, FrontCall, Fronting, ObligationParts, PrepareStop,
     Purpose, FRONT_SEIZE_LATENCY_MS,
 };
-use crate::terminal_arbiter::{FrontingPurpose, RestoreCell, RestoreDecided};
+use crate::computer_capability::restore::{FrontingPurpose, RestoreCell, RestoreDecided};
 use cerebellum_computer::dispatch::{
     not_fronted_reason, run_fronting_press, FrontingBracketHost, FrontingPressHost, FrontingStop,
     HeartbeatObservation, HeartbeatProbe, MenuOpening, PressPlan, PressPreRead, PressRunStop,

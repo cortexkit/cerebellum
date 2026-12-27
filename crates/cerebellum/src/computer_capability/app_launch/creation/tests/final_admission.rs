@@ -11,7 +11,7 @@ use crate::agent_grants::{
     AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, GrantUse,
     InMemoryAgentGrantStorage, LegacyGrantSource,
 };
-use crate::terminal_arbiter::windows_launch::{in_job::InJobLaunch, WindowsLaunch};
+use crate::computer_capability::app_launch::{in_job::InJobLaunch, WindowsLaunch};
 use std::sync::Mutex;
 
 const GRANTED_AT_MS: u64 = 100;
