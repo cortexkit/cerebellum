@@ -148,6 +148,24 @@ outline.addEventListener('click', event => {
   fetch('/dropdown-opened', {keepalive: true});
 });
 </script>"""
+                elif self.path == "/press-guard-row":
+                    body = """<!doctype html><title>Press guard fixture</title>
+<style>button { display:block; width:150px; height:40px; }</style>
+<button id="open">Open</button>
+<script>
+const openButton = document.querySelector('#open');
+openButton.addEventListener('click', () => openButton.dataset.clicked = 'yes');
+function insertRow() {
+  const remove = document.createElement('button');
+  remove.id = 'delete';
+  remove.textContent = 'Delete';
+  for (const kind of ['pointerdown', 'mousedown', 'focus', 'click']) {
+    remove.addEventListener(kind, () => remove.dataset.wrong = kind);
+  }
+  openButton.before(remove);
+  remove.getBoundingClientRect();
+}
+</script>"""
                 elif self.path == "/young-press":
                     body = """<!doctype html><title>Young frame input fixture</title>
 <button style="position:fixed;left:8px;top:8px;width:144px;height:60px">Press</button>

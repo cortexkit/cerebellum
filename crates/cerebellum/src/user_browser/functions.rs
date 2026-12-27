@@ -1,5 +1,6 @@
 //! Fixed DOM functions pinned by the extension protocol. The extension runs
-//! native focus and option selection internally, not in caller Runtime plans.
+//! focus checks, option selection and the press guard internally rather than
+//! in plans supplied by the caller.
 //! Never interpolate page or typed text into a declaration; CDP parameters
 //! carry object identities and text separately. Whitespace is part of each digest.
 
@@ -9,6 +10,88 @@ pub(super) const APPEND_CARET: &str = "function() { if (typeof this.setSelection
 #[cfg(test)]
 pub(super) const HAS_FOCUS: &str = "function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }";
 pub(crate) const CHOOSE_OPTION: &str = "function(select) { if (!(this instanceof HTMLOptionElement)) { throw new Error('target is not an option'); } if (!(select instanceof HTMLSelectElement) || !select.isConnected || this.closest('select') !== select || !Array.prototype.includes.call(select.options, this)) { throw new Error('option is not in the approved select'); } const group = this.closest('optgroup'); if (this.disabled || select.disabled || (group && group.disabled)) { throw new Error('option, optgroup or select is disabled'); } const requested = select.multiple ? !this.selected : true; this.selected = requested; select.dispatchEvent(new Event('input', {bubbles:true})); select.dispatchEvent(new Event('change', {bubbles:true})); if (!select.isConnected || !Array.prototype.includes.call(select.options, this) || this.selected !== requested) { return {selectionConfirmed:false}; } return {selectionConfirmed:true, value:select.value, selectedIndex:select.selectedIndex}; }";
+// An earlier window capture listener can see the event before this listener.
+// A rejected event does not reach the control or run its default action.
+pub(crate) const PRESS_GUARD: &str = r#"function(mode, x, y, alternate, seen) {
+  const receipts = globalThis.__ckPressReceipts ??= new WeakMap();
+  if (mode === "read") {
+    const receipt = receipts.get(this);
+    receipt?.stop?.();
+    receipts.delete(this);
+    if (receipt && receipt.result !== "unseen") return receipt.result;
+    return this.isConnected ? "unseen" : "gone";
+  }
+  const view = this.ownerDocument.defaultView;
+  if (!view || !this.isConnected || alternate && alternate.ownerDocument !== this.ownerDocument) return false;
+  globalThis.__ckStopPress?.();
+  const types = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick"];
+  const controlRoles = "button checkbox combobox link listbox menuitem menuitemcheckbox menuitemradio option radio searchbox slider spinbutton switch tab textbox";
+  const roles = new Set(controlRoles.split(" "));
+  // A role-less div with its own handler cannot be identified as a control.
+  const isControl = node => node?.matches?.("a[href], area[href], button, input:not([type=hidden i]), select, textarea, summary, label, [contenteditable]:not([contenteditable=false i])")
+    || (node?.getAttribute?.("role") ?? "").toLowerCase().split(/\s+/).some(role => roles.has(role));
+  function opaqueHost(node) {
+    let host;
+    for (let root = node?.getRootNode(); root?.host; root = root.host.getRootNode()) {
+      if (root.mode === "closed") host = root.host;
+    }
+    return host;
+  }
+  // CDP can hit text, but Chrome dispatches the mouse event on its parent.
+  const eventNode = node => node?.nodeType === 3 ? node.parentNode : node;
+  const textHit = this.nodeType === 3;
+  const approved = eventNode(this);
+  const substitute = eventNode(alternate);
+  const boundary = node => node === approved || node === substitute;
+  function* ancestors(node) {
+    for (; node; node = node.assignedSlot ?? node.parentNode ?? node.host) yield node;
+  }
+  function nearest(path) {
+    for (const node of path) {
+      if (isControl(node)) return node;
+      if (boundary(node)) break;
+    }
+  }
+  const lookedAt = seen === undefined ? alternate ?? this : seen;
+  const seenControl = nearest(ancestors(eventNode(lookedAt)));
+  const seenHost = opaqueHost(lookedAt);
+  const visibleSeen = seenHost ?? eventNode(lookedAt);
+  const approvedHost = opaqueHost(this);
+  const alternateHost = opaqueHost(alternate);
+  const receipt = { result: "unseen", stop };
+  let blocked = false;
+  function listen(event) {
+    if (!event.isTrusted || !(Math.abs(event.clientX - x) <= 1 && Math.abs(event.clientY - y) <= 1)) return;
+    const path = event.composedPath();
+    const leaf = path[0];
+    // Two controls hidden by the same closed host cannot be told apart here.
+    const hidesApproved = leaf === approvedHost || leaf === alternateHost;
+    const sameHost = leaf === visibleSeen && (hidesApproved || leaf === seenHost);
+    const allowed = boundary(leaf) || !textHit && path.includes(approved) || sameHost && hidesApproved;
+    const current = allowed && !sameHost ? nearest(path) : undefined;
+    const sameControl = lookedAt?.isConnected ? current === seenControl : !current || boundary(current);
+    blocked ||= !allowed || !sameHost && !sameControl;
+    if (blocked) {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      if (receipt.result === "unseen") receipt.result = "stopped";
+    } else {
+      receipt.result = "reached";
+    }
+    if (event.type === "click" || event.type === "auxclick") stop();
+  }
+  function stop() {
+    for (const type of types) view.removeEventListener(type, listen, true);
+    view.clearTimeout(timer);
+    receipt.stop = undefined;
+    if (globalThis.__ckStopPress === stop) delete globalThis.__ckStopPress;
+  }
+  const timer = view.setTimeout(stop, 2000);
+  receipts.set(this, receipt);
+  globalThis.__ckStopPress = stop;
+  for (const type of types) view.addEventListener(type, listen, { capture: true, passive: false });
+  return true;
+}"#;
 
 #[cfg(test)]
 pub(super) const ALL: [(&str, &str); 4] = [

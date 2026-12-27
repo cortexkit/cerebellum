@@ -168,7 +168,8 @@ says how the person gets the new version. A higher one refuses as
 `extension_newer`; only revision 40 and earlier, which know no other side's
 revision, can still send that, or a broken extension. Guarded plans
 require revision 38 at Attach, before Dispatch; `release_tab` requires revision
-36, and `focus_hold` and `release_focus` require revision 39. Raise both
+36, and `focus_hold` and `release_focus` require revision 39. The optional
+`clickTarget.approvedBackendNodeId` field requires revision 45. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes, or a fix must reach the person's
 Chrome ("Changing the contract" below); a test compares them. `scripts/extension-revision-check.sh` fails when
@@ -196,7 +197,8 @@ its own.**
   the revision each operation needs and refuses the operation from an older one.
 - **A revision never switches a check off,** on either side. In cerebellum a
   revision that is too low gets the operation refused. (Below revision 39 a click
-  makes the same checks with one attachment per plan, because holds don't exist.)
+  makes the same checks with one attachment per plan, because holds don't exist.
+  Below revision 45 a click uses the verified hit test without the press guard.)
   In the extension a check may depend on the contract only if the older contract
   has no field for it; then it uses the strictest reading of the plan it got.
 - **The installed revision:** from contract 41, `status` also carries
@@ -442,6 +444,18 @@ before calling CDP. It checks row ancestry and direct listeners below the row,
 and the exact recipient using fixed debugger and isolated-world operations.
 No caller text is evaluated. The last comparison and press are separate Chrome
 commands; a renderer mutation between them can still change the recipient.
+
+Starting with revision 45, `clickTarget.approvedBackendNodeId` binds the press
+to the approved control as well as the verified hit. When they differ, the
+verified hit is the alternate recipient. The press must be followed by its
+matching release in the same frame and plan. The extension arms a fixed
+isolated-world function at the last hit's frame-local point, then reads it after
+the release. It compares the nearest control in the actual event path with the
+nearest control at the verified hit, so a newly inserted button cannot receive
+input intended for its container. A stopped press refuses as `target_moved` with
+`input_dispatched:false`. If the guard saw no event, the release result includes
+`press_guard:"unseen"`; the service reports an unknown outcome and does not retry.
+If the page is gone, there is no readback and the normal navigation checks apply.
 
 Results are exactly `{result:<CDP result>}` or
 `{error:{code:<int>, message:<string>}}`, in command order. Stop the plan at the

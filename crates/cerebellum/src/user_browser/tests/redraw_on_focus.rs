@@ -19,6 +19,8 @@ pub(super) struct Script {
     drop_hold_after: Option<usize>,
     /// Replace the rows just before these plans, counted from the preparation.
     redraw_at: Vec<usize>,
+    /// Simulate a redraw after the last hit but before the guard sees the press.
+    stop_presses: usize,
     /// How often the page has replaced its rows.
     redraws: u64,
     released: usize,
@@ -112,6 +114,18 @@ pub(super) fn before(
                 state.redraw.held = false;
                 state.redraw.emulated = false;
                 return Some(Err("element_intercepted".into()));
+            }
+            if params["clickTarget"]["approvedBackendNodeId"].is_u64()
+                && state.redraw.stop_presses > 0
+            {
+                state.redraw.stop_presses -= 1;
+                redraw(state);
+                state.commands.push(plan.clone());
+                state
+                    .refusals
+                    .insert("target_moved", json!({"reason":"target_moved"}));
+                after(state, plan);
+                return Some(Err("target_moved".into()));
             }
             if params["backendNodeId"]
                 .as_u64()
@@ -338,6 +352,56 @@ async fn a_row_replaced_when_the_page_gets_focus_is_clicked_in_its_new_place() {
         .unwrap();
     assert!(click_regressions::focus_only(first), "{first}");
     assert!(first["navigation_guard"]["settle"]["ms"].as_u64().unwrap() <= 2000);
+}
+
+#[tokio::test]
+async fn press_guard_retries_a_redrawn_row_once() {
+    let page = Devices::open(|count| table(u64::from(count > 1), &devices(), None)).await;
+    page.state().redraw.stop_presses = 1;
+    let reply = page.stop().await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(page.pressed(), [1004, 2004]);
+    assert_eq!(
+        page.state().inputs.len(),
+        2,
+        "only the second pair reached a control"
+    );
+}
+
+#[tokio::test]
+async fn press_guard_refuses_without_effect_after_two_stopped_attempts() {
+    let page = Devices::open(|count| table(u64::from(count > 1), &devices(), None)).await;
+    page.state().redraw.stop_presses = 2;
+    let reply = page.stop().await;
+    assert_eq!(reply["outcome"], "refused", "{reply}");
+    assert_eq!(reply["reason"], "target_moved", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        crate::tool_result::refusal_text::TARGET_MOVED
+    );
+    assert_eq!(page.pressed(), [1004, 2004]);
+    assert!(page.state().inputs.is_empty());
+}
+
+#[tokio::test]
+async fn press_guard_is_omitted_for_older_extension_contracts() {
+    let page = Devices::open(|_| table(0, &devices(), None)).await;
+    for revision in 42..=44 {
+        page.state().extension_revision = Some(Some(revision));
+        let reply = page.stop().await;
+        assert_eq!(reply["outcome"], "ok", "{revision}: {reply}");
+    }
+    assert_eq!(page.pressed(), [1004, 1004, 1004]);
+    assert!(page
+        .state()
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .all(|step| step["params"]["clickTarget"]
+            .get("approvedBackendNodeId")
+            .is_none()));
 }
 
 #[tokio::test]

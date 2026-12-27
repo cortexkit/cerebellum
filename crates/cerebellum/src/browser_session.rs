@@ -456,6 +456,10 @@ pub enum NavigationDriveError {
     NodeUnavailable {
         method: String,
     },
+    /// The renderer stopped the press before the hit control received it.
+    TargetMoved,
+    /// Chrome acknowledged input, but the guarded frame did not see it.
+    ClickUnconfirmed,
     /// A command exhausted its budget, independently of protocol integrity.
     CommandDeadline {
         method: String,
@@ -3864,6 +3868,8 @@ fn navigation_drive_error_text(error: NavigationDriveError) -> String {
         NavigationDriveError::NodeUnavailable { method } => {
             format!("browser node unavailable: {method}")
         }
+        NavigationDriveError::TargetMoved => "browser click target moved".to_string(),
+        NavigationDriveError::ClickUnconfirmed => "browser click unconfirmed".to_string(),
         NavigationDriveError::CommandDeadline {
             method,
             command_sent,

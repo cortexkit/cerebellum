@@ -686,6 +686,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline,
             &mut clock,
         )
+        .map(|result| result.map(|(record, _)| record))
     }
 
     fn classify_point_before<C: NavigationClock>(
@@ -696,8 +697,10 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         document_url: &str,
         deadline: Instant,
         clock: &mut C,
-    ) -> Result<Result<NonTypeClassificationRecord, ClassificationUnavailable>, NavigationDriveError>
-    {
+    ) -> Result<
+        Result<(NonTypeClassificationRecord, BackendNodeIdentity), ClassificationUnavailable>,
+        NavigationDriveError,
+    > {
         self.ensure_attached(context_key, deadline, clock)?;
         let attachment = self
             .attachment
@@ -755,6 +758,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline,
             clock,
         )
+        .map(|result| result.map(|record| (record, identity)))
     }
 
     /// Re-hit-test immediately before dispatch so a moved overlay cannot inherit authorization.
@@ -800,7 +804,8 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 &mut clock,
             )
             .map_err(ClickDriveError::Navigation)?;
-        if actual.as_ref().ok() != Some(expected) || self.point_frame != expected_frame {
+        let (actual, node) = actual.map_err(|_| ClickDriveError::ClassificationChanged)?;
+        if &actual != expected || self.point_frame != expected_frame {
             return Err(ClickDriveError::ClassificationChanged);
         }
         let target = self.point_target.clone();
@@ -816,7 +821,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline_ms,
             input_dispatched,
             &mut clock,
-            Some((target, tracker)),
+            Some((target, tracker, &node)),
         )
         .map_err(|error| match error {
             ClickPointDriveError::Navigation(error) => ClickDriveError::Navigation(error),
@@ -1376,109 +1381,34 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             clock,
         )?;
 
+        let guard = if revalidation.is_some() {
+            let client = self
+                .press_client_point(&hit_frame_id, position, deadline, clock)
+                .map_err(ClickDriveError::Navigation)?;
+            Some(actuation::PressTarget {
+                node: requested_identity,
+                alternate: (interceptor.is_some() || label_geometry || text_geometry)
+                    .then_some(hit_backend_node_id)
+                    .filter(|hit| *hit != requested_identity.backend_node_id),
+                seen: hit_backend_node_id,
+                client,
+            })
+        } else {
+            None
+        };
         self.send_input(
             context_key,
             &attachment.session_id,
-            actuation::Input::Mouse(position),
+            actuation::Input::Mouse(position, guard),
             tracker,
             deadline,
             deadline_ms,
             input_dispatched,
             clock,
         )
-        .map_err(ClickDriveError::Navigation)
-    }
-
-    /// `prepared` is for a point that was classified: the document that input
-    /// into it goes to, and what `prepare_actuation` returned for that one.
-    fn click_point_with_clock<C: NavigationClock>(
-        &mut self,
-        context_key: &str,
-        position: BrowserClickPosition,
-        deadline_ms: u64,
-        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-        clock: &mut C,
-        prepared: Option<(Option<(String, BrowserClickPosition)>, Tracker)>,
-    ) -> Result<BrowserClickOutcome, ClickPointDriveError> {
-        let deadline = clock
-            .now()
-            .checked_add(Duration::from_millis(deadline_ms))
-            .ok_or(ClickPointDriveError::Navigation(
-                NavigationDriveError::CdpFailure,
-            ))?;
-        self.ensure_attached(context_key, deadline, clock)
-            .map_err(ClickPointDriveError::Navigation)?;
-        let attachment = self
-            .attachment
-            .clone()
-            .filter(|attachment| attachment.context_key == context_key)
-            .ok_or(ClickPointDriveError::Navigation(
-                NavigationDriveError::CdpFailure,
-            ))?;
-        // For a classified point this is the very last look. A scroll keeps the
-        // document and can put an equal element under the point, so classifying
-        // the point again misses it.
-        let viewport = self
-            .read_css_visual_viewport(&attachment.session_id, deadline, clock)
-            .and_then(|visual| {
-                self.check_point_viewport(&visual)?;
-                Ok(visual.rect)
-            })
-            .map_err(ClickPointDriveError::Navigation)?;
-        match geometry::require_point_in_viewport(position.x_css, position.y_css, viewport) {
-            Ok(()) => {}
-            Err(geometry::GeometryError::OutsideViewport) => {
-                return Err(ClickPointDriveError::OutsideViewport(ViewportRefusal {
-                    position,
-                    viewport,
-                }));
-            }
-            Err(_) => {
-                return Err(ClickPointDriveError::Navigation(
-                    NavigationDriveError::CdpFailure,
-                ));
-            }
-        }
-        let (target, tracker) = match prepared {
-            Some(prepared) => prepared,
-            None => {
-                let tracker = self
-                    .prepare_actuation(&attachment.session_id, deadline, clock)
-                    .map_err(ClickPointDriveError::Navigation)?;
-                (None, tracker)
-            }
-        };
-        let (session, local) = target.unwrap_or((attachment.session_id, position));
-        let outcome = self
-            .send_input(
-                context_key,
-                &session,
-                actuation::Input::Mouse(local),
-                tracker,
-                deadline,
-                deadline_ms,
-                input_dispatched,
-                clock,
-            )
-            .map_err(ClickPointDriveError::Navigation)?;
-        // The public point is in the addressed screenshot's coordinate system,
-        // even when input used a child renderer's local coordinate system.
-        Ok(match outcome {
-            other @ (BrowserClickOutcome::NativeOption { .. }
-            | BrowserClickOutcome::KeyPressed { .. }) => other,
-            BrowserClickOutcome::Clicked { navigation, .. } => BrowserClickOutcome::Clicked {
-                position,
-                navigation,
-            },
-            BrowserClickOutcome::JavaScriptDialogDismissed {
-                dialogs,
-                navigation,
-                ..
-            } => BrowserClickOutcome::JavaScriptDialogDismissed {
-                position,
-                dialogs,
-                navigation,
-            },
+        .map_err(|error| match error {
+            NavigationDriveError::NodeUnavailable { .. } => ClickDriveError::NoPosition,
+            other => ClickDriveError::Navigation(other),
         })
     }
 
@@ -4690,11 +4620,14 @@ fn cdp_node_disappeared(method: &str, error: &Map<String, Value>) -> bool {
         return false;
     };
     let message = message.trim().trim_end_matches('.').to_ascii_lowercase();
-    // Only these read commands can omit a vanished subtree. Unrelated errors,
+    // Only these read commands recognize a vanished node. Unrelated errors,
     // including invalid parameters and detached sessions, must still fail.
     matches!(
         method,
-        "Accessibility.getChildAXNodes" | "Accessibility.getPartialAXTree" | "DOM.getFrameOwner"
+        "Accessibility.getChildAXNodes"
+            | "Accessibility.getPartialAXTree"
+            | "DOM.getFrameOwner"
+            | "DOM.resolveNode"
     ) && (matches!(
         message.as_str(),
         "invalid id"
@@ -5376,9 +5309,8 @@ mod tests {
             json!({"id":9,"sessionId":"session-own","result":{}}),
             json!({"id":10,"sessionId":"session-own","result":{}}),
             json!({"id":11,"sessionId":"session-own","result":dom}),
-            json!({"id":12,"sessionId":"session-own","result":{}}),
-            json!({"id":13,"sessionId":"session-own","result":{}}),
-        ]);
+        ].into_iter().chain(actuation::order_tests::press_replies(false).into_iter().enumerate()
+            .map(|(i, result)| json!({"id":i+12,"sessionId":"session-own","result":result}))));
         let mut events = Vec::new();
         click
             .click_with_clock(
@@ -7140,14 +7072,8 @@ mod tests {
         if backend == 44 {
             results.extend([json!({}), github_link_document()]);
         }
-        results.extend([
-            json!({}),
-            json!({}),
-            json!({}),
-            github_link_document(),
-            json!({}),
-            json!({}),
-        ]);
+        results.extend([json!({}), json!({}), json!({}), github_link_document()]);
+        results.extend(actuation::order_tests::press_replies(backend != 44));
         let mut driver = attached_driver(results.into_iter().enumerate().map(
             |(index, result)| json!({"id":index+1,"sessionId":"session-own","result":result}),
         ));
@@ -7192,10 +7118,8 @@ mod tests {
             json!({}),
             github_link_document(),
             layout_metrics(0.0, 0.0, 1280.0, 713.0),
-            json!({}),
-            json!({}),
         ];
-        let mut driver = attached_driver(results.into_iter().enumerate().map(
+        let mut driver = attached_driver(results.into_iter().chain(actuation::order_tests::press_replies(false)).enumerate().map(
             |(index, result)| json!({"id":index+1,"sessionId":"session-own","result":result}),
         ));
         let record = github_record(44);
@@ -7370,12 +7294,11 @@ mod tests {
             json!({}),
             json!({}),
             document,
-            json!({}),
-            json!({}),
         ];
         let mut driver = attached_driver(
             results
                 .into_iter()
+                .chain(actuation::order_tests::press_replies(true))
                 .enumerate()
                 .map(|(i, result)| json!({"id":i+1,"sessionId":"session-own","result":result})),
         );
@@ -7441,7 +7364,7 @@ mod tests {
         ]);
         let mut clock = FakeClock::new();
         let deadline = clock.now() + Duration::from_secs(1);
-        let record = driver
+        let (record, hit) = driver
             .classify_point_before(
                 "route-own",
                 BrowserClickPosition {
@@ -7456,6 +7379,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.required_tier, 2);
+        assert_eq!(hit.backend_node_id, 42);
         assert_eq!(driver.pipe.writes[1]["method"], "DOM.getNodeForLocation");
         assert_eq!(driver.pipe.writes[1]["params"]["x"], 122);
         assert_eq!(driver.pipe.writes[1]["params"]["y"], 5036);

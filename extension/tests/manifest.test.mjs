@@ -112,6 +112,17 @@ test("the isolated-world selection function matches the browser adapter's docume
   assert.ok(!RUNTIME_FUNCTION_SHA256.includes(digest));
 });
 
+test("the isolated-world press guard is byte-identical in Rust and is not caller-callable", async () => {
+  const { PRESS_GUARD } = await import("../runtime-functions.mjs");
+  const source = await readFile(new URL("../../crates/cerebellum/src/user_browser/functions.rs", import.meta.url), "utf8");
+  assert.equal(PRESS_GUARD, source.match(/const PRESS_GUARD: &str = r#"([\s\S]*?)"#;/)[1]);
+  assert.ok(!RUNTIME_FUNCTION_SHA256.includes(createHash("sha256").update(PRESS_GUARD).digest("hex")));
+  const hit = await readFile(new URL("../../crates/cerebellum/src/browser/navigation/hit.rs", import.meta.url), "utf8");
+  const roles = hit.match(/const CONTROL_ROLES: &\[&str\] = &\[([\s\S]*?)\];/)[1];
+  assert.deepEqual(PRESS_GUARD.match(/const controlRoles = "([^"]+)"/)[1].split(" "),
+    [...roles.matchAll(/"([^"]+)"/g)].map(([, role]) => role));
+});
+
 test("the isolated-world focus function matches its documented pin and is not caller-callable", async () => {
   const { HAS_FOCUS } = await import("../runtime-functions.mjs");
   const { DECLARATIONS } = await import("./functions-fixture.mjs");

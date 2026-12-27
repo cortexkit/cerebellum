@@ -41,6 +41,7 @@ const EXTENSION_SLOW: &str = "The Alfonso extension in Chrome didn't answer in t
 const MESSAGE_TOO_LARGE: &str = "This call was too large to send to Chrome. Split it into smaller calls, for example a long text into parts.";
 
 const BROWSER_NOT_VERIFIED: &str = "Google Chrome on this computer couldn't be verified, so it wasn't started. Repeating the call won't help. Tell the person to check the Chrome installation.";
+pub(crate) const TARGET_MOVED: &str = "The press was stopped before any button, link or field got it: the page changed at the last moment, and something else was in that place. Read the page and click again.";
 
 const PROFILE_UNAVAILABLE: &str = "The browser's own profile folder can't be used now, so the browser wasn't started. Repeating the call won't help. Tell the person.";
 
@@ -117,6 +118,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("fresh_read_required", "You can only act on a page as you last read it. This one changed, was used by the person, or wasn't read yet. Take a snapshot, then act on it."),
     ("state_changed_by_person", PAGE_USED),
     ("interaction_epoch_changed", PAGE_USED),
+    ("target_moved", TARGET_MOVED),
     ("interaction_continuity_lost", "It couldn't be confirmed that the person left the page alone since your last read, so nothing more was sent. Take a new snapshot before you act."),
     ("observer_unavailable", "It couldn't be confirmed that the person left the page or the app alone since your last read, so nothing more was sent. Read it again before you act. If this keeps happening, tell the person."),
     ("snapshot_scope_mismatch", "The snapshot this call refers to isn't available for this tab: it's too old, or it belongs to another tab or session. Take a new snapshot of this tab and use its snapshot_id and refs."),

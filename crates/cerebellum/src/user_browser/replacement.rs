@@ -591,7 +591,11 @@ fn may_be_replaced(reply: &Value) -> bool {
         && matches!(
             reply["reason"].as_str(),
             Some(
-                "cdp_error" | "classification_unavailable" | "element_intercepted" | "no_geometry"
+                "cdp_error"
+                    | "classification_unavailable"
+                    | "element_intercepted"
+                    | "no_geometry"
+                    | "target_moved"
             )
         )
         && !reply["detail"]["method"]
@@ -669,7 +673,7 @@ impl SecondTry<'_, '_> {
             input::give_focus(self.context, self.tab, self.snapshot, frame, policy, true).await?;
         }
         let what = match search(self.context, self.tab, self.snapshot, &self.original).await? {
-            Search::Same if lost => return Ok(None),
+            Search::Same if lost || reply["reason"] == "target_moved" => return Ok(None),
             Search::Same => return Err(reply),
             Search::New(found) => return Ok(Some(found)),
             Search::Gone => "gone",
@@ -677,7 +681,11 @@ impl SecondTry<'_, '_> {
             Search::Different => "different",
             Search::OtherEffect => "other_effect",
         };
-        Err(explain(self.context, &self.original, reply, what))
+        if reply["reason"] == "target_moved" {
+            Err(reply)
+        } else {
+            Err(explain(self.context, &self.original, reply, what))
+        }
     }
 
     pub(super) fn explain_if_missing(&self, reply: Value) -> Value {

@@ -40,6 +40,8 @@ impl From<NavigationDriveError> for CaptureDriveError {
             | Drive::CdpFailure
             | Drive::CdpStepFailure { .. }
             | Drive::NodeUnavailable { .. }
+            | Drive::TargetMoved
+            | Drive::ClickUnconfirmed
             | Drive::FrameChanged { .. }
             | Drive::CommandFailed { .. } => Self::StepFailed,
         }

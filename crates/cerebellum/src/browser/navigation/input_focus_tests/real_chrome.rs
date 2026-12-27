@@ -50,6 +50,23 @@ field.addEventListener('keydown', event => fetch('/key?' + event.key));
 fetch('/when-told', {cache: 'no-store'}).then(() => { frame.focus(); fetch('/moved'); });
 </script>"#;
 
+const MOVING_ROW: &str = r#"<!doctype html>
+<style>button { display:block; width:150px; height:40px; }</style>
+<button id="open">Open</button><iframe src="EMBEDDED"></iframe>
+<script>
+const openButton = document.querySelector('#open');
+openButton.addEventListener('click', () => fetch('/opened'));
+fetch('/when-told', {cache:'no-store'}).then(() => {
+  const remove = document.createElement('button');
+  remove.textContent = 'Delete';
+  for (const kind of ['pointerdown', 'mousedown', 'focus', 'click']) {
+    remove.addEventListener(kind, () => fetch('/wrong-' + kind));
+  }
+  openButton.before(remove);
+  requestAnimationFrame(() => { requestAnimationFrame(() => fetch('/moved')); });
+});
+</script>"#;
+
 /// Fields that behave as fields do on ordinary pages.
 const ORDINARY: &str = r#"<!doctype html>
 <input aria-label="Text" value="old"><textarea aria-label="Area">old</textarea>
@@ -210,7 +227,9 @@ impl Pipe {
         let command: Value = serde_json::from_slice(bytes).unwrap();
         let input = command["method"] == "Input.insertText"
             || (command["method"] == "Input.dispatchKeyEvent"
-                && command["params"]["type"] == "keyDown");
+                && command["params"]["type"] == "keyDown")
+            || (command["method"] == "Input.dispatchMouseEvent"
+                && command["params"]["type"] == "mousePressed");
         if input {
             if let Some(step) = self.before_input.lock().unwrap().take() {
                 step();
@@ -541,6 +560,60 @@ fn linux_browser_real_input_that_missed_the_page_is_noticed() {
         assert!(!sites.main.seen("key?Enter"));
         super::assert_focus_lost(&pressed);
     });
+}
+
+#[test]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package"]
+fn linux_browser_real_press_guard_stops_a_row_inserted_after_the_last_look() {
+    let sites = Sites {
+        main: Site::open(),
+        embedded: Site::open(),
+        embedded_host: "localhost",
+    };
+    let mut chrome = Chrome::start();
+    let read = chrome.open(&sites, MOVING_ROW);
+    let open = read.field("Open");
+    let target = open.backend_identity.as_ref().unwrap();
+    let expected = Some(open.classification.as_deref().unwrap());
+    chrome.move_focus_before_input(&sites);
+    let first = chrome.driver.click_classified(
+        CONTEXT,
+        target,
+        1,
+        &read.origin,
+        expected,
+        DEADLINE_MS,
+        &mut |_| {},
+    );
+    assert_eq!(
+        first,
+        Err(ClickDriveError::Navigation(
+            NavigationDriveError::TargetMoved
+        ))
+    );
+    assert!(sites.main.seen("moved"));
+    assert!(!sites.main.seen("opened"));
+
+    let second = chrome.driver.click_classified(
+        CONTEXT,
+        target,
+        1,
+        &read.origin,
+        expected,
+        DEADLINE_MS,
+        &mut |_| {},
+    );
+    assert!(second.is_ok(), "{second:?}");
+    assert!(
+        sites.main.waits_for("opened", SETTLE),
+        "{:?}",
+        sites.main.requests()
+    );
+    assert!(!sites
+        .main
+        .requests()
+        .iter()
+        .any(|request| request.starts_with("wrong-")));
 }
 
 #[test]

@@ -8,12 +8,71 @@ const ORIGIN: &str = "https://page.example";
 const PRESS: &str = "Input.dispatchMouseEvent mousePressed";
 const RELEASE: &str = "Input.dispatchMouseEvent mouseReleased";
 
+pub(in crate::browser::navigation) fn press_replies(extra_node: bool) -> Vec<Value> {
+    let mut replies = vec![
+        json!({"executionContextId":7}),
+        json!({"object":{"objectId":"approved"}}),
+    ];
+    if extra_node {
+        replies.push(json!({"object":{"objectId":"other-hit"}}));
+    }
+    replies.extend([
+        json!({"result":{"value":true}}),
+        json!({}),
+        json!({}),
+        json!({"result":{"value":"reached"}}),
+        json!({}),
+    ]);
+    replies
+}
+
+#[test]
+fn press_guard_resolves_the_seen_node_only_when_its_object_is_not_already_bound() {
+    let node = BackendNodeIdentity::new("target-own", "frame-own", 4).unwrap();
+    for (alternate, seen, expected) in [
+        (None, 4, vec![4]),
+        (Some(7), 7, vec![4, 7]),
+        (None, 8, vec![4, 8]),
+    ] {
+        let target = PressTarget {
+            node: &node,
+            alternate,
+            seen,
+            client: BrowserClickPosition {
+                x_css: 10.0,
+                y_css: 20.0,
+            },
+        };
+        let mut resolved = Vec::new();
+        CdpNavigationDriver::<SignInPage>::arm_press(&target, |method, params| {
+            let result = match method {
+                "Page.createIsolatedWorld" => json!({"executionContextId":7}),
+                "DOM.resolveNode" => {
+                    let backend = params["backendNodeId"].as_u64().unwrap();
+                    resolved.push(backend);
+                    json!({"object":{"objectId":format!("node-{backend}")}})
+                }
+                "Runtime.callFunctionOn" => {
+                    assert_eq!(params["objectId"], "node-4");
+                    assert_eq!(params["arguments"][4]["objectId"], format!("node-{seen}"));
+                    json!({"result":{"value":true}})
+                }
+                _ => panic!("unexpected CDP command: {method}"),
+            };
+            Ok(result.as_object().unwrap().clone())
+        })
+        .unwrap();
+        assert_eq!(resolved, expected);
+    }
+}
+
 /// A sign-in form with one button, which is under every point, and a menu.
 struct SignInPage {
     /// Where the form goes, and where the page sends it while Chrome prepares
     /// the click.
     action: &'static str,
     changes_to: &'static str,
+    receipt: &'static str,
     sent: Vec<String>,
     replies: VecDeque<Vec<u8>>,
 }
@@ -52,6 +111,12 @@ impl CdpPipeIo for SignInPage {
             "DOM.getFlattenedDocument" => dom(self.action),
             "Page.createIsolatedWorld" => json!({"executionContextId":7}),
             "DOM.resolveNode" => json!({"object":{"objectId":"option"}}),
+            "Runtime.callFunctionOn" if command["params"]["arguments"][0]["value"] == "arm" => {
+                json!({"result":{"value":true}})
+            }
+            "Runtime.callFunctionOn" if command["params"]["arguments"][0]["value"] == "read" => {
+                json!({"result":{"value":self.receipt}})
+            }
             "Runtime.callFunctionOn" => json!({"result":{"value":{
                 "selectionConfirmed":true, "value":"one", "selectedIndex":0
             }}}),
@@ -80,6 +145,7 @@ fn shows(changes_to: &'static str) -> CdpNavigationDriver<SignInPage> {
     let page = SignInPage {
         action: "/in",
         changes_to,
+        receipt: "reached",
         sent: Vec::new(),
         replies: VecDeque::new(),
     };
@@ -156,8 +222,13 @@ fn a_click_on_a_point_looks_at_it_last_and_then_presses() {
             "DOM.enable",
             "DOM.getFlattenedDocument",
             "Page.getLayoutMetrics",
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
             PRESS,
             RELEASE,
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObjectGroup",
         ]
     );
 }
@@ -167,16 +238,58 @@ fn a_click_on_an_element_looks_at_it_last_and_then_presses() {
     let (result, sent) = click_saved_login_button("/in");
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
-        sent[sent.len() - 7..],
+        sent[sent.len() - 12..],
         [
             "Page.enable",
             "Network.enable",
             "Page.setLifecycleEventsEnabled",
             "DOM.enable",
             "DOM.getFlattenedDocument",
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
             PRESS,
             RELEASE,
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObjectGroup",
         ]
+    );
+}
+
+#[test]
+fn press_guard_does_not_repeat_the_sign_in_press_approved_for_a_saved_login() {
+    let node = BackendNodeIdentity::new("target-own", "frame-own", 4).unwrap();
+    let mut classified =
+        classify_flattened_document(dom("/in").as_object().unwrap(), &node, 1, ORIGIN).unwrap();
+    assert!(classified.form_press.is_some());
+    classified.bound_to_form_press = true;
+    let mut driver = shows("/in");
+    driver.pipe.receipt = "stopped";
+    let result = crate::browser::click::retry_moved_click(Some(&classified), |_| {
+        driver.click_classified(
+            "route-own",
+            &node,
+            1,
+            ORIGIN,
+            Some(&classified),
+            5_000,
+            &mut |_| {},
+        )
+    });
+    assert_eq!(
+        result,
+        Err(ClickDriveError::Navigation(
+            NavigationDriveError::TargetMoved
+        ))
+    );
+    assert_eq!(
+        driver
+            .pipe
+            .sent
+            .iter()
+            .filter(|method| *method == PRESS)
+            .count(),
+        1
     );
 }
 
