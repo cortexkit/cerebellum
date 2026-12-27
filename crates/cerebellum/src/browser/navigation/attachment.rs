@@ -251,7 +251,8 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         self.frame_revisions.clear();
         self.live_frame_parents.clear();
         self.frame_document_generations.clear();
-        // Keep the connection's learned private origins, but not any document's peer.
+        // Which address a closed document came from says nothing about the next one. The
+        // origins that were seen on the local network stay known for the whole connection.
         self.document_peers.clear();
         self.frame_documents.clear();
         self.read_frames = None;

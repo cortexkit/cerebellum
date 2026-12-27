@@ -632,8 +632,8 @@ impl CdpTransport {
                 "cdp response must contain exactly one of result or error",
             ));
         }
-        // Chrome rejects an unknown session at the root and does not echo the
-        // session ID. Keep the identity of the already correlated command.
+        // Chrome answers a command for a session that is gone without naming the
+        // session. The command's id says which one was meant.
         let session_id = if session_id.is_none() && error.as_ref().is_some_and(session_not_found) {
             if !omitted_session {
                 return Err(CdpError::SessionMismatch);
