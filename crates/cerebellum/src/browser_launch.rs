@@ -14,11 +14,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use cerebellum_core::journal::{
-    CompletedResult, DispatchCommitmentToken as CoreDispatchCommitmentToken, DispatchMaterial,
-    EncodedJournalState, FinalContextAssociation, JournalBinding, JournalCodecError,
-    JournalConfig as CoreJournalConfig, JournalError as CoreJournalError, JournalIdentity,
-    JournalStorage, PlaneJournalCodec, ProvisionalInput, RejectionInput, RejectionMaterial,
-    UnavailablePolicy,
+    DispatchCommitmentToken as CoreDispatchCommitmentToken, EncodedJournalState, JournalBinding,
+    JournalCodecError, JournalConfig as CoreJournalConfig, JournalError as CoreJournalError,
+    JournalIdentity, JournalStorage, PlaneJournalCodec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -850,19 +848,6 @@ pub(crate) fn commit_barred<J: LaunchJournalPort, L: BarredProcessLauncher>(
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LaunchJournalCodec;
 
-impl LaunchJournalCodec {
-    fn encode(bytes: &[u8]) -> Result<EncodedJournalState, JournalCodecError> {
-        if bytes.is_empty() {
-            return Err(JournalCodecError::DescriptorRefused);
-        }
-        Ok(EncodedJournalState {
-            durable_bytes: bytes.to_vec(),
-            accounted_serialized_size: bytes.len() as u64,
-            codec_version: LAUNCH_CODEC_VERSION.to_string(),
-        })
-    }
-}
-
 /// The launch journal's entry format. Every launch entry carries this codec
 /// version, and startup recovery decodes the intent and attestation by it.
 pub const LAUNCH_ENTRY_FORMAT: cerebellum_core::format_floor::DurableFormat =
@@ -884,51 +869,19 @@ impl PlaneJournalCodec for LaunchJournalCodec {
         Some(LAUNCH_ENTRY_FORMAT)
     }
 
-    fn encode_provisional(
-        &self,
-        input: &ProvisionalInput,
-    ) -> Result<EncodedJournalState, JournalCodecError> {
-        Self::encode(&input.invocation_descriptor)
-    }
-
-    fn encode_dispatched(
-        &self,
-        input: &cerebellum_core::journal::DispatchedInput,
-    ) -> Result<EncodedJournalState, JournalCodecError> {
-        Self::encode(&input.dispatch_material)
-    }
-
-    fn encode_rejection(
-        &self,
-        input: &RejectionInput,
-    ) -> Result<EncodedJournalState, JournalCodecError> {
-        Self::encode(&input.rejection_material)
-    }
-
-    fn encode_completion(
-        &self,
-        input: &cerebellum_core::journal::CompletionInput,
-    ) -> Result<EncodedJournalState, JournalCodecError> {
-        Self::encode(&input.completed_result)
-    }
-
-    fn encode_reduced_terminal(
-        &self,
-        input: &cerebellum_core::journal::ReducedTerminalInput,
-    ) -> Result<EncodedJournalState, JournalCodecError> {
-        Self::encode(input.reason.as_str().as_bytes())
-    }
-
-    fn encode_recovery_terminal(
-        &self,
-        input: &cerebellum_core::journal::RecoveryTerminalInput,
-    ) -> Result<EncodedJournalState, JournalCodecError> {
-        Self::encode(&input.dispatch_material)
+    fn encode(&self, bytes: &[u8]) -> Result<EncodedJournalState, JournalCodecError> {
+        if bytes.is_empty() {
+            return Err(JournalCodecError::DescriptorRefused);
+        }
+        Ok(EncodedJournalState {
+            durable_bytes: bytes.to_vec(),
+            accounted_serialized_size: bytes.len() as u64,
+            codec_version: LAUNCH_CODEC_VERSION.to_string(),
+        })
     }
 }
 
-pub type LaunchCoreJournal<S> =
-    JournalBinding<LaunchJournalCodec, UnavailablePolicy, UnavailablePolicy, S>;
+type LaunchCoreJournal<S> = JournalBinding<LaunchJournalCodec, S>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchIntentHandle {
@@ -953,13 +906,7 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
         config: CoreJournalConfig,
         storage: S,
     ) -> Result<Self, cerebellum_core::journal::BindingError> {
-        let core = JournalBinding::new(
-            LaunchJournalCodec,
-            Some(UnavailablePolicy),
-            Some(UnavailablePolicy),
-            config,
-            storage,
-        )?;
+        let core = JournalBinding::new(LaunchJournalCodec, config, storage)?;
         Ok(Self {
             core,
             dispatched: HashMap::new(),
@@ -988,15 +935,7 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
             .copied()
             .ok_or(CoreJournalError::InvalidHandle)?;
         let bytes = serde_json::to_vec(&completion).map_err(|_| CoreJournalError::CodecFailed)?;
-        self.core.finalize_dispatched(
-            token,
-            CompletedResult {
-                completed_result: bytes.clone(),
-            },
-            FinalContextAssociation {
-                final_context: bytes,
-            },
-        )?;
+        self.core.finalize_dispatched(token, bytes)?;
         self.dispatched.remove(launch_attempt_id);
         Ok(())
     }
@@ -1418,12 +1357,8 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
         }
         let commitment = self.core.commit_dispatched(
             handle.reservation,
-            DispatchMaterial {
-                dispatch_material: bytes,
-                severity_inputs: None,
-                grant_decision: b"authorized_browser_launch".to_vec(),
-                governing_observation: None,
-            },
+            bytes,
+            b"authorized_browser_launch".to_vec(),
         )?;
         self.dispatched.insert(
             record.generation.intent.launch_attempt_id.clone(),
@@ -1449,14 +1384,7 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
         if revision != 1 {
             return Err(CoreJournalError::AttachmentFailed);
         }
-        self.core
-            .finalize_rejected(
-                handle.reservation,
-                RejectionMaterial {
-                    rejection_material: bytes,
-                },
-            )
-            .map(|_| ())
+        self.core.finalize_rejected(handle.reservation, bytes)
     }
 }
 
@@ -1714,6 +1642,9 @@ pub use macos_process::{MacOsBarredProcess, MacOsProcessLauncher};
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod journal_compat;
+
     #[test]
     fn process_stop_refusals_preserve_signal_diagnostics() {
         assert_eq!(
@@ -2468,8 +2399,8 @@ mod tests {
 
     /// Dispatch one attempt as a writer of `format_version` would have
     /// recorded it, so a reader can be driven against older records.
-    fn dispatch_attempt_as(
-        journal: &mut DurableLaunchJournal<InMemoryJournalStorage>,
+    fn dispatch_attempt_as<S: JournalStorage>(
+        journal: &mut DurableLaunchJournal<S>,
         request: &AttestedLaunchRequest,
         format_version: &str,
         boot_id: Option<crate::profile_custody::BootId>,
@@ -2568,8 +2499,8 @@ mod tests {
         journal: &DurableLaunchJournal<InMemoryJournalStorage>,
         sequence: u64,
     ) -> LaunchSessionCompletion {
-        assert_eq!(sequence, 1);
-        serde_json::from_slice(&journal.core.export_bytes()).expect("decode launch completion")
+        serde_json::from_slice(journal.core.terminal_bytes_for_test(sequence).unwrap())
+            .expect("decode launch completion")
     }
 
     fn harness(
@@ -3342,7 +3273,7 @@ mod tests {
             Err(CoreJournalError::ObligationUnknown)
         );
         assert_eq!(journal.core.classify(sequence), None);
-        assert_eq!(journal.core.status().active_reservation_count, 0);
+        assert_eq!(journal.core.active_reservation_sequences().count(), 0);
     }
 
     /// The record is still active: dispatched, with no terminal written.
@@ -3814,8 +3745,8 @@ mod tests {
         };
         assert_eq!(journal.core.active_reserved_bytes(), 0);
         assert_ne!(journal.core.retained_bytes(), 0);
-        assert_eq!(journal.core.status().active_reservation_count, 0);
-        assert_eq!(journal.core.status().entry_count, 1);
+        assert_eq!(journal.core.active_reservation_sequences().count(), 0);
+        assert_eq!(journal.core.retained_descriptors().count(), 1);
         assert_eq!(terminal_completion(&journal, sequence), expected);
     }
 
@@ -3845,7 +3776,8 @@ mod tests {
             crate::browser_session::BrowserSessionTerminalOutcome::ScopeRevoked
         );
         assert_eq!(completion.format_version, LAUNCH_CODEC_VERSION);
-        let written = String::from_utf8(journal.core.export_bytes()).unwrap();
+        let written =
+            std::str::from_utf8(journal.core.terminal_bytes_for_test(sequence).unwrap()).unwrap();
         assert!(written.contains("\"scope_revoked\""), "{written}");
     }
 
@@ -3935,15 +3867,13 @@ mod tests {
                 Some(cerebellum_core::journal::TerminalKind::FinalizedCommitted)
             );
         }
-        let bytes = journal.core.export_bytes();
-        let mut completions = serde_json::Deserializer::from_slice(&bytes)
-            .into_iter::<LaunchSessionCompletion>()
-            .collect::<Result<Vec<_>, _>>()
-            .expect("decode every launch completion");
+        assert_eq!(journal.core.retained_descriptors().count(), 2);
+        let mut completions = [first_sequence, second_sequence]
+            .map(|sequence| terminal_completion(&journal, sequence));
         completions.sort_by(|left, right| left.launch_attempt_id.cmp(&right.launch_attempt_id));
         assert_eq!(
             completions,
-            vec![
+            [
                 LaunchSessionCompletion::new(
                     &first_request.launch_attempt_id,
                     crate::browser_session::BrowserSessionTerminalOutcome::ModuleShutdown,
@@ -3983,11 +3913,10 @@ mod tests {
             assert_eq!(journal.core.active_reserved_bytes(), 0);
         }
 
-        let status = journal.core.status();
-        assert_eq!(status.active_reservation_count, 0);
-        assert_eq!(status.active_reserved_bytes, 0);
-        assert!(status.retained_bytes <= RETENTION_BOUND);
-        assert!(status.entry_count < CYCLES);
+        assert_eq!(journal.core.active_reservation_sequences().count(), 0);
+        assert_eq!(journal.core.active_reserved_bytes(), 0);
+        assert!(journal.core.retained_bytes() <= RETENTION_BOUND);
+        assert!(journal.core.retained_descriptors().count() < CYCLES);
     }
 
     #[test]
@@ -4005,7 +3934,7 @@ mod tests {
         // A failed write retains the exact full-record charge calculated before
         // the attempt, so retry neither releases nor double-counts capacity.
         let dispatched_charge = journal.core.active_reserved_bytes();
-        journal.core.arm_fault("commit_finalization", 1);
+        journal.core.fail_next_finalization_for_test();
 
         assert_eq!(
             journal.finalize_session(
@@ -4016,8 +3945,12 @@ mod tests {
         );
         assert_eq!(journal.core.active_reserved_bytes(), dispatched_charge);
         assert_eq!(journal.core.retained_bytes(), dispatched_charge);
-        assert_eq!(journal.core.status().entry_count, 1);
-        assert_eq!(journal.core.status().active_reservation_count, 1);
+        assert_eq!(journal.core.retained_descriptors().count(), 1);
+        assert_eq!(journal.core.active_reservation_sequences().count(), 1);
+        assert_eq!(
+            journal.read_attempt(1).unwrap().lifecycle,
+            cerebellum_core::journal::LifecycleState::Dispatched
+        );
 
         assert_eq!(
             journal.finalize_session(
@@ -4027,7 +3960,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(journal.core.active_reserved_bytes(), 0);
-        assert_eq!(journal.core.status().entry_count, 1);
+        assert_eq!(journal.core.retained_descriptors().count(), 1);
     }
 
     #[test]
@@ -4058,7 +3991,7 @@ mod tests {
             Err(CoreJournalError::InvalidHandle)
         );
         assert_eq!(journal.core.retained_bytes(), retained_after_first);
-        assert_eq!(journal.core.status().entry_count, 1);
+        assert_eq!(journal.core.retained_descriptors().count(), 1);
     }
 
     #[test]

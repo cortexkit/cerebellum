@@ -93,18 +93,20 @@ fn windows_attachment_pre_intent_requires_a_complete_read_without_either_id() {
 fn windows_attachment_pre_intent_refuses_a_pruned_journal_sequence() {
     use cerebellum_core::journal::JournalError;
 
-    let mut journal = open(InMemoryJournalStorage::new()).unwrap();
+    let storage = InMemoryJournalStorage::new();
+    let mut journal = open(storage.clone()).unwrap();
     let (_, previous) = current_and_replaced();
     let intent = request(previous).durable_intent();
     let handle = journal.record_intent(&intent).unwrap();
     assert!(journal.terminalize_recovered(handle.sequence()).is_some());
-    journal
-        .core
-        .retention_set(JournalConfig {
+    let journal = DurableLaunchJournal::open(
+        JournalConfig {
             journal_retention_bytes: 1,
             journal_max_entry_bytes: 1,
-        })
-        .unwrap();
+        },
+        storage,
+    )
+    .unwrap();
     assert!(handle.sequence() < journal.core.next_sequence());
     assert!(matches!(
         journal.read_attempt(handle.sequence()),

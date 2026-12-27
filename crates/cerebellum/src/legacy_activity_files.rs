@@ -7,6 +7,10 @@ use cerebellum_core::{format_floor::module_directory, journal::FilesystemJournal
 const BROWSER: &str = "browser.json";
 const COMPUTER: &str = "computer.json";
 
+/// Accept refusal-ring floors recorded by earlier releases during staging.
+pub(crate) const REFUSAL_RING_READ_FORMAT: cerebellum_core::format_floor::DurableFormat =
+    cerebellum_core::format_floor::DurableFormat::new("refusal-ring", 1);
+
 /// Recognize the last browser-entry format during an upgrade, even though no
 /// new browser entries are written in that format.
 pub(crate) const BROWSER_ENTRY_READ_FORMAT: cerebellum_core::format_floor::DurableFormat =

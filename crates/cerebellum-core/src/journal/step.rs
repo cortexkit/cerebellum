@@ -16,10 +16,9 @@ pub(super) struct Change {
     pub(super) reservations: Vec<(u64, ReservationRecord)>,
     pub(super) released: Vec<u64>,
     pub(super) entries: Vec<(u64, TerminalRecord)>,
-    /// The published transition with its charge.
+    /// The terminal transition with its charge.
     pub(super) transition: Option<(TerminalTransition, u64)>,
     pub(super) eviction: Eviction,
-    pub(super) oversize_flag: Option<bool>,
 }
 
 /// Finished history that goes to keep the journal inside its budget.
@@ -193,7 +192,6 @@ fn evict_oldest_while(
 pub(super) struct Undo {
     next_sequence: u64,
     next_cursor: u64,
-    oversize_flag: bool,
     /// Each touched key with the record it had, in the order of the touches.
     reservations: Vec<(u64, Option<ReservationRecord>)>,
     entries: Vec<(u64, Option<TerminalRecord>)>,
@@ -225,7 +223,6 @@ impl Undo {
         }
         state.next_sequence = self.next_sequence;
         state.next_cursor = self.next_cursor;
-        state.oversize_flag = self.oversize_flag;
     }
 }
 
@@ -234,7 +231,6 @@ pub(super) fn apply(state: &mut DurableState, sums: &mut Accounting, change: Cha
     let mut undo = Undo {
         next_sequence: state.next_sequence,
         next_cursor: state.next_cursor,
-        oversize_flag: state.oversize_flag,
         ..Undo::default()
     };
     if !change.eviction.is_empty() {
@@ -270,9 +266,6 @@ pub(super) fn apply(state: &mut DurableState, sums: &mut Accounting, change: Cha
     }
     if let Some(next_sequence) = change.next_sequence {
         state.next_sequence = next_sequence;
-    }
-    if let Some(oversize_flag) = change.oversize_flag {
-        state.oversize_flag = oversize_flag;
     }
     undo
 }

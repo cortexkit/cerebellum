@@ -131,7 +131,6 @@ fn check(state: &DurableState, line: StepLine, n: u64) -> Result<Change, &'stati
             entries: line.evicted,
             transitions: line.transitions_evicted,
         },
-        oversize_flag: None,
     })
 }
 

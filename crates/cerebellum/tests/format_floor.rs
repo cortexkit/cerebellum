@@ -21,8 +21,7 @@ use cerebellum::computer_grants::{
 };
 use cerebellum_core::format_floor::{read_floors, FormatFloor, FORMAT_FLOOR_FILE};
 use cerebellum_core::journal::{
-    FilesystemJournalStorage, InMemoryJournalStorage, JournalStorage, RefusalRing,
-    RefusalRingConfig, StorageError,
+    FilesystemJournalStorage, InMemoryJournalStorage, JournalStorage, StorageError,
 };
 use serde_json::json;
 
@@ -524,12 +523,6 @@ fn write_through_isolated_stores() {
     InMemoryJournalStorage::new().save(&state).unwrap();
     FilesystemJournalStorage::new(elsewhere.join("browser.json"))
         .save(&state)
-        .unwrap();
-    let mut ring = RefusalRing::<String>::new_in_memory(RefusalRingConfig {
-        records_per_caller: 1,
-    })
-    .unwrap();
-    ring.record_refusal("caller", "address", "reason".to_string())
         .unwrap();
     InMemoryGrantStorage::new()
         .save(&GrantStoreState::default())

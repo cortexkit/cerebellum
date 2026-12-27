@@ -158,9 +158,7 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
     /// whose browser is proven gone. `None` when it was not active or the
     /// terminal record could not be written.
     pub fn terminalize_recovered(&mut self, sequence: u64) -> Option<RecoveryAction> {
-        self.core
-            .recover_record(sequence)
-            .map(|recovered| recovered.recovery_action)
+        self.core.recover_record(sequence)
     }
 
     pub(super) fn recover_with_stage(

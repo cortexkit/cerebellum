@@ -3244,7 +3244,7 @@ pub enum PlaneJournalStorage {
 impl cerebellum_core::journal::JournalStorage for PlaneJournalStorage {
     fn load(
         &self,
-    ) -> Result<cerebellum_core::journal::store::DurableState, cerebellum_core::journal::StorageError>
+    ) -> Result<cerebellum_core::journal::DurableState, cerebellum_core::journal::StorageError>
     {
         match self {
             Self::Filesystem(storage) => storage.load(),
@@ -3254,7 +3254,7 @@ impl cerebellum_core::journal::JournalStorage for PlaneJournalStorage {
 
     fn save(
         &self,
-        state: &cerebellum_core::journal::store::DurableState,
+        state: &cerebellum_core::journal::DurableState,
     ) -> Result<(), cerebellum_core::journal::StorageError> {
         match self {
             Self::Filesystem(storage) => storage.save(state),

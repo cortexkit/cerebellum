@@ -3,17 +3,10 @@
 //! floors live.
 //!
 //! Staging compares this list against the format floors on disk and refuses
-//! a build that reads less than a floor says is there. So every entry is the
-//! constant the format's own reader checks against, never a copy of it: a
-//! copy could say a build reads a version its reader refuses.
-//!
-//! The browser journal also has a floored reason for public-web actions allowed
-//! by risk policy without asking a person. That reason must not be interpreted
-//! by an older deployment as a person's approval.
-//! Fill-login entries also have a floor for their closed capability/payload
-//! vocabulary; the floor rises only when the first such entry is written.
-//! Other write-only formats need no reader floor: the custody event log,
-//! profile-root rebind log, and opaque legacy browser entries.
+//! a build that reads less than a floor says is there. Each live format uses
+//! its reader's own constant, so the list cannot promise a version the reader
+//! refuses. Legacy activity formats still count because an existing floor can
+//! name them.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -29,7 +22,7 @@ pub fn readable_formats() -> Vec<DurableFormat> {
     vec![
         // Under `journal/`.
         cerebellum_core::journal::AUDIT_JOURNAL_FORMAT,
-        cerebellum_core::journal::REFUSAL_RING_FORMAT,
+        crate::legacy_activity_files::REFUSAL_RING_READ_FORMAT,
         crate::computer_grants::GRANT_STORE_FORMAT,
         crate::agent_grants::AGENT_GRANT_STORE_FORMAT,
         crate::agent_grants::APP_APPROVAL_EXCEPTIONS_FORMAT,

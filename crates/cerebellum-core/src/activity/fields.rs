@@ -1,6 +1,4 @@
-use crate::journal::{
-    refusal_ring::reduce_url_to_origin, CallOriginRecord, JournalIdentity, OriginCarrier,
-};
+use crate::journal::{CallOriginRecord, JournalIdentity, OriginCarrier};
 use serde::Serialize;
 
 // Diagnostic labels should fit in one short, bounded field.
@@ -72,6 +70,73 @@ impl Place {
     }
     pub fn unknown() -> Self {
         Self(PlaceKind::Unknown("other"))
+    }
+}
+
+/// Keep only the HTTP(S) origin for the activity note, not credentials or paths.
+fn reduce_url_to_origin(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => return "null".to_string(),
+    };
+    if scheme != "http" && scheme != "https" {
+        return "null".to_string();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, value)| value);
+    if authority.is_empty() {
+        return "null".to_string();
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some(close) = stripped.find(']') else {
+            return "null".to_string();
+        };
+        (
+            &authority[..close + 2],
+            authority[close + 2..].strip_prefix(':'),
+        )
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return "null".to_string();
+    }
+    let host = host.to_ascii_lowercase();
+    let default_port = if scheme == "http" { "80" } else { "443" };
+    match port {
+        Some(port) if !port.is_empty() && port != default_port => {
+            format!("{scheme}://{host}:{port}")
+        }
+        _ => format!("{scheme}://{host}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reduce_url_to_origin;
+
+    #[test]
+    fn origin_drops_login_material_path_query_and_fragment() {
+        assert_eq!(
+            reduce_url_to_origin(
+                "https://user:password@HOST.example:8443/private?code=secret#fragment"
+            ),
+            "https://host.example:8443"
+        );
+        assert_eq!(
+            reduce_url_to_origin("https://host.example:443/private"),
+            "https://host.example"
+        );
+        assert_eq!(
+            reduce_url_to_origin("http://[::1]:80/private"),
+            "http://[::1]"
+        );
+        assert_eq!(reduce_url_to_origin("file:///private"), "null");
     }
 }
 
