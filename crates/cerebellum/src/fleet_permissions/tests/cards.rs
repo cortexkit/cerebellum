@@ -33,7 +33,7 @@ const PORTAL: &str = "https://portal.example.com";
 const CARD: &str = "card-one";
 const ALWAYS: &str = "allow_origin_always";
 const PUBLIC: &str = "allow_all_sites_always";
-const HERE_ONLY: &str = " on this computer";
+const HERE_ONLY: &str = ", on this computer only";
 /// The route of the Fonso itself, and that of a program whose calls can be suspended.
 const HEAD: u16 = 8;
 const PROGRAM: u16 = 9;
@@ -292,7 +292,19 @@ fn said_to_stay_here(card: &Value) -> Value {
     let mut card = card.clone();
     for option in card["options"].as_array_mut().unwrap() {
         if [ALWAYS, PUBLIC].contains(&option["id"].as_str().unwrap()) {
-            option["label"] = json!(format!("{}{HERE_ONLY}", option["label"].as_str().unwrap()));
+            let label = option["label"].as_str().unwrap();
+            let local = if option["id"] == ALWAYS && !label.contains("sites named below") {
+                label
+                    .replacen(
+                        "Always allow on ",
+                        "Always allow, on this computer only: ",
+                        1,
+                    )
+                    .replace(", and on ", ", and ")
+            } else {
+                format!("{label}{HERE_ONLY}")
+            };
+            option["label"] = json!(local);
         }
     }
     card
@@ -326,7 +338,7 @@ async fn without_a_group_the_card_is_todays() {
             {"label": "Warning", "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."},
         ],
         "options": [
-            {"id": "allow_30m", "label": "Allow on www.example.com for up to 30 minutes", "effect": "grant", "detail": format!("Edit: {edit} {ends}")},
+            {"id": "allow_30m", "label": "Allow on www.example.com for up to 30 minutes, without subdomains", "effect": "grant", "detail": format!("Edit: {edit} {ends}")},
             {"id": ALWAYS, "label": "Always allow on example.com and its subdomains", "effect": "grant", "detail": format!("Edit: {edit} Only over HTTPS on the standard port (443).")},
             {"id": "allow_all_sites_30m", "label": "Allow on all public websites for up to 30 minutes", "effect": "grant", "detail": format!("Edit: {edit} {limits} {ends}"), "group": "danger"},
             {"id": PUBLIC, "label": "Always allow on all public websites", "effect": "grant", "detail": format!("Edit: {edit} {limits}"), "group": "danger"},
@@ -365,7 +377,16 @@ async fn a_card_offers_each_lasting_choice_for_every_computer() {
     for (choice, row) in [(ALWAYS, key(EXAMPLE)), (PUBLIC, key("public"))] {
         let option = option(&card, choice);
         let label = option["label"].as_str().unwrap();
-        assert_eq!(option["local_label"], format!("{label}{HERE_ONLY}"));
+        let local = if choice == ALWAYS {
+            label.replacen(
+                "Always allow on ",
+                "Always allow, on this computer only: ",
+                1,
+            )
+        } else {
+            format!("{label}{HERE_ONLY}")
+        };
+        assert_eq!(option["local_label"], local);
         let grant = &option["grant"];
         let names = json!({"browser": "the Fonso's own browser"});
         assert_eq!(grant["subject_names"], names);
@@ -536,7 +557,10 @@ async fn both_labels_of_a_signed_choice_fit_where_only_one_would() {
     assert_eq!(option["label"], label);
     assert_eq!(option["local_label"], format!("{label}{HERE_ONLY}"));
     let detail = option["detail"].as_str().unwrap();
-    assert!(detail.contains("\nSites: http://aaa"), "{detail}");
+    assert!(
+        detail.contains("\nSites without their subdomains: http://aaa"),
+        "{detail}"
+    );
 }
 
 /// Approvals takes no key that it doesn't know, and it serves the answer in this form.
@@ -957,7 +981,10 @@ async fn a_site_at_a_private_address_here_is_asked_about_for_this_computer() {
     let card = module.card_for_as("local-card", &[SITE], 3).await;
     let always = option(&card, ALWAYS);
     assert!(always.get("grant").is_none(), "{always}");
-    assert!(always["label"].as_str().unwrap().ends_with(HERE_ONLY));
+    assert!(always["label"]
+        .as_str()
+        .unwrap()
+        .starts_with("Always allow, on this computer only: "));
     desk.pass(2);
     let mut answer = desk.chosen(ALWAYS, None);
     answer["elicitation_id"] = json!("local-card");

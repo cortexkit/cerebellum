@@ -39,7 +39,10 @@ pub(super) fn preview(to: &str) -> String {
 async fn the_offer_adds_exactly_the_recorded_choice() {
     let f = rig_with(&Fake::sole_owner());
     let asked = ask(&f, TO_ZOE).await;
-    let recorded = vector(OPTION_PRESENCE, "local-desktop.json")["file"]["params"].clone();
+    let mut recorded = vector(OPTION_PRESENCE, "local-desktop.json")["file"]["params"].clone();
+    // Approvals' recording keeps the label it received when it was made.
+    recorded["options"][1]["label"] =
+        json!("Send, and always allow this Fonso to email zoe@example.com");
     assert_eq!(
         asked.card["options"].to_string(),
         recorded["options"].to_string()
@@ -166,8 +169,8 @@ async fn the_sender_and_recipients_decide_whether_the_offer_is_there() {
         let local = "a".repeat(length - domain.len() - 1);
         format!("{local}@{domain}")
     };
-    // "Always allow emails to " leaves 177 of the 200 characters.
-    let (fits, too_long) = (long(177), long(178));
+    // "Send, and always allow this Fonso to email " leaves 157 of the 200 characters.
+    let (fits, too_long) = (long(157), long(158));
     for (fake, to, offered) in [
         (Fake::sole_owner(), vec!["zoe@example.com"], true),
         (Fake::sole_owner(), vec![&fits], true),

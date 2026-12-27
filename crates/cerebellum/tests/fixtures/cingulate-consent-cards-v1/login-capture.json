@@ -12,11 +12,11 @@
     },
     {
       "label": "Browser",
-      "value": "Sign in in a new, empty browser window; your own browser is not touched"
+      "value": "You sign in in a new, empty browser window. Your own browser is not touched."
     },
     {
       "label": "Storage",
-      "value": "Your CortexKit login store."
+      "value": "In the Credential Vault on this computer."
     },
     {
       "label": "Other browsers",

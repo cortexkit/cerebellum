@@ -228,7 +228,7 @@ fn a_strangers_name_stands_in_the_value_exactly_as_in_the_english() {
         app: Name::of_app(&name),
         time: Duration::from_secs(30 * 60),
     });
-    assert_eq!(said.english(), format!("Use {name} for 30 minutes"));
+    assert_eq!(said.english(), format!("Allow {name} for 30 minutes"));
     assert_eq!(
         said.sent(),
         Some(json!({
@@ -296,7 +296,7 @@ fn a_mixed_list_of_sites_changes_its_order_only_in_the_texts() {
     let always = &params["options"][1];
     assert_eq!(
         always["label"],
-        "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5"
+        "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5 without subdomains"
     );
     let words = &sample.unwrap().body["words"]["options"]["allow_origin_always"];
     assert_eq!(

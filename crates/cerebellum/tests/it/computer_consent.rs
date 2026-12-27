@@ -530,7 +530,7 @@ async fn an_always_answer_survives_a_module_restart() {
     );
     assert_eq!(
         params["options"][0]["label"],
-        format!("Use {APP} for 30 minutes")
+        format!("Allow {APP} for 30 minutes")
     );
     assert_eq!(params["options"][1]["label"], format!("Always allow {APP}"));
     assert_eq!(params["options"][4]["effect"], "decline");
@@ -1120,7 +1120,7 @@ fn question_message(question: &Value) -> String {
     question["params"]["facts"].to_string()
 }
 
-const SIGNATURE_CHANGED: &str = "code signature has changed since it was approved";
+const SIGNATURE_CHANGED: &str = "digital signature has changed since you allowed it";
 
 /// Both grant lifetimes retain the verified app code-signing requirement and
 /// admit that app for the same agent in later conversations without asking again.

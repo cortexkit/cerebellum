@@ -1375,7 +1375,7 @@
       },
       {
         "label": "Accessibility",
-        "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."
+        "value": "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps."
       }
     ],
     "kind": "consent",
@@ -1386,7 +1386,7 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Use Editor for 30 minutes"
+        "label": "Allow Editor for 30 minutes"
       },
       {
         "effect": "decline",
@@ -1624,7 +1624,7 @@
       {
         "effect": "grant",
         "id": "always_exact",
-        "label": "Send, and always allow this Fonso to email anna@example.com",
+        "label": "Send, and always allow Cedar to email anna@example.com",
         "require_presence": true
       },
       {
@@ -1673,8 +1673,8 @@
           ]
         },
         "id": "always_exact",
-        "label": "Send, and always allow this Fonso to email anna@example.com",
-        "local_label": "Send, and always allow this Fonso to email anna@example.com, on this computer only",
+        "label": "Send, and always allow Cedar to email anna@example.com",
+        "local_label": "Send, and always allow Cedar to email anna@example.com, on this computer only",
         "require_presence": true
       },
       {
@@ -1717,7 +1717,50 @@
       {
         "effect": "grant",
         "id": "always_exact",
-        "label": "Send, and always allow this Fonso to email anna@example.com, on this computer only",
+        "label": "Send, and always allow Cedar to email anna@example.com, on this computer only",
+        "require_presence": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't send"
+      }
+    ],
+    "prompt": "Send this email with Apple Mail?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.send"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Send email with Apple Mail",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: ada@example.com\nTo: anna@example.com\nSubject: Apples\n\nTwelve."
+    },
+    "urgency": "high"
+  },
+  "email-always-without-a-name": {
+    "default": "deny",
+    "expires_in_ms": 10000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Send",
+        "once": true
+      },
+      {
+        "effect": "grant",
+        "id": "always_exact",
+        "label": "Send, and always allow this Fonso to email anna@example.com",
         "require_presence": true
       },
       {

@@ -281,7 +281,7 @@ async fn a_reply_reads_asks_reads_again_and_is_built_checked_and_sent_once() {
     assert_eq!(
         card["options"],
         json!([
-            {"id": "approve", "label": "Reply", "effect": "grant", "once": true},
+            {"id": "approve", "label": "Send the reply", "effect": "grant", "once": true},
             {"id": "deny", "label": "Don't send the reply", "effect": "decline"},
         ])
     );
@@ -349,7 +349,7 @@ async fn the_card_of_a_reply_never_offers_to_save_a_rule() {
     assert_eq!(
         shown.card["options"],
         json!([
-            {"id": "approve", "label": "Reply", "effect": "grant", "once": true},
+            {"id": "approve", "label": "Send the reply", "effect": "grant", "once": true},
             {"id": "deny", "label": "Don't send the reply", "effect": "decline"},
         ])
     );

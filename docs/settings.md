@@ -19,7 +19,7 @@ Open and Balanced select Full site access. Careful and Locked select Ask by leve
 
 The two `website_approval` settings control the public-sites option, not the level. `/browser/website_approval` controls which choice appears first. `/user_browser/website_approval` controls whether the option appears in your Chrome. It covers only eligible public sites and grants at most Edit, never Full site access.
 
-**Going back to an older version.** Older versions can't tell Browse from permission to type. The first time you approve Browse with Always, in either browser, the saved permissions change to a format that older versions refuse. They then show no website or app permissions instead of misreading them. That stays so even after you revoke the Browse approval. Until then, an older version can still read your saved permissions.
+**Going back to an older version.** Older versions can't tell Browse from permission to type. The first time you approve Browse with Always allow, in either browser, the saved permissions change to a format that older versions refuse. They then show no website or app permissions instead of misreading them. That stays so even after you revoke the Browse approval. Until then, an older version can still read your saved permissions.
 
 ## `/browser/mode`
 

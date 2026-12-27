@@ -185,11 +185,11 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
     assert_eq!(row.max_level, 2);
     assert_eq!(
         cards[0]["options"][0]["label"],
-        "Allow on http://127.0.0.1:53967 for up to 30 minutes"
+        "Allow on http://127.0.0.1:53967 for up to 30 minutes, without subdomains"
     );
     assert_eq!(
         cards[0]["options"][1]["label"],
-        "Always allow on http://127.0.0.1:53967"
+        "Always allow on http://127.0.0.1:53967, without subdomains"
     );
     // An HTTP site keeps its scheme and is never described as HTTPS on 443.
     assert_eq!(
@@ -843,7 +843,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     assert_eq!(first.max_level, 2);
     assert_eq!(
         cards[0]["options"][0]["label"],
-        "Allow on example.com:8443 for up to 30 minutes"
+        "Allow on example.com:8443 for up to 30 minutes, without subdomains"
     );
     let (reply, cards) = fixture
         .call(
@@ -856,7 +856,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     assert_eq!(cards.len(), 1);
     assert_eq!(
         cards[0]["options"][1]["label"],
-        "Always allow on example.com:8443"
+        "Always allow on example.com:8443, without subdomains"
     );
     // An exact site on an unusual port gets no note about port 443.
     assert_eq!(
@@ -1764,7 +1764,7 @@ async fn by_level_browse_covers_ordinary_clicks_and_edit_covers_typing() {
         assert_eq!(cards[0]["scope"]["severity_tier"], 2);
         assert_eq!(
             cards[0]["options"][0]["label"],
-            "Allow on example.com for up to 30 minutes"
+            "Allow on example.com for up to 30 minutes, without subdomains"
         );
         assert_eq!(
             cards[0]["options"][0]["detail"],

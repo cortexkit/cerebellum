@@ -2720,7 +2720,7 @@ mod tests {
             assert_eq!(facts[5]["value"], "can't be copied from Safari");
             assert_eq!(
                 facts[6]["value"],
-                "No cookie value is read by any Fonso or worker"
+                "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves."
             );
             crate::consent_card::assert_contract(
                 &card,

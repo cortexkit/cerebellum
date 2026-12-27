@@ -3,7 +3,7 @@
   "expires_in_ms": 1800000,
   "facts": [
     {
-      "label": "Browse on the listed sites",
+      "label": "Browse on the sites named on this card",
       "value": "Read pages and click ordinary links and buttons."
     },
     {
@@ -20,13 +20,13 @@
       "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on http://10.0.0.5 for up to 30 minutes"
+      "label": "Allow on http://10.0.0.5 for up to 30 minutes, without subdomains"
     },
     {
       "detail": "Browse: Read pages and click ordinary links and buttons.",
       "effect": "grant",
       "id": "allow_origin_always",
-      "label": "Always allow on http://10.0.0.5"
+      "label": "Always allow on http://10.0.0.5, without subdomains"
     },
     {
       "effect": "decline",

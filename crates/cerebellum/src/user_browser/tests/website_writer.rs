@@ -132,7 +132,7 @@ async fn full_site_uses_the_peer_choices_in_the_text_subject_and_answer() {
         let site = if groups { 2 } else { 0 };
         assert_eq!(
             request["options"][site]["label"],
-            "Allow on app.example.com for up to 30 minutes"
+            "Allow on app.example.com for up to 30 minutes, without subdomains"
         );
         assert_eq!(
             request["options"][site + 1]["label"],
@@ -308,7 +308,7 @@ async fn long_chrome_host_discloses_the_exact_site_and_the_distinct_always_scope
         );
         assert_eq!(
             options[0]["detail"],
-            format!("{FULL_DETAIL}{TIMED_NOTE}\nSites: {exact}")
+            format!("{FULL_DETAIL}{TIMED_NOTE}\nSites without their subdomains: {exact}")
         );
         let expected = if port.is_empty() {
             assert_eq!(
@@ -318,14 +318,11 @@ async fn long_chrome_host_discloses_the_exact_site_and_the_distinct_always_scope
             assert_eq!(options[1]["detail"], format!("{FULL_DETAIL}{DOMAIN_NOTE}"));
             GrantSubject::Domain("example.com".into())
         } else {
-            assert_eq!(
-                options[1]["label"],
-                "Always allow on the sites named below"
-            );
+            assert_eq!(options[1]["label"], "Always allow on the sites named below");
             // The exact site keeps its unusual port and gets no 443 note.
             assert_eq!(
                 options[1]["detail"],
-                format!("{FULL_DETAIL}\nSites: {exact}")
+                format!("{FULL_DETAIL}\nSites without their subdomains: {exact}")
             );
             GrantSubject::Origin(origin)
         };
@@ -493,7 +490,7 @@ async fn domain_browse_and_exact_full_coexist_in_either_answer_order_and_across_
             assert_eq!(
                 cards[0]["options"][if choice == SITE { 0 } else { 1 }]["label"],
                 if choice == SITE {
-                    "Allow on app.example.com for up to 30 minutes"
+                    "Allow on app.example.com for up to 30 minutes, without subdomains"
                 } else {
                     "Always allow on example.com and its subdomains"
                 }

@@ -1,5 +1,5 @@
-//! "Always allow emails to …" and "Don't allow" that a person gave once for all of
-//! their computers.
+//! "Send, and always allow … to email …" and "Don't allow" that a person gave once for
+//! all of their computers.
 //!
 //! They travel as signed records, and `fleet_permissions` decides which of them
 //! count here. This file holds what comes out of that, in types of its own:

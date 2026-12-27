@@ -823,11 +823,17 @@
     {
       "code": "always_allow_emails_to",
       "as": "button",
-      "about": "The answer that sends this email and lets the Fonso send every later one from the same sender to this address without asking. \"where\" is \"this_computer\" if it counts on this one only although the person has others.",
+      "about": "The answer that sends this email and lets this Fonso send every later one from the same sender to this address without asking. The name of the Fonso can be missing. \"where\" is \"this_computer\" if it counts on this one only although the person has others.",
       "values": [
         {
           "name": "address",
           "type": "name"
+        },
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
         },
         {
           "name": "where",
