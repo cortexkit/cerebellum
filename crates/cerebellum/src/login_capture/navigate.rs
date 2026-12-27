@@ -89,6 +89,7 @@ impl From<NavigationDriveError> for CaptureNavigateError {
             | Drive::NodeUnavailable { .. }
             | Drive::TargetMoved
             | Drive::ClickUnconfirmed
+            | Drive::ClosedDuringNavigation
             | Drive::FrameChanged { .. }
             | Drive::WindowClosed
             | Drive::CommandFailed { .. } => Self::StepFailed,

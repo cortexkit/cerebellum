@@ -63,8 +63,13 @@ pub(crate) fn take_over(data: &Path, now: u64) -> io::Result<()> {
     };
     let note = Note::read(file);
     let earlier = note.as_ref().ok().map(Note::earlier).transpose();
-    crate::private_content::take_over_restored(data, earlier.ok().flatten(), now)?;
+    let earlier = earlier.ok().flatten();
+    crate::private_content::take_over_restored(data, earlier, now)?;
     if note.as_ref().map_or(true, Note::brought_permissions) {
+        if let Some(earlier) = earlier {
+            let journal = Path::new("journal");
+            crate::agent_grants::take_over_restored(&data.join(journal), &earlier.join(journal))?;
+        }
         crate::fleet_permissions::note_restore(data)?;
     }
     fs::remove_file(path)

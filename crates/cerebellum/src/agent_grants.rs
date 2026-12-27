@@ -16,7 +16,7 @@ mod legacy;
 mod older_answers;
 mod publication;
 mod removals;
-pub(crate) use removals::{REMOVALS_FILE, REMOVALS_FORMAT};
+pub(crate) use removals::{take_over_restored, REMOVALS_FILE, REMOVALS_FORMAT};
 mod row_identity;
 pub(crate) mod shared_rows;
 mod storage;

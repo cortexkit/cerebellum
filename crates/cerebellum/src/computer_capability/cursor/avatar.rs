@@ -152,6 +152,8 @@ impl Cache {
                 }
                 (1_024, version)
             }
+            // The library draws this type, but lists it only once every app can draw it.
+            avatar::FOLDED_PAPER if row.version == Some(1) => (16_384, 1),
             avatar_type => {
                 let info = avatar::types()
                     .iter()
@@ -591,6 +593,17 @@ mod tests {
             panic!("missing health metrics");
         };
         assert!(metrics["cursorAvatarMalformedRows"].as_u64().unwrap() >= before + 6);
+    }
+
+    #[test]
+    fn a_type_that_pickers_do_not_offer_yet_draws_a_badge() {
+        let row = AvatarRow {
+            avatar_type: avatar::FOLDED_PAPER.into(),
+            version: Some(1),
+            ..fixture("agent-a")
+        };
+        let badge = Cache::default().render(&row).expect("folded paper draws");
+        assert!(badge.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
     }
 
     #[test]

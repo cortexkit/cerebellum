@@ -225,6 +225,8 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
             || !self.safe_to_start()
             || !self.observer.may_front()
             || permitted().is_none()
+            // Asking takes time, and the person may have begun to type meanwhile.
+            || !self.observer.may_front()
         {
             return false;
         }

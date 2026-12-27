@@ -412,6 +412,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -678,11 +679,12 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar"
-version = "0.4.0"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d3c74ffdb6af53b60ae3e05dd3b42ef187d6a429ec1f89e2644fb83cc754b65"
+checksum = "2a00b13ed9e61960994ca217f420123cefbeb928e58a600fede96ba856db69d9"
 dependencies = [
  "cortexkit-avatar-drawn-heads",
+ "cortexkit-avatar-folded-paper",
  "cortexkit-avatar-genome",
  "cortexkit-avatar-knitted-toys",
  "cortexkit-avatar-phenotype",
@@ -702,6 +704,15 @@ checksum = "4fdd065c00bd7f2b01d3d2c6f3264ab07748d07521a4d474e15b5fda2a8a7a7b"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
+]
+
+[[package]]
+name = "cortexkit-avatar-folded-paper"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34727ce9095195651aa2af0c6c2e3dff90ca2425625f9717795e8293d9e9b81d"
+dependencies = [
+ "cortexkit-avatar-svg",
 ]
 
 [[package]]
@@ -776,9 +787,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-svg"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3324ea4636df3dd669de685ca708f8f3730ed9e8815a3b5086302b283cde96aa"
+checksum = "7d934a407f2730ab99f757f4c29e1c700952704d89c78d3b2daa07709bdfec58"
 dependencies = [
  "cortexkit-avatar-phenotype",
  "cortexkit-avatar-tables",
@@ -904,9 +915,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fleet-guard"
-version = "0.3.8"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c667cc7a65f70b76e816a9f2f8f8f80e675f10ed8e334a36d31e0a7ad6dc964"
+checksum = "65ea140ce0a722f402a9c89b779a41c5740011075658b344a24c8109e3bcec76"
 dependencies = [
  "base64 0.22.1",
  "cingulate-grant",
@@ -3780,6 +3791,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"

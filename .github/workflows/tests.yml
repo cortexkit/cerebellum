@@ -101,6 +101,8 @@ jobs:
           # The Windows release smoke's repeat rule, checked with stand-ins, and
           # the launcher's refusal of a run that exits 0 without finishing.
           bash scripts/test-release-msys-env.sh --self-test
+          # The plan of the gate that contributors run, which this workflow doesn't use.
+          bash scripts/lib/fast-gate.test.sh
 
       # CI and local contributors use the same verification script so their
       # definitions cannot drift apart. The gate also runs cerebellum's

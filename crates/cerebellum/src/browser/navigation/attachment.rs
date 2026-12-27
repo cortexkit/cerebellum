@@ -38,7 +38,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             (result, _) => result?,
         };
         let NavigationStart::Acknowledged(navigate_result) = started else {
-            return Err(NavigationDriveError::WindowClosed);
+            return Err(NavigationDriveError::ClosedDuringNavigation);
         };
         if navigate_result.get("isDownload").and_then(Value::as_bool) == Some(true)
             && self.downloads_denied
@@ -73,6 +73,10 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         }
 
         self.settle_navigation(context_key, tracker, deadline, |_| false, clock)
+            .map_err(|error| match error {
+                NavigationDriveError::WindowClosed => NavigationDriveError::ClosedDuringNavigation,
+                error => error,
+            })
     }
 
     fn start_page_navigation<C: NavigationClock>(

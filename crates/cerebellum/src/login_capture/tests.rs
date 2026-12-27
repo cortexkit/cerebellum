@@ -2242,3 +2242,22 @@ async fn an_unsupported_platform_refuses_before_touching_anything() {
     assert!(fixture.fs.contents().is_empty());
     assert!(!fixture.events.contains_prefix("tmutil"));
 }
+
+/// The stop arrives while the page is looked at, and that look finds a login. Checking
+/// the login loads the page once more, which nobody wants any more.
+#[tokio::test]
+async fn a_cancel_during_the_last_poll_loads_nothing_more() {
+    let fixture = fixture();
+    let events = fixture.events.clone();
+    let (outcome, _) = capture_cancelling(&fixture, &ollama(), allow(), move || {
+        let seen = events.snapshot();
+        let polls = seen
+            .iter()
+            .filter(|event| event.starts_with("cookie_names:"));
+        polls.count() > 1
+    })
+    .await;
+    assert_eq!(outcome.reply["outcome"], "cancelled");
+    assert!(!fixture.events.contains_prefix("verify:"));
+    nothing_captured(&fixture);
+}

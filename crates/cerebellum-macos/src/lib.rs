@@ -79,6 +79,8 @@ pub use applications::{
 mod code_signing;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod console;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod control_permission;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod event_tap;
 #[cfg(target_os = "macos")]
@@ -299,6 +301,8 @@ pub use ax_actions::{
     window_minimized, window_root_number_until, write_element_text, AxElementActionError,
     AxElementFacts, AxHitScope, AxMenuShortcut, AxTextAttribute, PreparedFrontmost,
 };
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub use control_permission::{control_permission, ControlPermission};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use manual_accessibility::prepare_manual_accessibility;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]

@@ -35,7 +35,13 @@ impl Records {
     fn hear(&mut self, message: &[u8]) {
         self.no_book_since = None;
         let group = |records: &Self| records.book.fleet_id().map(str::to_owned);
+        // Another one each time the computer comes back to an account, also to the same group.
+        let membership = |records: &Self| {
+            let env = records.book.env("", 0);
+            env.membership.map(str::to_owned)
+        };
         let before = group(self);
+        let was_member = membership(self);
         let taken = Arc::make_mut(&mut self.book).take(message);
         self.signer_unread = taken
             .as_ref()
@@ -50,7 +56,8 @@ impl Records {
         if let Some(id) = named {
             self.computer_id = Some(id.to_owned());
         }
-        if self.group_known && before != group(self) {
+        let came_back = was_member.is_some() && was_member != membership(self);
+        if self.group_known && (before != group(self) || came_back) {
             // While it was away, nobody brought it the removals of the group. So what was
             // asked before is no answer any more, also if it comes back to the same one.
             self.group_changes += 1;

@@ -25,8 +25,12 @@ async fn picture(planes: &crate::Planes, image: bool, front: bool) -> Value {
     reply
 }
 
+#[track_caller]
 fn missing(reply: &Value, reason: &str) {
-    assert!(reply.get("image").is_none(), "unexpected image");
+    assert!(
+        reply.get("image").is_none(),
+        "a picture instead of {reason}"
+    );
     assert_eq!(reply["image_unavailable"]["reason"], reason, "{reply}");
 }
 
@@ -131,8 +135,15 @@ async fn desktop(planes: &crate::Planes) -> Arc<picture::Desktop> {
         .linux_session
         .as_ref()
         .unwrap();
-    let (epoch, _) = session.refresh().await.unwrap();
-    epoch.x11.as_ref().unwrap().desktop.clone()
+    // Connecting has a short time limit of its own, too short for a busy test computer.
+    let end = StdInstant::now() + Duration::from_secs(20);
+    loop {
+        match session.refresh().await {
+            Ok((epoch, _)) => return epoch.x11.as_ref().unwrap().desktop.clone(),
+            Err(refusal) if StdInstant::now() >= end => panic!("no X11 session: {refusal:?}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
 }
 
 fn record_front(events: Arc<std::sync::Mutex<Vec<&'static str>>>) -> Arc<PictureFrontTest> {
@@ -148,8 +159,8 @@ fn record_front(events: Arc<std::sync::Mutex<Vec<&'static str>>>) -> Arc<Picture
             let previous = std::process::id() + 1;
             let active = Arc::new(AtomicU32::new(previous));
             let gate = Arc::new(CutoffGate::new());
-            // This test is about the order of the steps. A real bound would end the front
-            // early on a test computer that stands still for a moment.
+            // These tests are about the order of the steps. A test computer that stands
+            // still for a moment would exceed the real bound, which other tests cover.
             assert!(bound > 0);
             gate.set_bound(now + Duration::from_secs(10), now + Duration::from_secs(11));
             assert!(hooks.register(
@@ -179,7 +190,7 @@ fn record_front(events: Arc<std::sync::Mutex<Vec<&'static str>>>) -> Arc<Picture
                 units_posted: 0,
                 posts_returned: 0,
                 generation_verifications: 1,
-                longest_fronted_interval_ms: now.elapsed().as_millis() as u64,
+                longest_fronted_interval_ms: (now.elapsed().as_millis() as u64).min(bound),
                 slowest_unit_ms: 0,
                 slowest_restore_ms: 0,
                 restore,
