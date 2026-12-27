@@ -374,6 +374,8 @@ async fn catalog_matches_hello_and_digest_is_stable() {
         assert_eq!(browser["name"], "browser_use");
         assert!(browser.as_object_mut().unwrap().remove("version").is_some());
         browser_definition_history::restore_browser_definition_before_readback(browser);
+        // The historical browser ceiling included the time to write action records.
+        browser["reply"]["max_ms"] = json!(1_139_001);
         browser["schema_digest"] = json!(schema_digest(&browser["input_schema"]).unwrap());
         legacy["generation"] = json!("");
         legacy["catalog_digest"] = json!("");
