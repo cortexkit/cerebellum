@@ -186,18 +186,26 @@ browser_sources = (
     "login*", "private_content.rs", "public_suffix.rs",
 )
 dispatch_sources = (
-    "lib.rs", "wire.rs", "tool_provider.rs", "tool_result*", "flat_tools.rs",
+    "lib.rs", "planes.rs", "runtime/*", "wire.rs", "tool_provider.rs", "tool_result*", "flat_tools.rs",
     "manifest.rs", "authorization.rs", "agent_grants*", "grant_enforcement.rs",
     "permission*", "call_*", "blocking_permits.rs",
     "budgets.rs", "consent*", "cingulate_client/*", "terminal_arbiter.rs",
+    "ability/budgets.rs", "user_browser/budgets.rs",
+    "browser/budgets.rs", "computer_capability/budgets.rs",
+    "computer_capability/restore/*", "computer_capability/app_launch/*",
     "turn_ended.rs",
 )
 lifecycle_sources = (
-    "lib.rs", "main.rs", "browser_session*", "browser_launch*", "user_browser*",
+    "lib.rs", "planes.rs", "runtime/*", "main.rs", "browser_session*", "browser_launch*", "user_browser*",
     "scope_watch.rs", "consent_drain.rs", "call_record_supervisor.rs",
     "terminal_arbiter.rs", "turn_ended.rs",
+    "computer_capability/restore/*", "computer_capability/app_launch/*",
 )
 doctor_entry_sources = ("lib.rs", "main.rs", "doctor.rs")
+management_sources = (
+    "management*", "computer_capability/apps/*", "website_grants/*",
+    "profile/managed/*", "ability_access/*",
+)
 standalone_sources = {
     # Compiles the macOS launcher, its path functions and the launcher fixture
     # from these library files, and runs the hardened-runtime signing cases.
@@ -208,7 +216,7 @@ standalone_sources = {
     "bridge_peer_ci": ("lib.rs", "main.rs", "user_browser_bridge*"),
     "browser_own_golden": browser_sources + dispatch_sources,
     "browser_session_wire": browser_sources + dispatch_sources,
-    "computer_grant_store_health": ("lib.rs", "computer_grants*", "durable_formats.rs"),
+    "computer_grant_store_health": ("lib.rs", "planes.rs", "computer_grants*", "durable_formats.rs"),
     # Conformance spans HELLO, manifests, binds, health, dispatch and live daemon
     # registration, so it has no single narrow source area. Its Linux run takes
     # about 7 s once built, small enough to protect every cerebellum src change.
@@ -219,38 +227,38 @@ standalone_sources = {
         "browser_launch/journal_format.rs", "browser_launch/windows_recovery*", "profile_custody/*",
         "windows_launch/data_root.rs", "windows_launch/discovery.rs", "windows_launch/writability.rs",
     ),
-    "flow_live": browser_sources + dispatch_sources + (
-        "main.rs", "computer*", "scope_watch.rs", "management*",
+    "flow_live": browser_sources + dispatch_sources + management_sources + (
+        "main.rs", "computer*", "scope_watch.rs",
         "launch_nonce.rs", "launch_recovery.rs", "content_named_fixture.rs",
     ),
     # Linux already runs format_floor unconditionally. Selecting its source
     # areas also exercises the platform-gated store tests in the Mac half.
     "format_floor": (
-        "lib.rs", "durable_formats.rs", "computer_grants*", "browser_standing_grants.rs",
+        "lib.rs", "planes.rs", "durable_formats.rs", "computer_grants*", "browser_standing_grants.rs",
         "profile/*", "profile_custody/*", "journal*",
     ),
-    "hardware_observer_health": ("lib.rs", "computer_capability/*"),
+    "hardware_observer_health": ("lib.rs", "planes.rs", "computer_capability/*"),
     # Scans every tracing record of the Mail commands and their approval card
     # for draft text. It compiles to nothing without the test-support feature
     # and an app-commands review revision, which scripts/lib/test-support-gate.sh
     # supplies.
     "mail_privacy": (
-        "lib.rs", "email_rules*", "ability/*", "ability_use/*",
+        "lib.rs", "planes.rs", "email_rules*", "ability/*", "ability_use/*",
         "ability_runtime/*", "cingulate_client/*", "test_support*",
     ),
     "manifest_flag": (
-        "lib.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",
+        "lib.rs", "runtime/release.rs", "runtime/servable.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",
         "content_named_fixture.rs",
     ),
     # Both registration paths of the supervised binary under the real daemon:
     # HELLO, binds and health on the module connection, and the self claims a
     # channel launch presents on its outbound connections.
     "registration_live": (
-        "lib.rs", "main.rs", "registration*", "channel_route.rs", "launch_nonce.rs",
+        "lib.rs", "runtime/bind_facts.rs", "main.rs", "registration*", "channel_route.rs", "launch_nonce.rs",
         "scope_watch.rs", "tool_display*", "manifest.rs", "content_named_fixture.rs",
     ),
-    "scope_revocation_live": lifecycle_sources + (
-        "management*", "agent_grants*", "authorization.rs", "browser_standing_grants.rs",
+    "scope_revocation_live": lifecycle_sources + management_sources + (
+        "agent_grants*", "authorization.rs", "browser_standing_grants.rs",
         "cingulate_client/*", "content_named_fixture.rs",
     ),
     "shutdown_endings": lifecycle_sources,

@@ -48,7 +48,7 @@ fn right(phone: &Phone, card: &Value) -> Value {
 
 /// The ids of the shared permissions that count.
 async fn in_force(f: &Fixture) -> Vec<String> {
-    let rules = f.planes.management.email_rules.shared_rules();
+    let rules = f.planes.management.abilities.email_rules.shared_rules();
     let allows = rules.allows().await.into_iter();
     allows
         .filter(|allow| !allow.paused)
@@ -174,7 +174,15 @@ async fn a_signed_answer_counts_everywhere_and_the_email_goes_by_it() {
     assert_eq!(row["how"], "sent");
     assert!(row.get("rule_id").is_none());
     assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
     sends_without_a_card(&f, &fake, "next").await;
 }
 
@@ -217,7 +225,15 @@ async fn an_answer_that_cant_count_yet_sends_this_one_email_as_after_send() {
     assert_eq!(sent(&fake), 1);
     assert!(rules(&f).await.is_empty() && in_force(&f).await.is_empty());
     assert!(audited(&f).await.get("rule_id").is_none());
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
 
     // The next one asks again.
     f.service.report_features(None);
@@ -262,7 +278,7 @@ async fn first_paired(fake: &Fake) -> (Fixture, Phone) {
 
 /// The id of the one signed permission, which doesn't count yet.
 async fn pending(f: &Fixture) -> String {
-    let rules = f.planes.management.email_rules.shared_rules();
+    let rules = f.planes.management.abilities.email_rules.shared_rules();
     let allows = rules.allows().await;
     let [allow] = &allows[..] else {
         panic!("one permission: {allows:?}");
@@ -377,7 +393,12 @@ async fn an_email_that_fails_says_that_what_was_signed_still_counts() {
             }
             assert!(rules(&f).await.is_empty(), "{case}");
             assert_eq!(sent(&fake), 0, "{case}");
-            let reviews = f.planes.management.email_rules.open_review_count();
+            let reviews = f
+                .planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count();
             assert_eq!(reviews.await, 0, "{case}");
         }
     }
@@ -466,7 +487,15 @@ async fn a_rule_of_this_computer_that_is_saved_during_a_pause_still_sends_this_e
     let saved = rules(&f).await;
     assert_eq!(saved.len(), 1);
     assert!(audited(&f).await.get("rule_id").is_none());
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
 
     // The next email asks until the pause ends.
     f.service.report_features(None);
@@ -487,7 +516,7 @@ async fn a_rule_that_is_removed_during_a_pause_stops_the_email_that_came_with_it
         .await
         .unwrap();
     let rule = rules(&f).await.remove(0).rule_id;
-    let store = &f.planes.management.email_rules;
+    let store = &f.planes.management.abilities.email_rules;
     assert!(store.revoke(&rule).await.unwrap());
     release.send(()).unwrap();
     let reply = receive(&mut outgoing).await.1;
@@ -538,7 +567,7 @@ async fn a_pause_that_begins_after_the_save_stops_the_email_only_if_the_person_d
                     }
                     Removed => {
                         let rule = rules(&f).await.remove(0).rule_id;
-                        let store = &f.planes.management.email_rules;
+                        let store = &f.planes.management.abilities.email_rules;
                         assert!(store.revoke(&rule).await.unwrap(), "{case}");
                     }
                 }
@@ -551,7 +580,12 @@ async fn a_pause_that_begins_after_the_save_stops_the_email_only_if_the_person_d
                     Removed => assert_eq!(reply["outcome"], "withdrawn", "{case}: {reply}"),
                 }
                 writes(&fake, usize::from(meanwhile == Nothing));
-                let reviews = f.planes.management.email_rules.open_review_count();
+                let reviews = f
+                    .planes
+                    .management
+                    .abilities
+                    .email_rules
+                    .open_review_count();
                 assert_eq!(reviews.await, 0, "{case}");
             }
         }
@@ -589,7 +623,15 @@ async fn a_container_that_says_something_else_sends_and_saves_nothing() {
         assert_nothing_happened(&f, &fake, "rule_not_saved").await;
         assert!(in_force(&f).await.is_empty(), "{name}");
         assert!(rules(&f).await.is_empty(), "{name}");
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
     }
 }
 
@@ -702,7 +744,15 @@ async fn an_answer_after_the_call_sends_nothing_and_its_permission_still_counts(
         assert_eq!(fake.steps(), [Accounts], "{seen}");
         assert!(rules(&f).await.is_empty(), "{seen}");
         assert!(audited(&f).await.get("rule_id").is_none(), "{seen}");
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
         sends_without_a_card(&f, &fake, "next").await;
     }
 }

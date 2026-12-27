@@ -688,9 +688,8 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
             "severity": {"tier":1, "credential":false, "financial":false},
         })
     };
-    let mut visits = 0;
+    let mut loaded_anew = Vec::new();
     let (read, clicked) = loop {
-        visits += 1;
         assert_ok(&call(&mut fixture, &pin, "navigate", open("fill-kept")).await);
         let snapshot = inspect_fields(&mut fixture, &pin, "Formless fields empty 1").await;
         let fields = json!({
@@ -736,13 +735,14 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         match anew {
-            Some(why) if visits < 5 => eprintln!("visit {visits}: {why}"),
+            Some(why) if loaded_anew.len() < 4 => loaded_anew.push(why),
             _ => break (read, clicked),
         }
     };
     assert_eq!(
         read["detail"]["reason_code"], "filled_login_expired",
-        "Chrome loaded the page anew each time, or the filled page was read: {read}, after {clicked}"
+        "Chrome loaded the page anew each time, or the filled page was read: {read}, after {clicked}; \
+         earlier visits: {loaded_anew:?}"
     );
     let picture = call(&mut fixture, &pin, "screenshot", json!({})).await;
     assert_eq!(

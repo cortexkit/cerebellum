@@ -28,6 +28,7 @@ pub async fn linux_ability_scope_refusal(
     let version = AbilityVersion::from_package(&package);
     let store = planes
         .management
+        .abilities
         .ability_grants
         .as_ref()
         .ok_or("desk grant store missing")?;
@@ -46,6 +47,7 @@ pub async fn linux_ability_scope_refusal(
     let mut dispatched = false;
     let result = planes
         .management
+        .abilities
         .abilities
         .read_guarded(Arc::new(TerminalArbiter::new(frame)), call, &guard, || {
             dispatched = true

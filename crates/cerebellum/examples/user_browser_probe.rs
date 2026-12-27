@@ -1461,7 +1461,7 @@ mod live {
         // same temporary-grant path as a durable installation.
         planes.management = Arc::new(
             cerebellum::management::ManagementPlane::new(Arc::new(
-                cerebellum::management::PlatformResolver::new(),
+                cerebellum::computer_capability::apps::PlatformResolver::new(),
             ))
             .with_agent_grants(Arc::new(
                 cerebellum::agent_grants::AgentGrants::in_memory(Some("user-browser-probe".into())),

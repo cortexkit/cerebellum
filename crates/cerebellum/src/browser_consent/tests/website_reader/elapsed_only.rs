@@ -423,6 +423,7 @@ async fn check_revoke_before_profile_settlement(choice: BrowserGrantChoice, oper
     let (_, question) = fixture
         .planes
         .management
+        .websites
         .open_browser_grant_for_holder(
             &facts.identity.conversation_key,
             vec![SITE.into()],

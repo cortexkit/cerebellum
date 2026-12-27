@@ -30,9 +30,9 @@ pub(super) fn route(module: &str) -> AcceptedBindFacts {
 
 pub(super) fn planes(desk: &Desk) -> Planes {
     let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
-    let resolver = Arc::new(crate::management::PlatformResolver::new());
+    let resolver = Arc::new(crate::computer_capability::apps::PlatformResolver::new());
     let mut management = crate::management::ManagementPlane::new(resolver);
-    management.email_rules = desk.rules.same();
+    management.abilities.email_rules = desk.rules.same();
     planes.management = Arc::new(management.with_agent_grants(desk.grants.clone()));
     planes
 }

@@ -68,7 +68,9 @@ impl Replies {
         assert_eq!(self.sent(), 0);
         // This is asked after the commit is marked.
         assert!(!steps.contains(&FinalReadBack), "{steps:?}");
-        assert!(!is_noted(&self.f.planes.management.email_rules.replies));
+        assert!(!is_noted(
+            &self.f.planes.management.abilities.email_rules.replies
+        ));
         assert_eq!(self.fake.signatures(), Vec::<String>::new());
     }
 }
@@ -410,7 +412,7 @@ async fn the_draft_is_read_before_the_commit_and_the_note() {
         *at_mark.lock().unwrap() = inner.steps();
     }));
     let rig = Replies::with(fake);
-    let store = Arc::clone(&rig.f.planes.management.email_rules.replies);
+    let store = Arc::clone(&rig.f.planes.management.abilities.email_rules.replies);
     assert!(replies.set(Arc::clone(&store)).is_ok());
     assert_eq!(rig.approved().await["result"]["status"], "sent");
     assert_eq!(marked.lock().unwrap().last(), Some(&ReadDraft));

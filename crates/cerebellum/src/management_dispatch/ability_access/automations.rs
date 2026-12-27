@@ -39,6 +39,7 @@ pub(super) fn reply(planes: &Planes, request: &Map<String, Value>) -> Value {
 fn read(planes: &Planes) -> Result<(bool, Vec<Value>), StoreError> {
     let store = planes
         .management
+        .abilities
         .ability_grants
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;

@@ -229,7 +229,7 @@ async fn an_approved_reply_restarts_a_mail_at_its_limit() {
         _ => {}
     });
     let desk = Arc::new(desk);
-    let restarts = &rig.f.planes.management.email_rules.restarts;
+    let restarts = &rig.f.planes.management.abilities.email_rules.restarts;
     restarts.connect(Arc::<Desk>::clone(&desk), rig.f.planes.activity.clone());
     let reply = rig.approved().await;
     assert_eq!(reply["result"]["status"], "sent", "{reply}");

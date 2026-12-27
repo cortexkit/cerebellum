@@ -91,6 +91,7 @@ async fn pathless_clear_rechecks_both_kinds_of_browser_hold_after_preview() {
         assert_eq!(
             fixture
                 .plane
+                .profiles
                 .launch_recovery_registry()
                 .preview(PROJECT, None),
             Err(refusal.clone())
@@ -98,6 +99,7 @@ async fn pathless_clear_rechecks_both_kinds_of_browser_hold_after_preview() {
         assert_eq!(
             fixture
                 .plane
+                .profiles
                 .settle_launch_recovery_clear(&ask_id, Some(&clear()))
                 .await,
             ClearSettlement::Failed(ClearFailure::Refused(refusal))
@@ -129,6 +131,7 @@ async fn pathless_clear_can_release_a_lock_from_a_dead_or_non_browser_pid() {
         assert_eq!(
             fixture
                 .plane
+                .profiles
                 .settle_launch_recovery_clear(&ask_id, Some(&clear()))
                 .await,
             ClearSettlement::Cleared { sequence: SEQUENCE }

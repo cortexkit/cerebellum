@@ -1,4 +1,7 @@
-use crate::{computer, ComputerReleaseInputs};
+//! Release attestations and vocabulary pins captured at build time.
+
+use crate::computer;
+pub use crate::computer::platform::ImmutableReleaseInputs as ComputerReleaseInputs;
 
 /// The revision identifier supplied to this build when compiling the installed ability host.
 pub const ABILITY_PACKAGE_HOST_REVIEW_REVISION: Option<&str> =
@@ -14,7 +17,7 @@ pub const ABILITY_PACKAGE_HOST_REVIEW_REVISION: Option<&str> =
 /// External identifiers use `option_env!` so a release invocation must
 /// supply each attestation before compilation. Starting a binary with a new
 /// environment value cannot manufacture a review after the binary was built.
-pub(super) fn compiled_release_inputs() -> ComputerReleaseInputs {
+pub(crate) fn compiled_release_inputs() -> ComputerReleaseInputs {
     #[cfg(windows)]
     let windows_app_identity_review_revision =
         computer::platform::windows::identity::APP_IDENTITY_REVIEW;
@@ -80,31 +83,31 @@ pub(super) fn compiled_release_inputs() -> ComputerReleaseInputs {
 }
 
 #[derive(Default)]
-pub(super) struct BuildReleaseBindings<'a> {
-    pub(super) attendance_contract_owner: Option<&'a str>,
-    pub(super) attendance_contract_revision: Option<&'a str>,
-    pub(super) input_review_revision: Option<&'a str>,
-    pub(super) global_dispatch_review_revision: Option<&'a str>,
-    pub(super) capture_review_revision: Option<&'a str>,
-    pub(super) semantic_actuation_review_revision: Option<&'a str>,
-    pub(super) windows_actuation_review_revision: Option<&'a str>,
-    pub(super) windows_app_identity_review_revision: Option<&'a str>,
-    pub(super) windows_app_state_review_revision: Option<&'a str>,
-    pub(super) windows_app_launch_review_revision: Option<&'a str>,
-    pub(super) windows_capture_review_revision: Option<&'a str>,
-    pub(super) windows_fronting_review_revision: Option<&'a str>,
-    pub(super) windows_element_addressed_review_revision: Option<&'a str>,
-    pub(super) windows_input_bracket_review_revision: Option<&'a str>,
-    pub(super) windows_takeover_review_revision: Option<&'a str>,
-    pub(super) app_state_review_revision: Option<&'a str>,
-    pub(super) element_addressed_review_revision: Option<&'a str>,
-    pub(super) takeover_dispatch_review_revision: Option<&'a str>,
-    pub(super) takeover_pointer_fronting_review_revision: Option<&'a str>,
-    pub(super) app_use_fronting_review_revision: Option<&'a str>,
-    pub(super) release_signing_topology_revision: Option<&'a str>,
+pub(crate) struct BuildReleaseBindings<'a> {
+    pub(crate) attendance_contract_owner: Option<&'a str>,
+    pub(crate) attendance_contract_revision: Option<&'a str>,
+    pub(crate) input_review_revision: Option<&'a str>,
+    pub(crate) global_dispatch_review_revision: Option<&'a str>,
+    pub(crate) capture_review_revision: Option<&'a str>,
+    pub(crate) semantic_actuation_review_revision: Option<&'a str>,
+    pub(crate) windows_actuation_review_revision: Option<&'a str>,
+    pub(crate) windows_app_identity_review_revision: Option<&'a str>,
+    pub(crate) windows_app_state_review_revision: Option<&'a str>,
+    pub(crate) windows_app_launch_review_revision: Option<&'a str>,
+    pub(crate) windows_capture_review_revision: Option<&'a str>,
+    pub(crate) windows_fronting_review_revision: Option<&'a str>,
+    pub(crate) windows_element_addressed_review_revision: Option<&'a str>,
+    pub(crate) windows_input_bracket_review_revision: Option<&'a str>,
+    pub(crate) windows_takeover_review_revision: Option<&'a str>,
+    pub(crate) app_state_review_revision: Option<&'a str>,
+    pub(crate) element_addressed_review_revision: Option<&'a str>,
+    pub(crate) takeover_dispatch_review_revision: Option<&'a str>,
+    pub(crate) takeover_pointer_fronting_review_revision: Option<&'a str>,
+    pub(crate) app_use_fronting_review_revision: Option<&'a str>,
+    pub(crate) release_signing_topology_revision: Option<&'a str>,
 }
 
-pub(super) fn release_inputs_from_build_bindings(
+pub(crate) fn release_inputs_from_build_bindings(
     bindings: BuildReleaseBindings<'_>,
 ) -> ComputerReleaseInputs {
     let computed_vocabulary_digest = computer::platform::computed_vocabulary_sha256();

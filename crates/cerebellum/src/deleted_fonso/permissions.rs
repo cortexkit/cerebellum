@@ -17,6 +17,7 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
     let mut known = block_in_place_if_supported(|| {
         let mut known = management.agent_grants().agents_with_rows();
         if let Some(Ok(agents)) = management
+            .abilities
             .ability_grants
             .as_ref()
             .map(|store| store.agents_with_rows())
@@ -30,12 +31,18 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
     });
     known.extend(
         management
+            .abilities
             .email_rules
             .agents_with_rules()
             .await
             .unwrap_or_default(),
     );
-    let shared = management.email_rules.shared_rules().allows().await;
+    let shared = management
+        .abilities
+        .email_rules
+        .shared_rules()
+        .allows()
+        .await;
     known.extend(shared.into_iter().map(|allow| allow.agent_id));
     known
 }
@@ -52,10 +59,12 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
     // These two are kept in memory only, for sessions that may still run.
     #[cfg(any(windows, test))]
     management
+        .apps
         .computer_grants()
         .revoke_process_approvals_for_agent(agent);
     #[cfg(takeover_timed_approval_reviewed)]
     management
+        .apps
         .computer_grants()
         .revoke_timed_takeover_for_agent(agent);
 
@@ -66,7 +75,7 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
         }
         Err(_) => false,
     };
-    let rules = match management.email_rules.remove_agent(agent).await {
+    let rules = match management.abilities.email_rules.remove_agent(agent).await {
         Ok((removed, drain)) => {
             counts.add("email_rules", removed);
             settle(Some(drain)).await;
@@ -75,7 +84,7 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
         Err(_) => false,
     };
     // Perhaps no later call removes the text of an earlier email.
-    management.email_rules.leftovers.try_now();
+    management.abilities.email_rules.leftovers.try_now();
     grants && abilities && rules
 }
 
@@ -95,7 +104,7 @@ fn remove_abilities(
     counts: &mut Counts,
 ) -> Result<(Option<Drain>, bool), StoreError> {
     let management = &planes.management;
-    let Some(store) = &management.ability_grants else {
+    let Some(store) = &management.abilities.ability_grants else {
         return Ok((None, true));
     };
     // An update of the abilities can be on its way, and then nothing can be
@@ -103,8 +112,9 @@ fn remove_abilities(
     store.end_agent(agent)?;
     let catalog = reconcile::installations(planes)?;
     let _commit = catalog.map(Reconciler::serving).transpose()?;
-    let (changes, drain) =
-        store.remove_agent(agent, || management.email_rules.handoffs.for_agent(agent))?;
+    let (changes, drain) = store.remove_agent(agent, || {
+        management.abilities.email_rules.handoffs.for_agent(agent)
+    })?;
     counts.add("ability_grants", changes.len());
     // An entry that stays is found again at the next attempt. The rows are gone by
     // then, so what became of them is said now.

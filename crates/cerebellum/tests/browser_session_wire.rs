@@ -7493,6 +7493,7 @@ async fn scoped_browser(planes: &Planes) -> String {
     grant_browser(planes, "https://example.com", Vec::new()).await;
     let question = planes
         .management
+        .websites
         .browser_grant_question_for_test(
             "test-session",
             vec!["https://other.example".to_string()],
@@ -7504,6 +7505,7 @@ async fn scoped_browser(planes: &Planes) -> String {
     assert!(
         planes
             .management
+            .websites
             .browser_grant_question_open(&question.ask_id)
             .await
     );
@@ -7618,12 +7620,17 @@ async fn a_definitive_scope_end_closes_the_browser_and_question_but_keeps_agent_
             "scope end must not revoke the agent's row: {answer}"
         );
         assert!(
-            !planes.management.browser_grant_question_open(&ask_id).await,
+            !planes
+                .management
+                .websites
+                .browser_grant_question_open(&ask_id)
+                .await,
             "the scope's open question survived its end: {answer}"
         );
         assert!(
             !planes
                 .management
+                .websites
                 .settle_browser_grant(&ask_id, Some(&json!({"decision": "allow_30m"})))
                 .await
         );
@@ -7854,6 +7861,7 @@ async fn an_open_epoch_1_question_answered_after_the_epoch_2_bind_grants_nothing
     .await;
     let question = planes
         .management
+        .websites
         .browser_grant_question_for_test(
             "test-session",
             vec!["https://asked.example".to_string()],
@@ -7865,12 +7873,14 @@ async fn an_open_epoch_1_question_answered_after_the_epoch_2_bind_grants_nothing
     assert!(
         !planes
             .management
+            .websites
             .browser_grant_question_open(&question.ask_id)
             .await
     );
     assert!(
         !planes
             .management
+            .websites
             .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "allow_30m"})))
             .await
     );
@@ -8003,7 +8013,11 @@ async fn a_non_definitive_answer_leaves_the_browser_the_grants_and_the_question(
         assert!(planes.sessions.has_open_session("test-session"), "{answer}");
         assert_eq!(permission_support::count(&planes), 1, "{answer}");
         assert!(
-            planes.management.browser_grant_question_open(&ask_id).await,
+            planes
+                .management
+                .websites
+                .browser_grant_question_open(&ask_id)
+                .await,
             "{answer}"
         );
         // A definitive answer on the re-ask then ends it.
@@ -8045,7 +8059,13 @@ async fn an_unanswered_describe_leaves_everything_in_place() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(planes.sessions.has_open_session("test-session"));
     assert_eq!(permission_support::count(&planes), 1);
-    assert!(planes.management.browser_grant_question_open(&ask_id).await);
+    assert!(
+        planes
+            .management
+            .websites
+            .browser_grant_question_open(&ask_id)
+            .await
+    );
     assert_eq!(planes.scopes.control.outstanding(), 0);
 }
 
@@ -9656,7 +9676,7 @@ async fn flow_operator_operations_are_refused_and_app_grants_stay_untouched() {
     storage.save(&state).unwrap();
     planes.management = Arc::new(
         cerebellum::management::ManagementPlane::with_computer_grants(
-            Arc::new(cerebellum::management::PlatformResolver::new()),
+            Arc::new(cerebellum::computer_capability::apps::PlatformResolver::new()),
             Arc::new(ComputerGrants::open(
                 storage.clone(),
                 Some("machine".into()),
@@ -9664,7 +9684,7 @@ async fn flow_operator_operations_are_refused_and_app_grants_stay_untouched() {
         ),
     );
     assert_eq!(
-        planes.management.computer_grants().list()["grants"]
+        planes.management.apps.computer_grants().list()["grants"]
             .as_array()
             .unwrap()
             .len(),
@@ -9707,7 +9727,7 @@ async fn flow_operator_operations_are_refused_and_app_grants_stay_untouched() {
         );
         assert!(rx.try_recv().is_err());
         assert_eq!(
-            planes.management.computer_grants().list()["grants"]
+            planes.management.apps.computer_grants().list()["grants"]
                 .as_array()
                 .unwrap()
                 .len(),

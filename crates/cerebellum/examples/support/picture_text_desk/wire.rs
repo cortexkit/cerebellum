@@ -204,7 +204,7 @@ impl Wire {
     /// route: the process and start time it was granted for, and the window
     /// number the picture was captured from.
     pub fn recorded_source(&self, image_id: &str) -> Option<SourceWindow> {
-        let sessions = self.planes.management.app_state_sessions();
+        let sessions = self.planes.management.apps.app_state_sessions();
         let image = sessions.resolve_image(SESSION, image_id)?;
         let window = sessions.image_window(SESSION, image_id)?;
         Some(SourceWindow {

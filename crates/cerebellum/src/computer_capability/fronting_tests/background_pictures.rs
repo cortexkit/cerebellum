@@ -284,7 +284,7 @@ struct Served {
     observed_numbers: usize,
     jobs: usize,
     supplemented: bool,
-    restore: Option<crate::terminal_arbiter::RestoreDecided>,
+    restore: Option<crate::computer_capability::restore::RestoreDecided>,
 }
 
 #[tokio::test]
@@ -493,7 +493,7 @@ async fn recognize_in_read_scope<T>(
     T,
     usize,
     bool,
-    Option<crate::terminal_arbiter::RestoreDecided>,
+    Option<crate::computer_capability::restore::RestoreDecided>,
 ) {
     use crate::tool_result::{PictureTextSlot, PICTURE_TEXT, PICTURE_TEXT_TEST, RESULT_BIND};
     use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
@@ -595,7 +595,7 @@ async fn recognition_never_recaptures_or_uses_a_background_fallback() {
             cerebellum_core::serde_base64::encode(&small_jpeg())
         );
         assert_eq!(
-            served.management.app_state_sessions().image_window(
+            served.management.apps.app_state_sessions().image_window(
                 &Who::fixture().identity.conversation_key,
                 image["image_id"].as_str().unwrap(),
             ),
@@ -943,7 +943,7 @@ async fn successful_picture_registers_the_exact_window_and_rounds_axes_independe
     assert_eq!(image["width_px"], 1001);
     assert_eq!(image["height_px"], 537);
     let id = image["image_id"].as_str().unwrap();
-    let sessions = served.management.app_state_sessions();
+    let sessions = served.management.apps.app_state_sessions();
     let conversation = Who::fixture().identity.conversation_key;
     assert_eq!(
         sessions.image_window_geometry(&conversation, id),

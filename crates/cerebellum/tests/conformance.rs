@@ -2061,7 +2061,8 @@ async fn feature_gated_identity_observer_records_resolved_facts() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_computer_capability_reaches_the_computer_plane() {
-    use cerebellum::management::{ManagementPlane, TargetResolver};
+    use cerebellum::computer_capability::apps::TargetResolver;
+    use cerebellum::management::ManagementPlane;
     use cerebellum_computer::platform::{TargetCandidate, TargetResolution};
     use std::sync::Arc;
 

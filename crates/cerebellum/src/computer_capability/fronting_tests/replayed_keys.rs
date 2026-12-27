@@ -66,6 +66,7 @@ async fn a_repeated_chord_still_says_its_keys_were_sent_in_the_other_reply_forma
     );
     planes
         .management
+        .apps
         .computer_grants()
         .require(
             &crate::computer_grants::GrantNeed::Takeover,

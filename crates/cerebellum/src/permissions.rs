@@ -13,11 +13,11 @@ use subc_protocol::ErrorBody;
 use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow};
 use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
 use crate::causes::{before_any_change, beside, in_detail, Code};
+use crate::computer_capability::apps::StoredApp;
 use crate::consent_card::words::{Name, Phrase, Said};
 use crate::email_rules::shared::{self, Listed, SharedAllow, SharedDeny};
 use crate::email_rules::{self, RecipientScope};
 use crate::fleet_permissions::{sentence_of, Problem, BROWSER, BROWSER_NAME};
-use crate::management::StoredApp;
 use crate::tool_provider::send_error;
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
@@ -333,13 +333,20 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     rows.retain(|row| !row.is_shared());
     let rules = planes
         .management
+        .abilities
         .email_rules
         .list_for_permissions(agent)
         .await
         .map_err(|_| StoreError::EmailRules)?;
     let names = app_names(planes, &rows).await;
     let mut grants: Vec<_> = rows.iter().map(|row| describe(row, &names)).collect();
-    let mail = planes.management.email_rules.shared_rules().listed().await;
+    let mail = planes
+        .management
+        .abilities
+        .email_rules
+        .shared_rules()
+        .listed()
+        .await;
     grants.extend(rules.iter().map(|rule| {
         let mut row = describe_email_rule(rule);
         if rule.effect == email_rules::Effect::Allow {
@@ -555,7 +562,7 @@ async fn app_names(planes: &Planes, rows: &[AgentGrant]) -> BTreeMap<StoredApp, 
         return BTreeMap::new();
     }
     let management = Arc::clone(&planes.management);
-    tokio::task::spawn_blocking(move || management.names_of_running(apps))
+    tokio::task::spawn_blocking(move || management.apps.names_of_running(apps))
         .await
         .unwrap_or_default()
 }
@@ -623,6 +630,7 @@ pub(crate) async fn revoke(
         // exact row. A paired device's clock can lag this computer's clock.
         let removal = planes
             .management
+            .abilities
             .email_rules
             .revoke_checked(id, check)
             .await
@@ -646,7 +654,12 @@ pub(crate) async fn revoke(
         if removed.count != 0 {
             return Ok((RevokeOutcome::Revoked, removed.stopping));
         }
-        let absent = planes.management.email_rules.shared_absent(id).await;
+        let absent = planes
+            .management
+            .abilities
+            .email_rules
+            .shared_absent(id)
+            .await;
         let absent = absent.map_err(|_| StoreError::HandoffOutstanding)?;
         return Ok((rule_outcome(absent, requested_at_ms), false));
     }
@@ -654,7 +667,7 @@ pub(crate) async fn revoke(
     #[cfg(takeover_timed_approval_reviewed)]
     {
         use cerebellum_core::clock::MonotonicClock;
-        let grants = planes.management.computer_grants();
+        let grants = planes.management.apps.computer_grants();
         let timed = grants.revoke_timed_takeover(id, planes.lease_clock.suspend_inclusive_now());
         if timed != RevokeOutcome::NotFound {
             return Ok((timed, false));
@@ -679,6 +692,7 @@ pub(crate) async fn revoke(
                 #[cfg(takeover_timed_approval_reviewed)]
                 planes
                     .management
+                    .apps
                     .computer_grants()
                     .revoke_timed_takeover_for_agent(_agent);
             })
@@ -711,6 +725,7 @@ fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
     use cerebellum_core::clock::MonotonicClock;
     let management = &planes.management;
     management
+        .apps
         .computer_grants()
         .timed_takeover_rows(
             agent,
@@ -719,7 +734,7 @@ fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
         )
         .into_iter()
         .map(|row| {
-            let app = management.application_name(&row.target);
+            let app = management.apps.application_name(&row.target);
             describe_timed_takeover(
                 &row.id,
                 &row.holder,
@@ -764,7 +779,7 @@ fn timed_target_ended(
     management: &crate::management::ManagementPlane,
     target: &cerebellum_computer::platform::ProcessGrant,
 ) -> bool {
-    if let Some(current) = management.process_for_pid(target.pid) {
+    if let Some(current) = management.apps.process_for_pid(target.pid) {
         return current != *target;
     }
     // Unknown applications must remain withdrawable. Only remove the row when

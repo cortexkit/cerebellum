@@ -5,6 +5,7 @@ use super::{
     RecognitionTimingTest, StopContext, SyntheticCapture, PICTURE_TEXT,
 };
 use crate::cingulate_client::ScriptedAnswer;
+use crate::computer_capability::apps::TargetResolver;
 use crate::computer_capability::ComputerPlane;
 use crate::computer_grants::{self, AppCode};
 use crate::grant_enforcement::reply_release::Release;
@@ -12,7 +13,7 @@ use crate::journal::call_records::{
     principal_label, withdraw_answer, Begin, CallRecords, CallSnapshot, CallState,
     DispatchEvidence, InMemoryCallRecordStorage, Lookup, Settlement,
 };
-use crate::management::{ManagementPlane, TargetResolver};
+use crate::management::ManagementPlane;
 use crate::test_support::HANG_GUARD;
 use crate::tool_result::{
     PictureTextDelivery, PictureTextReceipt, PictureTextReceiptCell, PictureTextSlot,
@@ -287,7 +288,7 @@ impl Read {
 }
 
 fn tree_phase() -> Duration {
-    Duration::from_millis(crate::budgets::AX_TREE_PHASE_MS)
+    Duration::from_millis(crate::computer_capability::budgets::AX_TREE_PHASE_MS)
 }
 
 struct Request {
@@ -703,7 +704,7 @@ impl BoundaryChange {
 
 struct BoundaryRestoreHost(u32);
 
-impl crate::terminal_arbiter::RestoreHost for BoundaryRestoreHost {
+impl crate::computer_capability::restore::RestoreHost for BoundaryRestoreHost {
     fn now_ms(&mut self) -> u64 {
         5
     }
@@ -733,7 +734,7 @@ impl crate::terminal_arbiter::RestoreHost for BoundaryRestoreHost {
 }
 
 fn register_boundary_restore(terminal: &TerminalArbiter) {
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, RestoreObligation};
+    use crate::computer_capability::restore::{FrontingMode, FrontingPurpose, RestoreObligation};
 
     // The picture was captured without fronting. Add an independent, fake
     // restore obligation before the arbiter chooses the genuine handler frame.
@@ -2357,7 +2358,7 @@ async fn admitted_capture(keyed: bool) {
     let conversation = &facts.identity.conversation_key;
     let image_id = image["image_id"].as_str().unwrap();
     assert_eq!(read.supplement_id.as_deref(), Some(image_id));
-    let sessions = planes.management.app_state_sessions();
+    let sessions = planes.management.apps.app_state_sessions();
     assert_eq!(sessions.image_window(conversation, image_id), Some(42));
     assert_eq!(
         sessions.resolve_image(conversation, image_id).unwrap().pid,
@@ -2390,7 +2391,7 @@ async fn refuse_picture_ordinals(planes: &Planes, source: &Shell, conversation: 
     let TargetResolution::Resolved(grant) = Running.resolve(APP) else {
         unreachable!();
     };
-    let sessions = planes.management.app_state_sessions();
+    let sessions = planes.management.apps.app_state_sessions();
     let latest = sessions.latest(conversation, &grant).unwrap();
     let window = latest.roots[0].element_id.as_deref().unwrap();
     assert!(matches!(
@@ -3446,7 +3447,7 @@ async fn read_while_recognition_is_held(end: EndRead) {
     let planes = planes(source.clone(), Route::default());
     let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
     let conversation = &facts.identity.conversation_key;
-    let sessions = planes.management.app_state_sessions();
+    let sessions = planes.management.apps.app_state_sessions();
     let TargetResolution::Resolved(grant) = Running.resolve(APP) else {
         unreachable!()
     };

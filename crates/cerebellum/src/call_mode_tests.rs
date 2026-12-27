@@ -286,12 +286,13 @@ async fn run_ignores_bind_session_and_borrows_head_authority() {
 
 fn attach_consent(mut planes: Planes, consent: &tests::ScriptedConsent) -> Planes {
     planes.management = Arc::new(
-        ManagementPlane::new(Arc::new(management::PlatformResolver::new())).with_agent_grants(
-            Arc::new(
-                agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
-                    .with_lease_clock(planes.lease_clock.clone()),
-            ),
-        ),
+        ManagementPlane::new(Arc::new(
+            crate::computer_capability::apps::PlatformResolver::new(),
+        ))
+        .with_agent_grants(Arc::new(
+            agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
+                .with_lease_clock(planes.lease_clock.clone()),
+        )),
     );
     planes.with_synthetic_browser_dispatch().with_cingulate(
         Arc::new(Arc::clone(&consent.script)),
@@ -506,7 +507,7 @@ async fn codemode_app_consent_detaches_and_standing_grants_short_circuit() {
                     display_name: "Test".into(),
                     code: Arc::new(SignedByFixtureTeam),
                 };
-                let grants = planes.management.computer_grants();
+                let grants = planes.management.apps.computer_grants();
                 let refusal = grants
                     .require(&need, &context, &CancelHandle::pending())
                     .await
@@ -845,7 +846,7 @@ async fn run_resolves_head_computer_images_and_elements_not_run_bind_handles() {
         source::{RawAppState, RawElement},
     };
     let planes = bound_run().await;
-    let sessions = planes.management.app_state_sessions();
+    let sessions = planes.management.apps.app_state_sessions();
     let grant = cerebellum_computer::platform::ProcessGrant {
         bundle_identity: "com.example.Test".into(),
         pid: 42,

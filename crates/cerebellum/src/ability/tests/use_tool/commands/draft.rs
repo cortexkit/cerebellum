@@ -238,7 +238,14 @@ async fn compares_all_fields_at_both_read_backs_and_stops_on_a_mismatch() {
 async fn grant_loss_through_final_read_back_prevents_save() {
     for at in ["before_mark", "between_check_and_mark", "after_recheck"] {
         let mut f = rig();
-        let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
+        let store = Arc::clone(
+            f.planes
+                .management
+                .abilities
+                .ability_grants
+                .as_ref()
+                .unwrap(),
+        );
         let revoke = Arc::new(move || {
             store.revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
         });

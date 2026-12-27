@@ -61,15 +61,19 @@ impl Fixture {
         ));
 
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.abilities = AbilityPlane::for_mail_privacy_test();
+        management.abilities.abilities = AbilityPlane::for_mail_privacy_test();
         let grants = Arc::new(AbilityGrants::in_memory());
         seed(&grants);
-        management.ability_grants = Some(grants);
-        management.ability_access_fixture.invoke_app_command = Some(fake.driver());
-        let computer = ComputerId::from_connected_devices_self(MACHINE.into()).unwrap();
-        management.email_fixture.self_id = Some(computer.clone());
-        management.email_rules = email_rules::Store::isolated_disk(rules_file);
+        management.abilities.ability_grants = Some(grants);
         management
+            .abilities
+            .ability_access_fixture
+            .invoke_app_command = Some(fake.driver());
+        let computer = ComputerId::from_connected_devices_self(MACHINE.into()).unwrap();
+        management.abilities.email_fixture.self_id = Some(computer.clone());
+        management.abilities.email_rules = email_rules::Store::isolated_disk(rules_file);
+        management
+            .abilities
             .email_rules
             .add(
                 Add {

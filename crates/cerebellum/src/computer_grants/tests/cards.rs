@@ -20,7 +20,7 @@ pub(crate) struct AppProcessFixture {
     writable: bool,
 }
 
-impl crate::management::TargetResolver for AppProcessFixture {
+impl crate::computer_capability::apps::TargetResolver for AppProcessFixture {
     fn resolve(&self, bundle: &str) -> cerebellum_computer::platform::TargetResolution {
         cerebellum_computer::platform::TargetResolution::Resolved(
             cerebellum_computer::platform::ProcessGrant {
@@ -226,7 +226,7 @@ async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting(
 
     let mut planes = crate::Planes::new(Arc::new(crate::HealthState::default()));
     planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
-        Arc::new(crate::management::PlatformResolver::new()),
+        Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
         grants.clone(),
     ));
     let bus = crate::grant_revokes::tests::offline(&planes);
@@ -301,7 +301,7 @@ async fn whole_computer_takeover_reasks_while_the_revoke_drain_is_pending() {
     .await;
     let mut planes = crate::Planes::new(Arc::new(crate::HealthState::default()));
     planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
-        Arc::new(crate::management::PlatformResolver::new()),
+        Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
         grants.clone(),
     ));
     let reader = crate::grant_revokes::tests::offline(&planes);
@@ -437,7 +437,7 @@ fn fenced_reply_strips_each_grant_detail_without_relying_on_remedy_wording() {
         reply["detail"][field] = value;
 
         assert!(
-            crate::browser::apply_pending_grant_recovery_remedy(&mut reply, &store),
+            crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &store),
             "{field} alone must select the recovery remedy"
         );
         assert_eq!(
@@ -464,9 +464,7 @@ fn fenced_reply_without_grant_markers_keeps_its_original_bytes() {
     });
     let before = serde_json::to_vec(&reply).unwrap();
 
-    assert!(!crate::browser::apply_pending_grant_recovery_remedy(
-        &mut reply, &store
-    ));
+    assert!(!crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &store));
     assert_eq!(serde_json::to_vec(&reply).unwrap(), before);
 }
 
@@ -529,7 +527,7 @@ async fn fenced_app_card_decline_uses_recovery_and_unfenced_reply_is_unchanged()
         };
         let cancel = CancelHandle::pending();
         let (mut reply, ()) = tokio::join!(
-            plane.open_target("fixture.signed", &consent, &cancel),
+            plane.apps.open_target("fixture.signed", &consent, &cancel),
             answer,
         );
         clear_grant_write_faults();
@@ -540,9 +538,9 @@ async fn fenced_app_card_decline_uses_recovery_and_unfenced_reply_is_unchanged()
         } else {
             assert_eq!(reply["remedy"], DECLINED, "{reply}");
             let before = serde_json::to_vec(&reply).unwrap();
-            assert!(!crate::browser::apply_pending_grant_recovery_remedy(
-                &mut reply, &store
-            ));
+            assert!(
+                !crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &store)
+            );
             assert_eq!(serde_json::to_vec(&reply).unwrap(), before);
         }
     }
@@ -1010,7 +1008,8 @@ impl AppCode for AppProcessFixture {
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_exact_process_admission_does_not_depend_on_principal_inventory() {
-    use crate::management::{ManagementPlane, TargetResolver};
+    use crate::computer_capability::apps::TargetResolver;
+    use crate::management::ManagementPlane;
     use cerebellum_computer::platform::{ProcessGrant, TargetResolution, UnreadableReason};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -1065,6 +1064,7 @@ async fn windows_exact_process_admission_does_not_depend_on_principal_inventory(
         let (management, consent) = (management.clone(), consent.clone());
         async move {
             management
+                .apps
                 .admit_app(TARGET, &consent, &CancelHandle::pending())
                 .await
         }
@@ -1079,6 +1079,7 @@ async fn windows_exact_process_admission_does_not_depend_on_principal_inventory(
     assert!(admission.is_process_bound());
     assert!(admission.commit());
     let (again, admission) = management
+        .apps
         .admit_app(TARGET, &consent, &CancelHandle::pending())
         .await
         .expect("existing exact process approval");
@@ -1086,7 +1087,7 @@ async fn windows_exact_process_admission_does_not_depend_on_principal_inventory(
     assert!(admission.is_process_bound());
     assert_eq!(resolver.exact_reads.load(Relaxed), 2);
     assert_eq!(
-        management.resolve_process(TARGET).unwrap_err()["outcome"],
+        management.apps.resolve_process(TARGET).unwrap_err()["outcome"],
         "targets_unreadable"
     );
 }
@@ -1278,6 +1279,7 @@ async fn process_approval_does_not_cross_scope_ref_or_epoch() {
         let consent = crate::consent_context(&planes, facts, &tx, 1, 1);
         planes
             .management
+            .apps
             .computer_grants()
             .holds(&consent.caller, &need)
     };
@@ -1315,7 +1317,7 @@ async fn process_approval_keeps_watching_after_the_last_route_closes() {
         display_name: "Editor".into(),
         code,
     };
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     let terminal = Arc::new(crate::TerminalArbiter::new(app_request(99)));
     let cancel = CancelHandle::pending();
     crate::CALL_TERMINAL.scope(terminal.clone(), crate::grant_enforcement::scope(cancel.clone(), async {

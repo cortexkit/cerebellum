@@ -26,6 +26,7 @@ fn rig() -> Fixture {
 fn with_adapter(f: &mut Fixture, adapter: TestAdapter) {
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_access_fixture
         .invoke_app_command = Some(adapter);
 }
@@ -349,6 +350,7 @@ async fn key_requirement_precedes_nested_checks_and_turn_on_but_not_store_usabil
     .unwrap();
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = Some(Arc::new(AbilityGrants::at_data_home(
         scratch.path(),
         Some("machine".into()),
@@ -498,6 +500,7 @@ async fn denied_turn_on_and_failed_spawn_are_audited_once_by_the_handler() {
     seed(&f);
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_access_fixture
         .fail_app_command_spawn = true;
     let (_, reply) = wire_call(&f, command("send", INPUT, "", Some("spawn-failure"))).await;

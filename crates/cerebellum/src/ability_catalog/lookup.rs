@@ -131,7 +131,7 @@ pub(crate) fn find(planes: &Planes, name: &str) -> Lookup<ResolvedPackage, Resol
     if builtin(name) {
         // The build reserves the names of all its built-in abilities, so one
         // that it doesn't offer is never an uninstalled package.
-        return builtins(&planes.management.abilities)
+        return builtins(&planes.management.abilities.abilities)
             .find(|package| package.manifest()["name"] == name)
             .map_or(Lookup::NotOffered, |package| {
                 Lookup::Available(ResolvedPackage::Local(package))
@@ -166,15 +166,15 @@ pub(crate) fn find(planes: &Planes, name: &str) -> Lookup<ResolvedPackage, Resol
 fn stand_in(planes: &Planes, name: &str) -> Option<Lookup<Package, ResolutionError>> {
     let (_scope, _package) = ability_name_parts(name)?;
     #[cfg(test)]
-    if let Some(resolve) = &planes.management.ability_access_fixture.resolve {
+    if let Some(resolve) = &planes.management.abilities.ability_access_fixture.resolve {
         return Some(match resolve(name) {
             Some(package) => Lookup::Available(package),
             None => Lookup::Absent(Absent::new(name)),
         });
     }
     #[cfg(feature = "test-support")]
-    if let Some(folder) = &planes.management.ability_package_folder {
-        let platform = planes.management.abilities.platform;
+    if let Some(folder) = &planes.management.abilities.ability_package_folder {
+        let platform = planes.management.abilities.abilities.platform;
         return Some(
             packaged::resolve(folder, name, (_scope, _package), platform)
                 .map_err(ResolutionError::Local),

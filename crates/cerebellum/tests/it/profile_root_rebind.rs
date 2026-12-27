@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::support::HANG_GUARD;
 use cerebellum::browser_launch::map_profile_outcome;
-use cerebellum::management::{ManagementPlane, TargetResolver, REBIND_PROFILE_ROOT};
+use cerebellum::computer_capability::apps::TargetResolver;
+use cerebellum::management::{ManagementPlane, REBIND_PROFILE_ROOT};
 use cerebellum::profile::{
     read_root_metadata_facts, stamped_bind_context, BindFacts, DurableResolution, InvocationToken,
     JournalReservationHandle, ManagedRootIdentity, PrepareResult, ProfileLifecycle, ProfileOutcome,
@@ -856,7 +857,11 @@ async fn answer_rebind(
         .service
         .answer_id(body["id"].as_str().unwrap(), outcome));
     assert_eq!(
-        planes.management.profile_root_rebind_pending_count().await,
+        planes
+            .management
+            .profiles
+            .profile_root_rebind_pending_count()
+            .await,
         1
     );
     let (tx, mut rx) = mpsc::channel(4);
@@ -878,7 +883,11 @@ async fn answer_rebind(
         .unwrap()
         .unwrap();
     assert_eq!(
-        planes.management.profile_root_rebind_pending_count().await,
+        planes
+            .management
+            .profiles
+            .profile_root_rebind_pending_count()
+            .await,
         0
     );
     let _ = writer;
@@ -1047,7 +1056,11 @@ async fn management_wire_rebind_params_are_closed() {
     assert_eq!(body["detail"]["field"], "unexpected");
     assert_eq!(body["detail"]["reason_code"], "unknown_field");
     assert_eq!(
-        planes.management.profile_root_rebind_pending_count().await,
+        planes
+            .management
+            .profiles
+            .profile_root_rebind_pending_count()
+            .await,
         0
     );
     assert!(!root.path().join(PROFILE_ROOT_REBINDS_FILE).exists());

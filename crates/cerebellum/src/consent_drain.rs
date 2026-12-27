@@ -465,6 +465,7 @@ pub(crate) fn forget_session(planes: &Planes, session: &SessionKey) {
     #[cfg(windows)]
     planes
         .management
+        .profiles
         .end_windows_rebind_sessions(|owner| owner == session);
 }
 
@@ -475,9 +476,12 @@ pub(crate) fn forget_sessions_before(planes: &Planes, stamp: &subc_protocol::sco
         .forget_sessions_before(&owner, &stamp.scope_ref, stamp.scope_epoch);
     planes.consent_drain.look();
     #[cfg(windows)]
-    planes.management.end_windows_rebind_sessions(|session| {
-        session.precedes(&owner, &stamp.scope_ref, stamp.scope_epoch)
-    });
+    planes
+        .management
+        .profiles
+        .end_windows_rebind_sessions(|session| {
+            session.precedes(&owner, &stamp.scope_ref, stamp.scope_epoch)
+        });
 }
 
 /// Require the same admitted head or worker session as consent-raising calls.
@@ -545,7 +549,7 @@ pub(crate) fn production_registry(real_module: bool) -> Arc<dyn RegistryStore> {
             #[cfg(windows)]
             if real_module {
                 let cards = store.load().ok();
-                crate::management::windows_rebind_pending::sweep_at_startup(cards.as_deref());
+                crate::profile::managed::windows_rebind_pending::sweep_at_startup(cards.as_deref());
             }
             Arc::new(store)
         }

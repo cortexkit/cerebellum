@@ -1,8 +1,211 @@
+//! The long-lived module planes and how their shared state is assembled.
+
 use super::*;
 use crate::browser_choice::{
     BrowserChoice, BrowserSettings, BrowserTiming, PlaneInputs, SessionInputs,
 };
 use cerebellum_core::activity::ActivityLog;
+
+#[cfg(test)]
+pub(super) type RouteTestHandler =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+/// The long-lived state a running module serves requests from.
+///
+/// Bundled rather than passed separately because these travel together
+/// everywhere: the loop, the frame dispatcher, and each surface's handler all
+/// need the same set, and threading them one by one meant every new one touched
+/// every signature in the chain.
+pub struct Planes {
+    pub(super) agent_data: Arc<agent_data::Participant>,
+    pub(super) catalog: Option<Arc<ability_catalog::Consumer>>,
+    pub(super) deleted_fonsos: Arc<deleted_fonso::Ended>,
+    pub(super) permission_setup: Arc<permission_setup::Signals>,
+    pub(super) mail_address: Option<Arc<mail_address::MailWorker>>,
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    pub(super) permission_notices: Arc<permission_notice::PermissionNotices>,
+    #[cfg(test)]
+    pub(super) route_test_handler: Option<RouteTestHandler>,
+    /// A cursor coordinator for the frame loop's end signals, on every
+    /// platform, without building a computer plane.
+    #[cfg(test)]
+    pub(super) cursor_for_test: Option<computer_capability::cursor::Coordinator>,
+    /// Explicit frame-loop fixture injection. Ordinary tests retain the native
+    /// plane and driver, rather than changing the platform for the whole suite.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) computer_for_test: Option<Arc<computer_capability::ScriptedComputerPlane>>,
+    pub health: Arc<HealthState>,
+    /// What the Fonsos did, to find faults. No action waits for it or is refused
+    /// because of it.
+    pub(crate) activity: cerebellum_core::activity::ActivityLog,
+    pub(super) private_content: Arc<private_content::PrivateContent>,
+    /// Screenshot bytes a codemode program may hand to the model-call broker by handle.
+    pub(super) image_handles: Arc<image_handles::ImageHandles>,
+    pub(super) signed_in: Arc<browser_signed_in::SignedInDomains>,
+    pub(super) cancellations: RequestCancellations,
+    pub(super) operator_confirm: Arc<computer_capability::operator_confirm::Wire>,
+    pub(super) run_calls: codemode::RunCalls,
+    pub(super) browser_resumes: Arc<browser_held::Tasks>,
+    pub(super) browser_queue: Arc<call_queue::ConversationQueue>,
+    pub(super) draining: Arc<std::sync::atomic::AtomicBool>,
+    /// The same drain, as a signal a waiting task can await: a call parked on
+    /// a person's answer must stop at once when the module drains, not at the
+    /// end of its wait.
+    pub(super) drain_signal: Arc<tokio::sync::watch::Sender<bool>>,
+    pub(super) drain_notice: Arc<std::sync::OnceLock<(subc_protocol::RouteCloseReason, u64)>>,
+    pub routes: Arc<RouteBindings>,
+    pub browser: Arc<BrowserPlane>,
+    pub(crate) browser_choice: browser_choice::BrowserChoice,
+    pub(super) browser_timing: browser_choice::BrowserTiming,
+    #[cfg(test)]
+    pub(super) browser_detection_for_test:
+        Option<management_dispatch::browser_detect::TestDetector>,
+    pub browser_config: Option<BrowserConfig>,
+    #[cfg(test)]
+    pub(super) synthetic_browser_dispatch: bool,
+    pub(super) runtime_browser: Option<BrowserSurface>,
+    pub sessions: browser_session::BrowserSessions,
+    pub user_browser: user_browser_bridge::UserBrowserBridge,
+    pub(super) lease_clock: Arc<cerebellum_core::clock::SystemClock>,
+    pub launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>>,
+    pub management: Arc<ManagementPlane>,
+    /// Cards cerebellum raised and whether their answers have been acted on;
+    /// the registry is shared by routes and persisted by the configured store.
+    pub consent: Arc<cingulate_client::desk::ConsentDesk>,
+    /// Serializes answer-feed reads per session and calls each flow's adapter
+    /// to elect one caller to store the answer's permission or approval.
+    pub consent_drain: Arc<consent_drain::ConsentDrain>,
+    /// The user-browser site cards that calls in this process are raising or
+    /// waiting on. Only the waiting call acts on such a card's answer, so the
+    /// session drain must not withdraw these cards as abandoned.
+    pub(crate) user_browser_cards: Arc<user_browser::SiteCardHolders>,
+    pub(super) approvals: Arc<std::sync::RwLock<settings::ApprovalSettings>>,
+    #[cfg(test)]
+    pub(crate) consent_test: Option<Arc<computer_grants::tests::CardService>>,
+    /// The computer plane or the single typed reason it was withheld.
+    ///
+    /// Keeping the outcome in one field prevents availability and its diagnostic
+    /// from drifting into contradictory states.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub computer: Result<
+        Arc<computer_capability::RunningComputerPlane>,
+        computer_capability::ComputerPlaneUnavailable,
+    >,
+    /// The computer capabilities this build's release gates admit.
+    ///
+    /// Held so that DISPATCH can consult the same admission the manifest is
+    /// built from. Advertisement already derives from dispatchability; without
+    /// this the derivation runs one way only, and a build whose release
+    /// identifiers are unbound advertises nothing while still serving a
+    /// capability a caller names directly.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub computer_admitted: Arc<std::collections::BTreeSet<String>>,
+    /// `browser.capture_login`: one capture at a time, and its residue.
+    pub capture: Arc<login_capture::CaptureModule>,
+    /// One record per call that arrived with a `call_key`, so a resend is
+    /// answered from it instead of running again.
+    pub calls: Arc<journal::call_records::CallRecords>,
+    /// Shared by keyed admissions and settlements on both tool planes. A timed
+    /// out blocking write keeps its permit until the write actually ends.
+    pub(super) call_record_workers: Arc<CallRecordWorkers>,
+    pub(super) egress_deadlines: Arc<ConnectionDeadlines>,
+    /// Session scopes whose routes closed and whose end is not yet settled,
+    /// and this module's channel-0 questions to the daemon about them.
+    pub scopes: Arc<scope_watch::ScopeRevocation>,
+}
+
+/// Where a plane's audit journal is written.
+///
+/// Stated at every construction site rather than defaulted. Wiring the journal
+/// with a durable default silently pointed the wire tests at the OPERATOR'S
+/// audit data -- a gate run left three real records in a directory enrolled for
+/// fleet backup, and every test passed. A default that is right for production
+/// and wrong for tests fails in the direction nobody inspects.
+///
+/// Live probes use `Isolated` too, unless they first require a scratch data
+/// home so a durability probe cannot mix its records with the operator's data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalPersistence {
+    /// The operator's journal under the data home.
+    Durable,
+    /// Held in memory and discarded with the plane. For tests.
+    Isolated,
+}
+
+impl JournalPersistence {
+    pub(super) fn for_module(real_module: bool) -> Self {
+        if real_module {
+            Self::Durable
+        } else {
+            Self::Isolated
+        }
+    }
+
+    pub(super) fn is_durable(&self) -> bool {
+        *self == Self::Durable
+    }
+}
+
+/// Where a journal that honours [`JournalPersistence`] keeps its state.
+///
+/// One storage type for both choices, so a plane's journal has the same type
+/// whichever the caller picked. The alternative, a type per choice, would have
+/// to be threaded through every plane that holds a journal, and a plane whose
+/// type only admits the filesystem is how an isolated plane kept writing to the
+/// operator's data home.
+#[derive(Clone, Debug)]
+pub enum PlaneJournalStorage {
+    /// The operator's journal file under the data home.
+    Filesystem(cerebellum_core::journal::FilesystemJournalStorage),
+    /// A journal that starts empty and is discarded with the plane.
+    InMemory(cerebellum_core::journal::InMemoryJournalStorage),
+}
+
+impl cerebellum_core::journal::JournalStorage for PlaneJournalStorage {
+    fn load(
+        &self,
+    ) -> Result<cerebellum_core::journal::DurableState, cerebellum_core::journal::StorageError>
+    {
+        match self {
+            Self::Filesystem(storage) => storage.load(),
+            Self::InMemory(storage) => storage.load(),
+        }
+    }
+
+    fn save(
+        &self,
+        state: &cerebellum_core::journal::DurableState,
+    ) -> Result<(), cerebellum_core::journal::StorageError> {
+        match self {
+            Self::Filesystem(storage) => storage.save(state),
+            Self::InMemory(storage) => storage.save(state),
+        }
+    }
+
+    fn raise_format(
+        &self,
+        format: cerebellum_core::format_floor::DurableFormat,
+    ) -> Result<(), cerebellum_core::journal::StorageError> {
+        match self {
+            Self::Filesystem(storage) => storage.raise_format(format),
+            Self::InMemory(storage) => storage.raise_format(format),
+        }
+    }
+}
+
+/// The planes the tool-request test helpers drive: `Planes::new`'s short test
+/// browser config, with in-memory stores. A durable plane would write the
+/// launch journal into the operator's data home, where real browser profiles live.
+pub(super) fn isolated_test_planes(health_state: &Arc<HealthState>) -> Planes {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::clone(health_state),
+        Some(Planes::short_test_browser_config()),
+        JournalPersistence::Isolated,
+    );
+    #[cfg(test)]
+    let planes = planes.with_synthetic_browser_dispatch();
+    planes
+}
 
 impl Planes {
     #[doc(hidden)]
@@ -81,6 +284,7 @@ impl Planes {
                 .with_receipt_clock(receipt_clock),
         );
         self.management
+            .apps
             .computer_grants()
             .register_drain(&self.consent_drain);
         browser_consent::register(&self);
@@ -123,6 +327,7 @@ impl Planes {
         let mut planes = Self::new(health);
         Arc::get_mut(&mut planes.management)
             .expect("new planes own their management plane")
+            .abilities
             .ability_package_folder = Some(folder);
         planes
     }
@@ -269,24 +474,29 @@ impl Planes {
             Arc::new(signed_in.with_ended_agents(deleted_fonsos.agents()))
         });
         let mut management = ManagementPlane::with_computer_grants(
-            Arc::new(management::PlatformResolver::new()),
+            Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
             Arc::new(computer_grants::ComputerGrants::in_memory()),
-        )
-        .with_isolated_storage(journal == JournalPersistence::Isolated)
-        .with_standing_browser_grants(standing)
-        .with_signed_in_domains(Arc::clone(&signed_in));
+        );
+        management.profiles = management
+            .profiles
+            .with_isolated_storage(journal == JournalPersistence::Isolated);
+        management.websites = management
+            .websites
+            .with_standing_browser_grants(standing)
+            .with_signed_in_domains(Arc::clone(&signed_in));
         if let Some(rules) = email_rules {
-            management.email_rules = rules;
-            management.ability_grants = crate::ability_grants::AbilityGrants::production()
-                .ok()
-                .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
+            management.abilities.email_rules = rules;
+            management.abilities.ability_grants =
+                crate::ability_grants::AbilityGrants::production()
+                    .ok()
+                    .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
         }
         let management = Arc::new(management.with_agent_grants(agent_grants));
         let browser_timing = browser.timing;
         let construction = browser.build(SessionInputs {
             journal,
             signed_in: Some(&signed_in),
-            recovery: &management.launch_recovery_registry(),
+            recovery: &management.profiles.launch_recovery_registry(),
         });
         let capture = construction.capture();
         let launch_service = construction.attach_launcher(&capture);
@@ -294,7 +504,7 @@ impl Planes {
         let sessions = browser_session::BrowserSessions::default()
             .with_signed_in_domains(Arc::clone(&signed_in))
             .with_health(Arc::clone(&health));
-        let browser_grants = management.browser_grants();
+        let browser_grants = management.websites.browser_grants();
         let activity = match journal {
             JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
                 .map_or_else(ActivityLog::off, |home| {

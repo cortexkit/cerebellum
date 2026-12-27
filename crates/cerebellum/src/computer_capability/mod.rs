@@ -8,6 +8,8 @@
 //! and marks the call as dispatched so it cannot be run again. The activity
 //! log does not hold up the call.
 
+pub(crate) mod budgets;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -84,6 +86,9 @@ use serde_json::{json, Value};
 
 mod action_effects;
 mod activity;
+#[cfg(any(windows, test))]
+pub(crate) mod app_launch;
+pub mod restore;
 mod wait;
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod wait_lock_tests;
@@ -97,6 +102,7 @@ use wait_reply::*;
 pub(crate) mod ability_reach;
 mod app_use;
 pub(crate) mod app_use_approval;
+pub mod apps;
 pub mod cursor;
 mod element_actions;
 pub(crate) mod fronting;
@@ -183,7 +189,9 @@ pub(crate) fn preview_diagnostics() -> serde_json::Value {
 mod preview_wire_tests;
 mod quarantine;
 mod screen_lock;
-pub(crate) use quarantine::park_clock;
+pub use crate::runtime::result_schema::{ResultSchemaEnforcement, ResultSchemaFinding};
+use crate::runtime::servable::Served;
+pub use crate::runtime::servable::{servable, Servable};
 #[cfg(test)]
 mod booked_keys_tests;
 #[cfg(test)]
@@ -200,8 +208,9 @@ pub(crate) use target_resolution::INCOMPLETE_APP_LIST_REMEDY;
 mod typed_focus;
 use target_resolution::{match_target_name, TargetSyntax, MATCHED_APP};
 
+use crate::computer_capability::apps::AppRefusal;
 use crate::computer_grants::{ConsentContext, ConsentRefusal};
-use crate::management::{AppRefusal, ManagementPlane};
+use crate::management::ManagementPlane;
 
 /// The computer plane as a running module holds it.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -220,36 +229,6 @@ impl std::fmt::Display for ComputerPlaneUnavailable {
             Self::NoLinuxReviews => formatter.write_str("no Linux desktop review is bound"),
         }
     }
-}
-
-/// A capability this module can serve, which cannot be constructed any other way.
-///
-/// A newtype rather than a plain capability because the alternative is a comment
-/// claiming that only servable capabilities reach the handler, which nothing
-/// enforces: `serve` is public, and a caller holding any capability could pass
-/// one that has no implementation. Making the value unconstructible except
-/// through the check means the handler's exhaustive match has no arm that exists
-/// only to answer a case the type already excludes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Servable(Served);
-
-/// The capabilities with a wire handler. Kept apart from
-/// [`ComputerCapability`], so the handler's match covers exactly what it serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Served {
-    ReadState,
-    PressElement,
-    PressPoint,
-    WriteText,
-    Type,
-    Keys,
-    TakeoverMove,
-    TakeoverClick,
-    TakeoverDrag,
-    TakeoverScroll,
-    Wait,
-    ListApps,
-    OpenApp,
 }
 
 /// Whether an action can bring its application to the front, so its replies
@@ -273,62 +252,12 @@ fn can_front(served: Served) -> bool {
     }
 }
 
-impl Servable {
-    pub fn capability(self) -> ComputerCapability {
-        match self.0 {
-            Served::ReadState => ComputerCapability::ReadState,
-            Served::PressElement => ComputerCapability::PressElement,
-            Served::PressPoint => ComputerCapability::PressPoint,
-            Served::WriteText => ComputerCapability::WriteText,
-            Served::Type => ComputerCapability::Type,
-            Served::Keys => ComputerCapability::Keys,
-            Served::TakeoverMove => ComputerCapability::TakeoverMove,
-            Served::TakeoverClick => ComputerCapability::TakeoverClick,
-            Served::TakeoverDrag => ComputerCapability::TakeoverDrag,
-            Served::TakeoverScroll => ComputerCapability::TakeoverScroll,
-            Served::Wait => ComputerCapability::Wait,
-            Served::OpenApp => ComputerCapability::OpenApp,
-            Served::ListApps => ComputerCapability::ListApps,
-        }
-    }
-}
-
 pub(crate) fn stop_before_dispatch(capability: Servable, outcome: &str) -> Value {
     let mut reply = json!({"outcome": outcome});
-    if matches!(capability.0, Served::Wait) {
+    if matches!(capability.served(), Served::Wait) {
         reply["attempts"] = json!(0);
     }
     serialize::refused_in_queue(capability, reply)
-}
-
-/// The computer-plane capabilities this module can actually serve.
-///
-/// Returns the capability rather than a boolean so a caller cannot ask about one
-/// name and act on another. A capability absent here is one the manifest must
-/// not advertise: advertising what cannot be served tells a caller it has a
-/// facility that does not exist, and it discovers otherwise only by using it.
-///
-/// Every capability is listed by name rather than covered by a wildcard, so
-/// adding one does not silently make it servable here: the match stops
-/// compiling until the new capability is admitted or refused by name. A
-/// name outside the current vocabulary never reaches this match.
-pub fn servable(name: &str) -> Option<Servable> {
-    let served = match ComputerCapability::parse(name)? {
-        ComputerCapability::Type => Served::Type,
-        ComputerCapability::Keys => Served::Keys,
-        ComputerCapability::Wait => Served::Wait,
-        ComputerCapability::ReadState => Served::ReadState,
-        ComputerCapability::PressElement => Served::PressElement,
-        ComputerCapability::PressPoint => Served::PressPoint,
-        ComputerCapability::WriteText => Served::WriteText,
-        ComputerCapability::TakeoverMove => Served::TakeoverMove,
-        ComputerCapability::TakeoverClick => Served::TakeoverClick,
-        ComputerCapability::TakeoverDrag => Served::TakeoverDrag,
-        ComputerCapability::TakeoverScroll => Served::TakeoverScroll,
-        ComputerCapability::OpenApp => Served::OpenApp,
-        ComputerCapability::ListApps => Served::ListApps,
-    };
-    Some(Servable(served))
 }
 
 /// Who is asking, and what this module needs to answer them.
@@ -367,27 +296,6 @@ impl<C: MonotonicClock> Clone for ServeContext<'_, C> {
             now_ms: self.now_ms,
         }
     }
-}
-
-/// What the serving boundary does after detecting a result-schema violation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ResultSchemaEnforcement {
-    /// Record the violation and preserve the reply while differences between
-    /// the frozen result schemas and current serving behavior are identified and
-    /// resolved.
-    #[default]
-    DetectOnly,
-    /// Record the violation and withhold the reply. Enable this fail-closed mode
-    /// only after all differences between the frozen result schemas and current
-    /// serving behavior have been identified and resolved.
-    Withhold,
-}
-
-/// One distinct result-schema violation observed at the serving boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResultSchemaFinding {
-    pub error: CapabilityResultValidationError,
-    pub occurrences: u64,
 }
 
 /// What a served capability needs beyond the request itself.
@@ -861,7 +769,7 @@ where
         let witness = context.identity.witness.clone();
         let finish = |capability: ComputerCapability, reply: Value| {
             let mut reply = reply;
-            crate::browser::apply_pending_grant_recovery_remedy(&mut reply, &grant_store);
+            crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &grant_store);
             if let Some(apps) = reply["apps"].as_array() {
                 activity.items_read(apps.len());
                 activity::observation_seen(&witness);
@@ -906,7 +814,7 @@ where
             .await
         };
         if let Some(reply) = permission_refusal {
-            let reply = match capability.0 {
+            let reply = match capability.served() {
                 Served::Type | Served::Keys => {
                     synthetic_wire_envelope(keystrokes::refused_before_posting(reply))
                 }
@@ -966,7 +874,7 @@ where
                 .enter(admitted.app.clone(), capability_id, terminal.clone());
         let budget = capability_id
             .strip_prefix("computer.")
-            .and_then(crate::budgets::computer)
+            .and_then(crate::computer_capability::budgets::computer)
             .map_or(crate::budgets::MAX_ACTION_WORK_MS, |budget| budget.work_ms);
         let screen = screen_lock::ScreenWatch::new(self.session_lock_reader());
         let work = quarantine::CallWork::new(
@@ -988,7 +896,7 @@ where
         // dispatch must see that current reading.
         let lock_state = self.session_locked();
         if lock_state == Some(true) {
-            let reply = match capability.0 {
+            let reply = match capability.served() {
                 Served::Type | Served::Keys => synthetic_wire_envelope(
                     keystrokes::refused_before_posting(screen_locked_reply()),
                 ),
@@ -1022,7 +930,7 @@ where
                             Box::pin(self.operator_app_refusal(capability, arguments, &context))
                                 .await
                         {
-                            return match capability.0 {
+                            return match capability.served() {
                                 Served::Type | Served::Keys => synthetic_wire_envelope(
                                     keystrokes::refused_before_posting(refused),
                                 ),
@@ -1038,7 +946,7 @@ where
                         let (mut reply, call_front) = preview_call::scope(
                             preview_call.clone(),
                             fronting::tracking_call_front(Box::pin(async {
-                                match capability.0 {
+                                match capability.served() {
                                     Served::ReadState => {
                                         self.serve_read_state(arguments, context, make_backend)
                                             .await
@@ -1147,7 +1055,7 @@ where
         // agents' previews were showing, or the action went ahead of its
         // badge at the cap. Only the actions that show a preview say so.
         if let (Some(value), Some(object)) = (
-            can_front(capability.0)
+            can_front(capability.served())
                 .then(|| preview_call.reply_value())
                 .flatten(),
             reply.as_object_mut(),
@@ -1171,7 +1079,8 @@ where
         // only when a front was made, attempted or refused, so the replies
         // of background calls that had no reason to front keep their bytes.
         // Replies returned above, before the action ran, carry none.
-        if app_use == cerebellum_core::config::AppUse::Foreground && can_front(capability.0) {
+        if app_use == cerebellum_core::config::AppUse::Foreground && can_front(capability.served())
+        {
             if let Some(object) = reply.as_object_mut() {
                 object
                     .entry("fronting")
@@ -1389,7 +1298,7 @@ where
             _ => false,
         };
         if system_wide {
-            let takeover_held = management.computer_grants().holds(
+            let takeover_held = management.apps.computer_grants().holds(
                 &consent.caller,
                 &crate::computer_grants::GrantNeed::Takeover,
             );
@@ -1420,7 +1329,7 @@ where
             )
             .await;
         if let Some(mut refusal) =
-            foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
+            foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
         {
             admission.decorate(&mut refusal);
             return unposted(refusal);
@@ -1471,25 +1380,27 @@ where
         };
         // The preview shows the focused element's window, or with none the
         // application's focused window.
-        let arrival = self.badges(management.application_name(&grant)).schedule(
-            cursor::Identity::current(identity.agent_project_id.clone()),
-            if capability == ComputerCapability::Type {
-                cerebellum_computer::cursor::CursorKind::Type
-            } else {
-                cerebellum_computer::cursor::CursorKind::Keys
-            },
-            grant.clone(),
-            cursor::ReadAim {
-                preferred: focus.as_ref().map(|focus| focus.handle.clone()),
-                focused: None,
-            },
-            None,
-            cursor::WindowChoice::Element,
-        );
+        let arrival = self
+            .badges(management.apps.application_name(&grant))
+            .schedule(
+                cursor::Identity::current(identity.agent_project_id.clone()),
+                if capability == ComputerCapability::Type {
+                    cerebellum_computer::cursor::CursorKind::Type
+                } else {
+                    cerebellum_computer::cursor::CursorKind::Keys
+                },
+                grant.clone(),
+                cursor::ReadAim {
+                    preferred: focus.as_ref().map(|focus| focus.handle.clone()),
+                    focused: None,
+                },
+                None,
+                cursor::WindowChoice::Element,
+            );
 
         let capability_id = capability.capability_id();
         let mut bracket_bound = None;
-        let takeover_held = management.computer_grants().holds(
+        let takeover_held = management.apps.computer_grants().holds(
             &consent.caller,
             &crate::computer_grants::GrantNeed::Takeover,
         );
@@ -1519,6 +1430,7 @@ where
         }
         if route == fronting::ChordRoute::TakeoverBracket {
             match management
+                .apps
                 .computer_grants()
                 .require(
                     &crate::computer_grants::GrantNeed::Takeover,
@@ -1532,7 +1444,7 @@ where
                         // The person may have taken a while; act only on the
                         // process that answers to the name now, and only if
                         // it is still the one the app grant was checked for.
-                        match management.resolve_process(&parsed.target) {
+                        match management.apps.resolve_process(&parsed.target) {
                             Ok(current)
                                 if current.pid == grant.pid
                                     && current.process_generation_evidence
@@ -1543,6 +1455,7 @@ where
                             Ok(_) | Err(_) => {
                                 return unposted(
                                     management
+                                        .apps
                                         .resolve_process(&parsed.target)
                                         .err()
                                         .unwrap_or_else(|| {
@@ -1652,7 +1565,7 @@ where
                 conversation_key: &identity.conversation_key,
                 input_follows: true,
             };
-            let purpose = crate::terminal_arbiter::FrontingPurpose::NeedsFront;
+            let purpose = crate::computer_capability::restore::FrontingPurpose::NeedsFront;
             let prepared = if front_with_app_grant {
                 #[cfg(windows)]
                 let prepared = if D::uses_windows_input_bracket() {
@@ -1675,7 +1588,7 @@ where
                             self.fronting_lock.clone(),
                             check_focus.then(|| {
                                 self.named_fields.known(
-                                    management.app_state_sessions(),
+                                    management.apps.app_state_sessions(),
                                     &identity.conversation_key,
                                     &grant,
                                 )
@@ -1692,7 +1605,7 @@ where
                 Err(prepared) => {
                     let mut reply = match (prepared.change, prepared.stop) {
                         (Some(change), _) => element_actions::state_changed_by_person_reply(
-                            &management.application_name(&grant),
+                            &management.apps.application_name(&grant),
                             change,
                         ),
                         // Served without a call arbiter, nothing can own the
@@ -1928,7 +1841,9 @@ where
                 driver.accept_typed_text_guard(Box::new(guard));
             }
             let mut dispatcher = Dispatcher::new(driver, &cancelled).with_typing_interval(
-                std::time::Duration::from_millis(crate::budgets::TYPE_CHARACTER_INTERVAL_MS),
+                std::time::Duration::from_millis(
+                    crate::computer_capability::budgets::TYPE_CHARACTER_INTERVAL_MS,
+                ),
             );
             let posting =
                 own_input.begin_posting(person::last_input_instant(input_source.as_ref()));
@@ -2130,7 +2045,7 @@ where
             self.named_fields
                 .remember(&conversation_key, &grant, field.clone());
             let source = self.app_state_source.clone();
-            let sessions = management.app_state_sessions().clone();
+            let sessions = management.apps.app_state_sessions().clone();
             let conversation = conversation_key.clone();
             let target = grant.clone();
             let name = tokio::task::spawn_blocking(move || {
@@ -2167,7 +2082,7 @@ where
         );
         if posted {
             let source = self.app_state_source.clone();
-            let sessions = management.app_state_sessions().clone();
+            let sessions = management.apps.app_state_sessions().clone();
             let settle = element_actions::settle_bound(capability);
             let effect_deadline = element_actions::effect_deadline(capability);
             let mut finished = reply;
@@ -2267,6 +2182,7 @@ where
     ) -> Result<(), Value> {
         self.held_input.discharge_exited(|pid, generation| {
             management
+                .apps
                 .process_for_pid(pid)
                 .is_some_and(|current| current.process_generation_evidence == generation)
         });

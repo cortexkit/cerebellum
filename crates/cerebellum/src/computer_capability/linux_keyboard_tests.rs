@@ -587,7 +587,9 @@ async fn native_x11_cleanup_never_releases_a_key_it_did_not_post() {
     restore_fixture::at(&seat, Checkpoint::DownAdmitted, move |_| {
         // Pass the held-input deadline after the down was admitted but
         // before it was posted.
-        let reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS);
+        let reserve = Duration::from_millis(
+            crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
+        );
         wait_to(*reserve_start.get().unwrap() + reserve + Duration::from_millis(1));
         stall.store(true, AtomicOrdering::SeqCst);
     });
@@ -623,7 +625,9 @@ async fn native_x11_cleanup_never_releases_a_down_it_never_wrote() {
     cerebellum_linux::x11::fixture::keyboard::before_next_key_write(&seat.connection, move || {
         // Every check passed; pass the write's I/O deadline, the restore
         // request deadline, before the XTEST request is written.
-        let reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS);
+        let reserve = Duration::from_millis(
+            crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
+        );
         wait_to(*reserve_start.get().unwrap() + reserve + Duration::from_millis(1));
         stall.store(true, AtomicOrdering::SeqCst);
     });
@@ -972,7 +976,8 @@ async fn native_x11_restack_rechecks_the_session_before_its_deadline() {
     });
     // The restore request deadline is the restore reserve after the input
     // cutoff that the first key ran under.
-    let reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS);
+    let reserve =
+        Duration::from_millis(crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS);
     let request_end = Arc::new(std::sync::OnceLock::new());
     let (late_start, near) = (reserve_start.clone(), request_end.clone());
     restore_fixture::at(&seat, Checkpoint::RestoreStart, move |_| {
@@ -1520,7 +1525,8 @@ async fn native_x11_binding_during_revalidation_stops_the_return_write() {
 }
 
 fn await_x11_watch_stop(domain: usize, bound: Duration) {
-    let stop = crate::terminal_arbiter::x11_watch_stop_for_test(domain).expect("live X11 watch");
+    let stop = crate::computer_capability::restore::x11_watch_stop_for_test(domain)
+        .expect("live X11 watch");
     let end = Instant::now() + bound;
     while stop.load(AtomicOrdering::Acquire) == 0 {
         assert!(
@@ -1633,7 +1639,7 @@ struct KeyboardRig {
     listener: x11::Connection,
     devices: x11::InputDevices,
     app: Arc<cerebellum_linux::atspi::fixture::TestAtspiApp>,
-    restore_reports: crate::terminal_arbiter::X11WatchObserver,
+    restore_reports: crate::computer_capability::restore::X11WatchObserver,
     bus: TestAtspiBus,
 }
 
@@ -1716,8 +1722,9 @@ impl KeyboardRig {
         );
         let computer = Arc::get_mut(wire.computer.as_mut().unwrap()).unwrap();
         computer.fronting_lock = crate::computer_capability::fronting::FrontingLock::isolated();
-        let restore_reports =
-            crate::terminal_arbiter::X11WatchObserver::new(computer.fronting_lock.domain());
+        let restore_reports = crate::computer_capability::restore::X11WatchObserver::new(
+            computer.fronting_lock.domain(),
+        );
         let rig = Self {
             restore_reports,
             desk,
@@ -3865,7 +3872,9 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
         .unwrap()
         .duration_since(*grabbed.get().unwrap());
     assert!(
-        hold < Duration::from_millis(crate::budgets::X11_TYPING_FRONTING_BRACKET_MS),
+        hold < Duration::from_millis(
+            crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS
+        ),
         "grab held for {hold:?}"
     );
     assert_cutoff_restore(&rig, &stack, &reply, &missed, &seat);
@@ -3948,7 +3957,8 @@ fn wait_to(end: std::time::Instant) {
 /// reserve to release its keys and request the restore.
 fn wait_into_typing_restore_reserve() {
     let request_end = x11::current_deadline().expect("an admitted key has a cleanup deadline");
-    let reserve = Duration::from_millis(crate::budgets::RESTORE_PREPARATION_RESERVE_MS);
+    let reserve =
+        Duration::from_millis(crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS);
     wait_to(request_end - reserve + Duration::from_millis(1));
     RESERVE_STALL_RAN.store(true, AtomicOrdering::SeqCst);
 }

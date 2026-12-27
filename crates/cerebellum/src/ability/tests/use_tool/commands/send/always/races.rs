@@ -9,14 +9,20 @@ async fn withdraw(f: &Fixture, writer: &mpsc::Sender<Frame>, what: &str) {
         "block" => drop(add(f, Effect::Block).await),
         "block and unblock" => {
             let block = add(f, Effect::Block).await;
-            let store = &f.planes.management.email_rules;
+            let store = &f.planes.management.abilities.email_rules;
             assert!(store.revoke(&block).await.unwrap());
         }
         "drain" => f.planes.management.agent_grants().revoke_drain.begin(),
         "cancel" => cancel(f, writer).await,
         "other computer" => {
             let other = ComputerId::from_connected_devices_self("0".repeat(32)).unwrap();
-            *f.planes.management.email_fixture.self_now.lock().unwrap() = Some(Some(other));
+            *f.planes
+                .management
+                .abilities
+                .email_fixture
+                .self_now
+                .lock()
+                .unwrap() = Some(Some(other));
         }
         "the rule" => {
             let saved = rules(f).await.pop().unwrap();
@@ -69,7 +75,15 @@ async fn a_withdrawal_between_the_answer_and_the_save_prevents_both() {
         assert!(row.get("rule_id").is_none(), "{what}");
         assert_eq!(allows(&f).await, 0, "{what}");
         assert_eq!(fake.steps(), [Accounts, ReReadAccounts], "{what}");
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
     }
 }
 
@@ -117,7 +131,15 @@ async fn a_withdrawal_while_the_call_waits_for_its_turn_in_mail_prevents_both() 
         assert_eq!(allows(&f).await, 0, "{what}");
         let made = |step: &Step| !matches!(step, Accounts | ReReadAccounts);
         assert!(!fake.steps().iter().any(made), "{what}: {:?}", fake.steps());
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
     }
 }
 
@@ -170,7 +192,7 @@ async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
         let mut fake = Fake::sole_owner();
         let mut f = rig_with(&fake);
         let management = Arc::clone(&f.planes.management);
-        let grants = Arc::clone(management.ability_grants.as_ref().unwrap());
+        let grants = Arc::clone(management.abilities.ability_grants.as_ref().unwrap());
         let terminal: Arc<std::sync::OnceLock<Arc<TerminalArbiter>>> = Arc::default();
         let stop = Arc::clone(&terminal);
         drop(management);

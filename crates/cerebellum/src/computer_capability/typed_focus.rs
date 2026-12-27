@@ -21,7 +21,7 @@ use cerebellum_computer::platform::{ProcessGrant, TypedTextGuard};
 
 use super::keystrokes::{ordinary_focus, FocusRefusal, TypedPart};
 use super::quarantine::CallWork;
-use crate::terminal_arbiter::fronting_now;
+use crate::computer_capability::restore::fronting_now;
 
 /// How long an application may take to move its focus after a Tab. Measured on
 /// macOS 27: native fields named the new focus after 5 to 19 ms, and Safari in
@@ -176,7 +176,8 @@ impl TypedTextGuard for TypedFocus {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), &'static str> {
         let posting_end = *self.posting_end.get_or_insert_with(|| {
-            let phase = Duration::from_millis(crate::budgets::TYPE_POST_PHASE_MS);
+            let phase =
+                Duration::from_millis(crate::computer_capability::budgets::TYPE_POST_PHASE_MS);
             (fronting_now() + phase).min(self.work.dispatch_deadline())
         });
         let total = self.total;

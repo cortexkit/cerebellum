@@ -158,7 +158,7 @@ impl Replies {
         let replies = Self::new(mail, email_rules::Store::production(), notes)?;
         let management = &replies.planes.management;
         let reader = email_rules::ComputerReader::made_up(computer);
-        let _ = management.email_computer.set(reader);
+        let _ = management.abilities.email_computer.set(reader);
         {
             // As the module does at its start.
             let _entered = replies.runtime.enter();
@@ -186,8 +186,8 @@ impl Replies {
             JournalPersistence::Isolated,
         );
         let management = Arc::get_mut(&mut planes.management).ok_or("the planes are shared")?;
-        management.email_rules = rules;
-        management.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
+        management.abilities.email_rules = rules;
+        management.abilities.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
         let decider = Arc::<Decider>::default();
         let opener = ToDecider(Arc::clone(&decider));
         planes.consent = Arc::new(ConsentDesk::new(Arc::new(opener)));
@@ -212,7 +212,7 @@ impl Replies {
             .ok_or("this build has no such ability")?;
         let package = parse_builtin(builtin.manifest).map_err(|error| format!("{error:?}"))?;
         let version = AbilityVersion::from_package(&package);
-        let grants = self.planes.management.ability_grants.as_ref();
+        let grants = self.planes.management.abilities.ability_grants.as_ref();
         let grants = grants.ok_or("there are no permissions")?;
         let snapshot = || {
             let snapshot = grants.snapshot(AGENT, MAIL_ADDRESS);
@@ -264,7 +264,7 @@ impl Replies {
         let guard = self.guard(deadline)?;
         let request = ReplyRequest {
             worker: Arc::clone(&self.worker),
-            replies: Arc::clone(&self.planes.management.email_rules.replies),
+            replies: Arc::clone(&self.planes.management.abilities.email_rules.replies),
             address: self.address.clone(),
             id: id.to_owned(),
             text: text.to_owned(),
@@ -387,7 +387,7 @@ mod in_mail {
         /// nobody has to have used the computer only for `nobody_there`. The
         /// module's five minutes stay where this isn't called.
         pub fn may_restart_mail(&self, nobody_there: Duration) {
-            let restarts = &self.planes.management.email_rules.restarts;
+            let restarts = &self.planes.management.abilities.email_rules.restarts;
             restarts.shorten_for_attended_check(nobody_there);
             let rows = Arc::clone(&self.restarts);
             let journal = Arc::new(move |row| locked(&rows).push(row));
@@ -397,7 +397,7 @@ mod in_mail {
 
         /// Why Mail wouldn't be restarted at this moment.
         pub fn why_no_restart(&self) -> Option<String> {
-            let restarts = &self.planes.management.email_rules.restarts;
+            let restarts = &self.planes.management.abilities.email_rules.restarts;
             restarts.possible().err().map(|unmet| format!("{unmet:?}"))
         }
 
@@ -409,7 +409,7 @@ mod in_mail {
         /// does it some time after a call, which this process doesn't live to
         /// see.
         pub fn remove_left_signatures(&self) {
-            let leftovers = &self.planes.management.email_rules.leftovers;
+            let leftovers = &self.planes.management.abilities.email_rules.leftovers;
             let _ = removal::remove_leftovers(&mut Native::which_may_ask(true), leftovers, None);
         }
     }

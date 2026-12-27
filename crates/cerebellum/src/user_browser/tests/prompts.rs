@@ -308,7 +308,7 @@ async fn a_presented_page_is_checked_for_a_prompt_only_if_its_peer_allows_it() {
     ] {
         let case = format!("peer {peer:?}, site approved {approve_site}");
         let f = Fixture::new();
-        let store = f.planes.management.unified_agent_grants().unwrap();
+        let store = f.planes.management.websites.unified_agent_grants().unwrap();
         let mut subjects = vec![GrantSubject::AllSites];
         if approve_site {
             subjects.push(GrantSubject::Origin(SITE.into()));

@@ -37,11 +37,12 @@ mod macos_probe {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use cerebellum::computer_capability::apps::PlatformResolver;
     use cerebellum::computer_capability::{
         servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
     use cerebellum::computer_grants::{ConsentContext, GrantCaller};
-    use cerebellum::management::{ManagementPlane, PlatformResolver};
+    use cerebellum::management::ManagementPlane;
     use cerebellum_computer::platform::native::{resolve_target, NativeCaptureBackend};
     use cerebellum_computer::platform::{MacOs26PlatformDriver, TargetResolution};
     use cerebellum_core::clock::SystemClock;

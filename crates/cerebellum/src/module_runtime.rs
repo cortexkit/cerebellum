@@ -500,6 +500,7 @@ fn apply_live(planes: &Planes, settings: LiveSettings) {
     #[cfg(takeover_timed_approval_reviewed)]
     planes
         .management
+        .apps
         .computer_grants()
         .set_takeover_timed(settings.approvals.takeover_timed);
     *planes

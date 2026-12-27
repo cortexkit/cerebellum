@@ -29,6 +29,7 @@ fn restart(f: &mut Fixture, platform: Platform, machine: Option<&str>) {
     let store = AbilityGrants::at_data_home_on(f.home.path(), machine.map(Into::into), platform);
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = Some(Arc::new(store));
 }
 
@@ -119,6 +120,7 @@ async fn a_store_that_cannot_be_read_in_full_is_unknown_not_empty() {
     }
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = None;
     assert_eq!(read(&f).await, answer(false, &[]));
 }

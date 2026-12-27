@@ -299,6 +299,7 @@ where
         };
         let admission = match context
             .management
+            .apps
             .computer_grants()
             .require(&need, &context.consent, &context.cancel)
             .await
@@ -325,6 +326,7 @@ where
         }
         if !context
             .management
+            .apps
             .computer_grants()
             .holds(&context.consent.caller, &need)
         {
@@ -620,7 +622,7 @@ where
             }),
             #[cfg(windows)]
             Err(OpenAppError::IdentityMismatch) if guarded_windows_launch => {
-                crate::terminal_arbiter::windows_launch::image_refusal_reply()
+                crate::computer_capability::app_launch::image_refusal_reply()
             }
             Err(OpenAppError::IdentityMismatch) => json!({
                 "outcome":"launch_failed", "detail":{"reason":"identity_indeterminate"},
@@ -630,7 +632,7 @@ where
             Err(OpenAppError::StoppedBeforeResume) => cancelled_before_dispatch(),
             #[cfg(windows)]
             Err(OpenAppError::ResumeFailed) => {
-                crate::terminal_arbiter::windows_launch::resume_failure_reply()
+                crate::computer_capability::app_launch::resume_failure_reply()
             }
             #[cfg(windows)]
             Err(OpenAppError::ResumeOutcomeUnknown) => {
@@ -661,7 +663,7 @@ where
             }
         } else if let Ok(opened) = &opened {
             if opened.already_running || opened.has_window {
-                if let Some(grant) = context.management.process_for_pid(opened.pid) {
+                if let Some(grant) = context.management.apps.process_for_pid(opened.pid) {
                     let front = self
                         .front_for_foreground_with_latch(
                             super::fronting::FrontCall {
@@ -713,7 +715,7 @@ where
         );
         #[cfg(windows)]
         if let Some(evidence) = resume_evidence {
-            crate::terminal_arbiter::windows_launch::apply_open_app_resume_evidence(
+            crate::computer_capability::app_launch::apply_open_app_resume_evidence(
                 &mut reply,
                 evidence.resume_may_have_run(),
                 evidence.exit_unconfirmed(),

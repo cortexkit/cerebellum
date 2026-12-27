@@ -47,11 +47,15 @@ pub(crate) fn future_sizes() -> Vec<(&'static str, usize)> {
         ),
         (
             "ManagementPlane::admit_app",
-            std::mem::size_of_val(&planes.management.admit_app(APP, &context.consent, &cancel)),
+            std::mem::size_of_val(&planes.management.apps.admit_app(
+                APP,
+                &context.consent,
+                &cancel,
+            )),
         ),
         (
             "ComputerGrants::require",
-            std::mem::size_of_val(&planes.management.computer_grants().require(
+            std::mem::size_of_val(&planes.management.apps.computer_grants().require(
                 &need,
                 &context.consent,
                 &cancel,
@@ -62,6 +66,7 @@ pub(crate) fn future_sizes() -> Vec<(&'static str, usize)> {
             std::mem::size_of_val(
                 &planes
                     .management
+                    .apps
                     .computer_grants()
                     .require_takeover_dispatch(
                         cerebellum_core::consent::TakeoverAction::Move,
@@ -198,7 +203,12 @@ pub(super) async fn withdraw_asked_call_and_apply_late_grant(planes: Planes) {
         code: Arc::new(computer_grants::SignedByFixtureTeam),
     };
     tokio::time::timeout(HANG_GUARD, async {
-        while !planes.management.computer_grants().holds(&caller, &need) {
+        while !planes
+            .management
+            .apps
+            .computer_grants()
+            .holds(&caller, &need)
+        {
             tokio::task::yield_now().await;
         }
     })

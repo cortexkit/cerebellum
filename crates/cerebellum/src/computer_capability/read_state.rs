@@ -325,7 +325,7 @@ where
                 return refusal;
             }
         }
-        let sessions = management.app_state_sessions().clone();
+        let sessions = management.apps.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
 
         // An id from another application, another process generation or
@@ -438,7 +438,9 @@ where
             let mut retained_window_number = None;
             let reread_shell = |raw: &mut RawAppState| {
                 let timing = RereadTiming {
-                    phase: std::time::Duration::from_millis(crate::budgets::AX_TREE_PHASE_MS),
+                    phase: std::time::Duration::from_millis(
+                        crate::computer_capability::budgets::AX_TREE_PHASE_MS,
+                    ),
                     now: &now,
                     call_end: read_work.deadline(),
                 };
@@ -647,7 +649,7 @@ where
         } else {
             None
         };
-        let app_name = management.application_name(&grant);
+        let app_name = management.apps.application_name(&grant);
         // A read of one element (a zoom or a single filter match) previews
         // that element's window; any other read previews the application's
         // frontmost window.
@@ -806,8 +808,8 @@ where
             && image_permission_live)
             .then(|| {
                 use std::time::{Duration, Instant};
-                let phase_end =
-                    Instant::now() + Duration::from_millis(crate::budgets::CAPTURE_IMAGE_MS);
+                let phase_end = Instant::now()
+                    + Duration::from_millis(crate::computer_capability::budgets::CAPTURE_IMAGE_MS);
                 let end = phase_end.min(work.deadline());
                 let fallback = bring_to_front.then(|| {
                     fronting_admission.may_front_image_with_release(self.fronting_bracket_admitted)
@@ -1265,9 +1267,10 @@ fn capture_linux_image<D: PlatformDriver, F: FnOnce()>(
     use cerebellum_computer::platform::linux::picture::unavailable;
     use std::time::{Duration, Instant};
 
-    let capture_end = work
-        .deadline()
-        .min(Instant::now() + Duration::from_millis(crate::budgets::CAPTURE_IMAGE_MS));
+    let capture_end = work.deadline().min(
+        Instant::now()
+            + Duration::from_millis(crate::computer_capability::budgets::CAPTURE_IMAGE_MS),
+    );
     let make_fence =
         |hooks: Option<fronting::CellHooks>| -> cerebellum_computer::capture::AcquisitionFence {
             let cancel = plan.cancel.clone();
@@ -1303,7 +1306,7 @@ fn capture_linux_image<D: PlatformDriver, F: FnOnce()>(
     if !driver.accept_fronted_dispatch_hooks(fronting::boxed_hooks(hooks)) {
         return capture_without_front(&mut backend);
     }
-    let bound = crate::budgets::FRONTING_BRACKET_MS;
+    let bound = crate::computer_capability::budgets::FRONTING_BRACKET_MS;
     trace.fronting_bound_ms.set(Some(bound));
     let fence = make_fence(Some(hooks.clone()));
     let mut captured = Err(ImageUnavailable::FrontingUnavailable);

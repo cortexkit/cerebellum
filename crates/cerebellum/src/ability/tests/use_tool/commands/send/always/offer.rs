@@ -80,6 +80,7 @@ async fn the_choice_names_the_fonso_if_there_is_room() {
         }));
         f.planes
             .management
+            .abilities
             .set_ability_fleet_identity(FleetIdentity::naming(AGENT, name));
         let input = json!({"from": "From@example.net", "to": [to],
             "subject": "private-message-marker", "body": "private-body-marker"});
@@ -128,7 +129,7 @@ async fn each_missing_condition_files_the_card_without_the_offer() {
         }),
         ("this computer's id is unknown", |f, _, _| {
             before_filing(f, |management| {
-                *management.email_fixture.self_now.lock().unwrap() = Some(None);
+                *management.abilities.email_fixture.self_now.lock().unwrap() = Some(None);
             });
         }),
         ("a block matches", |f, disk, blocked| {

@@ -641,6 +641,7 @@ async fn store(
     match planes
         .management
         .abilities
+        .abilities
         .read_guarded(terminal, call, guard, || {})
         .await
     {

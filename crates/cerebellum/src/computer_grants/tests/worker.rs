@@ -110,7 +110,7 @@ async fn worker_app_card_grants_only_the_calling_holder_across_conversations() {
         conversation_key: "head-conversation".into(),
         ..worker.clone()
     };
-    let grants = planes.management.computer_grants();
+    let grants = planes.management.apps.computer_grants();
     assert!(grants.holds(&worker, &need()));
     assert!(!grants.holds(&head, &need()));
     grants.end_conversation(&worker.conversation_key);
@@ -155,6 +155,7 @@ async fn worker_app_card_never_offers_or_applies_always() {
     assert!(storage.load().unwrap().records.is_empty());
     assert!(!planes
         .management
+        .apps
         .computer_grants()
         .holds(&caller(&planes), &need()));
 }

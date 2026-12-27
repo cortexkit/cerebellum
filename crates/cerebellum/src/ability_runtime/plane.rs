@@ -57,7 +57,11 @@ pub(crate) fn plane_consent_context(
     context.expected_app = expected_app;
     context.agent_run = codemode::legacy_run(facts);
     context.approvals = planes.approval_settings();
-    context.agent_names = planes.management.ability_fleet_identity().cloned();
+    context.agent_names = planes
+        .management
+        .abilities
+        .ability_fleet_identity()
+        .cloned();
     #[cfg(takeover_timed_approval_reviewed)]
     {
         context.timed_worker_scopes = Some(Arc::clone(&planes.scopes));
@@ -393,7 +397,7 @@ impl<'a> PlaneCall<'a> {
         if let Some(mut refusal) =
             crate::tool_dispatch::plane_action_route_refusal(accepted_facts, name)
         {
-            browser::apply_pending_grant_recovery_remedy(
+            crate::permission_cards::apply_pending_grant_recovery_remedy(
                 &mut refusal,
                 planes.management.agent_grants(),
             );

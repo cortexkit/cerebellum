@@ -5,8 +5,8 @@ use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIB
 use crate::consent_card::words::{
     Form, Forms, Name, PermissionAccess, Phrase, Said, SiteReach, WhichBrowser,
 };
-use crate::management::website_offer::exact_site_label;
 use crate::website_access::WebsiteAccessOffer;
+use crate::website_grants::website_offer::exact_site_label;
 
 const MAX_ROW_WORDS_BYTES: usize = 1024;
 const MAX_LIST_BYTES: usize = 1024 * 1024;

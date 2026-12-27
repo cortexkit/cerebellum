@@ -125,6 +125,7 @@ impl Services {
     ) -> Result<(CommitRules<'_>, Option<ComputerId>), Refusal> {
         let rules = self
             .management
+            .abilities
             .email_rules
             .lock_commit_rules(cutoff)
             .await
@@ -164,7 +165,7 @@ impl Services {
         sender: &Sender,
         cutoff: Instant,
     ) -> Result<Evaluation, Refusal> {
-        let rules = &self.management.email_rules;
+        let rules = &self.management.abilities.email_rules;
         let scope = self.scope(sender, draft);
         let drain = &self.management.agent_grants().revoke_drain;
         rules
@@ -245,7 +246,7 @@ impl Services {
         tokio::select! {
             biased;
             _ = stop => Err(stopped(context)),
-            result = self.management.email_rules.approve(review, cutoff) => result.map_err(rule_refusal),
+            result = self.management.abilities.email_rules.approve(review, cutoff) => result.map_err(rule_refusal),
         }?;
         let _ = registered.send(());
         Ok(Approval::Granted)
@@ -460,7 +461,13 @@ async fn prepare_and_send<R: Request, A: Adapter>(
         _ => evaluation.answered.as_ref(),
     };
     if let Some(review) = review {
-        if services.management.email_rules.remove_review(review).await {
+        if services
+            .management
+            .abilities
+            .email_rules
+            .remove_review(review)
+            .await
+        {
             context.terminal.rule_save.taken_back();
         }
     }
@@ -787,7 +794,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let authority = tokio::runtime::Handle::current().block_on(async {
             let rules = Store::lock_issue_rules(
                 &services.management,
-                |management| &management.email_rules,
+                |management| &management.abilities.email_rules,
                 cutoff,
             )
             .await
@@ -853,6 +860,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         if !result.is_err_and(|error| !error.may_have_arrived()) {
             services
                 .management
+                .abilities
                 .email_rules
                 .restarts
                 .mail_took_an_email();

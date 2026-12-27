@@ -84,7 +84,7 @@ async fn a_permission_withdrawn_after_measuring_stops_the_call() {
     let (rig, image_id) = cold_fixture(true).await;
     let management = rig.management.clone();
     when_restored(&rig, move || {
-        let store = management.computer_grants().agent_grants();
+        let store = management.apps.computer_grants().agent_grants();
         let withdrawn = store.revoke_matching(store.now_ms(), |_| true).unwrap();
         assert!(!withdrawn.is_empty());
     });
@@ -236,11 +236,14 @@ async fn a_timed_approval_that_ended_after_measuring_sends_nothing() {
     use subc_protocol::scope::{ScopeKind, ScopeStamp};
     for ends in [false, true] {
         let (rig, image_id) = cold_fixture(false).await;
-        rig.management.computer_grants().set_takeover_timed(true);
+        rig.management
+            .apps
+            .computer_grants()
+            .set_takeover_timed(true);
         if ends {
             let management = rig.management.clone();
             when_restored(&rig, move || {
-                management.computer_grants().set_takeover_timed(false);
+                management.apps.computer_grants().set_takeover_timed(false);
             });
         }
         let carrier = support::ScriptedCarrier::answering(&["allow_once"]);

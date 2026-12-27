@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 
 use super::screen_lock::ScreenWatch;
 use crate::blocking_permits::CallPermits;
-use crate::terminal_arbiter::{capture_watch_generation, WatchGeneration};
+use crate::computer_capability::restore::{capture_watch_generation, WatchGeneration};
 use crate::{CancelHandle, TerminalArbiter, TerminalCause};
 
 /// The call's terminal decision as a dispatch gate for blocking workers.
@@ -166,7 +166,7 @@ impl WorkerLease {
         // The cleanup wait owns no quarantine lock: another application must
         // still be able to enter, leave, or check this registry immediately.
         terminal.is_none_or(|terminal| {
-            crate::terminal_arbiter::stop_late_fronting_target(
+            crate::computer_capability::restore::stop_late_fronting_target(
                 terminal.fronting_domain.load(Ordering::Acquire),
                 grant.pid,
                 self.watch_cutoff,
@@ -280,7 +280,11 @@ impl CallWork {
 
     /// Run `future` with this as its call's work context.
     pub(crate) async fn scope<T>(self, future: impl std::future::Future<Output = T>) -> T {
-        CALL_WORK.scope(self, future).await
+        crate::runtime::clock::scope_park_clock(
+            Arc::clone(&self.parked),
+            CALL_WORK.scope(self, future),
+        )
+        .await
     }
 
     /// The current call's work context. Read on the async side only; the
@@ -523,27 +527,3 @@ impl CallWork {
 /// Stands in for the macOS accessibility budget guard where there is none.
 #[cfg(not(target_os = "macos"))]
 pub(crate) struct NoAxBudget;
-
-/// Adds the time a call spends waiting on a person to its work deadline.
-/// Taken on the async side where a consent wait begins; dropped when it ends.
-pub(crate) struct ParkClock {
-    parked: Arc<Mutex<Duration>>,
-    since: Instant,
-}
-
-impl Drop for ParkClock {
-    fn drop(&mut self) {
-        *self.parked.lock().unwrap() += self.since.elapsed();
-    }
-}
-
-/// Start counting a consent wait against the current call, if it has a work
-/// context.
-pub(crate) fn park_clock() -> Option<ParkClock> {
-    CALL_WORK
-        .try_with(|work| ParkClock {
-            parked: Arc::clone(&work.parked),
-            since: Instant::now(),
-        })
-        .ok()
-}

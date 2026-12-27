@@ -7,9 +7,8 @@ use crate::cingulate_client::desk::{ConsentDesk, Ending};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
 use crate::cingulate_client::live_call::{CallHold, LiveCall};
 use crate::cingulate_client::wire::Record;
-use crate::management::{
-    BrowserGrantChoice, BrowserGrantSettlement, ManagementPlane, WebsiteAnswer,
-};
+use crate::management::ManagementPlane;
+use crate::website_grants::{BrowserGrantChoice, BrowserGrantSettlement, WebsiteAnswer};
 use crate::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::json;
@@ -25,6 +24,7 @@ impl CallHold for Held {
 /// settle the answer as the in-call wait does. Returns the card's id.
 async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
     let (_, question) = management
+        .websites
         .open_browser_grant_at_tier(
             "conversation",
             vec!["http://127.0.0.1:53967".into()],
@@ -53,6 +53,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
             .unwrap();
     let mut session = desk.session(&live).await.unwrap();
     let observed = management
+        .websites
         .begin_agent_website(
             &desk,
             live.session(),
@@ -67,6 +68,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         .await
         .unwrap();
     management
+        .websites
         .register_agent_website(&question, desk.raised(&id).unwrap(), observed)
         .unwrap();
     // Accepted on this computer now, by the clock the grant store reads.
@@ -78,6 +80,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
     .received_at(store.arrival_uptime_ns());
     assert_eq!(
         management
+            .websites
             .settle_browser_grant_sync(
                 &question.ask_id,
                 Some(&Ending::Granted {
@@ -85,7 +88,8 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
                 }),
                 Some(WebsiteAnswer {
                     desk: &desk,
-                    record: &record
+                    record: &record,
+                    store,
                 }),
             )
             .unwrap(),
@@ -136,7 +140,7 @@ async fn default_isolated_planes_record_agent_browser_answers_in_unified_store()
     assert!(row.expires_at_ms.is_some());
     assert_eq!(row.max_level, MUTATE_DURABLE);
     assert_eq!(row.hazards, vec![HazardClass::CredentialFormSubmit]);
-    assert_eq!(management.browser_grant_count().await, 0);
+    assert_eq!(management.websites.browser_grant_count().await, 0);
 }
 
 /// The same answer and settlement as
@@ -150,8 +154,10 @@ async fn an_answer_on_coherent_clocks_expires_exactly_thirty_minutes_later() {
             .with_clock(clock)
             .with_test_website_clock(),
     );
-    let management = ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
-        .with_agent_grants(store.clone());
+    let management = ManagementPlane::new(Arc::new(
+        crate::computer_capability::apps::PlatformResolver::new(),
+    ))
+    .with_agent_grants(store.clone());
     let ask_id = answer_thirty_minutes(&management).await;
     let [row] = store.live_rows(None, 999).unwrap().try_into().unwrap();
     assert_eq!(row.card_ref.as_deref(), Some(ask_id.as_str()));

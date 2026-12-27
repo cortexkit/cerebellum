@@ -1945,7 +1945,7 @@ async fn a_point_of_an_image_registered_without_its_window_presses_nothing() {
     // A read with an image first, so the conversation has seen the
     // application; the image acted on is a second one with no window.
     read_with_image(&plane, &management).await;
-    let image_id = management.app_state_sessions().register_image(
+    let image_id = management.apps.app_state_sessions().register_image(
         &identity().conversation_key,
         RegisteredImage {
             bundle_identity: grant().bundle_identity,

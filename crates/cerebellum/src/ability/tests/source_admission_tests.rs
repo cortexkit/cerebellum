@@ -20,6 +20,7 @@ async fn contact_choice_names_and_private_ids_do_not_enter_the_log() {
     let choices = planes
         .management
         .abilities
+        .abilities
         .offer_choices(
             &planes.activity,
             &facts("prefrontal"),
@@ -55,7 +56,7 @@ async fn a_route_closed_during_a_read_delivers_nothing() {
     let gate = Arc::new(TerminalArbiter::new(request(request_body.clone())));
     let route = flow();
     let run = dispatch(
-        &planes.management.abilities,
+        &planes.management.abilities.abilities,
         &planes.browser,
         &route,
         CALL,
@@ -78,11 +79,12 @@ async fn stop_before_read_starts_no_source() {
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
+        .abilities
         .before_read = Some(Arc::new(move || {
         assert!(stop.stop(TerminalCause::Cancelled));
     }));
     let result = dispatch(
-        &planes.management.abilities,
+        &planes.management.abilities.abilities,
         &planes.browser,
         &flow(),
         CALL,
@@ -100,6 +102,7 @@ async fn a_call_stopped_in_the_queue_never_calls_source() {
     let unit = planes
         .management
         .abilities
+        .abilities
         .units
         .for_token(Token::Calendar)
         .unwrap();
@@ -115,7 +118,7 @@ async fn a_call_stopped_in_the_queue_never_calls_source() {
     let route = flow();
     let gate = Arc::new(TerminalArbiter::new(request(request_body.clone())));
     let run = dispatch(
-        &planes.management.abilities,
+        &planes.management.abilities.abilities,
         &planes.browser,
         &route,
         CALL,
@@ -152,6 +155,7 @@ async fn a_timed_out_read_replies_before_its_quarantined_worker_finishes() {
     assert_refusal(&run.await, "ability_source_timeout");
     let unit = planes
         .management
+        .abilities
         .abilities
         .units
         .for_token(Token::Calendar)
@@ -217,9 +221,10 @@ async fn unsupported_os_refuses_before_the_busy_unit_and_status_omits_its_tokens
     let source = Arc::new(FakeStatus::default());
     let mut planes = fixture(source.clone(), Platform::MacOs);
     let management = Arc::get_mut(&mut planes.management).unwrap();
-    management.abilities = AbilityPlane::new(Platform::MacOs, source.clone(), false);
+    management.abilities.abilities = AbilityPlane::new(Platform::MacOs, source.clone(), false);
     let unit = planes
         .management
+        .abilities
         .abilities
         .units
         .for_token(Token::Calendar)

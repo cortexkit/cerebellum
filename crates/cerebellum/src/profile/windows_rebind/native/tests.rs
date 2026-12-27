@@ -1,8 +1,8 @@
 use super::*;
 use crate::cingulate_client::desk::Apply;
-use crate::management::{
-    windows_rebind_pending::fixture as pending, ManagementPlane, PlatformResolver,
-};
+use crate::computer_capability::apps::PlatformResolver;
+use crate::management::ManagementPlane;
+use crate::profile::managed::windows_rebind_pending::fixture as pending;
 use crate::profile::{
     stamped_bind_context, BindFacts, HeldManagedRoot, ProfileLifecycle, ProfileState,
     RegistryConfig, RegistryRecord, PROFILE_ROOT_REBINDS_FILE, REGISTRY_FILE,
@@ -737,14 +737,12 @@ async fn windows_rebind_drain_reports_refusal_after_approval_and_profile_drift()
 }
 
 fn management(fixture: &Fixture) -> ManagementPlane {
-    pending::with_store(
-        ManagementPlane::with_profile_lifecycle(
-            Arc::new(PlatformResolver::new()),
-            Arc::new(ProfileLifecycle::open(&fixture.restored).unwrap()),
-        )
-        .with_isolated_storage(true),
-        &fixture.scratch,
-    )
+    let mut plane = ManagementPlane::with_profile_lifecycle(
+        Arc::new(PlatformResolver::new()),
+        Arc::new(ProfileLifecycle::open(&fixture.restored).unwrap()),
+    );
+    plane.profiles = plane.profiles.with_isolated_storage(true);
+    pending::with_store(plane, &fixture.scratch)
 }
 
 async fn open_rebind(
@@ -752,6 +750,7 @@ async fn open_rebind(
     conversation: &str,
 ) -> (serde_json::Value, Option<crate::management::Question>) {
     plane
+        .profiles
         .open_profile_root_rebind(conversation, true, Some(&pending::live()))
         .await
 }
@@ -781,7 +780,10 @@ async fn windows_rebind_uses_the_saved_card_after_restart() {
     fixture.copy_root();
     let expires = save_question_for_restart(&fixture).await;
     let restarted = management(&fixture);
-    assert_eq!(restarted.profile_root_rebind_pending_count().await, 0);
+    assert_eq!(
+        restarted.profiles.profile_root_rebind_pending_count().await,
+        0
+    );
     assert_eq!(
         pending::allow(&fixture.scratch, &restarted, expires - 1),
         Apply::Applied
@@ -1057,7 +1059,9 @@ async fn assert_newer_io_refusal(second_raised_at_ms: u64, older_settles_first: 
             pending::allow_raised(&fixture.scratch, &plane, &older, 1002),
             Apply::RefusedAtDispatch
         );
-        assert!(plane.has_windows_rebind_refusals(pending::live().session()));
+        assert!(plane
+            .profiles
+            .has_windows_rebind_refusals(pending::live().session()));
     }
     let newer =
         pending::raise_at(&fixture.scratch, &second, "newer-card", second_raised_at_ms).await;
@@ -1115,7 +1119,9 @@ async fn windows_rebind_newer_success_clears_the_older_refusal() {
         Apply::RefusedAtDispatch
     );
     assert_eq!(fixture.bytes(), before);
-    assert!(plane.has_windows_rebind_refusals(pending::live().session()));
+    assert!(plane
+        .profiles
+        .has_windows_rebind_refusals(pending::live().session()));
 
     let newer = pending::raise_at(&fixture.scratch, &second, "newer-card", 1001).await;
     assert_eq!(
@@ -1153,7 +1159,10 @@ async fn restart_with_superseded_rebind() -> (Fixture, ManagementPlane) {
     drop(plane);
 
     let restarted = management(&fixture);
-    assert_eq!(restarted.profile_root_rebind_pending_count().await, 0);
+    assert_eq!(
+        restarted.profiles.profile_root_rebind_pending_count().await,
+        0
+    );
     (fixture, restarted)
 }
 
@@ -1184,7 +1193,9 @@ async fn windows_rebind_superseded_after_restart_leaves_cache_empty() {
     );
     assert_eq!(fixture.bytes(), before);
     assert!(
-        !restarted.has_windows_rebind_refusals(pending::live().session()),
+        !restarted
+            .profiles
+            .has_windows_rebind_refusals(pending::live().session()),
         "the older approval must not leave a cache entry while the newer card is unanswered"
     );
 
@@ -1201,6 +1212,7 @@ async fn seed_deadline_refusal(
     ask_id: &str,
 ) {
     let (_, question) = plane
+        .profiles
         .open_profile_root_rebind(conversation, true, Some(live))
         .await;
     pending::save_for(
@@ -1229,6 +1241,7 @@ async fn windows_rebind_refusal_requires_the_raised_cards_session_and_agent() {
     let other_agent = pending::live_for(&pending::stamp(1, "other-project"));
     for caller in [Some(&next_epoch), Some(&other_agent), None] {
         let (reply, question) = plane
+            .profiles
             .open_profile_root_rebind("conversation", true, caller)
             .await;
         assert_eq!(reply["outcome"], "consent_pending");
@@ -1259,6 +1272,7 @@ async fn windows_rebind_refusal_is_cleared_on_conversation_teardown() {
     assert_eq!(reply["outcome"], "consent_pending");
     assert!(question.is_some());
     let (reply, _) = plane
+        .profiles
         .open_profile_root_rebind("other", true, Some(&other))
         .await;
     assert_eq!(reply["reason"], "io");
@@ -1277,14 +1291,17 @@ async fn windows_rebind_scope_end_preserves_another_scopes_shared_label_refusal(
     let plane = &planes.management;
     seed_deadline_refusal(&fixture, plane, "conversation", &ended, "ended-card").await;
     seed_deadline_refusal(&fixture, plane, "conversation", &still_live, "live-card").await;
-    assert!(plane.has_windows_rebind_refusals(ended.session()));
-    assert!(plane.has_windows_rebind_refusals(still_live.session()));
+    assert!(plane.profiles.has_windows_rebind_refusals(ended.session()));
+    assert!(plane
+        .profiles
+        .has_windows_rebind_refusals(still_live.session()));
 
     crate::consent_drain::forget_session(&planes, ended.session());
     crate::revoke_scope(&planes, &["conversation".into()].into()).await;
 
-    assert!(!plane.has_windows_rebind_refusals(ended.session()));
+    assert!(!plane.profiles.has_windows_rebind_refusals(ended.session()));
     let (reply, question) = plane
+        .profiles
         .open_profile_root_rebind("conversation", true, Some(&still_live))
         .await;
     assert_eq!(reply["reason"], "io");
@@ -1310,13 +1327,17 @@ async fn windows_rebind_refusal_is_cleared_on_scope_end_or_epoch_advance() {
     assert_eq!(reply["outcome"], "consent_pending");
     assert!(question.is_some());
     let (reply, _) = plane
+        .profiles
         .open_profile_root_rebind("conversation", true, Some(&current))
         .await;
     assert_eq!(reply["reason"], "io");
 
     crate::consent_drain::forget_session(&planes, current.session());
-    assert!(!plane.has_windows_rebind_refusals(current.session()));
+    assert!(!plane
+        .profiles
+        .has_windows_rebind_refusals(current.session()));
     let (reply, question) = plane
+        .profiles
         .open_profile_root_rebind("other", true, Some(&current))
         .await;
     assert_eq!(reply["outcome"], "consent_pending");

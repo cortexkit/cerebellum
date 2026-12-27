@@ -6,10 +6,10 @@ use super::{
         publisher_by_machine_root,
     },
 };
+use crate::computer_capability::apps::RunningName;
 use crate::computer_grants::{
     AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance, ProcessApprovalReason,
 };
-use crate::management::RunningName;
 use cerebellum_computer::platform::{
     windows::{
         identity::{

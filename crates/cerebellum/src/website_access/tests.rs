@@ -1,5 +1,5 @@
 use super::*;
-use crate::management::BROWSER_GRANT_DECLINE;
+use crate::website_grants::BROWSER_GRANT_DECLINE;
 use HazardClass::{CredentialFormSubmit, FinancialFormSubmit, UnverifiedFormContents};
 use WebsiteAccessOffer::{Browse, Edit, Full};
 

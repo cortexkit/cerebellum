@@ -83,7 +83,7 @@ impl Services {
         }
         let fonso = self.fonso(cutoff).await;
         let label = card::always_label(fonso.as_ref(), recipient, Where::Unsaid)?;
-        let store = &self.management.email_rules;
+        let store = &self.management.abilities.email_rules;
         let rules = store.lock_commit_rules(cutoff).await.ok()?;
         let current_self = timeout_at(cutoff, self.computer()).await.ok()?;
         let can_save = store.can_save_from_card(
@@ -118,7 +118,7 @@ impl Services {
 
     /// The asking Fonso by its name, if the name can be read in time.
     async fn fonso(&self, cutoff: Instant) -> Option<Fonso> {
-        let names = self.management.ability_fleet_identity()?;
+        let names = self.management.abilities.ability_fleet_identity()?;
         let name = timeout_at(cutoff, names.name(&self.agent)).await.ok()??;
         Fonso::named(&self.agent, &name)
     }
@@ -361,6 +361,7 @@ async fn save(
     let mut refused = None;
     let saved = services
         .management
+        .abilities
         .email_rules
         .save_from_card(
             rules,

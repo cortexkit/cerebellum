@@ -412,7 +412,7 @@ async fn delivered_settings_decide_whether_an_app_counts_without_a_card() {
     )));
     planes.management = Arc::new(
         crate::management::ManagementPlane::new(Arc::new(
-            crate::management::PlatformResolver::new(),
+            crate::computer_capability::apps::PlatformResolver::new(),
         ))
         .with_agent_grants(store.clone()),
     );

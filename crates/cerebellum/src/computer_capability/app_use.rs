@@ -147,7 +147,7 @@ mod serve_tests {
 
     struct MissingTarget;
 
-    impl crate::management::TargetResolver for MissingTarget {
+    impl crate::computer_capability::apps::TargetResolver for MissingTarget {
         fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
             TargetResolution::NotRunning
         }

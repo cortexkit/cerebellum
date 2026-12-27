@@ -14,7 +14,15 @@ async fn a_mail_at_its_limit_saves_no_rule_and_the_next_email_asks_again() {
     assert_eq!(reply_to_always(&f, TO_ZOE).await, restart_needed());
     assert!(rules(&f).await.is_empty());
     assert_nothing_happened(&f, &fake, "mail_restart_needed").await;
-    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    assert_eq!(
+        f.planes
+            .management
+            .abilities
+            .email_rules
+            .open_review_count()
+            .await,
+        0
+    );
 
     // After the restart the same email needs an answer of its own.
     fake.blocks(&[0]);

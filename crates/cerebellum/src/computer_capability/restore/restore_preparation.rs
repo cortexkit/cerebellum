@@ -225,7 +225,10 @@ impl WriteDeadline {
         // Preemption elsewhere is indistinguishable from internal waiting; do
         // not count that as a native stall.
         self.deadline_during_os_read
-            && own_work <= Duration::from_millis(crate::budgets::RESTORE_PREPARATION_SLACK_MS)
+            && own_work
+                <= Duration::from_millis(
+                    crate::computer_capability::budgets::RESTORE_PREPARATION_SLACK_MS,
+                )
     }
 
     fn sample_ms(&self) -> Option<u64> {
@@ -289,10 +292,10 @@ impl ReserveSamples {
         slowest(&self.preparation)
             .saturating_add(slowest(&self.thread_setup))
             .saturating_add(slowest(&self.late_entry))
-            .saturating_add(crate::budgets::RESTORE_PREPARATION_SLACK_MS)
+            .saturating_add(crate::computer_capability::budgets::RESTORE_PREPARATION_SLACK_MS)
             .clamp(
-                crate::budgets::RESTORE_PREPARATION_RESERVE_MS,
-                crate::budgets::RESTORE_PREPARATION_RESERVE_MAX_MS,
+                crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
+                crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MAX_MS,
             )
     }
 }
@@ -378,7 +381,7 @@ mod tests {
         assert_eq!(slowest(&samples.late_entry), 70);
         assert_eq!(
             samples.reserve_ms(),
-            71 + crate::budgets::RESTORE_PREPARATION_SLACK_MS
+            71 + crate::computer_capability::budgets::RESTORE_PREPARATION_SLACK_MS
         );
     }
 
@@ -453,8 +456,8 @@ mod tests {
 
     #[test]
     fn the_reserve_stays_within_its_floor_and_cap() {
-        let floor = crate::budgets::RESTORE_PREPARATION_RESERVE_MS;
-        let cap = crate::budgets::RESTORE_PREPARATION_RESERVE_MAX_MS;
+        let floor = crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS;
+        let cap = crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MAX_MS;
         assert!(reserve_ms() >= floor && reserve_ms() <= cap);
         assert_eq!(
             [0, floor - 1, floor, floor + 1, cap, cap + 1, u64::MAX]

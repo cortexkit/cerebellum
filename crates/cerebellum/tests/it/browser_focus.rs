@@ -183,7 +183,7 @@ fn outside_present(relative: &str, source: &str) -> (usize, Vec<(usize, &'static
                 .count()
                 + 1;
             let written = lines[line - 1].trim();
-            if relative == "budgets.rs"
+            if matches!(relative, "budgets.rs" | "browser/budgets.rs")
                 && marker == ACTIVATE_TARGET
                 && written == "(\"Target.activateTarget\", CDP_STEP_MS, 1),"
             {

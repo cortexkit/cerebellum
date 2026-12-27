@@ -36,10 +36,11 @@ use super::{
 };
 use super::{MonotonicClock, ServeContext};
 use super::{APP_UPDATED, APP_UPDATED_REMEDY};
+use crate::computer_capability::apps::AppRefusal;
 use crate::computer_grants::{
     AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantAdmission, GrantNeed,
 };
-use crate::management::{AppRefusal, ManagementPlane};
+use crate::management::ManagementPlane;
 #[cfg(test)]
 use crate::JournalPersistence;
 use crate::{CancelHandle, ComputerReleaseInputs};
@@ -761,6 +762,7 @@ impl LinuxSession {
             code: driver.app_code(&grant),
         };
         let admission = management
+            .apps
             .computer_grants()
             .require_process(&grant, &need, consent, cancel)
             .await
@@ -1764,7 +1766,7 @@ where
             display_name: app_name_or_identity(&name, &subject),
             code: Arc::new(LaunchPackageCode(subject.clone())),
         };
-        let grants = context.management.computer_grants();
+        let grants = context.management.apps.computer_grants();
         let admission = match grants
             .require(&need, &context.consent, &context.cancel)
             .await
@@ -2241,10 +2243,11 @@ pub(super) fn with_keyboard_readback<T>(
 
 #[cfg(feature = "desk-probe")]
 pub(super) fn trace_keyboard_bound(bound_ms: Option<u64>, app_grant: bool) {
-    let (path, line) = crate::budgets::FRONTING_BRACKET_SOURCE;
+    let (path, line) = crate::computer_capability::budgets::FRONTING_BRACKET_SOURCE;
     match (bound_ms, app_grant) {
-        (Some(ms @ crate::budgets::X11_TYPING_FRONTING_BRACKET_MS), true) => {
-            let (path, line) = crate::budgets::X11_TYPING_FRONTING_BRACKET_SOURCE;
+        (Some(ms @ crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS), true) => {
+            let (path, line) =
+                crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_SOURCE;
             desk_trace::note(
                 "keyboard",
                 "input bound source",
@@ -2290,7 +2293,7 @@ impl LinuxDriver {
         grant.process_generation_evidence =
             semantic::kernel_generation(&grant.process_generation_evidence);
         match &self.session.identity {
-            Some(reader) => Arc::new(crate::management::LinuxAppCode {
+            Some(reader) => Arc::new(crate::computer_capability::apps::LinuxAppCode {
                 grant,
                 reader: Arc::clone(reader),
             }),
@@ -2648,10 +2651,10 @@ impl LinuxDriver {
             subscribe: &|deadline| focused.subscribe(selected_bus.as_ref()?, deadline),
             requires_focus_anchor: focused.requires_focus_anchor(),
             restore_request_reserve: (max_front_ms
-                == Some(crate::budgets::X11_TYPING_FRONTING_BRACKET_MS)
+                == Some(crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS)
                 && matches!(request.action, SyntheticAction::TypeText { .. }))
             .then_some(Duration::from_millis(
-                crate::budgets::RESTORE_PREPARATION_RESERVE_MS,
+                crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
             )),
         };
         if let (Some(bound), Some(hooks)) = (max_front_ms, hooks.as_mut()) {
@@ -3359,7 +3362,7 @@ mod tests {
     fn linux_identity_reader_binds_exactly_with_k1() {
         let bound = compiled_reviews().bound(LinuxReleaseInputs::IDENTITY);
         assert_eq!(
-            crate::management::PlatformResolver::HAS_APP_IDENTITY_READER,
+            crate::computer_capability::apps::PlatformResolver::HAS_APP_IDENTITY_READER,
             bound
         );
         let driver = Arc::new(LinuxSession::new(false, Arc::default())).driver();

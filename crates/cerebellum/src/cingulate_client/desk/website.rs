@@ -9,10 +9,10 @@ use crate::agent_grants::{
     ClassificationUse, GrantDemand, GrantHolder, GrantSubject,
 };
 use crate::cingulate_client::answer_time::{applying_recorded_card, Raised, THIRTY_MINUTES_MS};
-use crate::management::BrowserGrantChoice;
 use crate::permission_cards::website_subject::{
     answer_terms_under, WebsiteAnswerTerms, WebsiteGrantTerms,
 };
+use crate::website_grants::BrowserGrantChoice;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
@@ -112,7 +112,7 @@ fn select_under(
         WebsiteAnswerTerms::Frozen(terms) => (terms, true),
         WebsiteAnswerTerms::Legacy(mut terms) => {
             if choice.all_sites()
-                && !crate::management::offered_browser_grant_choices(
+                && !crate::website_grants::offered_browser_grant_choices(
                     std::slice::from_ref(&intent.origin),
                     &intent.hazards,
                     intent.severity,
@@ -133,7 +133,7 @@ fn select_under(
     // their ceiling comes from the alternative, not the site's wider terms.
     if frozen
         && choice.all_sites()
-        && !crate::management::offered_browser_grant_choices(
+        && !crate::website_grants::offered_browser_grant_choices(
             std::slice::from_ref(&intent.origin),
             &terms.hazards,
             terms.severity,

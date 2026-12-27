@@ -218,7 +218,7 @@ async fn unproved_bus_cannot_claim_a_provable_app_pid() {
     )
     .await;
     assert_eq!(granted["outcome"], "completed", "{granted}");
-    let grants = planes.management.computer_grants().agent_grants();
+    let grants = planes.management.apps.computer_grants().agent_grants();
     assert!(grants
         .live_rows(None, grants.now_ms())
         .unwrap()

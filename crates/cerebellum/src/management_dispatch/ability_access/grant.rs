@@ -140,7 +140,7 @@ impl Call<'_> {
         titles: &[Named<'_>],
         chosen: &[Chosen],
     ) -> Result<(), Option<Value>> {
-        let name = match self.planes.management.ability_fleet_identity() {
+        let name = match self.planes.management.abilities.ability_fleet_identity() {
             Some(fleet) => fleet.name(subject.agent_id).await,
             None => None,
         };
@@ -232,6 +232,7 @@ impl Call<'_> {
         if let Some(hold) = &self
             .planes
             .management
+            .abilities
             .ability_access_fixture
             .before_grant_commit
         {

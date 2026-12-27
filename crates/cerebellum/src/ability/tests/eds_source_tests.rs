@@ -345,6 +345,7 @@ async fn a_card_without_the_data_service_says_that_the_source_is_missing() {
         let refused = planes
             .management
             .abilities
+            .abilities
             .card_choices(
                 &planes.activity,
                 &facts("cingulate"),

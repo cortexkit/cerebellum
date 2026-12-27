@@ -102,6 +102,7 @@ fn covers(
 ) -> Result<bool, StoreError> {
     let store = planes
         .management
+        .abilities
         .ability_grants
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;
@@ -265,7 +266,12 @@ pub(super) async fn handle(
         );
     }
     #[cfg(test)]
-    if let Some(hook) = &planes.management.ability_access_fixture.audit_written {
+    if let Some(hook) = &planes
+        .management
+        .abilities
+        .ability_access_fixture
+        .audit_written
+    {
         hook();
     }
     #[cfg(test)]
@@ -409,6 +415,7 @@ impl Call<'_> {
         let store = self
             .planes
             .management
+            .abilities
             .ability_grants
             .as_ref()
             .ok_or(StoreError::DataHomeUnavailable)?;
@@ -579,7 +586,8 @@ impl Call<'_> {
             self.cancel.clone(),
         )?;
         crate::grant_enforcement::track_invocation(&guard);
-        if self.planes.management.abilities.platform == cerebellum_ability::tokens::Platform::MacOs
+        if self.planes.management.abilities.abilities.platform
+            == cerebellum_ability::tokens::Platform::MacOs
         {
             if let values::PreparedInput::Native(call) = &prepared {
                 audit.setup_feature = Some(call.setup_feature());
@@ -647,6 +655,7 @@ impl Call<'_> {
                 let result = self
                     .planes
                     .management
+                    .abilities
                     .abilities
                     .read_guarded(self.gate.clone(), call, guard, || {
                         audit.progress.host_calls += 1
@@ -762,7 +771,7 @@ impl Call<'_> {
         )
         .await
         .map_err(|error| pick_refusal(error).map_or(Failure::Stopped, Failure::Reply))?;
-        let name = match self.planes.management.ability_fleet_identity() {
+        let name = match self.planes.management.abilities.ability_fleet_identity() {
             Some(fleet) => fleet.name(agent).await,
             None => None,
         };
@@ -785,7 +794,7 @@ impl Call<'_> {
             .park_guard
             .as_ref()
             .map(|guard| guard.park_on_consent());
-        let _park_clock = crate::computer_capability::park_clock();
+        let _park_clock = crate::runtime::clock::park_clock();
         let mut drain = context.drain.clone();
         let cancelled = async {
             tokio::select! {

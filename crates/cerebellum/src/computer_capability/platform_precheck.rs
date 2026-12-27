@@ -71,7 +71,7 @@ where
         capability: Servable,
         arguments: &Value,
     ) -> Option<Value> {
-        if !matches!(capability.0, Served::Wait) {
+        if !matches!(capability.served(), Served::Wait) {
             return None;
         }
         #[cfg(test)]

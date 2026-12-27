@@ -381,7 +381,7 @@ pub(crate) async fn drain_call(planes: &Planes, channel: u16, epoch: u32) {
 }
 
 pub(crate) struct Running;
-impl crate::management::TargetResolver for Running {
+impl crate::computer_capability::apps::TargetResolver for Running {
     fn resolve(&self, bundle: &str) -> cerebellum_computer::platform::TargetResolution {
         cerebellum_computer::platform::TargetResolution::Resolved(
             cerebellum_computer::platform::ProcessGrant {
@@ -606,7 +606,11 @@ async fn app_holder_loses_to_the_session_drain_only_after_the_grant_exists() {
         display_name: "Editor".into(),
         code: Arc::new(SignedByFixtureTeam),
     };
-    assert!(planes.management.computer_grants().holds(&caller, &need));
+    assert!(planes
+        .management
+        .apps
+        .computer_grants()
+        .holds(&caller, &need));
     assert_eq!(
         service
             .calls()
@@ -743,6 +747,7 @@ async fn late_import_approval_copies_the_selected_browser_and_reports_execution(
     let planes = app_planes();
     planes
         .management
+        .apps
         .computer_grants()
         .set_login_park_limit(Duration::from_millis(10));
     let service = planes.consent_test.as_ref().unwrap();
@@ -860,6 +865,7 @@ async fn revoked_login_cards_cannot_reappear_after_registry_restart() {
     let planes = crate::tests::capture_planes(&fixture);
     planes
         .management
+        .apps
         .computer_grants()
         .set_login_park_limit(Duration::from_millis(10));
     let service = planes.consent_test.as_ref().unwrap();

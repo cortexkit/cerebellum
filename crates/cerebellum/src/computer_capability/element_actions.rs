@@ -773,7 +773,7 @@ pub(crate) async fn admit_session_app(
     let same_process = |grant: &ProcessGrant| {
         grant.pid == pid && grant.process_generation_evidence == process_generation
     };
-    let resolved = management.resolve_process(bundle_identity);
+    let resolved = management.apps.resolve_process(bundle_identity);
     if let Err(refusal) = consent.check_process(resolved.as_ref().ok()) {
         return SessionAdmission::Refused(refusal.reply(None));
     }
@@ -791,8 +791,13 @@ pub(crate) async fn admit_session_app(
     ) {
         return SessionAdmission::Admitted(grant, GrantAdmission::default());
     }
-    let need = management.app_need(bundle_identity, &grant, management.application_name(&grant));
+    let need = management.apps.app_need(
+        bundle_identity,
+        &grant,
+        management.apps.application_name(&grant),
+    );
     let admission = match management
+        .apps
         .computer_grants()
         .require_process(&grant, &need, consent, cancel)
         .await
@@ -811,7 +816,7 @@ pub(crate) async fn admit_session_app(
         }
     };
     let grant = if admission.waited {
-        let current = management.resolve_process(bundle_identity);
+        let current = management.apps.resolve_process(bundle_identity);
         if let Err(refusal) = consent.check_process(current.as_ref().ok()) {
             return SessionAdmission::Refused(refusal.reply(None));
         }
@@ -2274,7 +2279,7 @@ where
                 .await
                 .into_reply();
         }
-        let sessions = context.management.app_state_sessions();
+        let sessions = context.management.apps.app_state_sessions();
         let conversation = &context.identity.conversation_key;
         // A batch holds the first application's serialization lane throughout.
         // Refuse a different application's id at its step rather than acting
@@ -2473,7 +2478,7 @@ where
             consent,
             ..
         } = context;
-        let sessions = management.app_state_sessions().clone();
+        let sessions = management.apps.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
         let (handle, bundle_identity, pid, generation) =
             match sessions.resolve(&conversation_key, &element_id) {
@@ -2576,7 +2581,7 @@ where
             consent,
             ..
         } = context;
-        let sessions = management.app_state_sessions().clone();
+        let sessions = management.apps.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
         let image_unknown = || {
             json!({
@@ -2636,7 +2641,7 @@ where
         let window_number = geometry.map(|(number, _)| number);
         let imaged_window =
             geometry.and_then(|(number, frame)| frame.map(|frame| ImagedWindow { number, frame }));
-        let application_name = management.application_name(&grant);
+        let application_name = management.apps.application_name(&grant);
         let mut reply = self
             .press_and_diff(
                 PressCall {
@@ -2685,7 +2690,7 @@ where
             clock,
             now_ms,
         } = context;
-        let sessions = management.app_state_sessions().clone();
+        let sessions = management.apps.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
         let (handle, bundle_identity, pid, generation) =
             match sessions.resolve(&conversation_key, &parsed.element_id) {
@@ -2815,7 +2820,7 @@ where
             )
             .await;
         if let Some(mut refusal) =
-            foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
+            foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
         {
             admission.decorate(&mut refusal);
             return refusal;
@@ -2824,17 +2829,19 @@ where
         let settle = settle_bound(ComputerCapability::WriteText);
         // The preview shows the addressed element's own window, whether or
         // not it is the focused one.
-        let arrival = self.badges(management.application_name(&grant)).schedule(
-            super::cursor::Identity::current(identity.agent_project_id.clone()),
-            cerebellum_computer::cursor::CursorKind::Write,
-            grant.clone(),
-            super::cursor::ReadAim {
-                preferred: Some(handle.clone()),
-                focused: None,
-            },
-            None,
-            super::cursor::WindowChoice::Element,
-        );
+        let arrival = self
+            .badges(management.apps.application_name(&grant))
+            .schedule(
+                super::cursor::Identity::current(identity.agent_project_id.clone()),
+                cerebellum_computer::cursor::CursorKind::Write,
+                grant.clone(),
+                super::cursor::ReadAim {
+                    preferred: Some(handle.clone()),
+                    focused: None,
+                },
+                None,
+                super::cursor::WindowChoice::Element,
+            );
         let watch = arrival.watch();
         if let Err(held) = self
             .hold_for_badge(
@@ -2999,7 +3006,7 @@ where
         acts_on: ActsOn,
     ) -> Option<Value> {
         let source = self.app_state_source.clone();
-        let sessions = management.app_state_sessions().clone();
+        let sessions = management.apps.app_state_sessions().clone();
         let conversation_key = conversation_key.to_string();
         let checked = grant.clone();
         let check = move || {
@@ -3020,7 +3027,7 @@ where
         }
         match change {
             Ok(Ok(PersonCheck::Changed(change))) => Some(state_changed_by_person_reply(
-                &management.application_name(grant),
+                &management.apps.application_name(grant),
                 change,
             )),
             Ok(Ok(PersonCheck::Unreadable)) => Some(person_change_unreadable_reply()),
@@ -3106,7 +3113,7 @@ where
                 .await
             {
                 Ok((grant, admission)) => SessionAdmission::Admitted(grant, admission),
-                Err(crate::management::AppRefusal::Resolution(reply)) => {
+                Err(crate::computer_capability::apps::AppRefusal::Resolution(reply)) => {
                     let reason = match reply["reason"].as_str() {
                         Some("no_supported_session") => "no_supported_session",
                         Some("operator_app_blocked") => "operator_app_blocked",
@@ -3116,10 +3123,10 @@ where
                     };
                     SessionAdmission::Refused(super::linux::semantic_element_refusal(reason))
                 }
-                Err(crate::management::AppRefusal::Consent(ConsentRefusal::Cancelled)) => {
-                    SessionAdmission::Refused(cancelled_before_dispatch_reply())
-                }
-                Err(crate::management::AppRefusal::Consent(refusal)) => {
+                Err(crate::computer_capability::apps::AppRefusal::Consent(
+                    ConsentRefusal::Cancelled,
+                )) => SessionAdmission::Refused(cancelled_before_dispatch_reply()),
+                Err(crate::computer_capability::apps::AppRefusal::Consent(refusal)) => {
                     SessionAdmission::Refused(refusal.reply(None))
                 }
             };
@@ -3267,7 +3274,7 @@ where
             )
             .await;
         if let Some(refusal) =
-            foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
+            foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
         {
             return PressDone::alone(refusal);
         }
@@ -3294,7 +3301,7 @@ where
         }
         // The preview shows the pressed element's own window: for a point
         // press, the element found under the point.
-        let badges = self.badges(management.application_name(&grant));
+        let badges = self.badges(management.apps.application_name(&grant));
         let arrival = badges.schedule(
             cursor_identity,
             cerebellum_computer::cursor::CursorKind::Press,

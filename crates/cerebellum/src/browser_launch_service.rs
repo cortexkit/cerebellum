@@ -3523,6 +3523,7 @@ mod orphan_recovery_tests {
         assert_eq!(
             planes
                 .management
+                .profiles
                 .launch_recovery_registry()
                 .preview("project-1", None),
             Err(ClearRefusal::NotRetained)
@@ -3543,6 +3544,7 @@ mod orphan_recovery_tests {
         assert_eq!(
             planes
                 .management
+                .profiles
                 .launch_recovery_registry()
                 .preview("project-1", None),
             Err(ClearRefusal::NotReady)
@@ -3604,6 +3606,7 @@ mod orphan_recovery_tests {
         assert!(planes.launch_service.is_none());
         let (reply, question) = planes
             .management
+            .profiles
             .open_launch_recovery_clear("project-1", None, true)
             .await;
         assert!(question.is_none());
@@ -3623,11 +3626,13 @@ mod orphan_recovery_tests {
             RecoveredBrowserProcess, RecoveryPendingReason,
         };
         use crate::cingulate_client::desk::Ending;
+        use crate::computer_capability::apps::TargetResolver;
         use crate::launch_recovery::{
             ClearFailure, ClearRefusal, ProcessFact, ProcessTable, ProcessUsers,
             SystemProcessTable, Unreadable,
         };
-        use crate::management::{ClearSettlement, ManagementPlane, TargetResolver};
+        use crate::management::ManagementPlane;
+        use crate::profile::managed::ClearSettlement;
         use crate::test_support::HANG_GUARD;
         use cerebellum_core::identity::{AcceptedBindFacts, RouteIdentity, SessionKind};
         use cerebellum_core::journal::InMemoryJournalStorage;
@@ -3870,6 +3875,7 @@ mod orphan_recovery_tests {
             async fn ask(&self) -> (Value, String) {
                 let (reply, question) = self
                     .plane
+                    .profiles
                     .open_launch_recovery_clear(PROJECT, None, true)
                     .await;
                 let question = question.unwrap_or_else(|| panic!("no question: {reply}"));
@@ -3882,6 +3888,7 @@ mod orphan_recovery_tests {
             async fn refusal(&self) -> Value {
                 let (reply, question) = self
                     .plane
+                    .profiles
                     .open_launch_recovery_clear(PROJECT, None, true)
                     .await;
                 assert!(question.is_none(), "a refused clear asked anyway: {reply}");
@@ -4022,6 +4029,7 @@ mod orphan_recovery_tests {
                 .process_table = Arc::new(ScopedTable::system());
             let plane = ManagementPlane::new(Arc::new(NoTargets));
             assert!(plane
+                .profiles
                 .launch_recovery_registry()
                 .publish(service.recovery.clone()));
             let fixture = Fixture {
@@ -4220,6 +4228,7 @@ mod orphan_recovery_tests {
             // registry is empty, which means "not looked yet".
             let unpublished = ManagementPlane::new(Arc::new(NoTargets));
             let (reply, question) = unpublished
+                .profiles
                 .open_launch_recovery_clear(PROJECT, None, true)
                 .await;
             assert!(question.is_none());
@@ -4232,12 +4241,14 @@ mod orphan_recovery_tests {
             let fixture = retained(RecoveryPendingReason::AttestationUntrusted);
             let (reply, question) = fixture
                 .plane
+                .profiles
                 .open_launch_recovery_clear("project-2", None, true)
                 .await;
             assert!(question.is_none());
             assert_eq!(reply["reason"], "not_retained", "{reply}");
             let (reply, _) = fixture
                 .plane
+                .profiles
                 .open_launch_recovery_clear(PROJECT, Some(SEQUENCE + 1), true)
                 .await;
             assert_eq!(reply["reason"], "not_retained", "{reply}");
@@ -4348,6 +4359,7 @@ mod orphan_recovery_tests {
             state.process_table = Arc::new(table);
             fixture
                 .plane
+                .profiles
                 .launch_recovery_registry()
                 .publish(service.recovery.clone());
             fixture
@@ -4416,6 +4428,7 @@ mod orphan_recovery_tests {
             assert_eq!(
                 fixture
                     .plane
+                    .profiles
                     .settle_launch_recovery_clear(&ask_id, Some(&json!({"decision": "keep"})))
                     .await,
                 ClearSettlement::Kept
@@ -4423,6 +4436,7 @@ mod orphan_recovery_tests {
             fixture.assert_still_held(RecoveryPendingReason::AttestationUntrusted, "after");
             let (reply, _) = fixture
                 .plane
+                .profiles
                 .open_launch_recovery_clear(PROJECT, None, true)
                 .await;
             assert_eq!(reply["previous_answer"]["outcome"], "kept", "{reply}");
@@ -4477,6 +4491,7 @@ mod orphan_recovery_tests {
                 assert_eq!(
                     fixture
                         .plane
+                        .profiles
                         .settle_launch_recovery_clear_ending_at(&ask_id, &ending, ended_at)
                         .await,
                     settlement,
@@ -4485,6 +4500,7 @@ mod orphan_recovery_tests {
                 fixture.assert_still_held(RecoveryPendingReason::AttestationUntrusted, outcome);
                 let (reply, _) = fixture
                     .plane
+                    .profiles
                     .open_launch_recovery_clear(PROJECT, None, true)
                     .await;
                 let previous = &reply["previous_answer"];
@@ -4511,6 +4527,7 @@ mod orphan_recovery_tests {
             assert_eq!(
                 fixture
                     .plane
+                    .profiles
                     .settle_launch_recovery_clear_at(&ask_id, Some(&clear()), late)
                     .await,
                 ClearSettlement::Cleared { sequence: SEQUENCE }
@@ -4522,16 +4539,19 @@ mod orphan_recovery_tests {
             let (_, ask_id) = fixture.ask().await;
             let restarted = ManagementPlane::new(Arc::new(NoTargets));
             restarted
+                .profiles
                 .launch_recovery_registry()
                 .publish(fixture.service.recovery.clone());
             assert_eq!(
                 restarted
+                    .profiles
                     .settle_launch_recovery_clear(&ask_id, Some(&clear()))
                     .await,
                 ClearSettlement::UnknownAsk
             );
             assert_eq!(
                 restarted
+                    .profiles
                     .settle_launch_recovery_clear("browser-grant-consent-1", Some(&clear()))
                     .await,
                 ClearSettlement::UnknownAsk
@@ -4540,9 +4560,14 @@ mod orphan_recovery_tests {
             // start asked. The pending record carries the module's startup id,
             // so an old answer cannot clear a launch record that the current
             // startup recovery kept active.
-            restarted.copy_pending_clear_for_test(&fixture.plane, &ask_id, "el_previous_start");
+            restarted.profiles.copy_pending_clear_for_test(
+                &fixture.plane.profiles,
+                &ask_id,
+                "el_previous_start",
+            );
             assert_eq!(
                 restarted
+                    .profiles
                     .settle_launch_recovery_clear("el_previous_start", Some(&clear()))
                     .await,
                 ClearSettlement::AskedByEarlierStart
@@ -4577,6 +4602,7 @@ mod orphan_recovery_tests {
             assert_eq!(
                 fixture
                     .plane
+                    .profiles
                     .settle_launch_recovery_clear(&ask_id, Some(&clear()))
                     .await,
                 ClearSettlement::Cleared { sequence: SEQUENCE }
@@ -4586,6 +4612,7 @@ mod orphan_recovery_tests {
             fixture.launch("after-clear").expect("launch after clear");
             let (reply, _) = fixture
                 .plane
+                .profiles
                 .open_launch_recovery_clear(PROJECT, None, true)
                 .await;
             assert_eq!(reply["reason"], "not_retained", "{reply}");
@@ -4623,6 +4650,7 @@ mod orphan_recovery_tests {
             assert_eq!(
                 fixture
                     .plane
+                    .profiles
                     .settle_launch_recovery_clear(&ask_id, Some(&clear()))
                     .await,
                 ClearSettlement::Cleared { sequence: SEQUENCE }
@@ -4648,6 +4676,7 @@ mod orphan_recovery_tests {
             let namer = ProfileNamer::sleeping(&fixture.profile_directory.0);
             let settlement = fixture
                 .plane
+                .profiles
                 .settle_launch_recovery_clear(&ask_id, Some(&clear()))
                 .await;
             let ClearSettlement::Failed(ClearFailure::Refused(ClearRefusal::ProfileInUse { pid })) =
@@ -4676,6 +4705,7 @@ mod orphan_recovery_tests {
             assert_eq!(
                 fixture
                     .plane
+                    .profiles
                     .settle_launch_recovery_clear(&ask_id, Some(&clear()))
                     .await,
                 ClearSettlement::Failed(ClearFailure::Terminalization { sequence: SEQUENCE })

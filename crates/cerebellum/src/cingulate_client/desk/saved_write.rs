@@ -28,7 +28,7 @@ use crate::authorization::HazardClass;
 use crate::cingulate_client::answer_time::Moment;
 use crate::cingulate_client::live_call::SessionKey;
 use crate::computer_grants::{app_writes, AppIdentity};
-use crate::management::website_writes;
+use crate::website_grants::website_writes;
 
 const FORMAT: u64 = 1;
 

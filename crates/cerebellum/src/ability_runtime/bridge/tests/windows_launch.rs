@@ -1,11 +1,8 @@
 use super::*;
 use crate::ability_runtime::{test_guest::scripted, tests::guard};
 use crate::cingulate_client::wire::Execution;
-use crate::terminal_arbiter::{
-    approved_app_cards,
-    windows_launch::{image_refusal_reply, resume_failure_reply},
-    TerminalCause,
-};
+use crate::computer_capability::app_launch::{image_refusal_reply, resume_failure_reply};
+use crate::terminal_arbiter::{approved_app_cards, TerminalCause};
 use crate::RouteIdentity;
 use std::future::Future;
 use std::pin::Pin;

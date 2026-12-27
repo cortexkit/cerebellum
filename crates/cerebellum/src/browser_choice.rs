@@ -80,7 +80,7 @@ pub(crate) fn publish_startup_with(
         open(
             timing.into_pathless_config(),
             JournalPersistence::Durable,
-            &planes.management.launch_recovery_registry(),
+            &planes.management.profiles.launch_recovery_registry(),
         );
     }
 }

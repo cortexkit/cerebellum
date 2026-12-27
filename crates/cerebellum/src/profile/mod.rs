@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 mod doctor;
 pub(crate) mod legacy_activity;
+pub mod managed;
 use sha2::{Digest, Sha256};
 
 /// The immutable, bundled browser-profile registry artifact shipped with the crate.

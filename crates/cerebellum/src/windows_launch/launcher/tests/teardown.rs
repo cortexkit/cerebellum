@@ -834,7 +834,7 @@ fn assert_clear_is_read_only(home: &Path, planes: &Planes, pending: &AuthorizedL
         )
     };
     let before = read();
-    let registry = planes.management.launch_recovery_registry();
+    let registry = planes.management.profiles.launch_recovery_registry();
     let reason = registry.preview(PROJECT, Some(1)).unwrap_err();
     assert_eq!(reason.reason_code(), "process_table_unreadable");
     let preview = ClearPreview {

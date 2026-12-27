@@ -139,8 +139,10 @@ impl Fixture {
     }
 
     fn with_planes(mut planes: Planes, source: Arc<FakeStore>) -> Self {
-        Arc::get_mut(&mut planes.management).unwrap().ability_grants =
-            Some(Arc::new(AbilityGrants::in_memory()));
+        Arc::get_mut(&mut planes.management)
+            .unwrap()
+            .abilities
+            .ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
         let service = ScriptedCingulate::new().accept_execution_reports();
         service.report_features(Some(CingulateFeatures {
             card_picks: true,
@@ -156,7 +158,12 @@ impl Fixture {
     }
 
     fn store(&self) -> &AbilityGrants {
-        self.planes.management.ability_grants.as_ref().unwrap()
+        self.planes
+            .management
+            .abilities
+            .ability_grants
+            .as_ref()
+            .unwrap()
     }
 
     fn seed(&self, agent: &str) {
@@ -319,8 +326,13 @@ async fn native_events_read_rechecks_its_original_grant_before_reading() {
     fixture.head();
     fixture.seed(AGENT);
     let management = Arc::get_mut(&mut fixture.planes.management).unwrap();
-    let store = management.ability_grants.as_ref().unwrap().clone();
-    management.abilities.before_read = Some(Arc::new(move || {
+    let store = management
+        .abilities
+        .ability_grants
+        .as_ref()
+        .unwrap()
+        .clone();
+    management.abilities.abilities.before_read = Some(Arc::new(move || {
         let mut row = store.snapshot(AGENT, CALENDAR).unwrap().row.unwrap();
         store.revoke(AGENT, CALENDAR).unwrap();
         row.picks
@@ -351,6 +363,7 @@ fn calendar_unit(fixture: &Fixture) -> &SourceUnit {
     fixture
         .planes
         .management
+        .abilities
         .abilities
         .units
         .for_token(Token::Calendar)

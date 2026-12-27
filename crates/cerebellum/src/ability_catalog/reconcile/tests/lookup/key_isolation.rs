@@ -53,7 +53,10 @@ async fn package_host_release_key_isolated() {
     });
     let mut planes = planes(&home, &install);
     planes.catalog = Some(consumer.clone());
-    Arc::get_mut(&mut planes.management).unwrap().abilities = crate::ability::fake_calendar_plane();
+    Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .abilities = crate::ability::fake_calendar_plane();
     let consent = ScriptedCingulate::new();
     planes.consent = Arc::new(ConsentDesk::new(Arc::new(consent.clone())));
 

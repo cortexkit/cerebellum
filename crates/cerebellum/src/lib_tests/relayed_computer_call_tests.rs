@@ -11,7 +11,7 @@ const APP: &str = "com.example.Editor";
 
 struct Running;
 
-impl management::TargetResolver for Running {
+impl crate::computer_capability::apps::TargetResolver for Running {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
         TargetResolution::Resolved(ProcessGrant {
             pid: 4242,
@@ -266,6 +266,7 @@ async fn flow_persistent_app_grant_reads_and_missing_grant_never_reads() {
         // only the owner's persistent app grant may.
         planes
             .management
+            .apps
             .computer_grants()
             .seed_conversation_app_for_test("test-session", APP);
         planes.computer_admitted =
@@ -404,6 +405,7 @@ async fn flow_persistent_app_grant_reads_and_missing_grant_never_reads() {
         if granted {
             planes
                 .management
+                .apps
                 .computer_grants()
                 .seed_takeover_for_test("test-project");
             let keys = json!({"name":"computer_use","arguments":{"action":"keys","target":APP,"keys":["command","s"]}});
@@ -457,9 +459,10 @@ async fn flow_takeover_refuses_even_with_existing_takeover_grant() {
     bind_basal_flow(&planes, &tx, &mut rx).await;
     planes
         .management
+        .apps
         .computer_grants()
         .seed_takeover_for_test("test-project");
-    let image_id = planes.management.app_state_sessions().register_image(
+    let image_id = planes.management.apps.app_state_sessions().register_image(
         "test-session",
         cerebellum_computer::app_state::session::RegisteredImage {
             bundle_identity: APP.into(),

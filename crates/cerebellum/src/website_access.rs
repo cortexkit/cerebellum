@@ -3,7 +3,7 @@
 use crate::authorization::{
     HazardClass, Severity, COMPOSE, MAX_GRANTABLE_TIER, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE,
 };
-use crate::management::BrowserGrantChoice;
+use crate::website_grants::BrowserGrantChoice;
 use std::collections::BTreeSet;
 
 /// The default here is for settings that can't be read: nobody knows then whether the

@@ -20,6 +20,7 @@ async fn ask_website(planes: &Planes) -> String {
         let mut session = planes.consent.session(&live).await.unwrap();
         let management = &planes.management;
         let (_, question) = management
+            .websites
             .open_browser_grant_at_tier(
                 &facts.identity.conversation_key,
                 vec![SITE.into()],
@@ -33,6 +34,7 @@ async fn ask_website(planes: &Planes) -> String {
         let mut question = question.expect("a card about the website");
         let timing = WebsiteTiming::InAdvance;
         management
+            .websites
             .freeze_browser_offer(&mut question, &session, timing, planes.approval_settings())
             .unwrap();
         let raised = browser_consent::raise(
@@ -494,7 +496,7 @@ impl AppCode for OtherSigner {
     }
 }
 
-impl crate::management::TargetResolver for Replaced {
+impl crate::computer_capability::apps::TargetResolver for Replaced {
     fn resolve(&self, bundle: &str) -> TargetResolution {
         app::Running.resolve(bundle)
     }

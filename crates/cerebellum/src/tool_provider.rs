@@ -104,7 +104,7 @@ fn mail_address_definition(planes: &Planes) -> Option<Arc<CatalogTool>> {
         );
         Arc::new(definition.with_emits_events(false))
     });
-    mail_address::tool::served(planes.management.abilities.platform)
+    mail_address::tool::served(planes.management.abilities.abilities.platform)
         .then(|| Arc::clone(&DEFINITION))
 }
 

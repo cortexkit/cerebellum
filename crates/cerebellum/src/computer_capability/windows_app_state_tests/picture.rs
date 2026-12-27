@@ -66,6 +66,7 @@ async fn wire_picture_is_scaled_and_registered_to_the_fixture_hwnd() {
         .unwrap_or_else(|| panic!("{reply}"));
     let (hwnd, frame) = planes
         .management
+        .apps
         .app_state_sessions()
         .image_window_geometry("test-session", id)
         .expect("framed image");
@@ -84,6 +85,7 @@ async fn wire_picture_is_scaled_and_registered_to_the_fixture_hwnd() {
     );
     let image = planes
         .management
+        .apps
         .app_state_sessions()
         .resolve_image("test-session", id)
         .unwrap();

@@ -1285,7 +1285,7 @@ async fn classic_still_elicits_a_consent_card() {
     let mut planes = service.install(planes(true));
     planes.management = std::sync::Arc::new(
         cerebellum::management::ManagementPlane::new(std::sync::Arc::new(
-            cerebellum::management::PlatformResolver::new(),
+            cerebellum::computer_capability::apps::PlatformResolver::new(),
         ))
         .with_agent_grants(std::sync::Arc::new(
             cerebellum::agent_grants::AgentGrants::in_memory(Some("catalog-test-machine".into())),

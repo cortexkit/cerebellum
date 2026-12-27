@@ -2074,7 +2074,7 @@ impl ComputerGrants {
             .park_guard
             .as_ref()
             .map(|guard| guard.park_on_consent());
-        let _park_clock = crate::computer_capability::park_clock();
+        let _park_clock = crate::runtime::clock::park_clock();
         let mut drain = context.drain.clone();
         let cancelled = async {
             tokio::select! {
@@ -2429,7 +2429,7 @@ impl ComputerGrants {
                 .park_guard
                 .as_ref()
                 .map(|guard| guard.park_on_consent());
-            let _park_clock = crate::computer_capability::park_clock();
+            let _park_clock = crate::runtime::clock::park_clock();
             let mut drain = request.drain.clone();
             let cancelled = async {
                 tokio::select! {

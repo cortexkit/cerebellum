@@ -37,7 +37,7 @@ async fn assert_gets_nothing_new(planes: &Planes, agent: &str) {
     assert!(!planes
         .deleted_fonsos
         .admit_launch(&planes.sessions, &identity));
-    let abilities = planes.management.ability_grants.as_ref().unwrap();
+    let abilities = planes.management.abilities.ability_grants.as_ref().unwrap();
     let mut row = ability_row(agent);
     row.ability = "@cortexkit/ability-contacts".into();
     let stamp = abilities.snapshot(agent, &row.ability).unwrap().stamp;
@@ -252,9 +252,10 @@ async fn allowed(planes: &Planes, agent: &str) -> Vec<&'static str> {
         severity: crate::authorization::Severity::new(1, false, false),
         hazards: Default::default(),
     };
-    let abilities = management.ability_grants.as_ref().unwrap();
+    let abilities = management.abilities.ability_grants.as_ref().unwrap();
     let to = ["reader@example.org".to_owned()];
     let email = management
+        .abilities
         .email_rules
         .evaluate(
             SendScope {
@@ -282,11 +283,10 @@ async fn allowed(planes: &Planes, agent: &str) -> Vec<&'static str> {
         ("website", grants.authorize(&holder, website).is_some()),
         (
             "app",
-            management.computer_grants().has_exact_standing_app_grant(
-                agent,
-                "com.example.notes",
-                "signed requirement",
-            ),
+            management
+                .apps
+                .computer_grants()
+                .has_exact_standing_app_grant(agent, "com.example.notes", "signed requirement"),
         ),
         (
             "ability",
@@ -301,6 +301,7 @@ async fn allowed(planes: &Planes, agent: &str) -> Vec<&'static str> {
         (
             "listed email rule",
             !management
+                .abilities
                 .email_rules
                 .list_for_permissions(Some(agent))
                 .await
@@ -343,7 +344,7 @@ async fn allow_more(planes: &Planes, agent: &str) {
         row.designated_requirement = None;
         grants.upsert(row, grants.now_ms()).unwrap();
     }
-    let rules = &planes.management.email_rules;
+    let rules = &planes.management.abilities.email_rules;
     for rule in rules.list(Some(agent)).await.unwrap() {
         if rule.effect == Effect::Block {
             assert!(rules.revoke(&rule.rule_id).await.unwrap());

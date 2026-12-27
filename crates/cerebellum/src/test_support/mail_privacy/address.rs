@@ -79,16 +79,16 @@ impl Fixture {
             crate::wall_clock_ms(),
         ));
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.abilities = AbilityPlane::for_mail_privacy_test();
-        management.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
-        management.email_fixture.self_id =
+        management.abilities.abilities = AbilityPlane::for_mail_privacy_test();
+        management.abilities.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
+        management.abilities.email_fixture.self_id =
             ComputerId::from_connected_devices_self(super::MACHINE.into());
-        management.email_rules = email_rules::Store::isolated_disk(rules);
+        management.abilities.email_rules = email_rules::Store::isolated_disk(rules);
         #[cfg(mail_address_reviewed)]
         {
             let mut fake = super::Fake::default();
             fake.correspondents = Some((ADDRESS, SENDER));
-            management.ability_access_fixture.reply_to_mail = Some(fake.reply_driver());
+            management.abilities.ability_access_fixture.reply_to_mail = Some(fake.reply_driver());
         }
         let service = ScriptedCingulate::new().accept_execution_reports();
         service.report_features(Some(CingulateFeatures {

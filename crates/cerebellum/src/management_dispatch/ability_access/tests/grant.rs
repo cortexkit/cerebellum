@@ -31,6 +31,7 @@ async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the
     f.planes.catalog = Some(home.consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = Some(grant_store(&catalog).clone());
     let (writer, mut outgoing) = mpsc::channel(8);
     let offer = choices(&f, ROOT).await;
@@ -69,6 +70,7 @@ async fn a_grant_whose_marker_write_fails_still_succeeds_and_publishes() {
     f.planes.catalog = Some(home.consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_grants = Some(grant_store(&catalog).clone());
     mark_withdrawn(&catalog, AGENT);
     fail_marker_writes(&catalog);
@@ -266,6 +268,7 @@ fn example(f: &mut Fixture) -> Arc<Mutex<Option<Value>>> {
     let manifest = Arc::new(Mutex::new(Some(manifest)));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_access_fixture
         .resolve = Some(Box::new({
         let manifest = manifest.clone();
@@ -350,6 +353,7 @@ async fn invalid_summary_is_audited_without_sending_a_check() {
     let f = Fixture::new();
     f.planes
         .management
+        .abilities
         .set_ability_fleet_identity(FleetIdentity::for_test(Fleet("x".repeat(200))));
     let offer = choices(&f, ABILITY).await;
     let refusal = json!({"outcome":"operator_confirmation_unavailable", "detail":{"reason":"summary_invalid"}});
@@ -368,7 +372,9 @@ async fn confirmed_grant_preserves_displayed_app_after_manifest_reorder() {
     let mut f = Fixture::new();
     let manifest = example(&mut f);
     let management = Arc::clone(&f.planes.management);
-    management.set_ability_fleet_identity(FleetIdentity::for_test(Fleet("Lin".into())));
+    management
+        .abilities
+        .set_ability_fleet_identity(FleetIdentity::for_test(Fleet("Lin".into())));
     let offer = choices(&f, EXAMPLE).await;
     assert_eq!(
         offer["sections"][0]["options"][0]["label"],
@@ -420,7 +426,12 @@ async fn revoke_invalidates_the_old_invocation_before_confirmation_and_regrant()
     let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
     let before = f.store().snapshot(AGENT, ABILITY).unwrap();
     let guard = InvocationGuard::bind(
-        f.planes.management.ability_grants.as_ref().unwrap(),
+        f.planes
+            .management
+            .abilities
+            .ability_grants
+            .as_ref()
+            .unwrap(),
         before.row.as_ref().unwrap(),
         before.stamp,
         AbilityVersion::from_package(&package),
@@ -654,6 +665,7 @@ async fn management_cancel_after_confirmation_cannot_commit() {
     let release = Arc::new(tokio::sync::Notify::new());
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
+        .abilities
         .ability_access_fixture
         .before_grant_commit = Some(Arc::new({
         let (entered, release) = (entered.clone(), release.clone());

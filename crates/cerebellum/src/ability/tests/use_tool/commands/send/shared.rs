@@ -65,6 +65,7 @@ async fn is_listed(f: &Fixture, id: &str) -> bool {
     let listed = f
         .planes
         .management
+        .abilities
         .email_rules
         .shared_rules()
         .listed()
@@ -249,7 +250,7 @@ async fn a_removal_on_the_page_during_the_handover_is_unconfirmed_until_mail_has
         );
         assert!(is_listed(&f, &id).await, "{time}");
         // It allows nothing more.
-        let rules = f.planes.management.email_rules.shared_rules();
+        let rules = f.planes.management.abilities.email_rules.shared_rules();
         assert!(rules.allows().await.is_empty(), "{time}");
         let feed = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &id);
         assert!(feed.await.is_none(), "{time}: confirmed during the send");
@@ -318,7 +319,7 @@ async fn no_email_passes_on_a_permission_that_a_finished_step_has_taken_away() {
     let fake = Fake::default();
     let f = rig_for(&fake, false);
     let (phone, _) = allowed(&f).await;
-    let rules = &f.planes.management.email_rules;
+    let rules = &f.planes.management.abilities.email_rules;
     let cutoff = tokio::time::Instant::now() + Duration::from_secs(10);
     let held = rules.lock_commit_rules(cutoff).await.unwrap();
     let removal = phone.remove_everywhere(20, YES);
@@ -340,7 +341,7 @@ async fn a_call_is_told_what_helps_when_the_shared_file_cant_be_read() {
     let fake = Fake::default();
     let f = rig_for(&fake, true);
     add(&f, Effect::Allow).await;
-    let rules = f.planes.management.email_rules.shared_rules();
+    let rules = f.planes.management.abilities.email_rules.shared_rules();
     let mut locked = rules.lock().await;
     locked.hold_back("No email was sent. Tell the person what helps.");
     drop(locked);

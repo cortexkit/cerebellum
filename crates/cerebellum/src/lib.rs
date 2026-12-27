@@ -16,11 +16,20 @@
 mod control;
 mod management_dispatch;
 mod planes;
+mod runtime;
 mod tool_dispatch;
 
-pub use control::RouteBindings;
 use control::*;
 use management_dispatch::*;
+use planes::isolated_test_planes;
+#[cfg(test)]
+use planes::RouteTestHandler;
+pub use planes::{JournalPersistence, PlaneJournalStorage, Planes};
+pub use runtime::bind_facts::{AcceptedBindFacts, RouteBindings};
+use runtime::clock::wall_clock_ms;
+pub use runtime::clock::wall_clock_ms_for_test;
+pub use runtime::error::ModuleError;
+use runtime::replies::{send, send_route_error, send_tool_response, tool_response_frame};
 pub use tool_dispatch::handle_browser_consent_deadline_for_test;
 use tool_dispatch::*;
 
@@ -122,6 +131,7 @@ mod removal_reports;
 #[cfg(all(windows, not(windows_agent_browser_reviewed)))]
 use cortexkit_doctor as _;
 // Executable fixtures assert Unix modes and inode reuse.
+mod ability_access;
 mod broker_scopes;
 mod channel_route;
 #[cfg(all(test, unix))]
@@ -186,6 +196,7 @@ mod permission_files;
 mod permission_notice;
 mod permission_scope;
 mod permission_setup;
+pub mod website_grants;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use computer_capability::keyboard_layout::{
@@ -203,9 +214,8 @@ pub mod profile;
 pub mod profile_custody;
 pub mod public_suffix;
 mod registration;
-mod release_inputs;
 mod request_cancellations;
-pub use release_inputs::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
+pub use runtime::release::{ComputerReleaseInputs, ABILITY_PACKAGE_HOST_REVIEW_REVISION};
 mod restored;
 #[cfg(test)]
 mod result_negotiation_tests;
@@ -239,12 +249,12 @@ mod webp;
 mod website_access;
 pub mod wire;
 
+use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::collections::BTreeSet;
-use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -259,15 +269,17 @@ use crate::management::ManagementPlane;
 use crate::management_bounds::{
     close_idle_for_import_off_task, on_call_blocking_pool, spawn_handoff_poll, HandoffSettle,
 };
-use crate::release_inputs::compiled_release_inputs;
 use cerebellum_core::identity::RouteSurface;
+use runtime::release::compiled_release_inputs;
 use socket2::{SockRef, TcpKeepalive};
 use subc_protocol::session::{
     ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
 };
+#[cfg(test)]
+use subc_protocol::Priority;
 use subc_protocol::{
-    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
-    PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
+    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, PROTOCOL_VERSION,
+    SUBC_MODULE_ID_ENV,
 };
 use subc_transport::{read_frame, write_frame};
 use tokio::io::AsyncRead;
@@ -298,8 +310,7 @@ pub use cerebellum_core::health::HealthState;
 #[cfg(feature = "test-observer")]
 pub use cerebellum_core::identity::{take_test_observations, IdentityResolutionObservation};
 pub use cerebellum_core::identity::{
-    AcceptedBindFacts, LogicalProfileKey, ProfileDisposition, ProfileResolution, RouteIdentity,
-    SessionKind,
+    LogicalProfileKey, ProfileDisposition, ProfileResolution, RouteIdentity, SessionKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,9 +345,8 @@ const TCP_KEEPALIVE_RETRIES: u32 = 4;
 pub use computer::platform::StartupProbeInput;
 pub use computer::platform::{
     CapabilityAdvertisementContext as ComputerCapabilityAdvertisementContext,
-    CapabilityDeclaration as ComputerCapabilityDeclaration,
-    ImmutableReleaseInputs as ComputerReleaseInputs, PermissionLiveness, PermissionLivenessReport,
-    PermissionProbeResult, PermissionService, StartupCapabilityProbe,
+    CapabilityDeclaration as ComputerCapabilityDeclaration, PermissionLiveness,
+    PermissionLivenessReport, PermissionProbeResult, PermissionService, StartupCapabilityProbe,
 };
 
 /// A release gate outcome preserves the difference between an input that has not
@@ -826,7 +836,8 @@ fn canonical_computer_declarations(
     // evidence agree, without changing driver-level review declarations. This
     // is a compile-time fact, not a probe of the person's grants or permissions.
     #[cfg(target_os = "macos")]
-    let has_app_reader = management::PlatformResolver::HAS_APP_IDENTITY_READER;
+    let has_app_reader =
+        crate::computer_capability::apps::PlatformResolver::HAS_APP_IDENTITY_READER;
     #[cfg(windows)]
     let has_app_reader = windows_desktop::has_app_reader(context);
     #[cfg(any(target_os = "macos", windows))]
@@ -1292,7 +1303,7 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
     // Knowing the action name is not enough: the build needs a computer
     // handler and an identity reader to authorize app grants.
     let computer = cfg!(target_os = "macos")
-        && management::PlatformResolver::HAS_APP_IDENTITY_READER
+        && crate::computer_capability::apps::PlatformResolver::HAS_APP_IDENTITY_READER
         && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some());
     (browser || computer || name == flat_tools::ABILITY_USE).then_some(name)
 }
@@ -1500,6 +1511,7 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
         if ended {
             planes
                 .management
+                .apps
                 .computer_grants()
                 .revoke_process_scopes(|scope| scope == &key);
         }
@@ -1559,12 +1571,16 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             .awaiting_execution_sessions()
             .contains(&session);
         #[cfg(windows)]
-        let consent_waiting =
-            consent_waiting || planes.management.has_windows_rebind_refusals(&session);
+        let consent_waiting = consent_waiting
+            || planes
+                .management
+                .profiles
+                .has_windows_rebind_refusals(&session);
         let held_waiting = planes.calls.has_pending_scope(&held_scope_identity(&key));
         #[cfg(any(windows, test))]
         let approval_needs_cleanup = planes
             .management
+            .apps
             .computer_grants()
             .has_live_process_approvals(&key);
         #[cfg(not(any(windows, test)))]
@@ -1772,6 +1788,7 @@ async fn scope_epoch_admits_bind(
                 let current = scope_watch::ScopeKey::from_stamp(&stamp);
                 planes
                     .management
+                    .apps
                     .computer_grants()
                     .revoke_process_scopes(|scope| scope.precedes(&current));
             }
@@ -1812,6 +1829,7 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
     planes.browser_resumes.cancel_conversation(conversation_key);
     planes
         .management
+        .apps
         .computer_grants()
         .forget_conversation_questions(conversation_key);
     let sessions: Vec<_> = planes
@@ -1852,6 +1870,7 @@ async fn revoke_scope(planes: &Planes, conversations: &std::collections::BTreeSe
     for conversation_key in conversations {
         planes
             .management
+            .websites
             .end_browser_conversation(conversation_key)
             .await;
         planes.management.end_conversation(conversation_key);
@@ -2317,19 +2336,21 @@ fn prepare_module(
                 config.module_id.clone(),
             ))),
     );
-    planes.management.set_ability_fleet_identity(
+    planes.management.abilities.set_ability_fleet_identity(
         ability_grants::card_text::FleetIdentity::supervised(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         ),
     );
-    let _ = planes
-        .management
-        .email_computer
-        .set(email_rules::ComputerReader::supervised(
-            config.connection_file_path.clone(),
-            config.module_id.clone(),
-        ));
+    let _ =
+        planes
+            .management
+            .abilities
+            .email_computer
+            .set(email_rules::ComputerReader::supervised(
+                config.connection_file_path.clone(),
+                config.module_id.clone(),
+            ));
     let fleet = &planes.management.agent_grants().fleet;
     fleet.set_carrier(Arc::new(fleet_permissions::ConnectedDevices::supervised(
         config.connection_file_path.clone(),
@@ -3091,192 +3112,6 @@ fn decode_hello_ack(
     }
 }
 
-#[cfg(test)]
-type RouteTestHandler =
-    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
-
-/// The long-lived state a running module serves requests from.
-///
-/// Bundled rather than passed separately because these travel together
-/// everywhere: the loop, the frame dispatcher, and each surface's handler all
-/// need the same set, and threading them one by one meant every new one touched
-/// every signature in the chain.
-pub struct Planes {
-    agent_data: Arc<agent_data::Participant>,
-    catalog: Option<Arc<ability_catalog::Consumer>>,
-    deleted_fonsos: Arc<deleted_fonso::Ended>,
-    permission_setup: Arc<permission_setup::Signals>,
-    mail_address: Option<Arc<mail_address::MailWorker>>,
-    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
-    permission_notices: Arc<permission_notice::PermissionNotices>,
-    #[cfg(test)]
-    route_test_handler: Option<RouteTestHandler>,
-    /// A cursor coordinator for the frame loop's end signals, on every
-    /// platform, without building a computer plane.
-    #[cfg(test)]
-    cursor_for_test: Option<computer_capability::cursor::Coordinator>,
-    /// Explicit frame-loop fixture injection. Ordinary tests retain the native
-    /// plane and driver, rather than changing the platform for the whole suite.
-    #[cfg(all(test, target_os = "macos"))]
-    computer_for_test: Option<Arc<computer_capability::ScriptedComputerPlane>>,
-    pub health: Arc<HealthState>,
-    /// What the Fonsos did, to find faults. No action waits for it or is refused
-    /// because of it.
-    pub(crate) activity: cerebellum_core::activity::ActivityLog,
-    private_content: Arc<private_content::PrivateContent>,
-    /// Screenshot bytes a codemode program may hand to the model-call broker by handle.
-    image_handles: Arc<image_handles::ImageHandles>,
-    signed_in: Arc<browser_signed_in::SignedInDomains>,
-    cancellations: RequestCancellations,
-    operator_confirm: Arc<computer_capability::operator_confirm::Wire>,
-    run_calls: codemode::RunCalls,
-    browser_resumes: Arc<browser_held::Tasks>,
-    browser_queue: Arc<call_queue::ConversationQueue>,
-    draining: Arc<std::sync::atomic::AtomicBool>,
-    /// The same drain, as a signal a waiting task can await: a call parked on
-    /// a person's answer must stop at once when the module drains, not at the
-    /// end of its wait.
-    drain_signal: Arc<tokio::sync::watch::Sender<bool>>,
-    drain_notice: Arc<std::sync::OnceLock<(subc_protocol::RouteCloseReason, u64)>>,
-    pub routes: Arc<RouteBindings>,
-    pub browser: Arc<BrowserPlane>,
-    pub(crate) browser_choice: browser_choice::BrowserChoice,
-    browser_timing: browser_choice::BrowserTiming,
-    #[cfg(test)]
-    browser_detection_for_test: Option<management_dispatch::browser_detect::TestDetector>,
-    pub browser_config: Option<BrowserConfig>,
-    #[cfg(test)]
-    synthetic_browser_dispatch: bool,
-    runtime_browser: Option<BrowserSurface>,
-    pub sessions: browser_session::BrowserSessions,
-    pub user_browser: user_browser_bridge::UserBrowserBridge,
-    lease_clock: Arc<cerebellum_core::clock::SystemClock>,
-    pub launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>>,
-    pub management: Arc<ManagementPlane>,
-    /// Cards cerebellum raised and whether their answers have been acted on;
-    /// the registry is shared by routes and persisted by the configured store.
-    pub consent: Arc<cingulate_client::desk::ConsentDesk>,
-    /// Serializes answer-feed reads per session and calls each flow's adapter
-    /// to elect one caller to store the answer's permission or approval.
-    pub consent_drain: Arc<consent_drain::ConsentDrain>,
-    /// The user-browser site cards that calls in this process are raising or
-    /// waiting on. Only the waiting call acts on such a card's answer, so the
-    /// session drain must not withdraw these cards as abandoned.
-    pub(crate) user_browser_cards: Arc<user_browser::SiteCardHolders>,
-    approvals: Arc<std::sync::RwLock<settings::ApprovalSettings>>,
-    #[cfg(test)]
-    pub(crate) consent_test: Option<Arc<computer_grants::tests::CardService>>,
-    /// The computer plane or the single typed reason it was withheld.
-    ///
-    /// Keeping the outcome in one field prevents availability and its diagnostic
-    /// from drifting into contradictory states.
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    pub computer: Result<
-        Arc<computer_capability::RunningComputerPlane>,
-        computer_capability::ComputerPlaneUnavailable,
-    >,
-    /// The computer capabilities this build's release gates admit.
-    ///
-    /// Held so that DISPATCH can consult the same admission the manifest is
-    /// built from. Advertisement already derives from dispatchability; without
-    /// this the derivation runs one way only, and a build whose release
-    /// identifiers are unbound advertises nothing while still serving a
-    /// capability a caller names directly.
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    pub computer_admitted: Arc<std::collections::BTreeSet<String>>,
-    /// `browser.capture_login`: one capture at a time, and its residue.
-    pub capture: Arc<login_capture::CaptureModule>,
-    /// One record per call that arrived with a `call_key`, so a resend is
-    /// answered from it instead of running again.
-    pub calls: Arc<journal::call_records::CallRecords>,
-    /// Shared by keyed admissions and settlements on both tool planes. A timed
-    /// out blocking write keeps its permit until the write actually ends.
-    call_record_workers: Arc<CallRecordWorkers>,
-    egress_deadlines: Arc<ConnectionDeadlines>,
-    /// Session scopes whose routes closed and whose end is not yet settled,
-    /// and this module's channel-0 questions to the daemon about them.
-    pub scopes: Arc<scope_watch::ScopeRevocation>,
-}
-
-/// Where a plane's audit journal is written.
-///
-/// Stated at every construction site rather than defaulted. Wiring the journal
-/// with a durable default silently pointed the wire tests at the OPERATOR'S
-/// audit data -- a gate run left three real records in a directory enrolled for
-/// fleet backup, and every test passed. A default that is right for production
-/// and wrong for tests fails in the direction nobody inspects.
-///
-/// Live probes use `Isolated` too, unless they first require a scratch data
-/// home so a durability probe cannot mix its records with the operator's data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JournalPersistence {
-    /// The operator's journal under the data home.
-    Durable,
-    /// Held in memory and discarded with the plane. For tests.
-    Isolated,
-}
-
-impl JournalPersistence {
-    fn for_module(real_module: bool) -> Self {
-        if real_module {
-            Self::Durable
-        } else {
-            Self::Isolated
-        }
-    }
-
-    fn is_durable(&self) -> bool {
-        *self == Self::Durable
-    }
-}
-
-/// Where a journal that honours [`JournalPersistence`] keeps its state.
-///
-/// One storage type for both choices, so a plane's journal has the same type
-/// whichever the caller picked. The alternative, a type per choice, would have
-/// to be threaded through every plane that holds a journal, and a plane whose
-/// type only admits the filesystem is how an isolated plane kept writing to the
-/// operator's data home.
-#[derive(Clone, Debug)]
-pub enum PlaneJournalStorage {
-    /// The operator's journal file under the data home.
-    Filesystem(cerebellum_core::journal::FilesystemJournalStorage),
-    /// A journal that starts empty and is discarded with the plane.
-    InMemory(cerebellum_core::journal::InMemoryJournalStorage),
-}
-
-impl cerebellum_core::journal::JournalStorage for PlaneJournalStorage {
-    fn load(
-        &self,
-    ) -> Result<cerebellum_core::journal::DurableState, cerebellum_core::journal::StorageError>
-    {
-        match self {
-            Self::Filesystem(storage) => storage.load(),
-            Self::InMemory(storage) => storage.load(),
-        }
-    }
-
-    fn save(
-        &self,
-        state: &cerebellum_core::journal::DurableState,
-    ) -> Result<(), cerebellum_core::journal::StorageError> {
-        match self {
-            Self::Filesystem(storage) => storage.save(state),
-            Self::InMemory(storage) => storage.save(state),
-        }
-    }
-
-    fn raise_format(
-        &self,
-        format: cerebellum_core::format_floor::DurableFormat,
-    ) -> Result<(), cerebellum_core::journal::StorageError> {
-        match self {
-            Self::Filesystem(storage) => storage.raise_format(format),
-            Self::InMemory(storage) => storage.raise_format(format),
-        }
-    }
-}
-
 /// The computer capabilities a test module admits.
 ///
 /// Production reads this from the release gates. A test that went through those
@@ -3494,7 +3329,7 @@ async fn handle_frame(
             // Signal cancellation without touching call-record storage; its
             // journal settlement runs after, off this loop, behind the latch.
             planes.calls.latch_correlation(address);
-            terminal_arbiter::cancel_late_fronting_request(
+            crate::computer_capability::restore::cancel_late_fronting_request(
                 planes.cancellations.namespace(),
                 address,
             );
@@ -4132,19 +3967,6 @@ fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
     }
 }
 
-/// The wall clock the handle fixtures read, so their clock matches the one
-/// minting used.
-pub fn wall_clock_ms_for_test() -> u64 {
-    wall_clock_ms()
-}
-
-fn wall_clock_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
-}
-
 /// The line the model reads when its screenshot has no handle: the bytes were
 /// returned, but a resolve has to send them back in one frame and they are
 /// larger than that frame allows. The image itself is never re-encoded for
@@ -4199,68 +4021,6 @@ fn invalid_request_reply(field: &str, reason_code: &str) -> Value {
     })
 }
 
-async fn send_tool_response(
-    writer: &mpsc::Sender<Frame>,
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    body: Value,
-) -> Result<(), ModuleError> {
-    let response = tool_response_frame(ver, channel, epoch, corr, body)?;
-    send(writer, response).await
-}
-
-fn tool_response_frame(
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    body: Value,
-) -> Result<Frame, ModuleError> {
-    let held = codemode::held(&body);
-    let mut body = if held.is_some() {
-        let mut body = body;
-        codemode::word_held_consent(&mut body);
-        body
-    } else {
-        codemode::unsupported(body)
-    };
-    let tool_result_v1 = tool_result::RESULT_BIND
-        .try_with(|binding| {
-            binding.as_ref().is_some_and(|(tool, bind)| {
-                flat_tools::answers_in_declared_format(tool)
-                    && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                        bind.consumer_capabilities(),
-                    )
-            })
-        })
-        .unwrap_or(false);
-    let body = if tool_result_v1 {
-        tool_result::encode_with_held(body, held)?
-    } else {
-        if codemode::active() {
-            // The image handle names the same bytes, so programmes this reply
-            // can return a handle without the image being a round trip.
-            if let Some(image) = body.get_mut("image").and_then(Value::as_object_mut) {
-                image.remove("data_b64");
-            }
-        }
-        serde_json::to_vec(&body).map_err(ModuleError::Json)?
-    };
-    let response = Frame::build_with_version(
-        ver,
-        FrameType::Response,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .map_err(|e| ModuleError::Message(e.to_string()))?;
-    Ok(response)
-}
-
 /// A quarantine refusal is a result of the browser capability, checked
 /// against its frozen vocabulary; other queue refusals are route errors.
 async fn send_queue_refusal(
@@ -4307,27 +4067,6 @@ async fn send_queue_refusal(
     .await
 }
 
-async fn send_route_error(
-    writer: &mpsc::Sender<Frame>,
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    code: &str,
-    message: &str,
-) -> Result<(), ModuleError> {
-    let frame = build_error_frame(ver, channel, epoch, corr, code, message)
-        .map_err(|e| ModuleError::Message(e.to_string()))?;
-    send(writer, frame).await
-}
-
-async fn send(writer: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), ModuleError> {
-    writer
-        .send(frame)
-        .await
-        .map_err(|_| ModuleError::Message("egress channel closed".into()))
-}
-
 fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -4348,23 +4087,6 @@ fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, M
         "--subc <connection-file> is required".into(),
     ))
 }
-
-#[derive(Debug)]
-pub enum ModuleError {
-    Message(String),
-    Json(serde_json::Error),
-}
-
-impl std::fmt::Display for ModuleError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Message(m) => write!(f, "{m}"),
-            Self::Json(e) => write!(f, "json: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for ModuleError {}
 
 // ---------------------------------------------------------------------------
 // Test-only public API: thin wrappers that the conformance test suite drives
@@ -4755,20 +4477,6 @@ pub async fn handle_tool_request_for_test_with_existing_planes(
             )
             .await
     }
-}
-
-/// The planes the tool-request test helpers drive: `Planes::new`'s short test
-/// browser config, with in-memory stores. A durable plane would write the
-/// launch journal into the operator's data home, where real browser profiles live.
-fn isolated_test_planes(health_state: &Arc<HealthState>) -> Planes {
-    let planes = Planes::with_browser_config_journaling(
-        Arc::clone(health_state),
-        Some(Planes::short_test_browser_config()),
-        JournalPersistence::Isolated,
-    );
-    #[cfg(test)]
-    let planes = planes.with_synthetic_browser_dispatch();
-    planes
 }
 
 pub async fn handle_tool_request_for_test(

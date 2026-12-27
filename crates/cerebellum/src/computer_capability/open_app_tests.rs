@@ -630,7 +630,7 @@ async fn open_app_first_action_refuses_a_differently_signed_older_process() {
     let (opened, questions) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(opened["outcome"], "launched", "{opened}");
     assert_eq!(questions, 1);
-    let grants = planes.management.computer_grants().clone();
+    let grants = planes.management.apps.computer_grants().clone();
     planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
         Arc::new(support::FixedWithCode(
             cerebellum_computer::platform::TargetResolution::Resolved(support::grant()),
@@ -1288,7 +1288,7 @@ async fn windows_open_app_withholds_package_only_target_even_with_whole_computer
         )))
         .with_agent_grants(grants),
     );
-    assert!(planes.management.computer_grants().holds(
+    assert!(planes.management.apps.computer_grants().holds(
         &caller,
         &GrantNeed::App {
             bundle_identity: package.clone(),

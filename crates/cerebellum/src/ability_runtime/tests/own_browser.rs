@@ -691,30 +691,36 @@ fn consent_planes_with_grants(
     let mut planes = planes();
     let launcher = Arc::new(Launcher::default());
     planes.launch_service = Some(Arc::new(launcher.clone()));
-    let management =
-        crate::ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
-            .with_isolated_storage(true);
+    let mut management = crate::ManagementPlane::new(Arc::new(
+        crate::computer_capability::apps::PlatformResolver::new(),
+    ));
+    management.profiles = management.profiles.with_isolated_storage(true);
     planes.management = Arc::new(match grants {
         Some(grants) => management.with_agent_grants(Arc::new(grants)),
         // The legacy store passes the initial offerability check. Freezing the
         // offer must still fail because there is no unified store to settle it.
-        None => management.with_standing_browser_grants(Arc::new(StandingBrowserGrants::open(
-            Arc::new(InMemoryStandingGrantStorage::new()),
-            Some("legacy-site-fixture".into()),
-        ))),
+        None => {
+            management.websites = management.websites.with_standing_browser_grants(Arc::new(
+                StandingBrowserGrants::open(
+                    Arc::new(InMemoryStandingGrantStorage::new()),
+                    Some("legacy-site-fixture".into()),
+                ),
+            ));
+            management
+        }
     });
     planes.browser = Arc::new(
         Arc::try_unwrap(planes.browser)
             .ok()
             .unwrap()
-            .with_shared_grants(planes.management.browser_grants()),
+            .with_shared_grants(planes.management.websites.browser_grants()),
     );
     let planes = planes.with_cingulate(Arc::new(consent.script.clone()), Arc::new(consent.store()));
     (planes, launcher)
 }
 
 fn accepted_website_answer(planes: &Planes, id: &str, choice: &str) -> Value {
-    let store = planes.management.unified_agent_grants().unwrap();
+    let store = planes.management.websites.unified_agent_grants().unwrap();
     // The test desk and grant store share the same fixed suspend-inclusive clock.
     json!({
         "elicitation_id": id,
@@ -764,7 +770,7 @@ async fn own_browser_in_call_site_approval_resumes_the_derived_navigation() {
         .conversation_key
         .clone();
     assert_ne!(route, facts.identity.conversation_key);
-    let store = planes.management.unified_agent_grants().unwrap();
+    let store = planes.management.websites.unified_agent_grants().unwrap();
     let now = store.now_ms();
     let grants = store.live_rows(None, now).unwrap();
     assert_eq!(grants.len(), 1);
@@ -808,6 +814,7 @@ async fn own_browser_refuses_to_offer_site_consent_without_unified_grants() {
     assert_eq!(launcher.closed.lock().unwrap().len(), 1);
     assert!(planes
         .management
+        .websites
         .browser_grants()
         .lock()
         .await

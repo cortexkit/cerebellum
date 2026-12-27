@@ -17,7 +17,8 @@ use support::DeskFocus;
 const FIELD: u64 = 20;
 const PASSWORD: u64 = 21;
 const NEXT_FIELD: u64 = 22;
-const PACE: Duration = Duration::from_millis(crate::budgets::TYPE_CHARACTER_INTERVAL_MS);
+const PACE: Duration =
+    Duration::from_millis(crate::computer_capability::budgets::TYPE_CHARACTER_INTERVAL_MS);
 /// The time that an application gets to move its focus.
 const WAIT: Duration = Duration::from_millis(500);
 
@@ -628,7 +629,7 @@ async fn a_text_with_many_tabs_ends_with_the_time_for_posting() {
         .scope(Arc::clone(&terminal), typing.text(&text))
         .await;
     let took = typing.rig.screen.state().typing.took;
-    let phase = Duration::from_millis(crate::budgets::TYPE_POST_PHASE_MS);
+    let phase = Duration::from_millis(crate::computer_capability::budgets::TYPE_POST_PHASE_MS);
     assert!(
         (phase - PACE..=phase + PACE).contains(&took),
         "{took:?} for {} characters",
@@ -647,7 +648,7 @@ async fn a_text_with_many_tabs_ends_with_the_time_for_posting() {
 async fn a_long_text_of_lines_is_not_cut_off() {
     let typing = Typing::into("AXTextArea").await;
     typing.rig.screen.state().typing.slow = Duration::from_millis(5);
-    let text = "a\n".repeat(crate::budgets::TYPE_MAX_CHARACTERS / 2);
+    let text = "a\n".repeat(crate::computer_capability::budgets::TYPE_MAX_CHARACTERS / 2);
     let terminal = terminal_for(json!({"name": "computer_use", "arguments": {
         "action": "type", "target": support::TARGET_BUNDLE_ID, "text": text,
     }}));

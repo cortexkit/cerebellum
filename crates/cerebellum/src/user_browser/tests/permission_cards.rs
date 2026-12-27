@@ -320,7 +320,7 @@ async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() 
     assert!(store.can_record());
     Arc::get_mut(&mut fixture.planes).unwrap().management = Arc::new(
         crate::management::ManagementPlane::new(Arc::new(
-            crate::management::PlatformResolver::new(),
+            crate::computer_capability::apps::PlatformResolver::new(),
         ))
         .with_agent_grants(store),
     );
@@ -365,10 +365,15 @@ async fn probe_missing_store_refuses_before_raising_a_deny_only_card() {
     let mut fixture = Fixture::with_stores(None, None, false);
     Arc::get_mut(&mut fixture.planes).unwrap().management =
         Arc::new(crate::management::ManagementPlane::new(Arc::new(
-            crate::management::PlatformResolver::new(),
+            crate::computer_capability::apps::PlatformResolver::new(),
         )));
     bind_probe_head(&fixture).await;
-    assert!(fixture.planes.management.unified_agent_grants().is_none());
+    assert!(fixture
+        .planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .is_none());
     assert!(!fixture.planes.user_browser.target().grants.can_record());
     let (reply, cards) = fixture
         .call(
@@ -807,9 +812,11 @@ async fn fenced_user_browser_flow_and_resume_report_recovery_only_while_fenced()
                 );
                 let mut reply = reply;
                 let before = serde_json::to_vec(&reply).unwrap();
-                assert!(!crate::browser::apply_pending_grant_recovery_remedy(
-                    &mut reply, &store
-                ));
+                assert!(
+                    !crate::permission_cards::apply_pending_grant_recovery_remedy(
+                        &mut reply, &store
+                    )
+                );
                 assert_eq!(serde_json::to_vec(&reply).unwrap(), before, "{mode}");
             }
         }

@@ -85,7 +85,15 @@ async fn a_verified_answer_saves_the_rule_before_the_message_is_made_and_then_se
         assert_eq!(rules(&f).await, saved);
         writes(&fake, 1);
         assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
     }
 }
 
@@ -199,6 +207,7 @@ async fn the_rule_covers_only_this_sender_recipient_and_agent() {
     let management = &f.planes.management;
     for (agent_id, covered) in [(AGENT, true), ("another-fonso", false)] {
         let evaluation = management
+            .abilities
             .email_rules
             .evaluate(
                 SendScope {
@@ -262,7 +271,7 @@ async fn the_rule_is_listed_and_withdrawn_like_one_from_the_permissions_page() {
     }
     assert_eq!(rows[0], rows[1]);
 
-    let store = &f.planes.management.email_rules;
+    let store = &f.planes.management.abilities.email_rules;
     assert!(store.revoke(&from_page).await.unwrap());
     let revoked = crate::grant_revokes::mail_test_feed::revoke(&f.planes, &from_card.rule_id).await;
     assert_eq!(revoked["outcome"], "revoked");
@@ -309,7 +318,15 @@ async fn a_rule_that_cannot_be_saved_sends_nothing() {
         assert_eq!(reply, not_saved(), "{damaged}");
         assert_eq!(send(&f, TO_ZOE).await, reply);
         assert_nothing_happened(&f, &fake, "rule_not_saved").await;
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
     }
 }
 

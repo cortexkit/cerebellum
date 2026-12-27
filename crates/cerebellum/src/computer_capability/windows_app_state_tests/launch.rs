@@ -68,7 +68,7 @@ fn only_the_test_route_admits_open_app_with_the_exact_keys() {
 
 struct FixtureResolver;
 
-impl crate::management::TargetResolver for FixtureResolver {
+impl crate::computer_capability::apps::TargetResolver for FixtureResolver {
     fn resolve(&self, target: &str) -> TargetResolution {
         self.resolve_with_policy(target)
             .unwrap_or(TargetResolution::Unreadable(

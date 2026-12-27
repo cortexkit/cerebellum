@@ -589,7 +589,10 @@ async fn a_marker_left_beside_a_saved_grant_does_not_turn_it_off_after_a_restart
     assert!(reopened.withdrawn("agent", ROOT).unwrap());
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
     planes.catalog = Some(home.consumer(&reopened));
-    Arc::get_mut(&mut planes.management).unwrap().ability_grants = Some(reopened.grants.clone());
+    Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .ability_grants = Some(reopened.grants.clone());
     // `invoke` sends an invalid input, which is refused only after the marker
     // check has passed.
     assert_eq!(
@@ -744,9 +747,9 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
     planes.catalog = Some(home.consumer(&install));
     let management = Arc::get_mut(&mut planes.management).unwrap();
-    management.ability_grants = Some(install.grants.clone());
+    management.abilities.ability_grants = Some(install.grants.clone());
     // Windows offers no built-in ability to ask for.
-    management.abilities.pretend(Platform::Linux);
+    management.abilities.abilities.pretend(Platform::Linux);
 
     let cingulate = ScriptedCingulate::new().accept_execution_reports();
     cingulate.report_features(Some(CingulateFeatures {

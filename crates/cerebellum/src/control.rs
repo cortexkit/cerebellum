@@ -2,175 +2,6 @@ use super::*;
 use crate::health_sentences::{Report, Sentence};
 use subc_protocol::{call_mode::CallMode, RouteTarget};
 
-/// Accepted bind facts retained for the lifetime of a route.
-///
-/// This is an in-memory route table, not a profile registry or storage layer.
-/// It lets data-plane frames inherit the identity and effective scope that the
-/// daemon accepted on `route.bind`.
-#[derive(Clone, Default)]
-pub struct RouteBindings {
-    pub(super) inner: Arc<RwLock<HashMap<(u16, u32), AcceptedBindFacts>>>,
-    pub(super) removed: Arc<tokio::sync::Notify>,
-    /// When each bound route's bind was accepted, as a sequence number that
-    /// only grows. Re-recording an already-bound route's facts keeps its
-    /// place. Writers lock `inner` before this; `bind_sequence` locks this
-    /// alone or while `inner` is held, never the other way round.
-    pub(super) bind_order: Arc<std::sync::Mutex<BindOrder>>,
-    pub(super) display: Arc<tool_display::Records>,
-}
-
-#[derive(Default)]
-pub(super) struct BindOrder {
-    next: u64,
-    sequence: HashMap<(u16, u32), u64>,
-}
-
-impl RouteBindings {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub(super) fn insert(&self, channel: u16, epoch: u32, facts: AcceptedBindFacts) {
-        if let Ok(mut routes) = self.inner.write() {
-            routes.insert((channel, epoch), facts);
-            let mut order = self
-                .bind_order
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let next = order.next;
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                order.sequence.entry((channel, epoch))
-            {
-                entry.insert(next);
-                order.next += 1;
-            }
-        }
-    }
-
-    /// The order in which this route's bind was accepted among all routes
-    /// bound now or before; lower is older.
-    pub(super) fn bind_sequence(&self, channel: u16, epoch: u32) -> Option<u64> {
-        self.bind_order
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sequence
-            .get(&(channel, epoch))
-            .copied()
-    }
-
-    pub(super) fn get(&self, channel: u16, epoch: u32) -> Option<AcceptedBindFacts> {
-        self.inner
-            .read()
-            .ok()
-            .and_then(|routes| routes.get(&(channel, epoch)).cloned())
-    }
-
-    /// Return the facts recorded when this route was bound, unchanged.
-    #[doc(hidden)]
-    pub fn accepted_bind_for_test(&self, channel: u16, epoch: u32) -> Option<AcceptedBindFacts> {
-        self.get(channel, epoch)
-    }
-
-    /// Record a route's facts without a control bind, for fixtures that need a
-    /// head or run route under an exact scope the control path would have to
-    /// mint first.
-    #[doc(hidden)]
-    pub fn insert_for_test(&self, channel: u16, epoch: u32, facts: AcceptedBindFacts) {
-        self.insert(channel, epoch, facts);
-    }
-
-    /// Every route's scope stamp, for fixtures that must see what a union
-    /// walks.
-    #[doc(hidden)]
-    pub fn scope_stamps_for_test(&self) -> Vec<subc_protocol::scope::ScopeStamp> {
-        self.inner
-            .read()
-            .unwrap()
-            .values()
-            .filter_map(|facts| facts.scope.clone())
-            .collect()
-    }
-
-    pub(super) fn remove(&self, channel: u16, epoch: u32) -> Option<AcceptedBindFacts> {
-        let facts = self.inner.write().ok().and_then(|mut routes| {
-            self.bind_order
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sequence
-                .remove(&(channel, epoch));
-            routes.remove(&(channel, epoch))
-        });
-        self.removed.notify_waiters();
-        facts
-    }
-
-    pub(super) async fn closed(&self, channel: u16, epoch: u32) {
-        loop {
-            let removed = self.removed.notified();
-            tokio::pin!(removed);
-            // Subscribe before checking so an unbind between the check and the
-            // wait cannot leave a detached grant question alive on a dead route.
-            removed.as_mut().enable();
-            if self.get(channel, epoch).is_none() {
-                return;
-            }
-            removed.await;
-        }
-    }
-
-    /// Only a route admitted to act in a conversation can keep it alive.
-    /// Another caller's bind may carry the same string as an attribution label.
-    pub(super) fn carries_conversation(&self, conversation_key: &str) -> bool {
-        self.inner.read().ok().is_some_and(|routes| {
-            routes.values().any(|facts| {
-                facts.admits_session_calls() && facts.identity.conversation_key == conversation_key
-            })
-        })
-    }
-
-    /// Whether any admitted session route was stamped with this scope.
-    pub(super) fn carries_scope(&self, key: &scope_watch::ScopeKey) -> bool {
-        !self.conversations_under_scope(key).is_empty()
-    }
-
-    /// The admitted conversations of the routes stamped with this session scope.
-    pub(super) fn conversations_under_scope(
-        &self,
-        key: &scope_watch::ScopeKey,
-    ) -> std::collections::BTreeSet<String> {
-        self.inner
-            .read()
-            .map(|routes| {
-                routes
-                    .values()
-                    .filter(|facts| facts.admits_session_calls())
-                    .filter(|facts| facts.scope.as_ref().is_some_and(|stamp| key.names(stamp)))
-                    .map(|facts| facts.identity.conversation_key.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Exact head-scope routes whose person-browser state ends with that scope.
-    pub(super) fn user_browser_head_routes_under_scope(
-        &self,
-        key: &scope_watch::ScopeKey,
-    ) -> Vec<user_browser_bridge::Route> {
-        self.inner
-            .read()
-            .expect("route bindings lock poisoned")
-            .iter()
-            .filter(|(_, facts)| facts.admits_session_calls())
-            .filter(|(_, facts)| {
-                facts.scope.as_ref().is_some_and(|stamp| {
-                    stamp.kind == subc_protocol::scope::ScopeKind::Head && key.names(stamp)
-                })
-            })
-            .map(|(&(channel, epoch), _)| user_browser_bridge::Route { channel, epoch })
-            .collect()
-    }
-}
-
 pub(super) async fn handle_control_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -566,7 +397,12 @@ pub(super) fn collected_health(
             degrade_health(&mut report, message, Some(sentence));
         }
         // A build without the Mail commands can't remove it. `ck doctor` says so.
-        let left = planes.management.email_rules.leftovers.health_message();
+        let left = planes
+            .management
+            .abilities
+            .email_rules
+            .leftovers
+            .health_message();
         if let Some((message, sentence)) = left.filter(|_| cfg!(mail_reviewed)) {
             degrade_health(&mut report, message, Some(sentence));
         }
@@ -957,45 +793,48 @@ fn add_process_gauges(report: &mut Report) {
         };
         metrics.insert("hardwareInputObserver".to_string(), observer);
         let (count, oldest_since_ms, total) =
-            crate::terminal_arbiter::unsettled_release_fronting_locks();
+            crate::computer_capability::restore::unsettled_release_fronting_locks();
         metrics.insert(
             "frontingLockHeldForUnsettledRelease".to_string(),
             json!({"count": count, "oldest_since_ms": oldest_since_ms, "total": total}),
         );
         metrics.insert(
             "frontingRestoreForgone".to_string(),
-            json!(crate::terminal_arbiter::restore_forgone()),
+            json!(crate::computer_capability::restore::restore_forgone()),
         );
-        let (count, oldest_age_ms) = crate::terminal_arbiter::deciding_restores();
+        let (count, oldest_age_ms) = crate::computer_capability::restore::deciding_restores();
         metrics.insert(
             "frontingRestoreInProgress".to_string(),
             json!({"count": count, "oldest_age_ms": oldest_age_ms}),
         );
-        let (native, other) = crate::terminal_arbiter::restore_preparation::held_release_counts();
+        let (native, other) =
+            crate::computer_capability::restore::restore_preparation::held_release_counts();
         metrics.insert(
             "frontingRestoreAfterHeldRelease".to_string(),
             json!({"count": native.saturating_add(other), "native_overrun": native, "no_native_overrun": other}),
         );
-        let (stalled, stalled_total) = crate::terminal_arbiter::stalled_picture_reads();
+        let (stalled, stalled_total) = crate::computer_capability::restore::stalled_picture_reads();
         metrics.insert(
             "pictureReadsPastLifetime".to_string(),
             json!({"still_running": stalled, "total": stalled_total}),
         );
         metrics.insert(
             "frontingPreviousBindFailed".to_string(),
-            json!(crate::terminal_arbiter::restore_preparation::previous_bind_failures()),
+            json!(
+                crate::computer_capability::restore::restore_preparation::previous_bind_failures()
+            ),
         );
         metrics.insert(
             "frontingRestoreExpiredAtWrite".to_string(),
-            json!(crate::terminal_arbiter::restore_preparation::expired_writes()),
+            json!(crate::computer_capability::restore::restore_preparation::expired_writes()),
         );
         metrics.insert(
             "frontingRestoreExpiredAtWriteOsDelay".to_string(),
-            json!(crate::terminal_arbiter::restore_preparation::expired_os_delay()),
+            json!(crate::computer_capability::restore::restore_preparation::expired_os_delay()),
         );
         metrics.insert(
             "frontingRestoreExpiredAtWriteInternal".to_string(),
-            json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
+            json!(crate::computer_capability::restore::restore_preparation::expired_internal()),
         );
     }
     if crate::permission_files::degraded() {

@@ -10,7 +10,7 @@ use cerebellum_computer::fronting_clock::{advance, now, FakeClock};
 use std::time::Instant;
 
 /// The production bracket bound, in milliseconds.
-const BOUND_MS: u64 = crate::budgets::FRONTING_BRACKET_MS;
+const BOUND_MS: u64 = crate::computer_capability::budgets::FRONTING_BRACKET_MS;
 
 fn cutoff_screen() -> Screen {
     Screen {
@@ -31,8 +31,8 @@ fn app_use_hooks_under(
         terminal,
         lock: Some(Box::new(CountedLock(Arc::clone(&releases)))),
         target_name: "Mail".into(),
-        mode: crate::terminal_arbiter::FrontingMode::Background,
-        purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+        mode: crate::computer_capability::restore::FrontingMode::Background,
+        purpose: crate::computer_capability::restore::FrontingPurpose::NeedsFront,
         restore_fallback: true,
         front_effects: None,
     });
@@ -261,7 +261,7 @@ fn a_front_write_stalled_past_the_deadline_hands_the_restore_to_the_late_watch()
     let terminal = under_terminal();
     let (hooks, releases) = app_use_hooks_under(Arc::clone(&terminal));
     let mut boxed = boxed_hooks(&hooks);
-    let expired = crate::terminal_arbiter::restore_preparation::expired_writes();
+    let expired = crate::computer_capability::restore::restore_preparation::expired_writes();
     let outcome = FakeClock::frozen().run(|| {
         cerebellum_computer::platform::run_hooked_fronted(
             &mut FakeBracket(screen.clone()),
@@ -282,7 +282,7 @@ fn a_front_write_stalled_past_the_deadline_hands_the_restore_to_the_late_watch()
         outcome.report.restore,
         RestoreStatus::Failed { .. }
     ));
-    assert!(crate::terminal_arbiter::restore_preparation::expired_writes() > expired);
+    assert!(crate::computer_capability::restore::restore_preparation::expired_writes() > expired);
     assert!(outcome.report.restore_started_by_cutoff);
     assert_eq!(outcome.report.units_posted, 0);
     // The late watch is owed the restore, and keeps the fronting lock until

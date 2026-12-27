@@ -8,7 +8,7 @@
 //! of front:
 //!
 //! - takes the process-wide fronting lock first, after the call's app lane,
-//!   waiting at most [`crate::budgets::FRONTING_LOCK_WAIT_MS`];
+//!   waiting at most [`crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS`];
 //! - then runs three guards in order: no release of held input from an
 //!   earlier call is still unconfirmed, the person has not changed the target
 //!   since the agent last read it, and the idle gate with the observer
@@ -40,11 +40,12 @@ use cerebellum_computer::platform::{
 use cerebellum_core::config::AppUse;
 use serde_json::{json, Value};
 
-use crate::budgets::{FRONTING_LOCK_WAIT_MS, FRONT_WAIT_MS, RESTORE_AX_MS};
-use crate::terminal_arbiter::{
+use crate::computer_capability::budgets::{FRONTING_LOCK_WAIT_MS, FRONT_WAIT_MS, RESTORE_AX_MS};
+use crate::computer_capability::restore::{
     FrontingLockGuard, FrontingMode, FrontingPurpose, RestoreCell, RestoreDecided, RestoreHost,
-    RestoreObligation, TerminalArbiter,
+    RestoreObligation,
 };
+use crate::terminal_arbiter::TerminalArbiter;
 
 /// How fast the observer must report input that is not ours while a front is
 /// prepared, in milliseconds: the bound the fronted image read uses.
@@ -729,7 +730,7 @@ fn with_restore_budget(
     cell: &RestoreCell,
     decide: impl Fn(&RestoreCell, Instant) -> RestoreDecided + Sync,
 ) -> RestoreDecided {
-    let entered = crate::terminal_arbiter::fronting_now();
+    let entered = crate::computer_capability::restore::fronting_now();
     #[cfg(test)]
     let clock = cerebellum_computer::fronting_clock::FakeClock::current();
     std::thread::scope(|scope| {
@@ -817,7 +818,7 @@ impl ObligationParts {
         // too.
         let bound = previous == target || host.remember_previous(previous);
         if !bound {
-            crate::terminal_arbiter::restore_preparation::previous_bind_failed();
+            crate::computer_capability::restore::restore_preparation::previous_bind_failed();
             if let Some(gate) = &gate {
                 gate.stop_front();
             }
@@ -1120,7 +1121,7 @@ impl CellHooks {
         let decided = if scoped {
             decide_with_restore_budget(&cell)
         } else {
-            cell.decide_entered(crate::terminal_arbiter::fronting_now())
+            cell.decide_entered(crate::computer_capability::restore::fronting_now())
         };
         self.state().decided = Some(decided);
         HookedRestore {
@@ -1169,9 +1170,11 @@ impl CellHooks {
 
     /// Keep the fronting lock for a picture read under way, until the hold
     /// is dropped; see [`RestoreCell::hold_lock_for_read`].
-    pub(crate) fn hold_lock_for_read(&self) -> Option<crate::terminal_arbiter::ReadLockHold> {
+    pub(crate) fn hold_lock_for_read(
+        &self,
+    ) -> Option<crate::computer_capability::restore::ReadLockHold> {
         self.cell()?.hold_lock_for_read(Duration::from_millis(
-            crate::budgets::PICTURE_READ_LIFETIME_MS,
+            crate::computer_capability::budgets::PICTURE_READ_LIFETIME_MS,
         ))
     }
 
@@ -1451,14 +1454,14 @@ impl FrontedDispatchHooks for CellHooks {
     /// App-use fronts (shortcuts and pictures under the app's own grant)
     /// get an absolute restore deadline, with the restore reserve starting
     /// early by the restore's measured preparation time
-    /// ([`crate::terminal_arbiter::restore_preparation`]). Fronts made under
+    /// ([`crate::computer_capability::restore::restore_preparation`]). Fronts made under
     /// the takeover (mouse-and-keyboard) grant keep their existing bounds.
     fn restore_reserve_ms(&self) -> Option<u64> {
         self.state()
             .parts
             .as_ref()
             .is_some_and(|parts| parts.restore_fallback)
-            .then(crate::terminal_arbiter::restore_preparation::reserve_ms)
+            .then(crate::computer_capability::restore::restore_preparation::reserve_ms)
     }
 }
 
@@ -1596,15 +1599,15 @@ where
     pub(super) fn app_grant_keyboard_bound(&self, capability: ComputerCapability) -> u64 {
         #[cfg(target_os = "linux")]
         if self.linux_session.is_some() && capability == ComputerCapability::Type {
-            return crate::budgets::X11_TYPING_FRONTING_BRACKET_MS;
+            return crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = capability;
         #[cfg(windows)]
         if D::uses_windows_input_bracket() {
-            return crate::budgets::WINDOWS_INPUT_FRONTING_BRACKET_MS;
+            return crate::computer_capability::budgets::WINDOWS_INPUT_FRONTING_BRACKET_MS;
         }
-        crate::budgets::FRONTING_BRACKET_MS
+        crate::computer_capability::budgets::FRONTING_BRACKET_MS
     }
 
     pub(super) fn keyboard_row(&self, capability: &str) -> Option<FrozenDispatchRow> {
@@ -1707,7 +1710,7 @@ where
             witness.clone(),
         );
         let source = self.app_state_source.clone();
-        let sessions = call.management.app_state_sessions().clone();
+        let sessions = call.management.apps.app_state_sessions().clone();
         let conversation_key = call.conversation_key.to_owned();
         let grant = call.grant.clone();
         let input_follows = call.input_follows;
@@ -2014,7 +2017,7 @@ where
                 if !self.fronting_bracket_admitted {
                     return Err(FrontingStop::FrontingNotAdmitted.into());
                 }
-                if !call.management.computer_grants().holds(
+                if !call.management.apps.computer_grants().holds(
                     &call.consent.caller,
                     &crate::computer_grants::GrantNeed::Takeover,
                 ) {
@@ -2050,7 +2053,7 @@ where
         let parts = ObligationParts {
             terminal,
             lock: Some(Box::new(lock)),
-            target_name: call.management.application_name(call.grant),
+            target_name: call.management.apps.application_name(call.grant),
             mode: match super::app_use::call_mode().unwrap_or(AppUse::Background) {
                 AppUse::Foreground => FrontingMode::Foreground,
                 AppUse::Background => FrontingMode::Background,
@@ -2066,7 +2069,7 @@ where
             return Err(FrontingStop::HeldInputUnconfirmed.into());
         }
         let source = self.app_state_source.clone();
-        let sessions = call.management.app_state_sessions().clone();
+        let sessions = call.management.apps.app_state_sessions().clone();
         let conversation_key = call.conversation_key.to_owned();
         let grant = call.grant.clone();
         tokio::task::spawn_blocking(move || {

@@ -1,4 +1,4 @@
-use super::{terminal_arbiter, CancelHandle, TerminalCause};
+use super::{CancelHandle, TerminalCause};
 use std::sync::Arc;
 
 type RequestKey = (u16, u32, u64);
@@ -38,7 +38,11 @@ impl RequestCancellations {
         self.0.lock().unwrap().get(&key).cloned()
     }
     pub(super) fn cancel_route(&self, channel: u16, epoch: u32) {
-        terminal_arbiter::cancel_late_fronting_route(self.namespace(), channel, epoch);
+        crate::computer_capability::restore::cancel_late_fronting_route(
+            self.namespace(),
+            channel,
+            epoch,
+        );
         for ((c, e, _), handle) in self.0.lock().unwrap().iter() {
             if (*c, *e) == (channel, epoch) {
                 handle.stop_terminal(TerminalCause::RouteClosed);
@@ -48,7 +52,7 @@ impl RequestCancellations {
     }
 
     pub(super) fn stop_all(&self, cause: TerminalCause) {
-        terminal_arbiter::cancel_late_fronting_all(self.namespace());
+        crate::computer_capability::restore::cancel_late_fronting_all(self.namespace());
         for handle in self.0.lock().unwrap().values() {
             handle.stop_terminal(cause);
         }

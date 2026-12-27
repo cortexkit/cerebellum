@@ -294,7 +294,7 @@ impl BrowserFixture {
             .routes
             .get(10, 1)
             .expect("fixture bind is registered");
-        let grants = self.planes.management.browser_grants();
+        let grants = self.planes.management.websites.browser_grants();
         *grants.lock().await = GrantStore::new([ActionGrant::new(
             "windows-local-test-page",
             1,

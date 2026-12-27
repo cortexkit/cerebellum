@@ -178,7 +178,11 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
             reply["ability_progress"],
             json!({"host_calls":1,"acted":false})
         );
-        assert!(!planes.management.computer_grants().holds(&caller, &need));
+        assert!(!planes
+            .management
+            .apps
+            .computer_grants()
+            .holds(&caller, &need));
 
         let service = planes.consent_test.as_ref().unwrap();
         let card = service.card(channel, epoch).await;
@@ -189,7 +193,11 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
         drain_call(&planes, channel, epoch).await;
         crate::event_publish::tests::settle().await;
         assert_eq!(
-            planes.management.computer_grants().holds(&caller, &need),
+            planes
+                .management
+                .apps
+                .computer_grants()
+                .holds(&caller, &need),
             persists
         );
         assert!(!observation.dispatch.committed());

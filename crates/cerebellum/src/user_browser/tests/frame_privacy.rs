@@ -7,7 +7,12 @@ const MARKER: &str = "[Embedded content from ungranted.example — not approved]
 
 pub(super) fn seed_child(fixture: &Fixture, level: u8) {
     agent_enforcement::seed_level(
-        fixture.planes.management.unified_agent_grants().unwrap(),
+        fixture
+            .planes
+            .management
+            .websites
+            .unified_agent_grants()
+            .unwrap(),
         BrowserTarget::UserBrowser,
         GrantSubject::Origin("https://ungranted.example".into()),
         level,
@@ -212,7 +217,12 @@ async fn unapproved_frame_is_hidden_across_text_modes_and_filters() {
 async fn action_readback_never_repeats_a_frame_whose_approval_was_revoked() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
-    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let store = fixture
+        .planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .unwrap();
     let child = agent_enforcement::seed_level(
         store,
         BrowserTarget::UserBrowser,
@@ -245,7 +255,12 @@ async fn a_ref_in_an_embedded_page_scrolls_only_while_that_page_is_approved() {
     for revoked in [false, true] {
         let fixture = Fixture::new();
         fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
-        let store = fixture.planes.management.unified_agent_grants().unwrap();
+        let store = fixture
+            .planes
+            .management
+            .websites
+            .unified_agent_grants()
+            .unwrap();
         let child = agent_enforcement::seed_level(
             store,
             BrowserTarget::UserBrowser,
@@ -327,7 +342,12 @@ async fn public_and_domain_grants_cover_only_their_approved_frame_origins() {
             state.child_peer = Some("8.8.4.4");
         }
         agent_enforcement::seed_level(
-            fixture.planes.management.unified_agent_grants().unwrap(),
+            fixture
+                .planes
+                .management
+                .websites
+                .unified_agent_grants()
+                .unwrap(),
             BrowserTarget::UserBrowser,
             subject,
             authorization::OBSERVE,
@@ -351,7 +371,12 @@ const MIXED_CHILD_ORIGIN: &str = "https://example.org";
 
 fn mixed_site_fixture() -> Fixture {
     let fixture = Fixture::new();
-    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let store = fixture
+        .planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .unwrap();
     for subject in [
         GrantSubject::Origin("https://example.com".into()),
         GrantSubject::AllSites,
@@ -368,7 +393,12 @@ fn mixed_site_fixture() -> Fixture {
 
 fn approve_mixed_child(fixture: &Fixture) {
     agent_enforcement::seed_level(
-        fixture.planes.management.unified_agent_grants().unwrap(),
+        fixture
+            .planes
+            .management
+            .websites
+            .unified_agent_grants()
+            .unwrap(),
         BrowserTarget::UserBrowser,
         GrantSubject::Origin(MIXED_CHILD_ORIGIN.into()),
         authorization::OBSERVE,
@@ -431,7 +461,12 @@ async fn land_after_a_click(
     approve_landing: bool,
 ) -> (Value, Vec<String>) {
     let fixture = Fixture::new();
-    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let store = fixture
+        .planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .unwrap();
     let mut subjects = vec![
         (GrantSubject::Origin("https://example.com".into()), 2),
         (GrantSubject::AllSites, 1),
@@ -610,7 +645,12 @@ async fn a_child_frame_cannot_claim_an_origin_its_url_does_not_have() {
     ] {
         let case = format!("{url} reported as {reported}");
         let fixture = Fixture::new();
-        let store = fixture.planes.management.unified_agent_grants().unwrap();
+        let store = fixture
+            .planes
+            .management
+            .websites
+            .unified_agent_grants()
+            .unwrap();
         for origin in ["https://example.com", "https://approved.example"] {
             agent_enforcement::seed_level(
                 store,

@@ -43,11 +43,11 @@ pub(super) fn parse_type_request(
     }
     // The tool schema limit stays at 4096; the paced runtime limit leaves
     // room for readback before the caller cancels its request.
-    if text.chars().count() > crate::budgets::TYPE_MAX_CHARACTERS {
+    if text.chars().count() > crate::computer_capability::budgets::TYPE_MAX_CHARACTERS {
         let mut refused = invalid_synthetic_request("text", "exceeds_maximum");
         refused["remedy"] = json!(format!(
             "Type at most {} characters per call; split longer text into several calls.",
-            crate::budgets::TYPE_MAX_CHARACTERS,
+            crate::computer_capability::budgets::TYPE_MAX_CHARACTERS,
         ));
         return Err(refused);
     }
@@ -1213,7 +1213,7 @@ pub(crate) fn dispatch_refusal_reply(
         return json!({
             "outcome": "targets_unreadable",
             "unreadable": reason,
-            "remedy": crate::management::unreadable_remedy(&reason),
+            "remedy": crate::computer_capability::apps::unreadable_remedy(&reason),
             "posts_returned": 0,
         });
     }
@@ -1856,7 +1856,7 @@ mod tests {
         );
         assert_eq!(
             reply["remedy"],
-            crate::management::unreadable_remedy(
+            crate::computer_capability::apps::unreadable_remedy(
                 &cerebellum_computer::platform::UnreadableReason::WindowListUnavailable
             ),
             "{reply}"

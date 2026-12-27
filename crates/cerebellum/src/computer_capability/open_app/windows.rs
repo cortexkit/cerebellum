@@ -1,4 +1,8 @@
 use super::{AppStateSource, InstalledApp, LaunchCheck, OpenAppError, ResolvedInstalled, Value};
+use crate::computer_capability::app_launch::creation::{
+    CreateError, CreationEvidence, CreationWaiter, DaemonCreation, ResumeAuthority,
+};
+use crate::computer_capability::app_launch::{in_job::InJobLaunch, LaunchPermit};
 use crate::computer_capability::{
     fronting::Fronting,
     target_resolution::names_in_part,
@@ -7,10 +11,6 @@ use crate::computer_capability::{
 };
 use crate::computer_grants::AppProvenance;
 use crate::registration::{LaunchConnection, LaunchRoute};
-use crate::terminal_arbiter::windows_launch::creation::{
-    CreateError, CreationEvidence, CreationWaiter, DaemonCreation, ResumeAuthority,
-};
-use crate::terminal_arbiter::windows_launch::{in_job::InJobLaunch, LaunchPermit};
 use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, DaemonCreated, OpenAppBounds, OpenedApp, RunningAppInstance,
@@ -208,7 +208,7 @@ fn create_suspended_with_daemon(
 }
 
 pub(in crate::computer_capability) fn daemon_resume_gate(
-    cleanup: &crate::terminal_arbiter::windows_launch::creation::CreationCleanupGuard,
+    cleanup: &crate::computer_capability::app_launch::creation::CreationCleanupGuard,
     evidence: Arc<ResumeEvidence>,
 ) -> impl WindowsLaunchGate + use<> {
     ResumeGate::new(Authority::Daemon(cleanup.resume_authority()), evidence)

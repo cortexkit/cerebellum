@@ -86,7 +86,7 @@ impl AppCode for FixtureCode {
 }
 
 struct Resolver(ProcessGrant);
-impl crate::management::TargetResolver for Resolver {
+impl crate::computer_capability::apps::TargetResolver for Resolver {
     fn resolve(&self, target: &str) -> TargetResolution {
         if target == self.0.bundle_identity {
             TargetResolution::Resolved(self.0.clone())
@@ -226,7 +226,7 @@ impl AppStateSource for ActionFixture {
 }
 
 fn seed(planes: &crate::Planes, grant: &ProcessGrant, fixture: &ActionFixture) -> (String, String) {
-    let sessions = planes.management.app_state_sessions();
+    let sessions = planes.management.apps.app_state_sessions();
     let read = sessions.observe(
         CONVERSATION,
         grant,
@@ -306,7 +306,7 @@ async fn addressed_served_rows_require_current_generation_app_grant_and_person_c
 
 /// An app whose identity proof runs out of time on every call.
 struct UnreadResolver;
-impl crate::management::TargetResolver for UnreadResolver {
+impl crate::computer_capability::apps::TargetResolver for UnreadResolver {
     fn resolve(&self, _: &str) -> TargetResolution {
         panic!("the policy decides on Windows")
     }
@@ -643,6 +643,7 @@ async fn native_addressed_point_presses_imaged_window_through_cover() {
         .unwrap_or_else(|| panic!("{read}"));
     let (hwnd, frame) = planes
         .management
+        .apps
         .app_state_sessions()
         .image_window_geometry(CONVERSATION, id)
         .unwrap();
@@ -654,6 +655,7 @@ async fn native_addressed_point_presses_imaged_window_through_cover() {
     );
     let image = planes
         .management
+        .apps
         .app_state_sessions()
         .resolve_image(CONVERSATION, id)
         .unwrap();
@@ -752,7 +754,7 @@ async fn native_addressed_restarted_fixture_refuses_old_ids() {
 }
 
 struct RestartingResolver(Mutex<ProcessGrant>);
-impl crate::management::TargetResolver for RestartingResolver {
+impl crate::computer_capability::apps::TargetResolver for RestartingResolver {
     fn resolve(&self, target: &str) -> TargetResolution {
         let current = self.0.lock().unwrap();
         if target == current.bundle_identity {

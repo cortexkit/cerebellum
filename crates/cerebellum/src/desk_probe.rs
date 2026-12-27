@@ -101,6 +101,7 @@ impl DeskProbeCalls {
     pub fn windows_image_window(&self, image_id: &str) -> Option<u32> {
         self.planes
             .management
+            .apps
             .app_state_sessions()
             .image_window("windows-desk-check", image_id)
     }
@@ -111,6 +112,7 @@ impl DeskProbeCalls {
         let ElementResolution::Live { handle, .. } = self
             .planes
             .management
+            .apps
             .app_state_sessions()
             .resolve("windows-desk-check", element_id)
         else {
@@ -169,7 +171,7 @@ impl DeskProbeCalls {
         mut observe: impl FnMut() + Send + 'static,
     ) -> Value {
         use crate::computer_capability::fronting::{CellHooks, FrontingLock, ObligationParts};
-        use crate::terminal_arbiter::{FrontingMode, FrontingPurpose};
+        use crate::computer_capability::restore::{FrontingMode, FrontingPurpose};
         use cerebellum_computer::platform::{PlatformDriver, WindowsPlatformDriver};
 
         self.serve("computer.read_state", move |cancel| async move {
@@ -471,11 +473,11 @@ pub const LINUX_LAUNCH_DISCOVERY_TIMEOUT: Duration =
 /// from request to landing. Reading these records does not sample the desktop.
 #[cfg(target_os = "macos")]
 pub fn take_fronting_landings() -> Vec<(u32, u64)> {
-    crate::terminal_arbiter::take_landings()
+    crate::computer_capability::restore::take_landings()
 }
 
 #[cfg(target_os = "macos")]
-pub use crate::terminal_arbiter::probe_timing::FrontingTiming;
+pub use crate::computer_capability::restore::probe_timing::FrontingTiming;
 
 /// Make the restores of calls that begin from now on ask for the person's
 /// application by activation (all windows) first and by accessibility second,
@@ -484,14 +486,14 @@ pub use crate::terminal_arbiter::probe_timing::FrontingTiming;
 /// run.
 #[cfg(target_os = "macos")]
 pub fn set_restore_activate_first(activate_first: bool) {
-    crate::terminal_arbiter::probe_timing::set_restore_activate_first(activate_first);
+    crate::computer_capability::restore::probe_timing::set_restore_activate_first(activate_first);
 }
 
 /// Drain passive front/restore confirmations after the probe's cleanup spacing.
 /// These records do not sample the desktop or change the production bound.
 #[cfg(target_os = "macos")]
 pub fn take_fronting_timings() -> Vec<FrontingTiming> {
-    crate::terminal_arbiter::probe_timing::take_timings()
+    crate::computer_capability::restore::probe_timing::take_timings()
 }
 
 /// One look of the wait that follows a press on a menu item: when it was
@@ -723,7 +725,9 @@ pub(crate) fn observe_picture_overlap<T>(
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, RestoreHost, RestoreObligation};
+    use crate::computer_capability::restore::{
+        FrontingMode, FrontingPurpose, RestoreHost, RestoreObligation,
+    };
     use std::sync::Mutex;
 
     #[tokio::test]

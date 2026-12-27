@@ -636,7 +636,11 @@ mod macos_probe {
         target: &ProcessGrant,
         button: &ElementObservation,
     ) -> Result<Value, String> {
-        let current = match planes.management.resolve_process(&target.bundle_identity) {
+        let current = match planes
+            .management
+            .apps
+            .resolve_process(&target.bundle_identity)
+        {
             Ok(grant) => grant,
             Err(refusal) => {
                 return Err(format!(
@@ -768,7 +772,7 @@ mod macos_probe {
             return Err(format!("browser grant did not enter consent: {pending}"));
         }
         tokio::time::timeout(Duration::from_secs(2), async {
-            while planes.management.browser_grant_count().await == 0 {
+            while planes.management.websites.browser_grant_count().await == 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -805,6 +809,7 @@ mod macos_probe {
 
         planes
             .management
+            .apps
             .resolve_process(bundle_identity)
             .map_err(|refusal| format!("the granted target did not resolve: {refusal}"))
     }

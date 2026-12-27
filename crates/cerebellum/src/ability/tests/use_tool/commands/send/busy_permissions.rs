@@ -26,7 +26,14 @@ async fn rig_at(
 ) -> (Fixture, Fake) {
     let mut fake = Fake::default();
     let mut f = rig_for(&fake, false);
-    let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
+    let store = Arc::clone(
+        f.planes
+            .management
+            .abilities
+            .ability_grants
+            .as_ref()
+            .unwrap(),
+    );
     fake.hook = Some(Arc::new(move |actual| {
         if actual == step {
             then(&store);
@@ -174,7 +181,14 @@ async fn permissions_that_cannot_be_read_are_not_a_withdrawal() {
         // Right after the call has claimed the Save or Send.
         let mut fake = Fake::default();
         let mut f = rig_for(&fake, false);
-        let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
+        let store = Arc::clone(
+            f.planes
+                .management
+                .abilities
+                .ability_grants
+                .as_ref()
+                .unwrap(),
+        );
         fake.checks.after_mark = Some(Arc::new(move || break_store(&store)));
         with_adapter(&mut f, fake.driver());
         add(&f, Effect::Allow).await;

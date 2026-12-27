@@ -105,7 +105,7 @@ fn paced_typing_keeps_a_controlled_editors_characters_in_order() {
     type_into(
         &mut editor,
         text,
-        Duration::from_millis(crate::budgets::TYPE_CHARACTER_INTERVAL_MS),
+        Duration::from_millis(crate::computer_capability::budgets::TYPE_CHARACTER_INTERVAL_MS),
         &|| false,
     )
     .unwrap();
@@ -139,7 +139,7 @@ fn cancellation_during_the_character_gap_posts_no_next_press() {
         type_into(
             &mut editor,
             "ab",
-            Duration::from_millis(crate::budgets::TYPE_CHARACTER_INTERVAL_MS),
+            Duration::from_millis(crate::computer_capability::budgets::TYPE_CHARACTER_INTERVAL_MS),
             &|| cancelled.get()
         ),
         Err(HeldStateDisposition::NoneHeld)

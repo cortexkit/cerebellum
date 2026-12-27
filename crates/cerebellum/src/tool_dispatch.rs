@@ -70,7 +70,7 @@ async fn capture_browser_login_inner(
     let capture = Arc::clone(&planes.capture);
     let request = request.clone();
     let accepted = facts.clone();
-    let grants = Arc::clone(planes.management.computer_grants());
+    let grants = Arc::clone(planes.management.apps.computer_grants());
     let consent = login_consent_request(
         planes,
         facts,
@@ -1772,7 +1772,7 @@ pub(super) fn admitted_capability<'a>(
         .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted))
         .or_else(|| {
             (name == mail_address::tool::NAME
-                && mail_address::tool::served(planes.management.abilities.platform))
+                && mail_address::tool::served(planes.management.abilities.abilities.platform))
             .then_some(name)
         });
     #[cfg(windows)]
@@ -2508,8 +2508,8 @@ pub(super) async fn serve_browser_with_consent(
                 park_limit,
             ))
             .await?;
-            if let Some(store) = planes.management.unified_agent_grants() {
-                browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+            if let Some(store) = planes.management.websites.unified_agent_grants() {
+                crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, store);
             }
             Ok(reply)
         },
@@ -2532,7 +2532,7 @@ async fn serve_browser_with_consent_inner(
             authorization::with_standing_caller(
                 standing_caller(facts),
                 browser::with_grant_reply_store(
-                    planes.management.unified_agent_grants().cloned(),
+                    planes.management.websites.unified_agent_grants().cloned(),
                     browser::login_press::with_login_press(
                         browser::login_press::may_press(facts),
                         Box::pin(planes.browser.serve_with_flow(
@@ -2581,7 +2581,7 @@ async fn serve_browser_with_consent_inner(
         return planes.browser.finish_reply(capability.name(), reply);
     }
     if facts.flow_id.is_some() {
-        let detail = management::browser_missing_grant(
+        let detail = crate::website_grants::browser_missing_grant(
             scope["origins"][0].as_str().expect("grant request origin"),
             scope["severity_tier"].as_u64().expect("grant request tier"),
         );
@@ -2640,6 +2640,7 @@ async fn serve_browser_with_consent_inner(
     let detached = codemode::active() || (invocation.is_some() && codemode::program());
     let Ok((mut pending, Some(mut question))) = planes
         .management
+        .websites
         .open_in_call_browser_grant(
             &facts.identity.conversation_key,
             origins,
@@ -2656,7 +2657,11 @@ async fn serve_browser_with_consent_inner(
     {
         error.apply_to_reply(
             &mut reply,
-            planes.management.unified_agent_grants().map(Arc::as_ref),
+            planes
+                .management
+                .websites
+                .unified_agent_grants()
+                .map(Arc::as_ref),
         );
         return planes.browser.finish_reply(capability.name(), reply);
     }
@@ -2699,11 +2704,15 @@ async fn serve_browser_with_consent_inner(
     let raised = async {
         let reach = planes
             .management
+            .websites
             .decide_reach(&mut question, session.features());
         Box::pin(reach).await;
-        planes
-            .management
-            .freeze_browser_offer(&mut question, &session, timing, approvals)?;
+        planes.management.websites.freeze_browser_offer(
+            &mut question,
+            &session,
+            timing,
+            approvals,
+        )?;
         browser_consent::raise(
             &planes.management,
             &planes.consent,
@@ -2759,7 +2768,12 @@ async fn serve_browser_with_consent_inner(
         browser_consent::park(planes, &mut session, &id, completion, park_limit, cancelled).await;
     drop(parked);
     match ending {
-        InCall::Settled(_) if matches!(settled, management::BrowserGrantSettlement::Granted(_)) => {
+        InCall::Settled(_)
+            if matches!(
+                settled,
+                crate::website_grants::BrowserGrantSettlement::Granted(_)
+            ) =>
+        {
             if let Some(guard) = &invocation {
                 if capability != browser::BrowserCapability::Navigate {
                     if let Err(refusal) = planes
@@ -2803,15 +2817,15 @@ async fn serve_browser_with_consent_inner(
         ending => {
             let decision = match &ending {
                 InCall::Settled(_)
-                    if settled == management::BrowserGrantSettlement::RemovedSince =>
+                    if settled == crate::website_grants::BrowserGrantSettlement::RemovedSince =>
                 {
                     "removed_since_asked"
                 }
                 InCall::Settled(ending) => {
                     if matches!(
                         settled,
-                        management::BrowserGrantSettlement::NotRecorded { .. }
-                            | management::BrowserGrantSettlement::UnknownAsk
+                        crate::website_grants::BrowserGrantSettlement::NotRecorded { .. }
+                            | crate::website_grants::BrowserGrantSettlement::UnknownAsk
                     ) || matches!(ending, Ending::Granted { .. })
                     {
                         "unavailable"
@@ -2862,7 +2876,7 @@ pub(super) fn standing_offer_agent(facts: &AcceptedBindFacts) -> Option<&str> {
 /// step; reporting a question nobody was shown the same way as one a person
 /// ignored would send the caller to wait for an answer that cannot come.
 pub(super) fn in_call_grant_decision(ending: &cingulate_client::desk::Ending) -> &'static str {
-    browser_consent::word(ending, management::BROWSER_GRANT_DECLINE)
+    browser_consent::word(ending, crate::website_grants::BROWSER_GRANT_DECLINE)
 }
 
 /// Apply the reply advice for a finished in-call grant question. A fenced
@@ -2871,10 +2885,10 @@ pub(super) fn in_call_grant_decision(ending: &cingulate_client::desk::Ending) ->
 pub(crate) fn apply_in_call_grant_remedy(
     reply: &mut Value,
     decision: &str,
-    _settled: &management::BrowserGrantSettlement,
+    _settled: &crate::website_grants::BrowserGrantSettlement,
     store: &crate::agent_grants::AgentGrants,
 ) {
-    if browser::apply_pending_grant_recovery_remedy(reply, store) {
+    if crate::permission_cards::apply_pending_grant_recovery_remedy(reply, store) {
         return;
     }
     if let Some(remedy) = in_call_grant_remedy(decision) {
@@ -3120,34 +3134,4 @@ pub(super) fn agent_run_consent_refusal() -> Value {
         "remedy":"This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand."})
 }
 
-/// A scope stamp carrying `flow_id` marks a flow (see `AcceptedBindFacts::flow_id`).
-/// The carrier must have been admitted at bind, and no call, tool or
-/// management, may start on a stamp with a pending, ended or inconsistent
-/// parent link.
-pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
-    let stamp = facts.scope.as_ref()?;
-    if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
-        return Some(json!({
-            "outcome": "consent_unavailable",
-            "detail": {"reason": "flow_carrier_not_admitted"},
-            "remedy": "This runs without a person, and it isn't registered as one of their own automations, so it has no permission. Stop here and report this.",
-        }));
-    }
-    flow_parent_refusal(facts)
-}
-
-/// The refusal for a route whose flow stamp has a pending, ended or
-/// inconsistent parent link, whoever holds the route. Bind refuses such a
-/// stamp on every surface; this is the same check again at dispatch.
-pub(super) fn flow_parent_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
-    let stamp = facts.scope.as_ref()?;
-    if !cerebellum_core::identity::flow_parent_not_admitted(stamp) {
-        return None;
-    }
-    let refusal = crate::codemode::ParentRefusal::NotLinked;
-    Some(json!({
-        "outcome": "consent_unavailable",
-        "detail": {"reason": refusal.code()},
-        "remedy": refusal.message(),
-    }))
-}
+pub(super) use crate::runtime::replies::{flow_parent_refusal, session_flow_refusal};

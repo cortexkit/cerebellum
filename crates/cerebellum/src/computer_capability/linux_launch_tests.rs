@@ -567,7 +567,7 @@ async fn native_open_app_checks_package_grant_scope_lock_and_release() {
     assert!(asked);
     assert_eq!(reply["reason"], "stale_reference", "{reply}");
     assert_eq!(rig.stopped_pid.load(Ordering::Acquire), 0);
-    let grants = rig.planes.management.computer_grants().agent_grants();
+    let grants = rig.planes.management.apps.computer_grants().agent_grants();
     let rows = grants.live_rows(None, grants.now_ms()).unwrap();
     assert!(rows.iter().any(|row| row.subject
         == crate::agent_grants::GrantSubject::App(format!("dpkg:{PROGRAM_PACKAGE}"))));

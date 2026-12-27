@@ -2204,8 +2204,10 @@ fn capture_planes() -> (Planes, agent_grants::GrantUse) {
     let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
     let (store, used) = capture_site();
     planes.management = Arc::new(
-        management::ManagementPlane::new(Arc::new(management::PlatformResolver::new()))
-            .with_agent_grants(store),
+        management::ManagementPlane::new(Arc::new(
+            crate::computer_capability::apps::PlatformResolver::new(),
+        ))
+        .with_agent_grants(store),
     );
     (planes, used)
 }

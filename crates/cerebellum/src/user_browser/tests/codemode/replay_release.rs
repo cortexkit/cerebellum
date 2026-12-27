@@ -256,7 +256,7 @@ struct RestoringHost(u32);
 const FRONTED_APP: u32 = 41;
 const PREVIOUS_APP: u32 = 40;
 
-impl crate::terminal_arbiter::RestoreHost for RestoringHost {
+impl crate::computer_capability::restore::RestoreHost for RestoringHost {
     fn now_ms(&mut self) -> u64 {
         5
     }
@@ -286,7 +286,8 @@ impl crate::terminal_arbiter::RestoreHost for RestoringHost {
 /// permission that ends during the wait must still withhold a stored page.
 #[tokio::test]
 async fn a_stored_page_that_waits_for_a_restore_is_still_checked_before_it_leaves() {
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, HeldState, RestoreObligation};
+    use crate::computer_capability::restore::{FrontingMode, FrontingPurpose, RestoreObligation};
+    use crate::terminal_arbiter::HeldState;
 
     let (mut fixture, store, clock) = fixture();
     fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
@@ -1026,7 +1027,12 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
 /// A click whose reply carries the page: confirmed, or unconfirmed because a
 /// child frame was replaced while it ran.
 async fn page_click(fixture: &Fixture, confirmed: bool, lease: Option<u64>) -> (AgentGrant, Value) {
-    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let store = fixture
+        .planes
+        .management
+        .websites
+        .unified_agent_grants()
+        .unwrap();
     let row = seed(store, ROOT, lease);
     let tab = fixture.claim(1).await;
     let (page, _) = fixture.snapshot(1, &tab, "deny").await;

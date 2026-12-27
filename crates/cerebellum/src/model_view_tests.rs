@@ -214,7 +214,7 @@ mod computer {
 
     struct Running;
 
-    impl management::TargetResolver for Running {
+    impl crate::computer_capability::apps::TargetResolver for Running {
         fn resolve(&self, bundle_identity: &str) -> TargetResolution {
             TargetResolution::Resolved(ProcessGrant {
                 pid: 4242,
@@ -505,7 +505,7 @@ mod computer {
         let planes = planes();
         let mut views = Views::default();
         let (caller, need) = dashboard_grant(&planes);
-        let grants = planes.management.computer_grants();
+        let grants = planes.management.apps.computer_grants();
         assert!(
             !grants.holds(&caller, &need),
             "a fresh plane already holds the dashboard grant, so no card would be asked"

@@ -42,6 +42,7 @@ async fn only_an_evaluating_live_allow_with_a_ready_drain_covers_at_the_mark() {
                 assert!(f
                     .planes
                     .management
+                    .abilities
                     .email_rules
                     .revoke(&allow)
                     .await
@@ -125,6 +126,7 @@ async fn allow_revoke_feed_waits_for_the_native_send_before_confirming() {
     assert!(f
         .planes
         .management
+        .abilities
         .email_rules
         .list(Some(AGENT))
         .await
@@ -334,7 +336,7 @@ async fn a_rule_removed_by_the_feed_stays_listed_but_covers_no_new_send() {
     let (fake, entered, release) = pause_before_event(Send);
     let f = rig_for(&fake, false);
     let allow = add(&f, Effect::Allow).await;
-    let rules = &f.planes.management.email_rules;
+    let rules = &f.planes.management.abilities.email_rules;
     let before = rules.list_for_permissions(Some(AGENT)).await.unwrap();
     assert_eq!(before.len(), 1);
     let (_writer, mut outgoing) = start(&f, SEND).await;
@@ -541,7 +543,7 @@ async fn the_removal_of_an_allow_doesnt_wait_for_a_send_approved_once() {
         .unwrap();
 
     // No Allow covers this Send, so withdrawing Allows does not wait for it.
-    let handoffs = &f.planes.management.email_rules.handoffs;
+    let handoffs = &f.planes.management.abilities.email_rules.handoffs;
     let covered = handoffs.covered().wait();
     tokio::pin!(covered);
     assert!(poll_once(covered).await.is_ready());
@@ -583,7 +585,14 @@ async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
         ] {
             let mut fake = Fake::default();
             let mut f = rig_for(&fake, false);
-            let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
+            let store = Arc::clone(
+                f.planes
+                    .management
+                    .abilities
+                    .ability_grants
+                    .as_ref()
+                    .unwrap(),
+            );
             fake.hook = Some(Arc::new(move |step| {
                 if step == stage {
                     store.revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
@@ -948,7 +957,15 @@ async fn flow_sends_without_borrowing_a_session_only_when_covered() {
             }
         }
         no_card_or_read(&f);
-        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+        assert_eq!(
+            f.planes
+                .management
+                .abilities
+                .email_rules
+                .open_review_count()
+                .await,
+            0
+        );
     }
 }
 
@@ -987,7 +1004,7 @@ async fn a_withdrawal_during_the_save_before_sending_is_confirmed_at_once_and_pr
             .await
             .unwrap();
         evidence(&fake, false, false);
-        let handoffs = &f.planes.management.email_rules.handoffs;
+        let handoffs = &f.planes.management.abilities.email_rules.handoffs;
         assert!(!handoffs.outstanding(AGENT), "{withdrawal}");
         let withdraw = async {
             match withdrawal {

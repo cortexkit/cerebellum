@@ -53,7 +53,10 @@ impl Disk {
     }
 
     fn install(&self, f: &mut Fixture) {
-        Arc::get_mut(&mut f.planes.management).unwrap().email_rules = self.open();
+        Arc::get_mut(&mut f.planes.management)
+            .unwrap()
+            .abilities
+            .email_rules = self.open();
     }
 
     fn open(&self) -> Store {
@@ -130,7 +133,13 @@ fn result_of(reply: &Value) -> Value {
 }
 
 async fn rules(f: &Fixture) -> Vec<Rule> {
-    f.planes.management.email_rules.list(None).await.unwrap()
+    f.planes
+        .management
+        .abilities
+        .email_rules
+        .list(None)
+        .await
+        .unwrap()
 }
 
 /// The audit row of the one call so far. It never names an address.

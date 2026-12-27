@@ -683,6 +683,7 @@ pub(crate) fn end_timed_takeover(
     planes.scopes.note_timed_scope_end(&ended);
     planes
         .management
+        .apps
         .computer_grants()
         .revoke_timed_takeover_scopes(|scope| scope == &ended || scope.precedes(&ended));
 }
@@ -692,6 +693,7 @@ pub(crate) fn revoke_timed_before_bind(planes: &crate::Planes, stamp: &ScopeStam
     let current = ScopeKey::from_stamp(stamp);
     planes
         .management
+        .apps
         .computer_grants()
         .revoke_timed_takeover_scopes(|scope| scope.precedes(&current));
 }
@@ -700,6 +702,7 @@ pub(crate) fn revoke_timed_before_bind(planes: &crate::Planes, stamp: &ScopeStam
 pub(crate) fn has_live_timed_takeover(planes: &crate::Planes, key: &ScopeKey) -> bool {
     planes
         .management
+        .apps
         .computer_grants()
         .has_live_timed_takeover_scope(key, planes.lease_clock.as_ref())
 }
@@ -718,6 +721,7 @@ pub(crate) async fn end_conversations_at_bind<'a>(
     for conversation_key in conversations {
         planes
             .management
+            .websites
             .end_browser_conversation(conversation_key)
             .await;
         planes.management.end_conversation(conversation_key);

@@ -22,7 +22,8 @@ mod live {
     use std::time::Duration;
 
     use cerebellum::browser_launch_service::production_profile_lifecycle;
-    use cerebellum::management::{ManagementPlane, TargetResolver, REBIND_PROFILE_ROOT};
+    use cerebellum::computer_capability::apps::TargetResolver;
+    use cerebellum::management::{ManagementPlane, REBIND_PROFILE_ROOT};
     use cerebellum::{HealthState, JournalPersistence, Planes};
     use cerebellum_computer::platform::TargetResolution;
     use serde_json::{json, Value};
@@ -177,7 +178,13 @@ mod live {
             return ExitCode::from(1);
         }
         let settled = tokio::time::timeout(Duration::from_secs(10), async {
-            while planes.management.profile_root_rebind_pending_count().await != 0 {
+            while planes
+                .management
+                .profiles
+                .profile_root_rebind_pending_count()
+                .await
+                != 0
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

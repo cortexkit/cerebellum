@@ -139,8 +139,8 @@ impl FleetIdentity {
         }
     }
 
-    /// Agents and Projects that knows only this Fonso.
-    #[cfg(test)]
+    /// Agents and Projects that knows only this Fonso, for the tests of sending email.
+    #[cfg(all(test, app_commands_reviewed))]
     pub(crate) fn naming(agent_id: &str, name: &str) -> Self {
         use crate::login_capture::vault::{BoxFuture, VaultReachError, VaultRoute};
 

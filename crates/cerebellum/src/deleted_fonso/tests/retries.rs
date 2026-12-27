@@ -56,7 +56,7 @@ async fn permission_that_an_update_kept_is_removed_later_without_a_change() {
         // The other stores don't wait for the update.
         assert!(!left.contains(&"agent-grants.json".to_owned()), "{left:?}");
         // Neither does the end of the permission itself.
-        let store = planes.management.ability_grants.as_ref().unwrap();
+        let store = planes.management.abilities.ability_grants.as_ref().unwrap();
         assert_eq!(store.snapshot(GONE, ABILITY).unwrap().row, None);
         set_committing(&install, false);
 
@@ -75,7 +75,7 @@ async fn permission_that_an_update_kept_is_removed_later_without_a_change() {
 async fn running_ability_call_ends_at_once_although_an_update_keeps_the_permission() {
     let (home, abilities) = (Home::new().await, Abilities::new());
     let (planes, install) = start_with_abilities(&home, &abilities);
-    let store = planes.management.ability_grants.as_ref().unwrap();
+    let store = planes.management.abilities.ability_grants.as_ref().unwrap();
     let saved = store.snapshot(GONE, ABILITY).unwrap();
     let row = saved.row.unwrap();
     let version = AbilityVersion {

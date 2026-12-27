@@ -24,7 +24,11 @@ impl Fixture {
             Duration::from_millis(5),
             HANG_GUARD,
         ));
-        planes.management.computer_grants().set_takeover_timed(true);
+        planes
+            .management
+            .apps
+            .computer_grants()
+            .set_takeover_timed(true);
         let (tx, rx) = mpsc::channel(8);
         let mut fixture = Self {
             planes,
@@ -150,7 +154,7 @@ impl Fixture {
         context.timed_worker_scopes = Some(Arc::clone(&self.planes.scopes));
         approve(
             &self.service,
-            self.planes.management.computer_grants(),
+            self.planes.management.apps.computer_grants(),
             &context,
             &ProcessGrant {
                 pid: 70,
@@ -165,6 +169,7 @@ impl Fixture {
     fn approvals(&self) -> usize {
         self.planes
             .management
+            .apps
             .computer_grants()
             .timed_takeover_rows(
                 None,

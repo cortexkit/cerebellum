@@ -252,11 +252,13 @@ pub(crate) async fn fixture_service(
     // The consent desk timestamps each answer on the grant store's clock.
     // Install the final store before the desk captures that clock.
     planes = if let Some(grants) = grants {
-        planes.management = Arc::new(
-            ManagementPlane::new(Arc::new(management::PlatformResolver::new()))
-                .with_signed_in_domains(Arc::clone(&planes.signed_in))
-                .with_agent_grants(grants),
-        );
+        let mut management = ManagementPlane::new(Arc::new(
+            crate::computer_capability::apps::PlatformResolver::new(),
+        ));
+        management.websites = management
+            .websites
+            .with_signed_in_domains(Arc::clone(&planes.signed_in));
+        planes.management = Arc::new(management.with_agent_grants(grants));
         planes.with_synthetic_browser_dispatch().with_cingulate(
             Arc::new(Arc::clone(&consent.script)),
             Arc::new(consent.store()),
@@ -273,7 +275,7 @@ pub(crate) async fn fixture_service(
         Arc::try_unwrap(planes.browser)
             .ok()
             .unwrap()
-            .with_shared_grants(planes.management.browser_grants()),
+            .with_shared_grants(planes.management.websites.browser_grants()),
     );
     bind_held(&planes).await;
     let page = Arc::new(Page::default());
@@ -323,7 +325,7 @@ fn recovery_store(
 fn install_recovery_store(planes: &mut Planes, store: agent_grants::AgentGrants) {
     planes.management = Arc::new(
         crate::management::ManagementPlane::new(Arc::new(
-            crate::management::PlatformResolver::new(),
+            crate::computer_capability::apps::PlatformResolver::new(),
         ))
         .with_agent_grants(Arc::new(store)),
     );
@@ -338,9 +340,7 @@ fn recovery_navigation() -> Value {
 
 fn assert_unfenced_bytes_unchanged(reply: &mut Value, store: &agent_grants::AgentGrants) {
     let before = serde_json::to_vec(reply).unwrap();
-    assert!(!crate::browser::apply_pending_grant_recovery_remedy(
-        reply, store
-    ));
+    assert!(!crate::permission_cards::apply_pending_grant_recovery_remedy(reply, store));
     assert_eq!(serde_json::to_vec(reply).unwrap(), before);
 }
 

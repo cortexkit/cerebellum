@@ -14,7 +14,11 @@ type Moved = Result<TakeoverDispatch, ConsentRefusal>;
 async fn mouse_planes(consent: &tests::ScriptedConsent) -> Planes {
     consent.script.advertise_answer_uptime();
     let planes = plain_planes(consent);
-    planes.management.computer_grants().set_takeover_timed(true);
+    planes
+        .management
+        .apps
+        .computer_grants()
+        .set_takeover_timed(true);
     bind_held(&planes).await;
     planes
 }
@@ -25,6 +29,7 @@ async fn move_mouse(planes: &Planes, facts: &AcceptedBindFacts, channel: u16) ->
     context.park_limit = Duration::from_millis(5);
     planes
         .management
+        .apps
         .computer_grants()
         .require_takeover_dispatch_for_process(
             TakeoverAction::Move,
@@ -96,6 +101,7 @@ async fn chat_is_allowed(planes: &Planes, consent: &tests::ScriptedConsent) {
 fn approvals(planes: &Planes) -> usize {
     planes
         .management
+        .apps
         .computer_grants()
         .timed_takeover_rows(None, planes.lease_clock.suspend_inclusive_now(), |_| false)
         .len()
@@ -164,6 +170,7 @@ async fn a_withdrawn_approval_is_not_started_by_the_programs_answer() {
     assert!(program_moves(&planes, &program, "asked").await.is_err());
     planes
         .management
+        .apps
         .computer_grants()
         .revoke_timed_takeover_for_agent("test-project");
     consent.feed(json!([allowed_now(&planes)]));

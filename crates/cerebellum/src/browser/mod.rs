@@ -8,6 +8,7 @@
 pub(crate) mod ability_reach;
 mod action_readback;
 pub(crate) mod activity;
+pub(crate) mod budgets;
 mod click;
 pub mod document_network;
 pub(crate) mod dom_layout;
@@ -32,12 +33,11 @@ mod user_result;
 pub(crate) use user_result::validate_user_browser_result;
 pub(crate) mod zoom;
 use crate::tool_result::refusal_text;
-use zoom::zoom_target;
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
+use zoom::zoom_target;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -45,12 +45,12 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::authorization::{AuthorizationRequest, GrantStore, HazardClass, Severity};
 use crate::classification::ClassificationUnavailable;
-use crate::computer_capability::ResultSchemaEnforcement;
 use crate::coordinate::{
     capture_screenshot, map_pixel_to_css, validate_image_base64_dimensions, CoordinateError,
     InvalidCoordinatesReason, ScreenshotPayload, TransformInputs, ViewportObservation,
     MAX_ENCODED_IMAGE_BYTES,
 };
+use crate::runtime::result_schema::ResultSchemaEnforcement;
 pub use failure_code::FailureCode;
 mod failure_code;
 use crate::snapshot_store::{
@@ -201,7 +201,7 @@ fn grant_can_name_origin(origin: &str) -> bool {
     crate::classification::canonical_grant_origin(origin).as_deref() == Some(origin)
 }
 
-pub(crate) use crate::permission_cards::apply_pending_grant_recovery_remedy;
+use crate::website_grants::browser_grant_minted_severity;
 mod grant_replies;
 pub(crate) use grant_replies::with_grant_reply_store;
 
@@ -239,14 +239,14 @@ fn grant_request(
         return None;
     }
     let mut hazards = target_hazards.clone();
-    let from_hazards = crate::management::browser_grant_minted_severity(&hazards, None);
+    let from_hazards = browser_grant_minted_severity(&hazards, None);
     if required.credential && !from_hazards.credential {
         hazards.insert(HazardClass::CredentialFormSubmit);
     }
     if required.financial && !from_hazards.financial {
         hazards.insert(HazardClass::FinancialFormSubmit);
     }
-    let minted = crate::management::browser_grant_minted_severity(&hazards, Some(required.tier));
+    let minted = browser_grant_minted_severity(&hazards, Some(required.tier));
     Some(json!({
         "origins":[attempted_origin],
         "severity_tier":minted.tier,
@@ -4974,7 +4974,7 @@ mod tests {
             .await;
         assert_eq!(
             refused["detail"]["grant_request"]["severity_tier"],
-            crate::management::NO_HAZARD_GRANT_TIER,
+            crate::website_grants::NO_HAZARD_GRANT_TIER,
             "{refused}"
         );
         assert_eq!(refused["detail"]["required"]["tier"], 1, "{refused}");

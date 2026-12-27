@@ -341,7 +341,7 @@ async fn the_fronting_lock_serializes_fronts_and_stops_busy_at_its_limit() {
     );
     assert_eq!(
         queued.elapsed(),
-        Duration::from_millis(crate::budgets::FRONTING_LOCK_WAIT_MS)
+        Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS)
     );
     assert_eq!(
         not_fronted_reason(FrontingStop::FrontingLockTimedOut),
@@ -613,7 +613,7 @@ impl Screen {
                 front_delay_ms: None,
                 pending_front_at: None,
                 late_watch_gate: None,
-                late_watch_after_ms: crate::budgets::FRONTING_BRACKET_MS
+                late_watch_after_ms: crate::computer_capability::budgets::FRONTING_BRACKET_MS
                     + cerebellum_computer::dispatch::RESTORE_WAIT_MS,
                 coverage_start_ms: 0,
                 restore_started: None,
@@ -1565,6 +1565,7 @@ impl Who {
             None,
         );
         management
+            .apps
             .admit_app(bundle, &consent, &crate::CancelHandle::pending())
             .await
             .expect("the fixture grant is answered allow_30m");
@@ -1575,7 +1576,7 @@ impl Who {
 /// the application a pid belongs to.
 struct Apps(Vec<ProcessGrant>);
 
-impl crate::management::TargetResolver for Apps {
+impl crate::computer_capability::apps::TargetResolver for Apps {
     fn resolve(&self, bundle_identity: &str) -> cerebellum_computer::platform::TargetResolution {
         self.0
             .iter()
@@ -1697,6 +1698,7 @@ impl Rig {
 
     fn seen_marks_recorded(&self) -> bool {
         self.management
+            .apps
             .app_state_sessions()
             .last_seen(&support::identity().conversation_key, &support::grant())
             .is_some()
@@ -1740,7 +1742,7 @@ fn terminal_for(request: Value) -> Arc<crate::TerminalArbiter> {
 }
 
 async fn restore_parts(lock: &FrontingLock) -> ObligationParts {
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose};
+    use crate::computer_capability::restore::{FrontingMode, FrontingPurpose};
     ObligationParts {
         terminal: under_terminal(),
         lock: Some(Box::new(
@@ -1757,7 +1759,7 @@ async fn restore_parts(lock: &FrontingLock) -> ObligationParts {
 async fn generic_restore_cell(
     lock: &FrontingLock,
     screen: &Screen,
-) -> Arc<crate::terminal_arbiter::RestoreCell> {
+) -> Arc<crate::computer_capability::restore::RestoreCell> {
     let (cell, bound) = restore_parts(lock)
         .await
         .register(
@@ -1952,7 +1954,7 @@ async fn a_busy_lock_stops_a_front_at_its_limit_and_never_holds_an_ordinary_pres
     assert_eq!(reply["fronting"]["not_fronted_reason"], "fronting_busy");
     assert_eq!(
         started.elapsed(),
-        Duration::from_millis(crate::budgets::FRONTING_LOCK_WAIT_MS)
+        Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS)
     );
 
     let rig = rig.with_mode(AppUse::Background);
@@ -2015,6 +2017,7 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
     );
     planes
         .management
+        .apps
         .computer_grants()
         .require(
             &crate::computer_grants::GrantNeed::Takeover,
@@ -2385,7 +2388,7 @@ impl Drop for CountedLock {
 
 #[test]
 fn only_app_use_needs_front_hooks_opt_into_restore_calibration() {
-    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose};
+    use crate::computer_capability::restore::{FrontingMode, FrontingPurpose};
     for (purpose, restore_fallback, expected) in [
         (FrontingPurpose::NeedsFront, true, true),
         (FrontingPurpose::NeedsFront, false, false),
@@ -2415,8 +2418,8 @@ fn cleanup_before_the_front_leaves_the_worker_unfronted() {
         terminal: under_terminal(),
         lock: Some(Box::new(CountedLock(Arc::clone(&releases)))),
         target_name: "Mail".into(),
-        mode: crate::terminal_arbiter::FrontingMode::Background,
-        purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+        mode: crate::computer_capability::restore::FrontingMode::Background,
+        purpose: crate::computer_capability::restore::FrontingPurpose::NeedsFront,
         restore_fallback: true,
         front_effects: None,
     });
@@ -2462,8 +2465,8 @@ fn a_front_refused_while_the_person_is_active_says_so() {
         terminal: under_terminal(),
         lock: None,
         target_name: "Mail".into(),
-        mode: crate::terminal_arbiter::FrontingMode::Background,
-        purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+        mode: crate::computer_capability::restore::FrontingMode::Background,
+        purpose: crate::computer_capability::restore::FrontingPurpose::NeedsFront,
         restore_fallback: true,
         front_effects: None,
     });
@@ -3239,6 +3242,7 @@ async fn lost_authorization_while_waiting_for_the_lock_reads_nothing() {
         rig.read().await;
         let marks_at = rig
             .management
+            .apps
             .app_state_sessions()
             .last_seen(&support::identity().conversation_key, &support::grant())
             .unwrap()
@@ -3260,7 +3264,7 @@ async fn lost_authorization_while_waiting_for_the_lock_reads_nothing() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         if revoke {
             // Revoking the app grant cancels the call where it waits.
-            let store = rig.management.computer_grants().agent_grants();
+            let store = rig.management.apps.computer_grants().agent_grants();
             let revoked = store.revoke_matching(store.now_ms(), |_| true).unwrap();
             assert!(!revoked.is_empty(), "the app grant was revoked");
         } else {
@@ -3288,6 +3292,7 @@ async fn lost_authorization_while_waiting_for_the_lock_reads_nothing() {
         );
         assert_eq!(
             rig.management
+                .apps
                 .app_state_sessions()
                 .last_seen(&support::identity().conversation_key, &support::grant())
                 .unwrap()
@@ -3394,7 +3399,7 @@ async fn a_release_that_settles_after_the_reply_still_restores() {
     assert_eq!(rig.screen.log(), ["front:4242", "post", "release"]);
     assert!(rig.lock.held(), "kept while the release may still settle");
     let (held_for_releases, oldest, _) =
-        crate::terminal_arbiter::unsettled_release_fronting_locks();
+        crate::computer_capability::restore::unsettled_release_fronting_locks();
     assert!(
         held_for_releases >= 1 && oldest.is_some(),
         "module health shows the lock kept for the unsettled release"
@@ -3643,7 +3648,7 @@ async fn a_batch_step_that_would_wait_stops_the_run_and_still_restores() {
     let (send, archive) = two_disabled_buttons(&rig).await;
     let management = rig.management.clone();
     rig.desk.state().on_press = Some(support::DeskHook(Arc::new(move || {
-        let store = management.computer_grants().agent_grants();
+        let store = management.apps.computer_grants().agent_grants();
         let _ = store.revoke_matching(store.now_ms(), |_| true);
     })));
     let reply = rig
@@ -4458,10 +4463,9 @@ async fn a_new_app_call_before_watcher_start_still_ends_the_pending_watch() {
         .await;
     assert_eq!(reply["fronting"]["restore"], "failed");
     let finished = terminal.observe_late_watch_for_test();
-    assert!(crate::terminal_arbiter::cancel_late_fronting_target(
-        rig.lock.domain(),
-        TARGET
-    ));
+    assert!(
+        crate::computer_capability::restore::cancel_late_fronting_target(rig.lock.domain(), TARGET)
+    );
     terminal.start_late_fronting(None);
     let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
         .await
@@ -4471,7 +4475,8 @@ async fn a_new_app_call_before_watcher_start_still_ends_the_pending_watch() {
     assert_eq!(rig.screen.log(), ["front:4242"]);
     assert_eq!(
         rig.screen.state().now,
-        crate::budgets::FRONTING_BRACKET_MS + cerebellum_computer::dispatch::RESTORE_WAIT_MS
+        crate::computer_capability::budgets::FRONTING_BRACKET_MS
+            + cerebellum_computer::dispatch::RESTORE_WAIT_MS
     );
 }
 
@@ -4485,7 +4490,7 @@ async fn chord_landing_after_its_bound(
     rig.read().await;
     {
         let mut state = rig.screen.state();
-        state.front_delay_ms = Some(crate::budgets::FRONTING_BRACKET_MS + 9);
+        state.front_delay_ms = Some(crate::computer_capability::budgets::FRONTING_BRACKET_MS + 9);
         configure(&mut state);
     }
     let terminal = under_terminal();

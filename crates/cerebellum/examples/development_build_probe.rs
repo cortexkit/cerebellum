@@ -13,8 +13,9 @@
 fn main() -> std::process::ExitCode {
     use std::sync::Arc;
 
+    use cerebellum::computer_capability::apps::PlatformResolver;
     use cerebellum::computer_capability::development_build_snapshot;
-    use cerebellum::management::{ManagementPlane, PlatformResolver};
+    use cerebellum::management::ManagementPlane;
 
     let mut args = std::env::args().skip(1);
     let pid = args
@@ -27,7 +28,7 @@ fn main() -> std::process::ExitCode {
     };
 
     let management = ManagementPlane::new(Arc::new(PlatformResolver::new()));
-    let Some(grant) = management.process_for_pid(pid) else {
+    let Some(grant) = management.apps.process_for_pid(pid) else {
         eprintln!(
             "process_for_pid({pid}) returned None: the production resolver could not find \
              start-time evidence, could not enumerate windows, or found no window owned by that PID"

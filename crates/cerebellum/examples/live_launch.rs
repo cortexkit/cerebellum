@@ -514,7 +514,7 @@ async fn bind_route(
 }
 
 async fn mint_browser_grant(planes: &Planes, origins: &[&str]) {
-    let grant_count_before = planes.management.browser_grant_count().await;
+    let grant_count_before = planes.management.websites.browser_grant_count().await;
     let opening = route_request(
         MANAGEMENT_CHANNEL,
         MANAGEMENT_EPOCH,
@@ -541,7 +541,7 @@ async fn mint_browser_grant(planes: &Planes, origins: &[&str]) {
     assert_eq!(pending["outcome"], "consent_pending", "{pending}");
 
     tokio::time::timeout(Duration::from_secs(2), async {
-        while planes.management.browser_grant_count().await <= grant_count_before {
+        while planes.management.websites.browser_grant_count().await <= grant_count_before {
             tokio::task::yield_now().await;
         }
     })
