@@ -12,5 +12,5 @@ newline. `SHA256SUMS` pins these wire payloads.
 - `desktop-input-monitoring-off`: somebody switched Input Monitoring off for the
   program in System Settings. Only then does it stop typing and pressing.
 - `desktop-invalid`: the desktop sends an invalid empty checklist.
-- `unstamped-direct-refused`: a direct request without the daemon's operator
-  stamp for a local desktop request is refused.
+- `unstamped-direct-refused`: the service did not verify that this request came
+  from the local desktop app, so it is refused.
