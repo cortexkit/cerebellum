@@ -90,12 +90,13 @@ async fn connected_devices_delivers_reads_back_and_ends_the_pause() {
         !desk.allows(SITE, COMPOSE),
         "a new guard has to catch up first"
     );
-    let caught_up = || json!({"through": 43, "fleet_id": FLEET});
-    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up()).await;
+    let mut caught_up = json!({"through": 43, "fleet_id": FLEET});
+    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up.clone()).await;
     assert_eq!(reply, ok(json!({})));
     assert!(!desk.allows(SITE, COMPOSE), "nobody has asked for it yet");
     desk.outbox(false).await;
-    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up()).await;
+    caught_up["request"] = json!(desk.devices.last_question());
+    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up).await;
     assert_eq!(reply, ok(json!({})));
     assert!(desk.allows(SITE, COMPOSE));
     let reply = call(&planes, route("callosum"), HELD, json!({})).await;

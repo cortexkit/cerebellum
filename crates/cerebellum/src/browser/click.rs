@@ -10,7 +10,7 @@ fn indeterminate_click_reply(remedy: &str) -> Value {
 }
 
 const UNCONFIRMED_SELECTION_REMEDY: &str =
-    "The option was chosen, but it couldn't be confirmed. Take a snapshot to see what is selected before you repeat it.";
+    "The choice was sent, but it couldn't be confirmed. Take a snapshot to see what is selected before you repeat it.";
 
 /// Copy only action metadata. Option values, download filenames and embedded
 /// diagnostics belong in the reply, not the durable journal.

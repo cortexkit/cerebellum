@@ -402,6 +402,20 @@ test("such a session is ended when the frame is gone, also without another plan"
   assert.equal(f.agent.lingering.size, 0);
 });
 
+test("a refusal that says nothing about the session doesn't end the asking", { timeout: 10000 }, async t => {
+  const f = await stuck(t);
+  const { detach } = f.chrome.debugger;
+  let refused = 0;
+  f.chrome.debugger.detach = async target => {
+    if (refused++) return detach(target);
+    throw new Error("Internal error.");
+  };
+  f.page.foreign = false;
+  while (f.attached()) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(refused, 2);
+  assert.equal(f.agent.lingering.size, 0);
+});
+
 test("such a session isn't asked for any more once Chrome has ended it", async t => {
   const f = await stuck(t);
   assert.equal(f.agent.lingering.size, 1);

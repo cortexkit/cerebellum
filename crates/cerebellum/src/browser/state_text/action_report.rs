@@ -708,13 +708,13 @@ pub(crate) fn add_to_reply(
         reply["state_text"] =
             json!("The page could not be read after input. Take a snapshot before acting again.\n");
         if input_sent {
-            ResultLine::PageUnchanged.prepend(reply);
+            ResultLine::UnconfirmedNoPage.prepend(reply);
         }
         return;
     };
     let Some(text) = page["state_text"].as_str() else {
         if input_sent {
-            ResultLine::PageUnchanged.prepend(reply);
+            ResultLine::UnconfirmedNoPage.prepend(reply);
         }
         return;
     };

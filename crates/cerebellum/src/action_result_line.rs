@@ -9,8 +9,8 @@ pub(crate) enum Line {
     NoEffect,
     Unconfirmed,
     UnconfirmedPage,
-    /// As `Unconfirmed`, for an action in the person's Chrome. A page read soon
-    /// after an action can miss its effect, so never invite a second try there.
+    /// As `Unconfirmed`, for an action on a web page that couldn't be read afterwards,
+    /// or whose effect a read soon after it can miss. So it never invites a second try.
     UnconfirmedNoPage,
     MaybeSent,
     PageChanged,

@@ -300,11 +300,11 @@ async fn a_journal_from_a_backup_pauses_until_every_removal_was_delivered_again(
     );
     // Only the group of this computer ends the pause.
     desk.outbox(false).await;
-    desk.grants
-        .shared_caught_up(9, Some("fleet-two"), None)
-        .await
-        .unwrap();
-    desk.grants.shared_caught_up(9, None, None).await.unwrap();
+    let name = desk.devices.last_question();
+    for group in [Some("fleet-two"), None] {
+        let caught_up = desk.grants.shared_caught_up(9, group, name.as_deref());
+        caught_up.await.unwrap();
+    }
     assert!(!desk.allows(SITE, COMPOSE));
     desk.deliver(&removal(20, 1)).await.unwrap();
     assert!(!desk.allows(SITE, COMPOSE));
@@ -796,7 +796,11 @@ pub(super) async fn restored() -> Desk {
 
 async fn says_caught_up(desk: &Desk) {
     desk.hear().await;
-    let reply = desk.grants.shared_caught_up(7, Some(FLEET), None).await;
+    let name = desk.devices.last_question();
+    let reply = desk
+        .grants
+        .shared_caught_up(7, Some(FLEET), name.as_deref())
+        .await;
     assert_eq!(reply.unwrap(), json!({}));
 }
 
@@ -869,12 +873,11 @@ async fn a_catch_up_counts_only_for_the_group_that_was_asked_about() {
         .say(|book| book["fleet_id"] = json!("fleet-two"));
     desk.hear().await;
     let paused = || desk.grants.fleet.records().paused;
-    let caught_up = || desk.grants.shared_caught_up(1, Some("fleet-two"), None);
-    caught_up().await.unwrap();
+    desk.answered("fleet-two").await;
     assert!(paused());
     tokio::time::advance(std::time::Duration::from_secs(60)).await;
     desk.outbox(false).await;
-    caught_up().await.unwrap();
+    desk.answered("fleet-two").await;
     assert!(!paused());
 }
 
@@ -910,7 +913,7 @@ async fn a_question_from_before_the_computer_was_away_answers_nothing() {
     desk.deliver(&permission(1)).await.unwrap();
     desk.devices.slow.store(true, Ordering::SeqCst);
     tokio::join!(
-        desk.grants.fleet.ask_for_all(FLEET),
+        desk.grants.fleet.ask_for_all(),
         goes_away_and_comes_back(&desk)
     );
     assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);

@@ -862,8 +862,9 @@ export class Agent {
       if ([...this.active].some(state => state.tabId === tabId)) return again();
       try { await this.chrome.debugger.detach({ tabId }); }
       catch (error) {
+        // Any other refusal doesn't say that the session is over.
         const kind = attachFailureKind(error);
-        if (kind === "extension_page" || kind === "browser_page") return again();
+        if (kind !== "not_attached" && kind !== "tab_gone") return again();
       }
       this.sessionOver(tabId);
     }, wait));

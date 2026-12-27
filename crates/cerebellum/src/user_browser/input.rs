@@ -1115,7 +1115,7 @@ async fn input_inner(
                                 "browser":"user",
                                 "outcome":"outcome_unknown",
                                 "input_dispatched":true,
-                                "remedy":"The option was chosen, but it couldn't be confirmed. Don't repeat it. Take a snapshot to see what is selected."
+                                "remedy":"The choice was sent, but it couldn't be confirmed. Don't repeat it. Take a snapshot to see what is selected."
                             }));
                         }
                         None => return Err(prior_input(refusal("runtime_exception"), true)),

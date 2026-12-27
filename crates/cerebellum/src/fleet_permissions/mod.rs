@@ -215,22 +215,13 @@ struct Records {
     /// delivery after that came. Asking begins the delivery anew, so a slow one would
     /// never reach its end if the time counted from the question.
     asked_for_all: Option<tokio::time::Instant>,
-    /// The last question for everything that Connected Devices took over, in this start and
-    /// since this computer came into the group.
-    asked: Option<Asked>,
+    /// The name of the last question for everything that Connected Devices took over, in
+    /// this start and since this computer came into the group. It comes back with the answer.
+    asked: Option<String>,
     /// How often this computer left a group or came into one in this start.
     group_changes: u64,
     /// It did, and no step was saved since then.
     group_changed: bool,
-}
-
-/// How Connected Devices was asked to deliver everything again.
-enum Asked {
-    /// With this name, which comes back with the answer.
-    Named(String),
-    /// Without a name, for this group, because Connected Devices didn't say that it knows
-    /// names. An answer to it can't be told from an earlier one.
-    Unnamed(String),
 }
 
 impl Records {

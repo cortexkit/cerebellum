@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::store::{is_computer_id, Computer};
-use super::{carrier, Asked, Fleet, Records};
+use super::{carrier, Fleet, Records};
 use crate::agent_grants::AgentGrants;
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -74,12 +74,6 @@ impl Fleet {
     pub(super) fn key_book_lost(&self) {
         let mut records = self.records();
         Arc::make_mut(&mut records.book).lost();
-        // The book forgets a question that has a name. One without a name is forgotten here,
-        // because nobody can tell whether a "caught up" that comes now answers that question
-        // or was sent before it. The outbox asks again.
-        records
-            .asked
-            .take_if(|asked| matches!(asked, Asked::Unnamed(_)));
         records.no_book_since.get_or_insert_with(Instant::now);
         self.show_health(&records);
     }
