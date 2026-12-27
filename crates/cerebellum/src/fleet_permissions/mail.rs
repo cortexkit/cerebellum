@@ -1,4 +1,4 @@
-//! What "Always allow emails to …" in Apple Mail means in a signed record, and how one
+//! What "Send, and always allow this Fonso to email …" in Apple Mail means in a signed record, and how one
 //! is written.
 //!
 //! Exactly one form of a permission is known. A row for a sending address that names no recipients

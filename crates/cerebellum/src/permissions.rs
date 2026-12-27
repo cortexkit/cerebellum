@@ -466,7 +466,7 @@ pub(crate) fn mail_account_name(address: &str) -> String {
     format!("Apple Mail ({address})")
 }
 
-/// "Always allow emails to …" for all computers. It has no `email_scope`: that
+/// "Send, and always allow this Fonso to email …" for all computers. It has no `email_scope`: that
 /// names Mail's own number of the account, which is different on every computer. So
 /// the sentence says from where and to whom.
 fn describe_shared_allow(allow: &SharedAllow) -> Value {

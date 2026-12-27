@@ -3,8 +3,8 @@
 //!
 //! Running a probe is the person's consent to what it does, but a probe can't
 //! name one answer for every card. Each kind offers different choices: an app
-//! card offers "Use <app> for 30 minutes", a takeover card offers "Allow this
-//! takeover once" and the whole-computer options. So the route reads the
+//! card offers "Allow <app> for 30 minutes", a takeover card offers "Allow your
+//! mouse and keyboard once, only for this one action" and the whole-computer options. So the route reads the
 //! options the card actually offers and picks the narrowest reusable grant:
 //! 30 minutes on the app, then 30 minutes of the whole computer, then whatever
 //! single-call approval is offered. It never picks "always" or "don't allow".

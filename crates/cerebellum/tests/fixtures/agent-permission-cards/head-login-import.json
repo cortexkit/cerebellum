@@ -8,10 +8,10 @@
     },
     {
       "label": "Privacy",
-      "value": "No cookie value is read by any Fonso or worker"
+      "value": "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves."
     },
     {
-      "label": "From",
+      "label": "Copied from",
       "value": "A browser on this computer."
     }
   ],

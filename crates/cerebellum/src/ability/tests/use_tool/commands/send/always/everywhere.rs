@@ -12,7 +12,7 @@ use crate::fleet_permissions::tests::signed_mail::{one, sending, Phone};
 
 const SENDER: &str = "from@example.net";
 const ZOE: &str = "exact:zoe@example.com";
-const HERE: &str = " on this computer";
+const HERE: &str = ", on this computer only";
 const STILL_COUNTS: &str =
     "The person's lasting permission for this address was signed and still counts.";
 
@@ -132,14 +132,14 @@ async fn where_it_cant_be_signed_the_choice_says_that_it_stays_here() {
     }
 }
 
-/// "Always allow emails to " and " on this computer" leave 160 of the 200 characters.
+/// The email offer prefix and ", on this computer only" leave 134 of the 200 characters.
 #[tokio::test]
 async fn a_computer_in_a_group_offers_the_choice_only_if_it_can_say_where_it_counts() {
     let long = |length: usize| {
         let domain = format!("{}.{}.com", "d".repeat(60), "e".repeat(48));
         format!("{}@{domain}", "a".repeat(length - domain.len() - 1))
     };
-    for (to, offered) in [(long(160), true), (long(161), false)] {
+    for (to, offered) in [(long(134), true), (long(135), false)] {
         let (f, _phone) = paired(&Fake::sole_owner()).await;
         let input = json!({"from": "From@example.net", "to": [to],
             "subject": "private-message-marker", "body": "private-body-marker"});

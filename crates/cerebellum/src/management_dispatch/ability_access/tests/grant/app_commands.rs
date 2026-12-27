@@ -197,8 +197,8 @@ async fn app_command_choices_and_confirmed_grant_reach_only_the_guarded_handler(
     assert_eq!(
         section["options"],
         json!([
-            {"id":"create_draft", "label":"Create a draft email in Mail"},
-            {"id":"send", "label":"Send an email in Mail"},
+            {"id":"create_draft", "label":"Create draft emails in Mail"},
+            {"id":"send", "label":"Send emails with Mail"},
         ])
     );
     for rejected in [

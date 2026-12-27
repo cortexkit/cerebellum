@@ -1963,7 +1963,7 @@ async fn suffix_localhost_and_ip_cards_remain_host_only() {
                         .unwrap();
                     assert_eq!(
                         always["label"],
-                        format!("Always allow on {scope_label}"),
+                        format!("Always allow on {scope_label}, without subdomains"),
                         "{question}"
                     );
                     let text = question.to_string();

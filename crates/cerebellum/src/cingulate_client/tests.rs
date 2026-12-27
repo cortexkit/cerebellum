@@ -65,7 +65,10 @@ fn every_generic_card_fact_uses_plain_words() {
                         "{name}: {label} contains {forbidden}: {value}"
                     );
                 }
-                if !matches!(label, "Location" | "Profiles affected" | "Browser launched") {
+                if !matches!(
+                    label,
+                    "New location" | "Profiles affected" | "Browser launched"
+                ) {
                     assert!(
                         !value
                             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -788,7 +791,7 @@ async fn a_joined_app_card_offers_what_the_first_one_said() {
         for (session, says) in [("sc_head_first", offered), ("sc_head_second", !offered)] {
             let mut body = json!({"params": vector("cerebellum-ref-request.json")["params"]});
             if says {
-                body["params"]["facts"] = json!([{"label": "Accessibility", "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."}]);
+                body["params"]["facts"] = json!([{"label": "Accessibility", "value": "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps."}]);
             }
             let card = FixtureCard::from_wire_vector(
                 CardKind::AppControl,

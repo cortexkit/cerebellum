@@ -90,14 +90,14 @@ A site can save changes when the Fonso clicks or types. These limits apply to th
 
 With **Ask by level**, the card asks for the level the action needs. If a later action needs more access, the Fonso asks again. With **Full site access**, the default, the card asks once for everything on the named sites, also when the Fonso only wants to read. To be asked for Browse first, choose **Ask by level**. Check the sites and level under each choice:
 
-- **Up to 30 minutes** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
-- **Always** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443. For public sites in the Fonso's own browser, it counts on every computer that was paired with this one when the card was made. Where it counts on one computer only although you have several, the choice says **on this computer**.
-- **Eligible public sites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access.
+- **Allow on [sites] for up to 30 minutes, without subdomains** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
+- **Always allow** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443. For public sites in the Fonso's own browser, it counts on every computer that was paired with this one when the card was made. Where it counts on one computer only although you have several, the choice says **on this computer only**.
+- **All public websites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access. It doesn't cover addresses without a domain name, such as `203.0.113.7`, addresses with a port of their own, such as `example.com:8443`, and anything in your own network; for those the Fonso asks.
 - **Don't allow** refuses the request. An unanswered card also expires without granting access.
 
 If the computer's clock moves back and Approvals can't establish which answer came last, Browser and Computer Use leaves the existing permission unchanged. You can still withdraw it in Permissions.
 
-An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
+An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Allow** the app **for 30 minutes** or **Allow once, only for this one action**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
 
 Some programs run many different apps, such as Python, Java or Node. For those there's no **Always allow**, because one yes would count for every app that runs in them: on Windows the permission lasts until the program closes, on macOS 30 minutes. On Linux a Fonso can't use them as apps.
 
@@ -107,7 +107,7 @@ A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is diffe
 
 Moving, clicking, dragging and scrolling with your real pointer need your approval. The card asks, for example, "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. It ends earlier if the app closes or Browser and Computer Use restarts, and you can withdraw it on the Permissions page.
 
-If you set **Takeover approval** in Settings to ask for every action, you get the **Allow mouse and keyboard control** card instead. **Allow this takeover once** covers that one action only; the next one asks again.
+If you set **Takeover approval** in Settings to ask for every action, you get the **Allow mouse and keyboard control** card instead. **Allow your mouse and keyboard once, only for this one action** covers that one action only; the next one asks again.
 
 Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
 

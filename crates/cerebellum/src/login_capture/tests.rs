@@ -865,7 +865,7 @@ fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
         "facts": [
             {"label": "Account", "value": "work"},
             {"label": "Opened after sign-in", "value": "ollama.com/settings"},
-            {"label": "Browser", "value": "Sign in in a new, empty browser window; your own browser is not touched"},
+            {"label": "Browser", "value": "You sign in in a new, empty browser window. Your own browser is not touched."},
             {"label": "Storage", "value": "In the Credential Vault on this computer."},
             {"label": "Other browsers", "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."},
         ],
@@ -878,7 +878,7 @@ fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
         "expires_in_ms": 1800000, "material_damage": true, "late_execution": "execute"
     }});
     if cfg!(all(windows, windows_agent_browser_reviewed)) {
-        expected["params"]["facts"][2]["value"] = json!("Sign in in a new, empty browser window; your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
+        expected["params"]["facts"][2]["value"] = json!("You sign in in a new, empty browser window. Your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
     }
     assert_eq!(
         serde_json::to_vec(&consent_question(&ollama())["params"]).unwrap(),

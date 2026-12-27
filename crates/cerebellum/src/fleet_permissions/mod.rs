@@ -1,7 +1,7 @@
 //! Lasting permissions that count on all of a person's computers, and what the
 //! person doesn't allow on any of them.
 //!
-//! "Always allow on example.com", and in Apple Mail "Always allow emails to …" and
+//! "Always allow on example.com and its subdomains", and in Apple Mail "Send, and always allow this Fonso to email …" and
 //! "Don't allow", can be given once for every computer that the person has paired.
 //! The answer then travels as a record that a device of the person signed. This
 //! module takes such records in, keeps them, and publishes what they put in force
@@ -16,7 +16,7 @@
 //! - [`rules`]: whether this version knows what a record allows, and which rows
 //!   that gives.
 //! - [`levels`]: what "Browse", "Edit" and "Full site access" mean in a record.
-//! - [`mail`]: the same for "Always allow emails to …".
+//! - [`mail`]: the same for "Send, and always allow this Fonso to email …".
 //! - [`offer`]: the record behind a lasting choice of a card about websites, and its
 //!   answer.
 //! - [`stand_in`]: what counts for 30 minutes while such a record can't count yet.

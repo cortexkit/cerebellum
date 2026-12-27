@@ -1,4 +1,4 @@
-//! "Always allow emails to …" and "Don't allow" that a person gave once for all of
+//! "Send, and always allow this Fonso to email …" and "Don't allow" that a person gave once for all of
 //! their computers.
 //!
 //! They travel as signed records, and `fleet_permissions` decides which of them

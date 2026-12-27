@@ -165,7 +165,8 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
         );
         // The public Edit alternative brings the warning about how sites
         // respond; a card offering only Full site access has none.
-        let mut facts = vec![json!({"label":"Full site access on the sites named on this card","value":full})];
+        let mut facts =
+            vec![json!({"label":"Full site access on the sites named on this card","value":full})];
         if groups {
             facts.push(json!({"label":"Edit on all public websites","value":"Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."}));
             facts.push(json!({"label":"Warning","value":"A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."}));
@@ -175,7 +176,7 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
         for option in card["options"].as_array().unwrap() {
             let (label, detail) = match option["id"].as_str().unwrap() {
                 SITE => (
-                    "Allow on app.example.org for up to 30 minutes".to_string(),
+                    "Allow on app.example.org for up to 30 minutes, without subdomains".to_string(),
                     format!(
                         "Full site access: {full} Ends early if Browser and Computer Use restarts."
                     ),
@@ -410,8 +411,8 @@ async fn multi_site_options_show_exact_sites_and_each_distinct_always_scope() {
             (SECOND, Some("example.net")),
         ],
     );
-    assert_eq!(card["options"][0]["label"], "Allow on app.example.org, http://private.example.org:8080, checkout.example.org and shop.example.net for up to 30 minutes");
-    assert_eq!(card["options"][1]["label"], "Always allow on example.org and example.net and their subdomains, and on http://private.example.org:8080");
+    assert_eq!(card["options"][0]["label"], "Allow on app.example.org, http://private.example.org:8080, checkout.example.org and shop.example.net for up to 30 minutes, without subdomains");
+    assert_eq!(card["options"][1]["label"], "Always allow on example.org and example.net and their subdomains, and on http://private.example.org:8080 without subdomains");
     assert_eq!(card["prompt"], "Fonso's own browser: allow Browse access?");
     assert_eq!(
         card["options"][0]["detail"],
@@ -481,14 +482,14 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
             0,
             "Allow for up to 30 minutes on the sites named below",
             " Ends early if Browser and Computer Use restarts.",
-            format!("Sites: {common} and app.example.org"),
+            format!("Sites without their subdomains: {common} and app.example.org"),
         ),
         (
             1,
             "Always allow on the sites named below",
             " Entries that include subdomains: only over HTTPS on the standard port (443).",
             format!(
-                "Sites with their subdomains: example.org\nSites: {} and {}",
+                "Sites with their subdomains: example.org\nSites without their subdomains: {} and {}",
                 sites[..sites.len() - 2].join(", "),
                 sites[sites.len() - 2]
             ),
@@ -524,10 +525,15 @@ fn website_choice_uses_the_whole_label_budget_before_moving_scope_to_detail() {
         (
             BrowserGrantChoice::SiteThirtyMinutes,
             "Allow on ",
-            " for up to 30 minutes",
+            " for up to 30 minutes, without subdomains",
             " Ends early if Browser and Computer Use restarts.",
         ),
-        (BrowserGrantChoice::OriginAlways, "Always allow on ", "", ""),
+        (
+            BrowserGrantChoice::OriginAlways,
+            "Always allow on ",
+            ", without subdomains",
+            "",
+        ),
     ] {
         let render = |scopes: &str| {
             json!(website_option(
@@ -546,7 +552,7 @@ fn website_choice_uses_the_whole_label_budget_before_moving_scope_to_detail() {
         assert_eq!(
             option["detail"],
             format!(
-                "Browse: Read pages and click ordinary links and buttons.{note}\nSites: {over}"
+                "Browse: Read pages and click ordinary links and buttons.{note}\nSites without their subdomains: {over}"
             )
         );
     }

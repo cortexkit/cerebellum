@@ -183,7 +183,7 @@ mod tests {
             wire.params["facts"][2],
             json!({
                 "label": "Accessibility",
-                "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."
+                "value": "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps."
             })
         );
         assert!(disclosed(wire.kind, &wire.params));

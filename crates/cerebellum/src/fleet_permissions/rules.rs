@@ -452,8 +452,8 @@ fn plain(part: &str) -> String {
         .replace("%25", "%")
 }
 
-/// The site, if it's public by the rule that also decides about "eligible public
-/// sites". The name of a machine in somebody's own network means another machine
+/// The site, if it's public by the rule that also decides about "all public
+/// websites". The name of a machine in somebody's own network means another machine
 /// on every computer.
 fn public_subject(website: &Resource) -> Option<GrantSubject> {
     site_of_key(&website.key)

@@ -89,7 +89,7 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
         card["facts"][2],
         json!({
             "label": "Covers",
-            "value": "This covers the use of your mouse in Example Editor for the next 30 minutes. Example Editor may come to the front during that time."
+            "value": "This covers the use of your mouse in Example Editor for the next 30 minutes. This app may come to the front during that time."
         })
     );
     assert_eq!(
@@ -127,7 +127,10 @@ async fn takeover_without_advertised_elapsed_time_allows_only_one_action() {
         };
         let body = serde_json::from_slice::<Value>(&card.body).unwrap();
         let options = body["params"]["options"].as_array().unwrap();
-        assert_eq!(options[0]["label"], "Allow your mouse and keyboard once, only for this one action");
+        assert_eq!(
+            options[0]["label"],
+            "Allow your mouse and keyboard once, only for this one action"
+        );
         assert!(options.iter().all(|option| option["id"] != COMPUTER_30M));
         assert!(service.answer(
             card.header.corr,

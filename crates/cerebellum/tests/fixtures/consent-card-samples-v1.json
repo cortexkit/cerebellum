@@ -1375,7 +1375,7 @@
       },
       {
         "label": "Accessibility",
-        "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."
+        "value": "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps."
       }
     ],
     "kind": "consent",
@@ -1386,7 +1386,7 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Use Editor for 30 minutes"
+        "label": "Allow Editor for 30 minutes"
       },
       {
         "effect": "decline",
