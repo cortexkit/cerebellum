@@ -324,25 +324,33 @@ fn render_missing(service: PermissionService, state: PermissionLiveness) -> Valu
     })
 }
 
+/// The major and minor version of macOS.
+pub(super) type MacosVersion = (u32, u32);
+
 /// The name of the System Settings > Privacy & Security pane that grants the
-/// accessibility permission, for the given macOS major version. macOS 27
-/// renamed the pane that macOS 26 and earlier call "Accessibility". When the
-/// version could not be read, both names are given rather than a guess.
-pub(super) fn accessibility_pane_name(macos_major: Option<u32>) -> &'static str {
-    match macos_major {
-        Some(major) if major >= 27 => "Device Control and Data Access",
+/// accessibility permission. macOS 27.0 renamed the pane that macOS 26 and earlier
+/// call "Accessibility", and 27.3 renamed it again. 27.3 also has a pane named
+/// "Accessibility", but only screen readers and similar apps appear there. When the
+/// version could not be read, all names are given rather than a guess.
+pub(super) fn accessibility_pane_name(macos: Option<MacosVersion>) -> &'static str {
+    match macos {
+        Some(version) if version >= (27, 3) => "System & App Protection Override",
+        Some((27, _)) => "Device Control and Data Access",
         Some(_) => "Accessibility",
-        None => "Device Control and Data Access (called Accessibility before macOS 27)",
+        None => {
+            "System & App Protection Override (Device Control and Data Access before macOS 27.3, \
+             Accessibility before macOS 27)"
+        }
     }
 }
 
-/// The running macOS major version, read once; `None` on other platforms or
-/// when the version could not be read.
-fn running_macos_major() -> Option<u32> {
+/// The running macOS version, read once; `None` on other platforms or when the
+/// version could not be read.
+fn running_macos_version() -> Option<MacosVersion> {
     #[cfg(target_os = "macos")]
     {
-        static MACOS_MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        *MACOS_MAJOR.get_or_init(|| cerebellum_macos::macos_major_version().ok())
+        static MACOS: std::sync::OnceLock<Option<MacosVersion>> = std::sync::OnceLock::new();
+        *MACOS.get_or_init(|| cerebellum_macos::macos_version().ok())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -352,10 +360,10 @@ fn running_macos_major() -> Option<u32> {
 
 /// The accessibility pane's name for the description of a setting. Only a Mac
 /// shows that setting. The version of another computer says nothing about it, so
-/// there it gets both names.
+/// there it gets all names.
 #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
 pub(crate) fn settings_pane_name() -> &'static str {
-    accessibility_pane_name(running_macos_major())
+    accessibility_pane_name(running_macos_version())
 }
 
 /// The accessibility pane name to show in refusals on this host. On macOS it
@@ -363,7 +371,7 @@ pub(crate) fn settings_pane_name() -> &'static str {
 /// always shown.
 pub(super) fn running_accessibility_pane_name() -> &'static str {
     if cfg!(target_os = "macos") {
-        accessibility_pane_name(running_macos_major())
+        accessibility_pane_name(running_macos_version())
     } else {
         "Accessibility"
     }
@@ -373,12 +381,12 @@ pub(super) fn running_accessibility_pane_name() -> &'static str {
 /// not read other applications' accessibility trees, for the operating system
 /// named as in `std::env::consts::OS`. Taking the OS as a value lets every
 /// platform's wording be tested on any host.
-pub(super) fn accessibility_regrant_remedy(os: &str, macos_major: Option<u32>) -> String {
-    match (os, macos_major) {
+pub(super) fn accessibility_regrant_remedy(os: &str, macos: Option<MacosVersion>) -> String {
+    match (os, macos) {
         ("macos", Some(_)) => format!(
             "On macOS, this module may not read other applications' accessibility trees; the \
              {} permission must be granted to it again",
-            accessibility_pane_name(macos_major)
+            accessibility_pane_name(macos)
         ),
         ("macos", None) => format!(
             "On macOS, this module may not read other applications' accessibility trees; grant \
@@ -397,7 +405,7 @@ pub(super) fn accessibility_regrant_remedy(os: &str, macos_major: Option<u32>) -
 
 /// `accessibility_regrant_remedy` for the running host.
 pub(super) fn running_accessibility_regrant_remedy() -> String {
-    accessibility_regrant_remedy(std::env::consts::OS, running_macos_major())
+    accessibility_regrant_remedy(std::env::consts::OS, running_macos_version())
 }
 
 /// What to do on Windows when a permission or an accessibility read is refused.

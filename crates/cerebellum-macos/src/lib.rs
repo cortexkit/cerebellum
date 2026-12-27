@@ -403,7 +403,7 @@ pub use skylight::{
     skylight_available, OwnedKeyEvent, PostResult,
 };
 #[cfg(target_os = "macos")]
-pub use system_readings::{macos_major_version, system_time_zone_name};
+pub use system_readings::{macos_major_version, macos_version, system_time_zone_name};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use vision_text::{
     detect_picture_rectangles, recognize_picture_text, VisionQuad, VisionTextLine, VisionTextPass,

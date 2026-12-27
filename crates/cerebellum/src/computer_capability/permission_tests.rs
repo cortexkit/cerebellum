@@ -801,38 +801,33 @@ mod accessibility_pane {
         assert_eq!(
             crate::computer_capability::permissions::turn_on_in_settings(
                 "Browser and Computer Use",
-                accessibility_pane_name(Some(27))
+                accessibility_pane_name(Some((27, 0)))
             ),
             "Turn on Browser and Computer Use in System Settings > Privacy & Security > Device Control and Data Access, then try again."
         );
     }
 
     #[test]
-    fn macos_26_names_the_accessibility_pane() {
-        assert_eq!(accessibility_pane_name(Some(26)), "Accessibility");
+    fn the_accessibility_pane_has_the_name_of_the_running_macos() {
+        for (macos, name) in [
+            ((15, 7), "Accessibility"),
+            ((26, 4), "Accessibility"),
+            ((27, 0), "Device Control and Data Access"),
+            ((27, 2), "Device Control and Data Access"),
+            ((27, 3), "System & App Protection Override"),
+            ((27, 10), "System & App Protection Override"),
+            ((28, 0), "System & App Protection Override"),
+        ] {
+            assert_eq!(accessibility_pane_name(Some(macos)), name, "{macos:?}");
+        }
     }
 
     #[test]
-    fn macos_27_names_the_renamed_pane() {
-        assert_eq!(
-            accessibility_pane_name(Some(27)),
-            "Device Control and Data Access"
-        );
-    }
-
-    #[test]
-    fn macos_28_keeps_the_renamed_pane() {
-        assert_eq!(
-            accessibility_pane_name(Some(28)),
-            "Device Control and Data Access"
-        );
-    }
-
-    #[test]
-    fn an_unread_version_names_both_panes() {
+    fn an_unread_version_names_every_pane() {
         assert_eq!(
             accessibility_pane_name(None),
-            "Device Control and Data Access (called Accessibility before macOS 27)"
+            "System & App Protection Override (Device Control and Data Access before macOS 27.3, \
+             Accessibility before macOS 27)"
         );
     }
 
@@ -848,24 +843,24 @@ mod accessibility_pane {
     #[test]
     fn the_macos_regrant_remedy_names_the_running_pane() {
         assert_eq!(
-            accessibility_regrant_remedy("macos", Some(26)),
+            accessibility_regrant_remedy("macos", Some((26, 0))),
             "On macOS, this module may not read other applications' accessibility trees; the \
              Accessibility permission must be granted to it again"
         );
         assert_eq!(
-            accessibility_regrant_remedy("macos", Some(27)),
+            accessibility_regrant_remedy("macos", Some((27, 1))),
             "On macOS, this module may not read other applications' accessibility trees; the \
              Device Control and Data Access permission must be granted to it again"
         );
     }
 
     #[test]
-    fn the_macos_regrant_remedy_without_a_version_names_both_panes() {
+    fn the_macos_regrant_remedy_without_a_version_names_every_pane() {
         assert_eq!(
             accessibility_regrant_remedy("macos", None),
             "On macOS, this module may not read other applications' accessibility trees; grant \
-             it access again in Device Control and Data Access (called Accessibility before \
-             macOS 27)"
+             it access again in System & App Protection Override (Device Control and Data \
+             Access before macOS 27.3, Accessibility before macOS 27)"
         );
     }
 
