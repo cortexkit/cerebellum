@@ -163,7 +163,8 @@ impl NotFrontedReason {
             }
             Self::ObserverUnavailable => {
                 "person input could not be observed, so the application was not brought forward; \
-                 check that Input Monitoring is granted, then retry"
+                 on a Mac, check that Input Monitoring isn't switched off for Browser and \
+                 Computer Use, then retry"
             }
             Self::AdministratorWindowInFront => ADMINISTRATOR_WINDOW_REMEDY,
             Self::PersonActive => "the person is using the computer; wait a moment, then retry",

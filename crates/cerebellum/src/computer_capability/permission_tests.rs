@@ -482,6 +482,28 @@ mod wire {
         assert_eq!(lookups, 2);
     }
 
+    /// On a Mac where nothing is allowed yet, the first page named is the one that
+    /// brings Input Monitoring with it.
+    #[tokio::test]
+    async fn without_any_permission_every_input_names_the_control_permission() {
+        for action in [
+            "type",
+            "keys",
+            "press_element",
+            "takeover_move",
+            "takeover_drag",
+            "takeover_scroll",
+        ] {
+            assert_refuses(
+                action,
+                readings(PermissionLiveness::Unavailable),
+                "accessibility",
+                PermissionLiveness::Unavailable,
+            )
+            .await;
+        }
+    }
+
     #[tokio::test]
     async fn permission_pending_relaunch_is_not_live() {
         assert_refuses(

@@ -215,7 +215,9 @@ fn required_services(capability: ComputerCapability) -> Result<Vec<PermissionSer
             | ComputerCapability::TakeoverClick
             | ComputerCapability::TakeoverDrag
     ) {
-        services.push(PermissionService::Accessibility);
+        // First, because on a Mac it brings Input Monitoring with it. Who is sent to
+        // Input Monitoring instead finds a list in which this program doesn't stand.
+        services.insert(0, PermissionService::Accessibility);
     }
     Ok(services)
 }

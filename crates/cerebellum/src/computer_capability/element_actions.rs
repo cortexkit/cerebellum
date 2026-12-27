@@ -3042,7 +3042,7 @@ where
                 "remedy": "The module could not tell whether the person is using this app. \
                            Nothing was sent. Call read_state again after the hardware observer \
                            recovers to establish a new covered interval. Check hardwareInputObserver \
-                           in module health; if Input Monitoring is unavailable, restore access \
+                           in module health; if Input Monitoring is switched off for it, switch it on \
                            and restart Browser and Computer Use with `ck module restart cerebellum` before reading again.",
             })),
         }
