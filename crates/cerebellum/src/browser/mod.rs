@@ -205,6 +205,8 @@ pub enum BrowserError {
         candidate_count: usize,
     },
     ElementIntercepted,
+    TargetMoved,
+    ClickUnconfirmed,
     Intercepted(Value),
     ClassificationUnavailable(ClassificationUnavailable),
     OutsideViewportAfterScroll {
@@ -331,6 +333,8 @@ impl BrowserError {
             Self::RefAmbiguous { .. } => "ref_ambiguous",
             Self::ClassificationUnavailable(_) => "classification_unavailable",
             Self::ElementIntercepted | Self::Intercepted(_) => "element_intercepted",
+            Self::TargetMoved => "target_moved",
+            Self::ClickUnconfirmed => "dispatch_outcome_unknown",
             Self::OutsideViewportAfterScroll { .. } => "outside_viewport_after_scroll",
             Self::PointOutsideViewport { .. } => "point_outside_viewport",
             Self::InvalidCoordinates { .. } => "invalid_coordinates",
@@ -358,6 +362,8 @@ impl BrowserError {
     /// Tell a caller which action can change this refusal, or explicitly when none exists.
     fn remedy(&self) -> String {
         match self {
+            Self::TargetMoved => refusal_text::TARGET_MOVED,
+            Self::ClickUnconfirmed => crate::user_browser::UNKNOWN_DISPATCH_REMEDY,
             Self::TypeField { reason_code, input_type } => return crate::classification::type_field_remedy(reason_code, input_type, false),
             Self::InvalidRequest { reason_code, .. } if *reason_code == "path_abandons_custody" => {
                 "omit path; authenticated-session pixels stay inside this module's retention machinery"
@@ -478,6 +484,8 @@ impl BrowserError {
 
     fn detail(&self) -> Option<Value> {
         Some(match self {
+            Self::TargetMoved => json!({"dispatched":false}),
+            Self::ClickUnconfirmed => json!({"dispatched":true,"step":"dispatch"}),
             Self::InvalidRequest { field, reason_code }
                 if *reason_code == "path_abandons_custody" =>
             {
@@ -2693,15 +2701,26 @@ impl BrowserPlane {
                     }
                 }
             }
-            let result = session_operation.click_point_classified(
-                &route_key,
-                position,
-                document_epoch,
-                &source_origin,
-                &classification,
-                deadline_ms,
-                &mut input_dispatched,
-            );
+            let result = click::retry_moved_click(Some(&classification), |retrying| {
+                if retrying
+                    && check_snapshot_document(
+                        source_document.as_ref(),
+                        session_operation.committed_document(&route_key, deadline_ms),
+                    )
+                    .is_err()
+                {
+                    return Err(crate::browser_session::ClickDriveError::ClassificationChanged);
+                }
+                session_operation.click_point_classified(
+                    &route_key,
+                    position,
+                    document_epoch,
+                    &source_origin,
+                    &classification,
+                    deadline_ms,
+                    &mut input_dispatched,
+                )
+            });
             let result = match result {
                 Err(crate::browser_session::ClickDriveError::Navigation(error))
                     if navigation::page_moved_since_picture(&error) =>
@@ -3160,6 +3179,7 @@ fn refusal_detail_schema() -> Value {
             "decision":string_schema(),
             "reason_code":string_schema(),
             "navigation_sent":boolean_schema(),
+            "dispatched":boolean_schema(),
             "step":string_schema(),
             "command_sent":boolean_schema(),
             "reason":string_schema(),
@@ -3292,6 +3312,7 @@ pub(crate) fn browser_result_outcome_schema() -> Value {
         "ref_ambiguous",
         "classification_unavailable",
         "element_intercepted",
+        "target_moved",
         "outside_viewport_after_scroll",
         "point_outside_viewport",
         "invalid_coordinates",
@@ -4441,6 +4462,10 @@ fn map_point_drive_error(error: crate::browser_session::NavigationDriveError) ->
 
 fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveError) -> BrowserError {
     match error {
+        crate::browser_session::NavigationDriveError::TargetMoved => BrowserError::TargetMoved,
+        crate::browser_session::NavigationDriveError::ClickUnconfirmed => {
+            BrowserError::ClickUnconfirmed
+        }
         crate::browser_session::NavigationDriveError::NavigateNotReady {
             reason_code,
             navigation_sent,
@@ -5844,6 +5869,8 @@ mod tests {
             BrowserError::Internal { .. } => "Internal",
             BrowserError::SessionStateUnavailable => "SessionStateUnavailable",
             BrowserError::FillRefused(_) => "FillRefused",
+            BrowserError::TargetMoved => "TargetMoved",
+            BrowserError::ClickUnconfirmed => "ClickUnconfirmed",
         }
     }
 

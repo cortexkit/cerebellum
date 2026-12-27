@@ -2,17 +2,52 @@ use super::*;
 use crate::browser::keys::KeyTarget;
 
 #[cfg(test)]
-mod order_tests;
+pub(super) mod order_tests;
 
-pub(super) enum Input {
-    Mouse(BrowserClickPosition),
+const PRESS_OBJECTS: &str = "cerebellum-press-guard";
+
+fn press_call(object: &str, arguments: Vec<Value>) -> Value {
+    serde_json::json!({"objectId":object,"arguments":arguments,"functionDeclaration":crate::user_browser::functions::PRESS_GUARD,"returnByValue":true})
+}
+
+fn press_world_gone(error: &Map<String, Value>) -> bool {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| {
+            matches!(
+                message.trim_end_matches('.'),
+                "Could not find object with given id"
+                    | "Cannot find context with specified id"
+                    | "Execution context was destroyed"
+                    | "Inspected target navigated or closed"
+                    | "No session with given id"
+            )
+        })
+}
+
+pub(super) struct PressTarget<'a> {
+    pub node: &'a BackendNodeIdentity,
+    pub alternate: Option<u64>,
+    pub seen: u64,
+    pub client: BrowserClickPosition,
+}
+
+pub(super) type PreparedPoint<'a> = (
+    Option<(String, BrowserClickPosition)>,
+    Tracker,
+    &'a BackendNodeIdentity,
+);
+
+pub(super) enum Input<'a> {
+    Mouse(BrowserClickPosition, Option<PressTarget<'a>>),
     Key(crate::browser::keys::Key),
 }
 
-impl Input {
+impl Input<'_> {
     fn event(&self, down: bool) -> (&'static str, Map<String, Value>, BrowserInputEvent) {
         match *self {
-            Self::Mouse(position) => {
+            Self::Mouse(position, _) => {
                 let (kind, event) = if down {
                     ("mousePressed", BrowserInputEvent::Press(position))
                 } else {
@@ -40,6 +75,151 @@ impl Input {
 }
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
+    pub(super) fn click_point_with_clock<C: NavigationClock>(
+        &mut self,
+        context_key: &str,
+        position: BrowserClickPosition,
+        deadline_ms: u64,
+        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
+        clock: &mut C,
+        prepared: Option<PreparedPoint<'_>>,
+    ) -> Result<BrowserClickOutcome, ClickPointDriveError> {
+        let deadline = clock
+            .now()
+            .checked_add(Duration::from_millis(deadline_ms))
+            .ok_or(NavigationDriveError::CdpFailure)?;
+        self.ensure_attached(context_key, deadline, clock)?;
+        let attachment = self
+            .attachment
+            .clone()
+            .filter(|attachment| attachment.context_key == context_key)
+            .ok_or(NavigationDriveError::CdpFailure)?;
+        // A scroll between classification and dispatch can invalidate the picture.
+        let visual = self.read_css_visual_viewport(&attachment.session_id, deadline, clock)?;
+        self.check_point_viewport(&visual)?;
+        let viewport = visual.rect;
+        match geometry::require_point_in_viewport(position.x_css, position.y_css, viewport) {
+            Ok(()) => {}
+            Err(geometry::GeometryError::OutsideViewport) => {
+                return Err(ClickPointDriveError::OutsideViewport(ViewportRefusal {
+                    position,
+                    viewport,
+                }));
+            }
+            Err(_) => return Err(NavigationDriveError::CdpFailure.into()),
+        }
+        let (target, tracker, node) = match prepared {
+            Some((target, tracker, node)) => (target, tracker, Some(node)),
+            None => (
+                None,
+                self.prepare_actuation(&attachment.session_id, deadline, clock)?,
+                None,
+            ),
+        };
+        let (session, local) = target.unwrap_or((attachment.session_id, position));
+        let guard = if let Some(node) = node {
+            let client = self.press_client_point(&node.frame_id, local, deadline, clock)?;
+            Some(PressTarget {
+                node,
+                alternate: None,
+                seen: node.backend_node_id,
+                client,
+            })
+        } else {
+            None
+        };
+        let outcome = self.send_input(
+            context_key,
+            &session,
+            Input::Mouse(local, guard),
+            tracker,
+            deadline,
+            deadline_ms,
+            input_dispatched,
+            clock,
+        )?;
+        // Return the point in the screenshot, not the child session's point.
+        Ok(match outcome {
+            BrowserClickOutcome::Clicked { navigation, .. } => BrowserClickOutcome::Clicked {
+                position,
+                navigation,
+            },
+            BrowserClickOutcome::JavaScriptDialogDismissed {
+                dialogs,
+                navigation,
+                ..
+            } => BrowserClickOutcome::JavaScriptDialogDismissed {
+                position,
+                dialogs,
+                navigation,
+            },
+            other => other,
+        })
+    }
+
+    fn arm_press(
+        target: &PressTarget<'_>,
+        mut command: impl FnMut(&str, Value) -> Result<Map<String, Value>, NavigationDriveError>,
+    ) -> Result<String, NavigationDriveError> {
+        let gone = |method: &str| NavigationDriveError::NodeUnavailable {
+            method: method.into(),
+        };
+        let world = command(
+            "Page.createIsolatedWorld",
+            serde_json::json!({"frameId":target.node.frame_id,"worldName":PRESS_OBJECTS}),
+        )?;
+        let context = world
+            .get("executionContextId")
+            .and_then(Value::as_u64)
+            .filter(|id| *id != 0)
+            .ok_or_else(|| gone("Page.createIsolatedWorld"))?;
+        let mut resolve = |backend: u64| {
+            command("DOM.resolveNode", serde_json::json!({"backendNodeId":backend,"executionContextId":context,"objectGroup":PRESS_OBJECTS}))?
+                .get("object").and_then(|object| object["objectId"].as_str()).map(str::to_owned)
+                .ok_or_else(|| gone("DOM.resolveNode"))
+        };
+        let object = resolve(target.node.backend_node_id)?;
+        let mut resolve_optional = |backend| match resolve(backend) {
+            Ok(object) => Ok(Some(object)),
+            Err(NavigationDriveError::NodeUnavailable { .. }) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let alternate = target
+            .alternate
+            .map(&mut resolve_optional)
+            .transpose()?
+            .flatten();
+        let resolved_seen;
+        let seen = if target.seen == target.node.backend_node_id {
+            Some(object.as_str())
+        } else if target.alternate == Some(target.seen) {
+            alternate.as_deref()
+        } else {
+            resolved_seen = resolve_optional(target.seen)?;
+            resolved_seen.as_deref()
+        };
+        let node_arg = |id: Option<&str>| match id {
+            Some(id) => serde_json::json!({"objectId":id}),
+            None => serde_json::json!({"value":null}),
+        };
+        let args = vec![
+            serde_json::json!({"value":"arm"}),
+            serde_json::json!({"value":target.client.x_css}),
+            serde_json::json!({"value":target.client.y_css}),
+            node_arg(alternate.as_deref()),
+            node_arg(seen),
+        ];
+        let reply = command("Runtime.callFunctionOn", press_call(&object, args))?;
+        if reply.get("exceptionDetails").is_some()
+            || !reply
+                .get("result")
+                .is_some_and(|result| result["value"] == true)
+        {
+            return Err(gone("Runtime.callFunctionOn"));
+        }
+        Ok(object)
+    }
+
     pub fn press_key_classified(
         &mut self,
         context: &str,
@@ -218,7 +398,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         &mut self,
         context_key: &str,
         session_id: &str,
-        input: Input,
+        input: Input<'_>,
         mut tracker: Tracker,
         deadline: Instant,
         settle_deadline_ms: u64,
@@ -226,6 +406,19 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         clock: &mut C,
     ) -> Result<BrowserClickOutcome, NavigationDriveError> {
         let mut dialogs = Vec::new();
+        let guarded = match &input {
+            Input::Mouse(_, Some(target)) => Some(Self::arm_press(target, |method, params| {
+                self.command(
+                    method,
+                    params.as_object().cloned(),
+                    Some(session_id.into()),
+                    deadline,
+                    Some((context_key, &mut tracker)),
+                    clock,
+                )
+            })?),
+            _ => None,
+        };
         for down in [true, false] {
             let (method, params, event) = input.event(down);
             let mut dispatched = || input_dispatched(event);
@@ -244,6 +437,47 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             }
         }
 
+        if let Some(object) = guarded {
+            let reply = self.command_response_handling_javascript_dialogs(
+                "Runtime.callFunctionOn",
+                press_call(&object, vec![serde_json::json!({"value":"read"})])
+                    .as_object()
+                    .cloned(),
+                Some(session_id.into()),
+                deadline,
+                None,
+                &mut dialogs,
+                (context_key, &mut tracker),
+                clock,
+            );
+            let _ = self.command(
+                "Runtime.releaseObjectGroup",
+                Some(Map::from_iter([(
+                    "objectGroup".into(),
+                    PRESS_OBJECTS.into(),
+                )])),
+                Some(session_id.into()),
+                deadline,
+                Some((context_key, &mut tracker)),
+                clock,
+            );
+            // If navigation destroyed the original world, follow the page as
+            // usual. A different read failure cannot confirm the press.
+            let receipt = match &reply {
+                Ok(reply) if reply.error.as_ref().is_some_and(press_world_gone) => Some("gone"),
+                Ok(reply) => reply
+                    .result
+                    .as_ref()
+                    .and_then(|result| result.get("result"))
+                    .and_then(|result| result["value"].as_str()),
+                Err(_) => None,
+            };
+            match receipt {
+                Some("stopped") => return Err(NavigationDriveError::TargetMoved),
+                Some("reached" | "gone") => {}
+                _ => return Err(NavigationDriveError::ClickUnconfirmed),
+            }
+        }
         let navigation =
             self.observe_click_navigation(context_key, tracker, settle_deadline_ms, clock)?;
         Ok(match input {
@@ -251,11 +485,11 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 navigation,
                 dialogs,
             },
-            Input::Mouse(position) if dialogs.is_empty() => BrowserClickOutcome::Clicked {
+            Input::Mouse(position, _) if dialogs.is_empty() => BrowserClickOutcome::Clicked {
                 position,
                 navigation,
             },
-            Input::Mouse(position) => BrowserClickOutcome::JavaScriptDialogDismissed {
+            Input::Mouse(position, _) => BrowserClickOutcome::JavaScriptDialogDismissed {
                 position,
                 dialogs,
                 navigation,

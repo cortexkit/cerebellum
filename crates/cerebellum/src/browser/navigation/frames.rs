@@ -990,6 +990,48 @@ fn frame_local_point(
 }
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
+    pub(super) fn press_client_point<C: NavigationClock>(
+        &mut self,
+        frame_id: &str,
+        position: BrowserClickPosition,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<BrowserClickPosition, NavigationDriveError> {
+        let Some((frame, parent)) = self
+            .frame_documents
+            .iter()
+            .find(|frame| frame.frame_id == frame_id)
+            .and_then(|frame| {
+                self.frame_documents
+                    .iter()
+                    .find(|parent| Some(&parent.frame_id) == frame.parent_id.as_ref())
+                    .map(|parent| (frame, parent))
+            })
+        else {
+            return Ok(position);
+        };
+        if frame.session_id != parent.session_id {
+            return Ok(position);
+        }
+        // CDP input and owner quads share the session's coordinates. The
+        // event in a same-session child starts at the owner's content box.
+        let parent = parent.clone();
+        let owner = self.command(
+            "DOM.getFrameOwner",
+            serde_json::json!({"frameId":frame_id}).as_object().cloned(),
+            Some(parent.session_id.clone()),
+            deadline,
+            None,
+            clock,
+        )?;
+        let backend = owner
+            .get("backendNodeId")
+            .and_then(Value::as_u64)
+            .ok_or(NavigationDriveError::CdpFailure)?;
+        let (quad, viewport) = self.frame_owner_geometry(&parent, backend, deadline, clock)?;
+        frame_local_point(position, quad, viewport)?.ok_or(NavigationDriveError::CdpFailure)
+    }
+
     fn frame_owner_geometry<C: NavigationClock>(
         &mut self,
         parent: &FrameDocument,
@@ -1276,6 +1318,14 @@ mod tests {
                 "Page.createIsolatedWorld" => json!({"executionContextId":7}),
                 "DOM.resolveNode" => {
                     json!({"object":{"objectId":if request["params"]["executionContextId"] == 7 { "native-owner" } else { "page-owner" }}})
+                }
+                "Runtime.callFunctionOn" if request["params"]["arguments"][0]["value"] == "arm" => {
+                    json!({"result":{"value":true}})
+                }
+                "Runtime.callFunctionOn"
+                    if request["params"]["arguments"][0]["value"] == "read" =>
+                {
+                    json!({"result":{"value":"reached"}})
                 }
                 "Runtime.callFunctionOn" => {
                     let native = request["params"]["objectId"] == "native-owner";

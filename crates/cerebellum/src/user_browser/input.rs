@@ -942,7 +942,12 @@ async fn input_inner(
             )
             .await;
             match hit {
-                Ok(target) => step["params"]["clickTarget"] = target,
+                Ok(mut target) => {
+                    if extension >= revision::PRESS_GUARD_MIN_REVISION {
+                        target["approvedBackendNodeId"] = json!(identity.backend_node_id);
+                    }
+                    step["params"]["clickTarget"] = target;
+                }
                 Err(reply) if !dispatched => {
                     failed = Some(reply);
                     continue;
@@ -1081,6 +1086,21 @@ async fn input_inner(
             clears && !matches!(&outcome, Err(reply) if reply["input_dispatched"] == false);
         match outcome {
             Ok(result) => {
+                if extension >= revision::PRESS_GUARD_MIN_REVISION
+                    && position.is_some()
+                    && result
+                        .results
+                        .last()
+                        .is_some_and(|release| release["press_guard"] == "unseen")
+                {
+                    return Err(json!({
+                        "browser":"user",
+                        "outcome":"outcome_unknown",
+                        "input_dispatched":true,
+                        "effect_status":"effect_indeterminate",
+                        "remedy":UNKNOWN_DISPATCH_REMEDY,
+                    }));
+                }
                 if clears {
                     let Some(kind) = typing::cleared_kind(&result.results) else {
                         return Err(prior_input(refusal("type_clear_not_ready"), true));
@@ -1127,8 +1147,11 @@ async fn input_inner(
                 popup |= result.popup;
                 download = result.download.or(download);
             }
-            // Only the extension's last check or a missing node stopped it.
-            Err(reply) if !dispatched && reply["input_dispatched"] == false => {
+            // The extension confirmed that nothing reached a control.
+            Err(mut reply) if !dispatched && reply["input_dispatched"] == false => {
+                if reply["reason"] == "target_moved" {
+                    reply["effect_status"] = json!("not_dispatched");
+                }
                 failed = Some(reply);
             }
             Err(mut reply) => {

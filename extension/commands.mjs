@@ -22,7 +22,7 @@ export const HAS_FOCUS_METHOD = "Extension.hasFocus";
 export const TYPE_CLEAR_STATE_METHOD = "Extension.typeClearState";
 export const PREPARE_TYPE_CLEAR_METHOD = "Extension.prepareTypeClear";
 
-export function classifyCommand(command, boundNativeSelect = true) {
+export function classifyCommand(command, boundNativeSelect = true, pressGuard = true) {
   if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command");
   if (command.method === "Extension.wait") {
     if (Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.ms) || command.params.ms < 0 || command.params.ms > 2000) throw new Refusal("invalid_command");
@@ -60,7 +60,8 @@ export function classifyCommand(command, boundNativeSelect = true) {
     const { clickTarget, type, x, y } = command.params;
     const nodeId = id => Number.isSafeInteger(id) && id > 0;
     if (type !== "mousePressed" || !command.frame_id || typeof command.loader_id !== "string" || !command.session_id || ![x, y].every(Number.isFinite)
-      || !clickTarget || Object.keys(clickTarget).some(key => !["backendNodeId", "rowAncestors"].includes(key)) || !nodeId(clickTarget.backendNodeId)
+      || !clickTarget || Object.keys(clickTarget).some(key => !["backendNodeId", "rowAncestors", "approvedBackendNodeId"].includes(key)) || !nodeId(clickTarget.backendNodeId)
+      || "approvedBackendNodeId" in clickTarget && (!pressGuard || !nodeId(clickTarget.approvedBackendNodeId))
       || !Array.isArray(clickTarget.rowAncestors) || clickTarget.rowAncestors.length > 64 || !clickTarget.rowAncestors.every(nodeId)) throw new Refusal("invalid_command");
   }
   if (INPUT_METHODS.has(command.method)) return "input";

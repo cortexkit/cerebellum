@@ -1,4 +1,5 @@
 use super::*;
+use crate::classification::NonTypeClassificationRecord;
 
 fn indeterminate_click_reply(remedy: &str) -> Value {
     json!({
@@ -7,6 +8,34 @@ fn indeterminate_click_reply(remedy: &str) -> Value {
         "effect_status":"effect_indeterminate",
         "remedy":remedy,
     })
+}
+
+pub(super) fn retry_moved_click(
+    classification: Option<&NonTypeClassificationRecord>,
+    mut attempt: impl FnMut(
+        bool,
+    ) -> Result<
+        crate::browser_session::BrowserClickOutcome,
+        crate::browser_session::ClickDriveError,
+    >,
+) -> Result<crate::browser_session::BrowserClickOutcome, crate::browser_session::ClickDriveError> {
+    use crate::browser_session::{ClickDriveError as Click, NavigationDriveError as Navigation};
+    let first = attempt(false);
+    if classification.is_some_and(|record| record.bound_to_form_press)
+        || first != Err(Click::Navigation(Navigation::TargetMoved))
+    {
+        return first;
+    }
+    match attempt(true) {
+        Err(
+            Click::NoPosition
+            | Click::Intercepted(_)
+            | Click::ClassificationChanged
+            | Click::OutsideViewportAfterScroll(_),
+        )
+        | Err(Click::Navigation(Navigation::NodeUnavailable { .. })) => first,
+        other => other,
+    }
 }
 
 const UNCONFIRMED_SELECTION_REMEDY: &str =
@@ -528,15 +557,26 @@ impl BrowserPlane {
                     &mut input_dispatched,
                 )
             } else {
-                session_operation.click_classified(
-                    &route_key,
-                    &backend_identity,
-                    document_epoch,
-                    &origin,
-                    expected_classification.as_ref(),
-                    deadline_ms,
-                    &mut input_dispatched,
-                )
+                retry_moved_click(expected_classification.as_ref(), |retrying| {
+                    if retrying
+                        && check_snapshot_document(
+                            source_document.as_ref(),
+                            session_operation.committed_document(&route_key, deadline_ms),
+                        )
+                        .is_err()
+                    {
+                        return Err(crate::browser_session::ClickDriveError::ClassificationChanged);
+                    }
+                    session_operation.click_classified(
+                        &route_key,
+                        &backend_identity,
+                        document_epoch,
+                        &origin,
+                        expected_classification.as_ref(),
+                        deadline_ms,
+                        &mut input_dispatched,
+                    )
+                })
             };
             (session_operation, Ok((result, key_attempted)))
         })

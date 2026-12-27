@@ -1112,6 +1112,20 @@ console.info = (message, ...args) => {
   }
   return info(message, ...args);
 };
+const send = chrome.debugger.sendCommand.bind(chrome.debugger);
+chrome.debugger.sendCommand = async (target, method, params) => {
+  if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed' && params.x === 47 && params.y === 23) {
+    // This is on the disposable extension's transport, after the last hit
+    // and before the browser actually receives the press.
+    await send(target, 'Runtime.evaluate', {awaitPromise: true, expression: `
+      (async () => {
+        if (location.pathname !== '/press-guard-row') return;
+        insertRow();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      })()`});
+  }
+  return send(target, method, params);
+};
 const fixture = start(globalThis.chrome);
 globalThis.__ckFixturePeers = fixture.peers;
 """

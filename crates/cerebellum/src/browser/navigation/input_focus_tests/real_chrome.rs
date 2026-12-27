@@ -50,6 +50,57 @@ field.addEventListener('keydown', event => fetch('/key?' + event.key));
 fetch('/when-told', {cache: 'no-store'}).then(() => { frame.focus(); fetch('/moved'); });
 </script>"#;
 
+const MOVING_ROW: &str = r#"<!doctype html>
+<style>button { display:block; width:150px; height:40px; }</style>
+<button id="open">Open</button><iframe src="EMBEDDED"></iframe>
+<script>
+const openButton = document.querySelector('#open');
+openButton.addEventListener('click', () => fetch('/opened'));
+fetch('/when-told', {cache:'no-store'}).then(() => {
+  const remove = document.createElement('button');
+  remove.textContent = 'Delete';
+  for (const kind of ['pointerdown', 'mousedown', 'focus', 'click']) {
+    remove.addEventListener(kind, () => fetch('/wrong-' + kind));
+  }
+  openButton.before(remove);
+  requestAnimationFrame(() => { requestAnimationFrame(() => fetch('/moved')); });
+});
+</script>"#;
+
+/// Buttons and links where the hit test, the event and the page's own redrawing
+/// name different elements, although nothing is wrong.
+const ORDINARY_CONTROLS: &str = r##"<!doctype html>
+<style>
+div, x-button { display:block; position:relative; width:220px; height:60px; margin:8px; }
+.card a::after, .covered::before { content:""; position:absolute; inset:0; }
+.covered, .tile { display:block; position:relative; width:200px; height:50px; }
+</style>
+<div class="card"><a href="#card" aria-label="Card">Card</a> with text</div>
+<button class="covered" aria-label="Covered">Covered</button>
+<x-button>Save now</x-button>
+<a class="tile" href="#tile" aria-label="Tile"><img width="200" height="50" alt=""></a>
+<label><input type="checkbox" aria-label="Agree" style="opacity:0"> I agree</label>
+<iframe src="EMBEDDED"></iframe>
+<script>
+document.querySelector('x-button').attachShadow({mode:'open'}).innerHTML =
+  '<button aria-label="Component" style="width:200px;height:50px"><slot></slot></button>';
+const tile = document.querySelector('.tile');
+tile.addEventListener('mouseenter', () => {
+  const look = document.createElement('button');
+  look.textContent = 'Quick look';
+  look.style = 'position:absolute;inset:0';
+  look.addEventListener('click', () => fetch('/wrong-look'));
+  tile.append(look);
+}, {once:true});
+const inside = document.querySelector('x-button').shadowRoot.querySelector('button');
+for (const control of [...document.querySelectorAll('[aria-label]'), inside]) {
+  control.addEventListener('click', event => {
+    if (control.matches('a')) event.preventDefault();
+    fetch('/pressed-' + control.getAttribute('aria-label'));
+  });
+}
+</script>"##;
+
 /// Fields that behave as fields do on ordinary pages.
 const ORDINARY: &str = r#"<!doctype html>
 <input aria-label="Text" value="old"><textarea aria-label="Area">old</textarea>
@@ -210,7 +261,9 @@ impl Pipe {
         let command: Value = serde_json::from_slice(bytes).unwrap();
         let input = command["method"] == "Input.insertText"
             || (command["method"] == "Input.dispatchKeyEvent"
-                && command["params"]["type"] == "keyDown");
+                && command["params"]["type"] == "keyDown")
+            || (command["method"] == "Input.dispatchMouseEvent"
+                && command["params"]["type"] == "mousePressed");
         if input {
             if let Some(step) = self.before_input.lock().unwrap().take() {
                 step();
@@ -541,6 +594,92 @@ fn linux_browser_real_input_that_missed_the_page_is_noticed() {
         assert!(!sites.main.seen("key?Enter"));
         super::assert_focus_lost(&pressed);
     });
+}
+
+#[test]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package"]
+fn linux_browser_real_press_guard_stops_a_row_inserted_after_the_last_look() {
+    let sites = Sites {
+        main: Site::open(),
+        embedded: Site::open(),
+        embedded_host: "localhost",
+    };
+    let mut chrome = Chrome::start();
+    let read = chrome.open(&sites, MOVING_ROW);
+    let open = read.field("Open");
+    let target = open.backend_identity.as_ref().unwrap();
+    let expected = Some(open.classification.as_deref().unwrap());
+    chrome.move_focus_before_input(&sites);
+    let first = chrome.driver.click_classified(
+        CONTEXT,
+        target,
+        1,
+        &read.origin,
+        expected,
+        DEADLINE_MS,
+        &mut |_| {},
+    );
+    assert_eq!(
+        first,
+        Err(ClickDriveError::Navigation(
+            NavigationDriveError::TargetMoved
+        ))
+    );
+    assert!(sites.main.seen("moved"));
+    assert!(!sites.main.seen("opened"));
+
+    let second = chrome.driver.click_classified(
+        CONTEXT,
+        target,
+        1,
+        &read.origin,
+        expected,
+        DEADLINE_MS,
+        &mut |_| {},
+    );
+    assert!(second.is_ok(), "{second:?}");
+    assert!(
+        sites.main.waits_for("opened", SETTLE),
+        "{:?}",
+        sites.main.requests()
+    );
+    assert!(!sites
+        .main
+        .requests()
+        .iter()
+        .any(|request| request.starts_with("wrong-")));
+}
+
+#[test]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package"]
+fn linux_browser_real_press_guard_lets_ordinary_controls_be_pressed() {
+    let sites = Sites {
+        main: Site::open(),
+        embedded: Site::open(),
+        embedded_host: "localhost",
+    };
+    let mut chrome = Chrome::start();
+    chrome.open(&sites, ORDINARY_CONTROLS);
+    for label in ["Card", "Covered", "Component", "Tile", "Agree"] {
+        let read = chrome.read(&sites.main.at("127.0.0.1"));
+        let control = read.field(label);
+        let clicked = chrome.driver.click_classified(
+            CONTEXT,
+            control.backend_identity.as_ref().unwrap(),
+            1,
+            &read.origin,
+            Some(control.classification.as_deref().unwrap()),
+            DEADLINE_MS,
+            &mut |_| {},
+        );
+        assert!(clicked.is_ok(), "{label}: {clicked:?}");
+        assert!(
+            sites.main.waits_for(&format!("pressed-{label}"), SETTLE),
+            "{label}: {:?}",
+            sites.main.requests()
+        );
+    }
+    assert!(!sites.main.seen("wrong-look"));
 }
 
 #[test]

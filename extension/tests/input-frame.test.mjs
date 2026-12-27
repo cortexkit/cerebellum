@@ -620,8 +620,9 @@ test("a paint observation from a replaced loader cannot authorize input", async 
   assert.equal(input(f).length, 0);
 });
 
-async function checkedPress({ exact = () => true, listener = false, row = false } = {}) {
+async function checkedPress({ exact = () => true, listener = false, row = false, arm, receipt } = {}) {
   const f = await setup();
+  if (arm !== undefined) f.agent.contract.named(45);
   f.chrome.tabData.get(2).url = "https://example.com/";
   const navigation = f.chrome.webNavigation.getAllFrames;
   f.chrome.webNavigation.getAllFrames = async filter => (await navigation(filter)).map(frame => ({ ...frame, parentFrameId: -1 }));
@@ -629,6 +630,7 @@ async function checkedPress({ exact = () => true, listener = false, row = false 
   const scope = { frame_id: "root", loader_id: "loader", session_id: "root" };
   const point = { x: 10.25, y: 20.125 };
   const clickTarget = { backendNodeId: 7, rowAncestors: row ? [8, 9] : [] };
+  if (arm !== undefined) clickTarget.approvedBackendNodeId = 9;
   const commands = [
     { ...scope, ...press, params: { ...press.params, ...point, clickTarget } },
     { ...scope, ...release, params: { ...release.params, ...point } },
@@ -641,11 +643,39 @@ async function checkedPress({ exact = () => true, listener = false, row = false 
     if (method === "DOM.resolveNode") return Promise.resolve({ object: { objectId: `node-${params.backendNodeId}` } });
     if (method === "DOM.describeNode") return Promise.resolve({ node: { backendNodeId: 7, localName: "span" } });
     if (method === "DOMDebugger.getEventListeners") return Promise.resolve({ listeners: listener && params.objectId === "node-8" ? [{ type: "click" }] : [] });
-    if (method === "Runtime.callFunctionOn") return Promise.resolve({ result: { value: exact() } });
+    if (method === "Runtime.callFunctionOn") {
+      const mode = params.arguments?.[0]?.value;
+      return Promise.resolve({ result: { value: mode === "arm" ? arm : mode === "read" ? receipt : exact() } });
+    }
     return send(target, method, params);
   };
   return { f, seen, run: extra => f.run({ ...f.cdp(commands), interaction_epoch: epoch, ...extra }) };
 }
+
+test("the guarded press uses an isolated alternate and reports a stopped pair as not dispatched", async () => {
+  const { f, seen, run } = await checkedPress({ arm: true, receipt: "stopped" });
+  await assert.rejects(run(), error => error.reason === "target_moved" && error.detail.input_dispatched === false);
+  const methods = ["Runtime.callFunctionOn", "Input.dispatchMouseEvent"];
+  assert.deepEqual(seen.filter(({ method }) => methods.includes(method)).map(({ params }) => params.type ?? params.arguments[0].value),
+    [10.25, "arm", "mousePressed", "mouseReleased", "read"]);
+  const armed = seen.find(({ params }) => params.arguments?.[0]?.value === "arm").params;
+  assert.equal(armed.objectId, "node-9");
+  assert.deepEqual(armed.arguments.slice(1), [{ value: 10.25 }, { value: 20.125 }, { objectId: "node-7" }, { objectId: "node-7" }]);
+  assert.equal(input(f).length, 2);
+});
+
+test("a missing press guard target never sends input", async () => {
+  const { f, run } = await checkedPress({ arm: false });
+  await assert.rejects(run(), { reason: "element_intercepted" });
+  assert.equal(input(f).length, 0);
+});
+
+test("a guarded press unseen in its frame reports an unconfirmed release", async () => {
+  const { f, run } = await checkedPress({ arm: true, receipt: "unseen" });
+  const reply = await run();
+  assert.equal(reply.results.at(-1).result.press_guard, "unseen");
+  assert.equal(input(f).length, 2);
+});
 
 test("a replacement hit at the press point refuses with no mouse event or owed release", async () => {
   const { f, run } = await checkedPress({ exact: () => false });

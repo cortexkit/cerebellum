@@ -1,5 +1,6 @@
 import { Refusal } from "./errors.mjs";
 import { cssInputPoint } from "./input-frame.mjs";
+import { PRESS_GUARD } from "./runtime-functions.mjs";
 
 // This declaration is internal, never caller supplied. Use an isolated world so
 // page scripts cannot replace computed-style getters used for frame dimensions.
@@ -147,6 +148,18 @@ export class FrameGeometry {
           arguments: [{ value: localPoint.x }, { value: localPoint.y }, ...ancestors.map(objectId => ({ objectId }))],
         });
         if (check.exceptionDetails || check.result?.value !== true) throw new Refusal("element_intercepted");
+        const approved = expected.approvedBackendNodeId;
+        if (approved !== undefined) {
+          const anchor = approved === expected.backendNodeId ? objectId
+            : ancestors[expected.rowAncestors.indexOf(approved)] ?? await this.object(frame, contextId, approved);
+          const params = { objectId: anchor, functionDeclaration: PRESS_GUARD, returnByValue: true };
+          const guarded = await this.send(frame, "Runtime.callFunctionOn", {
+            ...params,
+            arguments: [{ value: "arm" }, { value: localPoint.x }, { value: localPoint.y }, anchor === objectId ? { value: null } : { objectId }, { objectId }],
+          });
+          if (guarded.exceptionDetails || guarded.result?.value !== true) throw new Refusal("element_intercepted");
+          return { ...params, arguments: [{ value: "read" }] };
+        }
         return;
       }
       const result = await this.send(frame, "Runtime.evaluate", { contextId, expression: `(${ELEMENT_AT})(${localPoint.x},${localPoint.y})` });
