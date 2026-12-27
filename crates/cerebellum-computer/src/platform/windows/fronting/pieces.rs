@@ -107,6 +107,18 @@ pub(super) struct Sequence {
     pub(super) batched: bool,
 }
 
+/// The time in front was over before the first key of a piece. Nothing was sent.
+const TOO_LATE: &str = "front_time_over";
+
+/// Whether this is a piece that came too late to send anything.
+pub(super) fn came_too_late(failure: &SequencePostFailure) -> bool {
+    failure.posts_returned == 0
+        && matches!(
+            &failure.refusal,
+            ProcessEventRefusal::WindowServerUnreadable { reason } if reason == TOO_LATE
+        )
+}
+
 pub(super) fn failure(reason: &'static str) -> SequencePostFailure {
     SequencePostFailure {
         refusal: ProcessEventRefusal::WindowServerUnreadable {
@@ -1201,11 +1213,14 @@ impl Sequence {
         if desk.person() || desk.touched() {
             return Err(failure("person_active"));
         }
-        if desk.cancelled() || desk.late() || !desk.begin_post() {
+        if desk.cancelled() {
             return Err(SequencePostFailure {
                 refusal: ProcessEventRefusal::Cancelled,
                 ..failure("cancelled")
             });
+        }
+        if desk.late() || !desk.begin_post() {
+            return Err(failure(TOO_LATE));
         }
         if desk.route_changed() {
             return Err(failure("focus_changed"));

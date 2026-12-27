@@ -895,8 +895,8 @@ fn windows_expiring_before_the_first_key_does_not_wait_for_confirmation() {
     });
     let mut sequence = desk.aim("Ab");
     let refusal = sequence.deliver(0, &desk, &Cell::new(0)).unwrap_err();
-    assert_eq!(refusal.refusal, ProcessEventRefusal::Cancelled);
-    assert_eq!(refusal.posts_returned, 0);
+    // Too late, and not cancelled: the piece can come forward again.
+    assert!(came_too_late(&refusal), "{refusal:?}");
     assert!(desk.sent.borrow().is_empty());
     assert_eq!(desk.now(), desk.post_end());
     assert_eq!(desk.confirm_until.get(), None);

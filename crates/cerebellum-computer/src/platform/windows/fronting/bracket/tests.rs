@@ -795,6 +795,77 @@ fn windows_persons_keys_pass_after_typing_that_ended_well_or_badly() {
 }
 
 #[test]
+fn windows_piece_that_came_forward_too_late_gets_another_front() {
+    let late = || BracketReport {
+        chunks: 1,
+        restore: RestoreStatus::Restored,
+        ..refusal(BracketStop::BoundExceeded)
+    };
+    let refused_in_front = || BracketReport {
+        stop: Some(BracketStop::PostFailed(super::super::pieces::failure(
+            "front_time_over",
+        ))),
+        ..late()
+    };
+    let typed = || BracketReport {
+        units_posted: 1,
+        posts_returned: 2,
+        stop: None,
+        ..late()
+    };
+    // The outcome of each front, and which piece came forward each time.
+    let run = |fronts: Vec<BracketReport>| {
+        let mut fronts = fronts.into_iter();
+        let mut order = Vec::new();
+        let report = run_pieces(
+            || 2,
+            &mut Hooks::default(),
+            || None,
+            |index, hooks| {
+                order.push(index);
+                let report = fronts.next().expect("no further front");
+                report_finished(hooks, &report, false);
+                Ok(report)
+            },
+        )
+        .unwrap();
+        (report, order)
+    };
+
+    let (report, order) = run(vec![typed(), late(), refused_in_front(), typed()]);
+    assert_eq!((report.stop, report.units_posted), (None, 2));
+    assert_eq!(order, [0, 1, 1, 1]);
+
+    let (report, order) = run(vec![
+        typed(),
+        late(),
+        late(),
+        refused_in_front(),
+        refused_in_front(),
+    ]);
+    assert_eq!(report.stop, Some(BracketStop::BoundExceeded));
+    assert_eq!((report.posts_returned, order), (2, vec![0, 1, 1, 1, 1]));
+
+    // Something was sent, or the person's window isn't back: no second try.
+    for ended in [
+        BracketReport {
+            posts_returned: 1,
+            ..late()
+        },
+        BracketReport {
+            restore: RestoreStatus::Failed {
+                left_in_front: None,
+            },
+            ..late()
+        },
+    ] {
+        let (report, order) = run(vec![ended]);
+        assert_eq!(report.stop, Some(BracketStop::BoundExceeded));
+        assert_eq!(order, [0]);
+    }
+}
+
+#[test]
 fn windows_persons_keys_pass_after_a_piece_that_could_not_be_run() {
     crate::fronting_clock::FakeClock::frozen().run(|| {
         let observer = observer_on_idle_desk();

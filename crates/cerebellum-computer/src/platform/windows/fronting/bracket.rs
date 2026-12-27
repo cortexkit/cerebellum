@@ -863,6 +863,27 @@ fn run_watched_pieces(
     report
 }
 
+/// How often the app may come forward for one piece without a key being sent. A busy
+/// computer can take so long for it that nothing fits before the person's window has to
+/// go back. That is no reason to leave a text half typed.
+const FRONTS_FOR_ONE_PIECE: usize = 4;
+
+/// Whether a piece ended before its first key only because its time in front was over,
+/// and the person's window is back.
+fn came_too_late(piece: &BracketReport) -> bool {
+    piece.posts_returned == 0
+        && piece.units_posted == 0
+        && matches!(
+            piece.restore,
+            RestoreStatus::Restored | RestoreStatus::NotNeeded
+        )
+        && match &piece.stop {
+            Some(BracketStop::BoundExceeded) => true,
+            Some(BracketStop::PostFailed(failure)) => super::pieces::came_too_late(failure),
+            _ => false,
+        }
+}
+
 fn run_pieces(
     count: impl Fn() -> usize,
     hooks: &mut dyn FrontedDispatchHooks,
@@ -871,19 +892,29 @@ fn run_pieces(
 ) -> Result<BracketReport, DriverError> {
     let mut report = refusal(BracketStop::Cancelled);
     let mut index = 0;
+    let mut fronts = 0;
     while index < count() {
         if let Some(stop) = stop() {
             report.stop = Some(stop);
             break;
         }
-        if index != 0
-            && report.restore == RestoreStatus::Restored
-            && !hooks.prepare_next_windows_piece()
-        {
+        // The app was in front before, for an earlier piece or for this one.
+        if report.restore == RestoreStatus::Restored && !hooks.prepare_next_windows_piece() {
             report.stop = Some(BracketStop::Cancelled);
             break;
         }
-        combine(&mut report, run_one(index, hooks)?);
+        let mut piece = run_one(index, hooks)?;
+        fronts += 1;
+        if came_too_late(&piece) {
+            piece.stop = (fronts == FRONTS_FOR_ONE_PIECE).then_some(BracketStop::BoundExceeded);
+            combine(&mut report, piece);
+            if report.stop.is_some() {
+                break;
+            }
+            continue;
+        }
+        fronts = 0;
+        combine(&mut report, piece);
         if report.stop.is_some() {
             break;
         }
