@@ -125,6 +125,11 @@ impl Desk {
         acts.iter().filter(|act| **act == Act::AskedToQuit).count()
     }
 
+    #[cfg(app_commands_reviewed)]
+    pub(crate) fn quit_at(&self) -> Duration {
+        self.quit_at.lock().unwrap().unwrap()
+    }
+
     fn act(&self, act: Act, seen: &mut Seen) {
         if act == Act::AskedToQuit {
             *self.quit_at.lock().unwrap() = Some(self.clock());

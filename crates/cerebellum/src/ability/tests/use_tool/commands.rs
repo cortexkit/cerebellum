@@ -333,8 +333,8 @@ async fn key_requirement_precedes_nested_checks_and_turn_on_but_not_store_usabil
     assert_eq!(audited.len(), 7);
     assert!(audited[..6]
         .iter()
-        .all(|row| row["outcome"] == "call_key_required" && row["command"] == "send"));
-    assert_eq!(audited[6]["outcome"], "ability_grant_required");
+        .all(|row| row["how"] == "call_key_required" && row["what"] == "send"));
+    assert_eq!(audited[6]["how"], "ability_grant_required");
     no_card_or_read(&f);
 
     let mut f = rig();
@@ -490,8 +490,8 @@ async fn denied_turn_on_and_failed_spawn_are_audited_once_by_the_handler() {
     assert!(f.source.steps.lock().unwrap().is_empty());
     let audited = audit(&f).await;
     assert_eq!(audited.len(), 1);
-    assert_eq!(audited[0]["command"], "send");
-    assert_eq!(audited[0]["outcome"], "consent_denied");
+    assert_eq!(audited[0]["what"], "send");
+    assert_eq!(audited[0]["how"], "consent_denied");
 
     let mut f = rig();
     never_invoke(&mut f);
@@ -505,7 +505,7 @@ async fn denied_turn_on_and_failed_spawn_are_audited_once_by_the_handler() {
     assert_eq!(snapshot(&f, "spawn-failure").state, CallState::Refused);
     let audited = audit(&f).await;
     assert_eq!(audited.len(), 1);
-    assert_eq!(audited[0]["command"], "send");
-    assert_eq!(audited[0]["outcome"], "internal_error");
+    assert_eq!(audited[0]["what"], "send");
+    assert_eq!(audited[0]["how"], "internal_error");
     no_card_or_read(&f);
 }

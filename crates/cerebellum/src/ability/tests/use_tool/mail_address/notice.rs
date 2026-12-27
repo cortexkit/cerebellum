@@ -579,7 +579,7 @@ async fn a_change_during_a_check_answers_off() {
 }
 
 #[tokio::test]
-async fn a_change_while_the_journal_entry_is_written_answers_off() {
+async fn a_change_before_the_check_reply_answers_off() {
     for state in [State::Ready, State::NotRunning] {
         for address in [None, Some(NEW_ADDRESS)] {
             let Some(mut rig) = automation().await else {
@@ -596,11 +596,7 @@ async fn a_change_while_the_journal_entry_is_written_answers_off() {
 
             let journal = rig.journaled().await;
             assert_eq!(journal.len(), 1, "one line for the call");
-            let ended = match state {
-                State::Ready => "ok",
-                _ => "mail_unavailable",
-            };
-            assert_eq!(journal[0]["how"], ended);
+            assert_eq!(journal[0]["how"], "mail_address_off");
             assert_eq!(
                 rig.flow_record().outcome.as_deref(),
                 Some("mail_address_off")

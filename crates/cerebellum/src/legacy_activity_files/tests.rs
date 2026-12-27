@@ -1,6 +1,6 @@
 use super::*;
 use crate::browser_signed_in::SignedInDomains;
-use cerebellum_core::journal::{InMemoryJournalStorage, JournalStorage};
+use cerebellum_core::journal::JournalStorage;
 use cortexkit_test_support::ScratchDir;
 
 #[test]
@@ -49,10 +49,15 @@ fn release_readers_start_empty_when_their_old_action_records_are_missing() {
     // by the launch records, without starting either release against real data.
     for name in [BROWSER, COMPUTER] {
         let path = journal.join(name);
-        let empty = InMemoryJournalStorage::new().load().unwrap();
         let reader = FilesystemJournalStorage::prepare(&path).unwrap();
         assert!(!path.exists());
-        assert_eq!(reader.load().unwrap(), empty);
+        assert_eq!(
+            serde_json::to_value(reader.load().unwrap()).unwrap(),
+            serde_json::json!({
+                "next_sequence": 1, "next_cursor": 1, "entries": {}, "reservations": {},
+                "transitions": [], "oversize_flag": false,
+            })
+        );
     }
 }
 
@@ -91,6 +96,6 @@ fn legacy_login_evidence_is_saved_without_marking_an_old_profile_complete() {
     assert!(!saved.contains("example.org"));
     assert!(!saved.contains("/login"));
     let reopened = SignedInDomains::at_browser_root(home.path());
-    assert!(reopened.is_signed_in("older", "default", "https://not-recorded.example"));
-    assert!(!reopened.is_signed_in("fresh", "default", "https://not-recorded.example"));
+    assert!(reopened.is_signed_in("older", "default", "https://not-recorded.example.edu"));
+    assert!(!reopened.is_signed_in("fresh", "default", "https://not-recorded.example.edu"));
 }

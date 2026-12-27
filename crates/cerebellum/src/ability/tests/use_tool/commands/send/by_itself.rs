@@ -572,8 +572,8 @@ async fn mail_is_left_open_for_fifteen_seconds_after_it_has_taken_an_email() {
         let reply = receive(&mut outgoing).await.1;
         assert_sent_after_restart(&reply);
         // The clock of the simulated computer began with the first email.
-        let asked_at = office.until_over().await[0]["asked_at_ms"].as_u64();
-        let after = asked_at.unwrap() - 1_800_000_000_000;
+        assert_eq!(office.until_over().await[0]["how"], "restarted");
+        let after = office.desk.quit_at().as_millis();
         let expected = if waits { 15_000..15_200 } else { 0..100 };
         assert!(expected.contains(&after), "{after} ms, {waits}");
     }

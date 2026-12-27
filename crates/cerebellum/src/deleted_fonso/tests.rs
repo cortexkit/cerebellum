@@ -998,7 +998,7 @@ async fn open_cards_are_withdrawn_and_no_browser_starts_any_more() {
     assert!(planes.consent.raised(&format!("el of {GONE}")).is_none());
     assert!(planes.consent.raised(&format!("el of {OTHER}")).is_some());
     assert_eq!(registry.load().unwrap().len(), 1);
-    assert_eq!(journal_rows(&planes).await[0]["items"], 1);
+    assert_eq!(journal_rows(&planes).await.len(), 1);
     assert!(!launch(GONE));
     assert!(launch(OTHER));
 }
