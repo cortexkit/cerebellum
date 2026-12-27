@@ -38,6 +38,8 @@ pub(crate) const PRESS_GUARD: &str = r#"function(mode, x, y, alternate, seen) {
     const receipt = receipts.get(this);
     receipt?.stop?.();
     receipts.delete(this);
+    // Without its stopped release, a press can still become a click on the page.
+    if (receipt?.result === "stopped" && !receipt.released) return "unseen";
     if (receipt && receipt.result !== "unseen") return receipt.result;
     if (receipt?.ownControls && this.isConnected) return "reached";
     return this.isConnected ? "unseen" : "gone";
@@ -109,6 +111,7 @@ pub(crate) const PRESS_GUARD: &str = r#"function(mode, x, y, alternate, seen) {
       event.stopImmediatePropagation();
       event.preventDefault();
       if (receipt.result === "unseen") receipt.result = "stopped";
+      if (["mouseup", "click", "auxclick"].includes(event.type)) receipt.released = true;
     } else {
       receipt.result = "reached";
     }

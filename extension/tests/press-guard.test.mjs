@@ -131,6 +131,23 @@ test("the guard expires after two seconds, even if nothing arrived", () => {
   assert.equal(f.read(), "unseen");
 });
 
+test("a stopped press counts only if its release was stopped, too", () => {
+  for (const arrived of [down, [...down, "pointerup"]]) {
+    const f = fixture();
+    assert.ok(f.arm());
+    for (const type of arrived) assert.deepEqual(f.fire(type, [f.node()]), blocked);
+    // The page was busy, so the guard ended before the rest came.
+    f.expire();
+    for (const type of [...up, "click"]) assert.deepEqual(f.fire(type, [f.node()]), delivered);
+    assert.equal(f.read(), "unseen");
+  }
+  const f = fixture();
+  assert.ok(f.arm());
+  // Without a common parent, no click follows the release.
+  for (const type of [...down, ...up]) assert.deepEqual(f.fire(type, [f.node()]), blocked);
+  assert.equal(f.read(), "stopped");
+});
+
 test("a node that disappears before readback is not treated as an unseen press", () => {
   const f = fixture();
   assert.ok(f.arm());
