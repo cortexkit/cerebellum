@@ -15,8 +15,8 @@ use super::*;
 use crate::browser_launch::BrowserProcessLiveness;
 
 /// How long the capture lets the page load. Chrome opens its first tab within
-/// this too, so it is far longer than a loopback page would need.
-pub(crate) const LOAD_DEADLINE_MS: u64 = 8_000;
+/// this too, which can take over 8 seconds on a busy Windows runner.
+pub(crate) const LOAD_DEADLINE_MS: u64 = 20_000;
 
 /// A page on the loopback address whose server reads each request and never
 /// answers it.

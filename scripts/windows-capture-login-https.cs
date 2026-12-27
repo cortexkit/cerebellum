@@ -98,6 +98,23 @@ public static class CaptureLoginHttpsFixture
   });
 </script>";
 
+    // Chrome can also load this page anew when the tab goes back to it. It puts back the
+    // user name then, which is no copy of the filled page. So the page empties its fields
+    // and says why Chrome kept no copy.
+    private static readonly string KeptPage = FormlessPage + @"
+<script>
+  if (performance.getEntriesByType('navigation')[0].type === 'back_forward') {
+    const empty = () => { user.value = ''; pass.value = ''; };
+    empty();
+    document.addEventListener('DOMContentLoaded', empty);
+    addEventListener('pageshow', () => {
+      empty();
+      const why = performance.getEntriesByType('navigation')[0].notRestoredReasons;
+      report.textContent = 'Fixture page loaded anew: ' + JSON.stringify(why && why.reasons);
+    });
+  }
+</script>";
+
     // The answer goes into a frame, so the form stays on the page and a second press
     // would arrive as well.
     private const string SignInPage = @"<!doctype html>
@@ -245,7 +262,7 @@ public static class CaptureLoginHttpsFixture
                         else if (request.StartsWith("GET /fill-kept ", StringComparison.Ordinal))
                         {
                             // Chrome may keep only a page that allows storing.
-                            body = FormlessPage;
+                            body = KeptPage;
                             cache = "no-cache";
                         }
                         else if (request.StartsWith("GET /fill-restored", StringComparison.Ordinal))
