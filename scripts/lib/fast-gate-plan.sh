@@ -219,6 +219,8 @@ standalone_sources = {
         "browser_launch/journal_format.rs", "browser_launch/windows_recovery*", "profile_custody/*",
         "windows_launch/data_root.rs", "windows_launch/discovery.rs", "windows_launch/writability.rs",
     ),
+    # The permission stores with the identity that this computer really has.
+    "durable_permissions": ("lib.rs", "agent_grants*", "computer_grants*", "durable_formats.rs"),
     "flow_live": browser_sources + dispatch_sources + (
         "main.rs", "computer*", "scope_watch.rs", "management*",
         "launch_nonce.rs", "launch_recovery.rs", "content_named_fixture.rs",
@@ -259,6 +261,7 @@ standalone_sources = {
         "content_named_fixture.rs",
     ),
     "windows_chrome_devtools_pipe": ("lib.rs", "browser_launch_readiness.rs", "cdp/mod.rs", "cdp/windows*"),
+    "windows_closed_program": ("main.rs",),
 }
 cerebellum = next((package for package in packages if package["name"] == "cerebellum"),
                   {"targets": []})
@@ -280,6 +283,7 @@ for suite, patterns in standalone_sources.items():
 windows_dependency_sources = {
     "doctor_windows": ("identity.rs", "profile_fs*", "writability*"),
     "windows_chrome_devtools_pipe": ("devtools_pipe*", "spawn*"),
+    "windows_closed_program": ("process_rights*", "image_file_facts.rs"),
 }
 for suite, patterns in windows_dependency_sources.items():
     if suite in cerebellum_tests and any(

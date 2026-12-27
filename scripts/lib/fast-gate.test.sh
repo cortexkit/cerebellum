@@ -159,8 +159,9 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live it windows_chrome_devtools_pipe || return 1
   expect_source_suites crates/cerebellum-windows/src/devtools_pipe/reader.rs windows_chrome_devtools_pipe || return 1
   expect_source_suites crates/cerebellum-windows/src/writability.rs doctor_windows || return 1
+  expect_source_suites crates/cerebellum-windows/src/process_rights.rs windows_closed_program || return 1
   expect_source_suites crates/cerebellum/src/computer_grants.rs \
-    computer_grant_store_health conformance flow_live format_floor it || return 1
+    computer_grant_store_health conformance durable_permissions flow_live format_floor it || return 1
   expect_source_suites crates/cerebellum/src/computer_capability/mod.rs \
     conformance flow_live hardware_observer_health it || return 1
   expect_source_suites crates/cerebellum/src/management.rs \
