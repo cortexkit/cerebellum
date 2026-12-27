@@ -43,7 +43,6 @@ struct CfRange {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateApplication(pid: c_int) -> CfTypeRef;
     fn AXUIElementCreateSystemWide() -> CfTypeRef;
     fn AXUIElementSetMessagingTimeout(element: CfTypeRef, timeout: f32) -> i32;
@@ -113,8 +112,7 @@ fn classify(code: i32) -> AxElementActionError {
 }
 
 fn require_trust() -> Result<(), AxElementActionError> {
-    // SAFETY: a non-prompting Boolean query.
-    if unsafe { AXIsProcessTrusted() } {
+    if crate::accessibility_is_permitted() {
         Ok(())
     } else {
         Err(AxElementActionError::NotPermitted)
