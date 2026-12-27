@@ -358,7 +358,8 @@ async fn own_replies_are_byte_identical_to_the_pre_user_build() {
         (json!({"action":"snapshot"}), true),
         // Only the address is missing. Today a call that lacks several is told all of them.
         (
-            json!({"action":"navigate","intent":"read","severity":1}),
+            json!({"action":"navigate","intent":"read",
+                "severity":{"tier":1,"credential":false,"financial":false}}),
             false,
         ),
         (json!({"action":"snapshot","unexpected":true}), false),
