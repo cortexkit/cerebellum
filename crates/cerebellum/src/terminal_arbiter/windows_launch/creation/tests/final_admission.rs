@@ -790,3 +790,21 @@ async fn a_launch_without_the_service_needs_a_grant_that_is_still_valid() {
     })
     .await;
 }
+
+/// The call was stopped, or its permission taken back, just before the resume.
+#[tokio::test]
+async fn a_launch_without_the_service_ends_when_its_call_may_no_longer_act() {
+    let deadline = Instant::now() + crate::test_support::HANG_GUARD;
+    let cancel = cancel_for(None);
+    let app = app_grant();
+    grant_enforcement::scope(cancel.clone(), async {
+        grant_enforcement::track(&app.grant);
+        let latch: Arc<LaunchLatch> = Arc::default();
+        let launch = InJobLaunch::capture(None, cancel.clone(), latch.clone(), deadline).unwrap();
+        let resumed = launch.resume_with(|| None::<()>, |()| panic!("the call may not act"));
+        assert_eq!(resumed, None);
+        assert_eq!(launch.refusal(), CreateError::Stopped);
+        assert!(latch.stopped());
+    })
+    .await;
+}

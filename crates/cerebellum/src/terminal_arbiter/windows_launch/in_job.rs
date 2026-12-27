@@ -121,12 +121,14 @@ impl InJobLaunch {
             }
             // The call's gate can read the stores. Ask it before locking them
             // for the generation proof and latch transition below.
-            let leave = authorize()?;
-            let held = self.grants.admit(&proof).filter(|_| self.live());
-            if held.is_none() {
+            let admitted = authorize().and_then(|leave| {
+                let held = self.grants.admit(&proof).filter(|_| self.live())?;
+                Some((held, leave))
+            });
+            if admitted.is_none() {
                 self.latch.stop();
             }
-            held.map(|held| (held, leave))
+            admitted
         };
         let resumed = resume_admitted(self.terminal.as_ref(), &self.latch, admit, native);
         if resumed.is_none() {
