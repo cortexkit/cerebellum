@@ -112,6 +112,12 @@ test("the isolated-world selection function matches the browser adapter's docume
   assert.ok(!RUNTIME_FUNCTION_SHA256.includes(digest));
 });
 
+test("both browsers find the element at a point with the same function", async () => {
+  const { ELEMENT_AT } = await import("../frame-geometry.mjs");
+  const source = await readFile(new URL("../../crates/cerebellum/src/user_browser/functions.rs", import.meta.url), "utf8");
+  assert.equal(ELEMENT_AT, source.match(/const ELEMENT_AT: &str = r#"([\s\S]*?)"#;/)[1]);
+});
+
 test("the isolated-world press guard is byte-identical in Rust and is not caller-callable", async () => {
   const { PRESS_GUARD } = await import("../runtime-functions.mjs");
   const source = await readFile(new URL("../../crates/cerebellum/src/user_browser/functions.rs", import.meta.url), "utf8");

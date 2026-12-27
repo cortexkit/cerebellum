@@ -37,6 +37,7 @@ fn classified_ref_click_accepts_single_control_outline_unless_a_clear_button_app
             layout_metrics(0.0, 0.0, 1280.0, 713.0),
             json!({"backendNodeId":43,"frameId":"frame-main"}),
             json!({"node":{"backendNodeId":42}}),
+            json!({"node":{"backendNodeId":43}}),
             json!({}),
             json!({}),
             json!({}),
@@ -97,4 +98,62 @@ fn a_hit_on_a_links_pseudo_element_is_a_hit_on_the_link() {
     let link = link.as_object().unwrap();
     assert!(described_node_contains(link, 90).unwrap());
     assert!(!described_node_contains(link, 43).unwrap());
+}
+
+#[test]
+fn a_components_text_over_its_own_button_does_not_cover_the_button() {
+    // Chrome names the component (12) for text that its button (42) shows in a
+    // slot (55). Something else that the page puts there is still refused.
+    let document = json!({"nodes":[
+        {"nodeId":1,"backendNodeId":10,"nodeType":9,"localName":"#document"},
+        flattened_dom_node(2,Some(1),12,"x-button",&[]),
+        flattened_dom_node(3,Some(2),42,"button",&["type","button"]),
+        flattened_dom_node(4,Some(3),55,"slot",&[]),
+    ]});
+    let identity = BackendNodeIdentity::new("target-own", "frame-main", 42).unwrap();
+    let record =
+        classify_flattened_document(document.as_object().unwrap(), &identity, 7, PAGE_URL).unwrap();
+    for (inside, pressed) in [(55, true), (12, false)] {
+        let quad = json!({"quads":[[10,20,210,20,210,52,10,52]]});
+        let mut results = vec![
+            json!({}),
+            document.clone(),
+            quad.clone(),
+            json!({}),
+            quad,
+            layout_metrics(0.0, 0.0, 1280.0, 713.0),
+            json!({"backendNodeId":12,"frameId":"frame-main"}),
+            json!({"node":{"backendNodeId":42,"children":[{"backendNodeId":55}]}}),
+            json!({"node":{"backendNodeId":12,"shadowRoots":[{"backendNodeId":13,"shadowRootType":"open"}]}}),
+            json!({"executionContextId":7}),
+            json!({"result":{"objectId":"shown"}}),
+            json!({"node":{"backendNodeId":inside}}),
+            json!({}),
+            json!({}),
+            json!({}),
+            document.clone(),
+        ];
+        if pressed {
+            results.extend(actuation::order_tests::press_replies(true));
+        } else {
+            results.extend([json!({"nodes":[{"role":{"value":"group"}}]}), json!({})]);
+        }
+        let mut driver = attached_driver(
+            results
+                .into_iter()
+                .enumerate()
+                .map(|(i, result)| json!({"id":i+1,"sessionId":"session-own","result":result})),
+        );
+        let mut events = Vec::new();
+        let result = driver.click_with_clock(
+            "route-own",
+            &identity,
+            1000,
+            &mut |event| events.push(event),
+            Some((7, PAGE_URL, Some(&record))),
+            &mut FakeClock::new(),
+        );
+        assert_eq!(result.is_ok(), pressed, "{result:?}");
+        assert_eq!(events.len(), if pressed { 2 } else { 0 });
+    }
 }

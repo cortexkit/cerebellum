@@ -152,7 +152,11 @@ outline.addEventListener('click', event => {
                     body = """<!doctype html><title>Press guard fixture</title>
 <style>button { display:block; width:150px; height:40px; }</style>
 <button id="open">Open</button>
+<x-button id="component" style="display:block">Text that it shows</x-button>
 <script>
+const component = document.querySelector('#component');
+component.attachShadow({mode:'open'}).innerHTML = '<button style="display:block;width:150px;height:40px;padding:0;text-align:left;font:16px sans-serif"><slot></slot></button>';
+component.shadowRoot.querySelector('button').addEventListener('click', () => component.dataset.clicked = 'yes');
 const openButton = document.querySelector('#open');
 openButton.addEventListener('click', () => openButton.dataset.clicked = 'yes');
 function insertRow() {

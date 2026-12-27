@@ -681,40 +681,54 @@ fn linux_browser_real_press_guard_lets_ordinary_controls_be_pressed() {
     }
     assert!(!sites.main.seen("wrong-look"));
 
-    // The free part of the card, which only the link's `::after` covers.
+    // By a picture's point: the free part of the card, which only the link's
+    // `::after` covers, and the text and the padding of the component.
     let origin = sites.main.at("127.0.0.1");
-    let position = BrowserClickPosition {
-        x_css: 200.0,
-        y_css: 58.0,
-    };
-    let presses = || {
-        let requests = sites.main.requests();
-        requests
-            .iter()
-            .filter(|seen| *seen == "pressed-Card")
-            .count()
-    };
-    let before = presses();
-    let card = chrome
-        .driver
-        .classify_point(CONTEXT, position, 1, &origin, DEADLINE_MS)
-        .unwrap()
+    let inside = chrome
+        .read(&origin)
+        .field("Component")
+        .classification
+        .clone()
         .unwrap();
-    let clicked = chrome.driver.click_point_classified(
-        CONTEXT,
-        position,
-        1,
-        &origin,
-        &card,
-        DEADLINE_MS,
-        &mut |_| {},
-    );
-    assert!(clicked.is_ok(), "{clicked:?}");
-    let end = Instant::now() + SETTLE;
-    while presses() == before && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(5));
+    for (x_css, y_css, name) in [
+        (200.0, 58.0, Some("Card")),
+        (116.0, 159.0, Some("Component")),
+        (230.0, 159.0, None),
+    ] {
+        let position = BrowserClickPosition { x_css, y_css };
+        let presses = || {
+            let name = format!("pressed-{}", name.unwrap_or_default());
+            let requests = sites.main.requests();
+            requests.iter().filter(|seen| **seen == name).count()
+        };
+        let before = presses();
+        let point = chrome
+            .driver
+            .classify_point(CONTEXT, position, 1, &origin, DEADLINE_MS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            point.activation_target_identity == inside.activation_target_identity,
+            name == Some("Component"),
+            "{x_css}: {point:?}"
+        );
+        let clicked = chrome.driver.click_point_classified(
+            CONTEXT,
+            position,
+            1,
+            &origin,
+            &point,
+            DEADLINE_MS,
+            &mut |_| {},
+        );
+        assert!(clicked.is_ok(), "{x_css}: {clicked:?}");
+        let end = Instant::now() + SETTLE;
+        while name.is_some() && presses() == before && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let more = usize::from(name.is_some());
+        assert_eq!(presses(), before + more, "{:?}", sites.main.requests());
     }
-    assert_eq!(presses(), before + 1, "{:?}", sites.main.requests());
 }
 
 #[test]

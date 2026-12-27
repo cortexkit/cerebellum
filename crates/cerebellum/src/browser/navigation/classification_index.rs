@@ -794,6 +794,7 @@ mod tests {
                 assigned_slot_backend_node_id: None,
                 pseudo_backend_node_ids: Vec::new(),
                 has_closed_shadow_root: false,
+                has_open_shadow_root: false,
             })
             .collect()
     }

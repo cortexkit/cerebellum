@@ -10,6 +10,24 @@ pub(super) const APPEND_CARET: &str = "function() { if (typeof this.setSelection
 #[cfg(test)]
 pub(super) const HAS_FOCUS: &str = "function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }";
 pub(crate) const CHOOSE_OPTION: &str = "function(select) { if (!(this instanceof HTMLOptionElement)) { throw new Error('target is not an option'); } if (!(select instanceof HTMLSelectElement) || !select.isConnected || this.closest('select') !== select || !Array.prototype.includes.call(select.options, this)) { throw new Error('option is not in the approved select'); } const group = this.closest('optgroup'); if (this.disabled || select.disabled || (group && group.disabled)) { throw new Error('option, optgroup or select is disabled'); } const requested = select.multiple ? !this.selected : true; this.selected = requested; select.dispatchEvent(new Event('input', {bubbles:true})); select.dispatchEvent(new Event('change', {bubbles:true})); if (!select.isConnected || !Array.prototype.includes.call(select.options, this) || this.selected !== requested) { return {selectionConfirmed:false}; } return {selectionConfirmed:true, value:select.value, selectedIndex:select.selectedIndex}; }";
+/// The element at a point of a page, through the open shadow roots of web components.
+pub(crate) const ELEMENT_AT: &str = r#"function(x, y) {
+  let node = document.elementFromPoint(x, y);
+  for (let depth = 0; node?.shadowRoot && depth < 64; depth++) {
+    const root = node.shadowRoot;
+    const inner = root.elementFromPoint(x, y);
+    if (inner && inner !== node) {
+      node = inner;
+      continue;
+    }
+    // For text that a component shows, both name the component. A press goes to
+    // the slot that shows it, which often stands in a button of the component.
+    if (root.elementsFromPoint(x, y)[0] === node) break;
+    const text = [...node.childNodes].find(child => child.nodeType === 3 && child.assignedSlot);
+    return text?.assignedSlot ?? node;
+  }
+  return node;
+}"#;
 // An earlier window capture listener can see the event before this listener.
 // A rejected event does not reach the control or run its default action.
 pub(crate) const PRESS_GUARD: &str = r#"function(mode, x, y, alternate, seen) {

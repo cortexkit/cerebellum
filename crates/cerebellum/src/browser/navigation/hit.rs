@@ -320,6 +320,12 @@ pub(super) fn has_closed_shadow_root(node: &Value) -> bool {
             .is_some_and(|roots| roots.iter().any(|root| root["shadowRootType"] == "closed"))
 }
 
+pub(super) fn has_open_shadow_root(node: &Value) -> bool {
+    node.get("shadowRoots")
+        .and_then(Value::as_array)
+        .is_some_and(|roots| roots.iter().any(|root| root["shadowRootType"] == "open"))
+}
+
 fn independent_control(node: &RawDomNode) -> bool {
     click_control(node)
         || node.has_closed_shadow_root
@@ -507,15 +513,67 @@ fn dom_ancestors<'a>(
 }
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
+    /// The element that gets a press at a point of a web component. For text
+    /// that the component shows, `DOM.getNodeForLocation` names the component
+    /// itself, but the press goes to the slot inside it that shows the text.
+    pub(super) fn component_hit<C: NavigationClock>(
+        &mut self,
+        component: &BackendNodeIdentity,
+        session_id: &str,
+        position: BrowserClickPosition,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<u64, NavigationDriveError> {
+        let point = self.press_client_point(&component.frame_id, position, deadline, clock)?;
+        let mut ask = |method: &str, params: Value| {
+            self.command_response(
+                method,
+                params.as_object().cloned(),
+                Some(session_id.into()),
+                deadline,
+                None,
+                None,
+                clock,
+            )
+            .map(|response| response.result.unwrap_or_default())
+        };
+        let world = ask(
+            "Page.createIsolatedWorld",
+            serde_json::json!({"frameId":component.frame_id,"worldName":"cerebellum-press-guard"}),
+        )?;
+        let element = ask(
+            "Runtime.evaluate",
+            serde_json::json!({
+                "contextId":world.get("executionContextId"),
+                "expression":format!("({})({},{})", crate::user_browser::functions::ELEMENT_AT, point.x_css, point.y_css),
+            }),
+        )?;
+        let Some(object) = element
+            .get("result")
+            .and_then(|found| found["objectId"].as_str())
+        else {
+            return Ok(component.backend_node_id);
+        };
+        let described = ask("DOM.describeNode", serde_json::json!({"objectId":object}))?;
+        Ok(described
+            .get("node")
+            .and_then(|node| node["backendNodeId"].as_u64())
+            .filter(|backend| *backend > 0)
+            .unwrap_or(component.backend_node_id))
+    }
+
+    /// What lies over the target at the point, if anything does. `hit` becomes
+    /// the closer hit where it named only the web component around the target.
     pub(super) fn click_interceptor<C: NavigationClock>(
         &mut self,
         identity: &BackendNodeIdentity,
         attachment: &AttachedTarget,
-        hit: u64,
+        hit: &mut u64,
+        position: BrowserClickPosition,
         deadline: Instant,
         clock: &mut C,
     ) -> Result<Option<u64>, ClickDriveError> {
-        if hit == identity.backend_node_id {
+        if *hit == identity.backend_node_id {
             return Ok(None);
         }
         let response = self
@@ -539,9 +597,45 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let described = response.result.ok_or(ClickDriveError::Navigation(
             NavigationDriveError::CdpFailure,
         ))?;
-        let contained =
-            described_node_contains(&described, hit).map_err(ClickDriveError::Navigation)?;
-        Ok((!contained).then_some(hit))
+        let contains = |backend| {
+            described_node_contains(&described, backend).map_err(ClickDriveError::Navigation)
+        };
+        if contains(*hit)? {
+            return Ok(None);
+        }
+        let covering = self
+            .command_response(
+                "DOM.describeNode",
+                Some(Map::from_iter([("backendNodeId".into(), (*hit).into())])),
+                Some(attachment.session_id.clone()),
+                deadline,
+                None,
+                None,
+                clock,
+            )
+            .map_err(ClickDriveError::Navigation)?
+            .result
+            .unwrap_or_default();
+        if covering.get("node").is_some_and(has_open_shadow_root) {
+            let component = BackendNodeIdentity {
+                backend_node_id: *hit,
+                ..identity.clone()
+            };
+            let shown = self
+                .component_hit(
+                    &component,
+                    &attachment.session_id,
+                    position,
+                    deadline,
+                    clock,
+                )
+                .map_err(ClickDriveError::Navigation)?;
+            if contains(shown)? {
+                *hit = shown;
+                return Ok(None);
+            }
+        }
+        Ok(Some(*hit))
     }
 
     pub(super) fn verify_ref_click<C: NavigationClock>(

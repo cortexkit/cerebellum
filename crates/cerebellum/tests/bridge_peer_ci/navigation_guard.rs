@@ -441,13 +441,12 @@ async fn press_guard_stops_a_row_inserted_after_the_last_look(
     let mouse = |kind, y| json!({"type":kind,"x":47,"y":y,"button":"left","clickCount":1});
     // A busy computer can take seconds to draw the new tab, and the extension
     // presses nothing before that. So read and press again until it has.
-    let click = async |y| {
+    let click = async |y, target: Value| {
         let end = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let (reading, _) = read_control(bridge, &tab, "BUTTON").await;
             let mut press = mouse("mousePressed", y);
-            press["clickTarget"] =
-                json!({"backendNodeId":backend,"approvedBackendNodeId":backend,"rowAncestors":[]});
+            press["clickTarget"] = target.clone();
             let reply = invoke(
                 bridge,
                 json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
@@ -467,14 +466,16 @@ async fn press_guard_stops_a_row_inserted_after_the_last_look(
             }
         }
     };
-    let stopped = click(23).await;
+    let open_button =
+        json!({"backendNodeId":backend,"approvedBackendNodeId":backend,"rowAncestors":[]});
+    let stopped = click(23, open_button.clone()).await;
     assert_eq!(stopped.terminal, Terminal::Refused, "{stopped:?}");
     assert_eq!(stopped.input_dispatched, Some(false), "{stopped:?}");
     let refusal: Value =
         serde_json::from_str(stopped.extension_reason.as_deref().unwrap()).unwrap();
     assert_eq!(refusal["reason"], "target_moved", "{refusal}");
 
-    let second = click(63).await;
+    let second = click(63, open_button).await;
     assert_eq!(second.terminal, Terminal::Completed, "{second:?}");
     let (after, _) = read_control(bridge, &tab, "BUTTON").await;
     let nodes = after["results"][3]["result"]["nodes"].as_array().unwrap();
@@ -493,6 +494,39 @@ async fn press_guard_stops_a_row_inserted_after_the_last_look(
     };
     assert!(!attributes("delete").contains(&json!("data-wrong")));
     assert!(attributes("open").contains(&json!("data-clicked")));
+
+    // For text that a web component shows, the hit is the slot in its button.
+    let read = invoke(bridge, json!({"version":2,"action":"cdp","tab":tab,"commands":[
+        {"method":"DOM.enable","params":{}},
+        {"method":"DOM.getNodeForLocation","params":{"x":47,"y":108,"includeUserAgentShadowDOM":false}},
+        {"method":"DOM.getFlattenedDocument","params":{"depth":-1,"pierce":true}}
+    ]}))
+    .await;
+    let read = read.result.unwrap();
+    let nodes = read["results"][2]["result"]["nodes"].as_array().unwrap();
+    let node = |key: &str, value: &Value| nodes.iter().find(|node| node[key] == *value).unwrap();
+    let slot = node("nodeName", &json!("SLOT"));
+    assert_eq!(
+        read["results"][1]["result"]["backendNodeId"], slot["backendNodeId"],
+        "{read}"
+    );
+    let button = &node("nodeId", &slot["parentId"])["backendNodeId"];
+    let shown = click(
+        108,
+        json!({"backendNodeId":slot["backendNodeId"],"approvedBackendNodeId":button,"rowAncestors":[]}),
+    )
+    .await;
+    assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
+    let (after, _) = read_control(bridge, &tab, "BUTTON").await;
+    assert!(after["results"][3]["result"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|node| node["nodeName"] == "X-BUTTON"
+            && node["attributes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("data-clicked"))));
 }
 
 async fn young_frame_press(bridge: &UserBrowserBridge, base: &str, coord: &Path) {

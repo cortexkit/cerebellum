@@ -218,6 +218,7 @@ struct RawDomNode {
     /// these as what lies at a point, but lists it only here.
     pseudo_backend_node_ids: Vec<u64>,
     has_closed_shadow_root: bool,
+    has_open_shadow_root: bool,
 }
 
 /// A page can stretch a link over a whole card with its `::after`. A press there
@@ -762,14 +763,31 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             self.active_frame = Some(frame.clone());
             self.point_frame = Some(frame);
         }
-        self.classify_element_before(
-            context_key,
-            &identity,
-            document_epoch,
-            &document_url,
-            deadline,
-            clock,
-        )
+        let classify = |driver: &mut Self, identity: &BackendNodeIdentity, clock: &mut C| {
+            driver.classify_element_before(
+                context_key,
+                identity,
+                document_epoch,
+                &document_url,
+                deadline,
+                clock,
+            )
+        };
+        let mut found = classify(self, &identity, clock)?;
+        if let Ok((_, element, true)) = &found {
+            let (session, local) = self
+                .point_target
+                .clone()
+                .unwrap_or((attachment.session_id, position));
+            let shown = BackendNodeIdentity {
+                backend_node_id: self.component_hit(element, &session, local, deadline, clock)?,
+                ..element.clone()
+            };
+            if shown != *element {
+                found = classify(self, &shown, clock)?;
+            }
+        }
+        Ok(found.map(|(record, element, _)| (record, element)))
     }
 
     /// Re-hit-test immediately before dispatch so a moved overlay cannot inherit authorization.
@@ -958,11 +976,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline,
             clock,
         )
-        .map(|result| result.map(|(record, _)| record))
+        .map(|result| result.map(|(record, ..)| record))
     }
 
     /// The classification, and the element that it's about: for a hit on a
-    /// `::before` or `::after`, that's the element that has it.
+    /// `::before` or `::after`, that's the element that has it. Then whether the
+    /// element is a web component, whose inside can be asked for a closer hit.
     fn classify_element_before<C: NavigationClock>(
         &mut self,
         context_key: &str,
@@ -972,7 +991,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         deadline: Instant,
         clock: &mut C,
     ) -> Result<
-        Result<(NonTypeClassificationRecord, BackendNodeIdentity), ClassificationUnavailable>,
+        Result<(NonTypeClassificationRecord, BackendNodeIdentity, bool), ClassificationUnavailable>,
         NavigationDriveError,
     > {
         let attachment = self.frame_attachment(identity)?;
@@ -989,8 +1008,14 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 backend_node_id: element_of_pseudo(&nodes, identity.backend_node_id),
                 ..identity.clone()
             };
-            build_non_type_classification(&nodes, &element, document_epoch, &current_origin)
-                .map(|record| (record, element))
+            build_non_type_classification(&nodes, &element, document_epoch, &current_origin).map(
+                |record| {
+                    let component = nodes.iter().any(|node| {
+                        node.backend_node_id == element.backend_node_id && node.has_open_shadow_root
+                    });
+                    (record, element, component)
+                },
+            )
         }))
     }
 
@@ -1358,12 +1383,18 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             observed
         };
         let hit_frame_id = observed.frame_id;
-        let hit_backend_node_id = observed.backend_node_id;
+        let mut hit_backend_node_id = observed.backend_node_id;
         if hit_frame_id != identity.frame_id {
             return Err(unavailable_position("document_hit_frame mismatch"));
         }
-        let interceptor =
-            self.click_interceptor(identity, &attachment, hit_backend_node_id, deadline, clock)?;
+        let interceptor = self.click_interceptor(
+            identity,
+            &attachment,
+            &mut hit_backend_node_id,
+            position,
+            deadline,
+            clock,
+        )?;
         if let Some(backend) =
             interceptor.filter(|_| revalidation.is_none() || label_geometry || text_geometry)
         {
@@ -3706,6 +3737,7 @@ fn parse_flattened_dom_nodes(
                 .filter_map(|pseudo| pseudo["backendNodeId"].as_u64())
                 .collect(),
             has_closed_shadow_root: hit::has_closed_shadow_root(value),
+            has_open_shadow_root: hit::has_open_shadow_root(value),
         });
     }
     Ok(nodes)
@@ -7718,7 +7750,8 @@ mod tests {
             json!({"id":4,"sessionId":"session-own","result":layout_metrics(0.0, 0.0, 1280.0, 713.0)}),
             json!({"id":5,"sessionId":"session-own","result":{"backendNodeId":99,"frameId":"frame-main"}}),
             json!({"id":6,"sessionId":"session-own","result":{"node":{"backendNodeId":42}}}),
-            json!({"id":7,"sessionId":"session-own","result":{"nodes":[{"role":{"value":"banner"},"name":{"value":"Sticky header"}}]}}),
+            json!({"id":7,"sessionId":"session-own","result":{"node":{"backendNodeId":99}}}),
+            json!({"id":8,"sessionId":"session-own","result":{"nodes":[{"role":{"value":"banner"},"name":{"value":"Sticky header"}}]}}),
         ];
         let mut driver = attached_driver(frames);
         let identity = BackendNodeIdentity::new("target-own", "frame-main", 42).unwrap();
