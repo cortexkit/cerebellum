@@ -2,7 +2,10 @@
 
 use std::{fs, path::Path};
 
-use cerebellum_core::{format_floor::module_directory, journal::FilesystemJournalStorage};
+use cerebellum_core::{
+    format_floor::module_directory,
+    journal::{FilesystemJournalStorage, StorageError},
+};
 
 const BROWSER: &str = "browser.json";
 const COMPUTER: &str = "computer.json";
@@ -30,10 +33,20 @@ pub(crate) fn retire(data_home: &Path) {
         return;
     }
     let browser = directory.join(BROWSER);
-    let keep_browser = fs::symlink_metadata(&browser).is_ok_and(|entry| entry.is_file())
-        && FilesystemJournalStorage::new(&browser)
-            .load_finalized_export()
-            .is_ok_and(|export| !export.is_empty() && !seed(&module, &export));
+    let keep_browser = match fs::symlink_metadata(&browser) {
+        Ok(entry) if entry.is_file() => {
+            match FilesystemJournalStorage::new(&browser).load_finalized_export() {
+                Ok(export) => !export.is_empty() && !seed(&module, &export),
+                Err(StorageError::Corrupt { .. } | StorageError::UnknownSchemaVersion { .. }) => {
+                    false
+                }
+                // It may be readable at the next start.
+                Err(_) => true,
+            }
+        }
+        Ok(_) => false,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
     remove_files(&directory, keep_browser);
 }
 
