@@ -62,9 +62,7 @@ fn rig_configured(
     planes.management = Arc::new(crate::management::ManagementPlane::new(Arc::new(
         support::Fixed(cerebellum_computer::platform::TargetResolution::NotRunning),
     )));
-    let audit = super::computer_audit(crate::JournalPersistence::Isolated).unwrap();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit,
         ResultSchemaEnforcement::Withhold,
         NativeComputerPlatformDriver::default,
     )
@@ -649,7 +647,6 @@ async fn open_app_first_action_refuses_a_differently_signed_older_process() {
             executable_path: older_path.join("Contents/MacOS/Safari"),
         }];
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        super::computer_audit(crate::JournalPersistence::Isolated).unwrap(),
         ResultSchemaEnforcement::Withhold,
         NativeComputerPlatformDriver::default,
     )

@@ -261,16 +261,12 @@ async fn cooperative_stop_reply(
     let planes = crate::tests::management_bound_planes(1, 1);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let planes = {
-        use crate::computer_capability::{
-            computer_audit, ComputerPlane, NativeComputerPlatformDriver,
-        };
+        use crate::computer_capability::{ComputerPlane, NativeComputerPlatformDriver};
 
         let mut planes = planes;
-        let audit = computer_audit(crate::JournalPersistence::Isolated).unwrap();
         // This plane ordinarily records malformed replies without withholding
         // them. The test injects a worker reply without calling the driver.
         planes.computer = Ok(Arc::new(ComputerPlane::with_synthetic_driver(
-            audit,
             NativeComputerPlatformDriver::default,
         )));
         planes

@@ -4,15 +4,11 @@
 //! establishes that the caller may act on the application it is asking about,
 //! performs the action, records it, and answers.
 //!
-//! THE ORDER MATTERS AND IT IS NOT THE OBVIOUS ONE. An actuation is recorded
-//! before the machine changes, and an observation whose result must be
-//! accounted for is recorded before it is handed back — not merely before the
-//! next action, and not asynchronously afterwards. An observation that reached
-//! the caller while leaving no durable record is one nobody can account for
-//! later.
+//! Before a native effect, the dispatcher checks for a stop, checks permission,
+//! and marks the call as dispatched so it cannot be run again. The activity
+//! log does not hold up the call.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use cerebellum_computer::app_state::image::{ImageFronting, ImageUnavailable, ReleasedImage};
@@ -28,7 +24,7 @@ use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementHandle, ElementReadError,
     RawAppState, ReadBounds, RereadTiming, RunningApp,
 };
-use cerebellum_computer::audit::{AuditWriter, ComputerAudit, ComputerCapability, SharedAudit};
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::dispatch::post_condition::PostCondition;
 use cerebellum_computer::dispatch::{
@@ -84,16 +80,10 @@ use cerebellum_computer::platform::{
 use cerebellum_core::activity::ActivityLog;
 use cerebellum_core::clock::MonotonicClock;
 use cerebellum_core::journal::JournalIdentity;
-use cerebellum_core::journal::{
-    CallerRefusalHistory, JournalStorage, Redactor, RefusalRing, RefusalRingConfig,
-    SeverityTaxonomy,
-};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
 
 mod action_effects;
 mod activity;
-mod audit_thread;
 mod wait;
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 mod wait_lock_tests;
@@ -214,201 +204,22 @@ use crate::computer_grants::{ConsentContext, ConsentRefusal};
 use crate::management::{AppRefusal, ManagementPlane};
 
 /// The computer plane as a running module holds it.
-///
-/// The parameters are fixed here rather than left open at every call site: the
-/// severity table, redaction policy and storage are decisions this module makes
-/// once, and spelling them at each use invites a caller substituting a different
-/// redaction policy without that reading as a change of policy.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub type RunningComputerPlane = ComputerPlane<
-    NativeComputerCaptureBackend,
-    cerebellum_computer::audit::redaction::ExcludeApplicationText,
-    cerebellum_core::journal::ValidatedSeverityTaxonomy,
-    crate::PlaneJournalStorage,
-    NativeComputerPlatformDriver,
->;
+pub type RunningComputerPlane =
+    ComputerPlane<NativeComputerCaptureBackend, NativeComputerPlatformDriver>;
 
 /// Why the computer plane cannot be assembled at boot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComputerPlaneUnavailable {
-    #[cfg(target_os = "linux")]
     NoLinuxReviews,
-    SeverityTaxonomy(cerebellum_computer::platform::severity::SeverityArtifactError),
-    JournalStorage {
-        path: PathBuf,
-        error: cerebellum_core::journal::StorageError,
-    },
-    InvalidJournalConfiguration,
-    CaptureCustody,
-    AuditReconciliation(cerebellum_computer::audit::ComputerAuditError),
 }
 
 impl std::fmt::Display for ComputerPlaneUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(target_os = "linux")]
             Self::NoLinuxReviews => formatter.write_str("no Linux desktop review is bound"),
-            Self::SeverityTaxonomy(error) => {
-                write!(formatter, "the severity taxonomy is unloadable: {error}")
-            }
-            Self::JournalStorage { path, error } => write!(
-                formatter,
-                "journal storage at {} is unavailable: {error:?}",
-                path.display()
-            ),
-            Self::InvalidJournalConfiguration => {
-                formatter.write_str("the production journal configuration is invalid")
-            }
-            Self::CaptureCustody => formatter.write_str("capture custody could not be initialized"),
-            Self::AuditReconciliation(error) => {
-                write!(
-                    formatter,
-                    "computer audit startup reconciliation failed: {error:?}"
-                )
-            }
         }
     }
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-#[allow(clippy::result_large_err)]
-fn reconcile_production_audit<R, T, S>(
-    mut audit: ComputerAudit<R, T, S>,
-    now_ms: u64,
-) -> Result<ComputerAudit<R, T, S>, ComputerPlaneUnavailable>
-where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
-{
-    audit
-        .startup_reconcile(now_ms)
-        .map_err(ComputerPlaneUnavailable::AuditReconciliation)?;
-    Ok(audit)
-}
-
-/// The audit a running module uses for the computer plane.
-///
-/// Every part is chosen so the capability gate can be satisfied honestly rather
-/// than satisfied at all costs: the severity table is the pinned artifact, and
-/// the redaction policy withholds application text rather than truncating it.
-/// Binding a truncating policy here would satisfy the same gate while making an
-/// application's own words durable in the journal.
-///
-/// The journal lives under
-/// `~/.local/share/cortexkit/cerebellum/journal/computer.json`:
-/// audit records are application data, not configuration. Initialization probes
-/// that directory before capabilities are offered and preserves the exact refusal
-/// reason instead of silently substituting process-local storage.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-#[allow(clippy::result_large_err)]
-pub fn production_audit() -> Result<RunningComputerAudit, ComputerPlaneUnavailable> {
-    computer_audit(crate::JournalPersistence::Durable)
-}
-
-/// The audit type a module's computer plane journals through: application text
-/// withheld, the pinned severity table, and a journal that is on disk or in
-/// memory as the plane's [`crate::JournalPersistence`] chose.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub type RunningComputerAudit = ComputerAudit<
-    cerebellum_computer::audit::redaction::ExcludeApplicationText,
-    cerebellum_core::journal::ValidatedSeverityTaxonomy,
-    crate::PlaneJournalStorage,
->;
-
-/// The computer-plane audit with its journal where `persistence` says.
-///
-/// `Durable` is [`production_audit`]. `Isolated` keeps every other part --
-/// severity table, redaction, custody bounds, startup reconciliation -- and
-/// holds the journal in memory, so a test plane serves the same capabilities
-/// without creating, probing or reconciling the operator's `computer.json`.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-#[allow(clippy::result_large_err)]
-pub fn computer_audit(
-    persistence: crate::JournalPersistence,
-) -> Result<RunningComputerAudit, ComputerPlaneUnavailable> {
-    use cerebellum_computer::capture_custody::{
-        CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-    };
-    use cerebellum_core::journal::{
-        journal_data_path, BindingError, FilesystemJournalStorage, InMemoryJournalStorage,
-        JournalConfig,
-    };
-
-    // When the severity table cannot load, the computer plane has no severity
-    // taxonomy, so initialization withholds every computer capability. Preserving
-    // the typed failure rather than substituting a default keeps that refusal
-    // diagnosable: a fabricated table would let capabilities advertise while
-    // scoring their actions wrongly.
-    let severity = cerebellum_computer::platform::severity::load_severity_taxonomy()
-        .map_err(ComputerPlaneUnavailable::SeverityTaxonomy)?;
-
-    // Only ever shown in the failure below, because the resolved path cannot be
-    // reported when resolution is what failed. It must still name the real
-    // location: an operator reading this error goes looking for the directory it
-    // names, and a stale one sends them to a path nothing writes to.
-    let (path, storage) = match persistence {
-        crate::JournalPersistence::Durable => {
-            let unresolved_path =
-                PathBuf::from("~/.local/share/cortexkit/cerebellum/journal/computer.json");
-            let path = journal_data_path("computer.json").map_err(|error| {
-                ComputerPlaneUnavailable::JournalStorage {
-                    path: unresolved_path,
-                    error,
-                }
-            })?;
-            let storage = FilesystemJournalStorage::prepare(&path).map_err(|error| {
-                ComputerPlaneUnavailable::JournalStorage {
-                    path: path.clone(),
-                    error,
-                }
-            })?;
-            (path, crate::PlaneJournalStorage::Filesystem(storage))
-        }
-        // No file exists to name, but a storage failure below still reports
-        // a path; this one says where the journal was held instead.
-        crate::JournalPersistence::Isolated => (
-            PathBuf::from("<in-memory computer journal>"),
-            crate::PlaneJournalStorage::InMemory(InMemoryJournalStorage::new()),
-        ),
-    };
-
-    let custody = CaptureCustody::new(
-        CustodyBounds {
-            // How long a capture may take to be verified against its grant
-            // before the verification is abandoned. The bound exists so a
-            // window server that stops answering cannot hold a verification
-            // open; the value is a starting point rather than a measurement.
-            maximum_verification_duration_ms: 5_000,
-            // How long a captured artifact may stay pinned awaiting its journal
-            // entry. Bounded so a failure mid-write cannot retain pixels
-            // indefinitely.
-            maximum_pin_lifetime_ms: 30_000,
-            maximum_concurrently_pinned_artifacts: 8,
-            maximum_total_pinned_artifact_bytes: 64 * 1024 * 1024,
-            maximum_custody_attachment_bytes: 16 * 1024 * 1024,
-        },
-        InMemoryGrantAuthority::default(),
-        InMemoryCustodyStorage::new(),
-    )
-    .map_err(|_| ComputerPlaneUnavailable::CaptureCustody)?;
-
-    let audit = ComputerAudit::new(
-        cerebellum_computer::audit::redaction::ExcludeApplicationText,
-        severity,
-        JournalConfig {
-            journal_retention_bytes: 8 * 1024 * 1024,
-            journal_max_entry_bytes: 64 * 1024,
-        },
-        storage,
-        custody,
-    )
-    .map_err(|error| match error {
-        BindingError::Storage(error) => ComputerPlaneUnavailable::JournalStorage { path, error },
-        BindingError::InvalidConfiguration => ComputerPlaneUnavailable::InvalidJournalConfiguration,
-    })?;
-
-    reconcile_production_audit(audit, 0)
 }
 
 /// A capability this module can serve, which cannot be constructed any other way.
@@ -423,9 +234,7 @@ pub fn computer_audit(
 pub struct Servable(Served);
 
 /// The capabilities with a wire handler. Kept apart from
-/// [`ComputerCapability`], which also names rows nothing serves yet and
-/// retired capabilities the journal still reads, so the handler's match covers
-/// exactly what it serves and nothing it would have to refuse.
+/// [`ComputerCapability`], so the handler's match covers exactly what it serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Served {
     ReadState,
@@ -502,8 +311,7 @@ pub(crate) fn stop_before_dispatch(capability: Servable, outcome: &str) -> Value
 /// Every capability is listed by name rather than covered by a wildcard, so
 /// adding one does not silently make it servable here: the match stops
 /// compiling until the new capability is admitted or refused by name. A
-/// retired capability id never reaches this match at all, because it parses to
-/// no capability.
+/// name outside the current vocabulary never reaches this match.
 pub fn servable(name: &str) -> Option<Servable> {
     let served = match ComputerCapability::parse(name)? {
         ComputerCapability::Type => Served::Type,
@@ -519,12 +327,6 @@ pub fn servable(name: &str) -> Option<Servable> {
         ComputerCapability::TakeoverScroll => Served::TakeoverScroll,
         ComputerCapability::OpenApp => Served::OpenApp,
         ComputerCapability::ListApps => Served::ListApps,
-        // Readable from the journal only; never served.
-        ComputerCapability::Click
-        | ComputerCapability::Scroll
-        | ComputerCapability::Move
-        | ComputerCapability::Drag
-        | ComputerCapability::Screenshot => return None,
     };
     Some(Servable(served))
 }
@@ -533,8 +335,7 @@ pub fn servable(name: &str) -> Option<Servable> {
 ///
 /// Bundled rather than passed one by one because these travel together through
 /// every capability: the identity that authorises the action is the same one
-/// that appears in its journal entry, and separating them invites a handler
-/// that authorises against one identity and records another.
+/// that appears in its activity log.
 pub struct ServeContext<'a, C: MonotonicClock> {
     /// The durable agent identity the action is attributed to.
     ///
@@ -589,16 +390,6 @@ pub struct ResultSchemaFinding {
     pub occurrences: u64,
 }
 
-/// The typed detail retained when the plane refuses a call before acting:
-/// the session floor refusing a key chord, or a call aimed at an application
-/// no agent may use.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ComputerRefusalReason {
-    /// The refused chord; empty for a refusal that is not about a chord.
-    pub chord: String,
-    pub reason: String,
-}
-
 /// What a served capability needs beyond the request itself.
 ///
 /// The synthetic driver is the platform object that translates and posts input
@@ -608,15 +399,7 @@ pub struct ComputerRefusalReason {
 /// default refuses every operation: a plane that was never given a real driver
 /// can still serve observations, and an input action reaching it gets an
 /// ordinary refusal rather than a panic.
-pub struct ComputerPlane<B, R, T, S, D = UnsupportedPlatformDriver>
-where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
-{
-    /// The writer owns only journal and custody work. Platform calls run
-    /// elsewhere so a hung app cannot hold up journaling for other apps.
-    audit: SharedAudit<R, T, S>,
+pub struct ComputerPlane<B, D = UnsupportedPlatformDriver> {
     activity: ActivityLog,
     serializer: serialize::Serializer,
     /// Whether input this plane posted may still be held down.
@@ -646,7 +429,6 @@ where
     image_freshness_source: Arc<dyn ImageFreshnessSource>,
     result_schema_enforcement: ResultSchemaEnforcement,
     result_schema_findings: StdMutex<BTreeMap<CapabilityResultValidationError, u64>>,
-    refusal_ring: Mutex<RefusalRing<ComputerRefusalReason>>,
     make_synthetic_driver: Arc<dyn Fn() -> D + Send + Sync>,
     /// Whether this build's release review admits the fronting bracket, the
     /// only way keystrokes reach an application in the background. Without
@@ -691,15 +473,21 @@ where
         Option<cerebellum_computer::platform::windows::app_state::WindowsAppStateSource>,
 }
 
-impl<B, R, T, S> ComputerPlane<B, R, T, S, UnsupportedPlatformDriver>
+impl<B> Default for ComputerPlane<B>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
 {
-    pub fn new(audit: ComputerAudit<R, T, S>) -> Self {
-        Self::with_result_schema_enforcement(audit, ResultSchemaEnforcement::DetectOnly)
+    fn default() -> Self {
+        Self::with_result_schema_enforcement(ResultSchemaEnforcement::DetectOnly)
+    }
+}
+
+impl<B> ComputerPlane<B>
+where
+    B: CaptureBackend + Send + 'static,
+{
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Construct a plane with an explicit result-schema enforcement mode.
@@ -709,23 +497,18 @@ where
     /// resolved. After that, use `Withhold` as the serving-boundary mode to
     /// prevent a divergent reply from being returned.
     pub fn with_result_schema_enforcement(
-        audit: ComputerAudit<R, T, S>,
         result_schema_enforcement: ResultSchemaEnforcement,
     ) -> Self {
         Self::assemble(
-            audit,
             result_schema_enforcement,
             Arc::new(UnsupportedPlatformDriver::new),
         )
     }
 }
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     /// Construct a plane whose input actions dispatch through the driver this
@@ -735,11 +518,9 @@ where
     /// can post an event; [`ComputerPlane::new`] answers them with the
     /// refusing default driver instead.
     pub fn with_synthetic_driver(
-        audit: ComputerAudit<R, T, S>,
         make_synthetic_driver: impl Fn() -> D + Send + Sync + 'static,
     ) -> Self {
         Self::with_synthetic_driver_and_result_schema_enforcement(
-            audit,
             ResultSchemaEnforcement::DetectOnly,
             make_synthetic_driver,
         )
@@ -747,24 +528,17 @@ where
 
     /// Construct a synthetic-input plane with an explicit result-schema policy.
     pub fn with_synthetic_driver_and_result_schema_enforcement(
-        audit: ComputerAudit<R, T, S>,
         result_schema_enforcement: ResultSchemaEnforcement,
         make_synthetic_driver: impl Fn() -> D + Send + Sync + 'static,
     ) -> Self {
-        Self::assemble(
-            audit,
-            result_schema_enforcement,
-            Arc::new(make_synthetic_driver),
-        )
+        Self::assemble(result_schema_enforcement, Arc::new(make_synthetic_driver))
     }
 
     fn assemble(
-        audit: ComputerAudit<R, T, S>,
         result_schema_enforcement: ResultSchemaEnforcement,
         make_synthetic_driver: Arc<dyn Fn() -> D + Send + Sync>,
     ) -> Self {
         Self {
-            audit: AuditWriter::start(audit),
             activity: ActivityLog::off(),
             serializer: serialize::Serializer::default(),
             held_input: Arc::default(),
@@ -784,12 +558,6 @@ where
             image_freshness_source: Arc::new(NativeImageFreshnessSource),
             result_schema_enforcement,
             result_schema_findings: StdMutex::new(BTreeMap::new()),
-            refusal_ring: Mutex::new(
-                RefusalRing::new_in_memory(RefusalRingConfig {
-                    records_per_caller: 16,
-                })
-                .expect("the fixed computer refusal-ring capacity is valid"),
-            ),
             make_synthetic_driver,
             fronting_bracket_admitted: false,
             takeover_pointer_fronting_admitted: false,
@@ -1017,52 +785,6 @@ where
         self
     }
 
-    /// How many journal sequences have been allocated.
-    ///
-    /// Exposed so a test can establish that an action was recorded WITHOUT
-    /// reading the entries themselves, which would put a test in the position of
-    /// interpreting the journal's contents to decide whether it was written to.
-    pub async fn journal_entry_count(&self) -> u64 {
-        audit_thread::wait(
-            quarantine::CallWork::current().dispatch_deadline(),
-            self.audit
-                .request(|audit| Ok(audit.journal().next_sequence())),
-        )
-        .await
-        .expect("test journal sequence is readable")
-    }
-
-    /// The lifecycle state one journal obligation settled into, if it exists.
-    ///
-    /// Exposed so a test can establish that a dispatch outcome was FINALISED
-    /// before the caller was answered -- a count of entries cannot distinguish
-    /// a completed record from one left open mid-flight.
-    pub async fn obligation_lifecycle(
-        &self,
-        action_obligation_id: u64,
-    ) -> Option<cerebellum_core::journal::LifecycleState> {
-        audit_thread::wait(
-            quarantine::CallWork::current().dispatch_deadline(),
-            self.audit.request(move |audit| {
-                audit
-                    .read_obligation_audit(action_obligation_id)
-                    .map_err(Into::into)
-            }),
-        )
-        .await
-        .ok()
-        .map(|record| record.lifecycle)
-    }
-
-    /// Typed session-floor refusals retained for one caller.
-    #[doc(hidden)]
-    pub async fn refusal_history_for_test(
-        &self,
-        caller: &str,
-    ) -> Option<CallerRefusalHistory<ComputerRefusalReason>> {
-        self.refusal_ring.lock().await.history(caller).cloned()
-    }
-
     /// Distinct result-schema violations detected so far, with occurrence counts.
     pub fn result_schema_findings(&self) -> Vec<ResultSchemaFinding> {
         let findings = self
@@ -1125,7 +847,7 @@ where
         &self,
         capability: Servable,
         arguments: &Value,
-        mut context: ServeContext<'_, C>,
+        context: ServeContext<'_, C>,
         // The capture backend for the state read's window image, the one
         // served row that returns pixels.
         make_backend: impl FnOnce(&cerebellum_computer::platform::ProcessGrant) -> B,
@@ -1192,7 +914,7 @@ where
             };
             return finish(capability.capability(), reply);
         }
-        let admitted = match self.serialize(capability, arguments, &mut context).await {
+        let admitted = match self.serialize(capability, arguments, &context).await {
             Ok(admitted) => admitted,
             Err(refusal) => {
                 return finish(
@@ -1502,11 +1224,8 @@ where
     /// request they parse. Both deliver to the named application's process in
     /// background mode, under that application's app grant.
     ///
-    /// The ordering is not stylistic: authority is established before
-    /// anything is journaled, the dispatcher reserves and commits the intent
-    /// before the platform can receive an event, and the terminal state is
-    /// finalised before this returns -- so a failing dispatch still leaves a
-    /// completed audit record, never an open one.
+    /// The dispatcher checks for a stop and rechecks permission, then marks
+    /// the call as dispatched before handing the effect to the platform.
     async fn serve_synthetic<C: MonotonicClock>(
         &self,
         capability: ComputerCapability,
@@ -1571,8 +1290,6 @@ where
                     .chord
                     .clone()
                     .unwrap_or_else(|| describe_chord(*modifiers, *key));
-                self.record_blocked_chord(grantee, &chord, blocked.reason)
-                    .await;
                 return unposted(chord_blocked_refusal(&chord, blocked.reason));
             }
             #[cfg(windows)]
@@ -2006,10 +1723,8 @@ where
             }));
         };
         if parsed.action_kind == ActionKind::MutateDurable {
-            // The vocabulary's durable escalation is a property of the request,
-            // not of the row: the dispatch runs under the escalated kind so
-            // containment and audit evidence record what this action could do
-            // rather than what an ordinary compose action could.
+            // Some requested key chords can make durable changes. Use that
+            // action kind instead of the vocabulary row's default.
             row.action_kind = cerebellum_computer::platform::ActionKind::MutateDurable;
         }
         let dispatch_at_ms = clock.now().as_nanos() / 1_000_000;
@@ -2091,10 +1806,7 @@ where
             linux::trace_keyboard_bound(bracket_bound, front_with_app_grant);
         }
 
-        // The journal entry is reserved here, under a short lock, before the
-        // blocking worker starts; the worker commits and finalizes it through
-        // the token, so no audit lock is held across platform work.
-        // Also refuses once the badge was ended after it was scheduled.
+        // The takeover indicator can be dismissed while work is queued.
         let badge_gate = element_actions::BadgeGate::new(work.gate_for(&grant), watch);
         if let Some(hooks) = &chord_hooks {
             let gate = badge_gate.clone();
@@ -2377,9 +2089,7 @@ where
                 #[cfg(target_os = "macos")]
                 if refused["outcome"] == "chord_blocked" {
                     let chord = chord_as_written.as_deref().unwrap_or_default();
-                    let reason = refused["reason"].as_str().unwrap_or_default().to_owned();
                     refused["chord"] = json!(chord);
-                    self.record_blocked_chord(grantee, chord, &reason).await;
                 }
                 keys_sent = chord_names.as_deref().and_then(|chord| {
                     keystrokes::chord_keys_sent(chord, &refusal, bracket.as_ref())
@@ -2625,17 +2335,6 @@ where
             held_state: HeldStateDisposition::NoneHeld,
         };
         keystrokes::key_refusal(&refusal, None, None)
-    }
-
-    async fn record_blocked_chord(&self, caller: &str, chord: &str, reason: &str) {
-        let _ = self.refusal_ring.lock().await.record_refusal(
-            caller,
-            chord,
-            ComputerRefusalReason {
-                chord: chord.to_string(),
-                reason: reason.to_string(),
-            },
-        );
     }
 
     /// Names and identities only, without any per-app grant.
@@ -3123,7 +2822,6 @@ pub(crate) fn served_request_fields(
             let fields = takeover::request_fields(capability)?;
             Some((fields, fields))
         }
-        _ => None,
     }
 }
 
@@ -3147,8 +2845,8 @@ struct ParsedSynthetic {
     target: String,
     /// The wire spelling of a parsed key chord, retained for a floor refusal.
     chord: Option<String>,
-    /// What the dispatch's audit and containment evidence record the action
-    /// as: typing is a compose action, and a Command chord a durable one.
+    /// The dispatch class: typing is a compose action, and a Command chord
+    /// a durable one.
     action_kind: ActionKind,
     /// The element the placeholder post-condition names. It is never
     /// evaluated -- the keystroke schemas declare no post-condition -- so it
@@ -3494,12 +3192,10 @@ fn synthetic_wire_envelope(mut reply: Value) -> Value {
         .or_insert_with(|| Value::String("global_none".to_string()));
     // Permission admission names the missing service and its startup state.
     // Deadlines and other call limits can leave dispatch or held keys uncertain.
-    // An audit refusal can report a focus request even when no keystroke was posted.
     if !matches!(
         object.get("outcome").and_then(Value::as_str),
         Some(
             "permission_missing"
-                | "audit_unavailable"
                 | "action_deadline_exceeded"
                 | "dispatch_outcome_unknown"
                 | "target_busy"
@@ -3998,182 +3694,11 @@ mod wait_tests {
 #[cfg(test)]
 mod synthetic_parse_tests;
 
-#[cfg(all(test, target_os = "macos"))]
-mod startup_reconciliation_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex as StdMutex};
-
-    use cerebellum_computer::audit::redaction::ExcludeApplicationText;
-    use cerebellum_computer::audit::{
-        ComputerAuditError, ComputerPlaneDescriptor, ObservationState, TypedCaptureDispatch,
-    };
-    use cerebellum_computer::capture_custody::{
-        CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-    };
-    use cerebellum_computer::grounding::ContainmentRung;
-    use cerebellum_core::identity::SessionKind;
-    use cerebellum_core::journal::{
-        DurableState, JournalConfig, JournalError, JournalIdentity, JournalStorage, StorageError,
-    };
-
-    use super::*;
-
-    #[derive(Clone, Default)]
-    struct FailingRecoveryStorage {
-        state: Arc<StdMutex<DurableState>>,
-        fail_saves: Arc<AtomicBool>,
-    }
-
-    impl JournalStorage for FailingRecoveryStorage {
-        fn load(&self) -> Result<DurableState, StorageError> {
-            self.state
-                .lock()
-                .map(|state| state.clone())
-                .map_err(|_| StorageError::LockPoisoned {
-                    binding: "computer startup recovery test load".into(),
-                })
-        }
-
-        fn save(&self, state: &DurableState) -> Result<(), StorageError> {
-            if self.fail_saves.load(Ordering::SeqCst) {
-                return Err(StorageError::LockPoisoned {
-                    binding: "computer startup recovery test save".into(),
-                });
-            }
-            *self.state.lock().map_err(|_| StorageError::LockPoisoned {
-                binding: "computer startup recovery test save".into(),
-            })? = state.clone();
-            Ok(())
-        }
-
-        fn raise_format(
-            &self,
-            _format: cerebellum_core::format_floor::DurableFormat,
-        ) -> Result<(), StorageError> {
-            Ok(())
-        }
-    }
-
-    fn custody() -> CaptureCustody {
-        CaptureCustody::new(
-            CustodyBounds {
-                maximum_verification_duration_ms: 100,
-                maximum_pin_lifetime_ms: 100,
-                maximum_concurrently_pinned_artifacts: 2,
-                maximum_total_pinned_artifact_bytes: 1_000,
-                maximum_custody_attachment_bytes: 1_000,
-            },
-            InMemoryGrantAuthority::default(),
-            InMemoryCustodyStorage::new(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn construction_refuses_when_startup_reconciliation_cannot_commit() {
-        let storage = FailingRecoveryStorage::default();
-        let fail_saves = Arc::clone(&storage.fail_saves);
-        let mut audit = ComputerAudit::new(
-            ExcludeApplicationText,
-            cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-            JournalConfig {
-                journal_retention_bytes: 20_000,
-                journal_max_entry_bytes: 4_000,
-            },
-            storage,
-            custody(),
-        )
-        .unwrap();
-        let descriptor = ComputerPlaneDescriptor::new(
-            ComputerCapability::ReadState,
-            ContainmentRung::PidStructural,
-            ObservationState::HumanUnobserved,
-        );
-        let handle = audit
-            .reserve(
-                JournalIdentity {
-                    witness: crate::fixture_dispatch_witness(),
-                    principal: "prefrontal".into(),
-                    conversation_key: "conversation-1".into(),
-                    agent_project_id: "project-1".into(),
-                    session_kind: SessionKind::Primary,
-                    origin: Default::default(),
-                    computer_order: None,
-                },
-                descriptor,
-            )
-            .unwrap();
-        let dispatch = TypedCaptureDispatch::new(
-            ComputerCapability::ReadState,
-            ContainmentRung::PidStructural,
-            ObservationState::HumanUnobserved,
-        )
-        .dispatch_material(b"computer.read_state".to_vec());
-        audit
-            .commit_dispatched(handle, &dispatch, b"lease".to_vec(), None)
-            .unwrap();
-        fail_saves.store(true, Ordering::SeqCst);
-
-        let error = match reconcile_production_audit(audit, 0) {
-            Ok(_) => panic!("construction served with unreconciled audit state"),
-            Err(error) => error,
-        };
-        assert_eq!(
-            error,
-            ComputerPlaneUnavailable::AuditReconciliation(ComputerAuditError::Journal(
-                JournalError::FinalizationPending,
-            ))
-        );
-    }
-
-    /// The production constructor must REACH reconciliation, which the test
-    /// above does not establish: it calls `reconcile_production_audit`
-    /// directly, so it proves the helper refuses and says nothing about
-    /// whether anything calls it. Deleting the call from `production_audit`
-    /// left that test green -- which is exactly how `startup_reconcile` came
-    /// to have no caller at all, the gap this whole path was written to close.
-    ///
-    /// Asserted over the source because the behavioural route is not available
-    /// here: `production_audit` resolves its journal through
-    /// `journal_data_path`, so driving it would write into the real user data
-    /// directory. A source assertion is weaker than a behavioural one and is
-    /// the strongest available without making that path injectable, which is a
-    /// larger change than this fence.
-    #[test]
-    fn the_production_constructor_reaches_startup_reconciliation() {
-        let source = include_str!("mod.rs");
-        // Split at the test module's own attribute, assembled at runtime so
-        // this literal is not itself the first match. Writing the attribute
-        // whole made the split land on THIS line, which put the test module --
-        // and its direct call to the helper -- on the production side, so the
-        // assertion passed while the production call site was deleted. A
-        // scan whose delimiter appears in the scanner is green for a reason
-        // unrelated to the property it claims to check.
-        let module_attribute =
-            format!("#[cfg(all({}, target_os = \"macos\")))]", "test").replace(")))]", "))]");
-        let (production, _) = source
-            .split_once(module_attribute.as_str())
-            .expect("this module carries a macOS-gated test module");
-        assert!(
-            production.contains("reconcile_production_audit(audit, 0)"),
-            "production_audit no longer reconciles the audit before serving. An \
-             audit whose prior state was never restored cannot account for what \
-             follows: a crash-orphaned actuation stays orphaned, and the entry \
-             recording that a press may have landed is never resolved by anyone."
-        );
-    }
-}
-
 #[cfg(test)]
 mod cancel_wire_tests {
     use super::*;
-    use cerebellum_computer::audit::redaction::ExcludeApplicationText;
     use cerebellum_computer::capture::InMemoryCaptureBackend;
-    use cerebellum_computer::capture_custody::{
-        CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-    };
     use cerebellum_computer::dispatch::post_condition::ObservedElement;
-    use cerebellum_core::journal::{InMemoryJournalStorage, JournalConfig};
 
     fn wait_predicate() -> PostCondition {
         PostCondition::ElementEnabledIs {
@@ -4323,31 +3848,8 @@ mod cancel_wire_tests {
 
     #[tokio::test]
     async fn the_cancel_reply_carries_posts_returned_through_withholding() {
-        let custody = CaptureCustody::new(
-            CustodyBounds {
-                maximum_verification_duration_ms: 100,
-                maximum_pin_lifetime_ms: 100,
-                maximum_concurrently_pinned_artifacts: 2,
-                maximum_total_pinned_artifact_bytes: 1000,
-                maximum_custody_attachment_bytes: 1000,
-            },
-            InMemoryGrantAuthority::default(),
-            InMemoryCustodyStorage::new(),
-        )
-        .unwrap();
-        let audit = ComputerAudit::new(
-            ExcludeApplicationText,
-            cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-            JournalConfig {
-                journal_retention_bytes: 20000,
-                journal_max_entry_bytes: 4000,
-            },
-            InMemoryJournalStorage::default(),
-            custody,
-        )
-        .unwrap();
-        let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
-            ComputerPlane::with_result_schema_enforcement(audit, ResultSchemaEnforcement::Withhold)
+        let plane: ComputerPlane<InMemoryCaptureBackend> =
+            ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
                 .with_permission_liveness(permissions::live_for_test());
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         for capability in [ComputerCapability::Type, ComputerCapability::Keys] {
@@ -4400,13 +3902,8 @@ mod refusal_text_tests;
 pub(crate) mod future_size_tests;
 
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) type ScriptedComputerPlane = ComputerPlane<
-    NativeComputerCaptureBackend,
-    cerebellum_computer::audit::redaction::ExcludeApplicationText,
-    cerebellum_core::journal::ValidatedSeverityTaxonomy,
-    crate::PlaneJournalStorage,
-    turn_stop_driver::Driver,
->;
+pub(crate) type ScriptedComputerPlane =
+    ComputerPlane<NativeComputerCaptureBackend, turn_stop_driver::Driver>;
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]

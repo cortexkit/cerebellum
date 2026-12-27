@@ -17,9 +17,8 @@ use serde_json::json;
 use subc_protocol::{Frame, FrameType};
 
 use super::held_input::{self, HeldInput, HeldPress};
-use super::keystrokes;
 use super::quarantine::{self, CallWork, ExecutionQuarantine};
-use super::{settle_held_input, synthetic_wire_envelope};
+use super::settle_held_input;
 use crate::blocking_permits::PermitPool;
 use crate::{HeldState, TerminalArbiter, TerminalCause};
 
@@ -293,7 +292,7 @@ fn a_partial_release_by_a_later_call_confirms_nothing() {
 }
 
 #[test]
-fn a_key_that_may_be_down_is_booked_when_the_journal_fails_with_it() {
+fn a_key_that_may_be_down_is_booked_when_the_sequence_fails() {
     for (held_state, releases, booked) in [
         (HeldStateDisposition::NoneHeld, None, false),
         (
@@ -308,22 +307,18 @@ fn a_key_that_may_be_down_is_booked_when_the_journal_fails_with_it() {
         let session = HeldPress::for_session(&grant(42, EDITOR), &chord()).unwrap();
         let settled = settle_held_input(
             Some(held.begin_send(session, Some(terminal()))),
-            &Err::<(), _>(DispatchError::AuditUnavailable { held_state }),
+            &Err::<(), _>(DispatchError::SyntheticSequenceFailed {
+                posts_returned: 1,
+                refusal:
+                    cerebellum_computer::platform::process_event::ProcessEventRefusal::ProcessGone,
+                held_state,
+            }),
             &|| UnreachableDriver { release: releases },
             None,
         );
         assert_eq!(held.unconfirmed(), booked, "{held_state:?}");
         assert_eq!(matches!(settled, Some(HeldState::Unknown)), booked);
     }
-    // The reply is the one for a failed journal, and leaves open whether the
-    // keys arrived.
-    let error = DispatchError::AuditUnavailable {
-        held_state: HeldStateDisposition::Unknown,
-    };
-    assert_eq!(keystrokes::post_call_made(&error, None), None);
-    let reply = synthetic_wire_envelope(keystrokes::dispatch_refusal_reply(&error, None));
-    assert_eq!(reply["outcome"], "audit_unavailable");
-    assert_eq!(reply["effect_status"], "effect_indeterminate");
 }
 
 #[test]
@@ -504,16 +499,11 @@ impl cerebellum_computer::app_state::source::AppStateSource for CountingPresses 
 #[test]
 fn an_element_press_after_the_stop_is_never_sent_or_begun() {
     use super::element_actions::{ElementEffects, ElementReadback};
-    use cerebellum_computer::audit::ComputerCapability;
+    use cerebellum_computer::capability::ComputerCapability;
     let call = terminal();
     call.stop(TerminalCause::Deadline);
     let target = grant(42, EDITOR);
-    let identity = cerebellum_computer::audit::journal_identity(
-        "direct:agent",
-        "conversation",
-        "project",
-        cerebellum_core::identity::SessionKind::Primary,
-    );
+    let identity = super::activity::test_identity();
     let log = cerebellum_core::activity::ActivityLog::in_memory();
     let activity = Arc::new(super::activity::Activity::new(
         &log,

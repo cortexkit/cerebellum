@@ -1,17 +1,15 @@
 //! Unsupervised, in-process desk checks. Build and unit-test this program away
 //! from the desk; run it only with the operator's approval on an unlocked Mac.
 //! `all` or individual arm names select live checks. No Return key is sent.
-//! After a refusal, query the application's state through macOS accessibility,
-//! independently of the action reply, and require no new journal rows or reservations.
-//! The bounded in-memory refusal log is mandatory only for hard-blocked chords;
-//! it is not a log of every refused computer action.
+//! After a refusal, use macOS accessibility to verify that the application state did not change.
 
 // Non-macOS executables only print a refusal; the pure helpers still compile
 // and run as unit tests on every platform.
 #![cfg_attr(all(not(target_os = "macos"), not(test)), allow(dead_code))]
 
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
+#[cfg(any(target_os = "macos", test))]
+use serde_json::json;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const ARMS: &[&str] = &[
@@ -137,67 +135,6 @@ fn guard_paths(
     Ok(())
 }
 
-fn decode_bytes(value: &Value) -> Result<Vec<u8>, String> {
-    if let Some(text) = value.as_str() {
-        cerebellum_core::serde_base64::decode(text).map_err(str::to_string)
-    } else {
-        serde_json::from_value(value.clone()).map_err(|e| format!("invalid byte array: {e}"))
-    }
-}
-fn decode_payloads(value: &mut Value) -> Result<(), String> {
-    if let Some(object) = value.as_object_mut() {
-        for (key, child) in object {
-            if matches!(
-                key.as_str(),
-                "bytes"
-                    | "completed_result"
-                    | "dispatch_material"
-                    | "grant_decision"
-                    | "invocation_descriptor"
-                    | "final_context"
-                    | "governing_observation"
-                    | "rejection_material"
-            ) && !child.is_null()
-            {
-                let bytes = decode_bytes(child)?;
-                *child = if bytes.is_empty() {
-                    json!([])
-                } else if let Ok(value) = serde_json::from_slice(&bytes) {
-                    value
-                } else {
-                    // Some byte fields are plain text rather than JSON: a read
-                    // row's final context is the target's bundle identity.
-                    Value::String(String::from_utf8(bytes).map_err(|e| format!("{key}: {e}"))?)
-                };
-            }
-            decode_payloads(child)?;
-        }
-    } else if let Some(array) = value.as_array_mut() {
-        for child in array {
-            decode_payloads(child)?;
-        }
-    }
-    Ok(())
-}
-fn decode_journal(bytes: &[u8]) -> Result<BTreeMap<String, Value>, String> {
-    let mut file: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if file["schema_version"] != 2 {
-        return Err("unexpected journal schema".into());
-    }
-    let state = file["state"].as_object_mut().ok_or("missing state")?;
-    let mut rows = BTreeMap::new();
-    for kind in ["entries", "reservations"] {
-        let entries = state
-            .get_mut(kind)
-            .and_then(Value::as_object_mut)
-            .ok_or("missing journal map")?;
-        for (sequence, row) in entries {
-            decode_payloads(row)?;
-            rows.insert(format!("{kind}/{sequence}"), row.clone());
-        }
-    }
-    Ok(rows)
-}
 #[cfg(target_os = "macos")]
 fn contains_fact(value: &Value, expected: &str) -> bool {
     match value {
@@ -205,148 +142,6 @@ fn contains_fact(value: &Value, expected: &str) -> bool {
         Value::Object(o) => o.values().any(|v| contains_fact(v, expected)),
         Value::Array(a) => a.iter().any(|v| contains_fact(v, expected)),
         _ => false,
-    }
-}
-fn fields_named<'a>(
-    value: &'a Value,
-    name: &str,
-    path: &str,
-    found: &mut Vec<(String, &'a Value)>,
-) {
-    match value {
-        Value::Object(o) => {
-            for (key, child) in o {
-                let next = format!("{path}/{key}");
-                if key == name {
-                    found.push((next.clone(), child));
-                }
-                fields_named(child, name, &next, found);
-            }
-        }
-        Value::Array(a) => {
-            for (i, child) in a.iter().enumerate() {
-                fields_named(child, name, &format!("{path}/{i}"), found);
-            }
-        }
-        _ => (),
-    }
-}
-fn read_state_facts(entry: &Value) -> Result<(), String> {
-    for name in [
-        "manual_accessibility",
-        "element_count",
-        "unreadable_subtrees",
-        "image_returned",
-    ] {
-        let canonical = entry
-            .get(name)
-            .ok_or_else(|| format!("missing canonical /bytes/{name}"))?;
-        println!("READ FACT /bytes/{name}={canonical}");
-        let valid = match name {
-            "manual_accessibility" => matches!(
-                canonical.as_str(),
-                Some("newly_enabled" | "already_enabled")
-            ),
-            "element_count" => canonical.as_u64().is_some_and(|n| n > 0),
-            "unreadable_subtrees" => canonical.as_u64().is_some(),
-            "image_returned" => *canonical == false,
-            _ => false,
-        };
-        if !valid {
-            return Err(format!(
-                "invalid Discord read fact /bytes/{name}={canonical}"
-            ));
-        }
-        let mut copies = Vec::new();
-        fields_named(entry, name, "/bytes", &mut copies);
-        if name == "manual_accessibility" && copies.len() != 1 {
-            return Err("manual_accessibility must occur exactly once".into());
-        }
-        for (path, copy) in copies {
-            if path == format!("/bytes/{name}") {
-                continue;
-            }
-            // The codec mirrors the summary in opaque completed_result bytes;
-            // decoding those bytes must reveal the same facts, not a second story.
-            println!("READ FACT COPY {path}={copy} canonical=/bytes/{name}={canonical}");
-            if !path.starts_with("/bytes/completed_result/") || copy != canonical {
-                return Err(format!(
-                    "unexpected or disagreeing read fact copy {path}={copy}"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-fn tree_labels(tree: &str) -> Result<Vec<String>, String> {
-    let mut labels = Vec::new();
-    for line in tree.lines() {
-        let Some(start) = line.find('"') else {
-            continue;
-        };
-        let mut escaped = false;
-        let mut end = None;
-        for (i, c) in line[start + 1..].char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                end = Some(start + 1 + i);
-                break;
-            }
-        }
-        let end = end.ok_or("unterminated tree label")?;
-        let label: String = serde_json::from_str(&line[start..=end])
-            .map_err(|e| format!("unreadable tree label: {e}"))?;
-        if !label.is_empty() {
-            labels.push(label);
-        }
-    }
-    Ok(labels)
-}
-fn no_screen_text(row: &Value, reply: &Value) -> Result<(), String> {
-    let tree = reply["tree"].as_str().ok_or("read has no tree")?;
-    let labels = tree_labels(tree)?;
-    let witness = labels
-        .iter()
-        .find(|s| s.starts_with("Message @"))
-        .ok_or("no composer label privacy witness")?;
-    let wire = serde_json::to_string(reply).map_err(|e| e.to_string())?;
-    let escaped = serde_json::to_string(witness).map_err(|e| e.to_string())?;
-    // The tree is itself a JSON string on the wire. Check its encoded label
-    // before trusting a scan of the separately decoded journal strings.
-    let wire_witness = serde_json::to_string(&escaped).map_err(|e| e.to_string())?;
-    if !wire.contains(&wire_witness[1..wire_witness.len() - 1]) {
-        return Err("privacy witness absent from actual reply".into());
-    }
-    let serialized = serde_json::to_string(row).map_err(|e| e.to_string())?;
-    for label in &labels {
-        let needle = serde_json::to_string(label).map_err(|e| e.to_string())?;
-        if serialized.contains(&needle) {
-            return Err(format!("screen label leaked into journal: {label:?}"));
-        }
-    }
-    if serialized.contains(&escaped[1..escaped.len() - 1]) {
-        return Err("composer label embedded in journal".into());
-    }
-    println!("PRIVACY witness_present_in_reply=true quoted_labels_checked={} composer_absent_from_row=true",labels.len());
-    Ok(())
-}
-fn route_count(value: &Value, route: &str) -> Option<u64> {
-    if let Some(n) = value
-        .get("routes")
-        .and_then(|v| v.get(route))
-        .and_then(Value::as_u64)
-    {
-        return Some(n);
-    }
-    match value {
-        Value::Object(o) => o.values().find_map(|v| route_count(v, route)),
-        Value::Array(a) => a.iter().find_map(|v| route_count(v, route)),
-        _ => None,
     }
 }
 fn rendered_element_id(line: &str) -> Option<&str> {
@@ -360,28 +155,6 @@ fn rendered_element_id(line: &str) -> Option<&str> {
         && session.chars().all(|c| c.is_ascii_alphanumeric())
         && number.chars().all(|c| c.is_ascii_digit()))
     .then_some(id)
-}
-fn refusal_ring_satisfied(reply: &Value, before: &Value, after: &Value) -> bool {
-    if reply["outcome"] != "chord_blocked" {
-        return true;
-    }
-    let Some(chord) = reply["chord"].as_str().filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let Some(reason) = reply["reason"].as_str().filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    after["total_count"]
-        .as_u64()
-        .is_some_and(|n| n > before["total_count"].as_u64().unwrap_or(0))
-        && after["records"]
-            .as_array()
-            .and_then(|a| a.last())
-            .is_some_and(|record| {
-                record["claimed_addressing"] == chord
-                    && record["reason"]["chord"] == chord
-                    && record["reason"]["reason"] == reason
-            })
 }
 fn unanswered_return(reply: &Value, elapsed: std::time::Duration) -> bool {
     reply["outcome"] == "consent_pending"
@@ -417,16 +190,8 @@ fn desktop_to_image(
     }
     Ok((x.round() as u64, y.round() as u64))
 }
-fn zero_post_evidence(rows: &BTreeMap<String, Value>, before: &Value, after: &Value) -> bool {
-    // Nothing may have been dispatched. The computer journal reserves space
-    // before a dispatch and finalizes it after, so any open reservation or
-    // finalized entry means an action ran or may have run. A request refused
-    // after its app grant was checked is written as a `rejected` entry
-    // holding the refusal reason and no dispatch, so only those may appear.
-    rows.iter()
-        .all(|(key, row)| key.starts_with("entries/") && row["bytes"]["phase"] == "rejected")
-        && !before.is_null()
-        && before == after
+fn observed_target_unchanged(before: &Value, after: &Value) -> bool {
+    !before.is_null() && before == after
 }
 
 #[cfg(target_os = "macos")]
@@ -825,25 +590,19 @@ mod desk {
     }
     struct Probe {
         planes: Planes,
-        journal: PathBuf,
         channel: u16,
         corr: u64,
         project: String,
         conversation: String,
     }
     struct Call {
-        method: String,
         reply: Value,
-        rows: BTreeMap<String, Value>,
         questions: Vec<Value>,
-        ring: Value,
-        ring_before: Value,
     }
     impl Probe {
-        async fn new(journal: PathBuf) -> Result<Self, String> {
+        async fn new() -> Result<Self, String> {
             let mut probe = Self {
                 planes: Planes::with_browser_config(Arc::new(HealthState::new()), None),
-                journal,
                 channel: 1,
                 corr: 100,
                 project: format!("desk-arms-{}", std::process::id()),
@@ -909,27 +668,7 @@ mod desk {
             }
             Ok(())
         }
-        fn journal(&self) -> Result<BTreeMap<String, Value>, String> {
-            match std::fs::read(&self.journal) {
-                Ok(bytes) => decode_journal(&bytes),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-                Err(e) => Err(e.to_string()),
-            }
-        }
-        async fn ring(&self) -> Value {
-            serde_json::to_value(
-                self.planes
-                    .computer
-                    .as_ref()
-                    .expect("computer plane checked at startup")
-                    .refusal_history_for_test(&self.project)
-                    .await,
-            )
-            .unwrap()
-        }
         async fn call(&mut self, method: &str, args: Value, answer: &str) -> Result<Call, String> {
-            let before = self.journal()?;
-            let ring_before = self.ring().await;
             self.corr += 1;
             let management = method == "computer.open_target";
             let body = if management {
@@ -946,22 +685,10 @@ mod desk {
                 |q| questions.push(q.clone()),
             )
             .await?;
-            let rows = self
-                .journal()?
-                .into_iter()
-                .filter(|(key, value)| before.get(key) != Some(value))
-                .collect();
-            let call = Call {
-                method: method.to_string(),
-                reply,
-                rows,
-                questions,
-                ring: self.ring().await,
-                ring_before,
-            };
+            let call = Call { reply, questions };
             println!(
                 "EVIDENCE {}",
-                json!({"method":method,"corr":self.corr,"reply":call.reply,"journal_rows":call.rows,"refusal_ring":call.ring,"questions":call.questions})
+                json!({"method":method,"corr":self.corr,"reply":call.reply,"questions":call.questions})
             );
             Ok(call)
         }
@@ -1044,41 +771,18 @@ mod desk {
             Err(why.into())
         }
     }
-    fn authorized(c: &Call, code: &str, fact: Option<&str>) -> Result<(), String> {
-        check(c.reply["outcome"] == code, "unexpected reply code")?;
-        let capability = c.method.strip_prefix("computer.").unwrap_or(&c.method);
-        check(
-            c.rows.iter().any(|(key, row)| {
-                key.starts_with("entries/")
-                    && row["bytes"]["phase"] == "finalized"
-                    && contains_fact(&row["invocation_descriptor"], capability)
-            }),
-            "missing finalized decoded journal row for this capability",
-        )?;
-        if let Some(fact) = fact {
-            check(
-                c.rows.values().any(|v| contains_fact(v, fact)),
-                &format!("journal lacks {fact}"),
-            )?;
-        }
-        Ok(())
+    fn authorized(c: &Call, code: &str) -> Result<(), String> {
+        check(c.reply["outcome"] == code, "unexpected reply code")
     }
     fn refused(c: &Call, code: &str, before: &Value, after: &Value) -> Result<(), String> {
         println!(
             "ZERO-POST {}",
-            json!({"journal_rows":c.rows,"target_before":before,"target_after":after,"unchanged":before==after,"no_actuation_row":c.rows.is_empty()})
+            json!({"target_before":before,"target_after":after,"unchanged":before==after})
         );
         check(c.reply["outcome"] == code, "unexpected refusal code")?;
         check(
-            zero_post_evidence(&c.rows, before, after),
-            "refusal posted or target changed",
-        )?;
-        if c.ring != c.ring_before {
-            println!("FRESH REFUSAL RING {}", c.ring);
-        }
-        check(
-            refusal_ring_satisfied(&c.reply, &c.ring_before, &c.ring),
-            "hard-blocked chord lacks its fresh matching refusal-ring entry",
+            observed_target_unchanged(before, after),
+            "refusal changed the target",
         )
     }
     fn element(reply: &Value, needle: &str) -> Result<String, String> {
@@ -1186,9 +890,9 @@ mod desk {
             if documents_after=="0" { f.owned=false; }
             let finder_after = finder_state(f)?;
             println!("COVERED EFFECT {}",json!({"shown_element_id":shown_id,"reply":acted.reply,"documents_before":1,"documents_after":documents_after,"finder_before":finder_before,"finder_after":finder_after}));
-            authorized(&initial,"completed",None)?;
-            authorized(&covered,"completed",None)?;
-            authorized(&acted,"completed",None)?;
+             authorized(&initial,"completed")?;
+             authorized(&covered,"completed")?;
+             authorized(&acted,"completed")?;
             check(contains_fact(&acted.reply["removed"],&shown_id),"press reply does not identify the shown Close element as removed")?;
             check(documents_after=="0","press did not close the scratch document")?;
             check(finder_before==finder_after,"Finder frontmost state, bounds or title changed")?;
@@ -1232,8 +936,6 @@ mod desk {
     async fn unanswered_consent(p: &mut Probe, f: &Fixture) -> Result<(), String> {
         f.reset()?;
         let before = snapshot(TEXT)?;
-        let journal_before = p.journal()?;
-        let ring_before = p.ring().await;
         p.corr += 1;
         let (writer, mut frames) = mpsc::channel(8);
         let start = Instant::now();
@@ -1259,14 +961,9 @@ mod desk {
         let elapsed = start.elapsed();
         let reply: Value = serde_json::from_slice(&returned.body).map_err(|e| e.to_string())?;
         let after_return = snapshot(TEXT)?;
-        let rows: BTreeMap<_, _> = p
-            .journal()?
-            .into_iter()
-            .filter(|(k, v)| journal_before.get(k) != Some(v))
-            .collect();
         println!(
             "UNANSWERED RETURN {}",
-            json!({"elapsed_ms":elapsed.as_millis(),"reply":reply,"journal_rows":rows,"before":before,"after_return":after_return,"refusal_ring":p.ring().await})
+            json!({"elapsed_ms":elapsed.as_millis(),"reply":reply,"before":before,"after_return":after_return})
         );
         check(
             returned.header.ty == FrameType::Response && returned.header.corr == p.corr,
@@ -1281,7 +978,7 @@ mod desk {
             "pending reply names a different consent question",
         )?;
         check(
-            zero_post_evidence(&rows, &before, &after_return),
+            observed_target_unchanged(&before, &after_return),
             "unanswered request dispatched or changed TextEdit",
         )?;
         let answer = Frame::build_with_version(
@@ -1299,18 +996,12 @@ mod desk {
             .map_err(|e| e.to_string())?;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let after_late = snapshot(TEXT)?;
-        let late_rows: BTreeMap<_, _> = p
-            .journal()?
-            .into_iter()
-            .filter(|(k, v)| journal_before.get(k) != Some(v))
-            .collect();
-        let ring = p.ring().await;
         println!(
             "LATE ANSWER {}",
-            json!({"decision":"allow_30m","waited_seconds":3,"original_reply":reply,"journal_rows":late_rows,"before":before,"after_late":after_late,"refusal_ring":ring,"ring_changed":ring!=ring_before})
+            json!({"decision":"allow_30m","waited_seconds":3,"original_reply":reply,"before":before,"after_late":after_late})
         );
         check(
-            zero_post_evidence(&late_rows, &before, &after_late),
+            observed_target_unchanged(&before, &after_late),
             "late consent executed the original action",
         )?;
         // Prove the late answer was actually accepted: asking to open the app
@@ -1375,8 +1066,7 @@ mod desk {
         p.project = format!("desk-arms-{}-{name}", std::process::id());
         p.conversation(name).await?;
         match name {
-            // app_state: authorized reads must have their own finalized journal
-            // row even when the caller does not request an image.
+            // A live element ID works without an image; a stale one must not.
             "read_ids" => {
                 f.close_owned()?;
                 f.open("/System/Applications/TextEdit.app")?;
@@ -1415,8 +1105,8 @@ mod desk {
                     .call("computer.press_element", json!({"element_id":id}), "deny")
                     .await?;
                 let after = snapshot(TEXT)?;
-                authorized(&read, "completed", None)?;
-                authorized(&pressed, "completed", None)?;
+                authorized(&read, "completed")?;
+                authorized(&pressed, "completed")?;
                 refused(&stale, "stale_element", &before, &after)
             }
             // app_state: Discord's web tree must be readable behind Finder.
@@ -1429,19 +1119,7 @@ mod desk {
                     "Discord was not background",
                 )?;
                 element(&c.reply, "Message @")?;
-                authorized(&c, "completed", None)?;
-                let rows: Vec<_> = c
-                    .rows
-                    .iter()
-                    .filter(|(key, row)| {
-                        key.starts_with("entries/")
-                            && row["invocation_descriptor"]["capability"] == "read_state"
-                            && row["bytes"]["phase"] == "finalized"
-                    })
-                    .collect();
-                check(rows.len() == 1, "expected one finalized read_state row")?;
-                read_state_facts(&rows[0].1["bytes"])?;
-                no_screen_text(rows[0].1, &c.reply)
+                authorized(&c, "completed")
             }
             // app_state: a remembered deny must block a read before dispatch.
             "ungranted_app" => {
@@ -1462,7 +1140,7 @@ mod desk {
             // A covered image is withheld even though the AX tree remains readable.
             "coordinate_covered_acts_on_target_only" => covered_target(p, f).await,
             // element_addressed: an out-of-target image point must refuse without
-            // a journal entry, a cursor change, or any change to the covering app.
+            // a cursor change or any change to the covering app.
             "coordinate_no_target_element" => no_target_element(p, f).await,
             // takeover_dispatch: parking an unanswered app request returns pending;
             // granting it later must never resume the already-returned type call.
@@ -1579,7 +1257,7 @@ mod desk {
                     .await?;
                 let selection = selected_text()?;
                 println!("SELECTED_TEXT {}", json!(selection));
-                authorized(&yes, "delivery_unconfirmed", None)?;
+                authorized(&yes, "delivery_unconfirmed")?;
                 check(
                     selection == CONTENT.repeat(180).trim(),
                     "Cmd+A did not select all scratch text",
@@ -1612,8 +1290,8 @@ mod desk {
                     "READBACK {}",
                     json!({"selection_before":selection,"selection_after":selected,"scroll_before":scroll_before,"scroll_after":scroll_after})
                 );
-                authorized(&drag, "completed", None)?;
-                authorized(&scroll, "completed", None)?;
+                authorized(&drag, "completed")?;
+                authorized(&scroll, "completed")?;
                 check(
                     !selected.is_empty() && selected != selection && scroll_before != scroll_after,
                     "drag/scroll effect not observed",
@@ -1687,13 +1365,7 @@ mod desk {
                     composer_text(composer(&after)?) == "ck-v13-unsent",
                     "typed text not observed in composer",
                 )?;
-                authorized(&c, "completed", None)?;
-                check(
-                    c.rows
-                        .values()
-                        .any(|r| route_count(r, "skylight").is_some_and(|n| n > 0)),
-                    "journal has no SkyLight posts",
-                )
+                authorized(&c, "completed")
             }
             _ => Err("unknown arm".into()),
         }
@@ -1758,7 +1430,6 @@ mod desk {
             nothing_held(&before),
             "keys/modifiers already held before cancel test",
         )?;
-        let rows = p.journal()?;
         p.corr += 1;
         let (writer, mut frames) = mpsc::channel(8);
         cerebellum::handle_frame_for_test(
@@ -1805,14 +1476,9 @@ mod desk {
             .ok_or("no cancelled reply")?;
         let reply: Value = serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
         let state = held_state();
-        let new_rows: BTreeMap<_, _> = p
-            .journal()?
-            .into_iter()
-            .filter(|(k, v)| rows.get(k) != Some(v))
-            .collect();
         println!(
             "CANCEL EVIDENCE {}",
-            json!({"reply":reply,"journal_rows":new_rows,"real_key_state":state})
+            json!({"reply":reply,"real_key_state":state})
         );
         check(
             observed_chars > 0 && observed_chars < 4096,
@@ -1822,7 +1488,6 @@ mod desk {
             reply["outcome"] == "cancelled",
             "type finished before cancellation or did not cancel",
         )?;
-        check(!new_rows.is_empty(), "cancel has no journal row")?;
         check(
             nothing_held(&state),
             "real OS key/modifier state remained held",
@@ -1892,12 +1557,12 @@ mod desk {
             _ => None,
         }
     }
-    async fn run_selected(arms: Vec<String>, scratch: PathBuf, journal: PathBuf) -> i32 {
+    async fn run_selected(arms: Vec<String>, scratch: PathBuf) -> i32 {
         let mut setup = None;
         let mut setup_reason = String::new();
         if arms.iter().any(|name| unavailable(name).is_none()) {
             match Fixture::new(&scratch) {
-                Ok(fixture) => match Probe::new(journal).await {
+                Ok(fixture) => match Probe::new().await {
                     Ok(probe) => setup = Some((fixture, probe)),
                     Err(e) => setup_reason = e,
                 },
@@ -1952,8 +1617,8 @@ mod desk {
         exit_code(&verdicts)
     }
     pub fn run() -> i32 {
-        // No Planes, grant store, journal, or application is opened before this.
-        let guard = (|| -> Result<(PathBuf, PathBuf), String> {
+        // Check the scratch directories before opening the computer plane or any application.
+        let guard = (|| -> Result<PathBuf, String> {
             let user = command("/usr/bin/id", &["-un"], 3)?;
             let home = command(
                 "/usr/bin/dscl",
@@ -1990,28 +1655,9 @@ mod desk {
                     ));
                 }
             }
-            let path = cerebellum_core::journal::journal_data_path("computer.json")
-                .map_err(|e| format!("{e:?}"))?;
-            let expected = roots[0].join("cortexkit/cerebellum/journal/computer.json");
-            // XDG may spell /tmp as a symlink; canonicalize its existing root.
-            let data_root = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
-            let relative = path
-                .strip_prefix(&data_root)
-                .map_err(|_| "production journal escaped XDG_DATA_HOME")?;
-            check(
-                relative == Path::new("cortexkit/cerebellum/journal/computer.json"),
-                "unexpected production journal suffix",
-            )?;
-            let resolved = roots[0].join(relative);
-            check(
-                resolved == expected
-                    && path.ends_with("cortexkit/cerebellum/journal/computer.json"),
-                "production journal does not resolve under scratch data home",
-            )?;
-            println!("SCRATCH JOURNAL {}", resolved.display());
-            Ok((roots[2].clone(), resolved))
+            Ok(roots[2].clone())
         })();
-        let (scratch, journal) = match guard {
+        let scratch = match guard {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("ARM environment: UNMEASURABLE {e}\n{BUILD}");
@@ -2042,7 +1688,7 @@ mod desk {
                 return 2;
             }
         };
-        runtime.block_on(run_selected(arms, scratch, journal))
+        runtime.block_on(run_selected(arms, scratch))
     }
 }
 
@@ -2074,27 +1720,6 @@ mod tests {
             None
         );
         assert_eq!(rendered_element_id("s-1 button"), None);
-    }
-    #[test]
-    fn ordinary_refusals_need_no_ring_but_blocked_chords_do() {
-        assert!(refusal_ring_satisfied(
-            &json!({"outcome":"consent_denied"}),
-            &Value::Null,
-            &Value::Null
-        ));
-        assert!(refusal_ring_satisfied(
-            &json!({"outcome":"point_out_of_bounds"}),
-            &Value::Null,
-            &Value::Null
-        ));
-        let reply = json!({"outcome":"chord_blocked","chord":"command+q","reason":"fixture_block"});
-        assert!(!refusal_ring_satisfied(&reply, &Value::Null, &Value::Null));
-        let history = json!({"total_count":1,"records":[{"claimed_addressing":"command+q","reason":{"chord":"command+q","reason":"fixture_block"}}]});
-        assert!(refusal_ring_satisfied(&reply, &Value::Null, &history));
-        assert!(!refusal_ring_satisfied(&reply, &history, &history));
-        let mut wrong = history;
-        wrong["records"][0]["reason"]["reason"] = json!("unrelated");
-        assert!(!refusal_ring_satisfied(&reply, &Value::Null, &wrong));
     }
     #[test]
     fn pending_consent_requires_the_named_reply_ask_and_real_park_wait() {
@@ -2190,87 +1815,14 @@ mod tests {
         assert_eq!(Verdict::Unmeasurable.label(), "UNMEASURABLE");
     }
     #[test]
-    fn journal_decodes_stored_bytes_and_routes() {
-        let payload=br#"{"completed_result":[123,34,114,111,117,116,101,115,34,58,123,34,115,107,121,108,105,103,104,116,34,58,50,44,34,112,117,98,108,105,99,34,58,48,125,125]}"#;
-        let file = json!({"schema_version":2,"state":{"entries":{"7":{"bytes":cerebellum_core::serde_base64::encode(payload)}},"reservations":{}}});
-        let rows = decode_journal(&serde_json::to_vec(&file).unwrap()).unwrap();
-        assert_eq!(
-            rows["entries/7"]["bytes"]["completed_result"],
-            json!({"routes":{"skylight":2,"public":0}})
-        );
-        assert_eq!(route_count(&rows["entries/7"], "skylight"), Some(2));
-        assert!(decode_journal(
-            br#"{"schema_version":2,"state":{"entries":{"1":{"bytes":"bad!"}},"reservations":{}}}"#
-        )
-        .is_err());
-    }
-    #[test]
-    fn zero_posts_requires_no_row_and_unchanged_observed_target() {
-        let empty = BTreeMap::new();
+    fn an_unchanged_target_needs_two_readings() {
         let target = json!({"text":"same"});
-        assert!(zero_post_evidence(&empty, &target, &target));
-        assert!(!zero_post_evidence(
-            &empty,
+        assert!(observed_target_unchanged(&target, &target));
+        assert!(!observed_target_unchanged(
             &target,
             &json!({"text":"changed"})
         ));
-        assert!(!zero_post_evidence(&empty, &Value::Null, &Value::Null));
-        let rows = BTreeMap::from([(
-            "entries/1".into(),
-            json!({"routes":{"skylight":0,"public":0}}),
-        )]);
-        assert!(!zero_post_evidence(&rows, &target, &target));
-        // A rejected entry records a refusal with nothing dispatched. A
-        // finalized entry is a completed dispatch, and an open reservation is
-        // one that started, so either means something ran.
-        let rejected =
-            BTreeMap::from([("entries/2".into(), json!({"bytes":{"phase":"rejected"}}))]);
-        assert!(zero_post_evidence(&rejected, &target, &target));
-        let finalized =
-            BTreeMap::from([("entries/2".into(), json!({"bytes":{"phase":"finalized"}}))]);
-        assert!(!zero_post_evidence(&finalized, &target, &target));
-        let reserved = BTreeMap::from([(
-            "reservations/3".into(),
-            json!({"bytes":{"phase":"rejected"}}),
-        )]);
-        assert!(!zero_post_evidence(&reserved, &target, &target));
-    }
-    #[test]
-    fn read_facts_require_unique_observed_values() {
-        let good = json!({"manual_accessibility":"already_enabled","element_count":27,"unreadable_subtrees":0,"image_returned":false,"completed_result":{"element_count":27,"unreadable_subtrees":0,"image_returned":false}});
-        assert!(read_state_facts(&good).is_ok());
-        let mut bad = good.clone();
-        bad["manual_accessibility"] = json!("failed");
-        assert!(read_state_facts(&bad).is_err());
-        let mut missing = good.clone();
-        missing.as_object_mut().unwrap().remove("element_count");
-        assert!(read_state_facts(&missing).is_err());
-        let mut duplicate = good.clone();
-        duplicate["completed_result"]["manual_accessibility"] = json!("already_enabled");
-        assert!(read_state_facts(&duplicate).is_err());
-        let mut mismatch = good;
-        mismatch["completed_result"]["element_count"] = json!(26);
-        assert!(read_state_facts(&mismatch).is_err());
-    }
-    #[test]
-    fn privacy_scan_detects_screen_text_and_requires_a_reply_witness() {
-        let reply = json!({"tree":"e1 text area \"Message @desk-fixture\"\ne2 text \"private fixture text\""});
-        assert!(no_screen_text(&json!({"element_count":2}), &reply).is_ok());
-        assert!(
-            no_screen_text(&json!({"accidental_title":"Message @desk-fixture"}), &reply).is_err()
-        );
-        assert!(
-            no_screen_text(&json!({"accidental_value":"private fixture text"}), &reply).is_err()
-        );
-        assert!(no_screen_text(&json!({}), &json!({"tree":""})).is_err());
-    }
-    #[test]
-    fn empty_opaque_context_decodes_without_inventing_a_fact() {
-        let encoded=serde_json::to_vec(&json!({"completed_result":serde_json::to_vec(&json!({"outcome":"handler_returned"})).unwrap(),"final_context":[]})).unwrap();
-        let file = json!({"schema_version":2,"state":{"entries":{"1":{"bytes":cerebellum_core::serde_base64::encode(&encoded)}},"reservations":{}}});
-        let rows = decode_journal(&serde_json::to_vec(&file).unwrap()).unwrap();
-        assert_eq!(rows["entries/1"]["bytes"]["final_context"], json!([]));
-        assert_eq!(route_count(&rows["entries/1"], "skylight"), None);
+        assert!(!observed_target_unchanged(&Value::Null, &Value::Null));
     }
     #[test]
     fn names_are_explicit_and_all_expands() {

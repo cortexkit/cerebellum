@@ -23,21 +23,15 @@ use cerebellum_computer::capture::{EnumeratedWindow, InMemoryCaptureBackend, Win
 use cerebellum_computer::cursor::{duration_ms, entry_ms, CursorEvent, CursorLine, MotionStyle};
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, facts, grant, granted_management, identity, live_permissions, no_relay, Desk,
-    DeskElement, DeskFocus, DeskHook, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    facts, grant, granted_management, identity, live_permissions, no_relay, Desk, DeskElement,
+    DeskFocus, DeskHook, GRANTEE, TARGET_BUNDLE_ID,
 };
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend>;
 
 /// Three buttons far enough apart that each press sends the badge on a
 /// glide of its own length: 400 points across, then 600 down.
@@ -139,7 +133,7 @@ impl cerebellum::computer_capability::image_freshness::ImageFreshnessSource for 
 /// A plane in foreground mode: these tests are about the on-screen badge,
 /// which background mode (the default) never draws.
 fn plane(desk: &Desk) -> Plane {
-    ComputerPlane::with_result_schema_enforcement(audit(), ResultSchemaEnforcement::Withhold)
+    ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
         .with_foreground_app_use_for_test()
         .with_permission_liveness(live_permissions())
         .with_app_state_source(desk.source())

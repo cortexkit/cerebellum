@@ -2,7 +2,7 @@ use super::{
     rebuild_body, unknown_dispatch_reply, Frame, FrameType, HeldState, Planes, TerminalArbiter,
     TerminalCause, TerminalState, Value,
 };
-use crate::{computer::audit::ComputerCapability, computer_capability::Servable, flat_tools};
+use crate::{computer::capability::ComputerCapability, computer_capability::Servable, flat_tools};
 
 impl TerminalState {
     pub(super) fn stop_open_app_launch(&mut self) -> Option<bool> {

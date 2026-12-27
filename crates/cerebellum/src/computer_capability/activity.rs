@@ -89,18 +89,26 @@ impl Activity {
 }
 
 #[cfg(test)]
+pub(super) fn test_identity() -> JournalIdentity {
+    JournalIdentity {
+        witness: cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+        principal: "prefrontal".into(),
+        conversation_key: "desktop-test".into(),
+        agent_project_id: "test-agent".into(),
+        session_kind: cerebellum_core::identity::SessionKind::Primary,
+        origin: Default::default(),
+        computer_order: None,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn panic_and_cancellation_end_an_unreturned_desktop_effect() {
         let log = ActivityLog::in_memory();
-        let identity = crate::computer::audit::journal_identity(
-            "prefrontal",
-            "desktop-test",
-            "test-agent",
-            cerebellum_core::identity::SessionKind::Primary,
-        );
+        let identity = test_identity();
         let panic = {
             let call = Activity::new(&log, &identity, "computer.wait");
             tokio::spawn(async move {

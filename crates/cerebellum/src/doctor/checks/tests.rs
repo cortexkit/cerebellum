@@ -522,7 +522,6 @@ fn large_journals_are_full_only_and_use_the_same_finding() {
     let fixture = Fixture::new();
     for (code, relative) in [
         ("browser_journal", "journal/browser.json"),
-        ("computer_journal", "journal/computer.json"),
         ("launch_journal", "journal/browser-launch.json"),
         ("call_records", "journal/call_records.jsonl"),
     ] {

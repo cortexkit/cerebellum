@@ -269,14 +269,12 @@ fn rig(
         crate::JournalPersistence::Isolated,
     );
     planes.management = Arc::new(crate::management::ManagementPlane::new(resolver));
-    let audit = computer_audit(crate::JournalPersistence::Isolated).expect("isolated audit");
     let (bracket, app_use_fronting, pointer, _) =
         cerebellum_computer::platform::windows::picture::fronting_flags(
             &context.inputs,
             context.startup.windows_elevation,
         );
     let mut plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit,
         ResultSchemaEnforcement::Withhold,
         NativeComputerPlatformDriver::default,
     )

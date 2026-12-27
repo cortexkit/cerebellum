@@ -1,6 +1,5 @@
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::platform::PlatformDriver;
-use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
 use serde_json::Value;
 
 #[cfg(target_os = "linux")]
@@ -13,12 +12,9 @@ use cerebellum_computer::dispatch::{WaitEvidence, WaitOutcome, WaitResult};
 #[cfg(windows)]
 use cerebellum_computer::platform::AccessibilityReadbackAttribute;
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     /// Refuse a call that cannot run before it waits for its turn.

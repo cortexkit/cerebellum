@@ -437,7 +437,6 @@ impl Rig {
         let session = Arc::new(session);
         let driver = session.clone();
         let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-            computer_audit(JournalPersistence::Isolated).unwrap(),
             ResultSchemaEnforcement::Withhold,
             move || driver.driver(),
         );

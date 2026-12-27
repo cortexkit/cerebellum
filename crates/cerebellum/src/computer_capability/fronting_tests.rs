@@ -452,7 +452,6 @@ use cerebellum_computer::platform::{
     ProcessGrant, RestoreHostSource, SemanticDispatchRequest, SequencePostFailure,
     SyntheticDispatchRequest,
 };
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 
 mod background_pictures;
 #[cfg(target_os = "macos")]
@@ -963,6 +962,16 @@ impl FrontingBracketHost for FakeBracket {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.0.frontmost()
     }
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            cerebellum_computer::dispatch::may_act(
+                &cerebellum_computer::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
     fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
         self.return_to_previous(pid)
     }
@@ -1402,13 +1411,7 @@ impl PlatformDriver for FakeDriver {
 // The plane over the fake screen
 // ---------------------------------------------------------------------------
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    support::TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    FakeDriver,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend, FakeDriver>;
 
 /// A window with a Send button.
 fn mail_desk() -> support::Desk {
@@ -1462,7 +1465,6 @@ fn rig_admitting(
     let lock = FrontingLock::isolated();
     let driver_screen = screen.clone();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        support::audit(),
         ResultSchemaEnforcement::Withhold,
         move || FakeDriver {
             screen: driver_screen.clone(),
@@ -1954,17 +1956,14 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
     let screen = Screen::new(&desk);
     let driver_screen = screen.clone();
     planes.computer_for_test = Some(Arc::new(
-        ComputerPlane::with_synthetic_driver(
-            computer_audit(crate::JournalPersistence::Isolated).unwrap(),
-            move || {
-                turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
-                    screen: driver_screen.clone(),
-                    hooks: None,
-                    pointer_guard: None,
-                    typed_text_guard: None,
-                }))
-            },
-        )
+        ComputerPlane::with_synthetic_driver(move || {
+            turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
+                screen: driver_screen.clone(),
+                hooks: None,
+                pointer_guard: None,
+                typed_text_guard: None,
+            }))
+        })
         .with_permission_liveness(support::live_permissions())
         .with_session_lock_for_test(Some(false))
         .with_app_state_source(desk.source())
@@ -2825,7 +2824,7 @@ fn installed_desk(already_running: bool) -> support::Desk {
         state.installed.apps = vec![cerebellum_computer::app_state::source::InstalledApp {
             name: "Safari".into(),
             bundle_identity: support::TARGET_BUNDLE_ID.into(),
-            path: PathBuf::from("/Applications/Safari.app"),
+            path: std::path::PathBuf::from("/Applications/Safari.app"),
             version: None,
             build_version: None,
             #[cfg(windows)]
@@ -3509,7 +3508,7 @@ async fn a_person_switch_with_input_under_cancel_is_skipped_by_cleanup() {
 }
 
 // ---------------------------------------------------------------------------
-// Batches, the press's own fronting outcomes, and the journal's records
+// Batches and the press reply's fronting outcomes
 // ---------------------------------------------------------------------------
 
 /// A window with a Send and an Archive button, both of which the

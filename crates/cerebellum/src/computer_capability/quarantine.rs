@@ -362,7 +362,7 @@ impl CallWork {
     /// [`super::screen_lock::settle_reply`].
     pub(super) fn settle_for_lock(
         &self,
-        capability: cerebellum_computer::audit::ComputerCapability,
+        capability: cerebellum_computer::capability::ComputerCapability,
         reply: &mut Value,
     ) {
         super::screen_lock::settle_reply(capability, &self.screen, reply);

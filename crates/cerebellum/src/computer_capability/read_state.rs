@@ -209,12 +209,9 @@ impl LinuxReadBackend {
     }
 }
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     /// Read the named application's state as a text tree, numbering its
@@ -411,8 +408,6 @@ where
             if !read_work.process_live(&read_grant) || read_work.must_end() {
                 return None;
             }
-            let _scope =
-                cerebellum_computer::audit::AccessibilityReadScope::new(read_grant.pid, None);
             // Read before the tree, so a change the person makes while the
             // tree is read shows up at the next action rather than passing
             // as something this read showed.
@@ -813,11 +808,7 @@ where
                 use std::time::{Duration, Instant};
                 let phase_end =
                     Instant::now() + Duration::from_millis(crate::budgets::CAPTURE_IMAGE_MS);
-                let call_end = work.deadline();
-                let capture_end = call_end
-                    .checked_sub(Duration::from_millis(crate::budgets::STORE_MS))
-                    .unwrap_or(call_end);
-                let end = phase_end.min(capture_end);
+                let end = phase_end.min(work.deadline());
                 let fallback = bring_to_front.then(|| {
                     fronting_admission.may_front_image_with_release(self.fronting_bracket_admitted)
                 });
@@ -1274,10 +1265,8 @@ fn capture_linux_image<D: PlatformDriver, F: FnOnce()>(
     use cerebellum_computer::platform::linux::picture::unavailable;
     use std::time::{Duration, Instant};
 
-    let call_end = work.deadline();
-    let capture_end = call_end
-        .checked_sub(Duration::from_millis(crate::budgets::STORE_MS))
-        .unwrap_or(call_end)
+    let capture_end = work
+        .deadline()
         .min(Instant::now() + Duration::from_millis(crate::budgets::CAPTURE_IMAGE_MS));
     let make_fence =
         |hooks: Option<fronting::CellHooks>| -> cerebellum_computer::capture::AcquisitionFence {

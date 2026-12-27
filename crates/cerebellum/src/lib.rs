@@ -855,7 +855,7 @@ fn computer_tool(id: &str) -> Option<subc_protocol::manifest::Tool> {
     // The vocabulary no longer carries an action kind per row; the capability
     // states its own, once. An observing capability changes nothing and so
     // is pure; everything else may have effects nothing can fence.
-    let observes = computer::audit::ComputerCapability::parse(id)?.action_kind()
+    let observes = computer::capability::ComputerCapability::parse(id)?.action_kind()
         == computer::platform::ActionKind::Observe;
     let execution_mode = if observes {
         subc_protocol::manifest::ExecutionMode::Pure
@@ -1265,7 +1265,7 @@ pub fn capability_withheld(name: &str, browser_configured: bool) -> Option<Capab
         // A current vocabulary row this build does not serve is withheld on
         // purpose; a retired computer capability, like any invented name, is
         // not something this module has at all.
-        if computer::audit::ComputerCapability::parse(name).is_some() {
+        if computer::capability::ComputerCapability::parse(name).is_some() {
             return Some(CapabilityWithheld::NotAdmitted);
         }
         return Some(CapabilityWithheld::Unknown);
@@ -2020,13 +2020,7 @@ pub async fn run_entry() -> Result<(), ModuleError> {
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
     let ending = module_runtime::run(config, |_| {}, true, registration).await;
-    #[cfg(unix)]
-    if matches!(ending, ModuleEnding::Terminated) {
-        let _ = tokio::task::spawn_blocking(|| {
-            cerebellum_computer::audit::process_audit_shutdown().drain(Duration::from_millis(250));
-        })
-        .await;
-    }
+    let _ = tokio::task::spawn_blocking(open_app_history::drain_accepted_jobs).await;
     #[cfg(target_os = "macos")]
     drop(cursor_executable);
     conclude(ending)

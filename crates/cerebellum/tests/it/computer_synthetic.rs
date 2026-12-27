@@ -30,11 +30,10 @@ use cerebellum_computer::platform::{
 use cerebellum_computer::platform::{FrontedDispatchHooks, FrontingRestoreHost, RestoreHostSource};
 use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, focused_text_desk, grant, granted_management, identity, management, no_relay,
-    TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    focused_text_desk, grant, granted_management, identity, management, no_relay, GRANTEE,
+    TARGET_BUNDLE_ID,
 };
 
 /// One synthetic dispatch the platform driver was asked to perform.
@@ -104,6 +103,10 @@ impl SyntheticDriver {
     fn factory(shared: Arc<Mutex<Shared>>) -> impl Fn() -> SyntheticDriver {
         move || SyntheticDriver(Arc::clone(&shared), None)
     }
+}
+
+pub(super) fn typing_driver() -> impl PlatformDriver {
+    SyntheticDriver(Shared::handle(), None)
 }
 
 impl PlatformDriver for SyntheticDriver {
@@ -487,6 +490,16 @@ impl cerebellum_computer::dispatch::FrontingBracketHost for FrontingDesk {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.frontmost
     }
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            cerebellum_computer::dispatch::may_act(
+                &cerebellum_computer::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
     fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
         self.return_to_previous(pid)
     }
@@ -616,6 +629,16 @@ impl FrontingBracketHost for SharedFrontingDesk {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.0.lock().unwrap().frontmost
     }
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            cerebellum_computer::dispatch::may_act(
+                &cerebellum_computer::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
     fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
         self.return_to_previous(pid)
     }
@@ -676,19 +699,13 @@ async fn with_terminal<T>(name: &str, future: impl std::future::Future<Output = 
 
 mod image_read;
 
-type TestPlane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    SyntheticDriver,
->;
+type TestPlane = ComputerPlane<InMemoryCaptureBackend, SyntheticDriver>;
 
 /// A plane whose target application is frontmost with a plain text field
 /// focused, so the keystroke rows' secure-field check and frontmost check
 /// both pass and a dispatch reaches the driver.
 fn plane_with(shared: &Arc<Mutex<Shared>>) -> TestPlane {
-    ComputerPlane::with_synthetic_driver(audit(), SyntheticDriver::factory(Arc::clone(shared)))
+    ComputerPlane::with_synthetic_driver(SyntheticDriver::factory(Arc::clone(shared)))
         .with_permission_liveness(super::support::computer::live_permissions())
         .with_app_state_source(focused_text_desk().source())
 }
@@ -833,7 +850,6 @@ async fn every_listed_session_ending_chord_is_refused_above_an_app_grant() {
     let management = granted_management().await;
     let shared = Shared::handle();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit(),
         ResultSchemaEnforcement::Withhold,
         SyntheticDriver::factory(Arc::clone(&shared)),
     )
@@ -876,22 +892,6 @@ async fn every_listed_session_ending_chord_is_refused_above_an_app_grant() {
         "the declared chord refusal failed schema validation: {:?}",
         plane.result_schema_findings()
     );
-
-    let history = plane
-        .refusal_history_for_test(GRANTEE)
-        .await
-        .expect("a blocked chord enters the refusal ring");
-    assert_eq!(history.total_count, tested);
-    for (record, blocked) in history.records.iter().zip(
-        BLOCKED_CHORDS
-            .iter()
-            .filter(|blocked| blocked.platform == platform),
-    ) {
-        let chord = blocked.chord.join("+");
-        assert_eq!(record.claimed_addressing, chord);
-        assert_eq!(record.reason.chord, chord);
-        assert_eq!(record.reason.reason, blocked.reason);
-    }
 }
 
 /// Exact modifiers matter: quitting an app and saving-as remain grantable.
@@ -1049,8 +1049,8 @@ async fn session_floor_leaves_command_near_misses_grantable() {
 /// reason when the production serving boundary enforces the frozen schema.
 #[tokio::test]
 async fn withholding_mode_preserves_keys_invalid_request_diagnostics() {
-    let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
-        ComputerPlane::with_result_schema_enforcement(audit(), ResultSchemaEnforcement::Withhold)
+    let plane: ComputerPlane<InMemoryCaptureBackend> =
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
             .with_permission_liveness(super::support::computer::live_permissions());
     let clock = FakeClock::new();
     let management = management();
@@ -1356,7 +1356,6 @@ use support::computer::{relayed, Desk, DeskFocus, ScriptedCarrier};
 /// a build that does or does not carry the fronting bracket's review.
 fn plane_on(shared: &Arc<Mutex<Shared>>, desk: &Desk, bracket_admitted: bool) -> TestPlane {
     ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit(),
         ResultSchemaEnforcement::Withhold,
         SyntheticDriver::factory(Arc::clone(shared)),
     )

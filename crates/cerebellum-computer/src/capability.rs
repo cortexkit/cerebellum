@@ -1,4 +1,4 @@
-//! Desktop action names and their consent lease kinds.
+//! Desktop action names and the kind of permission each needs.
 
 use crate::platform::ActionKind;
 

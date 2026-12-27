@@ -22,7 +22,7 @@ fn served_pin(tool_name: &str) -> String {
             flat_tools::browser_tool(&names).unwrap()
         }
         "computer_use" => {
-            let names = cerebellum_computer::audit::ComputerCapability::ALL
+            let names = cerebellum_computer::capability::ComputerCapability::ALL
                 .into_iter()
                 .map(|capability| capability.capability_id().to_string())
                 .filter(|name| crate::computer_capability::servable(name).is_some())

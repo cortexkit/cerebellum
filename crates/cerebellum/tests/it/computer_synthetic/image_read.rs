@@ -206,7 +206,6 @@ async fn read_with_app_grant(
             RawElement::fixture(2, "AXButton").titled(ELEMENT_SECRET)
         ])]));
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        support::computer::audit(),
         ResultSchemaEnforcement::Withhold,
         SyntheticDriver::factory(shared.clone()),
     )

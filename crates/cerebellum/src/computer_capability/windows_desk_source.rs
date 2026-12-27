@@ -7,7 +7,6 @@ use cerebellum_computer::platform::{
     windows::fronting::desk_leave_down,
     HeldStateDisposition, ProcessGrant, SyntheticAction,
 };
-use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
 
 /// F20 does nothing on an ordinary desktop or sign-in screen, so it can stay
 /// down across a lock without changing what anybody types.
@@ -15,7 +14,7 @@ fn harmless_key() -> SyntheticAction {
     SyntheticAction::key_combination(SyntheticKey::F20, SyntheticKeyModifiers::NONE)
 }
 
-impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B, R, T, S, D> {
+impl<B, D> ComputerPlane<B, D> {
     pub(crate) fn windows_desk_element_window(
         &self,
         handle: &cerebellum_computer::app_state::source::ElementHandle,

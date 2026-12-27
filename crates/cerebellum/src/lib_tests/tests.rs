@@ -1723,7 +1723,7 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         #[cfg(test)]
         consent_test: None,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        computer: Err(computer_capability::ComputerPlaneUnavailable::CaptureCustody),
+        computer: Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews),
         #[cfg(target_os = "linux")]
         computer: Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews),
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3714,7 +3714,7 @@ async fn an_unsupported_surface_is_refused_by_name() {
         #[cfg(test)]
         consent_test: None,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        computer: Err(computer_capability::ComputerPlaneUnavailable::CaptureCustody),
+        computer: Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews),
         #[cfg(target_os = "linux")]
         computer: Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews),
         #[cfg(test)]
@@ -3823,7 +3823,7 @@ pub(super) fn management_bound_planes_with_admission_facts(
         #[cfg(test)]
         consent_test: None,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        computer: Err(computer_capability::ComputerPlaneUnavailable::CaptureCustody),
+        computer: Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews),
         #[cfg(target_os = "linux")]
         computer: Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews),
         #[cfg(test)]

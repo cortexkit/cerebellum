@@ -672,10 +672,8 @@ async fn moved_computer_use_is_refused_with_a_warm_catalog_and_no_dispatch() {
 
     let mut planes = planes(&Arc::new(FakeDoor::default()));
     let inventory = Arc::new(Inventory::default());
-    let audit =
-        crate::computer_capability::computer_audit(crate::JournalPersistence::Isolated).unwrap();
     planes.computer = Ok(Arc::new(
-        crate::computer_capability::ComputerPlane::with_synthetic_driver(audit, || {
+        crate::computer_capability::ComputerPlane::with_synthetic_driver(|| {
             panic!("the list_apps fixture must never open a native driver")
         })
         .with_permission_liveness(crate::computer_capability::live_for_test())

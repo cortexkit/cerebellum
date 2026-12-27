@@ -685,12 +685,6 @@ async fn send_principal_denied(
 ///   whose owner-only mode could not be enforced at startup;
 /// - `engramCatalogWriteFailures`, the number of startup attempts to write the
 ///   backup catalog (`engram-catalog.json`) that failed;
-/// - `auditReservationCleanupFailures`, unused computer reservations whose Drop
-///   cleanup failed to durably close their journal row;
-/// - `computerAuditWriterFailures`, writers that stopped accepting new computer
-///   reservations because a durable transition or the writer itself failed;
-/// - `lateFrontingJournalFailures`, late focus-cleanup records that could not
-///   be persisted;
 /// - `toolResultEncodingFallbacks`, negotiated replies that could not be encoded
 ///   or validated and were replaced by the fixed outcome-unknown result;
 /// - on Linux, `desktopReaperWaitFailures`, detached desktop child waits that
@@ -793,14 +787,6 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
     {
         let counts = browser_crash_reports::leftover_counts();
         crate::browser_launch::diagnostics::add_health_metrics(metrics);
-        metrics.insert(
-            "auditReservationCleanupFailures".into(),
-            json!(cerebellum_computer::audit::audit_reservation_cleanup_failures()),
-        );
-        metrics.insert(
-            "computerAuditWriterFailures".into(),
-            json!(cerebellum_computer::audit::audit_writer_failures()),
-        );
         #[cfg(unix)]
         metrics.insert(
             "profileRegistryUnlockFailures".into(),

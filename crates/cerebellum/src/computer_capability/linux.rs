@@ -10,7 +10,7 @@ use std::time::Duration;
 use cerebellum_ability::label::{app_name_or_identity, clean_app_identifier, clean_app_name};
 use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::source::{AppStateSource, ElementActionError, ElementHandle};
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::capture::*;
 use cerebellum_computer::platform::linux::input::{self, bracket, keyboard, Seat, WindowRecord};
 use cerebellum_computer::platform::linux::{self as semantic, picture, pointer, Source};
@@ -31,16 +31,18 @@ use tokio::time::{timeout_at, Instant};
 
 use super::open_app::OpenRequest;
 use super::{
-    computer_audit, permissions, ComputerPlane, ComputerPlaneUnavailable, ResultSchemaEnforcement,
+    permissions, ComputerPlane, ComputerPlaneUnavailable, ResultSchemaEnforcement,
     RunningComputerPlane,
 };
-use super::{JournalStorage, MonotonicClock, Redactor, ServeContext, SeverityTaxonomy};
+use super::{MonotonicClock, ServeContext};
 use super::{APP_UPDATED, APP_UPDATED_REMEDY};
 use crate::computer_grants::{
     AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantAdmission, GrantNeed,
 };
 use crate::management::{AppRefusal, ManagementPlane};
-use crate::{CancelHandle, ComputerReleaseInputs, JournalPersistence};
+#[cfg(test)]
+use crate::JournalPersistence;
+use crate::{CancelHandle, ComputerReleaseInputs};
 
 #[cfg(not(feature = "desk-probe"))]
 macro_rules! desk_step {
@@ -97,7 +99,6 @@ pub(crate) fn compiled_reviews() -> LinuxReleaseInputs {
 pub(crate) fn plane(
     inputs: &ComputerReleaseInputs,
     admitted: Arc<BTreeSet<String>>,
-    journal: JournalPersistence,
     activity: cerebellum_core::activity::ActivityLog,
 ) -> Result<Arc<RunningComputerPlane>, ComputerPlaneUnavailable> {
     let reviews = &inputs.linux;
@@ -130,10 +131,8 @@ pub(crate) fn plane(
     .iter()
     .all(|gate| reviews.bound(gate));
     let session = Arc::new(session);
-    let audit = computer_audit(journal)?;
     let driver_session = Arc::clone(&session);
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit,
         ResultSchemaEnforcement::Withhold,
         move || driver_session.driver(),
     )
@@ -1653,12 +1652,9 @@ impl AppCode for LaunchPackageCode {
     }
 }
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     pub(super) async fn serve_linux_open_app<C: MonotonicClock>(
@@ -3538,10 +3534,8 @@ mod tests {
             JournalPersistence::Isolated,
         );
         planes.computer_admitted = Arc::clone(&session.admitted);
-        let audit = computer_audit(JournalPersistence::Isolated).unwrap();
         let session = Arc::new(session);
         let refusing_plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-            audit,
             ResultSchemaEnforcement::Withhold,
             {
                 let session = session.clone();
@@ -4259,7 +4253,6 @@ mod tests {
         planes.computer = plane(
             &inputs,
             Arc::clone(&planes.computer_admitted),
-            JournalPersistence::Isolated,
             planes.activity.clone(),
         );
         assert!(matches!(
@@ -4298,7 +4291,6 @@ mod tests {
             planes.computer = plane(
                 &inputs,
                 Arc::clone(&planes.computer_admitted),
-                JournalPersistence::Isolated,
                 planes.activity.clone(),
             );
             assert!(

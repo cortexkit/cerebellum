@@ -122,7 +122,7 @@ static WATCHES: LazyLock<Mutex<BTreeMap<(usize, u32), Watch>>> = LazyLock::new(M
 mod x11;
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use x11::x11_watch_stop_for_test;
+pub(crate) use x11::{x11_watch_stop_for_test, X11WatchObserver};
 
 struct RegisteredWatch {
     key: (usize, u32),

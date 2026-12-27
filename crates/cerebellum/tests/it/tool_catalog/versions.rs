@@ -571,7 +571,7 @@ async fn ability_admission_checks_open_input_without_resolving_an_ability() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn computer_pins_follow_each_admitted_action_set_without_sending_input() {
-    use cerebellum_computer::audit::ComputerCapability;
+    use cerebellum_computer::capability::ComputerCapability;
     use subc_protocol::call_mode::CallMode;
 
     for (kept, click, drag) in [

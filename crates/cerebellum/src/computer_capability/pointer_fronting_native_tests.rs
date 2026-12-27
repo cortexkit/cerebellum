@@ -1,4 +1,4 @@
-//! Native post delegation composed with the real plane, terminal and journal.
+//! Native post delegation with the real plane and terminal arbiter.
 //! Platform reads and the poster are injected; no native input is delivered.
 
 use super::*;

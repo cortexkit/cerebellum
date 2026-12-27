@@ -1236,8 +1236,6 @@ fn carries_content(reply: &Value) -> bool {
 /// - `screen_locked`: `mod.rs` `screen_locked_reply` and, for a call the lock
 ///   stopped part-way, `screen_lock.rs`; fixed text, at most with the names of
 ///   the keys the caller asked for.
-/// - `audit_unavailable` {remedy}: `mod.rs` `read_audit_unavailable_reply` and
-///   the list_apps refusal, `open_app.rs` after a launch; fixed text.
 /// - `permission_missing`: `permissions.rs` `refusal`; the permission and its
 ///   state are fixed vocabulary, the remedy names a System Settings pane.
 /// - `blocking_capacity_exhausted`: `quarantine.rs` `capacity_exhausted_reply`;
@@ -1249,7 +1247,6 @@ fn carries_content(reply: &Value) -> bool {
 const DESKTOP_REFUSALS_WITHOUT_APP_TEXT: &[(&str, &[&str], &[&str])] = &[
     ("invalid_request", &["field", "reason"], &[]),
     ("screen_locked", &["reason", "remedy"], &[]),
-    ("audit_unavailable", &["remedy"], &[]),
     (
         "permission_missing",
         &["detail", "remedy"],

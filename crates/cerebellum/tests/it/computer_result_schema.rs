@@ -30,8 +30,8 @@ use cerebellum_computer::platform::{TargetResolution, UnreadableReason};
 use cerebellum_core::clock::FakeClock;
 use serde_json::{json, Value};
 use support::computer::{
-    audit, grant, grant_app, identity, management as unleased_management, management_with,
-    no_relay, MutableTargetResolver, GRANTEE, TARGET_BUNDLE_ID,
+    grant, grant_app, identity, management as unleased_management, management_with, no_relay,
+    MutableTargetResolver, GRANTEE, TARGET_BUNDLE_ID,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -148,7 +148,7 @@ async fn served_synthetic_replies() -> Vec<(&'static str, Value)> {
     let mut replies = Vec::with_capacity(cases.len());
     for (capability_id, arguments) in cases {
         let clock = FakeClock::new();
-        let plane = ComputerPlane::new(audit())
+        let plane = ComputerPlane::<InMemoryCaptureBackend>::new()
             .with_permission_liveness(super::support::computer::live_permissions());
         let management = unleased_management();
         let reply = plane
@@ -178,7 +178,7 @@ async fn served_wait_replies() -> Vec<Value> {
 
     let clock = FakeClock::new();
     let management = unleased_management();
-    let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> = ComputerPlane::new(audit());
+    let plane: ComputerPlane<InMemoryCaptureBackend> = ComputerPlane::new();
     let reply = plane
         .serve(
             servable("computer.wait").expect("wait is servable"),
@@ -205,7 +205,7 @@ async fn served_wait_replies() -> Vec<Value> {
     resolver.replace(TargetResolution::Unreadable(
         UnreadableReason::WindowListUnavailable,
     ));
-    let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> = ComputerPlane::new(audit());
+    let plane: ComputerPlane<InMemoryCaptureBackend> = ComputerPlane::new();
     let reply = plane
         .serve(
             servable("computer.wait").expect("wait is servable"),

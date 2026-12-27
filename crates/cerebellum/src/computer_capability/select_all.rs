@@ -6,12 +6,9 @@ use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::activity::Detail;
 use cerebellum_core::config::AppUse;
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     pub(super) async fn try_semantic_select_all(

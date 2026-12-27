@@ -17,7 +17,7 @@ fn current_definitions() -> Vec<CatalogTool> {
 }
 
 fn computer_names(click: bool, drag: bool) -> Vec<String> {
-    cerebellum_computer::audit::ComputerCapability::ALL
+    cerebellum_computer::capability::ComputerCapability::ALL
         .into_iter()
         .map(|capability| capability.capability_id().to_string())
         .filter(|name| crate::computer_capability::servable(name).is_some())

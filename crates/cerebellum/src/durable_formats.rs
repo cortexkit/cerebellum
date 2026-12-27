@@ -50,7 +50,6 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::browser_standing_grants::STANDING_GRANT_STORE_FORMAT,
         crate::browser_launch::LAUNCH_ENTRY_FORMAT,
         crate::browser_launch::LAUNCH_RECOVERY_CLEAR_FORMAT,
-        cerebellum_computer::audit::COMPUTER_ENTRY_FORMAT,
         crate::journal::FILL_LOGIN_ENTRY_FORMAT,
         crate::journal::call_records::CALL_RECORD_FORMAT,
         crate::cingulate_client::desk::CINGULATE_RAISED_FORMAT,

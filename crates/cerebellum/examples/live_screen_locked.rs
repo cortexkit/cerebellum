@@ -38,11 +38,10 @@ mod macos_probe {
     use std::time::Duration;
 
     use cerebellum::computer_capability::{
-        computer_audit, servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
+        servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
     use cerebellum::computer_grants::{ConsentContext, GrantCaller};
     use cerebellum::management::{ManagementPlane, PlatformResolver};
-    use cerebellum::JournalPersistence;
     use cerebellum_computer::platform::native::{resolve_target, NativeCaptureBackend};
     use cerebellum_computer::platform::{MacOs26PlatformDriver, TargetResolution};
     use cerebellum_core::clock::SystemClock;
@@ -84,13 +83,10 @@ mod macos_probe {
 
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         let reply = runtime.block_on(async move {
-            let audit = computer_audit(JournalPersistence::Isolated)
-                .map_err(|error| format!("no isolated journal: {error}"))?;
             // The macOS driver the running module builds for every call; the
             // review bindings it also carries only matter for posting input,
             // which a read never does.
-            let plane = ComputerPlane::<NativeCaptureBackend, _, _, _, _>::with_synthetic_driver_and_result_schema_enforcement(
-                audit,
+            let plane = ComputerPlane::<NativeCaptureBackend, _>::with_synthetic_driver_and_result_schema_enforcement(
                 ResultSchemaEnforcement::Withhold,
                 || MacOs26PlatformDriver::default().without_expected_post_condition(),
             );

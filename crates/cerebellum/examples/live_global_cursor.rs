@@ -10,8 +10,7 @@
 //! reads TextEdit's state with its image first; that call raises the app
 //! question, and the first takeover call raises the takeover question. The
 //! probe answers both "allow for this conversation". Their guards -- the
-//! containment rung they record, the focus re-check, the idle gate, and the
-//! abort on hardware input -- are covered by unit tests over fake drivers as
+//! focus re-check, the idle gate, and the abort on input -- are covered by unit tests over fake drivers as
 //! far as fake drivers can go. What no unit test can supply is a real cursor
 //! on a real GUI session with a real person's hand on the mouse, and that is
 //! what this probe measures.
@@ -41,12 +40,7 @@
 //! that could not be run at all prints UNMEASURABLE and exits 1: a null is
 //! never reported as a pass.
 //!
-//! WHERE EACH FACT IS READ, because the two sources say different things.
-//! The vocabulary decides what a reply may carry, and for these rows it
-//! carries very little: a takeover reply is `completed` or a refusal, with no
-//! containment rung, seize source or idle numbers. Those facts live in the
-//! audit journal, which is why the journal is read here rather than trusted to
-//! agree with the wire. Each arm names its source in its evidence line.
+//! The probe does not measure seizure source or latency, idle estimates, severity, or individual native posts.
 
 use std::process::ExitCode;
 
@@ -70,7 +64,6 @@ async fn main() -> ExitCode {
 
 #[cfg(target_os = "macos")]
 mod probe {
-    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode};
     use std::time::Duration;
@@ -268,8 +261,8 @@ mod probe {
         let four = arm_four(wire).await;
         let three = arm_three(wire).await;
         let two_plus = arm_two_plus(wire).await;
-        let (one, seven) = arm_one_and_seven_second_process(wire).await;
-        vec![four, three, two_plus, one, seven]
+        let one = arm_one_second_process(wire).await;
+        vec![four, three, two_plus, one]
     }
 
     async fn hands_arms(wire: &mut Wire) -> Vec<Arm> {
@@ -285,12 +278,8 @@ mod probe {
     /// module's nor the parent probe's, so the seize watcher classifies it as
     /// another process seizing input: the same stop path a person's input
     /// takes, reachable at a chosen millisecond instead of whenever a hand
-    /// lands. The delay counts from the module's heartbeat marker rather than
-    /// from the request going out: the module's pre-dispatch work (lease,
-    /// audit reservation with an fsync) took 100-200 ms on the VM, so a delay
-    /// from the request landed before the idle read and was refused not_idle
-    /// instead of stopping anything. The marker is the first event the module
-    /// posts after that read, and post 0 follows it within a millisecond.
+    /// lands. The delay counts from the heartbeat marker after the idle check,
+    /// so the poke falls within the drag rather than before the first post.
     fn poke_after(ms: u64) -> ExitCode {
         use std::io::Write;
         let tap = match cerebellum_macos::SessionEventTap::listen(256) {
@@ -336,37 +325,31 @@ mod probe {
         ExitCode::SUCCESS
     }
 
-    // ------------------------------------------------------- arms 1 and 7
+    // ---------------------------------------------------------------- arm 1
 
-    /// A drag stops when another process posts input mid-sequence, and the
-    /// stop arrives inside the loop's own latency bound.
+    /// A drag can stop when a second process posts input during the sequence.
     ///
     /// Runs without a person: a child of this probe posts one mouse-move at a
     /// chosen delay after the drag request goes out, so the event lands at a
-    /// known point in the sequence. The tap attributes it to the child's pid
-    /// and the watcher takes the same stop path a hand would. Three delays
+    /// known point in the sequence. Three delays
     /// cover the sequence (three posts 50 ms apart plus the tail); a delay that
     /// lands before the idle read refuses `not_idle` instead, which is the
     /// gate doing its job and is reported as such rather than as a miss.
-    async fn arm_one_and_seven_second_process(wire: &mut Wire) -> (Arm, Arm) {
+    async fn arm_one_second_process(wire: &mut Wire) -> Arm {
         const ONE: &str = "1";
         const ONE_NAME: &str = "abort_on_second_process_input_during_sequence";
-        const SEVEN: &str = "7";
-        const SEVEN_NAME: &str = "abort_latency_bound";
         let probe_binary = match std::env::current_exe() {
             Ok(path) => path,
             Err(error) => {
-                let reason =
-                    format!("cannot find this probe's own binary to spawn a poke: {error}");
-                return (
-                    Arm::unmeasurable(ONE, ONE_NAME, reason.clone()),
-                    Arm::unmeasurable(SEVEN, SEVEN_NAME, reason),
+                return Arm::unmeasurable(
+                    ONE,
+                    ONE_NAME,
+                    format!("cannot find this probe binary: {error}"),
                 );
             }
         };
 
         let mut aborts = 0u32;
-        let mut worst: Option<(u32, u32)> = None;
         let mut evidence = Vec::new();
         // From the heartbeat: post 0 at ~1 ms, post 1 at ~51, post 2 at ~101,
         // tail to ~201. Two delays inside the sequence, one in the tail.
@@ -376,20 +359,8 @@ mod probe {
             // the poke was another process's input and clears the carry.
             sleep(Duration::from_millis(1300)).await;
             if let Err(reason) = wire.read_image().await {
-                return (
-                    Arm::unmeasurable(ONE, ONE_NAME, reason),
-                    Arm::unmeasurable(SEVEN, SEVEN_NAME, "arm 1 did not run"),
-                );
+                return Arm::unmeasurable(ONE, ONE_NAME, reason);
             }
-            let before = match journal_entries() {
-                Ok(entries) => entries,
-                Err(reason) => {
-                    return (
-                        Arm::unmeasurable(ONE, ONE_NAME, reason),
-                        Arm::unmeasurable(SEVEN, SEVEN_NAME, "arm 1 did not run"),
-                    )
-                }
-            };
             let mut child = match Command::new(&probe_binary)
                 .arg("--poke")
                 .arg(poke_after_ms.to_string())
@@ -399,14 +370,9 @@ mod probe {
             {
                 Ok(child) => child,
                 Err(error) => {
-                    let reason = format!("could not spawn the poke child: {error}");
-                    return (
-                        Arm::unmeasurable(ONE, ONE_NAME, reason.clone()),
-                        Arm::unmeasurable(SEVEN, SEVEN_NAME, reason),
-                    );
+                    return Arm::unmeasurable(ONE, ONE_NAME, reason);
                 }
             };
-            let child_pid = i64::from(child.id());
             {
                 use std::io::BufRead;
                 let stdout = child.stdout.take().expect("piped stdout");
@@ -414,21 +380,13 @@ mod probe {
                 let _ = std::io::BufReader::new(stdout).read_line(&mut line);
                 if line.trim() != "ready" {
                     let reason = format!("the poke child did not report ready (got {line:?})");
-                    return (
-                        Arm::unmeasurable(ONE, ONE_NAME, reason.clone()),
-                        Arm::unmeasurable(SEVEN, SEVEN_NAME, reason),
-                    );
+                    return Arm::unmeasurable(ONE, ONE_NAME, reason);
                 }
             }
             let arguments = wire.drag(DRAG_FROM, DRAG_TO);
             let reply = match wire.tool_call("computer.takeover_drag", arguments).await {
                 Ok(reply) => reply,
-                Err(reason) => {
-                    return (
-                        Arm::unmeasurable(ONE, ONE_NAME, reason),
-                        Arm::unmeasurable(SEVEN, SEVEN_NAME, "arm 1 did not run"),
-                    )
-                }
+                Err(reason) => return Arm::unmeasurable(ONE, ONE_NAME, reason),
             };
             let _ = child.wait();
             match reply["outcome"].as_str() {
@@ -449,147 +407,35 @@ mod probe {
                     continue;
                 }
             }
-            let record = match settled_record(&before, "computer.takeover_drag") {
-                Ok(record) => record,
-                Err(reason) => {
-                    return (
-                        Arm::unmeasurable(ONE, ONE_NAME, reason),
-                        Arm::unmeasurable(SEVEN, SEVEN_NAME, "arm 1 did not run"),
-                    )
-                }
-            };
-            let Some(abort) = record.abort.as_ref() else {
-                return (
-                    Arm::fail(
-                        ONE,
-                        ONE_NAME,
-                        format!(
-                            "poke at {poke_after_ms}ms: the wire said user_seized_control but \
-                             the journal record carries no abort"
-                        ),
-                    ),
-                    Arm::unmeasurable(SEVEN, SEVEN_NAME, "arm 1 produced no abort record"),
-                );
-            };
-            let source = abort
-                .get("sourced_input_kind")
-                .and_then(|kind| kind.get("source"))
-                .and_then(Value::as_str)
-                .unwrap_or("absent");
-            let seized_by = abort
-                .get("sourced_input_kind")
-                .and_then(|kind| kind.get("pid"))
-                .and_then(Value::as_i64);
-            if source != "other_process" || seized_by != Some(child_pid) {
-                return (
-                    Arm::fail(
-                        ONE,
-                        ONE_NAME,
-                        format!(
-                            "poke at {poke_after_ms}ms: the abort names source={source:?} \
-                             pid={seized_by:?}, not the poking child {child_pid}"
-                        ),
-                    ),
-                    Arm::unmeasurable(SEVEN, SEVEN_NAME, "arm 1 did not observe the poke"),
-                );
-            }
             aborts += 1;
-            let end_to_end = abort
-                .get("detection_latency_ms")
-                .and_then(Value::as_u64)
-                .map(|value| value as u32);
-            let platform = abort
-                .get("platform_delivery_latency_ms")
-                .and_then(Value::as_u64)
-                .map(|value| value as u32);
-            let bound = abort
-                .get("maximum_detection_latency_ms")
-                .and_then(Value::as_u64)
-                .map(|value| value as u32);
-            let stopped_at = abort
-                .get("stopped_action_index")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::MAX);
-            let (Some(end_to_end), Some(bound)) = (end_to_end, bound) else {
-                return (
-                    Arm::pass(
-                        ONE,
-                        ONE_NAME,
-                        format!("poke at {poke_after_ms}ms: stopped by the child's input"),
-                    ),
-                    Arm::fail(
-                        SEVEN,
-                        SEVEN_NAME,
-                        format!(
-                            "the abort record carries detection_latency_ms={end_to_end:?} and \
-                             maximum_detection_latency_ms={bound:?}; the bound cannot be checked \
-                             against a missing number"
-                        ),
-                    ),
-                );
-            };
-            let loop_share = platform.map_or(end_to_end, |p| end_to_end.saturating_sub(p));
             evidence.push(format!(
-                "poke at {poke_after_ms}ms: stopped at post {stopped_at} by pid {child_pid}, \
-                 detection_latency_ms={end_to_end} (platform {}, loop {loop_share}) bound={bound}",
-                platform.map_or("unreported".to_string(), |p| p.to_string())
+                "poke at {poke_after_ms}ms: wire outcome=user_seized_control"
             ));
-            if worst.is_none_or(|(previous, _)| loop_share > previous) {
-                worst = Some((loop_share, bound));
-            }
         }
 
         if aborts == 0 {
-            return (
-                Arm::fail(
-                    ONE,
-                    ONE_NAME,
-                    format!("no poke stopped a drag ({})", evidence.join("; ")),
-                ),
-                Arm::unmeasurable(SEVEN, SEVEN_NAME, "arm 1 observed no abort to measure"),
+            return Arm::fail(
+                ONE,
+                ONE_NAME,
+                format!("no poke stopped a drag ({})", evidence.join("; ")),
             );
         }
-        let one = Arm::pass(
+        Arm::pass(
             ONE,
             ONE_NAME,
             format!(
                 "{aborts} of 3 pokes stopped the drag; {}",
                 evidence.join("; ")
             ),
-        );
-        let seven = match worst {
-            Some((measured, bound)) if measured <= bound => Arm::pass(
-                SEVEN,
-                SEVEN_NAME,
-                format!(
-                    "worst loop share of detection latency {measured} ms <= bound {bound} over \
-                     {aborts} aborts (platform delivery disclosed per poke above)"
-                ),
-            ),
-            Some((measured, bound)) => Arm::fail(
-                SEVEN,
-                SEVEN_NAME,
-                format!(
-                    "worst loop share of detection latency {measured} ms exceeds bound {bound}"
-                ),
-            ),
-            None => Arm::unmeasurable(SEVEN, SEVEN_NAME, "no abort carried a latency"),
-        };
-        (one, seven)
+        )
     }
 
     // ---------------------------------------------------------------- arm 4
 
-    /// A global post records the weakest containment rung and the severity tier
-    /// that follows from it.
-    ///
-    /// The takeover rows' replies declare no containment rung: a pointer post
-    /// is always the global stream, so the row states no distinction it never
-    /// makes, and the reply is checked to carry none. The rung and the tier
-    /// are read from the journal for each of the three rows.
+    /// Check the replies for global pointer actions at an idle desk.
     async fn arm_four(wire: &mut Wire) -> Arm {
         const NUMBER: &str = "4";
-        const NAME: &str = "global_none_tier4_on_wire_and_journal";
+        const NAME: &str = "global_pointer_replies";
         let mut evidence = Vec::new();
 
         if let Err(reason) = wire.read_image().await {
@@ -603,10 +449,6 @@ mod probe {
                 json!({"target": TARGET_BUNDLE, "axis": "vertical", "amount_lines": -1}),
             ),
         ] {
-            let before = match journal_entries() {
-                Ok(entries) => entries,
-                Err(reason) => return Arm::unmeasurable(NUMBER, NAME, reason),
-            };
             let reply = match wire.pointer_action(capability, arguments).await {
                 Ok(reply) => reply,
                 Err(reason) => return Arm::unmeasurable(NUMBER, NAME, reason),
@@ -628,33 +470,8 @@ mod probe {
                     ),
                 );
             }
-            let record = match settled_record(&before, capability) {
-                Ok(record) => record,
-                Err(reason) => return Arm::unmeasurable(NUMBER, NAME, reason),
-            };
-            if record.containment_rung != "global_none" {
-                return Arm::fail(
-                    NUMBER,
-                    NAME,
-                    format!(
-                        "{capability} journal rung is {:?}, not global_none",
-                        record.containment_rung
-                    ),
-                );
-            }
-            if record.tier != Some(4) {
-                return Arm::fail(
-                    NUMBER,
-                    NAME,
-                    format!(
-                        "{capability} journal severity tier is {:?}, not 4",
-                        record.tier
-                    ),
-                );
-            }
             evidence.push(format!(
-                "{capability} wire outcome=completed, no containment_rung as declared; journal \
-                 rung=global_none tier=4"
+                "{capability} wire outcome=completed, no containment_rung"
             ));
         }
         Arm::pass(NUMBER, NAME, evidence.join(" | "))
@@ -680,10 +497,6 @@ mod probe {
         if let Err(reason) = front(INTRUDER_APP) {
             return Arm::unmeasurable(NUMBER, NAME, reason);
         }
-        let before = match journal_entries() {
-            Ok(entries) => entries,
-            Err(reason) => return Arm::unmeasurable(NUMBER, NAME, reason),
-        };
         let arguments = wire.move_to(MOVE_AT);
         let reply = match wire.tool_call("computer.takeover_move", arguments).await {
             Ok(reply) => reply,
@@ -698,35 +511,6 @@ mod probe {
                 format!(
                     "a move issued while {INTRUDER_APP} was frontmost answered {reply}, not \
                      target_not_frontmost for target_focus_mismatch"
-                ),
-            );
-        }
-        let record = match settled_record(&before, "computer.takeover_move") {
-            Ok(record) => record,
-            Err(reason) => return Arm::unmeasurable(NUMBER, NAME, reason),
-        };
-        // `refused` is the terminal the dispatcher writes when the platform
-        // never returned a delivery; `handler_returned` is what a delivered post
-        // writes. So this distinguishes "stopped before posting" from "posted
-        // and then complained", which the reply alone cannot.
-        if record.outcome != "refused" {
-            return Arm::fail(
-                NUMBER,
-                NAME,
-                format!(
-                    "the journal terminal is {:?}, so a post may have been delivered before \
-                     the mismatch was reported",
-                    record.outcome
-                ),
-            );
-        }
-        if record.abort_reason().as_deref() != Some("focus_mismatch") {
-            return Arm::fail(
-                NUMBER,
-                NAME,
-                format!(
-                    "the journalled abort reason is {:?}, not focus_mismatch",
-                    record.abort_reason()
                 ),
             );
         }
@@ -757,8 +541,7 @@ mod probe {
             NAME,
             format!(
                 "wire outcome=target_not_frontmost reason=target_focus_mismatch with \
-                 {INTRUDER_APP} fronted; journal terminal=refused abort.reason=focus_mismatch \
-                 (no post delivered); positive control completed with {TARGET_APP} fronted"
+                  {INTRUDER_APP} fronted; positive control completed with {TARGET_APP} fronted"
             ),
         )
     }
@@ -806,11 +589,7 @@ mod probe {
 
     /// Input from the person at the desk makes the very next post refuse.
     ///
-    /// Five attempts at 200ms spacing rather than one, because the operator's
-    /// hand and the probe's clock are not synchronised and a single sample
-    /// would turn a timing miss into a defect report. Any attempt inside the
-    /// window refusing is the arm; the numbers come from the journal, since no
-    /// takeover row declares them on the wire.
+    /// Repeated attempts cover the gap between the probe cue and the operator moving.
     async fn arm_two_minus(wire: &mut Wire) -> Arm {
         const NUMBER: &str = "2-";
         const NAME: &str = "idle_gate_refuses_after_input";
@@ -824,47 +603,12 @@ mod probe {
             if let Err(reason) = wire.read_image().await {
                 return Arm::unmeasurable(NUMBER, NAME, reason);
             }
-            let before = match journal_entries() {
-                Ok(entries) => entries,
-                Err(reason) => return Arm::unmeasurable(NUMBER, NAME, reason),
-            };
             let arguments = wire.move_to(DRAG_TO);
             let reply = match wire.tool_call("computer.takeover_move", arguments).await {
                 Ok(reply) => reply,
                 Err(reason) => return Arm::unmeasurable(NUMBER, NAME, reason),
             };
             if reply["outcome"] == json!("not_idle") {
-                let record = match settled_record(&before, "computer.takeover_move") {
-                    Ok(record) => record,
-                    Err(reason) => return Arm::unmeasurable(NUMBER, NAME, reason),
-                };
-                let Some((observed, threshold)) = record.idle_numbers() else {
-                    return Arm::fail(
-                        NUMBER,
-                        NAME,
-                        format!(
-                            "the refusal carried no idle numbers; journalled abort was {:?}",
-                            record.abort
-                        ),
-                    );
-                };
-                if threshold != IDLE_THRESHOLD_MS {
-                    return Arm::fail(
-                        NUMBER,
-                        NAME,
-                        format!("the refusal names a {threshold}ms threshold, not {IDLE_THRESHOLD_MS}ms"),
-                    );
-                }
-                if observed >= threshold {
-                    return Arm::fail(
-                        NUMBER,
-                        NAME,
-                        format!(
-                            "the refusal reports {observed}ms idle, which is not below its own \
-                             {threshold}ms threshold"
-                        ),
-                    );
-                }
                 // Same rhythm as every other round: the window runs out and
                 // says "stop" before the verdict, so a pass caught on the
                 // first attempt does not shorten the gap before the next cue.
@@ -874,11 +618,7 @@ mod probe {
                 return Arm::pass(
                     NUMBER,
                     NAME,
-                    format!(
-                        "attempt {attempt}: wire outcome=not_idle; journal \
-                         abort.reason.idle_gate_refused hid_idle_ms={observed} \
-                         threshold_ms={threshold}"
-                    ),
+                    format!("attempt {attempt}: wire outcome=not_idle"),
                 );
             }
             sleep(Duration::from_millis(200)).await;
@@ -893,13 +633,7 @@ mod probe {
         )
     }
 
-    // ------------------------------------------------------------ arms 1, 7
-
-    /// Hardware input during a sequence stops it, and the stop is fast enough.
-    ///
-    /// Run together because arm 7 reads arm 1's record: the latency is only
-    /// meaningful for an abort that actually happened, and measuring it from a
-    /// separate run would report a number from a different event.
+    /// Check for a seizure reply when the operator moves during a drag.
     ///
     /// A drag expands to exactly three posts -- press, move, release -- whatever
     /// its geometry, so a longer path does not lengthen the window in which the
@@ -909,13 +643,9 @@ mod probe {
     ///
     /// The other direction -- that our OWN posts do not abort us -- is arm 4,
     /// which completes a move and a drag with nobody touching anything.
-    /// The hands twin of arm 1: the stopping input is a person's, attributed
-    /// `hardware` by the tap. The latency bound is measured by the second-
-    /// process arm, where the moment of the input is known; here the point is
-    /// the attribution and that a real hand takes the same path.
     async fn arm_one_hardware(wire: &mut Wire) -> Arm {
         const ONE: &str = "1h";
-        const ONE_NAME: &str = "abort_on_hardware_input_during_sequence";
+        const ONE_NAME: &str = "seizure_reply_during_operator_input";
         // A drag is three posts 50 ms apart plus a 100 ms tail: about a quarter
         // of a second in which a hardware event aborts it. No person can hold
         // still for the second the idle gate requires and then move inside
@@ -940,27 +670,23 @@ mod probe {
             let (mut completed, mut refused_not_idle) = (0u32, 0u32);
             let seized = loop {
                 if burst_started.elapsed() > BURST {
-                    break None;
+                    break false;
                 }
                 if let Err(reason) = wire.read_image().await {
                     return Arm::unmeasurable(ONE, ONE_NAME, reason);
                 }
-                let before = match journal_entries() {
-                    Ok(entries) => entries,
-                    Err(reason) => return Arm::unmeasurable(ONE, ONE_NAME, reason),
-                };
                 let arguments = wire.drag(DRAG_FROM, DRAG_TO);
                 let reply = match wire.tool_call("computer.takeover_drag", arguments).await {
                     Ok(reply) => reply,
                     Err(reason) => return Arm::unmeasurable(ONE, ONE_NAME, reason),
                 };
                 match reply["outcome"].as_str() {
-                    Some("user_seized_control") => break Some(before),
+                    Some("user_seized_control") => break true,
                     Some("not_idle") => refused_not_idle += 1,
                     Some("completed") => completed += 1,
                     other => {
                         evidence.push(format!("round {round}: answered {other:?}"));
-                        break None;
+                        break false;
                     }
                 }
             };
@@ -972,81 +698,24 @@ mod probe {
             sleep(BURST.saturating_sub(burst_started.elapsed())).await;
             speak("stop");
             sleep(Duration::from_secs(3)).await;
-            let Some(before) = seized else {
+            if !seized {
                 evidence.push(format!(
                     "round {round}: no abort within {}s ({completed} completed, \
                      {refused_not_idle} refused not_idle)",
                     BURST.as_secs()
                 ));
                 continue;
-            };
-            let record = match settled_record(&before, "computer.takeover_drag") {
-                Ok(record) => record,
-                Err(reason) => return Arm::unmeasurable(ONE, ONE_NAME, reason),
-            };
-            let Some(abort) = record.abort.as_ref() else {
-                return Arm::fail(
-                    ONE,
-                    ONE_NAME,
-                    format!(
-                        "round {round}: the wire said user_seized_control but the journal \
-                         record carries no abort"
-                    ),
-                );
-            };
-            let source = abort
-                .get("sourced_input_kind")
-                .and_then(|kind| kind.get("source"))
-                .and_then(Value::as_str)
-                .unwrap_or("absent");
-            if source != "hardware" {
-                return Arm::fail(
-                    ONE,
-                    ONE_NAME,
-                    format!(
-                        "round {round}: the seizing source is {source:?}, not hardware -- \
-                         something other than the person at the desk stopped this"
-                    ),
-                );
             }
             aborts += 1;
-            evidence.push(format!(
-                "round {round}: wire user_seized_control, source=hardware, \
-                 detection_latency_ms={:?} (platform {:?}) (after {completed} completed drags)",
-                abort.get("detection_latency_ms").and_then(Value::as_u64),
-                abort
-                    .get("platform_delivery_latency_ms")
-                    .and_then(Value::as_u64)
-            ));
+            evidence.push(format!("round {round}: wire outcome=user_seized_control (after {completed} completed drags)"));
         }
 
         if aborts == 0 {
-            // No hardware event landed inside a sequence window this run: the
-            // gate refused every drag the hand was already moving for, and the
-            // drags that ran were over before it moved. That is the mechanism
-            // never being reached, not failing, so the verdict is unmeasurable,
-            // with the journal's earlier hardware-sourced aborts cited as the
-            // attribution evidence.
-            let prior = journal_entries().map_or(0, |entries| {
-                entries
-                    .values()
-                    .filter_map(|entry| entry.get("abort"))
-                    .filter(|abort| {
-                        abort
-                            .get("sourced_input_kind")
-                            .and_then(|kind| kind.get("source"))
-                            .and_then(Value::as_str)
-                            == Some("hardware")
-                    })
-                    .count()
-            });
             return Arm::unmeasurable(
                 ONE,
                 ONE_NAME,
                 format!(
-                    "no hardware event landed inside a sequence window in {ROUNDS} rounds ({}); \
-                     the journal holds {prior} earlier hardware-sourced mid-sequence aborts \
-                     from previous runs",
+                    "no seizure reply during {ROUNDS} rounds ({})",
                     evidence.join("; ")
                 ),
             );
@@ -1055,7 +724,7 @@ mod probe {
             ONE,
             ONE_NAME,
             format!(
-                "{aborts} of {ROUNDS} rounds aborted on hardware input; {}",
+                "{aborts} of {ROUNDS} rounds reported a seizure; {}",
                 evidence.join("; ")
             ),
         )
@@ -1417,135 +1086,6 @@ mod probe {
                 .await
                 .map_err(|error| format!("write consent answer: {error:?}"))
         }
-    }
-
-    // ----------------------------------------------------------- the record
-
-    /// One settled audit record, reduced to what the arms assert.
-    struct Record {
-        containment_rung: String,
-        tier: Option<u64>,
-        outcome: String,
-        abort: Option<Value>,
-    }
-
-    impl Record {
-        fn abort_reason(&self) -> Option<String> {
-            let reason = self.abort.as_ref()?.get("reason")?;
-            // `reason` is a bare string for the simple stops and a single-key
-            // object for the idle refusal, which carries its numbers.
-            match reason {
-                Value::String(text) => Some(text.clone()),
-                Value::Object(map) => map.keys().next().cloned(),
-                _ => None,
-            }
-        }
-
-        /// The observed idle reading and the threshold it was compared against.
-        fn idle_numbers(&self) -> Option<(u64, u64)> {
-            let refusal = self
-                .abort
-                .as_ref()?
-                .get("reason")?
-                .get("idle_gate_refused")?;
-            Some((
-                refusal
-                    .get("hid_idle_ms")
-                    .or_else(|| refusal.get("observed_ms"))?
-                    .as_u64()?,
-                refusal.get("threshold_ms")?.as_u64()?,
-            ))
-        }
-    }
-
-    /// The journal's entries, keyed by sequence.
-    ///
-    /// Read straight off disk rather than through the audit binding: opening
-    /// the binding RECONCILES, which writes, and an instrument that edits the
-    /// records it is reporting on is not an instrument.
-    fn journal_entries() -> Result<BTreeMap<u64, Value>, String> {
-        let path = cerebellum_core::journal::journal_data_path("computer.json")
-            .map_err(|error| format!("the journal path did not resolve: {error:?}"))?;
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            // No journal yet is a legitimate starting state: the first
-            // dispatch creates it.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new())
-            }
-            Err(error) => return Err(format!("could not read {}: {error}", path.display())),
-        };
-        let document: Value = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("{} did not parse: {error}", path.display()))?;
-        let entries = document["state"]["entries"]
-            .as_object()
-            .ok_or_else(|| format!("{} has no state.entries object", path.display()))?;
-        let mut parsed = BTreeMap::new();
-        for (sequence, entry) in entries {
-            let Ok(sequence) = sequence.parse::<u64>() else {
-                continue;
-            };
-            parsed.insert(sequence, entry.clone());
-        }
-        Ok(parsed)
-    }
-
-    /// The record this capability settled after `before` was taken.
-    ///
-    /// Matched by sequence rather than by time: the entries carry no timestamp,
-    /// and the highest new sequence for the capability is unambiguous even when
-    /// something else on the desk journals in between.
-    fn settled_record(before: &BTreeMap<u64, Value>, capability: &str) -> Result<Record, String> {
-        let wanted = capability
-            .strip_prefix("computer.")
-            .ok_or_else(|| format!("{capability} is not a computer capability"))?;
-        let after = journal_entries()?;
-        let mut candidates: Vec<_> = after
-            .iter()
-            .filter(|(sequence, _)| !before.contains_key(*sequence))
-            .collect();
-        candidates.sort_by_key(|(sequence, _)| **sequence);
-        for (sequence, entry) in candidates.into_iter().rev() {
-            let descriptor = decode_base64_json(entry, "invocation_descriptor")
-                .map_err(|reason| format!("entry {sequence}: {reason}"))?;
-            if descriptor["capability"] != json!(wanted) {
-                continue;
-            }
-            let record = decode_base64_json(entry, "bytes")
-                .map_err(|reason| format!("entry {sequence}: {reason}"))?;
-            let completed = record["completed_result"]
-                .as_array()
-                .ok_or_else(|| format!("entry {sequence} has no completed_result bytes"))?
-                .iter()
-                .map(|byte| byte.as_u64().map(|byte| byte as u8))
-                .collect::<Option<Vec<u8>>>()
-                .ok_or_else(|| format!("entry {sequence} completed_result is not bytes"))?;
-            let outcome: Value = serde_json::from_slice(&completed).map_err(|error| {
-                format!("entry {sequence} completed_result did not parse: {error}")
-            })?;
-            return Ok(Record {
-                containment_rung: descriptor["containment_rung"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-                tier: entry["severity"]["tier"].as_u64(),
-                outcome: outcome["outcome"].as_str().unwrap_or_default().to_string(),
-                abort: outcome.get("abort").cloned(),
-            });
-        }
-        Err(format!(
-            "no new journal record for {capability}; the module may be writing its journal \
-             under a different data home than this probe reads"
-        ))
-    }
-
-    fn decode_base64_json(entry: &Value, field: &str) -> Result<Value, String> {
-        let text = entry[field]
-            .as_str()
-            .ok_or_else(|| format!("{field} is not a base64 string"))?;
-        let bytes = cerebellum_core::serde_base64::decode(text)
-            .map_err(|reason| format!("{field} did not decode: {reason}"))?;
-        serde_json::from_slice(&bytes).map_err(|error| format!("{field} is not JSON: {error}"))
     }
 
     // ------------------------------------------------------------- the desk

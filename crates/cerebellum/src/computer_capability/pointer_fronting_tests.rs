@@ -71,6 +71,16 @@ impl FrontingBracketHost for PointerHost {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.base.frontmost_pid()
     }
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            cerebellum_computer::dispatch::may_act(
+                &cerebellum_computer::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
     fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
         self.return_to_previous(pid)
     }

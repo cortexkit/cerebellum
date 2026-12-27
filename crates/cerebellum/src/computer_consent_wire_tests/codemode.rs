@@ -50,10 +50,9 @@ async fn interrupted_keys(goodbye: bool) {
     let sequence = Arc::new(computer_capability::turn_stop_driver::Sequence::default());
     let script = sequence.clone();
     planes.computer_for_test = Some(Arc::new(
-        computer_capability::ComputerPlane::with_synthetic_driver(
-            computer_capability::computer_audit(JournalPersistence::Isolated).unwrap(),
-            move || computer_capability::turn_stop_driver::Driver::scripted(script.clone()),
-        )
+        computer_capability::ComputerPlane::with_synthetic_driver(move || {
+            computer_capability::turn_stop_driver::Driver::scripted(script.clone())
+        })
         .with_permission_liveness(computer_capability::live_for_test())
         .with_session_lock_for_test(Some(false))
         .with_app_state_source(Arc::new(NoFocusedField)),

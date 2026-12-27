@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::dispatch::MutationGate;
 use serde_json::{json, Value};
 
@@ -39,8 +39,8 @@ pub(crate) struct ScreenWatch {
     /// before the lock may no longer be what is there.
     seen: Arc<AtomicBool>,
     /// Set when one of this call's gates let a mutation begin. An action
-    /// passes its gate right before the journal records it as sent, so while
-    /// this is unset nothing can have reached an application.
+    /// passes its gate before it sends the effect, so while this is unset
+    /// nothing can have reached an application.
     mutation_begun: Arc<AtomicBool>,
 }
 
@@ -112,12 +112,11 @@ impl MutationGate for LockGate {
 /// Outcomes that stay as they are when the screen locked during the call:
 /// they already say what reached the application, or something the person has
 /// to be told first.
-const STANDING_OUTCOMES: [&str; 11] = [
+const STANDING_OUTCOMES: [&str; 10] = [
     "completed",
     "delivery_unconfirmed",
     "restore_failed",
     "held_state_unknown",
-    "audit_unavailable",
     "dispatch_outcome_unknown",
     "launched",
     "launched_no_window",

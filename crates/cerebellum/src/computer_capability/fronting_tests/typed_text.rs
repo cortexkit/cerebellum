@@ -676,17 +676,14 @@ async fn a_call_whose_time_ends_during_the_wait_says_how_much_was_typed() {
     })));
     let driver_screen = screen.clone();
     planes.computer_for_test = Some(Arc::new(
-        ComputerPlane::with_synthetic_driver(
-            computer_audit(crate::JournalPersistence::Isolated).unwrap(),
-            move || {
-                turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
-                    screen: driver_screen.clone(),
-                    hooks: None,
-                    pointer_guard: None,
-                    typed_text_guard: None,
-                }))
-            },
-        )
+        ComputerPlane::with_synthetic_driver(move || {
+            turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
+                screen: driver_screen.clone(),
+                hooks: None,
+                pointer_guard: None,
+                typed_text_guard: None,
+            }))
+        })
         .with_permission_liveness(support::live_permissions())
         .with_session_lock_for_test(Some(false))
         .with_app_state_source(desk.source()),

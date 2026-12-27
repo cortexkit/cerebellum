@@ -208,11 +208,6 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
                 journal_snapshot as fn(&Path, &[u8]) -> bool,
             ),
             (
-                "computer_journal",
-                "journal/computer.json",
-                journal_snapshot,
-            ),
-            (
                 "launch_journal",
                 "journal/browser-launch.json",
                 journal_snapshot,

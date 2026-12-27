@@ -201,6 +201,10 @@ impl FrontingBracketHost for FrontedPressHost<'_> {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.session.as_mut().frontmost_pid()
     }
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // front_press_target checks permission before requesting a front.
+        false
+    }
     fn request_front(&mut self, pid: u32, leave: MayAct) -> bool {
         self.session.as_mut().request_front(pid, leave)
     }
@@ -359,11 +363,6 @@ impl FrontingPressHost for FrontedPressHost<'_> {
             }
             None => Err(FrontingStop::TerminalAlreadyChosen),
         }
-    }
-    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool {
-        self.cell
-            .as_ref()
-            .is_some_and(|cell| cell.begin_front_attempt(front_instant_ms))
     }
     fn front_press_target(&mut self, pid: u32, at: u64) -> Result<bool, FrontingStop> {
         let mut began = None;
@@ -631,12 +630,9 @@ fn disclose_failed_press_restore(
     ));
 }
 
-impl<B, R, T, S, D> crate::computer_capability::ComputerPlane<B, R, T, S, D>
+impl<B, D> crate::computer_capability::ComputerPlane<B, D>
 where
     B: cerebellum_computer::capture::CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: cerebellum_computer::platform::PlatformDriver + 'static,
 {
     /// Press an element that reads disabled while its application is in
@@ -824,9 +820,7 @@ where
                     ),
                 };
                 if let Some(open_wait) = open_wait {
-                    // Keep the post-restore read within its previous cutoff.
-                    let call_ends =
-                        work.dispatch_deadline() - Duration::from_millis(crate::budgets::STORE_MS);
+                    let call_ends = work.dispatch_deadline();
                     let settled = super::menu_settle::go_on_after_return(
                         source.as_ref(),
                         &sessions,

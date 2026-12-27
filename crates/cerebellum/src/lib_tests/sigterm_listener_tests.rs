@@ -63,30 +63,6 @@ async fn bus_notice_counters_are_on_the_health_reply() {
     );
 }
 
-#[tokio::test]
-async fn audit_reservation_cleanup_failures_are_on_the_health_reply() {
-    assert_eq!(
-        health_metrics().await["auditReservationCleanupFailures"],
-        json!(cerebellum_computer::audit::audit_reservation_cleanup_failures())
-    );
-}
-
-#[tokio::test]
-async fn computer_audit_writer_failures_are_on_the_health_reply() {
-    assert_eq!(
-        health_metrics().await["computerAuditWriterFailures"],
-        json!(cerebellum_computer::audit::audit_writer_failures())
-    );
-}
-
-#[tokio::test]
-async fn health_does_not_report_late_fronting_journal_failures() {
-    assert!(health_metrics()
-        .await
-        .get("lateFrontingJournalFailures")
-        .is_none());
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn profile_registry_unlock_failures_are_on_the_health_reply() {

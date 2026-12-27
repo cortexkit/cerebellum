@@ -289,7 +289,6 @@ budget!(
         ("fronting_read", FRONTING_READ_MS, 1),
         ("settle", COMPUTER_SETTLE_MS, 1),
         ("image", CAPTURE_IMAGE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -299,7 +298,6 @@ budget!(
         ("preflight", PREFLIGHT_MS, 1),
         ("poll", WAIT_MS, 1),
         ("final_read", AX_STEP_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -313,7 +311,6 @@ budget!(
         ("front", FRONT_WAIT_MS, 1),
         ("launch", OPEN_APP_LAUNCH_MS, 1),
         ("ready_read", AX_STEP_MS, 1),
-        ("journal", STORE_MS, 2),
     ]
 );
 budget!(
@@ -322,7 +319,6 @@ budget!(
     [
         ("running_apps", AX_STEP_MS, 1),
         ("installed_apps", INVENTORY_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 // Actions that may bring their target app to the front reserve the fronting
@@ -344,7 +340,6 @@ budget!(
         ("settle", COMPUTER_SETTLE_MS, MAX_ELEMENT_PRESSES),
         ("restore", RESTORE_AX_MS, MAX_ELEMENT_PRESSES),
         ("observe", COMPUTER_OBSERVE_MS, MAX_ELEMENT_PRESSES),
-        ("journal", STORE_MS, MAX_ELEMENT_PRESSES),
     ]
 );
 budget!(
@@ -362,7 +357,6 @@ budget!(
         ("settle", COMPUTER_SETTLE_MS, 1),
         ("restore", RESTORE_AX_MS, 1),
         ("observe", COMPUTER_OBSERVE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -379,7 +373,6 @@ budget!(
         ("read_back", AX_STEP_MS, 1),
         ("settle", COMPUTER_SETTLE_MS, 1),
         ("observe", COMPUTER_OBSERVE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -397,7 +390,6 @@ budget!(
         ("read_back", AX_STEP_MS, 1),
         ("settle", COMPUTER_SETTLE_MS, 1),
         ("observe", COMPUTER_OBSERVE_MS, 1),
-        ("journal", STORE_MS, 2),
     ]
 );
 budget!(
@@ -413,7 +405,6 @@ budget!(
         ("post", SYNTHETIC_POST_PHASE_MS, 1),
         ("settle", COMPUTER_SETTLE_MS, 1),
         ("observe", KEYS_OBSERVE_MS, 1),
-        ("journal", STORE_MS, 2),
     ]
 );
 budget!(
@@ -425,7 +416,6 @@ budget!(
         ("focus", AX_STEP_MS, 1),
         ("post", SYNTHETIC_POST_PHASE_MS, 1),
         ("observe", MOVE_OBSERVE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -437,7 +427,6 @@ budget!(
         ("focus", AX_STEP_MS, 1),
         ("post", SYNTHETIC_POST_PHASE_MS, 1),
         ("observe", DRAG_OBSERVE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -449,7 +438,6 @@ budget!(
         ("focus", AX_STEP_MS, 1),
         ("post", SYNTHETIC_POST_PHASE_MS, 1),
         ("observe", SCROLL_OBSERVE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 budget!(
@@ -462,7 +450,6 @@ budget!(
         ("focus", AX_STEP_MS, 1),
         ("post", SYNTHETIC_POST_PHASE_MS, 1),
         ("observe", MOVE_OBSERVE_MS, 1),
-        ("journal", STORE_MS, 1),
     ]
 );
 pub const COMPUTER_ACTIONS: [ActionBudget; 13] = [
@@ -1390,13 +1377,9 @@ mod tests {
                     + AX_MENU_PHASE_MS
                     + FRONTING_READ_MS
                     + COMPUTER_SETTLE_MS
-                    + CAPTURE_IMAGE_MS
-                    + STORE_MS,
+                    + CAPTURE_IMAGE_MS,
             ),
-            (
-                COMPUTER_WAIT,
-                PREFLIGHT_MS + WAIT_MS + AX_STEP_MS + STORE_MS,
-            ),
+            (COMPUTER_WAIT, PREFLIGHT_MS + WAIT_MS + AX_STEP_MS),
             (
                 COMPUTER_OPEN_APP,
                 PREFLIGHT_MS
@@ -1405,10 +1388,9 @@ mod tests {
                     + FRONTING_LOCK_WAIT_MS
                     + FRONT_WAIT_MS
                     + OPEN_APP_LAUNCH_MS
-                    + AX_STEP_MS
-                    + 2 * STORE_MS,
+                    + AX_STEP_MS,
             ),
-            (COMPUTER_LIST_APPS, AX_STEP_MS + INVENTORY_MS + STORE_MS),
+            (COMPUTER_LIST_APPS, AX_STEP_MS + INVENTORY_MS),
             (
                 COMPUTER_PRESS_ELEMENT,
                 PREFLIGHT_MS
@@ -1420,8 +1402,7 @@ mod tests {
                             + ENABLE_POLL_MS
                             + COMPUTER_SETTLE_MS
                             + RESTORE_AX_MS
-                            + COMPUTER_OBSERVE_MS
-                            + STORE_MS),
+                            + COMPUTER_OBSERVE_MS),
             ),
             (
                 COMPUTER_PRESS_POINT,
@@ -1433,8 +1414,7 @@ mod tests {
                     + ENABLE_POLL_MS
                     + COMPUTER_SETTLE_MS
                     + RESTORE_AX_MS
-                    + COMPUTER_OBSERVE_MS
-                    + STORE_MS,
+                    + COMPUTER_OBSERVE_MS,
             ),
             (
                 COMPUTER_WRITE_TEXT,
@@ -1445,8 +1425,7 @@ mod tests {
                     + 3 * AX_STEP_MS
                     + TYPE_POST_PHASE_MS
                     + COMPUTER_SETTLE_MS
-                    + COMPUTER_OBSERVE_MS
-                    + STORE_MS,
+                    + COMPUTER_OBSERVE_MS,
             ),
             (
                 COMPUTER_TYPE,
@@ -1458,8 +1437,7 @@ mod tests {
                     + FRONTING_BRACKET_MS
                     + TYPE_POST_PHASE_MS
                     + COMPUTER_SETTLE_MS
-                    + COMPUTER_OBSERVE_MS
-                    + 2 * STORE_MS,
+                    + COMPUTER_OBSERVE_MS,
             ),
             (
                 COMPUTER_KEYS,
@@ -1471,12 +1449,11 @@ mod tests {
                     + AX_STEP_MS
                     + SYNTHETIC_POST_PHASE_MS
                     + COMPUTER_SETTLE_MS
-                    + 1_500
-                    + 2 * STORE_MS,
+                    + 1_500,
             ),
             (
                 COMPUTER_TAKEOVER_MOVE,
-                PREFLIGHT_MS + 3 * AX_STEP_MS + SYNTHETIC_POST_PHASE_MS + 200 + STORE_MS,
+                PREFLIGHT_MS + 3 * AX_STEP_MS + SYNTHETIC_POST_PHASE_MS + 200,
             ),
             (
                 COMPUTER_TAKEOVER_CLICK,
@@ -1484,16 +1461,15 @@ mod tests {
                     + FRONTING_LOCK_WAIT_MS
                     + 3 * AX_STEP_MS
                     + SYNTHETIC_POST_PHASE_MS
-                    + 200
-                    + STORE_MS,
+                    + 200,
             ),
             (
                 COMPUTER_TAKEOVER_DRAG,
-                PREFLIGHT_MS + 3 * AX_STEP_MS + SYNTHETIC_POST_PHASE_MS + 2_000 + STORE_MS,
+                PREFLIGHT_MS + 3 * AX_STEP_MS + SYNTHETIC_POST_PHASE_MS + 2_000,
             ),
             (
                 COMPUTER_TAKEOVER_SCROLL,
-                PREFLIGHT_MS + 3 * AX_STEP_MS + SYNTHETIC_POST_PHASE_MS + 500 + STORE_MS,
+                PREFLIGHT_MS + 3 * AX_STEP_MS + SYNTHETIC_POST_PHASE_MS + 500,
             ),
         ];
         assert_eq!(expected.len(), COMPUTER_ACTIONS.len());

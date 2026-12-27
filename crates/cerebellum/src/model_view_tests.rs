@@ -389,18 +389,15 @@ mod computer {
         planes.management = Arc::new(ManagementPlane::new(Arc::new(Running)));
         // The screen is pinned unlocked: a locked developer machine would
         // refuse every call before it reads anything.
-        planes.computer =
-            computer_capability::computer_audit(JournalPersistence::Isolated).map(|audit| {
-                Arc::new(
-                    computer_capability::ComputerPlane::with_synthetic_driver(audit, || {
-                        computer_capability::NativeComputerPlatformDriver::default()
-                            .without_expected_post_condition()
-                    })
-                    .with_permission_liveness(computer_capability::live_for_test())
-                    .with_session_lock_for_test(Some(false))
-                    .with_app_state_source(Arc::new(Desk)),
-                )
-            });
+        planes.computer = Ok(Arc::new(
+            computer_capability::ComputerPlane::with_synthetic_driver(|| {
+                computer_capability::NativeComputerPlatformDriver::default()
+                    .without_expected_post_condition()
+            })
+            .with_permission_liveness(computer_capability::live_for_test())
+            .with_session_lock_for_test(Some(false))
+            .with_app_state_source(Arc::new(Desk)),
+        ));
         // A test build binds no release attestations, so its default admitted
         // set (`test_admitted_computer_capabilities`) is only computer.wait,
         // and an unadmitted capability is refused before dispatch. Name every

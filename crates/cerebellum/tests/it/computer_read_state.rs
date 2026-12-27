@@ -21,10 +21,10 @@ use cerebellum_computer::capture::{EnumeratedWindow, InMemoryCaptureBackend, Win
 use cerebellum_computer::platform::{PermissionLiveness, ProcessGrant};
 use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{JournalIdentity, JournalStorage};
+use cerebellum_core::journal::JournalIdentity;
 use serde_json::{json, Value};
 use support::computer::{
-    audit, grant, granted_management, identity, no_relay, ScriptedCarrier, GRANTEE,
+    activity_rows, grant, granted_management, identity, no_relay, ScriptedCarrier, GRANTEE,
     TARGET_BUNDLE_ID,
 };
 
@@ -213,15 +213,10 @@ fn chat_window() -> RawElement {
         ])
 }
 
-type Plane<S = cerebellum_core::journal::InMemoryJournalStorage> = ComputerPlane<
-    InMemoryCaptureBackend,
-    support::computer::TestRedactor,
-    cerebellum_core::journal::ValidatedSeverityTaxonomy,
-    S,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend>;
 
 fn plane(source: Arc<dyn AppStateSource>) -> Plane {
-    ComputerPlane::with_result_schema_enforcement(audit(), ResultSchemaEnforcement::Withhold)
+    ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
         .with_permission_liveness(super::support::computer::live_permissions())
         .with_app_state_source(source)
         .with_image_freshness_source(Arc::new(FixtureFreshness {
@@ -254,8 +249,8 @@ fn allowing(conversation_key: &str) -> ConsentContext {
     )
 }
 
-async fn serve<S: JournalStorage + Send + 'static>(
-    plane: &Plane<S>,
+async fn serve(
+    plane: &Plane,
     management: &Arc<ManagementPlane>,
     conversation_key: &str,
     consent: ConsentContext,
@@ -1081,7 +1076,8 @@ impl ZeroCapture for InMemoryCaptureBackend {
 async fn an_unreadable_application_is_disclosed_rather_than_shown_empty() {
     let management = granted_management().await;
     let source = FixtureSource::new(vec![]);
-    let plane = plane(source.clone());
+    let activity = ActivityLog::in_memory();
+    let plane = plane(source.clone()).with_activity(activity.clone());
 
     *source.0.lock().unwrap() = Err(AppStateReadError::Unreadable);
     let reply = serve(
@@ -1097,7 +1093,7 @@ async fn an_unreadable_application_is_disclosed_rather_than_shown_empty() {
     assert_eq!(reply["unreadable_subtrees"], 1);
     assert_eq!(reply["reason"], "application_unreadable");
 
-    let before_refusal = plane.journal_entry_count().await;
+    let before_refusal = activity_rows(&activity).len();
     *source.0.lock().unwrap() = Err(AppStateReadError::TargetGone);
     let gone = serve(
         &plane,
@@ -1110,7 +1106,19 @@ async fn an_unreadable_application_is_disclosed_rather_than_shown_empty() {
     .await;
     assert_eq!(gone["outcome"], "not_running");
     assert_eq!(gone["bundle_identity"], TARGET_BUNDLE_ID);
-    assert_eq!(plane.journal_entry_count().await, before_refusal);
+    let rows = activity_rows(&activity);
+    assert!(
+        rows[before_refusal..]
+            .iter()
+            .any(|row| row["how"] == "not_running"),
+        "{rows:?}"
+    );
+    assert!(
+        !rows[before_refusal..]
+            .iter()
+            .any(|row| row["how"] == "completed"),
+        "{rows:?}"
+    );
 
     source.replace(vec![chat_window()]);
     assert!(plane.result_schema_findings().is_empty());
@@ -1121,8 +1129,8 @@ async fn an_unreadable_application_is_disclosed_rather_than_shown_empty() {
 #[tokio::test]
 async fn an_ungranted_read_is_refused_before_anything_is_read() {
     let management = support::computer::management();
-    let plane = plane(FixtureSource::new(vec![chat_window()]));
-    let before = plane.journal_entry_count().await;
+    let activity = ActivityLog::in_memory();
+    let plane = plane(FixtureSource::new(vec![chat_window()])).with_activity(activity.clone());
     let reply = serve(
         &plane,
         &management,
@@ -1135,7 +1143,11 @@ async fn an_ungranted_read_is_refused_before_anything_is_read() {
     assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
     assert!(reply.get("state_text").is_none());
     assert_eq!(management.app_state_sessions().session_count(), 0);
-    assert_eq!(plane.journal_entry_count().await, before);
+    let rows = activity_rows(&activity);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["what"], "computer.read_state");
+    assert_eq!(rows[0]["do"], "note");
+    assert_eq!(rows[0]["how"], "consent_unavailable");
 }
 
 struct FixtureFreshness {
@@ -1278,14 +1290,12 @@ async fn bring_to_front_is_boolean_and_inert_without_an_image_request() {
         seen: Mutex::new(vec![]),
     });
     let activity = ActivityLog::in_memory();
-    let plane: Plane = ComputerPlane::with_result_schema_enforcement(
-        support::computer::audit(),
-        ResultSchemaEnforcement::Withhold,
-    )
-    .with_activity(activity.clone())
-    .with_permission_liveness(support::computer::live_permissions())
-    .with_app_state_source(FixtureSource::new(vec![chat_window()]))
-    .with_image_freshness_source(facts.clone());
+    let plane: Plane =
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
+            .with_activity(activity.clone())
+            .with_permission_liveness(support::computer::live_permissions())
+            .with_app_state_source(FixtureSource::new(vec![chat_window()]))
+            .with_image_freshness_source(facts.clone());
     let invalid = serve(
         &plane,
         &management,
@@ -1456,7 +1466,6 @@ async fn image_and_empty_reads_use_the_same_single_note() {
         }
         let activity = ActivityLog::in_memory();
         let plane: Plane = ComputerPlane::with_result_schema_enforcement(
-            support::computer::audit(),
             ResultSchemaEnforcement::Withhold,
         )
         .with_activity(activity.clone())
