@@ -122,7 +122,8 @@ pub(super) async fn real_chrome_user_click_binds_the_words_that_were_read(
                 browser_target: Some(BrowserTarget::UserBrowser),
                 machine_uuid: store.machine_uuid().unwrap().into(),
                 granted_at_ms: now,
-                expires_at_ms: Some(now + 120_000),
+                // A website permission that ends counts only for the card that gave it.
+                expires_at_ms: None,
                 card_ref: Some("fixture-shown-words".into()),
                 max_level: 3,
                 hazards: Vec::new(),
