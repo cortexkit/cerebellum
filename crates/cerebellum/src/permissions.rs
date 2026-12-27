@@ -5,17 +5,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_causes::Cause;
 use cortexkit_fleet_guard::cingulate_grant::DenyHolder;
 use serde_json::{json, Value};
+use subc_protocol::ErrorBody;
 
 use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow};
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
+use crate::causes::{before_any_change, beside, in_detail, Code};
 use crate::email_rules::shared::{self, Listed, SharedAllow, SharedDeny};
 use crate::email_rules::{self, RecipientScope};
-use crate::fleet_permissions::{Problem, BROWSER, BROWSER_NAME};
+use crate::fleet_permissions::{sentence_of, Problem, BROWSER, BROWSER_NAME};
 use crate::management::website_offer::{access_name, exact_site_label};
 use crate::management::StoredApp;
+use crate::tool_provider::send_error;
 use crate::website_access::WebsiteAccessOffer;
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
@@ -173,16 +177,12 @@ pub(crate) async fn handle(
                 "subject_names": subject_names(&container),
             })),
             Ok(None) => {
-                return crate::send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
+                let error = ErrorBody::new(
                     "not_found",
                     "No permission with this id counts on several computers. Read the list of permissions again.",
-                )
-                .await
+                );
+                let error = in_detail(error, Code::PermissionGone.cause());
+                return send_error(error, (ver, channel, epoch, corr), writer).await;
             }
             Err(problem) => Err(StoreError::Shared(problem)),
         }
@@ -223,9 +223,10 @@ pub(crate) async fn handle(
                 }
             })
             .or_else(|error| match error {
-                StoreError::HandoffOutstanding => {
-                    Ok(crate::mail_handoffs::unconfirmed_rule_removal())
-                }
+                StoreError::HandoffOutstanding => Ok(beside(
+                    crate::mail_handoffs::unconfirmed_rule_removal(),
+                    Code::MailMayStillFinish.cause(),
+                )),
                 other => Err(other),
             })
     };
@@ -234,16 +235,15 @@ pub(crate) async fn handle(
         // An unreadable inventory is not an empty inventory, and a failed
         // durable revoke must never be acknowledged as having removed access.
         Err(error) => {
-            crate::send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                error.code(),
-                &error.message(planes.management.agent_grants()),
-            )
-            .await
+            let store = planes.management.agent_grants();
+            let body = ErrorBody::new(error.code(), error.message(store));
+            // To read a list or a record again changes nothing, whatever happened.
+            let body = match method {
+                REVOKE => in_detail(body, error.cause_of_removal(store)),
+                RECORD => in_detail(body, error.trouble(store).cause()),
+                _ => body,
+            };
+            send_error(body, (ver, channel, epoch, corr), writer).await
         }
     }
 }
@@ -267,6 +267,52 @@ impl StoreError {
         match self {
             Self::Shared(problem @ Problem::LiftRequired) => problem.code(),
             _ => "permissions_unavailable",
+        }
+    }
+
+    /// What is wrong. Where health says the same, it's the same code.
+    fn trouble(&self, store: &crate::agent_grants::AgentGrants) -> Code {
+        use crate::agent_grants::AgentGrantStoreError as Error;
+        match self {
+            Self::Agent(_) if store.change_interrupted() => Code::PermissionChangeInterrupted,
+            Self::Agent(
+                Error::Unreadable { .. }
+                | Error::Corrupt { .. }
+                | Error::UnknownVersion { .. }
+                | Error::Legacy { .. },
+            ) => Code::PermissionsUnreadable,
+            Self::Agent(Error::WriteFailed { .. }) => Code::PermissionNotRemoved,
+            Self::Agent(Error::NoMachineIdentity) => Code::ComputerIdMissing,
+            Self::Agent(Error::RemovalsUnread) => Code::RemovalsStillChecked,
+            Self::EmailRules => Code::EmailPermissionsUnavailable,
+            Self::HandoffOutstanding => Code::MailMayStillFinish,
+            Self::Shared(problem) => match problem {
+                Problem::ConnectedDevicesSilent => Code::ConnectedDevicesSilent,
+                Problem::CatchingUp => Code::SharedPermissionsPaused,
+                Problem::LiftRequired => Code::DenyNeedsYourDevice,
+                Problem::Refused(_) => Code::SharedPermissionUnusable,
+                Problem::SendOutstanding => Code::MailMayStillFinish,
+                Problem::Unusable(_)
+                | Problem::NotOpened
+                | Problem::NotSaved
+                | Problem::NotRemoved(_)
+                | Problem::StillCounts => sentence_of(problem).code(),
+            },
+        }
+    }
+
+    /// Why the permission wasn't removed. Some of these are found before anything is tried.
+    /// A failed write or a part of a removal says nothing about what has changed.
+    fn cause_of_removal(&self, store: &crate::agent_grants::AgentGrants) -> Cause {
+        let cause = self.trouble(store).cause();
+        match self {
+            Self::Shared(
+                Problem::Unusable(_)
+                | Problem::NotOpened
+                | Problem::ConnectedDevicesSilent
+                | Problem::LiftRequired,
+            ) => before_any_change(cause),
+            _ => cause,
         }
     }
 

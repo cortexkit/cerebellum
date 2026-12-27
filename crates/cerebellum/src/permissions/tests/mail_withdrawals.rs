@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount, Rule};
-use crate::test_support::cause_samples;
 use crate::test_support::mail_vectors::{self, ACCOUNT, MESSAGE, SCOPE};
 
 const AGENT: &str = "settings-agent";
@@ -89,6 +88,7 @@ mod outstanding {
     use crate::email_rules::matching::SendHandoff;
     use crate::mail_handoffs::{Signal, Token};
     use crate::management_dispatch::ability_access;
+    use crate::test_support::cause_samples;
 
     const REVOKED: &str = "email_rule_00000000000000000000000000000001";
 
@@ -125,8 +125,13 @@ mod outstanding {
             operator_revoke_response(&self.planes, id).await
         }
 
-        /// What the settings of the desktop app ask.
+        /// What the settings of the desktop app get, without the causes, which the
+        /// recorded samples check.
         async fn settings(&self, method: &str, params: &Value) -> Value {
+            cause_samples::without_causes(self.whole_settings(method, params).await)
+        }
+
+        async fn whole_settings(&self, method: &str, params: &Value) -> Value {
             let mut desktop = facts(Principal::Direct);
             desktop.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
             call(&self.planes, desktop, method, params.clone()).await.1
@@ -161,9 +166,11 @@ mod outstanding {
         let f = Setup::new();
         let rule = f.allow().await;
         let outstanding = f.outstanding_send(&rule, &[&rule.rule_id]);
-        let removed = f.revoke_rule(&rule.rule_id).await;
+        let of_rule = json!({"id": rule.rule_id});
+        let (_, removed) = call(&f.planes, aggregator(), REVOKE, of_rule).await;
         let name = "permissions.revoke.save_unconfirmed";
         cause_samples::sample(name, FrameType::Response, &removed);
+        let removed = cause_samples::without_causes(removed);
         assert_eq!(removed, unconfirmed_rule_removal());
         assert!(f.rows().await.is_empty(), "the withdrawal was not saved");
         // Asking again does not turn the outstanding call into a confirmation.
@@ -179,9 +186,10 @@ mod outstanding {
 
         let _outstanding = f.outstanding_send(&rule, &[]);
         let params = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
-        let off = f.settings(ability_access::REVOKE, &params).await;
+        let off = f.whole_settings(ability_access::REVOKE, &params).await;
         let name = "ability_access.revoke.save_unconfirmed";
         cause_samples::sample(name, FrameType::Response, &off);
+        let off = cause_samples::without_causes(off);
         assert_eq!(off, unconfirmed());
         mail_vectors::recording(
             "withdrawals-unconfirmed.json",
@@ -341,9 +349,9 @@ mod outstanding {
         let off = f.settings(ability_access::REVOKE, &params).await;
         assert_eq!(off, unconfirmed());
         let params = json!({"agent_id":AGENT});
-        let during = f.settings(ability_access::LIST, &params).await;
+        let during = f.whole_settings(ability_access::LIST, &params).await;
         let of = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
-        let get = f.settings(ability_access::GET, &of).await;
+        let get = f.whole_settings(ability_access::GET, &of).await;
         drop(outstanding);
         let after = f.settings(ability_access::LIST, &params).await;
         // A build with the mail for one address lists that ability, too.
@@ -356,6 +364,7 @@ mod outstanding {
             let name = format!("ability_access.{name}.withdrawal");
             cause_samples::sample(&name, FrameType::Response, reply);
         }
+        let during = cause_samples::without_causes(during);
         mail_vectors::recording(
             "withdrawal-list.json",
             &json!([

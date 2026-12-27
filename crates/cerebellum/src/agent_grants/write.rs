@@ -124,6 +124,12 @@ impl AgentGrants {
         .then_some(super::PENDING_GRANT_RECOVERY_REMEDY)
     }
 
+    /// Whether a change was interrupted, so that nothing can be read or changed before a
+    /// restart has finished it.
+    pub(crate) fn change_interrupted(&self) -> bool {
+        self.pending_recovery_remedy().is_some()
+    }
+
     pub(crate) fn store_error_detail(&self, error: &AgentGrantStoreError) -> String {
         match self.pending_recovery_remedy() {
             Some(remedy) => format!("{error}. {remedy}"),
