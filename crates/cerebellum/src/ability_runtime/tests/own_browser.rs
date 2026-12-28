@@ -249,7 +249,7 @@ async fn invoke(
             crate::grant_enforcement::scope(
                 cancel.handle().clone(),
                 Invocation {
-                    planes,
+                    services: planes.ability_invocation(),
                     facts,
                     terminal: Arc::new(TerminalArbiter::new(request())),
                     guard: guard(),
@@ -587,7 +587,7 @@ async fn held_past_grace(hold_launch: bool, revoke: bool) {
         let result = crate::grant_enforcement::scope(
             call_cancel.clone(),
             Invocation {
-                planes: &worker_planes,
+                services: worker_planes.ability_invocation(),
                 facts: &facts,
                 terminal: worker_terminal,
                 guard,

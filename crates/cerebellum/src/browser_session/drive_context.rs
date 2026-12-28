@@ -1,4 +1,9 @@
 use super::DriverWatch;
+use cerebellum_core::call::{Call, CURRENT_CALL};
+
+pub(super) fn current_call() -> Option<Arc<dyn Call>> {
+    CURRENT_CALL.try_with(Arc::clone).ok()
+}
 use std::{cell::RefCell, sync::Arc};
 
 /// The context of one CDP driver call. `terminal` is the terminal decision of
@@ -6,7 +11,7 @@ use std::{cell::RefCell, sync::Arc};
 /// decision's dispatch gate. `watch` is the session's `DriverWatch`.
 #[derive(Clone)]
 pub(crate) struct DriveContext {
-    pub(crate) terminal: Option<Arc<crate::TerminalArbiter>>,
+    pub(crate) terminal: Option<Arc<dyn Call>>,
     pub(crate) watch: Arc<DriverWatch>,
     pub(crate) activity: std::sync::Weak<crate::browser::activity::Call>,
     pub(crate) grants: Option<Arc<crate::grant_enforcement::CallGrants>>,
@@ -26,12 +31,9 @@ impl DriveContext {
         )
     }
 
-    pub(super) fn capture(
-        terminal: Option<Arc<crate::TerminalArbiter>>,
-        watch: &Arc<DriverWatch>,
-    ) -> Self {
+    pub(super) fn capture(terminal: Option<Arc<dyn Call>>, watch: &Arc<DriverWatch>) -> Self {
         let witness = crate::browser::activity::current_witness()
-            .or_else(|| terminal.as_ref().map(|terminal| terminal.witness.clone()))
+            .or_else(|| terminal.as_ref().map(|terminal| terminal.witness().clone()))
             .unwrap_or_else(cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls);
         Self {
             terminal,
@@ -67,10 +69,7 @@ pub fn pass_effect_gate_for_test() -> bool {
 pub(crate) struct DriveScope(Option<DriveContext>);
 
 impl DriveScope {
-    pub(crate) fn enter(
-        terminal: Option<Arc<crate::TerminalArbiter>>,
-        watch: &Arc<DriverWatch>,
-    ) -> Self {
+    pub(crate) fn enter(terminal: Option<Arc<dyn Call>>, watch: &Arc<DriverWatch>) -> Self {
         Self::install(DriveContext::capture(terminal, watch))
     }
 

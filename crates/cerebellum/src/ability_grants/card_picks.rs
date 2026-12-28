@@ -17,11 +17,17 @@ use sha2::{Digest, Sha256};
 
 use super::{card_text, card_text::SectionKind, scope_keys, AppCommandReach, GrantRow, Reach};
 use crate::{
+    ability::call::AbilityCall,
     cingulate_client::desk::DeskSession,
     consent_card::{words, Phrase, Said},
-    terminal_arbiter::TerminalArbiter,
-    AcceptedBindFacts, Planes,
+    AcceptedBindFacts,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) struct PickSource<'a> {
+    pub(crate) plane: &'a crate::ability::AbilityPlane,
+    pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PickRequest {
@@ -267,11 +273,11 @@ impl OfferedPicks {
 
     /// Begin an attended turn-on only after coverage misses. A covered call
     /// does not use this path; an unsupported peer can't trigger a store read.
-    pub fn read_attended_miss<'a, F>(
+    pub(crate) fn read_attended_miss<'a, F>(
         session: &DeskSession<'_>,
-        planes: &'a Planes,
+        source: PickSource<'a>,
         facts: &'a AcceptedBindFacts,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         reach: &'a Reach,
         installed_name: F,
     ) -> impl Future<Output = Result<Self, PickError>> + use<'a, F>
@@ -294,7 +300,7 @@ impl OfferedPicks {
         async move {
             checked?;
             Self::read_from_source(
-                planes,
+                source,
                 facts,
                 gate,
                 reach,
@@ -312,10 +318,10 @@ impl OfferedPicks {
     /// Match installed app names by full identity, not just the app title.
     /// `saved` is this agent's grant, if any: the addresses it picked are
     /// offered even when the store would leave them out of its listing.
-    pub async fn read(
-        planes: &Planes,
+    pub(crate) async fn read(
+        source: PickSource<'_>,
         facts: &AcceptedBindFacts,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         reach: &Reach,
         request: PickRequest,
         saved: Option<&GrantRow>,
@@ -325,7 +331,7 @@ impl OfferedPicks {
             return Err(PickError::CardUnsupported);
         }
         Self::read_from_source(
-            planes,
+            source,
             facts,
             gate,
             reach,
@@ -339,19 +345,19 @@ impl OfferedPicks {
 
     #[allow(clippy::too_many_arguments)]
     async fn read_from_source(
-        planes: &Planes,
+        source: PickSource<'_>,
         facts: &AcceptedBindFacts,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         reach: &Reach,
         request: PickRequest,
         surface: Surface,
         saved: Option<&GrantRow>,
         installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     ) -> Result<Self, PickError> {
-        if gate.gate.stopped() {
+        if gate.stopped() {
             return Err(PickError::Stopped);
         }
-        let plane = &planes.management.abilities.abilities;
+        let plane = source.plane;
         let saved_mail = saved
             .map(|row| row.preselected_picks(reach, |_, _| true))
             .and_then(|mut picks| picks.stores.remove(Token::Mail.as_str()))
@@ -372,12 +378,12 @@ impl OfferedPicks {
                     match surface {
                         Surface::Card | Surface::LayeredCard => {
                             plane
-                                .card_choices(&planes.activity, facts, gate, token, request)
+                                .card_choices(source.activity, facts, gate, token, request)
                                 .await
                         }
                         Surface::Settings => {
                             plane
-                                .offer_choices(&planes.activity, facts, gate, token, request, saved)
+                                .offer_choices(source.activity, facts, gate, token, request, saved)
                                 .await
                         }
                     }
@@ -385,7 +391,7 @@ impl OfferedPicks {
             },
         )
         .await;
-        if gate.gate.stopped() {
+        if gate.stopped() {
             return Err(PickError::Stopped);
         }
         result

@@ -189,7 +189,8 @@ dispatch_sources = (
     "lib.rs", "planes.rs", "runtime/*", "wire.rs", "tool_provider.rs", "tool_result*", "flat_tools.rs",
     "manifest.rs", "authorization.rs", "agent_grants*", "grant_enforcement.rs",
     "permission*", "call_*",
-    "budgets.rs", "consent*", "cingulate_client/*", "terminal_arbiter.rs",
+    "budgets.rs", "consent*", "cingulate_client/*", "terminal_arbiter.rs", "terminal_arbiter/*",
+    "tool_dispatch/plane.rs",
     "ability/budgets.rs", "user_browser/budgets.rs",
     "browser/budgets.rs", "computer_capability/budgets.rs",
     "computer_capability/restore/*", "computer_capability/app_launch/*",
@@ -198,7 +199,7 @@ dispatch_sources = (
 lifecycle_sources = (
     "lib.rs", "planes.rs", "runtime/*", "main.rs", "browser_session*", "browser_launch*", "user_browser*",
     "scope_watch.rs", "consent_drain.rs", "call_record_supervisor.rs",
-    "terminal_arbiter.rs", "turn_ended.rs",
+    "terminal_arbiter.rs", "terminal_arbiter/*", "turn_ended.rs",
     "computer_capability/restore/*", "computer_capability/app_launch/*",
 )
 doctor_entry_sources = ("lib.rs", "main.rs", "doctor.rs")
@@ -239,14 +240,18 @@ standalone_sources = {
         "lib.rs", "planes.rs", "durable_formats.rs", "computer_grants*", "browser_standing_grants.rs",
         "profile/*", "profile_custody/*", "journal*",
     ),
-    "hardware_observer_health": ("lib.rs", "planes.rs", "computer_capability/*"),
+    "hardware_observer_health": (
+        "lib.rs", "planes.rs", "computer_capability/*",
+        "terminal_arbiter/computer_stop.rs", "terminal_arbiter/desktop_*.rs",
+    ),
     # Scans every tracing record of the Mail commands and their approval card
     # for draft text. It compiles to nothing without the test-support feature
     # and an app-commands review revision, which scripts/lib/test-support-gate.sh
     # supplies.
     "mail_privacy": (
         "lib.rs", "planes.rs", "email_rules*", "ability/*", "ability_use/*",
-        "ability_runtime/*", "cingulate_client/*", "test_support*",
+        "ability_runtime/*", "tool_dispatch/plane.rs", "tool_dispatch/inner.rs",
+        "tool_dispatch/ability_calls.rs", "cingulate_client/*", "test_support*",
     ),
     "manifest_flag": (
         "lib.rs", "runtime/release.rs", "runtime/servable.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",

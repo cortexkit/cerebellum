@@ -3652,8 +3652,8 @@ mod tests {
         let second = request(43, "computer.open_app", json!({"target":"fixture"}));
         let _first_cancel = planes.cancellations.register((7, 1, 42));
         let _second_cancel = planes.cancellations.register((7, 1, 43));
-        let a = super::super::computer_arrival(&first, &planes);
-        let b = super::super::computer_arrival(&second, &planes);
+        let a = super::super::computer_arrival(&first, &planes.computer_arrival_inputs());
+        let b = super::super::computer_arrival(&second, &planes.computer_arrival_inputs());
         assert!(
             a.is_some() && b.is_some(),
             "both eligible arrivals take a ticket"
@@ -4087,7 +4087,9 @@ mod tests {
         let mut session = LinuxSession::new(false, admitting(&["computer.type"]));
         session.read = Box::new(|| Box::pin(std::future::ready(Ok(wayland_session()))));
         let planes = planes_with(session);
-        let earlier = super::super::computer_arrival(&type_text(41), &planes).unwrap();
+        let earlier =
+            super::super::computer_arrival(&type_text(41), &planes.computer_arrival_inputs())
+                .unwrap();
         let (lane, _) = earlier.acquire().await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -4127,7 +4129,9 @@ mod tests {
             }
         });
         let planes = planes_with_driver(session, |session| session.driver());
-        let earlier = super::super::computer_arrival(&open_app(41), &planes).unwrap();
+        let earlier =
+            super::super::computer_arrival(&open_app(41), &planes.computer_arrival_inputs())
+                .unwrap();
         let (lane, _) = earlier.acquire().await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);

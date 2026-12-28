@@ -67,7 +67,7 @@ async fn offer_of(
         let session = desk.session(&live).await.unwrap();
         return OfferedPicks::read_attended_miss(
             &session,
-            planes,
+            planes.ability_pick_source(),
             &facts("prefrontal"),
             gate,
             &reach,
@@ -76,7 +76,7 @@ async fn offer_of(
         .await;
     }
     OfferedPicks::read(
-        planes,
+        planes.ability_pick_source(),
         &facts("prefrontal"),
         gate,
         &reach,
@@ -118,7 +118,7 @@ async fn unsupported_turn_on_refuses_before_reading_any_personal_store_or_filing
         let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
         let error = OfferedPicks::read_attended_miss(
             &session,
-            &planes,
+            planes.ability_pick_source(),
             &facts("prefrontal"),
             gate,
             &calendar_reach(),
@@ -174,7 +174,7 @@ async fn ability_turn_on_matches_the_pinned_cingulate_request() {
         let mut session = desk.session(&live).await.unwrap();
         let offer = OfferedPicks::read_attended_miss(
             &session,
-            &planes,
+            planes.ability_pick_source(),
             &facts("prefrontal"),
             Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
             &calendar_reach(),
@@ -276,7 +276,7 @@ async fn a_messages_card_checks_readiness_without_listing_a_single_chat() {
 
     let facts = facts("prefrontal");
     let listed = CallChoices {
-        planes: &planes,
+        source: planes.ability_pick_source(),
         facts: &facts,
         gate: Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
     }

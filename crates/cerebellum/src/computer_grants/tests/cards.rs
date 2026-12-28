@@ -1320,7 +1320,7 @@ async fn process_approval_keeps_watching_after_the_last_route_closes() {
     let grants = planes.management.apps.computer_grants();
     let terminal = Arc::new(crate::TerminalArbiter::new(app_request(99)));
     let cancel = CancelHandle::pending();
-    crate::CALL_TERMINAL.scope(terminal.clone(), crate::grant_enforcement::scope(cancel.clone(), async {
+    crate::terminal_arbiter::scope_call(terminal.clone(), crate::grant_enforcement::scope(cancel.clone(), async {
     let admitted = grants.require(&need, &consent, &cancel).await.unwrap();
     assert!(admitted.commit());
     assert!(terminal.gate.begin_mutation());

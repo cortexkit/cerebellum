@@ -681,7 +681,7 @@ pub(super) async fn invoke_with_args(
     crate::call_context::CALL_DEADLINE
         .scope(
             Instant::now() + Duration::from_secs(10),
-            crate::ability_use::handle(
+            crate::tool_dispatch::ability_calls::handle(
                 &frame,
                 &writer,
                 &facts,

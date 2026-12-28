@@ -26,27 +26,26 @@ use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::dispatch_witness::DispatchWitness;
 use serde_json::{json, Value};
 
+use super::call::DesktopCall;
 use super::screen_lock::ScreenWatch;
 use crate::blocking_permits::CallPermits;
 use crate::computer_capability::restore::{capture_watch_generation, WatchGeneration};
-use crate::{CancelHandle, TerminalArbiter, TerminalCause};
+use crate::{CancelHandle, TerminalCause};
 
 /// The call's terminal decision as a dispatch gate for blocking workers.
 /// A call served outside a route (a direct test of the plane) has no terminal
 /// decision, and its gate never closes.
-pub(crate) struct ArbiterGate(pub(crate) Option<Arc<TerminalArbiter>>);
+pub(crate) struct ArbiterGate(pub(crate) Option<Arc<dyn DesktopCall>>);
 
 impl MutationGate for ArbiterGate {
     fn begin_mutation(&self) -> bool {
         self.0
             .as_ref()
-            .is_none_or(|terminal| terminal.gate.begin_mutation())
+            .is_none_or(|terminal| terminal.begin_mutation().is_ok())
     }
 
     fn stopped(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|terminal| terminal.gate.stopped())
+        self.0.as_ref().is_some_and(|terminal| terminal.stopped())
     }
 }
 
@@ -55,7 +54,7 @@ struct Entry {
     pid: Option<u32>,
     bundle_identity: Option<String>,
     action: &'static str,
-    terminal: Option<Arc<TerminalArbiter>>,
+    terminal: Option<Arc<dyn DesktopCall>>,
 }
 
 impl Entry {
@@ -64,7 +63,7 @@ impl Entry {
     fn stuck(&self) -> bool {
         self.terminal
             .as_ref()
-            .is_some_and(|terminal| terminal.gate.stopped())
+            .is_some_and(|terminal| terminal.stopped())
     }
 
     fn matches(&self, pid: Option<u32>, bundle_identity: Option<&str>) -> bool {
@@ -93,7 +92,7 @@ impl ExecutionQuarantine {
         self: &Arc<Self>,
         bundle_identity: Option<String>,
         action: &'static str,
-        terminal: Option<Arc<TerminalArbiter>>,
+        terminal: Option<Arc<dyn DesktopCall>>,
     ) -> Arc<WorkerLease> {
         let watch_cutoff = capture_watch_generation();
         let id = self.next.fetch_add(1, Ordering::SeqCst);
@@ -167,11 +166,11 @@ impl WorkerLease {
         // still be able to enter, leave, or check this registry immediately.
         terminal.is_none_or(|terminal| {
             crate::computer_capability::restore::stop_late_fronting_target(
-                terminal.fronting_domain.load(Ordering::Acquire),
+                terminal.fronting_domain(),
                 grant.pid,
                 self.watch_cutoff,
                 deadline,
-                || terminal.gate.stopped() || cancel.is_cancelled(),
+                || terminal.stopped() || cancel.is_cancelled(),
             )
         })
     }
@@ -221,7 +220,7 @@ pub(crate) fn stopped_before_dispatch_reply() -> Value {
 /// What one call's blocking workers are handed, captured on the async side.
 #[derive(Clone)]
 pub(crate) struct CallWork {
-    pub(crate) terminal: Option<Arc<TerminalArbiter>>,
+    pub(crate) terminal: Option<Arc<dyn DesktopCall>>,
     cancel: CancelHandle,
     gate: Arc<dyn MutationGate>,
     process_check: Option<Arc<super::ability_reach::ProcessCheck>>,
@@ -243,7 +242,7 @@ tokio::task_local! {
 
 impl CallWork {
     pub(crate) fn new(
-        terminal: Option<Arc<TerminalArbiter>>,
+        terminal: Option<Arc<dyn DesktopCall>>,
         budget: Duration,
         lease: Option<Arc<WorkerLease>>,
         permits: Option<Arc<CallPermits>>,

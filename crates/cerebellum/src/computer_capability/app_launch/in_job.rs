@@ -2,13 +2,14 @@
 //! service doesn't offer to create the process.
 
 use super::{creation::CreateError, resume_admitted, LaunchPermit};
-use crate::{grant_enforcement::LaunchGrantWitness, CancelHandle, TerminalArbiter};
+use crate::computer_capability::call::DesktopCall;
+use crate::{grant_enforcement::LaunchGrantWitness, CancelHandle};
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub(crate) struct InJobLaunch {
-    terminal: Option<(Arc<TerminalArbiter>, LaunchPermit)>,
+    terminal: Option<(Arc<dyn DesktopCall>, LaunchPermit)>,
     cancel: CancelHandle,
     grants: LaunchGrantWitness,
     latch: Arc<LaunchLatch>,
@@ -24,7 +25,7 @@ impl InJobLaunch {
     /// `None` when the calling task has no grant that allows a launch. Call
     /// it on that task: a blocking worker can't see which grants it selected.
     pub(crate) fn capture(
-        terminal: Option<Arc<TerminalArbiter>>,
+        terminal: Option<Arc<dyn DesktopCall>>,
         cancel: CancelHandle,
         latch: Arc<LaunchLatch>,
         deadline: Instant,
@@ -47,7 +48,7 @@ impl InJobLaunch {
     }
 
     #[cfg(windows)]
-    pub(crate) fn terminal(&self) -> Option<&(Arc<TerminalArbiter>, LaunchPermit)> {
+    pub(crate) fn terminal(&self) -> Option<&(Arc<dyn DesktopCall>, LaunchPermit)> {
         self.terminal.as_ref()
     }
 

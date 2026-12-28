@@ -746,7 +746,13 @@ async fn dispatch_keyed_tool_request(
                         Err(error) => tool_provider::send_error(error, address, writer).await,
                     };
                 }
-                match crate::ability_use::check_delivery(planes, agent, &body, kept.as_ref()).await
+                match crate::ability_use::check_delivery(
+                    planes.ability_lookup(),
+                    agent,
+                    &body,
+                    kept.as_ref(),
+                )
+                .await
                 {
                     Ok(Some(refusal)) => {
                         return send_tool_response(writer, ver, channel, epoch, corr, refusal)
@@ -759,7 +765,7 @@ async fn dispatch_keyed_tool_request(
                             planes.management.agent_grants(),
                             crate::permission_cards::GrantReply::OtherConsent,
                         );
-                        return Box::pin(crate::ability_use::send_replay(
+                        return Box::pin(crate::tool_dispatch::ability_calls::send_replay(
                             planes, &facts, writer, address, result, kept, call_key,
                         ))
                         .await;
@@ -2252,7 +2258,7 @@ pub(super) async fn handle_tool_request_inner(
     }
 
     if name == flat_tools::ABILITY_USE {
-        return Box::pin(crate::ability_use::handle(
+        return Box::pin(crate::tool_dispatch::ability_calls::handle(
             &frame,
             writer,
             &accepted_facts,
@@ -2367,7 +2373,7 @@ pub(super) async fn handle_tool_request_inner(
         };
         // Only a reusable picture with page proof gets a model-facing handle.
         let mut result = user_browser::serve(
-            planes,
+            &planes.chrome_services(),
             &accepted_facts,
             writer,
             (channel, epoch, corr),
@@ -2405,10 +2411,10 @@ pub(super) async fn handle_tool_request_inner(
         };
     }
     let dispatch = match translated.as_ref() {
-        Some(dispatch) => crate::ability_runtime::PlaneDispatch::Flat(dispatch),
-        None => crate::ability_runtime::PlaneDispatch::Legacy { name, arguments },
+        Some(dispatch) => plane::PlaneDispatch::Flat(dispatch),
+        None => plane::PlaneDispatch::Legacy { name, arguments },
     };
-    use crate::ability_runtime::{PlaneCall, SeamOutcome};
+    use plane::{PlaneCall, SeamOutcome};
     let reply = Box::pin(
         PlaneCall::direct(planes, &accepted_facts, (channel, epoch, corr), call).dispatch(dispatch),
     )
@@ -2666,7 +2672,7 @@ async fn serve_browser_with_consent_inner(
     use cingulate_client::desk::{Ending, InCall, LetGo};
     let live = match browser_consent::live_for_conversation(
         facts,
-        planes,
+        &planes.routes,
         request.0,
         request.1,
         conversation_key,
@@ -3133,3 +3139,7 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 }
 
 pub(super) use crate::runtime::replies::{flow_parent_refusal, session_flow_refusal};
+pub(crate) mod ability_calls;
+#[cfg(any(test, ability_package_host_reviewed))]
+pub(crate) mod inner;
+pub(crate) mod plane;

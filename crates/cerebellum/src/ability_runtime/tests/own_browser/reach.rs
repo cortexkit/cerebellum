@@ -166,7 +166,8 @@ impl Blocks {
         let facts = attended_facts();
         planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
         Self {
-            browser: BrowserRun::new(&planes, facts.identity.clone()).unwrap(),
+            browser: BrowserRun::new(planes.ability_invocation().browser, facts.identity.clone())
+                .unwrap(),
             planes,
             facts,
             guard: guard(),
@@ -247,7 +248,7 @@ async fn install_check_package_reads_title_in_its_own_browser() {
                         Arc::new(planes.health.enter_request()),
                         crate::grant_enforcement::scope(
                             cancel.handle().clone(),
-                            crate::ability_use::handle(
+                            crate::tool_dispatch::ability_calls::handle(
                                 &request(),
                                 &writer,
                                 &facts,

@@ -2,7 +2,9 @@ use super::*;
 use crate::computer::dispatch::{
     not_fronted_reason, HardwareInputSnapshot, NotFrontedReason, RestoreStatus,
 };
+use crate::egress::request_id;
 use crate::terminal_arbiter::{run_arbitrated_route, CallStep, HeldState, ReleaseJob};
+use crate::TerminalArbiter;
 use crate::{control_flags, handle_frame, management, ModuleError, Planes, PROTOCOL_VERSION};
 use cerebellum_computer::fronting_clock::{advance, FakeClock};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};

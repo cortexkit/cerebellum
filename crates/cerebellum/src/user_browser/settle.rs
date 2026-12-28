@@ -9,7 +9,7 @@ pub(super) async fn observe(
     tab: &str,
     document: &Document,
 ) -> Result<bool, Value> {
-    let ms = context.planes.browser.navigation_settle_limit().min(30_000);
+    let ms = context.planes.navigation_settle_limit.min(30_000);
     let observed = context
         .cdp(
             tab,

@@ -1,0 +1,63 @@
+//! Call operations used by ability invocations and their host commands.
+
+use std::sync::Arc;
+
+use cerebellum_core::call::Call;
+
+tokio::task_local! {
+    pub(crate) static ABILITY_CALL: Arc<dyn AbilityCall>;
+}
+
+#[cfg(ability_package_host_reviewed)]
+pub(crate) type BlockFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = crate::ability_runtime::BlockReply> + Send>>;
+
+pub(crate) trait AbilityCall: Call {
+    fn answered_by_cancel(&self) -> bool;
+    fn begin_own_browser_startup(&self) -> bool;
+    fn finish_own_browser_startup(&self, reply: Option<&serde_json::Value>);
+    fn has_chosen(&self) -> bool;
+    fn note_host_command(&self);
+    fn watch_reply(&self) -> tokio::sync::oneshot::Receiver<bool>;
+
+    #[cfg(ability_package_host_reviewed)]
+    fn register_packaged_invocation(&self);
+    #[cfg(ability_package_host_reviewed)]
+    fn begin_ability_block(
+        &self,
+        witness: cerebellum_core::dispatch_witness::DispatchWitness,
+    ) -> bool;
+    #[cfg(ability_package_host_reviewed)]
+    fn finish_ability_block(
+        &self,
+        body: Option<&serde_json::Value>,
+        progress_dispatched: bool,
+        plane_dispatched: bool,
+    ) -> (bool, bool);
+    #[cfg(ability_package_host_reviewed)]
+    fn ability_launch_dispatch(&self) -> Option<bool>;
+    #[cfg(ability_package_host_reviewed)]
+    fn scope_block(self: Arc<Self>, block: BlockFuture) -> BlockFuture;
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn stop_cause(&self) -> Option<cerebellum_core::call::TerminalCause>;
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn request_identity(&self) -> (u16, u32, u64);
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn check_mutation(
+        self: Arc<Self>,
+        cutoff: tokio::time::Instant,
+    ) -> crate::terminal_arbiter::CheckedMutation;
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn ordinary_grants_live(&self) -> bool;
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn rule_save(&self) -> &crate::mail_rule_save::RuleSave;
+    #[cfg(all(test, mail_reviewed))]
+    fn mail_evidence_for_test(&self) -> (bool, bool);
+    #[cfg(all(test, mail_reviewed))]
+    fn track_consent_for_test(
+        &self,
+        desk: Arc<crate::cingulate_client::desk::ConsentDesk>,
+        ask_id: &str,
+    );
+}

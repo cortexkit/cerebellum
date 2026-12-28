@@ -1580,10 +1580,10 @@ where
             if let Some(terminal) = &work.terminal {
                 let outcome = ticket.outcome();
                 let permit = work.permits().and_then(|permits| permits.take_release());
-                terminal.set_release(async move {
+                terminal.set_release(Box::pin(async move {
                     let _permit = permit;
                     outcome.await
-                });
+                }));
             }
             Some(ticket)
         } else {
@@ -1854,36 +1854,30 @@ mod tests {
                 crate::computer_grants::tests::app_request(99),
             ));
             let cancel = crate::CancelHandle::pending();
-            crate::CALL_TERMINAL
-                .scope(
-                    terminal.clone(),
-                    crate::grant_enforcement::scope(cancel, async {
-                        require_app_grant(
-                            &planes.management,
-                            &executable,
-                            &consent.caller,
-                            &target,
-                        )
+            crate::terminal_arbiter::scope_call(
+                terminal.clone(),
+                crate::grant_enforcement::scope(cancel, async {
+                    require_app_grant(&planes.management, &executable, &consent.caller, &target)
                         .unwrap();
-                        assert!(terminal.gate.begin_mutation());
-                        if let Some(generation) = generation {
-                            code.generation.store(generation, Relaxed);
-                        } else {
-                            planes
-                                .management
-                                .apps
-                                .computer_grants()
-                                .revoke_process_scopes(|scope| {
-                                    Some(scope) == consent.caller.scope.as_ref()
-                                });
-                        }
-                        assert!(
-                            !terminal.gate.begin_mutation(),
-                            "no post after exit, PID reuse or revocation"
-                        );
-                    }),
-                )
-                .await;
+                    assert!(terminal.gate.begin_mutation());
+                    if let Some(generation) = generation {
+                        code.generation.store(generation, Relaxed);
+                    } else {
+                        planes
+                            .management
+                            .apps
+                            .computer_grants()
+                            .revoke_process_scopes(|scope| {
+                                Some(scope) == consent.caller.scope.as_ref()
+                            });
+                    }
+                    assert!(
+                        !terminal.gate.begin_mutation(),
+                        "no post after exit, PID reuse or revocation"
+                    );
+                }),
+            )
+            .await;
         }
     }
 

@@ -514,7 +514,7 @@ async fn dispatch(
     (frame, writer): (&Frame, &mpsc::Sender<Frame>),
 ) -> Result<Option<Value>, StoreError> {
     let pressed_at = crate::wall_clock_ms();
-    crate::ability_catalog::reconcile_in_call(planes).await;
+    crate::ability_catalog::reconcile_in_call(planes.catalog.as_deref()).await;
     let store = planes
         .management
         .abilities
@@ -522,7 +522,7 @@ async fn dispatch(
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;
     if method == LIST {
-        let catalog = reconcile::installations(planes)?;
+        let catalog = reconcile::installations(planes.catalog.as_deref())?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let abilities =
             listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
@@ -532,7 +532,7 @@ async fn dispatch(
         }})));
     }
     if method == GUIDES {
-        let catalog = reconcile::installations(planes)?;
+        let catalog = reconcile::installations(planes.catalog.as_deref())?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let guides = listing::turned_on_guides(store, planes, catalog, params.agent_id)?;
         return Ok(Some(json!({"result": {"guides": guides}})));
@@ -550,7 +550,7 @@ async fn dispatch(
         return call.run_items(store, params.agent_id, items).await;
     }
 
-    let catalog = reconcile::catalog(planes, params.ability)?;
+    let catalog = reconcile::catalog(planes.catalog.as_deref(), params.ability)?;
     let publish = |change| planes.calls.events.ability_access_changed(change);
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
@@ -604,7 +604,12 @@ async fn dispatch(
                     params.agent_id,
                     params.ability,
                     || {
-                        lookup::find(planes, params.ability).map(|resolved| {
+                        lookup::find(
+                            planes.catalog.as_deref(),
+                            &planes.management.abilities,
+                            params.ability,
+                        )
+                        .map(|resolved| {
                             package = Some(resolved);
                         })
                     },
@@ -693,15 +698,20 @@ async fn dispatch(
         }
     };
     let saved = grant.row.as_ref();
-    let mut offer =
-        match OfferedPicks::read(planes, facts, gate, &version.reach, request, saved, |_| {
-            None
-        })
-        .await
-        {
-            Ok(offer) => offer,
-            Err(error) => return Ok(why::unoffered(error)),
-        };
+    let mut offer = match OfferedPicks::read(
+        planes.ability_pick_source(),
+        facts,
+        gate,
+        &version.reach,
+        request,
+        saved,
+        |_| None,
+    )
+    .await
+    {
+        Ok(offer) => offer,
+        Err(error) => return Ok(why::unoffered(error)),
+    };
     // A saved grant, whether it still covers or not, comes back with explicit
     // picks for the scopes it already named that would otherwise start from a
     // default such as "All chats", and for any scope it picked with an earlier
@@ -763,7 +773,13 @@ fn resolve_named(
         match store.resolve_named(
             agent_id,
             ability,
-            || lookup::find(planes, ability),
+            || {
+                lookup::find(
+                    planes.catalog.as_deref(),
+                    &planes.management.abilities,
+                    ability,
+                )
+            },
             // The store owns and invalidates its pending turn-on offers under the lock.
             |_: &str| Default::default(),
             |change| planes.calls.events.ability_access_changed(change),

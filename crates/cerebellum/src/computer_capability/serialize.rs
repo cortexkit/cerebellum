@@ -160,9 +160,19 @@ pub(super) fn take_position() -> Option<ConversationPosition> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) struct ArrivalInputs<'a> {
+    pub(crate) routes: &'a crate::RouteBindings,
+    pub(crate) computer: Option<&'a super::RunningComputerPlane>,
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) computer_admitted: &'a std::collections::BTreeSet<String>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) computer_for_test: Option<&'a super::ScriptedComputerPlane>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn arrival_candidate(
     frame: &subc_protocol::Frame,
-    planes: &crate::Planes,
+    planes: &ArrivalInputs<'_>,
 ) -> Option<(
     Servable,
     String,
@@ -228,10 +238,10 @@ fn arrival_candidate(
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) fn arrive(
     frame: &subc_protocol::Frame,
-    planes: &crate::Planes,
+    planes: &ArrivalInputs<'_>,
 ) -> Option<ConversationPosition> {
     let (capability, conversation, position) = arrival_candidate(frame, planes)?;
-    let plane = planes.computer.as_ref().ok()?;
+    let plane = planes.computer?;
     #[cfg(windows)]
     if super::permissions::refusal(capability.capability(), plane.permissions.startup_report())
         .is_some()
@@ -250,7 +260,6 @@ pub(crate) fn arrive(
     #[cfg(all(test, target_os = "macos"))]
     let serializer = planes
         .computer_for_test
-        .as_ref()
         .map_or(serializer, |plane| &plane.serializer);
     Some(serializer.arrive(conversation, position))
 }

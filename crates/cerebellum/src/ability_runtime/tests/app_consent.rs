@@ -146,7 +146,7 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
                     crate::grant_enforcement::scope(
                         cancel.handle().clone(),
                         Invocation {
-                            planes: &planes,
+                            services: planes.ability_invocation(),
                             facts: &facts,
                             terminal: Arc::new(TerminalArbiter::new(frame)),
                             guard,

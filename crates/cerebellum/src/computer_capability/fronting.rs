@@ -40,12 +40,12 @@ use cerebellum_computer::platform::{
 use cerebellum_core::config::AppUse;
 use serde_json::{json, Value};
 
+use super::call::DesktopCall;
 use crate::computer_capability::budgets::{FRONTING_LOCK_WAIT_MS, FRONT_WAIT_MS, RESTORE_AX_MS};
 use crate::computer_capability::restore::{
     FrontingLockGuard, FrontingMode, FrontingPurpose, RestoreCell, RestoreDecided, RestoreHost,
     RestoreObligation,
 };
-use crate::terminal_arbiter::TerminalArbiter;
 
 /// How fast the observer must report input that is not ours while a front is
 /// prepared, in milliseconds: the bound the fronted image read uses.
@@ -772,7 +772,7 @@ fn with_restore_budget(
 
 /// What a temporary front's obligation carries before it is registered.
 pub(crate) struct ObligationParts {
-    pub(crate) terminal: Arc<TerminalArbiter>,
+    pub(crate) terminal: Arc<dyn DesktopCall>,
     pub(crate) lock: Option<FrontingLockGuard>,
     pub(crate) target_name: String,
     pub(crate) mode: FrontingMode,
@@ -1327,7 +1327,7 @@ impl FrontedDispatchHooks for CellHooks {
         let parts = state.parts.as_ref()?;
         let effects = parts.front_effects.clone();
         #[cfg(any(test, feature = "desk-probe"))]
-        let witness = parts.terminal.witness.clone();
+        let witness = parts.terminal.witness().clone();
         drop(state);
         if let Some(effects) = effects {
             return effects.permit();
@@ -2048,7 +2048,7 @@ where
         let front_effects = super::element_actions::ElementEffects::new(
             work.clone(),
             work.gate_for(call.grant),
-            terminal.witness.clone(),
+            terminal.witness().clone(),
         );
         let parts = ObligationParts {
             terminal,

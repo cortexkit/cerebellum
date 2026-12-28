@@ -172,6 +172,8 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/computer_capability/app_launch/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum/src/terminal_arbiter/desktop_launch.rs \
+    browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/planes.rs \
     browser_own_golden browser_session_wire computer_grant_store_health conformance flow_live format_floor hardware_observer_health it mail_privacy scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/website_grants/mod.rs \

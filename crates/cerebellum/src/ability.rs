@@ -1,6 +1,7 @@
 //! Internal readers and pick listings for personal-data abilities.
 
 pub(crate) mod budgets;
+pub(crate) mod call;
 
 use std::sync::Arc;
 
@@ -17,12 +18,12 @@ use serde_json::{json, Value};
 use crate::ability_source::UnitKind;
 
 use crate::{
+    ability::call::AbilityCall,
     ability_grants::{
         card_picks::{PickError, PickRequest},
         card_text, GuardRefusal, InvocationGuard,
     },
     ability_source::{QueueError, Source, SourceUnits},
-    terminal_arbiter::TerminalArbiter,
     AcceptedBindFacts,
 };
 
@@ -345,7 +346,7 @@ impl AbilityPlane {
 
     pub(crate) async fn read_guarded(
         &self,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         call: StoreCall<'_>,
         guard: &InvocationGuard,
         on_commit: impl FnOnce(),
@@ -408,7 +409,7 @@ impl AbilityPlane {
         &self,
         log: &ActivityLog,
         facts: &AcceptedBindFacts,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         token: Token,
         request: PickRequest,
         saved: Vec<String>,
@@ -429,7 +430,7 @@ impl AbilityPlane {
         &self,
         log: &ActivityLog,
         facts: &AcceptedBindFacts,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         token: Token,
         request: PickRequest,
     ) -> Result<Vec<ScopeChoice>, PickError> {
@@ -447,7 +448,7 @@ impl AbilityPlane {
         &self,
         log: &ActivityLog,
         facts: &AcceptedBindFacts,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         token: Token,
         operation: ReadOperation,
     ) -> Result<ReadReply, PickError> {
@@ -462,7 +463,7 @@ impl AbilityPlane {
         }
         let result = self.read(token, gate.clone(), operation, || Ok(())).await;
         let (how, count) = match &result {
-            _ if gate.gate.stopped() => ("stopped", None),
+            _ if gate.stopped() => ("stopped", None),
             Err(error) => (error.wire().0, None),
             Ok(None) => ("stopped", None),
             Ok(Some(ReadReply::OfferChoices(choices))) => ("ok", Some(choices.len())),
@@ -476,7 +477,7 @@ impl AbilityPlane {
             how,
             count,
         );
-        if gate.gate.stopped() {
+        if gate.stopped() {
             return Err(PickError::Stopped);
         }
         match result {
@@ -490,7 +491,7 @@ impl AbilityPlane {
     async fn read(
         &self,
         token: Token,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         operation: ReadOperation,
         commit: impl FnOnce() -> Result<(), Refusal>,
     ) -> ReadResult {
@@ -507,7 +508,7 @@ impl AbilityPlane {
                 if let Some(hook) = &self.before_read {
                     hook();
                 }
-                if gate.gate.stopped() {
+                if gate.stopped() {
                     Ok(None)
                 } else if let Err(refusal) = commit() {
                     Err(refusal)

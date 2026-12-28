@@ -323,9 +323,7 @@ pub use cerebellum_core::principal::{trust_for_principal, PrincipalTrust};
 use egress::{drive_connection, request_id, ConnectionDeadlines};
 use request_cancellations::{RequestCancellationGuard, RequestCancellations};
 use terminal_arbiter::run_arbitrated_route;
-pub use terminal_arbiter::{
-    CallStep, DispatchGate, HeldState, TerminalArbiter, TerminalCause, CALL_TERMINAL,
-};
+pub use terminal_arbiter::{CallStep, DispatchGate, HeldState, TerminalArbiter, TerminalCause};
 pub use wire::{build_error_frame, control_flags};
 
 const DEFAULT_MODULE_ID: &str = "cerebellum";
@@ -1997,7 +1995,7 @@ fn consent_context(
     channel: u16,
     epoch: u32,
 ) -> computer_grants::ConsentContext {
-    ability_runtime::plane_consent_context(
+    tool_dispatch::plane::plane_consent_context(
         planes,
         facts,
         (channel, epoch),
@@ -2306,7 +2304,9 @@ fn prepare_module(
     ));
     if real_module {
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
-            config, &planes,
+            config,
+            planes.management.abilities.ability_grants.as_ref(),
+            &planes.calls,
         )));
         #[cfg(all(target_os = "macos", mail_address_reviewed))]
         {
@@ -3415,7 +3415,8 @@ async fn handle_frame(
                 frame.header.corr,
             ));
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            let computer_arrival = computer_capability::computer_arrival(&frame, planes);
+            let computer_arrival =
+                computer_capability::computer_arrival(&frame, &planes.computer_arrival_inputs());
             let browser_arrival = browser_queue::arrive(&frame, planes);
             let guard = Arc::new(planes.health.enter_request());
             let writer = writer.clone();
@@ -3532,7 +3533,14 @@ async fn handle_route_request(
         return Box::pin(wire::automations_discovery::serve(&frame, writer, planes)).await;
     }
     if ability_catalog::handles(&frame, &facts) {
-        return Box::pin(ability_catalog::handle(&frame, writer, &facts, planes)).await;
+        return Box::pin(ability_catalog::handle(
+            &frame,
+            writer,
+            &facts,
+            planes.catalog.as_deref(),
+            &planes.egress_deadlines,
+        ))
+        .await;
     }
     if facts.surface == RouteSurface::Management
         && management_dispatch::refuses_image_resolve(&frame, &facts)
@@ -3883,7 +3891,14 @@ async fn dispatch_bound_route(
             Box::pin(agent_data::handle(&frame, writer, facts, planes)).await
         }
         RouteSurface::CatalogConsumer => {
-            Box::pin(ability_catalog::handle(&frame, writer, facts, planes)).await
+            Box::pin(ability_catalog::handle(
+                &frame,
+                writer,
+                facts,
+                planes.catalog.as_deref(),
+                &planes.egress_deadlines,
+            ))
+            .await
         }
         // Boxed for the same stack-frame reason as the route worker's handler.
         RouteSurface::Tools => {

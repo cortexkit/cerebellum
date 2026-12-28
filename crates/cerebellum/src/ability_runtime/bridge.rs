@@ -14,16 +14,21 @@ tokio::task_local! {
     pub(crate) static AFTER_BLOCK_REPLY: Box<dyn Fn() + Send>;
 }
 
+#[cfg(test)]
+use super::PlaneCall;
 use super::{
-    inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind},
+    inner::{
+        AdmissionRefusal, AdmittedBlock, Host, InvocationMarks, Kind, Request as InnerRequest,
+    },
     own_browser::{self, BrowserRun, OwnBrowser},
     plane::{CommitFacts, BLOCK_COMMIT},
     reply::packaged::{self, Answer, Ending, Vocabulary},
-    request, Failure, PlaneCall, Progress, SeamOutcome,
+    request, Failure, Progress, SeamOutcome,
 };
+use crate::ability::call::AbilityCall;
 use crate::{
     ability_catalog::copy_store::LoadedCopy, ability_grants::InvocationGuard, AcceptedBindFacts,
-    CancelHandle, Planes, TerminalArbiter,
+    CancelHandle,
 };
 
 pub(crate) const INFLIGHT_GRACE: Duration = Duration::from_secs(2);
@@ -71,10 +76,21 @@ impl CallHandler for Handler {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct InvocationServices {
+    pub(crate) host: Host,
+    pub(crate) routes: Arc<crate::RouteBindings>,
+    pub(crate) browser: own_browser::BrowserServices,
+    pub(crate) stores: Arc<crate::management::ManagementPlane>,
+    pub(crate) computer: Option<Arc<crate::computer_capability::RunningComputerPlane>>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) scripted_computer: Option<Arc<crate::computer_capability::ScriptedComputerPlane>>,
+}
+
 pub(crate) struct Invocation<'a> {
-    pub(crate) planes: &'a Planes,
+    pub(crate) services: InvocationServices,
     pub(crate) facts: &'a AcceptedBindFacts,
-    pub(crate) terminal: Arc<TerminalArbiter>,
+    pub(crate) terminal: Arc<dyn AbilityCall>,
     pub(crate) guard: Arc<InvocationGuard>,
     pub(crate) cancel: Option<CancelHandle>,
     pub(crate) deadline: Instant,
@@ -114,7 +130,7 @@ impl Invocation<'_> {
         progress: &mut Progress,
     ) -> Result<Value, Failure> {
         self.guard.check()?;
-        let browser = BrowserRun::new(self.planes, self.facts.identity.clone())?;
+        let browser = BrowserRun::new(self.services.browser.clone(), self.facts.identity.clone())?;
         let (sender, mut requests) = mpsc::unbounded_channel();
         let cancel = Cancel::new();
         let sandbox_cancel = cancel.clone();
@@ -172,11 +188,11 @@ impl Invocation<'_> {
                         answer: Answer::error("internal_failure", "the inner call worker did not finish"),
                         delivered: None,
                     });
-                    job.record_result(Some(&self.terminal), progress, &result);
+                    job.record_result(Some(self.terminal.as_ref()), progress, &result);
                     if let Some(slot) = job.slot.take() {
                         ending = complete_slot(&self.guard, slot, result.answer);
                          if let (None, Some((identity, plane, value))) = (&ending, result.delivered) {
-                             marks.delivered(self.planes, &identity, plane, &value);
+                             marks.delivered(&self.services.host, &identity, plane, &value);
                          }
                          #[cfg(test)]
                          if ending.is_none() {
@@ -204,18 +220,18 @@ impl Invocation<'_> {
             request.slot.abort("ability_suppressed");
         }
         let grace_expired = match pending {
-            Some(job) => job.finish(Some(&self.terminal), progress).await,
+            Some(job) => job.finish(Some(self.terminal.as_ref()), progress).await,
             None => false,
         };
-        browser.finish(&self.terminal, grace_expired).await;
-        marks.finish(self.planes, self.facts, ()).await;
+        browser.finish(self.terminal.as_ref(), grace_expired).await;
+        marks.finish(&self.services.host, self.facts, ()).await;
 
         if let Ok(Some(outcome)) = &outcome {
             progress.host_calls = outcome.host_calls;
         }
         if stopped
             || self.cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
-            || self.terminal.gate.stopped()
+            || self.terminal.stopped()
         {
             return Err(Failure::Stopped);
         }
@@ -263,7 +279,7 @@ impl Invocation<'_> {
             Err(reason) => return Err((slot, reason)),
         };
 
-        let planes = self.planes.clone();
+        let services = self.services.clone();
         let browser = Arc::clone(browser);
         let mut facts = self.facts.clone();
         let conversation_key = facts.identity.conversation_key.clone();
@@ -294,14 +310,13 @@ impl Invocation<'_> {
             .ok();
         #[cfg(test)]
         let fake_windows_launch = tests::FAKE_WINDOWS_LAUNCH.try_with(Arc::clone).ok();
-        let job = crate::grant_enforcement::inherit(crate::CALL_TERMINAL.scope(
-            Arc::clone(&terminal),
+        let job = crate::grant_enforcement::inherit(terminal.clone().scope_block(Box::pin(
             BLOCK_COMMIT.scope(
                 Arc::clone(&commit),
                 crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
                     match kind {
                         CallKind::Store => BlockReply::answer(
-                            Box::pin(store(&planes, terminal, &guard, &args)).await,
+                            Box::pin(store(&services.stores, terminal, &guard, &args)).await,
                         ),
                         CallKind::Computer | CallKind::Browser => {
                             #[cfg(test)]
@@ -314,9 +329,11 @@ impl Invocation<'_> {
                                 Kind::OwnBrowser
                             };
                             let observation = crate::tool_dispatch::CallObservation::new();
-                            let call = PlaneCall {
+                            let call = InnerRequest {
                                 conversation_key: &conversation_key,
-                                ..PlaneCall::direct(&planes, &facts, request_key, &observation)
+                                facts: &facts,
+                                address: request_key,
+                                observation: &observation,
                             };
                             if matches!(kind, Kind::OwnBrowser) {
                                 crate::codemode::CALL_MODE
@@ -327,14 +344,15 @@ impl Invocation<'_> {
                                             crate::permission_scope::WORKER_HOLDER.scope(
                                                 worker_holder,
                                                 Box::pin(plane(
-                                                    call, &guard, kind, &args, &browser,
+                                                    &services, call, &guard, kind, &args, &browser,
                                                 )),
                                             ),
                                         ),
                                     )
                                     .await
                             } else {
-                                let block = Box::pin(plane(call, &guard, kind, &args, &browser));
+                                let block =
+                                    Box::pin(plane(&services, call, &guard, kind, &args, &browser));
                                 #[cfg(test)]
                                 if let Some(limit) = computer_park_limit {
                                     return crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
@@ -347,7 +365,7 @@ impl Invocation<'_> {
                     }
                 }),
             ),
-        ));
+        )));
         Ok(Pending {
             slot: Some(slot),
             task: match route_guard {
@@ -385,7 +403,7 @@ fn complete_slot(guard: &InvocationGuard, slot: Slot, answer: Answer) -> Option<
     }
 }
 
-struct BlockReply {
+pub(crate) struct BlockReply {
     dispatched: bool,
     answer: Answer,
     delivered: Option<(
@@ -435,7 +453,7 @@ impl Pending {
 
     fn record_result(
         &self,
-        terminal: Option<&TerminalArbiter>,
+        terminal: Option<&dyn AbilityCall>,
         progress: &mut Progress,
         result: &BlockReply,
     ) {
@@ -458,7 +476,7 @@ impl Pending {
         (&mut pending.as_mut().expect("in-flight call").task).await
     }
 
-    async fn finish(mut self, terminal: Option<&TerminalArbiter>, progress: &mut Progress) -> bool {
+    async fn finish(mut self, terminal: Option<&dyn AbilityCall>, progress: &mut Progress) -> bool {
         if let Some(slot) = self.slot.take() {
             slot.abort("ability_suppressed");
         }
@@ -473,7 +491,7 @@ impl Pending {
                 )),
             ),
             Err(_) => {
-                let launch = terminal.and_then(TerminalArbiter::ability_launch_dispatch);
+                let launch = terminal.and_then(AbilityCall::ability_launch_dispatch);
                 self.record_progress(
                     progress,
                     launch.unwrap_or_else(|| self.commit.mutation_committed()),
@@ -487,7 +505,8 @@ impl Pending {
 }
 
 async fn plane(
-    call: PlaneCall<'_>,
+    services: &InvocationServices,
+    call: InnerRequest<'_>,
     guard: &Arc<InvocationGuard>,
     kind: Kind,
     args: &Value,
@@ -497,15 +516,14 @@ async fn plane(
         Kind::Computer => "app",
         Kind::OwnBrowser => "site",
     };
-    let answer = match AdmittedBlock::admit(call.planes, call.facts, kind, args) {
+    let answer = match AdmittedBlock::admit(&services.host, call.facts, kind, args) {
         Ok(block) if matches!(kind, Kind::OwnBrowser) => {
-            let inner = own_browser::inner_call(&call, guard);
-            if let Err(answer) = Box::pin(browser.prepare(&inner, guard, &block)).await {
+            if let Err(answer) = Box::pin(browser.prepare(services, call, guard, &block)).await {
                 return BlockReply::answer(answer);
             }
-            let mut reply = Box::pin(block.dispatch(inner, guard, None)).await;
+            let mut reply = Box::pin(block.dispatch(&services.host, call, guard, None)).await;
             Box::pin(browser.check_action_reply(guard, &block, &mut reply.result)).await;
-            if own_browser::inner_call(&call, guard).suppressed(true) {
+            if own_browser::suppressed(&services.routes, call) {
                 reply.result.outcome = SeamOutcome::Suppressed;
             }
             return plane_reply(reply, Vocabulary::Browser, reach);
@@ -520,7 +538,7 @@ async fn plane(
                     "ability_action_not_allowed",
                 )));
             };
-            let Ok(plane) = &call.planes.computer else {
+            let Some(plane) = &services.computer else {
                 return BlockReply::answer(Answer::error(
                     "computer_plane_unavailable",
                     "the computer plane could not be built on this host",
@@ -535,10 +553,10 @@ async fn plane(
             let vocabulary = Vocabulary::Computer(capability_id);
             let picks = guard.reach().apps().unwrap_or_default();
             #[cfg(all(test, target_os = "macos"))]
-            let resolution = if let Some(scripted) = &call.planes.computer_for_test {
+            let resolution = if let Some(scripted) = &services.scripted_computer {
                 scripted
                     .ability_app_target(
-                        &call.planes.management,
+                        &services.stores,
                         call.conversation_key,
                         servable.capability(),
                         arguments,
@@ -548,7 +566,7 @@ async fn plane(
             } else {
                 plane
                     .ability_app_target(
-                        &call.planes.management,
+                        &services.stores,
                         call.conversation_key,
                         servable.capability(),
                         arguments,
@@ -559,7 +577,7 @@ async fn plane(
             #[cfg(not(all(test, target_os = "macos")))]
             let resolution = plane
                 .ability_app_target(
-                    &call.planes.management,
+                    &services.stores,
                     call.conversation_key,
                     servable.capability(),
                     arguments,
@@ -578,7 +596,7 @@ async fn plane(
                 }
                 Err(_) => return BlockReply::answer(Answer::Abort(Ending::out_of_reach(reach))),
             };
-            let reply = Box::pin(block.dispatch(call, guard, expected)).await;
+            let reply = Box::pin(block.dispatch(&services.host, call, guard, expected)).await;
             return plane_reply(reply, vocabulary, reach);
         }
         Err(AdmissionRefusal::ActionNotAllowed) => {
@@ -605,7 +623,22 @@ pub(super) async fn browser_block_for_test(
     args: &Value,
     browser: &Arc<OwnBrowser>,
 ) -> (Answer, bool, bool) {
-    let reply = Box::pin(plane(call, guard, Kind::OwnBrowser, args, browser)).await;
+    let services = call.planes.ability_invocation();
+    let call = InnerRequest {
+        facts: call.facts,
+        address: call.request,
+        conversation_key: call.conversation_key,
+        observation: call.observation,
+    };
+    let reply = Box::pin(plane(
+        &services,
+        call,
+        guard,
+        Kind::OwnBrowser,
+        args,
+        browser,
+    ))
+    .await;
     (reply.answer, reply.dispatched, reply.delivered.is_some())
 }
 
@@ -629,8 +662,8 @@ fn plane_reply(
 }
 
 async fn store(
-    planes: &Planes,
-    terminal: Arc<TerminalArbiter>,
+    stores: &crate::management::ManagementPlane,
+    terminal: Arc<dyn AbilityCall>,
     guard: &InvocationGuard,
     args: &Value,
 ) -> Answer {
@@ -638,8 +671,7 @@ async fn store(
         Ok(call) => call,
         Err(reason) => return Answer::Abort(reason),
     };
-    match planes
-        .management
+    match stores
         .abilities
         .abilities
         .read_guarded(terminal, call, guard, || {})

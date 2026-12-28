@@ -14,7 +14,9 @@ use cerebellum_ability::package::{
 };
 
 use super::reconcile::{builtin, catalog, SelectedCopy, SelectionError};
-use crate::{ability::AbilityPlane, ability_grants::StoreError, Planes};
+use crate::{
+    ability::AbilityPlane, ability_access::managed::Abilities, ability_grants::StoreError,
+};
 
 #[cfg(feature = "test-support")]
 mod packaged;
@@ -127,17 +129,21 @@ pub(crate) enum ResolutionError {
 /// Look up one name. A caller that pairs the answer with saved permissions
 /// holds the catalog's `serving` guard. This may run under the lock of the
 /// permission store and doesn't enter that store.
-pub(crate) fn find(planes: &Planes, name: &str) -> Lookup<ResolvedPackage, ResolutionError> {
+pub(crate) fn find(
+    consumer: Option<&super::Consumer>,
+    abilities: &Abilities,
+    name: &str,
+) -> Lookup<ResolvedPackage, ResolutionError> {
     if builtin(name) {
         // The build reserves the names of all its built-in abilities, so one
         // that it doesn't offer is never an uninstalled package.
-        return builtins(&planes.management.abilities.abilities)
+        return builtins(&abilities.abilities)
             .find(|package| package.manifest()["name"] == name)
             .map_or(Lookup::NotOffered, |package| {
                 Lookup::Available(ResolvedPackage::Local(package))
             });
     }
-    let catalog = match catalog(planes, name) {
+    let catalog = match catalog(consumer, name) {
         Ok(catalog) => catalog,
         Err(error) => return Lookup::Failed(ResolutionError::Catalog(error)),
     };
@@ -149,7 +155,7 @@ pub(crate) fn find(planes: &Planes, name: &str) -> Lookup<ResolvedPackage, Resol
         }
     }
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(found) = stand_in(planes, name) {
+    if let Some(found) = stand_in(abilities, name) {
         return found.map(ResolvedPackage::Local);
     }
     // A restored backup brings the permissions back but not the installed
@@ -163,18 +169,18 @@ pub(crate) fn find(planes: &Planes, name: &str) -> Lookup<ResolvedPackage, Resol
 /// The answer of what a test uses in place of the catalog: a function, or a
 /// folder of packages. `None` if it uses neither or the name isn't valid.
 #[cfg(any(test, feature = "test-support"))]
-fn stand_in(planes: &Planes, name: &str) -> Option<Lookup<Package, ResolutionError>> {
+fn stand_in(abilities: &Abilities, name: &str) -> Option<Lookup<Package, ResolutionError>> {
     let (_scope, _package) = ability_name_parts(name)?;
     #[cfg(test)]
-    if let Some(resolve) = &planes.management.abilities.ability_access_fixture.resolve {
+    if let Some(resolve) = &abilities.ability_access_fixture.resolve {
         return Some(match resolve(name) {
             Some(package) => Lookup::Available(package),
             None => Lookup::Absent(Absent::new(name)),
         });
     }
     #[cfg(feature = "test-support")]
-    if let Some(folder) = &planes.management.abilities.ability_package_folder {
-        let platform = planes.management.abilities.abilities.platform;
+    if let Some(folder) = &abilities.ability_package_folder {
+        let platform = abilities.abilities.platform;
         return Some(
             packaged::resolve(folder, name, (_scope, _package), platform)
                 .map_err(ResolutionError::Local),

@@ -725,16 +725,15 @@ async fn pointer_cancel_and_seize_release_the_button_before_restoring() {
             rig.screen.state().pointer.cancel_before = Some((1, cancel.clone()));
         }
         let terminal = under_terminal();
-        let reply = crate::CALL_TERMINAL
-            .scope(
-                terminal,
-                rig.serve(
-                    "computer.takeover_drag",
-                    json!({"image_id":image_id,"from":{"x":10,"y":20},"to":{"x":20,"y":30}}),
-                    cancel,
-                ),
-            )
-            .await;
+        let reply = crate::terminal_arbiter::scope_call(
+            terminal,
+            rig.serve(
+                "computer.takeover_drag",
+                json!({"image_id":image_id,"from":{"x":10,"y":20},"to":{"x":20,"y":30}}),
+                cancel,
+            ),
+        )
+        .await;
         assert_eq!(
             reply["outcome"],
             if seized {
@@ -758,16 +757,15 @@ async fn a_pointer_release_that_is_unknown_never_restores_or_allows_another_fron
     let cancel = crate::CancelHandle::pending();
     rig.screen.state().pointer.cancel_before = Some((1, cancel.clone()));
     rig.screen.state().release_ok = false;
-    let reply = crate::CALL_TERMINAL
-        .scope(
-            under_terminal(),
-            rig.serve(
-                "computer.takeover_click",
-                json!({"image_id":image_id,"x":10,"y":20}),
-                cancel,
-            ),
-        )
-        .await;
+    let reply = crate::terminal_arbiter::scope_call(
+        under_terminal(),
+        rig.serve(
+            "computer.takeover_click",
+            json!({"image_id":image_id,"x":10,"y":20}),
+            cancel,
+        ),
+    )
+    .await;
     assert_eq!(reply["outcome"], "restore_failed", "{reply}");
     assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
     assert_eq!(rig.screen.log(), ["front:4242", "down"]);
@@ -936,7 +934,7 @@ async fn a_scroll_allowed_once_posts_nothing_after_its_fonso_was_deleted() {
             },
             |_| InMemoryCaptureBackend::default(),
         );
-        let call = crate::CALL_TERMINAL.scope(
+        let call = crate::terminal_arbiter::scope_call(
             terminal.clone(),
             crate::grant_enforcement::scope(cancel, call),
         );
@@ -1053,16 +1051,15 @@ async fn pointer_cancelled_lock_wait_posts_nothing() {
     let worker_rig = rig.clone();
     let signal = cancel.clone();
     let worker = tokio::spawn(async move {
-        crate::CALL_TERMINAL
-            .scope(
-                under_terminal(),
-                worker_rig.serve(
-                    "computer.takeover_click",
-                    json!({"image_id":image_id,"x":10,"y":20}),
-                    signal,
-                ),
-            )
-            .await
+        crate::terminal_arbiter::scope_call(
+            under_terminal(),
+            worker_rig.serve(
+                "computer.takeover_click",
+                json!({"image_id":image_id,"x":10,"y":20}),
+                signal,
+            ),
+        )
+        .await
     });
     rig.lock.wait_until_contended().await;
     cancel.cancel();

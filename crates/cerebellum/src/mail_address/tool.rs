@@ -206,8 +206,23 @@ pub(crate) async fn send(
     };
     let principal = crate::journal::call_records::principal_label(facts.principal.as_ref());
     let record = key.map(|key| (principal, key));
-    ability_use::release::send_or(planes, facts, writer, address, reply, refusal, kept, record)
-        .await
+    let send = |reply: crate::egress::StoredReply| -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), ModuleError>> + Send + '_>,
+    > { Box::pin(reply.send(writer, planes)) };
+    ability_use::release::send_or(
+        ability_use::release::Services {
+            grants: planes.management.abilities.ability_grants.as_ref(),
+            send: &send,
+        },
+        facts,
+        writer,
+        address,
+        reply,
+        refusal,
+        kept,
+        record,
+    )
+    .await
 }
 
 /// What a resend with the call key of a finished check gets from its held
@@ -223,7 +238,7 @@ pub(crate) fn replay(
     kept: Option<&KeptGrant>,
 ) -> Result<Option<Value>, ErrorBody> {
     let result = held.get("structuredContent").unwrap_or(held);
-    let refusal = match kept.map(|kept| kept.still_covers(planes, agent)) {
+    let refusal = match kept.map(|kept| kept.still_covers(planes.ability_lookup(), agent)) {
         None if result.get("outcome").is_none() => return Ok(None),
         None | Some(Ok(true)) => return Ok(Some(result.clone())),
         Some(Ok(false)) => off(),
@@ -285,9 +300,13 @@ impl Call<'_> {
             .ability_grants
             .as_ref()
             .ok_or(StoreError::DataHomeUnavailable)?;
-        let found = lookup::find(self.planes, MAIL_ADDRESS)
-            .available()
-            .ok_or_else(|| refusal("internal_error"))?;
+        let found = lookup::find(
+            self.planes.catalog.as_deref(),
+            &self.planes.management.abilities,
+            MAIL_ADDRESS,
+        )
+        .available()
+        .ok_or_else(|| refusal("internal_error"))?;
         let version = AbilityVersion::from_package(found.package());
         let current = store.snapshot(agent, MAIL_ADDRESS)?;
         let row = current

@@ -171,7 +171,8 @@ pub(super) async fn detach_offers(
         }
         crate::computer_grants::tests::with_live(async {
             let facts = raising.planes.routes.get(channel, 1).unwrap();
-            let live = crate::browser_consent::live(&facts, &raising.planes, channel, 1).unwrap();
+            let live =
+                crate::browser_consent::live(&facts, &raising.planes.routes, channel, 1).unwrap();
             assert_eq!(live.session(), &offered.session);
             let mut session = desk.session(&live).await.unwrap();
             let lock = desk.settlement_lock(live.session());
@@ -1157,7 +1158,7 @@ fn start_site_holder(
         let facts = planes.routes.get(1, 1).unwrap();
         let (writer, _replies) = mpsc::channel(1);
         serve_inner(
-            &planes,
+            &planes.chrome_services(),
             &facts,
             &writer,
             request,
@@ -1207,9 +1208,10 @@ fn start_classification_holder(
             channel: 1,
             epoch: 1,
         };
+        let services = planes.chrome_services();
         let context = Context {
             waited_for_revoke_drain: Default::default(),
-            planes: &planes,
+            planes: &services,
             facts: &facts,
             route,
             inbound: route,

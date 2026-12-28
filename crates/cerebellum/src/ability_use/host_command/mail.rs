@@ -1019,7 +1019,7 @@ async fn create_when_ready(
     match result {
         _ if context.handoff.is_unknown() => Outcome::DraftUncertain,
         Ok(outcome) => outcome,
-        Err(_) if context.terminal.witness.committed() => Outcome::DraftUncertain,
+        Err(_) if context.terminal.witness().committed() => Outcome::DraftUncertain,
         Err(_) => Outcome::MailRefused(Refusal::possible_residual(Command::CreateDraft)),
     }
 }
@@ -1061,8 +1061,7 @@ pub(super) async fn native_reply(context: Context, request: ReplyRequest) -> Out
 /// and have it done after calls and withdrawals from now on. As long as
 /// something may be left, this goes on until Mail is open and names none.
 #[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
-pub(crate) fn remove_leftovers_at_start(planes: &crate::Planes) {
-    let leftovers = &planes.management.abilities.email_rules.leftovers;
+pub(crate) fn remove_leftovers_at_start(leftovers: &Arc<crate::mail_leftovers::Leftovers>) {
     leftovers.connect(Arc::new(|leftovers, named_none| {
         // Nobody asked for this try, so macOS must not ask the person anything.
         let mut mail = native::Native::never_asking();
@@ -1074,11 +1073,13 @@ pub(crate) fn remove_leftovers_at_start(planes: &crate::Planes) {
 /// Let the Mail commands restart Mail from now on, and open it if an earlier run
 /// of the module closed it and stopped before it was open again.
 #[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
-pub(crate) fn connect_restarts(planes: &crate::Planes) {
-    let restarts = &planes.management.abilities.email_rules.restarts;
+pub(crate) fn connect_restarts(
+    restarts: &Arc<crate::mail_restart::MailRestarts>,
+    activity: &cerebellum_core::activity::ActivityLog,
+) {
     restarts.connect(
         Arc::new(native_restart::NativeMail::default()),
-        planes.activity.clone(),
+        activity.clone(),
     );
     restarts.resume();
 }

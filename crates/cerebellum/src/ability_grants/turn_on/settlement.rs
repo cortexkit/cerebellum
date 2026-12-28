@@ -27,7 +27,9 @@ use crate::cingulate_client::{
     wire::{CardState, Record},
 };
 use crate::consent_drain::ConsentDrain;
-use crate::{terminal_arbiter::TerminalArbiter, AcceptedBindFacts, Planes};
+use crate::{
+    ability::call::AbilityCall, ability_grants::card_picks::PickSource, AcceptedBindFacts,
+};
 
 #[cfg(test)]
 mod mail_layers_tests;
@@ -164,15 +166,15 @@ pub trait FreshChoices: Sync {
 /// Use the same store offer as the card, but do not run setup again while
 /// applying an answer.
 pub struct CallChoices<'a> {
-    pub planes: &'a Planes,
+    pub(crate) source: PickSource<'a>,
     pub facts: &'a AcceptedBindFacts,
-    pub gate: Arc<TerminalArbiter>,
+    pub(crate) gate: Arc<dyn AbilityCall>,
 }
 
 impl FreshChoices for CallChoices<'_> {
     fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
-        Box::pin(self.planes.management.abilities.abilities.card_choices(
-            &self.planes.activity,
+        Box::pin(self.source.plane.card_choices(
+            self.source.activity,
             self.facts,
             self.gate.clone(),
             token,

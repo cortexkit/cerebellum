@@ -15,7 +15,7 @@ use crate::{
 use super::{refusal, Call, Failure};
 
 pub(super) async fn read(
-    call: &Call<'_>,
+    call: &Call<'_, '_>,
     request: Request,
     guard: &Arc<InvocationGuard>,
 ) -> Result<Value, Failure> {
@@ -25,7 +25,7 @@ pub(super) async fn read(
 }
 
 async fn guarded(
-    call: &Call<'_>,
+    call: &Call<'_, '_>,
     request: Request,
     guard: &Arc<InvocationGuard>,
 ) -> Result<Value, Failure> {

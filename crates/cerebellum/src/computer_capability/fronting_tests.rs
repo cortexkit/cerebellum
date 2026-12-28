@@ -1663,9 +1663,7 @@ impl Rig {
         name: &str,
         arguments: Value,
     ) -> Value {
-        crate::CALL_TERMINAL
-            .scope(Arc::clone(terminal), self.call(name, arguments))
-            .await
+        crate::terminal_arbiter::scope_call(Arc::clone(terminal), self.call(name, arguments)).await
     }
 
     async fn call(&self, name: &str, arguments: Value) -> Value {

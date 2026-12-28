@@ -1630,41 +1630,40 @@ async fn retained_accounting_guard_cannot_authorize_a_card_after_terminal_finali
         )),
     );
     let terminal = Arc::new(crate::TerminalArbiter::new(app_request(19)));
-    crate::CALL_TERMINAL
-        .scope(terminal.clone(), async {
-            let live = carrier.live().unwrap();
-            let mut opened = desk.session(&live).await.unwrap();
-            let retained_guard = carrier.guard.clone();
-            terminal.finalize_reply_for_test();
-            assert!(Arc::strong_count(&retained_guard) > 1);
-            assert!(
-                !live.is_held(),
-                "an accounting guard is not post-reply consent authority"
-            );
-            assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
-            let card = GrantCardRequest::takeover(
-                &question_body(&GrantNeed::Takeover, &[ALLOW_ONCE, DENY], false, None),
-                TAKEOVER_QUESTION_DEADLINE,
-                None,
-                None,
-            )
-            .unwrap();
-            let store = crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()));
-            assert_eq!(
-                opened.raise_grant(card, "after-reply", &store, false).await,
-                Err(CardEnding::NoCard(NoCard::CallEnded))
-            );
-            assert_eq!(
-                script.opens(),
-                1,
-                "only the route opened before finalization is allowed"
-            );
-            assert!(
-                script.calls().is_empty(),
-                "the existing route must raise no late card"
-            );
-        })
-        .await;
+    crate::terminal_arbiter::scope_call(terminal.clone(), async {
+        let live = carrier.live().unwrap();
+        let mut opened = desk.session(&live).await.unwrap();
+        let retained_guard = carrier.guard.clone();
+        terminal.finalize_reply_for_test();
+        assert!(Arc::strong_count(&retained_guard) > 1);
+        assert!(
+            !live.is_held(),
+            "an accounting guard is not post-reply consent authority"
+        );
+        assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
+        let card = GrantCardRequest::takeover(
+            &question_body(&GrantNeed::Takeover, &[ALLOW_ONCE, DENY], false, None),
+            TAKEOVER_QUESTION_DEADLINE,
+            None,
+            None,
+        )
+        .unwrap();
+        let store = crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()));
+        assert_eq!(
+            opened.raise_grant(card, "after-reply", &store, false).await,
+            Err(CardEnding::NoCard(NoCard::CallEnded))
+        );
+        assert_eq!(
+            script.opens(),
+            1,
+            "only the route opened before finalization is allowed"
+        );
+        assert!(
+            script.calls().is_empty(),
+            "the existing route must raise no late card"
+        );
+    })
+    .await;
 }
 
 struct FinalizingOpener(Arc<crate::cingulate_client::ScriptedCingulate>);
@@ -1694,14 +1693,13 @@ async fn a_route_open_that_outlasts_the_call_returns_not_live() {
         )),
     );
     let terminal = Arc::new(crate::TerminalArbiter::new(app_request(20)));
-    crate::CALL_TERMINAL
-        .scope(terminal, async {
-            let live = carrier.live().unwrap();
-            assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
-            assert_eq!(script.opens(), 1);
-            assert!(script.calls().is_empty());
-        })
-        .await;
+    crate::terminal_arbiter::scope_call(terminal, async {
+        let live = carrier.live().unwrap();
+        assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
+        assert_eq!(script.opens(), 1);
+        assert!(script.calls().is_empty());
+    })
+    .await;
 }
 
 /// A scoped test route may ask whether its session remains live after unbinding.

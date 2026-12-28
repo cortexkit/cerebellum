@@ -1,18 +1,65 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use super::plane::{InnerChecks, SeamResult};
-use super::{PlaneCall, PlaneDispatch, SeamOutcome};
+use super::plane::SeamResult;
+use super::SeamOutcome;
 use crate::ability_grants::InvocationGuard;
 use crate::computer_grants::ExpectedApp;
 use crate::flat_tools::{self, FlatDispatch, InvalidFlatRequest};
-use crate::private_content::{self, ReplyPlane, Source};
-use crate::{tool_dispatch, tool_provider, AcceptedBindFacts, Planes, RouteIdentity, Value};
+use crate::private_content::{ReplyPlane, Source};
+use crate::{AcceptedBindFacts, RouteIdentity, Value};
+
+type Future<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+type Admission = dyn Fn(&AcceptedBindFacts, Kind) -> Result<(), SeamOutcome> + Send + Sync;
+type Dispatch = dyn for<'a> Fn(
+        Request<'a>,
+        &'a AdmittedBlock,
+        &'a Arc<InvocationGuard>,
+        Option<ExpectedApp>,
+    ) -> Future<'a, SeamResult>
+    + Send
+    + Sync;
+#[cfg(ability_package_host_reviewed)]
+type Launch = dyn for<'a> Fn(&'a AcceptedBindFacts) -> Future<'a, Value> + Send + Sync;
+type Classify = dyn Fn(&RouteIdentity, ReplyPlane, &Value) -> Option<Source> + Send + Sync;
+type WriteMarks =
+    dyn for<'a> Fn(&'a AcceptedBindFacts, Vec<Source>) -> Future<'a, ()> + Send + Sync;
 
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
+pub(crate) struct Request<'a> {
+    pub(crate) facts: &'a AcceptedBindFacts,
+    pub(crate) address: (u16, u32, u64),
+    pub(crate) conversation_key: &'a str,
+    pub(crate) observation: &'a crate::tool_dispatch::CallObservation,
+}
+
+#[derive(Clone)]
+pub(crate) struct Host {
+    pub(crate) admit: Arc<Admission>,
+    pub(crate) dispatch: Arc<Dispatch>,
+    #[cfg(windows)]
+    pub(crate) windows_refusals: bool,
+    #[cfg(ability_package_host_reviewed)]
+    pub(crate) launch: Arc<Launch>,
+    pub(crate) classify: Arc<Classify>,
+    pub(crate) write_marks: Arc<WriteMarks>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
     #[cfg(ability_package_host_reviewed)]
     Computer,
     OwnBrowser,
+}
+
+impl Kind {
+    pub(crate) fn tool(self) -> &'static str {
+        match self {
+            #[cfg(ability_package_host_reviewed)]
+            Self::Computer => flat_tools::COMPUTER_USE,
+            Self::OwnBrowser => flat_tools::BROWSER_USE,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -23,49 +70,30 @@ pub(super) enum AdmissionRefusal {
 }
 
 #[derive(Debug)]
-pub(super) struct AdmittedBlock(FlatDispatch);
+pub(crate) struct AdmittedBlock(FlatDispatch);
 
 impl AdmittedBlock {
     /// There is no inner route envelope or schema pin. The flat tool must
     /// still be admitted, including by the host's current catalog.
     pub(super) fn admit(
-        planes: &Planes,
+        host: &Host,
         facts: &AcceptedBindFacts,
         kind: Kind,
         arguments: &Value,
     ) -> Result<Self, AdmissionRefusal> {
-        let name = match kind {
-            #[cfg(ability_package_host_reviewed)]
-            Kind::Computer => flat_tools::COMPUTER_USE,
-            Kind::OwnBrowser => flat_tools::BROWSER_USE,
-        };
-        let route_error = |error| AdmissionRefusal::Seam(SeamOutcome::RouteError(error));
-        if tool_dispatch::admitted_capability(name, planes, planes.browser_dispatch_admitted())
-            .is_none()
-        {
-            return Err(route_error(
-                cortexkit_role_tool_provider::errors::tool_disabled(name),
-            ));
-        }
-        if let Some(value) = tool_dispatch::session_flow_refusal(facts) {
-            return Err(AdmissionRefusal::Seam(SeamOutcome::Reply {
-                value,
-                plane: None,
-            }));
-        }
-        if !facts.admits_session_calls() {
-            return Err(route_error(crate::session_caller_error(facts)));
-        }
-        tool_provider::check_tool_call(
-            &serde_json::Map::from_iter([("name".into(), name.into())]),
-            planes,
-        )
-        .map_err(route_error)?;
+        (host.admit)(facts, kind).map_err(AdmissionRefusal::Seam)?;
         // The outer ability grant, not the route's flat-tool scope, admits
         // individual actions. All remaining refusals still use the flat name.
-        if let Some((code, message)) = tool_dispatch::windows_tool_refusal(planes, name, arguments)
+        #[cfg(windows)]
+        if let Some(refusal) = host
+            .windows_refusals
+            .then(|| crate::windows_withheld::tool_dispatch_refusal(kind.tool(), arguments))
+            .flatten()
         {
-            return Err(AdmissionRefusal::Seam(SeamOutcome::error(code, message)));
+            return Err(AdmissionRefusal::Seam(SeamOutcome::error(
+                refusal.code,
+                refusal.message,
+            )));
         }
         let dispatch = match kind {
             #[cfg(ability_package_host_reviewed)]
@@ -81,8 +109,7 @@ impl AdmittedBlock {
         }
     }
 
-    #[cfg(ability_package_host_reviewed)]
-    pub(super) fn translated(&self) -> &FlatDispatch {
+    pub(crate) fn translated(&self) -> &FlatDispatch {
         &self.0
     }
 
@@ -97,24 +124,35 @@ impl AdmittedBlock {
     /// bound because the invocation has no route of its own.
     pub(super) async fn dispatch(
         &self,
-        call: PlaneCall<'_>,
+        host: &Host,
+        call: Request<'_>,
         guard: &Arc<InvocationGuard>,
         expected_app: Option<ExpectedApp>,
     ) -> InnerReply {
         let identity = call.facts.identity.clone();
-        let call = PlaneCall {
-            inner: Some(InnerChecks {
-                guard,
-                expected_app,
-            }),
-            ..call
-        };
         crate::grant_enforcement::track_invocation(guard);
-        let mut result = call.dispatch(PlaneDispatch::Flat(&self.0)).await;
+        let mut result = (host.dispatch)(call, self, guard, expected_app).await;
         if let SeamOutcome::Reply { value, .. } = &mut result.outcome {
             strip_host_fields(value);
         }
         InnerReply { result, identity }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn dispatch_for_test(
+        &self,
+        call: super::PlaneCall<'_>,
+        guard: &Arc<InvocationGuard>,
+        expected_app: Option<ExpectedApp>,
+    ) -> InnerReply {
+        let host = crate::tool_dispatch::inner::host(call.planes);
+        let request = Request {
+            facts: call.facts,
+            address: call.request,
+            conversation_key: call.conversation_key,
+            observation: call.observation,
+        };
+        self.dispatch(&host, request, guard, expected_app).await
     }
 }
 
@@ -144,14 +182,12 @@ impl InvocationMarks {
     /// or an ended guest did not expose data and must not contribute a mark.
     pub(super) fn delivered(
         &mut self,
-        planes: &Planes,
+        host: &Host,
         identity: &RouteIdentity,
         plane: ReplyPlane,
         delivered: &Value,
     ) {
-        self.0.extend(private_content::classify_delivered(
-            planes, identity, plane, delivered,
-        ));
+        self.0.extend((host.classify)(identity, plane, delivered));
     }
 
     /// Consume the accumulator once, on both successful and failed invocation
@@ -159,16 +195,11 @@ impl InvocationMarks {
     /// browser context.
     pub(super) async fn finish<T>(
         self,
-        planes: &Planes,
+        host: &Host,
         outer_facts: &AcceptedBindFacts,
         result: T,
     ) -> T {
-        private_content::write_delivery_marks(
-            planes,
-            outer_facts,
-            &self.0.into_iter().collect::<Vec<_>>(),
-        )
-        .await;
+        (host.write_marks)(outer_facts, self.0.into_iter().collect()).await;
         result
     }
 }

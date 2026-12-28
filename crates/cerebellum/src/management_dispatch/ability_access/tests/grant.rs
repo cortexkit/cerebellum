@@ -792,13 +792,13 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
         let pkg = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
         let version = AbilityVersion::from_package(&pkg);
         let source = CallChoices {
-            planes: &f.planes,
+            source: f.planes.ability_pick_source(),
             facts: &desktop(),
             gate: Arc::new(TerminalArbiter::new(request(json!({})))),
         };
         let offered = OfferedPicks::read_attended_miss(
             &session,
-            &f.planes,
+            f.planes.ability_pick_source(),
             source.facts,
             source.gate.clone(),
             &version.reach,

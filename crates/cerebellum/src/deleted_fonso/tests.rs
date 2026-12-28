@@ -1101,10 +1101,9 @@ async fn a_running_session_loses_its_app_although_nothing_is_saved() {
         );
         assert!(!grants.holds(&consent.caller, &need));
     };
-    crate::CALL_TERMINAL
-        .scope(
-            terminal.clone(),
-            crate::grant_enforcement::scope(cancel.clone(), action),
-        )
-        .await;
+    crate::terminal_arbiter::scope_call(
+        terminal.clone(),
+        crate::grant_enforcement::scope(cancel.clone(), action),
+    )
+    .await;
 }

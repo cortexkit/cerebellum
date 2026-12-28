@@ -6,7 +6,7 @@ pub(crate) mod release;
 #[cfg(test)]
 mod tests;
 mod values;
-pub(crate) use release::{send_replay, DeliveryGrant};
+pub(crate) use release::DeliveryGrant;
 
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use subc_protocol::scope::ScopeKind;
 use tokio::{sync::mpsc, time::Instant};
 
+use crate::ability::call::{AbilityCall, ABILITY_CALL};
 use crate::{
     ability::activity,
     ability_catalog::{
@@ -29,9 +30,62 @@ use crate::{
     },
     ability_runtime::{grant_required, refusal, Failure, Progress},
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
-    management_dispatch::ability_access::{listed_abilities, pick_refusal, ListView},
-    AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
+    management_dispatch::ability_access::pick_refusal,
+    AcceptedBindFacts, CancelHandle, Frame, ModuleError,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) struct LookupServices<'a> {
+    pub(crate) catalog: Option<&'a crate::ability_catalog::Consumer>,
+    pub(crate) abilities: &'a crate::ability_access::managed::Abilities,
+}
+
+type ConsentContext<'a> = dyn Fn() -> crate::computer_grants::ConsentContext + Send + Sync + 'a;
+type ListUnknown<'a> = dyn Fn(
+        &crate::ability_grants::AbilityGrants,
+        Option<&reconcile::Reconciler>,
+        &str,
+    ) -> Result<Vec<Value>, StoreError>
+    + Send
+    + Sync
+    + 'a;
+pub(crate) type SendStored<'a> = dyn Fn(
+        crate::egress::StoredReply,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ModuleError>> + Send + 'a>>
+    + Send
+    + Sync
+    + 'a;
+
+pub(crate) struct Services<'a> {
+    pub(crate) lookup: LookupServices<'a>,
+    pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) agent_data: &'a crate::agent_data::Participant,
+    pub(crate) calls: &'a Arc<crate::journal::call_records::CallRecords>,
+    pub(crate) cancellations: &'a crate::request_cancellations::RequestCancellations,
+    pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
+    pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
+    pub(crate) mail_address: &'a Option<Arc<crate::mail_address::MailWorker>>,
+    pub(crate) management: &'a Arc<crate::management::ManagementPlane>,
+    pub(crate) permission_setup: &'a Arc<crate::permission_setup::Signals>,
+    pub(crate) routes: &'a Arc<crate::RouteBindings>,
+    pub(crate) consent_context: Box<ConsentContext<'a>>,
+    pub(crate) list_unknown: Box<ListUnknown<'a>>,
+    pub(crate) send_stored: Box<SendStored<'a>>,
+    #[cfg(ability_package_host_reviewed)]
+    pub(crate) invocation:
+        Box<dyn Fn() -> crate::ability_runtime::InvocationServices + Send + Sync + 'a>,
+}
+
+impl Services<'_> {
+    fn ability_pick_source(&self) -> crate::ability_grants::card_picks::PickSource<'_> {
+        crate::ability_grants::card_picks::PickSource {
+            plane: &self.lookup.abilities.abilities,
+            activity: self.activity,
+        }
+    }
+}
 
 /// The tools whose calls run under an ability's permission. Their replies are
 /// kept with that permission, which is checked again before a resend.
@@ -89,27 +143,30 @@ impl KeptGrant {
     }
 
     /// Whether the permission the call ran under is still in force, unchanged.
-    pub(crate) fn still_covers(&self, planes: &Planes, agent: &str) -> Result<bool, StoreError> {
+    pub(crate) fn still_covers(
+        &self,
+        planes: LookupServices<'_>,
+        agent: &str,
+    ) -> Result<bool, StoreError> {
         covers(planes, agent, &self.ability, Some(self.stamp))
     }
 }
 
 fn covers(
-    planes: &Planes,
+    planes: LookupServices<'_>,
     agent: &str,
     name: &str,
     stamp: Option<Stamp>,
 ) -> Result<bool, StoreError> {
     let store = planes
-        .management
         .abilities
         .ability_grants
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;
-    let catalog = reconcile::catalog(planes, name)?;
+    let catalog = reconcile::catalog(planes.catalog, name)?;
     let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
     let current = store.snapshot(agent, name)?;
-    let version = lookup::find(planes, name)
+    let version = lookup::find(planes.catalog, planes.abilities, name)
         .available()
         .map(|resolved| AbilityVersion::from_package(resolved.package()));
     Ok(stamp == Some(current.stamp)
@@ -131,7 +188,7 @@ fn covers(
 /// A command's reply is delivered whether or not the grant still covers it.
 /// Hiding that an email went out could make the agent send it again.
 pub(super) async fn check_delivery(
-    planes: &Planes,
+    planes: LookupServices<'_>,
     agent: &str,
     body: &Value,
     kept: Option<&KeptGrant>,
@@ -148,7 +205,7 @@ pub(super) async fn check_delivery(
         return Ok(None);
     };
     if !reconcile::builtin(name) {
-        crate::ability_catalog::reconcile_in_call(planes).await;
+        crate::ability_catalog::reconcile_in_call(planes.catalog).await;
     }
     let refusal = match covers(planes, agent, name, stamp) {
         Ok(true) => return Ok(None),
@@ -199,20 +256,21 @@ pub(super) fn agent(facts: &AcceptedBindFacts) -> Option<&str> {
     .then_some(agent)
 }
 
-pub(super) async fn handle(
-    frame: &Frame,
-    writer: &mpsc::Sender<Frame>,
-    facts: &AcceptedBindFacts,
-    planes: &Planes,
+pub(super) async fn handle<'a, 'services>(
+    frame: &'a Frame,
+    writer: &'a mpsc::Sender<Frame>,
+    facts: &'a AcceptedBindFacts,
+    planes: &'a Services<'services>,
     arguments: Option<&Value>,
-    ingress: Ingress<'_>,
+    ingress: Ingress<'a>,
 ) -> Result<(), ModuleError> {
-    let terminal = TerminalArbiter::current();
+    let terminal = ABILITY_CALL.try_with(Arc::clone).ok();
     let arbitrated = terminal.is_some();
-    let gate = terminal.unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone())));
+    let gate = terminal.unwrap_or_else(|| {
+        crate::terminal_arbiter::ability_call::unowned_ability_call(frame.clone())
+    });
     let call = Call {
         frame,
-        writer,
         facts,
         planes,
         gate,
@@ -257,7 +315,7 @@ pub(super) async fn handle(
             .ok()
             .and_then(|body| activity::item_count(&body["result"]));
         activity::note(
-            &planes.activity,
+            planes.activity,
             facts,
             audit.label(),
             audit.place(),
@@ -279,7 +337,7 @@ pub(super) async fn handle(
     let suppress = if audit.command.is_some() {
         call.gate.has_chosen()
     } else {
-        call.gate.gate.stopped()
+        call.gate.stopped()
             || planes
                 .routes
                 .get(frame.header.channel, frame.header.epoch)
@@ -344,7 +402,16 @@ pub(super) async fn handle(
     if let Some(kept) = kept.filter(|kept| !kept.command && may_hold_a_reading) {
         let record = key.map(|key| (principal, key));
         return Box::pin(release::send(
-            planes, facts, writer, address, reply, kept, record,
+            release::Services {
+                grants: planes.lookup.abilities.ability_grants.as_ref(),
+                send: planes.send_stored.as_ref(),
+            },
+            facts,
+            writer,
+            address,
+            reply,
+            kept,
+            record,
         ))
         .await;
     }
@@ -363,12 +430,11 @@ tokio::task_local! {
     pub(crate) static AROUND_AUDIT_ROW: Box<dyn Fn(bool) + Send>;
 }
 
-struct Call<'a> {
+struct Call<'a, 'services> {
     frame: &'a Frame,
-    writer: &'a mpsc::Sender<Frame>,
     facts: &'a AcceptedBindFacts,
-    planes: &'a Planes,
-    gate: Arc<TerminalArbiter>,
+    planes: &'a Services<'services>,
+    gate: Arc<dyn AbilityCall>,
     arbitrated: bool,
     ingress: Ingress<'a>,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -401,14 +467,14 @@ impl<'a> Ingress<'a> {
     }
 }
 
-impl Call<'_> {
+impl Call<'_, '_> {
     async fn run(&self, arguments: Option<&Value>, audit: &mut Audit) -> Result<Value, Failure> {
         let agent = agent(self.facts).ok_or_else(|| refusal("ability_agent_required"))?;
         if let Some(name) = arguments.and_then(|args| args["ability"].as_str()) {
             if !reconcile::builtin(name) {
-                crate::ability_catalog::reconcile_in_call(self.planes).await;
+                crate::ability_catalog::reconcile_in_call(self.planes.lookup.catalog).await;
             }
-            if let Some(catalog) = reconcile::catalog(self.planes, name)? {
+            if let Some(catalog) = reconcile::catalog(self.planes.lookup.catalog, name)? {
                 catalog.check_serving()?;
             }
         }
@@ -422,13 +488,17 @@ impl Call<'_> {
         store.check_usable()?;
 
         let version = |name: &str| {
-            lookup::find(self.planes, name)
-                .map(|found| AbilityVersion::from_package(found.package()))
-                .map_err(drop)
+            lookup::find(
+                self.planes.lookup.catalog,
+                self.planes.lookup.abilities,
+                name,
+            )
+            .map(|found| AbilityVersion::from_package(found.package()))
+            .map_err(drop)
         };
         let publish = |change| self.planes.calls.events.ability_access_changed(change);
         let choices = CallChoices {
-            planes: self.planes,
+            source: self.planes.ability_pick_source(),
             facts: self.facts,
             gate: self.gate.clone(),
         };
@@ -439,38 +509,45 @@ impl Call<'_> {
             publish: &publish,
             catalog: self
                 .planes
+                .lookup
                 .catalog
-                .as_ref()
                 .and_then(|consumer| consumer.installations()),
         };
         let live = if self.facts.flow_id.is_none() {
-            crate::consent_drain::live_call(self.frame, self.facts, self.planes).ok()
+            crate::consent_drain::live_call_with_routes(self.frame, self.facts, self.planes.routes)
+                .ok()
         } else {
             None
         };
         if let Some(live) = &live {
             settlement
                 .drain_before_lookup(
-                    &self.planes.consent_drain,
-                    &self.planes.consent,
+                    self.planes.consent_drain,
+                    self.planes.consent,
                     live,
-                    Some(&self.planes.calls),
+                    Some(self.planes.calls),
                 )
                 .await
                 .map_err(desk_failure)?;
         }
-        if self.gate.gate.stopped() {
+        if self.gate.stopped() {
             return Err(Failure::Stopped);
         }
 
         let request = values::Arguments::parse(arguments)?;
         let (resolved, grant) = {
-            let catalog = reconcile::catalog(self.planes, request.ability)?;
+            let catalog = reconcile::catalog(self.planes.lookup.catalog, request.ability)?;
             let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
             match store.resolve_named(
                 agent,
                 request.ability,
-                || lookup::find(self.planes, request.ability),
+                || {
+                    lookup::find(
+                        self.planes.lookup.catalog,
+                        self.planes.lookup.abilities,
+                        request.ability,
+                    )
+                },
                 |_| Default::default(),
                 publish,
             )? {
@@ -616,7 +693,7 @@ impl Call<'_> {
     ) -> Result<Value, Failure> {
         let reply = result?;
         let agent = agent(self.facts).expect("a call that read a store has an agent");
-        match check_delivery(self.planes, agent, &reply, kept).await {
+        match check_delivery(self.planes.lookup, agent, &reply, kept).await {
             Ok(None) => Ok(reply),
             Ok(Some(refusal)) => Err(Failure::Reply(refusal)),
             Err(_) => Err(Failure::CommitInProgress),
@@ -631,12 +708,12 @@ impl Call<'_> {
     ) -> Result<Failure, StoreError> {
         // A built-in lookup doesn't need the catalog lock, but its suggestions
         // also include installed abilities.
-        let catalog = reconcile::installations(self.planes)?;
+        let catalog = reconcile::installations(self.planes.lookup.catalog)?;
         let _commit = catalog
             .filter(|_| !catalog_locked)
             .map(reconcile::Reconciler::serving)
             .transpose()?;
-        let abilities = listed_abilities(store, self.planes, catalog, agent, ListView::Unknown)?;
+        let abilities = (self.planes.list_unknown)(store, catalog, agent)?;
         Ok(Failure::Reply(
             json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
         ))
@@ -701,7 +778,7 @@ impl Call<'_> {
                     };
                     self.gate.register_packaged_invocation();
                     crate::ability_runtime::Invocation {
-                        planes: self.planes,
+                        services: (self.planes.invocation)(),
                         facts: self.facts,
                         terminal: Arc::clone(&self.gate),
                         guard: Arc::clone(guard),
@@ -763,7 +840,7 @@ impl Call<'_> {
             .map_err(|error| desk_failure(Ending::of_refusal(&error)))?;
         let picks = OfferedPicks::read_attended_miss(
             &session,
-            self.planes,
+            self.planes.ability_pick_source(),
             self.facts,
             self.gate.clone(),
             &version.reach,
@@ -775,7 +852,7 @@ impl Call<'_> {
             Some(fleet) => fleet.name(agent).await,
             None => None,
         };
-        if let Some(catalog) = reconcile::catalog(self.planes, &version.ability)? {
+        if let Some(catalog) = reconcile::catalog(self.planes.lookup.catalog, &version.ability)? {
             catalog.check_serving()?;
         }
         let filing = settlement
@@ -787,9 +864,7 @@ impl Call<'_> {
                 FilingError::Desk(ending) => desk_failure(ending),
             })?;
 
-        let h = &self.frame.header;
-        let context =
-            crate::consent_context(self.planes, self.facts, self.writer, h.channel, h.epoch);
+        let context = (self.planes.consent_context)();
         let _parked = context
             .park_guard
             .as_ref()
@@ -885,9 +960,9 @@ impl Audit {
             .map_or_else(Place::unknown, Place::ability)
     }
 
-    fn call_log(&self, call: &Call<'_>) -> CallLog {
+    fn call_log(&self, call: &Call<'_, '_>) -> CallLog {
         let log = CallLog::new(
-            &call.planes.activity,
+            call.planes.activity,
             activity::who(call.facts),
             Code::new(self.label()),
         );

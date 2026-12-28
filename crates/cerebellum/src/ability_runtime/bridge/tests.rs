@@ -1,5 +1,7 @@
 use super::*;
-use crate::{control_flags, terminal_arbiter::run_arbitrated_route, Frame, FrameType};
+use crate::{
+    control_flags, terminal_arbiter::run_arbitrated_route, Frame, FrameType, TerminalArbiter,
+};
 use serde_json::json;
 
 mod windows_launch;

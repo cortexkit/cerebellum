@@ -52,8 +52,8 @@ async fn a_running_key_and_a_restarted_started_record_never_run_a_second_send() 
                 Box::pin(async move {
                     entered.notify_one();
                     release.notified().await;
-                    assert!(context.terminal.gate.begin_mutation());
-                    context.terminal.witness.mark_committed();
+                    assert!(context.terminal.begin_mutation().is_ok());
+                    context.terminal.witness().mark_committed();
                     sends.fetch_add(1, Ordering::SeqCst);
                     Outcome::Sent
                 })
@@ -140,11 +140,11 @@ async fn evicted_and_restarted_records_reply_from_their_state_not_the_adapter() 
                     "blocked" => Outcome::Refused("blocked_by_rule"),
                     "sender" => Outcome::Refused("sender_not_configured"),
                     key => {
-                        assert!(context.terminal.gate.begin_mutation());
+                        assert!(context.terminal.begin_mutation().is_ok());
                         if key == "never-issued" {
                             Outcome::Refused("content_mismatch")
                         } else {
-                            context.terminal.witness.mark_committed();
+                            context.terminal.witness().mark_committed();
                             match args {
                                 CommandArgs::MailCreateDraft(_) => Outcome::Created,
                                 CommandArgs::MailSend(_) if key == "uncertain" => {
@@ -283,8 +283,8 @@ async fn keyless_drafts_remain_separate_invocations_with_their_own_request_ident
             move |context, input| {
                 assert!(matches!(input, CommandArgs::MailCreateDraft(_)));
                 assert!(context.key.is_none());
-                assert!(context.terminal.gate.begin_mutation());
-                context.terminal.witness.mark_committed();
+                assert!(context.terminal.begin_mutation().is_ok());
+                context.terminal.witness().mark_committed();
                 requests.lock().unwrap().push(context.request);
                 Box::pin(async { Outcome::Created })
             }
@@ -323,7 +323,7 @@ async fn late_worker_ends_its_guard_and_audits_actual_outcome_after_the_outer_te
                 Box::pin(async move {
                     entered.notify_one();
                     release.notified().await;
-                    assert!(context.terminal.gate.stopped());
+                    assert!(context.terminal.stopped());
                     assert!(context.cancel.as_ref().unwrap().is_cancelled());
                     Outcome::Refused("withdrawn")
                 })

@@ -345,27 +345,26 @@ async fn an_older_agent_run_with_a_standing_app_grant_never_fronts_a_picture() {
     consent.agent_run = true;
     assert!(!consent.unattended, "not a flow");
     let clock = cerebellum_core::clock::FakeClock::new();
-    let reply = crate::CALL_TERMINAL
-        .scope(under_terminal(), async {
-            rig.plane
-                .serve(
-                    servable("computer.read_state").expect("served"),
-                    &bring_to_front_read(),
-                    ServeContext {
-                        cancel: crate::CancelHandle::pending(),
-                        grantee: support::GRANTEE,
-                        identity: who.identity.clone(),
-                        management: &rig.management,
-                        consent,
-                        clock: &clock,
-                        now_ms: 10,
-                    },
-                    |_| InMemoryCaptureBackend::default(),
-                )
-                .await
-                .expect("read_state replies inside its row")
-        })
-        .await;
+    let reply = crate::terminal_arbiter::scope_call(under_terminal(), async {
+        rig.plane
+            .serve(
+                servable("computer.read_state").expect("served"),
+                &bring_to_front_read(),
+                ServeContext {
+                    cancel: crate::CancelHandle::pending(),
+                    grantee: support::GRANTEE,
+                    identity: who.identity.clone(),
+                    management: &rig.management,
+                    consent,
+                    clock: &clock,
+                    now_ms: 10,
+                },
+                |_| InMemoryCaptureBackend::default(),
+            )
+            .await
+            .expect("read_state replies inside its row")
+    })
+    .await;
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert!(
         !rig.screen

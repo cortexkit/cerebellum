@@ -78,17 +78,17 @@ impl Approval {
 }
 
 impl Services {
-    pub(in super::super) fn new(call: &super::super::super::Call<'_>) -> Self {
+    pub(in super::super) fn new(call: &super::super::super::Call<'_, '_>) -> Self {
         let live = if call.facts.flow_id.is_none() {
-            crate::consent_drain::live_call(call.frame, call.facts, call.planes)
+            crate::consent_drain::live_call_with_routes(call.frame, call.facts, call.planes.routes)
                 .ok()
                 .map(Arc::new)
         } else {
             None
         };
         Self {
-            management: Arc::clone(&call.planes.management),
-            desk: Arc::clone(&call.planes.consent),
+            management: Arc::clone(call.planes.management),
+            desk: Arc::clone(call.planes.consent),
             live,
             agent: super::super::super::agent(call.facts)
                 .expect("host command resolved for an admitted agent")
@@ -468,7 +468,7 @@ async fn prepare_and_send<R: Request, A: Adapter>(
             .remove_review(review)
             .await
         {
-            context.terminal.rule_save.taken_back();
+            context.terminal.rule_save().taken_back();
         }
     }
     outcome
@@ -741,7 +741,7 @@ async fn send_made<A: Adapter, K: Kind>(
     match result {
         _ if context.handoff.is_unknown() => Outcome::SendUncertain,
         Ok(outcome) => outcome,
-        Err(_) if context.terminal.witness.committed() => Outcome::SendUncertain,
+        Err(_) if context.terminal.witness().committed() => Outcome::SendUncertain,
         Err(_) => Outcome::MailRefused(Refusal::possible_residual(Command::Send)),
     }
 }

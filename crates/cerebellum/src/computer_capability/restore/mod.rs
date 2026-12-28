@@ -7,11 +7,10 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::budgets;
-use crate::egress::request_id;
-use crate::terminal_arbiter::{discard_panic, TerminalArbiter, TerminalCause, TerminalState};
+use crate::terminal_arbiter::discard_panic;
 use crate::wall_clock_ms;
+use cerebellum_core::call::TerminalCause;
 
-pub(crate) mod computer_stop;
 mod late_fronting;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
@@ -24,7 +23,8 @@ mod restore_slot_tests;
 pub(crate) use late_fronting::take_landings;
 pub(crate) use late_fronting::{
     cancel_late_fronting_all, cancel_late_fronting_request, cancel_late_fronting_route,
-    capture_watch_generation, stop_late_fronting_target, Delivery, TakenRestore, WatchGeneration,
+    capture_watch_generation, forgo_unhanded, handoff, stop_late_fronting_target, Delivery,
+    WatchGeneration,
 };
 #[cfg(test)]
 pub(crate) use late_fronting::{
@@ -189,7 +189,7 @@ impl FrontingPurpose {
 }
 
 /// A promise to put the previous application back after a temporary front,
-/// handed to the call's [`TerminalArbiter`] before the first front request so
+/// handed to the call's [`super::call::DesktopCall`] before the first front request so
 /// that terminal cleanup can keep it if the worker does not.
 pub struct RestoreObligation {
     /// The application that was frontmost before, read with the fronting
@@ -314,7 +314,7 @@ struct RestoreCellInner {
 }
 
 impl RestoreCell {
-    fn new(
+    pub(crate) fn new(
         obligation: RestoreObligation,
         domain: usize,
         namespace: usize,
@@ -404,6 +404,18 @@ impl RestoreCell {
     /// The decision, once it has completed.
     pub fn decided(&self) -> Option<RestoreDecided> {
         self.inner().decided
+    }
+
+    pub(crate) fn start_late_when_ready(&self, start: impl FnOnce() + Send + 'static) {
+        let mut inner = self.inner();
+        if inner.decided.is_none() || inner.reads_in_flight > 0 {
+            // Terminal cleanup can give up waiting before the restore
+            // owner hands the host and lock to the late activation watcher.
+            inner.late_start.get_or_insert_with(|| Box::new(start));
+        } else {
+            drop(inner);
+            start();
+        }
     }
 
     /// Whether this obligation was registered for a target that was already
@@ -1311,148 +1323,6 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
 #[cfg(any(test, all(windows, feature = "desk-probe")))]
 pub(crate) type LateWatchObserver =
     Box<dyn FnOnce(Option<crate::computer::dispatch::LateWatchEnd>) + Send>;
-
-impl TerminalArbiter {
-    pub(crate) fn start_late_fronting(&self, restore: Option<&Arc<RestoreCell>>) {
-        self.handoff_late_fronting(restore, None);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn observe_late_watch_for_test(
-        &self,
-    ) -> tokio::sync::oneshot::Receiver<crate::computer::dispatch::LateWatchEnd> {
-        let (completed, result) = tokio::sync::oneshot::channel();
-        self.observe_late_watch(Box::new(move |observed| {
-            let _ = completed.send(observed.expect("this test observes a bracket watch"));
-        }));
-        result
-    }
-
-    #[cfg(any(test, all(windows, feature = "desk-probe")))]
-    pub(crate) fn observe_late_watch(&self, observer: LateWatchObserver) {
-        *self.late_watch_observer.lock().unwrap() = Some(observer);
-    }
-
-    pub(crate) fn handoff_late_fronting(
-        &self,
-        restore: Option<&Arc<RestoreCell>>,
-        delivery: Option<Delivery>,
-    ) {
-        let (cell, cause) = {
-            let state = self.state.lock().unwrap();
-            (
-                restore.cloned().or_else(|| state.restore.clone()),
-                state.cause,
-            )
-        };
-        if let Some(cell) = cell {
-            let request = request_id(&self.request);
-            let domain = self
-                .fronting_domain
-                .load(std::sync::atomic::Ordering::Acquire);
-            let namespace = self
-                .route_namespace
-                .load(std::sync::atomic::Ordering::Acquire);
-            #[cfg(any(test, all(windows, feature = "desk-probe")))]
-            let completed = self.late_watch_observer.lock().unwrap().take();
-            let weak = Arc::downgrade(&cell);
-            let start = move || {
-                if let Some(cell) = weak.upgrade() {
-                    late_fronting::handoff(
-                        &cell,
-                        request,
-                        domain,
-                        namespace,
-                        cause,
-                        delivery,
-                        #[cfg(any(test, all(windows, feature = "desk-probe")))]
-                        completed,
-                    );
-                }
-            };
-            let mut inner = cell.inner();
-            if inner.decided.is_none() || inner.reads_in_flight > 0 {
-                // Terminal cleanup can give up waiting before the restore
-                // owner hands the host and lock to the late activation watcher.
-                inner.late_start.get_or_insert_with(|| Box::new(start));
-            } else {
-                drop(inner);
-                start();
-            }
-        }
-    }
-
-    /// Isolate caller fixtures that exercise route-wide cleanup cancellation.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn set_late_fronting_namespace_for_test(&self, namespace: usize) {
-        self.route_namespace
-            .store(namespace, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Register the restore obligation of a temporary front, before its
-    /// first front request. Independent of [`Self::set_release`]: a call may
-    /// owe both, and terminal cleanup releases held input first.
-    ///
-    /// Refused when the terminal reply is already chosen: the obligation is
-    /// dropped, releasing its fronting lock, and the worker must not front.
-    /// A call owes one restore at a time, so a second registration is refused
-    /// too while the first one's decision has not completed.
-    pub fn register_restore(
-        &self,
-        obligation: RestoreObligation,
-    ) -> Result<Arc<RestoreCell>, RestoreRegistrationRefused> {
-        let mut state = self.state.lock().unwrap();
-        if state.chosen.is_some()
-            || state
-                .restore
-                .as_ref()
-                .is_some_and(|cell| cell.decided().is_none())
-        {
-            drop(state);
-            drop(obligation);
-            return Err(RestoreRegistrationRefused);
-        }
-        let cell = Arc::new(RestoreCell::new(
-            obligation,
-            self.fronting_domain
-                .load(std::sync::atomic::Ordering::Acquire),
-            self.route_namespace
-                .load(std::sync::atomic::Ordering::Acquire),
-            request_id(&self.request),
-        ));
-        state.restore = Some(Arc::clone(&cell));
-        Ok(cell)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn replace_windows_restore(
-        &self,
-        previous: &Arc<RestoreCell>,
-        obligation: RestoreObligation,
-    ) -> Result<Arc<RestoreCell>, RestoreRegistrationRefused> {
-        let mut state = self.state.lock().unwrap();
-        if state.chosen.is_some()
-            || state.reply_finalized
-            || !state
-                .restore
-                .as_ref()
-                .is_some_and(|cell| Arc::ptr_eq(cell, previous))
-            || !previous.settled_windows_restore()
-        {
-            return Err(RestoreRegistrationRefused);
-        }
-        let cell = Arc::new(RestoreCell::new(
-            obligation,
-            self.fronting_domain
-                .load(std::sync::atomic::Ordering::Acquire),
-            self.route_namespace
-                .load(std::sync::atomic::Ordering::Acquire),
-            request_id(&self.request),
-        ));
-        state.restore = Some(Arc::clone(&cell));
-        Ok(cell)
-    }
-}
 
 /// Terminal cleanup's half of a restore obligation, after held-input
 /// release. It never restores: the bracket's thread owns the decision. A

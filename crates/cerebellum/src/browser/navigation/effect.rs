@@ -148,7 +148,7 @@ pub(super) fn admit_command(
             && context
                 .and_then(|context| context.grants.as_deref())
                 .is_some_and(|grants| !grants.is_live());
-        return if terminal.is_some_and(|terminal| terminal.gate.stopped()) || permission_revoked {
+        return if terminal.is_some_and(|terminal| terminal.stopped()) || permission_revoked {
             Err(refused())
         } else {
             Ok(None)

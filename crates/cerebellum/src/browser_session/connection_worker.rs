@@ -247,7 +247,7 @@ impl ConnectionWorker {
                     || context
                         .as_ref()
                         .and_then(|c| c.terminal.as_ref())
-                        .is_some_and(|terminal| terminal.gate.stopped()))
+                        .is_some_and(|terminal| terminal.stopped()))
             {
                 Err(E::unavailable())
             } else {
@@ -541,7 +541,7 @@ impl ConnectionWorker {
                     || context
                         .as_ref()
                         .and_then(|c| c.terminal.as_ref())
-                        .is_some_and(|terminal| terminal.gate.stopped())
+                        .is_some_and(|terminal| terminal.stopped())
                 {
                     let _ = tx.send(Reply::Done(Err(E::unavailable())));
                     return;

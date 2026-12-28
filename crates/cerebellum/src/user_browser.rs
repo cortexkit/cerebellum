@@ -8,6 +8,7 @@
 //! before dispatch. No path in this adapter closes a tab or terminates Chrome.
 
 pub(crate) mod budgets;
+pub(crate) mod call;
 
 use crate::tool_result::refusal_text;
 use std::cell::Cell;
@@ -41,7 +42,31 @@ use crate::tool_provider::argument_check::matches_schema;
 use crate::user_browser_bridge::{
     ActionOutcome, ClaimRelease, DispatchFence, Route, Terminal, UserBrowserBridge,
 };
-use crate::{AcceptedBindFacts, CancelHandle, Planes};
+use crate::{AcceptedBindFacts, CancelHandle, RouteBindings};
+use call::{ChromeCall, CHROME_CALL};
+
+pub(crate) struct Services<'a> {
+    pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
+    pub(crate) approvals: &'a std::sync::RwLock<crate::settings::ApprovalSettings>,
+    pub(crate) cancellations: &'a crate::request_cancellations::RequestCancellations,
+    pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
+    pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
+    pub(crate) drain_signal: &'a tokio::sync::watch::Sender<bool>,
+    pub(crate) management: &'a Arc<crate::management::ManagementPlane>,
+    pub(crate) navigation_settle_limit: u64,
+    pub(crate) routes: &'a Arc<RouteBindings>,
+    pub(crate) user_browser: &'a UserBrowserBridge,
+    pub(crate) user_browser_cards: &'a Arc<SiteCardHolders>,
+}
+
+impl Services<'_> {
+    fn approval_settings(&self) -> crate::settings::ApprovalSettings {
+        *self
+            .approvals
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 /// Bound the in-call site-card wait. If the person has not answered, detach the
 /// card so a later admitted session call can apply the answer without holding work.
@@ -237,7 +262,7 @@ impl UserExecution {
     /// after the end of the call.
     pub(super) fn release_receipt(
         self: &Arc<Self>,
-        terminal: &crate::TerminalArbiter,
+        terminal: &dyn ChromeCall,
         permits: &crate::blocking_permits::CallPermits,
     ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
         let Some(permit) = permits.take_release().map(Arc::new) else {
@@ -246,7 +271,7 @@ impl UserExecution {
         self.state.lock().unwrap().release_permit = Arc::downgrade(&permit);
         let kept = Arc::clone(&permit);
         let watch = Arc::clone(self);
-        terminal.set_release(async move {
+        terminal.set_release(Box::pin(async move {
             let _permit = permit;
             loop {
                 let done = watch.done.notified();
@@ -262,7 +287,7 @@ impl UserExecution {
                 }
                 done.await;
             }
-        });
+        }));
         Some(kept)
     }
 }
@@ -639,7 +664,7 @@ impl UserBrowser {
             clock_changed: tokio::sync::Notify::new(),
         });
         self.state().executions.insert(key, Arc::clone(&execution));
-        if let Some(terminal) = crate::TerminalArbiter::current() {
+        if let Ok(terminal) = CHROME_CALL.try_with(Arc::clone) {
             if let Some(handoff) = &execution.release_handoff {
                 terminal.track_browser_release(Arc::clone(handoff));
             }
@@ -1220,13 +1245,18 @@ impl ConsentEffects for SiteCardEffects {
 }
 
 /// Register the site card's drain adapter with the session drain.
-pub(crate) fn register(planes: &Planes) {
-    planes.consent_drain.register(
+pub(crate) fn register(
+    consent_drain: &crate::consent_drain::ConsentDrain,
+    holders: &Arc<SiteCardHolders>,
+    management: &Arc<crate::management::ManagementPlane>,
+    desk: &Arc<crate::cingulate_client::desk::ConsentDesk>,
+) {
+    consent_drain.register(
         CardKind::UserBrowserSite,
         Arc::new(SiteCardEffects {
-            holders: Arc::clone(&planes.user_browser_cards),
-            management: Arc::downgrade(&planes.management),
-            desk: Arc::downgrade(&planes.consent),
+            holders: Arc::clone(holders),
+            management: Arc::downgrade(management),
+            desk: Arc::downgrade(desk),
         }),
     );
 }
@@ -1759,7 +1789,7 @@ fn collect_frames(
 /// quarantine and extension bookkeeping; admitted head routes and their runs
 /// use the head's oldest tools route (see `codemode::user_browser_route`).
 pub(crate) async fn serve(
-    planes: &Planes,
+    planes: &Services<'_>,
     facts: &AcceptedBindFacts,
     writer: &mpsc::Sender<Frame>,
     request: (u16, u32, u64),
@@ -1774,7 +1804,7 @@ pub(crate) async fn serve(
     let detail =
         request_key(action, args).map(|key| cerebellum_core::activity::Detail::Key(key.name()));
     crate::browser::activity::record(
-        &planes.activity,
+        planes.activity,
         &facts.identity,
         facts.flow_id.as_deref(),
         &what,
@@ -1788,7 +1818,7 @@ pub(crate) async fn serve(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_with_budget(
-    planes: &Planes,
+    planes: &Services<'_>,
     facts: &AcceptedBindFacts,
     writer: &mpsc::Sender<Frame>,
     request: (u16, u32, u64),
@@ -1826,7 +1856,7 @@ async fn serve_with_budget(
         })),
     ).await;
     let mut reply = result.unwrap_or_else(|| {
-        if let Some(terminal) = crate::TerminalArbiter::current() {
+        if let Ok(terminal) = CHROME_CALL.try_with(Arc::clone) {
             terminal.stop(crate::TerminalCause::Deadline);
         }
         let dispatched = execution.release_handoff.as_ref().is_some_and(|handoff| handoff.abandon());
@@ -1849,7 +1879,7 @@ fn provider_metadata(reply: Value) -> Value {
 }
 
 async fn serve_scoped(
-    planes: &Planes,
+    planes: &Services<'_>,
     facts: &AcceptedBindFacts,
     writer: &mpsc::Sender<Frame>,
     request: (u16, u32, u64),
@@ -2116,7 +2146,7 @@ impl InvocationGrant {
 }
 
 struct Context<'a> {
-    planes: &'a Planes,
+    planes: &'a Services<'a>,
     facts: &'a AcceptedBindFacts,
     /// The key of every claim, snapshot and extension message of this call.
     route: Route,
@@ -2135,7 +2165,7 @@ impl Context<'_> {
         self.planes.user_browser.target()
     }
     fn bridge(&self) -> &UserBrowserBridge {
-        &self.planes.user_browser
+        self.planes.user_browser
     }
     fn agent(&self) -> &str {
         &self.facts.identity.agent_project_id
@@ -2302,10 +2332,15 @@ impl Context<'_> {
             }
             return Err(reply);
         }
-        register(self.planes);
+        register(
+            self.planes.consent_drain,
+            self.planes.user_browser_cards,
+            self.planes.management,
+            self.planes.consent,
+        );
         let live = crate::browser_consent::live(
             self.facts,
-            self.planes,
+            self.planes.routes,
             self.inbound.channel,
             self.inbound.epoch,
         )
@@ -2424,7 +2459,7 @@ impl Context<'_> {
         }
         // The module's reader leaves the answer to this call until it is settled.
         let _waiting = self.planes.consent.wait_in_place(ask_id);
-        let holding = SiteCardHold::enter(&self.planes.user_browser_cards, ask_id);
+        let holding = SiteCardHold::enter(self.planes.user_browser_cards, ask_id);
         let mut upgrade = usage.hold(self, &grant, &expected);
         drop(settlement);
         let mut drain = self.planes.drain_signal.subscribe();
@@ -2516,8 +2551,8 @@ impl Context<'_> {
         }
         let decided = match &ending {
             Ending::Granted { choice_id } if grant_ids.contains(choice_id) => {
-                if let Some(terminal) = crate::TerminalArbiter::current() {
-                    terminal.track_consent(Arc::clone(&self.planes.consent), ask_id);
+                if let Ok(terminal) = CHROME_CALL.try_with(Arc::clone) {
+                    terminal.track_consent(Arc::clone(self.planes.consent), ask_id);
                 }
                 let record = record
                     .as_ref()
@@ -2665,7 +2700,7 @@ impl Context<'_> {
 }
 
 async fn serve_inner(
-    planes: &Planes,
+    planes: &Services<'_>,
     facts: &AcceptedBindFacts,
     _writer: &mpsc::Sender<Frame>,
     request: (u16, u32, u64),
@@ -2673,7 +2708,7 @@ async fn serve_inner(
     action: &str,
     args: &Value,
 ) -> Result<Value, Value> {
-    let bridge = &planes.user_browser;
+    let bridge = planes.user_browser;
     let target = bridge.target();
     if matches!(action, "launch" | "import_login" | "capture_login") {
         let mut reply = refusal("unsupported_action");
@@ -2818,7 +2853,7 @@ async fn serve_inner(
     if matches!(action, "open_tab" | "claim_tab") {
         if action == "claim_tab" {
             let tab = args["tab"].as_str().expect("validated tab");
-            if let Some(stale) = target.stale_claim(tab, route, &planes.routes) {
+            if let Some(stale) = target.stale_claim(tab, route, planes.routes) {
                 bridge.goodbye(stale, ClaimRelease::IdleTakeover);
             }
             if target

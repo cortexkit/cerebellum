@@ -21,10 +21,10 @@ use super::{
     Availability, Refusal,
 };
 use crate::{
+    ability::call::AbilityCall,
     ability_grants::card_picks::PickRequest,
     ability_helper::{Completion, ErrorCode, Failure, Manager, PermissionStatus, Reply, Request},
     ability_source::{SourceLease, UnitKind, SOURCE_LIMIT},
-    terminal_arbiter::TerminalArbiter,
 };
 
 #[cfg(any(target_os = "macos", test))]
@@ -138,7 +138,7 @@ async fn statuses(
     helper: &Manager,
     tokens: &[Token],
     deadline: Instant,
-    gate: &TerminalArbiter,
+    gate: &dyn AbilityCall,
 ) -> Result<Vec<(Token, Availability)>, Refusal> {
     let result = helper
         .request(
@@ -178,7 +178,7 @@ async fn statuses(
 pub(super) async fn describe(
     unit: &SourceUnit,
     helper: &Manager,
-    gate: Arc<TerminalArbiter>,
+    gate: Arc<dyn AbilityCall>,
     tokens: &'static [Token],
 ) -> UnitStatus<Vec<(Token, Availability)>> {
     let lease = match unit.arrive(gate.clone()) {
@@ -188,7 +188,7 @@ pub(super) async fn describe(
         },
         Err(_) => return UnitStatus::SourceUnresponsive,
     };
-    match statuses(helper, tokens, lease.source_deadline(), &gate).await {
+    match statuses(helper, tokens, lease.source_deadline(), gate.as_ref()).await {
         Ok(values) => UnitStatus::Responsive(values),
         Err(Refusal::Unavailable(reason @ ("helper_unverified" | "helper_revision_mismatch"))) => {
             UnitStatus::Responsive(
@@ -209,7 +209,7 @@ pub(super) async fn serve(
 ) -> ReadResult {
     let gate = request.gate.clone();
     let result = serve_inner(helpers, lease, request).await;
-    if gate.gate.stopped() {
+    if gate.stopped() {
         Ok(None)
     } else {
         result
@@ -217,13 +217,13 @@ pub(super) async fn serve(
 }
 
 async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadRequest) -> ReadResult {
-    if request.gate.gate.stopped() {
+    if request.gate.stopped() {
         return Ok(None);
     }
     let token = request.token;
     let helper = helpers.for_token(token);
     let deadline = lease.source_deadline();
-    let gate = &request.gate;
+    let gate = request.gate.as_ref();
     let request_operation = &request.operation;
     let wire = match request_operation {
         #[cfg(test)]
@@ -250,7 +250,7 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
         }
         operation => {
             let status = statuses(&helper, &[token], deadline, gate).await;
-            if gate.gate.stopped() {
+            if gate.stopped() {
                 return Ok(None);
             }
             if let Some(reason) = status?
@@ -332,7 +332,7 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
 async fn offer_ready(
     helper: &Manager,
     mut deadline: Instant,
-    gate: &TerminalArbiter,
+    gate: &dyn AbilityCall,
     token: Token,
     request: PickRequest,
 ) -> Result<Option<Instant>, Refusal> {
@@ -375,7 +375,7 @@ async fn offer_ready(
 async fn unavailable(
     helper: &Manager,
     deadline: Instant,
-    gate: &TerminalArbiter,
+    gate: &dyn AbilityCall,
     token: Token,
 ) -> Result<Option<&'static str>, Refusal> {
     Ok(statuses(helper, &[token], deadline, gate)
@@ -397,7 +397,7 @@ const MAX_HELPER_CHOICE_BYTES: usize = 4 * MAX_PAGE_BYTES;
 async fn collect_choices(
     helper: &Manager,
     deadline: Instant,
-    gate: &TerminalArbiter,
+    gate: &dyn AbilityCall,
     token: Token,
     key: &str,
     saved: &[String],

@@ -1058,7 +1058,7 @@ pub(super) async fn handle_management_request_observed(
             .await;
         }
         #[cfg(windows)]
-        let live = browser_consent::live(facts, planes, channel, epoch).ok();
+        let live = browser_consent::live(facts, &planes.routes, channel, epoch).ok();
         let (reply, question) = planes
             .management
             .profiles
@@ -1087,7 +1087,7 @@ pub(super) async fn handle_management_request_observed(
             return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
         }
         let raised = async {
-            let live = browser_consent::live(facts, planes, channel, epoch)?;
+            let live = browser_consent::live(facts, &planes.routes, channel, epoch)?;
             let mut session = planes
                 .consent
                 .session(&live)

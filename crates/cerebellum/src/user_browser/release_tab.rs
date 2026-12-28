@@ -97,7 +97,7 @@ fn local_claim(context: &Context<'_>, tab: &str) -> Result<Arc<Route>, Value> {
     if *claim != context.route {
         let live = context
             .target()
-            .claim_route_is_live(*claim, &context.planes.routes);
+            .claim_route_is_live(*claim, context.planes.routes);
         return Err(static_refusal(refusal(if live {
             "tab_claimed_by_other_route"
         } else {

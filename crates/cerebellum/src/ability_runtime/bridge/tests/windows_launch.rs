@@ -74,7 +74,15 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
                     if !terminal.begin_windows_creation(permit) {
                         resume_failure_reply()
                     } else if app == "Stuck" {
+                        let nested = crate::computer_capability::call::DESKTOP_CALL
+                            .try_with(Arc::clone)
+                            .expect("the spawned block has its desktop call");
+                        assert!(std::ptr::eq(nested.witness(), &terminal.witness));
                         assert!(terminal.stop(TerminalCause::Cancelled));
+                        assert_eq!(
+                            nested.begin_mutation(),
+                            Err(cerebellum_core::call::MutationDenied::Stopped)
+                        );
                         cancel.cancel();
                         assert_eq!(
                             terminal.resume_windows_launch(permit, || panic!("stop won")),
@@ -144,7 +152,7 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
                         }
                     }),
                     Invocation {
-                        planes: &worker_planes,
+                        services: worker_planes.ability_invocation(),
                         facts: &facts,
                         terminal: task_terminal,
                         guard: guard(),

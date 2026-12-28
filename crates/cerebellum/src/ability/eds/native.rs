@@ -5,7 +5,7 @@ use std::{future::Future, sync::Arc};
 use cerebellum_linux::eds as dbus;
 use tokio::runtime::Handle;
 
-use super::{Bus, BusFactory, Client, Kind, Refusal, Source, TerminalArbiter};
+use super::{AbilityCall, Bus, BusFactory, Client, Kind, Refusal, Source};
 
 pub(super) struct Factory;
 
@@ -27,7 +27,7 @@ impl BusFactory for Factory {
 
     fn connect_for_call(
         &self,
-        gate: Option<Arc<TerminalArbiter>>,
+        gate: Option<Arc<dyn AbilityCall>>,
     ) -> Result<Box<dyn Bus>, Refusal> {
         let runtime = Handle::try_current().map_err(|_| Refusal::SourceFailed)?;
         // The ability runner invokes this factory only from spawn_blocking.
@@ -35,9 +35,7 @@ impl BusFactory for Factory {
         // creates a second runtime nor blocks a runtime worker thread.
         let session = bridge(
             &runtime,
-            dbus::Session::connect(Arc::new(move || {
-                gate.as_ref().is_some_and(|g| g.gate.stopped())
-            })),
+            dbus::Session::connect(Arc::new(move || gate.as_ref().is_some_and(|g| g.stopped()))),
         )
         .map_err(refusal)?;
         Ok(Box::new(NativeBus { session, runtime }))

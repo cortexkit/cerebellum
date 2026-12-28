@@ -437,19 +437,18 @@ async fn native_mutation_gate_rechecks_same_id_before_async_cancel_can_run() {
     )
     .unwrap();
     let terminal = Arc::new(crate::TerminalArbiter::new(request));
-    crate::CALL_TERMINAL
-        .scope(
-            terminal.clone(),
-            crate::grant_enforcement::scope(crate::CancelHandle::pending(), async {
-                crate::grant_enforcement::track(&used);
-                assert!(terminal.gate.begin_mutation());
-                initial.designated_requirement = Some("another signer".into());
-                assert_eq!(store.seed_grant(initial, 100).unwrap(), id);
-                assert!(!terminal.gate.begin_mutation());
-                assert!(terminal.gate.stopped());
-            }),
-        )
-        .await;
+    crate::terminal_arbiter::scope_call(
+        terminal.clone(),
+        crate::grant_enforcement::scope(crate::CancelHandle::pending(), async {
+            crate::grant_enforcement::track(&used);
+            assert!(terminal.gate.begin_mutation());
+            initial.designated_requirement = Some("another signer".into());
+            assert_eq!(store.seed_grant(initial, 100).unwrap(), id);
+            assert!(!terminal.gate.begin_mutation());
+            assert!(terminal.gate.stopped());
+        }),
+    )
+    .await;
     assert!(
         !store.is_in_use(&id),
         "completed calls are not reported as running even if their terminal is retained"

@@ -252,8 +252,7 @@ async fn legacy_lock_busy_or_cancel_stops_before_activation() {
                 let (rig, cancel) = (rig.clone(), cancel.clone());
                 tokio::spawn(async move {
                     let (name, args) = caller.request();
-                    crate::CALL_TERMINAL
-                        .scope(terminal, rig.serve(name, args, cancel))
+                    crate::terminal_arbiter::scope_call(terminal, rig.serve(name, args, cancel))
                         .await
                 })
             };

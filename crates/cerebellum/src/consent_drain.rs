@@ -492,13 +492,29 @@ pub fn live_call(
     facts: &AcceptedBindFacts,
     planes: &Planes,
 ) -> Result<LiveCall, NotLive> {
-    live_call_on(facts, planes, (frame.header.channel, frame.header.epoch))
+    live_call_with_routes(frame, facts, &planes.routes)
+}
+
+pub(crate) fn live_call_with_routes(
+    frame: &Frame,
+    facts: &AcceptedBindFacts,
+    routes: &Arc<crate::RouteBindings>,
+) -> Result<LiveCall, NotLive> {
+    live_call_for_route(facts, routes, (frame.header.channel, frame.header.epoch))
 }
 
 /// [`live_call`] for the call being served on this route.
 pub(crate) fn live_call_on(
     facts: &AcceptedBindFacts,
     planes: &Planes,
+    route: (u16, u32),
+) -> Result<LiveCall, NotLive> {
+    live_call_for_route(facts, &planes.routes, route)
+}
+
+fn live_call_for_route(
+    facts: &AcceptedBindFacts,
+    routes: &Arc<crate::RouteBindings>,
     (channel, epoch): (u16, u32),
 ) -> Result<LiveCall, NotLive> {
     let stamp = crate::permission_scope::card_stamp(facts);
@@ -509,7 +525,7 @@ pub(crate) fn live_call_on(
         stamp,
         &guard,
         Arc::new(BoundRoute {
-            routes: Arc::clone(&planes.routes),
+            routes: Arc::clone(routes),
             channel,
             epoch,
             conversation_key: facts.identity.conversation_key.clone(),
@@ -574,7 +590,7 @@ mod tests {
     use crate::cingulate_client::live_call::SessionKey;
     use crate::cingulate_client::wire;
     use crate::cingulate_client::{Reply, ScriptedCingulate};
-    use crate::terminal_arbiter::{TerminalArbiter, TerminalCause, CALL_TERMINAL};
+    use crate::terminal_arbiter::{TerminalArbiter, TerminalCause};
     use crate::test_support::HANG_GUARD;
     use cerebellum_core::health::HealthState;
     use serde_json::{json, Value};
@@ -1358,7 +1374,7 @@ mod tests {
         crate::call_context::ROUTE_GUARD
             .scope(
                 guard,
-                CALL_TERMINAL.scope(terminal.clone(), async {
+                crate::terminal_arbiter::scope_call(terminal.clone(), async {
                     let live = live_call(&request(1), &facts(), &planes).unwrap();
                     let mut session = planes.consent.session(&live).await.unwrap();
                     let wait = async {

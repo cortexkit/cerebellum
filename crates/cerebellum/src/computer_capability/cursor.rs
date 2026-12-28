@@ -17,12 +17,12 @@ use cerebellum_computer::cursor::{
 use cerebellum_computer::platform::ProcessGrant;
 use tokio::sync::{mpsc, oneshot};
 
+use super::call::{DesktopCall, DESKTOP_CALL};
 use super::preview::{
     preview_window, NoFrameReason, PreviewGauges, PreviewPlane, PreviewRequest, PreviewWindow,
     PreviewWindowSource, PreviewWorker, ShowOutcome, PREVIEW_GAUGES,
 };
 use super::preview_call::PreviewCall;
-use crate::terminal_arbiter::TerminalArbiter;
 
 const READ_BUDGET: Duration = Duration::from_millis(50);
 /// The longest an action waits for its badge before it is sent: the badge's
@@ -196,7 +196,7 @@ pub(crate) struct Identity {
     avatar_agent: Option<String>,
     /// The route call drawing the badge. Captured here because the drawing may
     /// be scheduled from a blocking thread, where task-locals are not visible.
-    call: Option<Arc<TerminalArbiter>>,
+    call: Option<Arc<dyn DesktopCall>>,
     session: BadgeSession,
 }
 
@@ -211,7 +211,7 @@ impl Identity {
         Self {
             badge: avatar_agent.clone().unwrap_or(fallback),
             avatar_agent,
-            call: TerminalArbiter::current(),
+            call: DESKTOP_CALL.try_with(Arc::clone).ok(),
             session: ACTING_SESSION.try_with(Clone::clone).unwrap_or_default(),
         }
     }
@@ -2053,13 +2053,13 @@ impl Identity {
     #[cfg(test)]
     pub(crate) fn for_test(
         badge: &str,
-        call: Option<Arc<TerminalArbiter>>,
+        call: Option<Arc<crate::TerminalArbiter>>,
         session: Option<SessionScope>,
     ) -> Self {
         Self {
             badge: badge.to_owned(),
             avatar_agent: None,
-            call,
+            call: call.map(|call| call as Arc<dyn DesktopCall>),
             session: BadgeSession {
                 scope: session,
                 ..BadgeSession::default()

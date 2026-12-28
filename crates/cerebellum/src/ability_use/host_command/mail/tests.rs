@@ -191,7 +191,7 @@ pub(crate) struct Fake {
     /// What the next readings of Mail's worker threads say. The last one stays.
     /// Without one, the number can't be read.
     threads: Arc<Mutex<VecDeque<Threads>>>,
-    contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
+    contexts: Arc<Mutex<Vec<Arc<dyn crate::ability::call::AbilityCall>>>>,
     ids: Arc<AtomicUsize>,
     single_address: bool,
     /// No other account has the sender's address, so a rule can be saved.
@@ -455,7 +455,7 @@ impl Fake {
     }
 
     #[cfg(test)]
-    pub(crate) fn terminal(&self) -> Arc<crate::TerminalArbiter> {
+    pub(crate) fn terminal(&self) -> Arc<dyn crate::ability::call::AbilityCall> {
         Arc::clone(&self.contexts.lock().unwrap()[0])
     }
 }
@@ -565,7 +565,7 @@ pub(crate) fn check_single_mark() -> TestAdapter {
             else {
                 panic!("the same invocation obtained two commit marks");
             };
-            assert!(!context.terminal.witness.committed());
+            assert!(!context.terminal.witness().committed());
             Outcome::MailRefused(refusal)
         })
     })

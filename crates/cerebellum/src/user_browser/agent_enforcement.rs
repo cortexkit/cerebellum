@@ -108,7 +108,7 @@ impl Context<'_> {
         {
             return Err(refusal("unrecognized_answer"));
         }
-        let desk = &self.planes.consent;
+        let desk = self.planes.consent;
         if !desk
             .settle_website(expected, record, store, false)
             .map_err(|_| {

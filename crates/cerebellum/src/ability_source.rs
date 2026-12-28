@@ -8,8 +8,8 @@ use std::time::Duration;
 use cerebellum_ability::{Platform, Token};
 use tokio::time::Instant;
 
+use crate::ability::call::AbilityCall;
 use crate::call_queue::{LaneGuard, QueuePosition, Registry};
-use crate::terminal_arbiter::TerminalArbiter;
 
 pub const QUEUE_LIMIT: Duration = Duration::from_secs(10);
 pub const SOURCE_LIMIT: Duration = Duration::from_secs(10);
@@ -105,7 +105,7 @@ pub enum QueueError {
 pub struct SourceTicket {
     unit: SourceUnit,
     position: QueuePosition,
-    gate: Arc<TerminalArbiter>,
+    gate: Arc<dyn AbilityCall>,
     deadline: Instant,
 }
 
@@ -114,7 +114,7 @@ pub struct SourceTicket {
 pub struct SourceLease {
     unit: SourceUnit,
     lane: Arc<LaneGuard>,
-    gate: Arc<TerminalArbiter>,
+    gate: Arc<dyn AbilityCall>,
     deadline: Instant,
 }
 
@@ -162,8 +162,8 @@ impl SourceUnit {
 
     /// Fix FIFO order synchronously, before the handler task is polled. Dropping
     /// a ticket, including on stop or expiry, removes its position.
-    pub fn arrive(&self, gate: Arc<TerminalArbiter>) -> Result<SourceTicket, QueueError> {
-        if gate.gate.stopped() {
+    pub(crate) fn arrive(&self, gate: Arc<dyn AbilityCall>) -> Result<SourceTicket, QueueError> {
+        if gate.stopped() {
             return Err(QueueError::Stopped);
         }
         if self.quarantined() {
@@ -179,10 +179,11 @@ impl SourceUnit {
 
     /// Exactly one status request per unit, in the ordinary FIFO. Callers can
     /// poll units concurrently so one unresponsive unit cannot hide the others.
-    pub async fn status<S: Source>(
+    #[cfg(test)]
+    pub(crate) async fn status<S: Source>(
         &self,
         source: Arc<S>,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
     ) -> UnitStatus<S::Status> {
         self.status_for_tokens(source, gate, self.kind().tokens())
             .await
@@ -190,10 +191,11 @@ impl SourceUnit {
 
     /// Describe may omit tokens known to be unsupported from the OS version
     /// alone, so those tokens never require a helper status request.
+    #[cfg(test)]
     pub(crate) async fn status_for_tokens<S: Source>(
         &self,
         source: Arc<S>,
-        gate: Arc<TerminalArbiter>,
+        gate: Arc<dyn AbilityCall>,
         tokens: &'static [Token],
     ) -> UnitStatus<S::Status> {
         let ticket = match self.arrive(gate) {
@@ -222,7 +224,7 @@ impl SourceTicket {
         let acquire = position.acquire();
         tokio::pin!(acquire);
         loop {
-            if gate.gate.stopped() {
+            if gate.stopped() {
                 return Err(QueueError::Stopped);
             }
             if unit.quarantined() || Instant::now() >= deadline {
@@ -232,7 +234,7 @@ impl SourceTicket {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => return Err(QueueError::SourceTimeout),
                 lane = &mut acquire => {
-                    if gate.gate.stopped() {
+                    if gate.stopped() {
                         return Err(QueueError::Stopped);
                     }
                     return Ok(SourceLease {
@@ -269,7 +271,7 @@ impl SourceLease {
         T: Send + 'static,
         E: Send + 'static,
     {
-        if self.gate.gate.stopped() {
+        if self.gate.stopped() {
             return SourceOutcome::Stopped;
         }
         if self.unit.quarantined() || Instant::now() >= self.deadline {
@@ -299,14 +301,14 @@ impl SourceLease {
             let _done = WorkDone(done);
             // Pool saturation can delay the closure. Recheck before opening a
             // session so a stopped or expired call starts no source access.
-            if gate.gate.stopped() {
+            if gate.stopped() {
                 return SourceOutcome::Stopped;
             }
             if Instant::now() >= deadline {
                 return SourceOutcome::TimedOut;
             }
             let result = work();
-            if gate.gate.stopped() {
+            if gate.stopped() {
                 SourceOutcome::Discarded(result.map(|_| ()))
             } else {
                 SourceOutcome::Completed(result)
@@ -318,7 +320,7 @@ impl SourceLease {
             result = &mut worker => result.unwrap_or(SourceOutcome::WorkerFailed),
         };
         match outcome {
-            SourceOutcome::Completed(result) if self.gate.gate.stopped() => {
+            SourceOutcome::Completed(result) if self.gate.stopped() => {
                 SourceOutcome::Discarded(result.map(|_| ()))
             }
             outcome => outcome,

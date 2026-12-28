@@ -66,7 +66,7 @@ async fn every_guest_block_checks_the_original_grant_before_dispatch() {
                 crate::grant_enforcement::scope(
                     cancel.handle().clone(),
                     Invocation {
-                        planes: &planes,
+                        services: planes.ability_invocation(),
                         facts: &facts,
                         terminal,
                         guard,
@@ -120,7 +120,7 @@ async fn successful_guest_output_is_withheld_after_the_last_block_loses_its_gran
             crate::grant_enforcement::scope(
                 cancel.handle().clone(),
                 Invocation {
-                    planes: &planes,
+                    services: planes.ability_invocation(),
                     facts: &facts,
                     terminal: Arc::new(TerminalArbiter::new(request())),
                     guard,
@@ -179,7 +179,7 @@ async fn stop_after_aborted_navigation(cause: TerminalCause, reason: &str) {
         let result = crate::grant_enforcement::scope(
             cancel.clone(),
             Invocation {
-                planes: &worker_planes,
+                services: worker_planes.ability_invocation(),
                 facts: &facts,
                 terminal: worker_terminal.clone(),
                 guard: worker_guard,
@@ -288,7 +288,7 @@ async fn revoked_ability_cannot_resume_navigation_from_a_site_card() {
         crate::grant_enforcement::scope(
             cancel.handle().clone(),
             Invocation {
-                planes: &planes,
+                services: planes.ability_invocation(),
                 facts: &facts,
                 terminal,
                 guard,

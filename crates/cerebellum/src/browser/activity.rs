@@ -8,7 +8,7 @@ use cerebellum_core::identity::RouteIdentity;
 use serde_json::Value;
 
 use crate::grant_enforcement::{self, CallGrants};
-use crate::{DispatchGate, TerminalArbiter};
+use cerebellum_core::call::{Call as InFlightCall, CURRENT_CALL};
 
 tokio::task_local! {
     static ACTIVITY: Weak<Call>;
@@ -161,11 +161,11 @@ pub(crate) fn perform<T>(_admission: MayAct, effect: impl FnOnce() -> T) -> T {
     effect()
 }
 
-struct BrowserGate<'a>(&'a DispatchGate);
+struct BrowserGate<'a>(&'a dyn InFlightCall);
 
 impl MutationGate for BrowserGate<'_> {
     fn begin_mutation(&self) -> bool {
-        !self.0.stopped() && self.0.begin_mutation()
+        !self.0.stopped() && self.0.begin_mutation().is_ok()
     }
 
     fn stopped(&self) -> bool {
@@ -174,7 +174,7 @@ impl MutationGate for BrowserGate<'_> {
 }
 
 /// Only asks whether the call was stopped, and leaves no sign that it acted.
-struct TakenBackGate<'a>(&'a DispatchGate);
+struct TakenBackGate<'a>(&'a dyn InFlightCall);
 
 impl MutationGate for TakenBackGate<'_> {
     fn begin_mutation(&self) -> bool {
@@ -187,14 +187,14 @@ impl MutationGate for TakenBackGate<'_> {
 }
 
 pub(crate) fn admit(
-    terminal: Option<&TerminalArbiter>,
+    terminal: Option<&dyn InFlightCall>,
     grants: Option<&CallGrants>,
     witness: &DispatchWitness,
     permitted: impl FnOnce() -> bool,
 ) -> Result<MayAct, MayNotAct> {
     let permitted = || grants.is_none_or(CallGrants::is_live) && permitted();
     match terminal {
-        Some(terminal) => may_act(&BrowserGate(&terminal.gate), permitted, witness),
+        Some(terminal) => may_act(&BrowserGate(terminal), permitted, witness),
         None => may_act(&OpenGate, permitted, witness),
     }
 }
@@ -202,7 +202,7 @@ pub(crate) fn admit(
 #[cfg(test)]
 pub(crate) fn admit_current(identity: &RouteIdentity) -> Result<MayAct, MayNotAct> {
     admit(
-        TerminalArbiter::current().as_deref(),
+        CURRENT_CALL.try_with(Arc::clone).ok().as_deref(),
         grant_enforcement::current_grants().as_deref(),
         &identity.witness,
         || true,
@@ -211,7 +211,7 @@ pub(crate) fn admit_current(identity: &RouteIdentity) -> Result<MayAct, MayNotAc
 
 #[derive(Clone)]
 pub(crate) struct EffectContext {
-    terminal: Option<Arc<TerminalArbiter>>,
+    terminal: Option<Arc<dyn InFlightCall>>,
     grants: Option<Arc<CallGrants>>,
     witness: DispatchWitness,
     activity: Weak<Call>,
@@ -221,7 +221,7 @@ pub(crate) struct EffectContext {
 impl EffectContext {
     pub(crate) fn capture(identity: &RouteIdentity) -> Self {
         Self {
-            terminal: TerminalArbiter::current(),
+            terminal: CURRENT_CALL.try_with(Arc::clone).ok(),
             grants: grant_enforcement::current_grants(),
             witness: identity.witness.clone(),
             activity: current(),
@@ -241,9 +241,7 @@ impl EffectContext {
             let permitted = || self.grants.as_deref().is_none_or(CallGrants::is_live);
             let nothing_stays = DispatchWitness::outside_tool_calls();
             return match self.terminal.as_deref() {
-                Some(terminal) => {
-                    may_act(&TakenBackGate(&terminal.gate), permitted, &nothing_stays)
-                }
+                Some(terminal) => may_act(&TakenBackGate(terminal), permitted, &nothing_stays),
                 None => may_act(&OpenGate, permitted, &nothing_stays),
             };
         }

@@ -7,10 +7,7 @@ use cerebellum_ability::{package::builtin_manifest, tokens::Token, TOKENS};
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
 
-use crate::{
-    ability_grants::{GrantPair, StoreError},
-    Planes,
-};
+use crate::ability_grants::{GrantPair, StoreError};
 
 use super::{
     super::{
@@ -87,19 +84,19 @@ fn builtin_reader(name: &str) -> Option<Token> {
 }
 
 pub(crate) fn catalog<'a>(
-    planes: &'a Planes,
+    consumer: Option<&'a crate::ability_catalog::Consumer>,
     name: &str,
 ) -> Result<Option<&'a Reconciler>, StoreError> {
     if builtin(name) {
         return Ok(None);
     }
-    installations(planes)
+    installations(consumer)
 }
 
-pub(crate) fn installations(planes: &Planes) -> Result<Option<&Reconciler>, StoreError> {
-    planes
-        .catalog
-        .as_ref()
+pub(crate) fn installations(
+    consumer: Option<&crate::ability_catalog::Consumer>,
+) -> Result<Option<&Reconciler>, StoreError> {
+    consumer
         .map(|consumer| {
             consumer
                 .installations()

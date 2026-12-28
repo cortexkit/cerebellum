@@ -710,11 +710,7 @@ async fn binding_awaits_late_cleanup_without_blocking_the_tokio_worker() {
     let domain = Arc::as_ptr(&registry) as usize;
     call.fronting_domain.store(domain, Ordering::Release);
     let watch = crate::computer_capability::restore::hold_watch_for_test(domain, 42);
-    let lease = registry.enter(
-        Some(EDITOR.into()),
-        "computer.keys",
-        Some(Arc::clone(&call)),
-    );
+    let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
     let work = CallWork::new(Some(call), Duration::from_secs(30), Some(lease), None);
     let binding_registry = Arc::clone(&registry);
     let binding =

@@ -1,7 +1,7 @@
 //! Windows application launch, resume admission, and cleanup evidence.
 
+use super::call::DesktopCall;
 use crate::cingulate_client::wire::Execution;
-use crate::terminal_arbiter::{rebuild_body, TerminalArbiter, TerminalCause, TerminalState};
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -88,57 +88,38 @@ pub(crate) fn apply_open_app_resume_evidence(
     }
 }
 
-pub(crate) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>, inner: bool) {
-    let daemon_no_request = state.daemon_creation
-        && state
-            .open_app_launch
-            .as_ref()
-            .is_some_and(|launch| !launch.creation_committed());
-    let (Some(cause), Some(reply)) = (state.cause, &mut state.chosen) else {
-        return;
-    };
-    let acknowledged = match state.creation_cleanup {
-        CreationCleanup::NotStarted => return,
-        CreationCleanup::Pending => false,
-        CreationCleanup::Released(_) if daemon_no_request => true,
-        CreationCleanup::Released(at) | CreationCleanup::Queued(at) => {
-            deadline.is_none_or(|end| at <= end)
-        }
-    };
-    if acknowledged {
-        if !inner && matches!(state.creation_cleanup, CreationCleanup::Queued(_)) {
-            *reply = rebuild_body(reply.clone(), mark_exit_unconfirmed);
-        }
-    } else if !state.possibly_dispatched {
-        // The stop prevented resume, but cleanup was not acknowledged within
-        // the reply window. A definite refusal would invite an unsafe retry.
-        *reply = rebuild_body(reply.clone(), |body| {
-            *body = json!({
-                "outcome": "dispatch_outcome_unknown",
-                "detail": {"dispatched": false, "exit_confirmed": false, "reason": cause.name(), "step": "dispatch"},
-                "remedy": "The application was not resumed, but cleanup could not be confirmed. Call list_apps before you try again."
-            });
-        });
-    }
-}
-
 /// A blocking launch worker can return after its host block ends. Its cleanup
 /// acknowledgment must not update a later block's handshake.
 #[derive(Clone, Copy)]
-pub(crate) struct LaunchPermit(u64);
+pub(crate) struct LaunchPermit(pub(crate) u64);
 
 /// Resume once `admit` passes, at the call's own terminal boundary or, for a
 /// call without a terminal, on its `latch` alone. The grant locks are held
 /// only until the latch starts; the permission to resume goes to the effect.
 fn resume_admitted<G, Leave>(
-    terminal: Option<&(Arc<TerminalArbiter>, LaunchPermit)>,
+    terminal: Option<&(Arc<dyn DesktopCall>, LaunchPermit)>,
     latch: &LaunchLatch,
     admit: impl FnOnce() -> Option<(G, Leave)>,
     native: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
 ) -> Option<Result<(), WindowsResumeFailure>> {
     if let Some((terminal, permit)) = terminal {
-        return terminal.resume_at_boundary(*permit, admit, native);
+        return terminal.resume_at_boundary(
+            *permit,
+            Box::new(|latch| resume_latched(latch, admit, native)),
+        );
     }
+    resume_latched(latch, admit, native)
+}
+
+/// `admit` is the final authority check. It locks the grants until the
+/// latch starts, then hands the permission to the native call.
+pub(crate) fn resume_latched<G, Leave>(
+    latch: &LaunchLatch,
+    admit: impl FnOnce() -> Option<(G, Leave)>,
+    native: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
+) -> Option<Result<(), WindowsResumeFailure>> {
+    // A suspended child cannot run. ResumeThread is the launch boundary;
+    // a stop that loses admission must not wait for that native call.
     let (held, leave) = admit()?;
     if !latch.start() {
         return None;
@@ -149,172 +130,12 @@ fn resume_admitted<G, Leave>(
     Some(result)
 }
 
-impl TerminalArbiter {
-    pub(crate) fn prepare_windows_launch(&self) -> LaunchPermit {
-        let mut state = self.state.lock().unwrap();
-        if state.chosen.is_none() && state.windows_launch == WindowsLaunch::OtherCall {
-            state.windows_launch = WindowsLaunch::Preparing;
-            state
-                .open_app_launch
-                .get_or_insert_with(std::sync::Arc::default);
-        }
-        LaunchPermit(state.launch_generation)
-    }
-
-    pub(crate) fn prepare_daemon_launch(&self) -> Option<(LaunchPermit, Arc<LaunchLatch>)> {
-        let mut state = self.state.lock().unwrap();
-        if state.chosen.is_some()
-            || self.gate.stopped()
-            || state.windows_launch != WindowsLaunch::OtherCall
-        {
-            return None;
-        }
-        state.windows_launch = WindowsLaunch::Preparing;
-        state.daemon_creation = true;
-        let latch = Arc::clone(state.open_app_launch.get_or_insert_with(Arc::default));
-        Some((LaunchPermit(state.launch_generation), latch))
-    }
-
-    pub(crate) fn begin_windows_creation(&self, permit: LaunchPermit) -> bool {
-        self.begin_windows_creation_on(permit, false)
-    }
-
-    pub(crate) fn begin_daemon_creation(&self, permit: LaunchPermit) -> bool {
-        self.begin_windows_creation_on(permit, true)
-    }
-
-    fn begin_windows_creation_on(&self, permit: LaunchPermit, daemon: bool) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if state.launch_generation != permit.0
-            || state.chosen.is_some()
-            || self.gate.stopped()
-            || state.windows_launch != WindowsLaunch::Preparing
-            || state.daemon_creation != daemon
-            || state.creation_cleanup != CreationCleanup::NotStarted
-        {
-            return false;
-        }
-        state.creation_cleanup = CreationCleanup::Pending;
-        true
-    }
-
-    pub(crate) fn daemon_creation_pending(&self, permit: LaunchPermit) -> bool {
-        let state = self.state.lock().unwrap();
-        state.launch_generation == permit.0
-            && state.chosen.is_none()
-            && !self.gate.stopped()
-            && state.windows_launch == WindowsLaunch::Preparing
-            && state.daemon_creation
-            && state.creation_cleanup == CreationCleanup::Pending
-    }
-
-    pub(crate) fn acknowledge_daemon_creation(&self, permit: LaunchPermit, exit_unconfirmed: bool) {
-        let mut state = self.state.lock().unwrap();
-        if state.launch_generation == permit.0
-            && state.daemon_creation
-            && matches!(
-                state.creation_cleanup,
-                CreationCleanup::NotStarted | CreationCleanup::Pending
-            )
-        {
-            let now = Instant::now();
-            state.creation_cleanup = if exit_unconfirmed {
-                CreationCleanup::Queued(now)
-            } else {
-                CreationCleanup::Released(now)
-            };
-        }
-    }
-
-    pub(crate) fn refuse_windows_launch_image(&self, permit: LaunchPermit) {
-        let mut state = self.state.lock().unwrap();
-        if state.launch_generation != permit.0
-            || state.windows_launch != WindowsLaunch::Preparing
-            || state.reply_finalized
-        {
-            return;
-        }
-        state.windows_launch = WindowsLaunch::ImageRefused;
-        // A pre-resume stop can race the image check. While the route waits
-        // for cleanup, retain the more specific proof that the app did not run.
-        if !state.daemon_creation
-            && !self.packaged_invocation()
-            && matches!(state.cause, Some(TerminalCause::Cancelled))
-        {
-            if let Some(reply) = &mut state.chosen {
-                *reply = rebuild_body(reply.clone(), |body| *body = image_refusal_reply());
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resume_windows_launch(
-        &self,
-        permit: LaunchPermit,
-        resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
-    ) -> Option<Result<(), WindowsResumeFailure>> {
-        self.resume_at_boundary(permit, || Some(((), ())), |()| resume())
-    }
-
-    /// `admit` is the final authority check. It locks the grants until the
-    /// latch starts, then hands the permission to the native call.
-    fn resume_at_boundary<G, Leave>(
-        &self,
-        permit: LaunchPermit,
-        admit: impl FnOnce() -> Option<(G, Leave)>,
-        resume: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
-    ) -> Option<Result<(), WindowsResumeFailure>> {
-        let launch = {
-            let state = self.state.lock().unwrap();
-            if state.launch_generation != permit.0
-                || state.chosen.is_some()
-                || self.gate.stopped()
-                || state.windows_launch != WindowsLaunch::Preparing
-                || state.creation_cleanup != CreationCleanup::Pending
-            {
-                return None;
-            }
-            state.open_app_launch.clone()?
-        };
-        // A suspended child cannot run. ResumeThread is the launch boundary;
-        // a stop that loses admission must not wait for that native call.
-        let (held, leave) = admit()?;
-        if !launch.start() {
-            return None;
-        }
-        drop(held);
-        let result = resume(leave);
-        launch.complete();
-        let mut state = self.state.lock().unwrap();
-        if state.launch_generation == permit.0 {
-            state.windows_launch = match result {
-                Ok(()) => WindowsLaunch::Resumed,
-                Err(WindowsResumeFailure::AlreadyRunnable) => WindowsLaunch::ResumeIndeterminate,
-                Err(WindowsResumeFailure::NotResumed) => WindowsLaunch::ResumeFailed,
-            };
-        }
-        Some(result)
-    }
-
-    pub(crate) fn note_unconfirmed_windows_exit(&self, permit: LaunchPermit) {
-        self.acknowledge_windows_creation(permit, CreationCleanup::Queued(Instant::now()));
-    }
-
-    pub(crate) fn release_windows_creation(&self, permit: LaunchPermit) {
-        self.acknowledge_windows_creation(permit, CreationCleanup::Released(Instant::now()));
-    }
-
-    fn acknowledge_windows_creation(&self, permit: LaunchPermit, cleanup: CreationCleanup) {
-        let mut state = self.state.lock().unwrap();
-        if state.launch_generation == permit.0 {
-            state.creation_cleanup = cleanup;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal_arbiter::{
+        desktop_launch::finalize_stop, rebuild_body, TerminalArbiter, TerminalCause,
+    };
     use crate::{control_flags, CancelHandle, Frame, FrameType, PROTOCOL_VERSION};
     use std::sync::Arc;
 
@@ -424,12 +245,17 @@ mod tests {
             let worker = scope.spawn(|| {
                 terminal.resume_at_boundary(
                     permit,
-                    || {
-                        at_boundary.wait();
-                        resume.wait();
-                        Some(((), ()))
-                    },
-                    |()| panic!("stop won"),
+                    Box::new(|latch| {
+                        resume_latched(
+                            latch,
+                            || {
+                                at_boundary.wait();
+                                resume.wait();
+                                Some(((), ()))
+                            },
+                            |()| panic!("stop won"),
+                        )
+                    }),
                 )
             });
             at_boundary.wait();

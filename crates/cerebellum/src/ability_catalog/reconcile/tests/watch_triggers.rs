@@ -14,7 +14,7 @@ use crate::{
         Consumer, PREFETCH, SERVICE,
     },
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
-    AcceptedBindFacts, Frame, FrameType, HealthState, Planes, TerminalArbiter, CALL_TERMINAL,
+    AcceptedBindFacts, Frame, FrameType, HealthState, Planes, TerminalArbiter,
 };
 
 const AGENT: &str = "agent";
@@ -224,9 +224,9 @@ impl Rig {
                 end,
                 ROUTE_GUARD.scope(
                     Arc::new(self.planes.health.enter_request()),
-                    CALL_TERMINAL.scope(
+                    crate::terminal_arbiter::scope_call(
                         terminal,
-                        crate::ability_use::handle(
+                        crate::tool_dispatch::ability_calls::handle(
                             &frame,
                             &writer,
                             &facts,

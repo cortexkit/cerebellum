@@ -43,7 +43,8 @@ use cerebellum_computer::platform::{
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 
-use crate::{HeldState, TerminalArbiter};
+use super::call::DesktopCall;
+use crate::HeldState;
 
 /// How a possibly-held press was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +119,7 @@ impl HeldPress {
 
 struct Outstanding {
     press: HeldPress,
-    terminal: Option<Arc<TerminalArbiter>>,
+    terminal: Option<Arc<dyn DesktopCall>>,
     /// Set when the press's process exited while the blocking worker that
     /// posted it was still running.
     discharged: bool,
@@ -132,7 +133,7 @@ impl Outstanding {
             && self
                 .terminal
                 .as_ref()
-                .is_some_and(|terminal| terminal.gate.stopped())
+                .is_some_and(|terminal| terminal.stopped())
     }
 }
 
@@ -171,7 +172,7 @@ impl HeldInput {
     pub(crate) async fn begin_global_send(
         self: &Arc<Self>,
         press: HeldPress,
-        terminal: Option<Arc<TerminalArbiter>>,
+        terminal: Option<Arc<dyn DesktopCall>>,
         lock: &super::fronting::FrontingLock,
         cancel: &crate::CancelHandle,
     ) -> Result<SendTicket, cerebellum_computer::dispatch::FrontingStop> {
@@ -185,7 +186,7 @@ impl HeldInput {
     pub(crate) fn begin_global_send_under_lock(
         self: &Arc<Self>,
         press: HeldPress,
-        terminal: Option<Arc<TerminalArbiter>>,
+        terminal: Option<Arc<dyn DesktopCall>>,
         exclusion: Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> SendTicket {
         let ticket = self.begin_send(press, terminal);
@@ -202,7 +203,7 @@ impl HeldInput {
     pub(crate) fn begin_send(
         self: &Arc<Self>,
         press: HeldPress,
-        terminal: Option<Arc<TerminalArbiter>>,
+        terminal: Option<Arc<dyn DesktopCall>>,
     ) -> SendTicket {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         self.state.lock().unwrap().outstanding.insert(

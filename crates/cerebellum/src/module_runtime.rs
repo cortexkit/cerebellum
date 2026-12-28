@@ -185,8 +185,12 @@ pub(super) async fn run(
         *ready_slot = Some(prepared);
         #[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
         if real_module {
-            crate::ability_use::host_command::mail::remove_leftovers_at_start(&planes);
-            crate::ability_use::host_command::mail::connect_restarts(&planes);
+            let rules = &planes.management.abilities.email_rules;
+            crate::ability_use::host_command::mail::remove_leftovers_at_start(&rules.leftovers);
+            crate::ability_use::host_command::mail::connect_restarts(
+                &rules.restarts,
+                &planes.activity,
+            );
         }
         #[cfg(all(target_os = "macos", permission_notice_reviewed, not(test)))]
         let _permission_notices = real_module

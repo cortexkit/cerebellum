@@ -9,6 +9,7 @@
 //! log does not hold up the call.
 
 pub(crate) mod budgets;
+pub(crate) mod call;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -201,7 +202,7 @@ mod serialize;
 #[cfg(target_os = "macos")]
 pub(crate) use permissions::live_for_test;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub(crate) use serialize::{arrive as computer_arrival, scope as serialized_call};
+pub(crate) use serialize::{arrive as computer_arrival, scope as serialized_call, ArrivalInputs};
 mod takeover;
 mod target_resolution;
 pub(crate) use target_resolution::INCOMPLETE_APP_LIST_REMEDY;
@@ -861,12 +862,9 @@ where
                 ),
             );
         }
-        let terminal = crate::TerminalArbiter::current();
+        let terminal = call::DESKTOP_CALL.try_with(Arc::clone).ok();
         if let Some(terminal) = &terminal {
-            terminal.fronting_domain.store(
-                self.fronting_lock.domain(),
-                std::sync::atomic::Ordering::Release,
-            );
+            terminal.set_fronting_domain(self.fronting_lock.domain());
         }
         let lease =
             self.serializer
@@ -2219,10 +2217,10 @@ where
         if let Some(terminal) = &work.terminal {
             let outcome = ticket.outcome();
             let permit = work.permits().and_then(|permits| permits.take_release());
-            terminal.set_release(async move {
+            terminal.set_release(Box::pin(async move {
                 let _permit = permit;
                 outcome.await
-            });
+            }));
         }
         Some(ticket)
     }

@@ -188,22 +188,21 @@ async fn commit_refusal_does_not_cancel_or_stop_the_outer_call() {
     )
     .unwrap();
     let terminal = Arc::new(TerminalArbiter::new(request));
-    crate::CALL_TERMINAL
-        .scope(
-            terminal.clone(),
-            grant_enforcement::scope(cancel.clone(), async {
-                grant_enforcement::track_invocation(&guard);
-                assert!(grant_enforcement::commit_current());
-                assert!(terminal.gate.begin_mutation());
-                store.revoke(AGENT, ABILITY).unwrap();
-                // Give the grant watcher a turn; ability-grant loss is not cancellation.
-                tokio::task::yield_now().await;
-                assert!(!grant_enforcement::commit_current());
-                assert!(!terminal.gate.begin_mutation());
-                assert!(!terminal.gate.stopped());
-            }),
-        )
-        .await;
+    crate::terminal_arbiter::scope_call(
+        terminal.clone(),
+        grant_enforcement::scope(cancel.clone(), async {
+            grant_enforcement::track_invocation(&guard);
+            assert!(grant_enforcement::commit_current());
+            assert!(terminal.gate.begin_mutation());
+            store.revoke(AGENT, ABILITY).unwrap();
+            // Give the grant watcher a turn; ability-grant loss is not cancellation.
+            tokio::task::yield_now().await;
+            assert!(!grant_enforcement::commit_current());
+            assert!(!terminal.gate.begin_mutation());
+            assert!(!terminal.gate.stopped());
+        }),
+    )
+    .await;
     assert!(!cancel.is_cancelled());
 }
 

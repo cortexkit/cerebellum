@@ -2,11 +2,11 @@ use super::*;
 use crate::agent_grants::{AgentGrant, AgentGrants, GrantDemand, GrantHolder, GrantSubject};
 use crate::browser_standing_grants::ManualWallClock;
 use crate::computer_capability::app_launch::{
-    finalize_stop,
     tests::{open_app_terminal, reply},
     CreationCleanup,
 };
 use crate::grant_enforcement;
+use crate::terminal_arbiter::{desktop_launch::finalize_stop, TerminalArbiter};
 use std::sync::{atomic::AtomicUsize, mpsc};
 use tokio::sync::{mpsc as writer, oneshot};
 
@@ -25,7 +25,13 @@ fn capture(
     cancel: &CancelHandle,
 ) -> (DaemonCreation, CreationWaiter) {
     let end = Instant::now() + crate::test_support::HANG_GUARD;
-    DaemonCreation::capture(terminal.cloned(), cancel.clone(), end, end).unwrap()
+    DaemonCreation::capture(
+        terminal.map(|call| call.clone() as Arc<dyn DesktopCall>),
+        cancel.clone(),
+        end,
+        end,
+    )
+    .unwrap()
 }
 
 async fn with_app_grant(cancel: CancelHandle, future: impl std::future::Future<Output = ()>) {
@@ -179,7 +185,7 @@ async fn bound_launch_rechecks_the_earliest_deadline_at_native_admission() {
                 let base = Instant::now();
                 let end = base + Duration::from_secs(winning_secs);
                 let (mut attempt, waiter) = DaemonCreation::capture(
-                    terminal.clone(),
+                    terminal.clone().map(|call| call as Arc<dyn DesktopCall>),
                     cancel.clone(),
                     base + Duration::from_secs(process_secs),
                     base + Duration::from_secs(action_secs),

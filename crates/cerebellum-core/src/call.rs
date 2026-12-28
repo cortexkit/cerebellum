@@ -1,6 +1,12 @@
 //! The shared interface for an in-flight call.
 
+use std::sync::Arc;
+
 use crate::dispatch_witness::DispatchWitness;
+
+tokio::task_local! {
+    pub static CURRENT_CALL: Arc<dyn Call>;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MutationDenied {

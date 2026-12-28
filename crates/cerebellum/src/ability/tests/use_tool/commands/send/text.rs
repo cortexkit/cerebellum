@@ -209,7 +209,7 @@ async fn a_timeout_at_each_event_says_what_is_true() {
             assert_eq!(fake.signatures().len(), left, "{action}, {stage:?}");
             let committed = matches!(stage, DeleteSignature | ListAgain | Save | Send | Id);
             assert_eq!(
-                fake.terminal().witness_committed.load(Ordering::SeqCst),
+                fake.terminal().mail_evidence_for_test().1,
                 committed,
                 "{action}, {stage:?}"
             );
