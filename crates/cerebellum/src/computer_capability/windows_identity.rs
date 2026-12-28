@@ -101,17 +101,35 @@ fn refused_package(target: &str, inventory: &IdentityInventory) -> Option<Value>
         .map(|refused| package_refused(refused.refusal))
 }
 
+/// A translated display name can be unrelated to the program name. Only the
+/// final .exe is optional: don't guess from part of a filename or package id.
+fn program_matches(name: &str, target: &str) -> bool {
+    if name.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    extension.eq_ignore_ascii_case("exe")
+        && !target.is_empty()
+        && stem.eq_ignore_ascii_case(target)
+        && !stem.contains(['/', '\\', ':'])
+        && !stem
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+}
+
 fn matching_names(app: &RunningIdentity, target: &str) -> bool {
     app.identity
         .display_name
         .trim()
         .eq_ignore_ascii_case(target)
-        || app.identity.image_name.eq_ignore_ascii_case(target)
+        || program_matches(&app.identity.image_name, target)
         || app
             .identity
             .principal
             .executable()
-            .is_some_and(|name| name.eq_ignore_ascii_case(target))
+            .is_some_and(|name| program_matches(name, target))
 }
 
 /// The running app that `target` names, by its app identity or by a name.
@@ -163,7 +181,7 @@ pub(crate) fn resolve_in_inventory(
             .collect();
     }
     let named = |name: &str, in_part: bool| {
-        name.eq_ignore_ascii_case(target) || (in_part && names_in_part(name, target))
+        program_matches(name, target) || (in_part && names_in_part(name, target))
     };
     // A word in the title of a window that no agent may use, as in
     // "Alfonso - Settings", doesn't hide the app that goes by it.
@@ -977,6 +995,9 @@ mod tests {
 
     #[test]
     fn windows_program_name_finds_a_translated_app_without_changing_its_identity() {
+        assert!(!program_matches("notepad.exe.exe", "Notepad.exe"));
+        assert!(!program_matches("notepad.com", "Notepad"));
+        assert!(!program_matches(".exe", ""));
         let editor = german_editor();
         let expected = editor.identity.grant(editor.pid);
         let inventory = IdentityInventory {
