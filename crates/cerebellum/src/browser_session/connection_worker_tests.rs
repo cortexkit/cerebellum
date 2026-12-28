@@ -455,11 +455,11 @@ fn cancelled_queued_jobs_keep_their_admission_until_ack_and_never_dispatch() {
     let active = std::thread::spawn(move || first.set_read_frames(vec![]));
     fixture.entered.recv_timeout(GUARD).unwrap();
     let terminal = terminal();
-    let mut second = crate::CALL_TERMINAL.sync_scope(terminal.clone(), || {
-        match sessions.accept_dispatch("route", &clock) {
-            DispatchAdmission::Accepted(operation) => operation,
-            _ => panic!("admission failed"),
-        }
+    let mut second = crate::terminal_arbiter::scope_call_sync(terminal.clone(), || match sessions
+        .accept_dispatch("route", &clock)
+    {
+        DispatchAdmission::Accepted(operation) => operation,
+        _ => panic!("admission failed"),
     });
     let (done, wait) = sync_channel(1);
     terminal.stop(crate::TerminalCause::Cancelled);

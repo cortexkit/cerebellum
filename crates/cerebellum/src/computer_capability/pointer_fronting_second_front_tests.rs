@@ -135,12 +135,11 @@ async fn the_persons_input_or_a_cancel_after_measuring_stops_the_call() {
                 screen.state().person_key_pending = true;
             }
         });
-        let reply = crate::CALL_TERMINAL
-            .scope(
-                under_terminal(),
-                rig.serve("computer.takeover_click", click(&image_id), cancel),
-            )
-            .await;
+        let reply = crate::terminal_arbiter::scope_call(
+            under_terminal(),
+            rig.serve("computer.takeover_click", click(&image_id), cancel),
+        )
+        .await;
         assert_eq!(rig.screen.log(), MEASURING, "cancelled {cancelled}");
         let expected = if cancelled {
             "cancelled"
@@ -260,26 +259,25 @@ async fn a_timed_approval_that_ended_after_measuring_sends_nothing() {
         let mut clock = cerebellum_core::clock::FakeClock::new();
         clock.advance(std::time::Duration::from_millis(1));
         let arguments = click(&image_id);
-        let reply = crate::CALL_TERMINAL
-            .scope(
-                under_terminal(),
-                rig.plane.serve(
-                    servable("computer.takeover_click").unwrap(),
-                    &arguments,
-                    ServeContext {
-                        cancel: crate::CancelHandle::pending(),
-                        grantee: support::GRANTEE,
-                        identity: support::identity(),
-                        management: &rig.management,
-                        consent,
-                        clock: &clock,
-                        now_ms: 10,
-                    },
-                    |_| InMemoryCaptureBackend::default(),
-                ),
-            )
-            .await
-            .unwrap();
+        let reply = crate::terminal_arbiter::scope_call(
+            under_terminal(),
+            rig.plane.serve(
+                servable("computer.takeover_click").unwrap(),
+                &arguments,
+                ServeContext {
+                    cancel: crate::CancelHandle::pending(),
+                    grantee: support::GRANTEE,
+                    identity: support::identity(),
+                    management: &rig.management,
+                    consent,
+                    clock: &clock,
+                    now_ms: 10,
+                },
+                |_| InMemoryCaptureBackend::default(),
+            ),
+        )
+        .await
+        .unwrap();
         assert_eq!(carrier.questions().len(), 1);
         if ends {
             assert_only_measured(&rig, &reply);

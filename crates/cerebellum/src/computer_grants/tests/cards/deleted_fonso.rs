@@ -265,12 +265,11 @@ async fn a_call_that_was_allowed_once_ends_with_its_fonso() {
             assert!(!admitted.commit(), "{need:?}");
             assert!(!terminal.gate.begin_mutation(), "{need:?}");
         };
-        crate::CALL_TERMINAL
-            .scope(
-                terminal.clone(),
-                crate::grant_enforcement::scope(CancelHandle::pending(), call),
-            )
-            .await;
+        crate::terminal_arbiter::scope_call(
+            terminal.clone(),
+            crate::grant_enforcement::scope(CancelHandle::pending(), call),
+        )
+        .await;
     }
 }
 

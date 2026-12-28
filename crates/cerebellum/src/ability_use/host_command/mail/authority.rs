@@ -9,11 +9,12 @@ use std::{
 use cerebellum_core::activity::Begun;
 use tokio::time::{timeout_at, Instant};
 
+use crate::ability::call::AbilityCall;
 use crate::{
     ability_grants::GuardRefusal, email_rules::matching::SendHandoff, mail_handoffs::Token,
-    terminal_arbiter::MutationDenied, AcceptedBindFacts, RouteBindings, TerminalArbiter,
-    TerminalCause,
+    AcceptedBindFacts, RouteBindings, TerminalCause,
 };
+use cerebellum_core::call::MutationDenied;
 
 use super::{super::Context, Refusal};
 
@@ -26,9 +27,9 @@ pub(in super::super) struct Bind {
 }
 
 impl Bind {
-    pub(in super::super) fn new(call: &super::super::Call<'_>) -> Self {
+    pub(in super::super) fn new(call: &super::super::Call<'_, '_>) -> Self {
         Self {
-            routes: Arc::clone(&call.planes.routes),
+            routes: Arc::clone(call.planes.routes),
             sequence: call
                 .planes
                 .routes
@@ -97,7 +98,7 @@ pub(in super::super) struct Commit {
     claimed: AtomicBool,
 }
 
-pub(super) struct MarkedCommit(Arc<TerminalArbiter>);
+pub(super) struct MarkedCommit(Arc<dyn AbilityCall>);
 pub(super) struct AuthorizedCommit(Arc<Context>);
 pub(super) struct IssueCommit(Arc<Context>);
 
@@ -184,7 +185,7 @@ impl MarkedCommit {
                 hook();
             }
             // After the mark, cancellation cannot invalidate the grant snapshot.
-            if !self.0.gate.ordinary_grants_live() {
+            if !self.0.ordinary_grants_live() {
                 return Err(Refusal::new("withdrawn"));
             }
             context.guard.check_grant().map_err(grant_refusal)?;
@@ -221,7 +222,7 @@ impl IssueCommit {
             .with_checked_grant(wait, |agent| {
                 check_cutoff(cutoff)?;
                 let _held = hold()?;
-                self.0.terminal.witness.mark_committed();
+                self.0.terminal.witness().mark_committed();
                 let signal = self.0.handoff.clone();
                 let handoffs = &self.0.handoffs;
                 let handoff = handoffs.register_for(self.0.guard.ability(), agent, signal, send);

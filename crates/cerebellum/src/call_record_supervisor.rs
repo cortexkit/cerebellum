@@ -761,7 +761,7 @@ mod call_record_deadline_tests {
                 .unwrap()
                 .unwrap();
         }
-        assert!(active.handle.is_cancelled());
+        assert!(active.handle().is_cancelled());
         assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Pong);
         drop(release);
         stuck.join().unwrap();

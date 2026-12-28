@@ -1,10 +1,11 @@
 //! Admission for a suspended create request. Native resume is a separate step.
 
 use super::{resume_admitted, LaunchPermit};
+use crate::computer_capability::call::DesktopCall;
 use crate::{
     agent_grants::GrantLapse,
     grant_enforcement::{LaunchGrantWitness, LaunchProof},
-    CancelHandle, TerminalArbiter,
+    CancelHandle,
 };
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
 use std::sync::{
@@ -38,7 +39,7 @@ impl From<GrantLapse> for CreateError {
 }
 
 pub(crate) struct DaemonCreation {
-    terminal: Option<(Arc<TerminalArbiter>, LaunchPermit)>,
+    terminal: Option<(Arc<dyn DesktopCall>, LaunchPermit)>,
     cancel: CancelHandle,
     grants: LaunchGrantWitness,
     deadline: Instant,
@@ -100,7 +101,7 @@ impl Drop for CreationWaiter {
 
 impl DaemonCreation {
     pub(crate) fn capture(
-        terminal: Option<Arc<TerminalArbiter>>,
+        terminal: Option<Arc<dyn DesktopCall>>,
         cancel: CancelHandle,
         process_deadline: Instant,
         action_deadline: Instant,

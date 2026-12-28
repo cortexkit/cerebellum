@@ -34,7 +34,7 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
     let deadline = Instant::now() + Duration::from_secs(30);
     let cancellation = planes.cancellations.register(request);
     let task_terminal = Arc::clone(&terminal);
-    let cancel = cancellation.handle.clone();
+    let cancel = cancellation.handle().clone();
     let worker_planes = planes.clone();
     let desk = approved_app_cards(&[
         ("Resume", "Resuming Editor"),
@@ -74,7 +74,15 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
                     if !terminal.begin_windows_creation(permit) {
                         resume_failure_reply()
                     } else if app == "Stuck" {
+                        let nested = crate::computer_capability::call::DESKTOP_CALL
+                            .try_with(Arc::clone)
+                            .expect("the spawned block has its desktop call");
+                        assert!(std::ptr::eq(nested.witness(), &terminal.witness));
                         assert!(terminal.stop(TerminalCause::Cancelled));
+                        assert_eq!(
+                            nested.begin_mutation(),
+                            Err(cerebellum_core::call::MutationDenied::Stopped)
+                        );
                         cancel.cancel();
                         assert_eq!(
                             terminal.resume_windows_launch(permit, || panic!("stop won")),
@@ -144,7 +152,7 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
                         }
                     }),
                     Invocation {
-                        planes: &worker_planes,
+                        services: worker_planes.ability_invocation(),
                         facts: &facts,
                         terminal: task_terminal,
                         guard: guard(),

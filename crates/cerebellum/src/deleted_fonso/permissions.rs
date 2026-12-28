@@ -24,7 +24,7 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
         {
             known.extend(agents);
         }
-        if let Ok(Some(catalog)) = reconcile::installations(planes) {
+        if let Ok(Some(catalog)) = reconcile::installations(planes.catalog.as_deref()) {
             known.extend(catalog.agents_with_markers().unwrap_or_default());
         }
         known
@@ -110,7 +110,7 @@ fn remove_abilities(
     // An update of the abilities can be on its way, and then nothing can be
     // removed yet. The Fonso's running calls end all the same.
     store.end_agent(agent)?;
-    let catalog = reconcile::installations(planes)?;
+    let catalog = reconcile::installations(planes.catalog.as_deref())?;
     let _commit = catalog.map(Reconciler::serving).transpose()?;
     let (changes, drain) = store.remove_agent(agent, || {
         management.abilities.email_rules.handoffs.for_agent(agent)

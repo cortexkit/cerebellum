@@ -68,7 +68,7 @@ impl Call<'_> {
         saved: Option<&GrantRow>,
     ) -> Result<OfferedPicks, PickError> {
         OfferedPicks::read(
-            self.planes,
+            self.planes.ability_pick_source(),
             self.facts,
             self.gate.clone(),
             &version.reach,
@@ -197,7 +197,12 @@ impl Call<'_> {
         let current = if identity.is_some() {
             version.clone()
         } else {
-            let Some(current) = lookup::find(self.planes, &version.ability).available() else {
+            let Some(current) = lookup::find(
+                self.planes.catalog.as_deref(),
+                &self.planes.management.abilities,
+                &version.ability,
+            )
+            .available() else {
                 return changed();
             };
             AbilityVersion::from_package(current.package())
@@ -311,7 +316,7 @@ impl Call<'_> {
         self.hold_before_commit().await;
         let row = grant_row(agent_id, current, checked.picks.clone());
         let ability = row.ability.clone();
-        let catalog = reconcile::catalog(self.planes, &ability)?;
+        let catalog = reconcile::catalog(self.planes.catalog.as_deref(), &ability)?;
         let _commit = catalog.map(Reconciler::serving).transpose()?;
         let mut refused = None;
         let committed = store.commit_settings_grant(row, stamp, || {
@@ -393,7 +398,7 @@ impl Call<'_> {
     ) -> Result<Option<Value>, StoreError> {
         let mut checked = Vec::with_capacity(items.len());
         for GrantItem { ability, grant } in items {
-            let catalog = reconcile::catalog(self.planes, ability)?;
+            let catalog = reconcile::catalog(self.planes.catalog.as_deref(), ability)?;
             let (resolved, snapshot) =
                 match resolve_named(self.planes, store, catalog, agent_id, ability)? {
                     Ok(found) => found,
@@ -474,7 +479,7 @@ impl Call<'_> {
 
         let catalogs = items
             .iter()
-            .map(|item| reconcile::catalog(self.planes, item.ability))
+            .map(|item| reconcile::catalog(self.planes.catalog.as_deref(), item.ability))
             .collect::<Result<Vec<_>, _>>()?;
         // Every catalog item has the same reconciler, whose commit lock must be
         // taken only once. As everywhere, it is taken before the store lock.

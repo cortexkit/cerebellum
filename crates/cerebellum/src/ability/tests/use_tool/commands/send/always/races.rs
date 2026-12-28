@@ -193,7 +193,8 @@ async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
         let mut f = rig_with(&fake);
         let management = Arc::clone(&f.planes.management);
         let grants = Arc::clone(management.abilities.ability_grants.as_ref().unwrap());
-        let terminal: Arc<std::sync::OnceLock<Arc<TerminalArbiter>>> = Arc::default();
+        let terminal: Arc<std::sync::OnceLock<Arc<dyn crate::ability::call::AbilityCall>>> =
+            Arc::default();
         let stop = Arc::clone(&terminal);
         drop(management);
         let agents = Arc::clone(f.planes.management.agent_grants());

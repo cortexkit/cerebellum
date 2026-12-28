@@ -1,5 +1,7 @@
 use super::*;
-use crate::{control_flags, terminal_arbiter::run_arbitrated_route, Frame, FrameType};
+use crate::{
+    control_flags, terminal_arbiter::run_arbitrated_route, Frame, FrameType, TerminalArbiter,
+};
 use serde_json::json;
 
 mod windows_launch;
@@ -206,7 +208,7 @@ async fn arbiter(end: End) -> Value {
     let terminal = Arc::new(TerminalArbiter::new(frame));
     let deadline = Instant::now() + Duration::from_secs(1);
     let cancellation = planes.cancellations.register(request);
-    let cancel = cancellation.handle.clone();
+    let cancel = cancellation.handle().clone();
     let task_terminal = Arc::clone(&terminal);
     let mut chosen = terminal.watch_reply();
     let worker = async move {

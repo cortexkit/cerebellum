@@ -11,7 +11,7 @@ use crate::{
         desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
     },
     test_support::HANG_GUARD,
-    Planes, TerminalArbiter, CALL_TERMINAL,
+    Planes, TerminalArbiter,
 };
 use subc_protocol::{Frame, FrameType};
 use tokio::sync::{mpsc, oneshot};
@@ -189,9 +189,9 @@ impl Rig {
                 deadline(),
                 ROUTE_GUARD.scope(
                     Arc::new(self.planes.health.enter_request()),
-                    CALL_TERMINAL.scope(
+                    crate::terminal_arbiter::scope_call(
                         terminal,
-                        crate::ability_use::handle(
+                        crate::tool_dispatch::ability_calls::handle(
                             &request,
                             &writer,
                             &facts,

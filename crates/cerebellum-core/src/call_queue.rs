@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use cerebellum_core::journal::{ComputerOrderRecord, ComputerOrdering};
+use crate::journal::{ComputerOrderRecord, ComputerOrdering};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio::time::Instant;
 
-pub(crate) const GAP_LIMIT: Duration = Duration::from_millis(1500);
+pub const GAP_LIMIT: Duration = Duration::from_millis(1500);
 const MESSAGE_RETENTION: Duration = Duration::from_secs(30);
 const MESSAGES_PER_CONVERSATION: usize = 128;
 
@@ -48,12 +48,12 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(crate) struct Registry(Mutex<HashMap<Key, Entry>>);
+pub struct Registry(Mutex<HashMap<Key, Entry>>);
 
 /// Counts queued as well as executing calls. A final drop removes the entry
 /// under the same map lock as insertion, so there can never be two live locks
 /// for one key. Field order releases the lock before removing its map entry.
-pub(crate) struct LaneGuard {
+pub struct LaneGuard {
     _lock: OwnedMutexGuard<()>,
     _lease: Lease,
 }
@@ -74,13 +74,13 @@ impl Drop for Lease {
     }
 }
 
-pub(crate) struct QueuePosition {
+pub struct QueuePosition {
     reservation: Reservation,
     lease: Lease,
 }
 
 impl QueuePosition {
-    pub(crate) async fn acquire(mut self) -> LaneGuard {
+    pub async fn acquire(mut self) -> LaneGuard {
         // Borrow the future so cancellation drops the mutex reservation before
         // decrementing the registry's user count. Reversing those drops could
         // remove a lane from the registry while its mutex still has a waiter.
@@ -93,7 +93,7 @@ impl QueuePosition {
 }
 
 #[derive(Default)]
-pub(crate) struct ConversationQueue {
+pub struct ConversationQueue {
     conversations: Arc<Registry>,
     messages: Arc<Messages>,
 }
@@ -116,7 +116,7 @@ struct MessageState {
 /// Unpositioned calls and ready calls from other messages bypass a gap waiter.
 /// They enter the lane before that waiter's later calls:
 /// arrival order is the only ordering information available between messages.
-pub(crate) struct ConversationPosition {
+pub struct ConversationPosition {
     queue: Option<QueuePosition>,
     conversations: Arc<Registry>,
     conversation: String,
@@ -127,7 +127,7 @@ pub(crate) struct ConversationPosition {
 }
 
 impl ConversationQueue {
-    pub(crate) fn arrive(
+    pub fn arrive(
         &self,
         conversation: String,
         position: Option<subc_protocol::tool_call::MessagePosition>,
@@ -231,11 +231,11 @@ impl ConversationQueue {
 }
 
 impl ConversationPosition {
-    pub(crate) fn wait_deadline(&self, limit: Duration) -> Instant {
+    pub fn wait_deadline(&self, limit: Duration) -> Instant {
         self.arrived_at + limit
     }
 
-    pub(crate) async fn acquire(mut self) -> (LaneGuard, ComputerOrderRecord) {
+    pub async fn acquire(mut self) -> (LaneGuard, ComputerOrderRecord) {
         let mut ordering = ComputerOrdering::Arrival;
         if let Some(message) = &self.message {
             let index = self.index.expect("positioned ticket");
@@ -327,7 +327,7 @@ impl Drop for ConversationPosition {
 }
 
 impl Registry {
-    pub(crate) fn reserve(self: &Arc<Self>, key: Key) -> QueuePosition {
+    pub fn reserve(self: &Arc<Self>, key: Key) -> QueuePosition {
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
             mutex: Arc::new(AsyncMutex::new(())),
@@ -344,13 +344,13 @@ impl Registry {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Registry {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.lock().unwrap().is_empty()
     }
 
-    pub(crate) fn has_users(&self, count: usize) -> bool {
+    pub fn has_users(&self, count: usize) -> bool {
         self.0
             .lock()
             .unwrap()
@@ -359,13 +359,13 @@ impl Registry {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ConversationQueue {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.conversations.is_empty()
     }
 
-    pub(crate) fn has_users(&self, count: usize) -> bool {
+    pub fn has_users(&self, count: usize) -> bool {
         self.conversations.has_users(count)
     }
 }
@@ -373,7 +373,11 @@ impl ConversationQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::HANG_GUARD;
+
+    /// A generous real-clock bound for tests to detect a wait that never finishes.
+    /// This is a hang detector, not a claim about how quickly work should complete;
+    /// timing claims belong in tests with a simulated or injected clock.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
 
     #[tokio::test]
     async fn message_tracking_is_capped_with_arrival_fallback() {

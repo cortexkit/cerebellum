@@ -638,7 +638,7 @@ async fn a_launch_without_the_service_rechecks_its_grant_before_resume() {
                     .as_ref()
                     .map_or_else(Arc::default, |terminal| terminal.arm_open_app());
                 let mut launch = InJobLaunch::capture(
-                    terminal.clone(),
+                    terminal.clone().map(|call| call as Arc<dyn DesktopCall>),
                     cancel.clone(),
                     latch.clone(),
                     Instant::now() + crate::test_support::HANG_GUARD,

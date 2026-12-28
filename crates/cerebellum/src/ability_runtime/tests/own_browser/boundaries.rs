@@ -64,13 +64,13 @@ async fn every_guest_block_checks_the_original_grant_before_dispatch() {
             .scope(
                 after_reply,
                 crate::grant_enforcement::scope(
-                    cancel.handle.clone(),
+                    cancel.handle().clone(),
                     Invocation {
-                        planes: &planes,
+                        services: planes.ability_invocation(),
                         facts: &facts,
                         terminal,
                         guard,
-                        cancel: Some(cancel.handle.clone()),
+                        cancel: Some(cancel.handle().clone()),
                         deadline,
                         request: REQUEST,
                         acts: false,
@@ -98,7 +98,7 @@ async fn every_guest_block_checks_the_original_grant_before_dispatch() {
         );
         assert_eq!(changed.load(Ordering::SeqCst), 1);
         assert_eq!(launcher.navigations.lock().unwrap().len(), 1);
-        assert!(!cancel.handle.is_cancelled());
+        assert!(!cancel.handle().is_cancelled());
     }
 }
 
@@ -118,13 +118,13 @@ async fn successful_guest_output_is_withheld_after_the_last_block_loses_its_gran
                 assert!(store.revoke(AGENT, ABILITY).unwrap().unwrap().row_removed);
             }),
             crate::grant_enforcement::scope(
-                cancel.handle.clone(),
+                cancel.handle().clone(),
                 Invocation {
-                    planes: &planes,
+                    services: planes.ability_invocation(),
                     facts: &facts,
                     terminal: Arc::new(TerminalArbiter::new(request())),
                     guard,
-                    cancel: Some(cancel.handle.clone()),
+                    cancel: Some(cancel.handle().clone()),
                     deadline: Instant::now() + Duration::from_secs(5),
                     request: REQUEST,
                     acts: false,
@@ -166,7 +166,7 @@ async fn stop_after_aborted_navigation(cause: TerminalCause, reason: &str) {
     let store = Arc::new(AbilityGrants::in_memory());
     let guard = bind_site_guard(&store, Some(deadline));
     let cancellation = planes.cancellations.register(REQUEST);
-    let cancel = cancellation.handle.clone();
+    let cancel = cancellation.handle().clone();
     let (writer, mut replies) = tokio::sync::mpsc::channel(4);
     let (_proxy, worker_rx) = tokio::sync::mpsc::channel(4);
     let worker_planes = planes.clone();
@@ -179,7 +179,7 @@ async fn stop_after_aborted_navigation(cause: TerminalCause, reason: &str) {
         let result = crate::grant_enforcement::scope(
             cancel.clone(),
             Invocation {
-                planes: &worker_planes,
+                services: worker_planes.ability_invocation(),
                 facts: &facts,
                 terminal: worker_terminal.clone(),
                 guard: worker_guard,
@@ -286,13 +286,13 @@ async fn revoked_ability_cannot_resume_navigation_from_a_site_card() {
     let call = crate::call_context::ROUTE_GUARD.scope(
         Arc::new(planes.health.enter_request()),
         crate::grant_enforcement::scope(
-            cancel.handle.clone(),
+            cancel.handle().clone(),
             Invocation {
-                planes: &planes,
+                services: planes.ability_invocation(),
                 facts: &facts,
                 terminal,
                 guard,
-                cancel: Some(cancel.handle.clone()),
+                cancel: Some(cancel.handle().clone()),
                 deadline,
                 request: REQUEST,
                 acts: false,
@@ -313,5 +313,5 @@ async fn revoked_ability_cannot_resume_navigation_from_a_site_card() {
     assert_eq!(progress.host_calls, 1);
     assert!(launcher.navigations.lock().unwrap().is_empty());
     assert_eq!(launcher.closed.lock().unwrap().len(), 1);
-    assert!(!cancel.handle.is_cancelled());
+    assert!(!cancel.handle().is_cancelled());
 }

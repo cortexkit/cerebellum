@@ -172,6 +172,8 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/computer_capability/app_launch/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum/src/terminal_arbiter/desktop_launch.rs \
+    browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/planes.rs \
     browser_own_golden browser_session_wire computer_grant_store_health conformance flow_live format_floor hardware_observer_health it mail_privacy scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/website_grants/mod.rs \
@@ -206,6 +208,11 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum-ability/src/helper_server/unix.rs ability_helper_signing || return 1
   expect_source_suites crates/cerebellum-ability/src/ical.rs || return 1
   expect_source_suites crates/cerebellum-core/src/private_fs.rs || return 1
+  expect_source_suites crates/cerebellum-core/src/call_queue.rs \
+    browser_own_golden browser_session_wire conformance flow_live it || return 1
+  expect_source_suites crates/cerebellum-core/src/runtime/clock.rs \
+    browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum-core/src/thread_entry.rs conformance it || return 1
   expect_source_suites scripts/fast-gate.sh || return 1
   expect_source_suites crates/cerebellum/tests/browser_session_wire.rs browser_session_wire it
 }

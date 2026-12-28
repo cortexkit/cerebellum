@@ -28,6 +28,10 @@ cortexkit-store-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.4", features = ["fs", "process"] }
@@ -38,6 +42,7 @@ cerebellum-macos = { path = "../cerebellum-macos", default-features = false, fea
 [target.'cfg(windows)'.dependencies]
 cerebellum-windows = { path = "../cerebellum-windows" }
 cortexkit-lease = "=0.1.16"
+subc-os = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }

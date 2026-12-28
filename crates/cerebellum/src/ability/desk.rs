@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 use super::{AbilityPlane, ScopeChoice, StoreCall};
 use crate::{
+    ability::call::AbilityCall,
     ability_grants::{
         card_picks::{PickError, PickRequest},
         turn_on::AbilityVersion,
@@ -20,7 +21,6 @@ use crate::{
         Completion, ErrorCode, Failure, Manager, PermissionStatus, Reply, Request, TokenStatus,
     },
     ability_source::{UnitKind, SOURCE_LIMIT},
-    terminal_arbiter::TerminalArbiter,
     AcceptedBindFacts,
 };
 
@@ -1234,8 +1234,8 @@ fn matches_listed(token: Token, listed: &Value, fetched: &Value) -> bool {
     })
 }
 
-fn gate() -> Arc<TerminalArbiter> {
-    Arc::new(TerminalArbiter::new(
+fn gate() -> Arc<dyn AbilityCall> {
+    crate::terminal_arbiter::ability_call::unowned_ability_call(
         Frame::build(
             FrameType::Request,
             crate::control_flags(),
@@ -1245,7 +1245,7 @@ fn gate() -> Arc<TerminalArbiter> {
             b"{}".to_vec(),
         )
         .expect("fixed desk request frame"),
-    ))
+    )
 }
 
 async fn raw_status(manager: &Manager, tokens: &[Token]) -> Verdict<Vec<TokenStatus>> {

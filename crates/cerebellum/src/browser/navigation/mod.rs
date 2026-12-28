@@ -300,7 +300,7 @@ enum ReadTurn {
 fn read_cancelled() -> bool {
     crate::browser_session::drive_context()
         .and_then(|context| context.terminal)
-        .is_some_and(|terminal| terminal.gate.stopped())
+        .is_some_and(|terminal| terminal.stopped())
 }
 
 /// Owns every CDP write, frame decoder, and request correlator for one browser.
@@ -8753,7 +8753,7 @@ mod tests {
     fn after_the_terminal_no_typing_or_navigation_command_reaches_the_pipe() {
         let terminal = call_terminal();
         let watch = Arc::new(DriverWatch::default());
-        let _context = DriveScope::enter(Some(Arc::clone(&terminal)), &watch);
+        let _context = DriveScope::enter(Some(terminal.clone()), &watch);
         let mut driver = attached_driver([]);
         let mut clock = FakeClock::new();
         let deadline = clock.now() + Duration::from_millis(10);
@@ -8819,7 +8819,7 @@ mod tests {
         ] {
             let terminal = call_terminal();
             let watch = Arc::new(DriverWatch::default());
-            let _context = DriveScope::enter(Some(Arc::clone(&terminal)), &watch);
+            let _context = DriveScope::enter(Some(terminal.clone()), &watch);
             let mut driver =
                 attached_driver([json!({"id": 1, "sessionId": "session-own", "result": {}})]);
             let mut clock = FakeClock::new();
@@ -8844,7 +8844,7 @@ mod tests {
     fn a_press_stays_held_until_chrome_acknowledges_its_release_which_passes_a_stopped_gate() {
         let terminal = call_terminal();
         let watch = Arc::new(DriverWatch::default());
-        let _context = DriveScope::enter(Some(Arc::clone(&terminal)), &watch);
+        let _context = DriveScope::enter(Some(terminal.clone()), &watch);
         let mut driver = attached_driver([
             json!({"id": 1, "sessionId": "session-own", "result": {}}),
             // The key press that is withheld in between has used up id 2.
@@ -8900,7 +8900,7 @@ mod tests {
             let terminal = call_terminal();
             terminal.stop(crate::TerminalCause::Deadline);
             let watch = Arc::new(DriverWatch::default());
-            let _context = DriveScope::enter(Some(Arc::clone(&terminal)), &watch);
+            let _context = DriveScope::enter(Some(terminal.clone()), &watch);
             let press =
                 json!({"type":"mousePressed","x":1.0,"y":2.0,"button":"left","clickCount":1});
             let CommandEffect::Press(held) =

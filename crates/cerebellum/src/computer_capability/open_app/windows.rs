@@ -296,7 +296,12 @@ impl ResumeGate {
         }
     }
 
-    fn in_job_terminal(&self) -> Option<&(Arc<crate::TerminalArbiter>, LaunchPermit)> {
+    fn in_job_terminal(
+        &self,
+    ) -> Option<&(
+        Arc<dyn crate::computer_capability::call::DesktopCall>,
+        LaunchPermit,
+    )> {
         match &self.authority {
             Authority::InJob(launch) => launch.terminal(),
             Authority::Daemon(_) => None,

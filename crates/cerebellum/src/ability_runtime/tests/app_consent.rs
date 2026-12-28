@@ -125,7 +125,7 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
                 acts: true,
             },
             Some(deadline),
-            Some(cancel.handle.clone()),
+            Some(cancel.handle().clone()),
         )
         .unwrap();
         let frame = crate::Frame::build(
@@ -144,13 +144,13 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
                 crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST.scope(
                     Duration::from_millis(50),
                     crate::grant_enforcement::scope(
-                        cancel.handle.clone(),
+                        cancel.handle().clone(),
                         Invocation {
-                            planes: &planes,
+                            services: planes.ability_invocation(),
                             facts: &facts,
                             terminal: Arc::new(TerminalArbiter::new(frame)),
                             guard,
-                            cancel: Some(cancel.handle.clone()),
+                            cancel: Some(cancel.handle().clone()),
                             deadline,
                             request: APP_REQUEST,
                             acts: true,

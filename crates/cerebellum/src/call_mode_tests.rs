@@ -1078,7 +1078,22 @@ async fn bind_carrier(planes: &Planes, module: &str, scope: ScopeStamp) {
 
 #[tokio::test]
 async fn withdraw_fires_run_cancellation_and_reports_started_honestly() {
-    let planes = bound_run().await;
+    let mut planes = bound_run().await;
+    let (cursor, mut cursor_lines) = crate::computer_capability::cursor::Coordinator::channel();
+    planes.cursor_for_test = Some(cursor.clone());
+    planes.route_test_handler = Some(Arc::new(move || {
+        let cursor = cursor.clone();
+        Box::pin(async move {
+            let call = TerminalArbiter::current().unwrap();
+            if call.request.header.corr == 30 {
+                for (agent, call) in [("withdrawn", Some(call)), ("unrelated", None)] {
+                    cursor.draw_for_test(&crate::computer_capability::cursor::Identity::for_test(
+                        agent, call, None,
+                    ));
+                }
+            }
+        })
+    }));
     let (lane, _) = planes
         .browser_queue
         .arrive("head-conversation".into(), None)
@@ -1088,6 +1103,12 @@ async fn withdraw_fires_run_cancellation_and_reports_started_honestly() {
     let answer = withdraw(&planes, 9, "cancel-run", None).await;
     assert_eq!(answer["answer"], "already_started", "{answer}");
     assert!(cancel.is_cancelled());
+    let line = cursor_lines.try_recv().unwrap();
+    assert!(
+        matches!(line, cerebellum_computer::cursor::CursorLine::Hide(hide)
+        if hide.agent == "withdrawn")
+    );
+    assert!(cursor_lines.try_recv().is_err());
     let reply = tokio::time::timeout(HANG_GUARD, replies.recv())
         .await
         .unwrap()
@@ -1353,16 +1374,33 @@ async fn run_rejects_superseded_head_routes_before_bind() {
 async fn live_run_cancellation_is_bound_to_its_record_scope() {
     let planes = bound_run().await;
     let facts = planes.routes.get(9, 3).unwrap();
-    let handle = CancelHandle::pending();
+    let request_key = (9, 3, 30);
+    let guard = planes.cancellations.register(request_key);
+    let terminal = Arc::new(TerminalArbiter::new(request(9, 30, json!({}))));
+    guard.bind_call(&terminal);
+    terminal.note_cursor_agent("active-agent");
     let _registered = planes
         .run_calls
-        .register(&facts, "scope-key", Some(handle.clone()))
+        .register(
+            &facts,
+            "scope-key",
+            planes.cancellations.get_call(request_key),
+        )
         .unwrap();
     let scope = journal::call_records::ScopeIdentity::from_stamp(facts.scope.as_ref().unwrap());
-    assert!(planes
+    let keyed = planes
         .run_calls
         .cancellation("reserved:basal", "scope-key", Some(&scope))
-        .is_some());
+        .unwrap();
+    let by_correlation = planes.cancellations.get_call(request_key).unwrap();
+    assert_eq!(keyed.cursor_agent().as_deref(), Some("active-agent"));
+    assert_eq!(
+        by_correlation.cursor_agent().as_deref(),
+        Some("active-agent")
+    );
+    drop(terminal);
+    assert!(keyed.cursor_agent().is_none());
+    assert!(by_correlation.cursor_agent().is_none());
     let mut wrong = scope;
     wrong.scope_epoch += 1;
     assert!(planes

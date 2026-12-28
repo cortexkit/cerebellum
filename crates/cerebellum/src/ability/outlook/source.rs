@@ -19,8 +19,8 @@ use super::super::{
     Availability, Refusal, StatusSource,
 };
 use crate::{
+    ability::call::AbilityCall,
     outlook_guard::{decide, GuardInput},
-    terminal_arbiter::TerminalArbiter,
 };
 
 /// StoreID and EntryID are the bytes of Outlook's strings, not hex-decoded MAPI
@@ -159,7 +159,7 @@ impl OutlookSource {
         Self { factory }
     }
 
-    fn open(&self, gate: Option<Arc<TerminalArbiter>>) -> Result<Access, Refusal> {
+    fn open(&self, gate: Option<Arc<dyn AbilityCall>>) -> Result<Access, Refusal> {
         let factory = self
             .factory
             .as_ref()
@@ -189,7 +189,7 @@ impl StatusSource for OutlookSource {
 
     fn request(&self, request: ReadRequest) -> serving::ReadResult {
         let gate = request.gate.clone();
-        if gate.gate.stopped() {
+        if gate.stopped() {
             return Ok(None);
         }
         let result = self
@@ -198,7 +198,7 @@ impl StatusSource for OutlookSource {
         // If cancellation arrived inside a member call, no subsequent member is
         // invoked. Returning no result lets the ability journal record stopped
         // rather than the synthetic error used to leave the member loop.
-        if gate.gate.stopped() {
+        if gate.stopped() {
             Ok(None)
         } else {
             result
@@ -208,12 +208,12 @@ impl StatusSource for OutlookSource {
 
 struct Access {
     session: RefCell<Box<dyn Session>>,
-    gate: Option<Arc<TerminalArbiter>>,
+    gate: Option<Arc<dyn AbilityCall>>,
 }
 
 impl Access {
     fn stopped(&self) -> bool {
-        self.gate.as_ref().is_some_and(|gate| gate.gate.stopped())
+        self.gate.as_ref().is_some_and(|gate| gate.stopped())
     }
 
     fn check(&self) -> Result<(), Refusal> {

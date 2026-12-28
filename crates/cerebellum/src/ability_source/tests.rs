@@ -1,4 +1,5 @@
 use super::*;
+use crate::TerminalArbiter;
 use std::sync::Condvar;
 use std::thread::ThreadId;
 use tokio::sync::Notify;

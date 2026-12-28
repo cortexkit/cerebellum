@@ -16,9 +16,9 @@ use {cerebellum_ability::page::build_choices_page, serde_json::Map};
 
 use super::{AbilityPlane, Availability, Refusal, StatusSource};
 use crate::{
+    ability::call::AbilityCall,
     ability_grants::card_picks::PickRequest,
     ability_source::{SourceLease, SourceOutcome},
-    terminal_arbiter::TerminalArbiter,
 };
 
 pub(super) enum ReadReply {
@@ -103,7 +103,7 @@ impl<S: StatusSource + ?Sized> ReadAccess for S {
 pub(super) struct ReadRequest {
     pub(super) token: Token,
     pub(super) operation: ReadOperation,
-    pub(super) gate: Arc<TerminalArbiter>,
+    pub(super) gate: Arc<dyn AbilityCall>,
 }
 
 pub(super) enum ReadOperation {
@@ -170,7 +170,7 @@ pub(super) fn read(source: &dyn StatusSource, request: ReadRequest) -> ReadResul
 }
 
 pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadRequest) -> ReadResult {
-    if request.gate.gate.stopped() {
+    if request.gate.stopped() {
         return Ok(None);
     }
     let token = request.token;
@@ -190,7 +190,7 @@ pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadReque
         .1;
     // Status may block until after cancellation. Do not begin the next source
     // step; SourceLease will discard this stopped closure's empty result.
-    if request.gate.gate.stopped() {
+    if request.gate.stopped() {
         return Ok(None);
     }
     if let Some(reason) = availability.unavailable_reason {

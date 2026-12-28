@@ -22,7 +22,7 @@ use super::{
     serving::{self, ReadAccess, ReadRequest, SourceRead, SourceRecord},
     Availability, Refusal, StatusSource,
 };
-use crate::terminal_arbiter::TerminalArbiter;
+use crate::ability::call::AbilityCall;
 
 // EDS build config names Calendar8 and AddressBook10; packaged EDS service
 // definitions (Fedora/Azure Linux evolution-data-server.spec) name Sources5.
@@ -70,7 +70,7 @@ pub(super) trait BusFactory: Send + Sync + 'static {
     fn connect(&self) -> Result<Box<dyn Bus>, Refusal>;
     fn connect_for_call(
         &self,
-        _gate: Option<Arc<TerminalArbiter>>,
+        _gate: Option<Arc<dyn AbilityCall>>,
     ) -> Result<Box<dyn Bus>, Refusal> {
         self.connect()
     }
@@ -114,7 +114,7 @@ impl EdsSource {
         Self { factory }
     }
 
-    fn open(&self, gate: Option<Arc<TerminalArbiter>>) -> Result<Access, Refusal> {
+    fn open(&self, gate: Option<Arc<dyn AbilityCall>>) -> Result<Access, Refusal> {
         let bus = self
             .factory
             .as_ref()
@@ -141,13 +141,13 @@ impl StatusSource for EdsSource {
 
     fn request(&self, request: ReadRequest) -> serving::ReadResult {
         let gate = request.gate.clone();
-        if gate.gate.stopped() {
+        if gate.stopped() {
             return Ok(None);
         }
         let result = self
             .open(Some(gate.clone()))
             .and_then(|access| serving::read_inner(&access, request));
-        if gate.gate.stopped() {
+        if gate.stopped() {
             Ok(None)
         } else {
             result
@@ -157,12 +157,12 @@ impl StatusSource for EdsSource {
 
 struct Access {
     bus: RefCell<Box<dyn Bus>>,
-    gate: Option<Arc<TerminalArbiter>>,
+    gate: Option<Arc<dyn AbilityCall>>,
 }
 
 impl Access {
     fn check(&self) -> Result<(), Refusal> {
-        if self.gate.as_ref().is_some_and(|g| g.gate.stopped()) {
+        if self.gate.as_ref().is_some_and(|g| g.stopped()) {
             Err(Refusal::SourceFailed)
         } else {
             Ok(())

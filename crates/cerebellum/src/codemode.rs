@@ -1,5 +1,6 @@
 //! A run borrows a live, provider-admitted head route, not its bind's session id.
 
+use crate::request_cancellations::CallCancellation;
 use crate::{AcceptedBindFacts, RouteBindings};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -11,7 +12,7 @@ use subc_protocol::Principal;
 type CallKey = (String, String);
 type InFlight = (
     crate::journal::call_records::ScopeIdentity,
-    crate::CancelHandle,
+    CallCancellation,
 );
 
 /// Live interruption is separate from durable call history. Exact carrier keys
@@ -30,10 +31,10 @@ impl RunCalls {
         &self,
         facts: &AcceptedBindFacts,
         key: &str,
-        handle: Option<crate::CancelHandle>,
+        cancel: Option<CallCancellation>,
     ) -> Option<RunCall> {
         facts.codemode_head.as_ref()?;
-        let handle = handle?;
+        let cancel = cancel?;
         let scope = crate::journal::call_records::ScopeIdentity::from_stamp(facts.scope.as_ref()?);
         let key = (
             crate::journal::call_records::principal_label(facts.principal.as_ref()),
@@ -43,7 +44,8 @@ impl RunCalls {
         if calls.contains_key(&key) {
             return None;
         }
-        calls.insert(key.clone(), (scope, handle.clone()));
+        let handle = cancel.handle.clone();
+        calls.insert(key.clone(), (scope, cancel));
         Some(RunCall {
             registry: self.clone(),
             key,
@@ -56,13 +58,13 @@ impl RunCalls {
         carrier: &str,
         key: &str,
         scope: Option<&crate::journal::call_records::ScopeIdentity>,
-    ) -> Option<crate::CancelHandle> {
+    ) -> Option<CallCancellation> {
         self.0
             .lock()
             .unwrap()
             .get(&(carrier.to_owned(), key.to_owned()))
             .filter(|(recorded, _)| Some(recorded) == scope)
-            .map(|(_, handle)| handle.clone())
+            .map(|(_, cancel)| cancel.clone())
     }
 }
 
@@ -71,7 +73,7 @@ impl Drop for RunCall {
         let mut calls = self.registry.0.lock().unwrap();
         if calls
             .get(&self.key)
-            .is_some_and(|(_, handle)| Arc::ptr_eq(&handle.0, &self.handle.0))
+            .is_some_and(|(_, cancel)| Arc::ptr_eq(&cancel.handle.0, &self.handle.0))
         {
             calls.remove(&self.key);
         }

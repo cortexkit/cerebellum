@@ -14,8 +14,7 @@ use serde_json::Value;
 
 use crate::call_record_supervisor::settle_call_record;
 use crate::{
-    browser_session, handoff_ending, journal, BrowserConfig, Planes, RouteIdentity,
-    TerminalArbiter, CALL_TERMINAL,
+    browser_session, handoff_ending, journal, BrowserConfig, Planes, RouteIdentity, TerminalArbiter,
 };
 
 /// Close the conversation's idle session ahead of a login import, returning
@@ -51,7 +50,7 @@ pub(crate) async fn on_call_blocking_pool<T: Send + 'static>(
         crate::grant_enforcement::inherit_blocking(work),
     );
     tokio::task::spawn_blocking(move || match terminal {
-        Some(terminal) => CALL_TERMINAL.sync_scope(terminal, work),
+        Some(terminal) => crate::terminal_arbiter::scope_call_sync(terminal, work),
         None => work(),
     })
     .await

@@ -602,8 +602,7 @@ async fn a_text_that_runs_out_of_time_during_the_wait_reports_what_was_sent() {
                 stopping.stop(crate::TerminalCause::Deadline);
             }
         })));
-        crate::CALL_TERMINAL
-            .scope(Arc::clone(&terminal), typing.text(&"a\t".repeat(60)))
+        crate::terminal_arbiter::scope_call(Arc::clone(&terminal), typing.text(&"a\t".repeat(60)))
             .await;
         assert_eq!(typing.typed(), "a\t");
         let remedy = terminal
@@ -625,9 +624,7 @@ async fn a_text_with_many_tabs_ends_with_the_time_for_posting() {
     let terminal = terminal_for(json!({"name": "computer_use", "arguments": {
         "action": "type", "target": support::TARGET_BUNDLE_ID, "text": text,
     }}));
-    crate::CALL_TERMINAL
-        .scope(Arc::clone(&terminal), typing.text(&text))
-        .await;
+    crate::terminal_arbiter::scope_call(Arc::clone(&terminal), typing.text(&text)).await;
     let took = typing.rig.screen.state().typing.took;
     let phase = Duration::from_millis(crate::computer_capability::budgets::TYPE_POST_PHASE_MS);
     assert!(
@@ -652,9 +649,7 @@ async fn a_long_text_of_lines_is_not_cut_off() {
     let terminal = terminal_for(json!({"name": "computer_use", "arguments": {
         "action": "type", "target": support::TARGET_BUNDLE_ID, "text": text,
     }}));
-    crate::CALL_TERMINAL
-        .scope(terminal, typing.text(&text))
-        .await;
+    crate::terminal_arbiter::scope_call(terminal, typing.text(&text)).await;
     assert_eq!(typing.typed(), text);
 }
 

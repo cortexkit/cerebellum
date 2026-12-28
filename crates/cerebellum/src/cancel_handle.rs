@@ -6,7 +6,7 @@ use std::sync::{
 use cerebellum_computer::app_state::LaunchLatch;
 use tokio::sync::Notify;
 
-use crate::{TerminalArbiter, TerminalCause};
+use cerebellum_core::call::{Call, TerminalCause};
 
 /// A caller-owned interrupt signal; firing it never aborts the task that must
 /// release held input and finalize the journal.
@@ -19,7 +19,7 @@ pub struct CancelHandle(pub(crate) Arc<CancelSignal>);
 pub struct CancelSignal {
     pub(crate) cancelled: AtomicBool,
     pub(crate) notify: Notify,
-    pub(crate) terminal: Mutex<Option<Weak<TerminalArbiter>>>,
+    terminal: Mutex<Option<Weak<dyn Call>>>,
     pub(crate) standalone_launch: Mutex<Option<Weak<LaunchLatch>>>,
 }
 
@@ -29,6 +29,9 @@ impl CancelHandle {
     }
     pub fn for_uninterruptible_probe() -> Self {
         Self::pending()
+    }
+    pub(crate) fn bind_call(&self, call: Arc<dyn Call>) {
+        *self.0.terminal.lock().unwrap() = Some(Arc::downgrade(&call));
     }
     pub fn cancel(&self) {
         self.stop_terminal(TerminalCause::Cancelled);
@@ -69,17 +72,6 @@ impl CancelHandle {
     }
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Acquire)
-    }
-    /// The agent whose cursor badge this request drew, if it was a computer
-    /// call that drew one.
-    pub(crate) fn cursor_agent(&self) -> Option<String> {
-        self.0
-            .terminal
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .and_then(|terminal| terminal.cursor_agent())
     }
     /// Resolve once the handle is cancelled, immediately if it already is.
     pub async fn cancelled(&self) {

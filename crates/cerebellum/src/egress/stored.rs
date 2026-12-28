@@ -281,7 +281,13 @@ impl ConnectionDeadlines {
                 None => attempt(true),
             };
             if let Some(grant) = ability.as_ref().filter(|_| ended) {
-                grant.forget_reply(planes);
+                // The reply was withheld, so its call record must not keep it either.
+                if let Some((principal, key)) = grant.record() {
+                    // Taking the record lock can wait for a disk write.
+                    crate::call_record_supervisor::settle_in_order(planes, move |calls| {
+                        calls.withhold_ability_reply(principal, key);
+                    });
+                }
             }
             if let Some(result) = sent {
                 return result;

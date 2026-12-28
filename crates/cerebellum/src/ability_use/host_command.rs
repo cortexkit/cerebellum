@@ -7,7 +7,8 @@ use cerebellum_core::activity::Code;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::{ability_grants::InvocationGuard, call_context, CancelHandle, TerminalArbiter};
+use crate::ability::call::AbilityCall;
+use crate::{ability_grants::InvocationGuard, call_context, CancelHandle};
 
 use super::{refusal, Audit, Call, Failure};
 
@@ -30,7 +31,7 @@ pub(crate) struct Context {
     pub(crate) route: Option<Arc<cerebellum_core::dispatch::InFlightGuard>>,
     pub(crate) cancel: Option<CancelHandle>,
     pub(crate) request: (u16, u32, u64),
-    pub(crate) terminal: Arc<TerminalArbiter>,
+    pub(crate) terminal: Arc<dyn AbilityCall>,
     pub(crate) guard: Arc<InvocationGuard>,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     activity: Arc<cerebellum_core::activity::CallLog>,
@@ -190,7 +191,7 @@ impl Outcome {
 }
 
 pub(super) async fn invoke(
-    call: &Call<'_>,
+    call: &Call<'_, '_>,
     command: &CheckedCommand,
     args: CommandArgs,
     guard: &Arc<InvocationGuard>,
@@ -233,7 +234,7 @@ pub(super) async fn invoke(
 /// permission names no command, so what is asked for here isn't in its reach.
 #[cfg(mail_address_reviewed)]
 pub(super) async fn reply(
-    call: &Call<'_>,
+    call: &Call<'_, '_>,
     id: String,
     text: String,
     guard: &Arc<InvocationGuard>,
@@ -290,7 +291,7 @@ pub(super) async fn reply(
 /// `sends` says whether the person has a say in each email, by a rule or on a
 /// card.
 async fn start<F>(
-    call: &Call<'_>,
+    call: &Call<'_, '_>,
     sends: bool,
     guard: &Arc<InvocationGuard>,
     audit: &mut Audit,
@@ -377,12 +378,12 @@ where
         Ok(reply) => reply,
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect.
-        Err(_) if call.gate.witness.committed() => Outcome::Uncertain.reply(),
+        Err(_) if call.gate.witness().committed() => Outcome::Uncertain.reply(),
         Err(_) => Err(refusal("internal_error")),
     };
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     if let Ok(body) | Err(Failure::Reply(body)) = &mut reply {
-        call.gate.rule_save.disclose(body);
+        call.gate.rule_save().disclose(body);
     }
     reply
 }

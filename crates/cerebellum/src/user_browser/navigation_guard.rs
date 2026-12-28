@@ -107,7 +107,7 @@ impl Context<'_> {
             load,
             action: action_level,
             settle: Settle {
-                ms: self.planes.browser.navigation_settle_limit().min(30_000),
+                ms: self.planes.navigation_settle_limit.min(30_000),
                 quiet_ms: crate::browser::QUIET_MS,
             },
             demand: action,

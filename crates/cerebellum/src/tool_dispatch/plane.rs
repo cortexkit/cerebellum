@@ -1,3 +1,6 @@
+//! Shared dispatch of direct and nested computer and browser calls.
+
+use crate::ability::call::ABILITY_CALL;
 use crate::*;
 
 use crate::ability_grants::{invocation::CommitRefused, GuardRefusal, InvocationGuard};
@@ -83,17 +86,17 @@ fn chat_of_program(facts: &AcceptedBindFacts) -> Option<scope_watch::ScopeKey> {
 }
 
 tokio::task_local! {
-    pub(super) static BLOCK_COMMIT: Arc<CommitFacts>;
+    pub(crate) static BLOCK_COMMIT: Arc<CommitFacts>;
 }
 
 #[derive(Default)]
-pub(super) struct CommitFacts {
+pub(crate) struct CommitFacts {
     refusal: OnceLock<CommitRefused>,
     mutation_committed: AtomicBool,
 }
 
 impl CommitFacts {
-    pub(super) fn mutation_committed(&self) -> bool {
+    pub(crate) fn mutation_committed(&self) -> bool {
         self.mutation_committed.load(Ordering::Acquire)
     }
 }
@@ -146,7 +149,7 @@ impl SeamOutcome {
         Self::Reply { value, plane }
     }
 
-    pub(super) fn error(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn error(code: &str, message: impl Into<String>) -> Self {
         Self::RouteError(ErrorBody {
             code: code.to_owned(),
             message: message.into(),
@@ -182,18 +185,32 @@ pub(crate) struct SeamResult {
     pub(crate) outcome: SeamOutcome,
 }
 
-pub(super) struct InnerChecks<'a> {
-    pub(super) guard: &'a Arc<InvocationGuard>,
-    pub(super) expected_app: Option<ExpectedApp>,
+pub(crate) struct InnerChecks<'a> {
+    pub(crate) guard: &'a Arc<InvocationGuard>,
+    pub(crate) expected_app: Option<ExpectedApp>,
 }
 
 pub(crate) struct PlaneCall<'a> {
-    pub(super) planes: &'a Planes,
-    pub(super) facts: &'a AcceptedBindFacts,
-    pub(super) request: (u16, u32, u64),
-    pub(super) conversation_key: &'a str,
-    pub(super) observation: &'a CallObservation,
-    pub(super) inner: Option<InnerChecks<'a>>,
+    pub(crate) planes: &'a Planes,
+    pub(crate) facts: &'a AcceptedBindFacts,
+    pub(crate) request: (u16, u32, u64),
+    pub(crate) conversation_key: &'a str,
+    pub(crate) observation: &'a CallObservation,
+    pub(crate) inner: Option<InnerChecks<'a>>,
+}
+
+pub(crate) fn suppressed(
+    routes: &RouteBindings,
+    (channel, epoch, _): (u16, u32, u64),
+    conversation_key: &str,
+    inner: bool,
+    browser: bool,
+) -> bool {
+    routes.get(channel, epoch).is_none()
+        || (inner && !routes.carries_conversation(conversation_key))
+        // Cancel already chose the outer reply. A browser site's cancelled
+        // reply has a different context, so must not compete with it.
+        || ((browser || inner) && ABILITY_CALL.try_with(|terminal| terminal.answered_by_cancel()).unwrap_or(false))
 }
 
 impl<'a> PlaneCall<'a> {
@@ -213,16 +230,17 @@ impl<'a> PlaneCall<'a> {
         }
     }
 
-    pub(super) fn suppressed(&self, browser: bool) -> bool {
-        let (channel, epoch, _) = self.request;
-        self.planes.routes.get(channel, epoch).is_none()
-            || (self.inner.is_some() && !self.planes.routes.carries_conversation(self.conversation_key))
-            // Cancel already chose the outer reply. A browser site's cancelled
-            // reply has a different context, so must not compete with it.
-            || ((browser || self.inner.is_some()) && TerminalArbiter::current().is_some_and(|terminal| terminal.answered_by_cancel()))
+    pub(crate) fn suppressed(&self, browser: bool) -> bool {
+        suppressed(
+            &self.planes.routes,
+            self.request,
+            self.conversation_key,
+            self.inner.is_some(),
+            browser,
+        )
     }
 
-    pub(super) fn computer_consent(&self) -> ConsentContext {
+    pub(crate) fn computer_consent(&self) -> ConsentContext {
         let (channel, epoch, _) = self.request;
         let (call_key, expected_app) = match &self.inner {
             Some(inner) => (
@@ -257,7 +275,7 @@ impl<'a> PlaneCall<'a> {
         self.dispatch_with(self.serve(dispatch)).await
     }
 
-    pub(super) async fn dispatch_with(
+    pub(crate) async fn dispatch_with(
         &self,
         serve: impl std::future::Future<Output = SeamOutcome>,
     ) -> SeamResult {
@@ -323,7 +341,7 @@ impl<'a> PlaneCall<'a> {
     }
 
     async fn start_browser_for_navigation(&self) -> Result<(), SeamOutcome> {
-        let terminal = TerminalArbiter::current();
+        let terminal = ABILITY_CALL.try_with(Arc::clone).ok();
         let stopped = || {
             terminal.as_ref().is_some_and(|terminal| {
                 if crate::call_context::CALL_DEADLINE
@@ -332,7 +350,7 @@ impl<'a> PlaneCall<'a> {
                 {
                     terminal.stop(crate::TerminalCause::Deadline);
                 }
-                terminal.gate.stopped()
+                terminal.stopped()
             })
         };
         if self.suppressed(true)
@@ -513,10 +531,17 @@ impl<'a> PlaneCall<'a> {
                 let restart_needed = match &mut result {
                     Ok(reply) if !self.suppressed(false) => {
                         Box::pin(plane.explain_pending_restart(
-                            planes,
+                            &planes.permission_setup.restart,
                             servable.capability(),
                             reply,
                             &setup_cancel,
+                            |permission, seen| async move {
+                                planes
+                                    .permission_setup
+                                    .restart
+                                    .saw(planes, &[(permission, seen)])
+                                    .await
+                            },
                         ))
                         .await
                     }

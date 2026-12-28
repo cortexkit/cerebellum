@@ -17,7 +17,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{ability_source::UnitKind, terminal_arbiter::TerminalArbiter};
+use crate::{ability::call::AbilityCall, ability_source::UnitKind};
 
 pub use cerebellum_ability::helper_server::{
     ErrorCode, PermissionStatus, Reply, Request, TokenStatus, IDLE_LIMIT, REPLY_MAX, REQUEST_MAX,
@@ -164,7 +164,7 @@ impl Manager {
         &self,
         request: Request,
         deadline: Instant,
-        gate: &TerminalArbiter,
+        gate: &dyn AbilityCall,
     ) -> Result<Completion, Failure> {
         let mut session = self.session.lock().await;
         let result = {
@@ -205,9 +205,9 @@ impl Manager {
         session: &mut Session,
         request: Request,
         deadline: Instant,
-        gate: &TerminalArbiter,
+        gate: &dyn AbilityCall,
     ) -> Result<Completion, Failure> {
-        if gate.gate.stopped() {
+        if gate.stopped() {
             return Err(Failure::Stopped);
         }
         if let Some(process) = session.process.as_mut() {
@@ -322,12 +322,12 @@ async fn terminate(session: &mut Session, kill: bool) {
 async fn until<T>(
     future: impl Future<Output = T>,
     deadline: Instant,
-    gate: &TerminalArbiter,
+    gate: &dyn AbilityCall,
     stop: bool,
 ) -> Result<T, Failure> {
     tokio::pin!(future);
     loop {
-        if stop && gate.gate.stopped() {
+        if stop && gate.stopped() {
             return Err(Failure::Stopped);
         }
         tokio::select! {
@@ -343,9 +343,9 @@ async fn send(
     session: &mut Session,
     request: &Request,
     deadline: Instant,
-    gate: &TerminalArbiter,
+    gate: &dyn AbilityCall,
 ) -> Result<(), Failure> {
-    if gate.gate.stopped() {
+    if gate.stopped() {
         return Err(Failure::Stopped);
     }
     until(
@@ -365,7 +365,7 @@ async fn send(
 async fn receive(
     session: &mut Session,
     deadline: Instant,
-    gate: &TerminalArbiter,
+    gate: &dyn AbilityCall,
     stop: bool,
 ) -> Result<Reply, Failure> {
     until(

@@ -30,7 +30,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-use crate::{call_context::CALL_DEADLINE, AcceptedBindFacts, ModuleError, Planes, RouteSurface};
+use crate::{call_context::CALL_DEADLINE, AcceptedBindFacts, ModuleError, RouteSurface};
 
 pub(crate) const CAPABILITY: &str = "ck-catalog-consumer-ability/v1";
 pub(crate) const REPLACES_CAPABILITY: &str = "ck-catalog-consumer-check-replaces/v1";
@@ -53,7 +53,11 @@ impl Consumer {
         }
     }
 
-    pub(crate) fn production(config: &crate::ModuleConfig, planes: &Planes) -> Self {
+    pub(crate) fn production(
+        config: &crate::ModuleConfig,
+        grants: Option<&Arc<crate::ability_grants::AbilityGrants>>,
+        events: &crate::journal::call_records::CallRecords,
+    ) -> Self {
         let home = cerebellum_core::platform_dirs::data_home();
         let copies = home
             .as_deref()
@@ -66,8 +70,8 @@ impl Consumer {
                 reconcile::Reconciler::load(
                     home,
                     Arc::clone(copies),
-                    planes.management.abilities.ability_grants.clone()?,
-                    planes.calls.events.clone(),
+                    grants.cloned()?,
+                    events.events.clone(),
                 )
                 .ok()
             });
@@ -112,8 +116,8 @@ impl Consumer {
 
 /// Refresh before looking up an applied ability, leaving at least half the
 /// inbound budget for whatever the caller does with the snapshot.
-pub(crate) async fn reconcile_in_call(planes: &Planes) {
-    let Some(consumer) = &planes.catalog else {
+pub(crate) async fn reconcile_in_call(consumer: Option<&Consumer>) {
+    let Some(consumer) = consumer else {
         return;
     };
     consumer.triggers.wake_connection();
@@ -161,7 +165,8 @@ pub(crate) async fn handle(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
     facts: &AcceptedBindFacts,
-    planes: &Planes,
+    consumer: Option<&Consumer>,
+    egress_deadlines: &crate::ConnectionDeadlines,
 ) -> Result<(), ModuleError> {
     let end = Instant::now() + reader::CHECK_READ_BUDGET;
     let deadline = CALL_DEADLINE
@@ -172,7 +177,7 @@ pub(crate) async fn handle(
     {
         Err(caller_forbidden())
     } else {
-        dispatch(&frame.body, planes.catalog.as_deref(), deadline).await
+        dispatch(&frame.body, consumer, deadline).await
     };
     let prefetch_ready = outcome.as_ref().is_ok_and(|reply| reply["ready"] == true);
     let (ty, body) = match outcome {
@@ -193,10 +198,8 @@ pub(crate) async fn handle(
         serde_json::to_vec(&body).map_err(ModuleError::Json)?,
     )
     .map_err(|error| ModuleError::Message(error.to_string()))?;
-    if let Some(consumer) = planes.catalog.as_ref().filter(|_| prefetch_ready) {
-        planes
-            .egress_deadlines
-            .track_ready_prefetch(&reply, Arc::clone(&consumer.triggers));
+    if let Some(consumer) = consumer.filter(|_| prefetch_ready) {
+        egress_deadlines.track_ready_prefetch(&reply, Arc::clone(&consumer.triggers));
     }
     crate::send(writer, reply).await
 }

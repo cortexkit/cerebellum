@@ -343,42 +343,7 @@ impl Delivery {
     }
 }
 
-/// Owns the restore slot until terminal cleanup has handed it to the watch.
-/// Dropping the arbiter must not leave the late host and lock in the cell.
-pub(crate) struct TakenRestore {
-    pub(crate) cell: Arc<RestoreCell>,
-    terminal: Option<Arc<TerminalArbiter>>,
-}
-
-impl TakenRestore {
-    pub(crate) fn take(state: &mut TerminalState, terminal: &Arc<TerminalArbiter>) -> Option<Self> {
-        state.restore.take().map(|cell| Self {
-            cell,
-            terminal: Some(Arc::clone(terminal)),
-        })
-    }
-
-    pub(crate) fn handoff(&mut self, delivery: Option<Delivery>) {
-        if let Some(terminal) = &self.terminal {
-            terminal.handoff_late_fronting(Some(&self.cell), delivery);
-            self.terminal = None;
-        }
-    }
-}
-
-impl Drop for TakenRestore {
-    fn drop(&mut self) {
-        if self.terminal.take().is_none() {
-            return;
-        }
-        let result = catch_unwind(AssertUnwindSafe(|| forgo_unhanded(&self.cell)));
-        if let Err(payload) = result {
-            discard_panic(payload);
-        }
-    }
-}
-
-fn forgo_unhanded(cell: &Arc<RestoreCell>) {
+pub(crate) fn forgo_unhanded(cell: &Arc<RestoreCell>) {
     use crate::computer::dispatch::FrontAttemptState;
     let weak = Arc::downgrade(cell);
     let forgo_pending = move || {
@@ -513,7 +478,7 @@ fn launch(
     });
 }
 
-pub(super) fn handoff(
+pub(crate) fn handoff(
     cell: &Arc<RestoreCell>,
     request: crate::egress::RequestId,
     domain: usize,

@@ -123,7 +123,7 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
         json!({}),
     )));
     let offered = OfferedPicks::read(
-        &rig.planes,
+        rig.planes.ability_pick_source(),
         &facts,
         gate.clone(),
         &version.reach,
@@ -157,7 +157,7 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
         .any(|section| section["key"] == "sites" && section["options"][0]["label"] == SITE));
 
     let choices = CallChoices {
-        planes: &rig.planes,
+        source: rig.planes.ability_pick_source(),
         facts: &facts,
         gate,
     };

@@ -4,6 +4,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cerebellum_core::call::{Call, CURRENT_CALL};
+pub use cerebellum_core::call::{CallStep, HeldState, MutationDenied, ReleaseJob, TerminalCause};
+use cerebellum_core::dispatch_witness::DispatchWitness;
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
 use tokio::sync::mpsc;
@@ -16,17 +19,21 @@ use crate::{
 
 #[cfg(any(windows, test))]
 use crate::computer_capability::app_launch as windows_launch;
-use crate::computer_capability::restore::computer_stop::{
-    computer_stop_capability, finish_computer_stop_reply,
-};
 #[cfg(any(test, all(windows, feature = "desk-probe")))]
 use crate::computer_capability::restore::LateWatchObserver;
 use crate::computer_capability::restore::{
-    finish_restore, Delivery, RestoreCell, TakenRestore, OWNER_GONE_AFTER_MS,
+    finish_restore, Delivery, RestoreCell, OWNER_GONE_AFTER_MS,
 };
+use computer_stop::{computer_stop_capability, finish_computer_stop_reply};
+use desktop_restore::TakenRestore;
 
+mod computer_stop;
 #[cfg(test)]
 mod computer_stop_tests;
+mod desktop_call;
+#[cfg(any(windows, test))]
+pub(crate) mod desktop_launch;
+mod desktop_restore;
 #[cfg(test)]
 mod windows_launch_wire_tests;
 
@@ -42,14 +49,6 @@ pub struct DispatchGate(
 const MUTATION_BEGUN: u8 = 1;
 const DISPATCH_STOPPED: u8 = 2;
 const BLOCK_MUTATION_BEGUN: u8 = 4;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MutationDenied {
-    OrdinaryGrant,
-    Invocation,
-    Desk,
-    Stopped,
-}
 
 /// A checked attempt belongs to one arbiter and may take the mark only once.
 /// The caller can discard it if a blocking check outlasts its cleanup cutoff.
@@ -167,67 +166,6 @@ impl DispatchGate {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum CallStep {
-    Admission,
-    Queue,
-    Consent,
-    Preflight,
-    Dispatch,
-    Release,
-}
-
-impl CallStep {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Admission => "admission",
-            Self::Queue => "queue",
-            Self::Consent => "consent",
-            Self::Preflight => "preflight",
-            Self::Dispatch => "dispatch",
-            Self::Release => "release",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum TerminalCause {
-    Deadline,
-    Cancelled,
-    RouteClosed,
-    Draining,
-}
-
-impl TerminalCause {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Deadline => "action_deadline_exceeded",
-            Self::Cancelled => "cancelled",
-            Self::RouteClosed => "route_closed",
-            Self::Draining => "module_draining",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum HeldState {
-    NoneHeld,
-    Released,
-    Unknown,
-}
-
-impl HeldState {
-    fn name(self) -> &'static str {
-        match self {
-            Self::NoneHeld => "none_held",
-            Self::Released => "released",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-pub(crate) type ReleaseJob = std::pin::Pin<Box<dyn std::future::Future<Output = HeldState> + Send>>;
-
 #[derive(Default)]
 enum OwnBrowserStartup {
     #[default]
@@ -321,6 +259,7 @@ pub(crate) enum AgentDataWrite {
 type TerminalHook = Box<dyn FnOnce() + Send>;
 #[cfg(ability_package_host_reviewed)]
 mod ability_blocks;
+pub(crate) mod ability_call;
 mod consent_execution;
 mod stored;
 #[cfg(all(test, ability_package_host_reviewed))]
@@ -358,6 +297,85 @@ pub struct TerminalArbiter {
 
 tokio::task_local! {
     pub static CALL_TERMINAL: Arc<TerminalArbiter>;
+}
+
+macro_rules! call_scope {
+    ($method:ident, $terminal:ident, $work:expr) => {
+        call_scope!(@nest $method, $terminal, $work;
+            CALL_TERMINAL,
+            CURRENT_CALL,
+            crate::computer_capability::call::DESKTOP_CALL,
+            crate::user_browser::call::CHROME_CALL,
+            crate::ability::call::ABILITY_CALL)
+    };
+    (@nest $method:ident, $terminal:ident, $work:expr; $last:path) => {
+        $last.$method($terminal, $work)
+    };
+    (@nest scope, $terminal:ident, $work:expr; $first:path, $($rest:path),+) => {
+        $first.scope($terminal.clone(), call_scope!(@nest scope, $terminal, $work; $($rest),+))
+    };
+    (@nest sync_scope, $terminal:ident, $work:expr; $first:path, $($rest:path),+) => {
+        $first.sync_scope($terminal.clone(), || call_scope!(@nest sync_scope, $terminal, $work; $($rest),+))
+    };
+}
+
+pub(crate) fn scope_call<T>(
+    terminal: Arc<TerminalArbiter>,
+    future: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    Box::pin(call_scope!(scope, terminal, future))
+}
+
+pub(crate) fn scope_call_sync<T>(terminal: Arc<TerminalArbiter>, work: impl FnOnce() -> T) -> T {
+    call_scope!(sync_scope, terminal, work)
+}
+
+impl Call for TerminalArbiter {
+    fn begin_mutation(&self) -> Result<(), MutationDenied> {
+        self.gate.begin_mutation_checked()
+    }
+
+    fn stopped(&self) -> bool {
+        self.gate.stopped()
+    }
+
+    fn stop(&self, cause: TerminalCause) -> bool {
+        TerminalArbiter::stop(self, cause)
+    }
+
+    fn set_step(&self, step: CallStep) {
+        TerminalArbiter::set_step(self, step);
+    }
+
+    fn set_release(&self, release: ReleaseJob) {
+        self.set_release_with(|| release);
+    }
+
+    fn publish_or_close(&self, close: Box<dyn FnOnce() + Send>) -> bool {
+        TerminalArbiter::publish_or_close(self, close)
+    }
+
+    fn witness(&self) -> &DispatchWitness {
+        &self.witness
+    }
+}
+
+impl crate::user_browser::call::ChromeCall for TerminalArbiter {
+    fn track_browser_release(&self, handoff: Arc<crate::user_browser_bridge::DispatchFence>) {
+        let mut state = self.state.lock().unwrap();
+        if state.decided() || self.gate.stopped() {
+            handoff.abandon();
+        }
+        state.browser_release = Some(handoff);
+    }
+
+    fn track_opened_tab(&self, opened: Arc<crate::user_browser::opened_tab::OpenedTab>) {
+        self.state.lock().unwrap().opened_tab = Some(opened);
+    }
+
+    fn track_consent(&self, desk: Arc<crate::cingulate_client::desk::ConsentDesk>, ask_id: &str) {
+        TerminalArbiter::track_consent(self, desk, ask_id);
+    }
 }
 
 impl TerminalArbiter {
@@ -508,7 +526,7 @@ impl TerminalArbiter {
         future: impl std::future::Future<Output = T>,
     ) -> T {
         let terminal = Arc::new(Self::new(request));
-        let result = CALL_TERMINAL.scope(Arc::clone(&terminal), future).await;
+        let result = scope_call(Arc::clone(&terminal), future).await;
         terminal.start_late_fronting(None);
         result
     }
@@ -567,9 +585,13 @@ impl TerminalArbiter {
         &self,
         release: impl std::future::Future<Output = HeldState> + Send + 'static,
     ) {
+        self.set_release_with(|| Box::pin(release));
+    }
+
+    fn set_release_with(&self, release: impl FnOnce() -> ReleaseJob) {
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_none() {
-            state.release = Some(Box::pin(release));
+            state.release = Some(release());
         }
     }
 
@@ -779,21 +801,6 @@ impl TerminalArbiter {
         latch
     }
 
-    pub(crate) fn track_browser_release(
-        &self,
-        handoff: Arc<crate::user_browser_bridge::DispatchFence>,
-    ) {
-        let mut state = self.state.lock().unwrap();
-        if state.decided() || self.gate.stopped() {
-            handoff.abandon();
-        }
-        state.browser_release = Some(handoff);
-    }
-
-    pub(crate) fn track_opened_tab(&self, opened: Arc<crate::user_browser::opened_tab::OpenedTab>) {
-        self.state.lock().unwrap().opened_tab = Some(opened);
-    }
-
     fn complete(&self, frame: Frame) -> bool {
         self.choose(TerminalChoice::Reply(frame))
     }
@@ -983,9 +990,7 @@ pub(crate) fn unknown_dispatch_reply(
 
 #[cfg(any(windows, test))]
 pub(crate) fn unknown_open_app_dispatch_reply() -> Value {
-    crate::computer_capability::restore::computer_stop::uncertain_open_app_reply(
-        unknown_dispatch_reply(None, CallStep::Dispatch, false),
-    )
+    computer_stop::uncertain_open_app_reply(unknown_dispatch_reply(None, CallStep::Dispatch, false))
 }
 pub(crate) fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
     // A panic payload can itself have a panicking destructor. Do not let
@@ -1044,10 +1049,9 @@ pub(crate) async fn run_arbitrated_route(
             }
         }
     });
-    let mut job = Box::pin(call_context::CALL_DEADLINE.scope(
-        envelope_end,
-        CALL_TERMINAL.scope(Arc::clone(&terminal), guarded),
-    ));
+    let mut job = Box::pin(
+        call_context::CALL_DEADLINE.scope(envelope_end, scope_call(Arc::clone(&terminal), guarded)),
+    );
     let request = request_id(&terminal.request);
     let mut drain = planes.drain_signal.subscribe();
     let mut finished = false;
@@ -1073,12 +1077,12 @@ pub(crate) async fn run_arbitrated_route(
         }
         tokio::select! {
             biased;
-            _ = cancellation.handle.cancelled(), if terminal.packaged_invocation() => {
+            _ = cancellation.handle().cancelled(), if terminal.packaged_invocation() => {
                 terminal.stop(cancel_cause());
             },
             out = outgoing.recv() => if let Some(out) = out {
                 if terminal_frame(&out, request) {
-                    if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
+                    if terminal.packaged_invocation() && cancellation.handle().is_cancelled() {
                         terminal.stop(cancel_cause());
                     }
                     terminal.accept_route_reply(out);
@@ -1092,7 +1096,7 @@ pub(crate) async fn run_arbitrated_route(
             result = &mut job => {
                 finished = true;
                 let _ = result;
-                if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
+                if terminal.packaged_invocation() && cancellation.handle().is_cancelled() {
                     terminal.stop(cancel_cause());
                 }
                 while let Ok(out) = outgoing.try_recv() {
@@ -1113,7 +1117,7 @@ pub(crate) async fn run_arbitrated_route(
                 }
                 terminal.stop(TerminalCause::Deadline);
             },
-            _ = cancellation.handle.cancelled() => {
+            _ = cancellation.handle().cancelled() => {
                 terminal.stop(cancel_cause());
             },
             _ = async { while !*drain.borrow_and_update() { if drain.changed().await.is_err() { break; } } } => {
@@ -1187,7 +1191,7 @@ pub(crate) async fn run_arbitrated_route(
         let (open_app_stop, computer_stop, host_route_closed) = {
             let mut state = terminal.state.lock().unwrap();
             #[cfg(any(windows, test))]
-            windows_launch::finalize_stop(
+            desktop_launch::finalize_stop(
                 &mut state,
                 cooperative_end,
                 terminal.packaged_invocation(),
@@ -1814,6 +1818,43 @@ mod agent_data_write_tests {
 
     fn result() -> Frame {
         frame(FrameType::Response, br#"{"result":{}}"#)
+    }
+
+    #[tokio::test]
+    async fn nested_call_scopes_restore_the_previous_call() {
+        use crate::ability::call::ABILITY_CALL;
+        use crate::computer_capability::call::DESKTOP_CALL;
+        use crate::user_browser::call::CHROME_CALL;
+
+        let outer = Arc::new(TerminalArbiter::new(request()));
+        let inner = Arc::new(TerminalArbiter::new(request()));
+        let assert_current = |expected: &Arc<TerminalArbiter>| {
+            let witness = &expected.witness;
+            assert!(Arc::ptr_eq(&TerminalArbiter::current().unwrap(), expected));
+            assert!(CURRENT_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
+            assert!(DESKTOP_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
+            assert!(CHROME_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
+            assert!(ABILITY_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
+        };
+
+        scope_call(outer.clone(), async {
+            assert_current(&outer);
+            scope_call_sync(inner.clone(), || assert_current(&inner));
+            assert_current(&outer);
+            scope_call(inner.clone(), async {
+                tokio::task::yield_now().await;
+                assert_current(&inner);
+            })
+            .await;
+            assert_current(&outer);
+        })
+        .await;
+
+        assert!(TerminalArbiter::current().is_none());
+        assert!(CURRENT_CALL.try_with(|_| ()).is_err());
+        assert!(DESKTOP_CALL.try_with(|_| ()).is_err());
+        assert!(CHROME_CALL.try_with(|_| ()).is_err());
+        assert!(ABILITY_CALL.try_with(|_| ()).is_err());
     }
 
     fn assert_silent(terminal: &TerminalArbiter) {

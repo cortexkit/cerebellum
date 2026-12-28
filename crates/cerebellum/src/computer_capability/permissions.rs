@@ -548,14 +548,17 @@ impl super::RunningComputerPlane {
 
     /// Whether this reply lacks a permission that only needs a restart. Then the
     /// restart is planned, and the reply says what the Fonso can expect.
-    pub(crate) async fn explain_pending_restart(
+    pub(crate) async fn explain_pending_restart<F>(
         &self,
-        planes: &crate::Planes,
+        restart: &std::sync::Arc<crate::permission_setup::planned_restart::PlannedRestart>,
         capability: ComputerCapability,
         reply: &mut Value,
         cancel: &crate::CancelHandle,
-    ) -> bool {
-        let restart = &planes.permission_setup.restart;
+        saw: impl FnOnce(Permission, Seen) -> F,
+    ) -> bool
+    where
+        F: std::future::Future<Output = Option<&'static str>>,
+    {
         let (permission, seen) = if let Some(permission) = pending_in(reply) {
             (permission, Seen::Pending)
         } else {
@@ -582,7 +585,7 @@ impl super::RunningComputerPlane {
             };
             (permission, seen)
         };
-        let Some(sentence) = restart.saw(planes, &[(permission, seen)]).await else {
+        let Some(sentence) = saw(permission, seen).await else {
             return false;
         };
         // A partially successful read can report absent pixels without a

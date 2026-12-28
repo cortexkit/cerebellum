@@ -143,7 +143,7 @@ async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
     });
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
     let offer = OfferedPicks::read(
-        &planes,
+        planes.ability_pick_source(),
         &facts("prefrontal"),
         gate,
         &Reach {

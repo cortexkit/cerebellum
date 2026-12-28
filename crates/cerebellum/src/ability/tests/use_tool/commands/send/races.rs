@@ -623,7 +623,7 @@ async fn confirmed_allow_withdrawal_prevents_issue_but_never_recalls_an_issued_s
         tokio::time::timeout(HANG_GUARD, paused.notified())
             .await
             .unwrap();
-        assert_eq!(fake.terminal().witness.committed(), after_issue);
+        assert_eq!(fake.terminal().witness().committed(), after_issue);
         let revoke = revoke_allow_from_feed(&f, &allow);
         tokio::pin!(revoke);
         if after_issue {
@@ -810,7 +810,7 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
             tokio::time::timeout(HANG_GUARD, paused.notified())
                 .await
                 .unwrap();
-            assert_eq!(fake.terminal().witness.committed(), after_issue);
+            assert_eq!(fake.terminal().witness().committed(), after_issue);
             let revoke = revoke_mail_ability(&f, AGENT, CHANNEL + 1);
             tokio::pin!(revoke);
             if after_issue {

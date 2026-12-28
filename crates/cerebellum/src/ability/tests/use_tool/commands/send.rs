@@ -81,8 +81,7 @@ async fn send(f: &Fixture, input: &str) -> Value {
 
 fn evidence(fake: &Fake, marked: bool, issued: bool) {
     let terminal = fake.terminal();
-    assert_eq!(terminal.gate_dispatched.load(Ordering::SeqCst), marked);
-    assert_eq!(terminal.witness_committed.load(Ordering::SeqCst), issued);
+    assert_eq!(terminal.mail_evidence_for_test(), (marked, issued));
 }
 
 const NOT_SENT: &str = "No email was sent. A draft of it may be in Drafts in Apple Mail.";

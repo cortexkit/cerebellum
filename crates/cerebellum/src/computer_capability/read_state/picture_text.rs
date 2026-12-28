@@ -25,9 +25,12 @@ use cerebellum_computer::platform::ProcessGrant;
 use tokio::sync::Semaphore;
 
 use super::{fronting, quarantine::CallWork, ParsedReadState};
+use crate::computer_capability::call::DesktopCall;
 use crate::tool_result::RESULT_BIND;
 use crate::tool_result::{set_picture_text, PICTURE_TEXT};
-use crate::{CancelHandle, TerminalArbiter};
+use crate::CancelHandle;
+#[cfg(test)]
+use crate::TerminalArbiter;
 
 const MAX_RECOGNITION_TIME: Duration = Duration::from_millis(500);
 const PUBLICATION_MARGIN: Duration = Duration::from_millis(50);
@@ -227,7 +230,7 @@ pub(in crate::computer_capability) fn released_picture_is_eligible(
 
 #[derive(Clone)]
 struct StopContext {
-    terminal: Option<Weak<TerminalArbiter>>,
+    terminal: Option<Weak<dyn DesktopCall>>,
     cancel: CancelHandle,
     deadline: Instant,
     latch: Arc<AtomicBool>,
@@ -248,9 +251,9 @@ impl StopContext {
     }
 }
 
-fn request_stopped(terminal: Option<&Weak<TerminalArbiter>>, cancel: &CancelHandle) -> bool {
+fn request_stopped(terminal: Option<&Weak<dyn DesktopCall>>, cancel: &CancelHandle) -> bool {
     cancel.is_cancelled()
-        || terminal.is_some_and(|terminal| terminal.upgrade().is_none_or(|t| t.gate.stopped()))
+        || terminal.is_some_and(|terminal| terminal.upgrade().is_none_or(|t| t.stopped()))
 }
 
 struct StopOnDrop(Arc<AtomicBool>);
@@ -273,7 +276,7 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
     image: &ReleasedImage,
     image_id: String,
     dispatch_deadline: Instant,
-    terminal: Option<&Arc<TerminalArbiter>>,
+    terminal: Option<&Arc<dyn DesktopCall>>,
     cancel: &CancelHandle,
     #[cfg(test)] fixture: Option<PictureTextJobTest>,
 ) {
@@ -586,7 +589,7 @@ mod tests {
             }
         }
 
-        async fn run(&self, end: Instant, terminal: Option<&Arc<TerminalArbiter>>) {
+        async fn run(&self, end: Instant, terminal: Option<&Arc<dyn DesktopCall>>) {
             supplement_released_picture(
                 &self.image,
                 IMAGE_ID.into(),
@@ -758,7 +761,8 @@ mod tests {
         });
         PICTURE_TEXT
             .scope(PictureTextSlot::default(), async {
-                let mut waiting = Box::pin(fixture.run(dispatch_end(), terminal.as_ref()));
+                let call = terminal.clone().map(|call| call as Arc<dyn DesktopCall>);
+                let mut waiting = Box::pin(fixture.run(dispatch_end(), call.as_ref()));
                 tokio::select! {
                     result = entry => result.unwrap(),
                     () = &mut waiting => panic!("caller returned before the pass started"),

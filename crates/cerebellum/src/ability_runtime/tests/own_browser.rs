@@ -247,13 +247,13 @@ async fn invoke(
         .scope(
             Arc::new(planes.health.enter_request()),
             crate::grant_enforcement::scope(
-                cancel.handle.clone(),
+                cancel.handle().clone(),
                 Invocation {
-                    planes,
+                    services: planes.ability_invocation(),
                     facts,
                     terminal: Arc::new(TerminalArbiter::new(request())),
                     guard: guard(),
-                    cancel: Some(cancel.handle.clone()),
+                    cancel: Some(cancel.handle().clone()),
                     deadline: Instant::now() + Duration::from_secs(5),
                     request: REQUEST,
                     acts: true,
@@ -576,7 +576,7 @@ async fn held_past_grace(hold_launch: bool, revoke: bool) {
     let store = Arc::new(AbilityGrants::in_memory());
     let guard = bind_site_guard(&store, Some(deadline));
     let cancellation = planes.cancellations.register(REQUEST);
-    let cancel = cancellation.handle.clone();
+    let cancel = cancellation.handle().clone();
     let call_cancel = cancel.clone();
     let (writer, mut replies) = tokio::sync::mpsc::channel(4);
     let (proxy, worker_rx) = tokio::sync::mpsc::channel(4);
@@ -587,7 +587,7 @@ async fn held_past_grace(hold_launch: bool, revoke: bool) {
         let result = crate::grant_enforcement::scope(
             call_cancel.clone(),
             Invocation {
-                planes: &worker_planes,
+                services: worker_planes.ability_invocation(),
                 facts: &facts,
                 terminal: worker_terminal,
                 guard,

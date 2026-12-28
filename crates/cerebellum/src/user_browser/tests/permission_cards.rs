@@ -777,7 +777,7 @@ async fn fenced_user_browser_flow_and_resume_report_recovery_only_while_fenced()
                 let reply = crate::browser_held::with_context(
                     Some(crate::browser_held::resume_context_for_test()),
                     crate::user_browser::serve(
-                        fixture.planes.as_ref(),
+                        &fixture.planes.chrome_services(),
                         &facts,
                         &writer,
                         (1, 1, 90),

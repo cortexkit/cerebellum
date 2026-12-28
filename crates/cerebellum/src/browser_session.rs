@@ -1680,7 +1680,7 @@ struct SessionMeta {
     /// The terminal decision of each admitted call operation, keyed by its
     /// operation number. An entry whose dispatch gate has stopped while its
     /// operation is still admitted is a worker that outlived its call.
-    live_calls: Vec<(u64, Arc<crate::TerminalArbiter>)>,
+    live_calls: Vec<(u64, Arc<dyn cerebellum_core::call::Call>)>,
     next_operation: u64,
     /// The write backstop has acted on this session: it recorded the
     /// session's terminal outcome (`connector_failure` unless one was already
@@ -2449,7 +2449,7 @@ impl BrowserSessions {
         // Read from the calling task: an operation admitted inside a call
         // carries that call's terminal decision, while background work (a
         // handoff poll on the blocking pool) runs under none.
-        let terminal = crate::TerminalArbiter::current();
+        let terminal = drive_context::current_call();
         if let Some(terminal) = &terminal {
             meta.live_calls.push((operation_id, Arc::clone(terminal)));
         }
@@ -2836,7 +2836,7 @@ impl BrowserSessions {
         let detached = meta
             .live_calls
             .iter()
-            .any(|(_, terminal)| terminal.gate.stopped());
+            .any(|(_, terminal)| terminal.stopped());
         if overdue.is_none() && !detached {
             return None;
         }
@@ -7391,7 +7391,7 @@ mod tests {
         clock: &FakeClock,
         terminal: &Arc<crate::TerminalArbiter>,
     ) -> OperationGuard {
-        match crate::CALL_TERMINAL.sync_scope(Arc::clone(terminal), || {
+        match crate::terminal_arbiter::scope_call_sync(Arc::clone(terminal), || {
             sessions.accept_dispatch(route, clock)
         }) {
             DispatchAdmission::Accepted(operation) => operation,

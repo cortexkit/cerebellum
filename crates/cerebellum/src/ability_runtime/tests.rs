@@ -160,7 +160,7 @@ async fn only_a_fonso_acts_in_its_own_chat() {
 
     let planes = planes();
     let cancel = planes.cancellations.register(REQUEST);
-    crate::grant_enforcement::scope(cancel.handle.clone(), async {
+    crate::grant_enforcement::scope(cancel.handle().clone(), async {
         assert!(in_own_chat(&own));
         crate::grant_enforcement::track_invocation(&guard());
         assert!(!in_own_chat(&own) && !may_press(&own), "an ability's call");
@@ -216,7 +216,7 @@ async fn inner_dispatch_uses_outer_route_liveness_and_distinguishes_guard_refusa
     let facts = facts(&observation);
     assert!(!facts.allows_capability(crate::flat_tools::BROWSER_USE));
     let block = AdmittedBlock::admit(
-        &planes,
+        &crate::tool_dispatch::inner::host(&planes),
         &facts,
         Kind::OwnBrowser,
         &json!({"action":"snapshot"}),
@@ -229,18 +229,18 @@ async fn inner_dispatch_uses_outer_route_liveness_and_distinguishes_guard_refusa
         ..PlaneCall::direct(&planes, &derived, REQUEST, &observation)
     };
     let guard = guard();
-    let unbound = block.dispatch(call(), &guard, None).await;
+    let unbound = block.dispatch_for_test(call(), &guard, None).await;
     assert!(!unbound.result.dispatched);
     assert!(matches!(unbound.result.outcome, SeamOutcome::Suppressed));
 
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
-    let refused = block.dispatch(call(), &guard, None).await;
+    let refused = block.dispatch_for_test(call(), &guard, None).await;
     assert!(!refused.result.dispatched);
     assert!(matches!(refused.result.outcome, SeamOutcome::Reply { .. }));
     assert_eq!(refused.identity.conversation_key, DERIVED);
 
     guard.end("fixture-ended");
-    let ended = block.dispatch(call(), &guard, None).await;
+    let ended = block.dispatch_for_test(call(), &guard, None).await;
     assert!(!ended.result.dispatched);
     assert!(matches!(
         ended.result.outcome,
@@ -258,17 +258,17 @@ fn inner_admission_keeps_catalog_and_translation_refusals() {
         crate::JournalPersistence::Isolated,
     );
     assert!(matches!(
-        AdmittedBlock::admit(&disabled, &facts, Kind::OwnBrowser, &json!({"action":"snapshot"})),
+        AdmittedBlock::admit(&crate::tool_dispatch::inner::host(&disabled), &facts, Kind::OwnBrowser, &json!({"action":"snapshot"})),
         Err(AdmissionRefusal::Seam(SeamOutcome::RouteError(error))) if error.code == "tool_disabled"
     ));
     let planes = planes();
     assert!(matches!(
-        AdmittedBlock::admit(&planes, &facts, Kind::OwnBrowser, &json!({"action":"press_key"})),
+        AdmittedBlock::admit(&crate::tool_dispatch::inner::host(&planes), &facts, Kind::OwnBrowser, &json!({"action":"press_key"})),
         Err(AdmissionRefusal::Invalid(error)) if error.field == "key" && error.reason == "missing_field"
     ));
     assert!(matches!(
         AdmittedBlock::admit(
-            &planes,
+            &crate::tool_dispatch::inner::host(&planes),
             &facts,
             Kind::OwnBrowser,
             &json!({"browser":"user","action":"snapshot"})
@@ -350,7 +350,7 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
         let mut marks = InvocationMarks::default();
         if desktop {
             marks.delivered(
-                &planes,
+                &crate::tool_dispatch::inner::host(&planes),
                 &facts.identity,
                 ReplyPlane::DesktopApp,
                 &json!({"outcome":"ok","state_text":"fixture app"}),
@@ -358,13 +358,13 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
         }
         if browser {
             marks.delivered(
-                &planes,
+                &crate::tool_dispatch::inner::host(&planes),
                 &browser_identity,
                 ReplyPlane::OwnBrowser,
                 &snapshot,
             );
             marks.delivered(
-                &planes,
+                &crate::tool_dispatch::inner::host(&planes),
                 &browser_identity,
                 ReplyPlane::OwnBrowser,
                 &snapshot,
@@ -384,7 +384,12 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
                     true,
                 )
                 .unwrap();
-            marks.delivered(&planes, &other_profile, ReplyPlane::OwnBrowser, &snapshot);
+            marks.delivered(
+                &crate::tool_dispatch::inner::host(&planes),
+                &other_profile,
+                ReplyPlane::OwnBrowser,
+                &snapshot,
+            );
         }
         assert_eq!(writes.load(Ordering::SeqCst), 0);
         match seed {
@@ -396,7 +401,12 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
         } else {
             Ok("guest success")
         };
-        assert_eq!(marks.finish(&planes, &facts, result).await, result);
+        assert_eq!(
+            marks
+                .finish(&crate::tool_dispatch::inner::host(&planes), &facts, result)
+                .await,
+            result
+        );
 
         assert_eq!(writes.load(Ordering::SeqCst), 1);
         let document: serde_json::Value =
@@ -458,12 +468,14 @@ async fn an_invocation_never_copies_marks_to_an_unlinked_or_foreign_head() {
         planes.routes.insert(2, 1, head_facts);
         let mut marks = InvocationMarks::default();
         marks.delivered(
-            &planes,
+            &crate::tool_dispatch::inner::host(&planes),
             &facts.identity,
             ReplyPlane::DesktopApp,
             &json!({"outcome":"ok","state_text":"fixture app"}),
         );
-        marks.finish(&planes, &facts, ()).await;
+        marks
+            .finish(&crate::tool_dispatch::inner::host(&planes), &facts, ())
+            .await;
         let now = crate::wall_clock_ms();
         assert_eq!(
             planes
@@ -498,14 +510,14 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
     derived.identity.conversation_key = DERIVED.into();
     ready_browser(&mut planes, &derived.identity).await;
     let snapshot = AdmittedBlock::admit(
-        &planes,
+        &crate::tool_dispatch::inner::host(&planes),
         &facts,
         Kind::OwnBrowser,
         &json!({"action":"snapshot"}),
     )
     .unwrap();
     let click = AdmittedBlock::admit(
-        &planes,
+        &crate::tool_dispatch::inner::host(&planes),
         &facts,
         Kind::OwnBrowser,
         &json!({"action":"click","ref":"e1","snapshot_id":"none","intent":"press it",
@@ -520,7 +532,7 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
         };
         let mut read_facts = derived.clone();
         read_facts.identity.witness = derived.identity.witness.linked();
-        let read = snapshot.dispatch(call(&read_facts), &guard, None).await;
+        let read = snapshot.dispatch_for_test(call(&read_facts), &guard, None).await;
         assert!(read.result.dispatched);
         let SeamOutcome::Reply { value, plane: Some(ReplyPlane::OwnBrowser) } = read.result.outcome else {
             panic!("expected a browser reply, got {:?}", read.result.outcome);
@@ -529,7 +541,7 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
         assert!(value["state_text"].as_str().unwrap().contains("Fixture page"));
 
         derived.identity.witness = derived.identity.witness.linked();
-        let action = click.dispatch(call(&derived), &guard, None).await;
+        let action = click.dispatch_for_test(call(&derived), &guard, None).await;
         assert!(!action.result.dispatched);
         assert!(matches!(action.result.outcome, SeamOutcome::Reply { value, .. } if value["outcome"] == "invalid_request"));
         assert!(observation.dispatch.committed());

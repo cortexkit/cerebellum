@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-mod plane;
+use crate::tool_dispatch::plane;
 mod reply;
 
 #[cfg(ability_package_host_reviewed)]
@@ -15,17 +15,24 @@ mod request;
 pub(crate) mod test_guest;
 
 #[cfg(any(test, ability_package_host_reviewed))]
-mod inner;
+pub(crate) mod inner;
 
 pub(crate) use plane::CommitRefusals;
-pub(super) use plane::{plane_consent_context, PlaneCall, PlaneDispatch, SeamOutcome};
+#[cfg(test)]
+use plane::PlaneCall;
+#[cfg(any(test, ability_package_host_reviewed))]
+use plane::SeamOutcome;
 pub(crate) use reply::guest_text;
 pub(super) use reply::{grant_required, refusal, Failure, Progress};
 
+#[cfg(ability_package_host_reviewed)]
+pub(crate) use bridge::BlockReply;
 #[cfg(all(test, ability_package_host_reviewed, not(feature = "test-support")))]
 pub(crate) use bridge::AFTER_BLOCK_REPLY;
 #[cfg(ability_package_host_reviewed)]
-pub(super) use bridge::{GuestModule, Invocation, INFLIGHT_GRACE};
+pub(super) use bridge::{GuestModule, Invocation, InvocationServices, INFLIGHT_GRACE};
+#[cfg(ability_package_host_reviewed)]
+pub(crate) use own_browser::BrowserServices;
 #[cfg(test)]
 pub(super) use reply::guest_failed;
 

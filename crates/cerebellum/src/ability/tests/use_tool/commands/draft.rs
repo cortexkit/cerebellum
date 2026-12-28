@@ -61,8 +61,7 @@ fn built() -> Vec<Step> {
 
 fn assert_evidence(fake: &Fake, marked: bool, issued: bool) {
     let terminal = fake.terminal();
-    assert_eq!(terminal.gate_dispatched.load(Ordering::SeqCst), marked);
-    assert_eq!(terminal.witness_committed.load(Ordering::SeqCst), issued);
+    assert_eq!(terminal.mail_evidence_for_test(), (marked, issued));
 }
 
 fn fake_at(step: Step, change: Change) -> Fake {
@@ -523,7 +522,11 @@ async fn desk_refusal_without_an_outer_stop_delivers_one_cancelled_terminal() {
     let mut f = rig();
     with_adapter(
         &mut f,
-        fake.driver_with(move |context| context.terminal.track_consent(Arc::clone(&desk), ASK)),
+        fake.driver_with(move |context| {
+            context
+                .terminal
+                .track_consent_for_test(Arc::clone(&desk), ASK)
+        }),
     );
     seed(&f);
     let reply = draft(&f, DRAFT).await;

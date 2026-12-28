@@ -148,7 +148,7 @@ async fn a_withheld_answer_says_that_the_ability_had_acted() {
 
     let facts = fixture.planes.routes.get(CHANNEL, 1).unwrap();
     let (writer, mut outgoing) = mpsc::channel(1);
-    crate::ability_use::send_replay(
+    crate::tool_dispatch::ability_calls::send_replay(
         &fixture.planes,
         &facts,
         &writer,
@@ -160,10 +160,15 @@ async fn a_withheld_answer_says_that_the_ability_had_acted() {
     .await
     .unwrap();
     let sent = serde_json::from_slice(&outgoing.try_recv().unwrap().body).unwrap();
-    let repeated = crate::ability_use::check_delivery(&fixture.planes, AGENT, &answer, Some(&kept))
-        .await
-        .unwrap()
-        .unwrap();
+    let repeated = crate::ability_use::check_delivery(
+        fixture.planes.ability_lookup(),
+        AGENT,
+        &answer,
+        Some(&kept),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     for refusal in [sent, repeated] {
         withheld(&refusal);
         assert_eq!(

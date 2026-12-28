@@ -225,6 +225,58 @@ impl Planes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn chrome_services(&self) -> user_browser::Services<'_> {
+        user_browser::Services {
+            activity: &self.activity,
+            approvals: &self.approvals,
+            cancellations: &self.cancellations,
+            consent: &self.consent,
+            consent_drain: &self.consent_drain,
+            drain_signal: &self.drain_signal,
+            management: &self.management,
+            navigation_settle_limit: self.browser.navigation_settle_limit(),
+            routes: &self.routes,
+            user_browser: &self.user_browser,
+            user_browser_cards: &self.user_browser_cards,
+        }
+    }
+
+    pub(crate) fn ability_pick_source(&self) -> ability_grants::card_picks::PickSource<'_> {
+        ability_grants::card_picks::PickSource {
+            plane: &self.management.abilities.abilities,
+            activity: &self.activity,
+        }
+    }
+
+    #[cfg(ability_package_host_reviewed)]
+    pub(crate) fn ability_invocation(&self) -> ability_runtime::InvocationServices {
+        ability_runtime::InvocationServices {
+            host: tool_dispatch::inner::host(self),
+            routes: self.routes.clone(),
+            browser: ability_runtime::BrowserServices {
+                browser: self.browser.clone(),
+                browser_config: self.browser_config.clone(),
+                sessions: self.sessions.clone(),
+            },
+            stores: self.management.clone(),
+            computer: self.computer.as_ref().ok().cloned(),
+            #[cfg(all(test, target_os = "macos"))]
+            scripted_computer: self.computer_for_test.clone(),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub(crate) fn computer_arrival_inputs(&self) -> computer_capability::ArrivalInputs<'_> {
+        computer_capability::ArrivalInputs {
+            routes: &self.routes,
+            computer: self.computer.as_deref().ok(),
+            #[cfg(not(target_os = "linux"))]
+            computer_admitted: &self.computer_admitted,
+            #[cfg(all(test, target_os = "macos"))]
+            computer_for_test: self.computer_for_test.as_deref(),
+        }
+    }
+
     pub(super) fn browser_admitted(&self) -> bool {
         if self.runtime_browser.is_some() {
             browser_build_admits()
@@ -289,7 +341,12 @@ impl Planes {
             .register_drain(&self.consent_drain);
         browser_consent::register(&self);
         login_fill_consent::register(&self);
-        user_browser::register(&self);
+        user_browser::register(
+            &self.consent_drain,
+            &self.user_browser_cards,
+            &self.management,
+            &self.consent,
+        );
         self.consent_drain.guard(&self);
         self
     }

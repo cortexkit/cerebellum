@@ -1275,12 +1275,11 @@ async fn stopped_by(
         }
         stopped
     };
-    crate::CALL_TERMINAL
-        .scope(
-            terminal.clone(),
-            crate::grant_enforcement::scope(cancel.clone(), call),
-        )
-        .await
+    crate::terminal_arbiter::scope_call(
+        terminal.clone(),
+        crate::grant_enforcement::scope(cancel.clone(), call),
+    )
+    .await
 }
 
 /// The refusal answers an older card, so it removes no permission.

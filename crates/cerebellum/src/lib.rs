@@ -50,7 +50,6 @@ mod action_result_line;
 mod agent_data;
 pub mod agent_grants;
 pub mod authorization;
-mod blocking_permits;
 pub mod browser;
 mod browser_choice;
 pub mod browser_config;
@@ -104,10 +103,8 @@ pub mod browser_signed_in;
 pub mod browser_standing_grants;
 pub mod browser_type;
 pub mod budgets;
-mod call_context;
 #[cfg(test)]
 mod call_mode_tests;
-mod call_queue;
 mod call_record_supervisor;
 mod cancel_handle;
 pub mod capability;
@@ -230,7 +227,6 @@ mod test_browser;
 #[cfg(any(test, app_commands_test_support))]
 #[doc(hidden)]
 pub mod test_support;
-mod thread_entry;
 mod tool_display;
 mod tool_provider;
 mod tool_result;
@@ -304,6 +300,7 @@ pub use cancel_handle::{CancelHandle, CancelSignal};
 pub use capability::{handle_browser_status, handle_browser_status_for_identity};
 pub use cerebellum_core::config::{parse_config, Config, ConfigError, HealthConfig};
 pub use cerebellum_core::health::HealthState;
+use cerebellum_core::{blocking_permits, call_context, call_queue, thread_entry};
 // The observer lives behind a feature (not `cfg(test)`) because it now resides
 // in the cerebellum-core dependency: a `test` build of this crate does not
 // enable code in that dependency, so only the forwarded feature gates the seam.
@@ -326,9 +323,7 @@ pub use cerebellum_core::principal::{trust_for_principal, PrincipalTrust};
 use egress::{drive_connection, request_id, ConnectionDeadlines};
 use request_cancellations::{RequestCancellationGuard, RequestCancellations};
 use terminal_arbiter::run_arbitrated_route;
-pub use terminal_arbiter::{
-    CallStep, DispatchGate, HeldState, TerminalArbiter, TerminalCause, CALL_TERMINAL,
-};
+pub use terminal_arbiter::{CallStep, DispatchGate, HeldState, TerminalArbiter, TerminalCause};
 pub use wire::{build_error_frame, control_flags};
 
 const DEFAULT_MODULE_ID: &str = "cerebellum";
@@ -2000,7 +1995,7 @@ fn consent_context(
     channel: u16,
     epoch: u32,
 ) -> computer_grants::ConsentContext {
-    ability_runtime::plane_consent_context(
+    tool_dispatch::plane::plane_consent_context(
         planes,
         facts,
         (channel, epoch),
@@ -2309,7 +2304,9 @@ fn prepare_module(
     ));
     if real_module {
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
-            config, &planes,
+            config,
+            planes.management.abilities.ability_grants.as_ref(),
+            &planes.calls,
         )));
         #[cfg(all(target_os = "macos", mail_address_reviewed))]
         {
@@ -3333,15 +3330,15 @@ async fn handle_frame(
                 planes.cancellations.namespace(),
                 address,
             );
-            match (frame.header.channel, planes.cancellations.get(address)) {
+            match (frame.header.channel, planes.cancellations.get_call(address)) {
                 (0, _) => {}
-                (_, Some(handle)) => {
-                    handle.cancel();
+                (_, Some(call)) => {
+                    call.handle.cancel();
                     // A stopped turn cancels its computer call; that call's
                     // badge must not linger as if the agent were still working.
                     // Calls that drew no badge leave every badge alone.
                     if let (Some(agent), Some(cursor)) =
-                        (handle.cursor_agent(), planes_cursor(planes))
+                        (call.cursor_agent(), planes_cursor(planes))
                     {
                         cursor.end(&agent);
                     }
@@ -3418,13 +3415,14 @@ async fn handle_frame(
                 frame.header.corr,
             ));
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            let computer_arrival = computer_capability::computer_arrival(&frame, planes);
+            let computer_arrival =
+                computer_capability::computer_arrival(&frame, &planes.computer_arrival_inputs());
             let browser_arrival = browser_queue::arrive(&frame, planes);
             let guard = Arc::new(planes.health.enter_request());
             let writer = writer.clone();
             let planes = planes.clone();
             let terminal = Arc::new(TerminalArbiter::new(frame.clone()).with_delivery(delivery));
-            *cancellation.handle.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
+            cancellation.bind_call(&terminal);
             let (proxy, outgoing) = mpsc::channel(16);
             terminal.bind_stored_proxy(&proxy);
             let worker_planes = planes.clone();
@@ -3535,7 +3533,14 @@ async fn handle_route_request(
         return Box::pin(wire::automations_discovery::serve(&frame, writer, planes)).await;
     }
     if ability_catalog::handles(&frame, &facts) {
-        return Box::pin(ability_catalog::handle(&frame, writer, &facts, planes)).await;
+        return Box::pin(ability_catalog::handle(
+            &frame,
+            writer,
+            &facts,
+            planes.catalog.as_deref(),
+            &planes.egress_deadlines,
+        ))
+        .await;
     }
     if facts.surface == RouteSurface::Management
         && management_dispatch::refuses_image_resolve(&frame, &facts)
@@ -3886,7 +3891,14 @@ async fn dispatch_bound_route(
             Box::pin(agent_data::handle(&frame, writer, facts, planes)).await
         }
         RouteSurface::CatalogConsumer => {
-            Box::pin(ability_catalog::handle(&frame, writer, facts, planes)).await
+            Box::pin(ability_catalog::handle(
+                &frame,
+                writer,
+                facts,
+                planes.catalog.as_deref(),
+                &planes.egress_deadlines,
+            ))
+            .await
         }
         // Boxed for the same stack-frame reason as the route worker's handler.
         RouteSurface::Tools => {

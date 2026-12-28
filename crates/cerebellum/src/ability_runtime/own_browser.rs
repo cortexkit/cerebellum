@@ -3,23 +3,33 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 
 use super::{
-    inner::AdmittedBlock,
-    plane::{InnerChecks, SeamResult},
+    inner::{AdmittedBlock, Request},
+    plane::SeamResult,
     reply::packaged::{Answer, Ending},
-    Failure, PlaneCall, SeamOutcome,
+    Failure, InvocationServices, SeamOutcome,
 };
+use crate::ability::call::AbilityCall;
 use crate::{
     ability_grants::{invocation::CommitRefused, InvocationGuard},
     browser::{navigate_request::NavigateRequest, BrowserError, NAVIGATE},
-    browser_session::BROWSER_LAUNCH,
     flat_tools::FlatDispatch,
-    Planes, RouteIdentity, TerminalArbiter,
+    RouteIdentity,
 };
+
+#[derive(Clone)]
+pub(crate) struct BrowserServices {
+    pub(crate) browser: Arc<crate::BrowserPlane>,
+    pub(crate) browser_config: Option<crate::BrowserConfig>,
+    pub(crate) sessions: crate::browser_session::BrowserSessions,
+}
 
 pub(super) struct BrowserRun(pub(super) Arc<OwnBrowser>);
 
 impl BrowserRun {
-    pub(super) fn new(planes: &Planes, mut identity: RouteIdentity) -> Result<Self, Failure> {
+    pub(super) fn new(
+        services: BrowserServices,
+        mut identity: RouteIdentity,
+    ) -> Result<Self, Failure> {
         let mut nonce = [0; 16];
         getrandom::getrandom(&mut nonce).map_err(|_| super::refusal("internal_failure"))?;
         identity.conversation_key = format!(
@@ -28,13 +38,13 @@ impl BrowserRun {
             u128::from_be_bytes(nonce)
         );
         Ok(Self(Arc::new(OwnBrowser {
-            planes: planes.clone(),
+            services,
             identity,
             session: Mutex::new(Session::Unlaunched),
         })))
     }
 
-    pub(super) async fn finish(self, terminal: &TerminalArbiter, grace_expired: bool) {
+    pub(super) async fn finish(self, terminal: &dyn AbilityCall, grace_expired: bool) {
         if grace_expired {
             // Terminal selection stops the dispatch gate, so the registry can
             // recognize the stuck operation and take its quarantined close.
@@ -71,7 +81,7 @@ enum Session {
 }
 
 pub(super) struct OwnBrowser {
-    planes: Planes,
+    services: BrowserServices,
     pub(super) identity: RouteIdentity,
     session: Mutex<Session>,
 }
@@ -86,9 +96,9 @@ impl OwnBrowser {
 
     fn start_close(self: Arc<Self>, id: String) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            if let Some(config) = &self.planes.browser_config {
+            if let Some(config) = &self.services.browser_config {
                 loop {
-                    let registry = self.planes.sessions.clone();
+                    let registry = self.services.sessions.clone();
                     let route = self.identity.conversation_key.clone();
                     let id = id.clone();
                     let config = config.clone();
@@ -106,7 +116,7 @@ impl OwnBrowser {
             }
             // Registry close does not acquire the browser lane. Retiring the
             // plane's snapshots and refs can wait for a detached lane holder.
-            self.planes
+            self.services
                 .browser
                 .end_session_context(&self.identity.conversation_key, &id)
                 .await;
@@ -115,11 +125,12 @@ impl OwnBrowser {
 
     pub(super) async fn prepare(
         self: &Arc<Self>,
-        call: &PlaneCall<'_>,
+        services: &InvocationServices,
+        call: Request<'_>,
         guard: &Arc<InvocationGuard>,
         block: &AdmittedBlock,
     ) -> Result<(), Answer> {
-        if call.suppressed(true) {
+        if suppressed(&services.routes, call) {
             return Err(Answer::Abort(Ending::from_code("ability_suppressed")));
         }
         guard
@@ -136,7 +147,7 @@ impl OwnBrowser {
         if capability != NAVIGATE {
             return self.check_action_site(guard).await;
         }
-        let request = NavigateRequest::parse(&call.planes.browser, arguments)
+        let request = NavigateRequest::parse(&self.services.browser, arguments)
             .await
             .map_err(|error| match error {
                 BrowserError::InvalidRequest { field, reason_code } => {
@@ -155,7 +166,7 @@ impl OwnBrowser {
             Session::Ended => return Err(Answer::Abort(Ending::from_code("ability_suppressed"))),
         };
         if needs_launch {
-            self.launch(call, guard).await?;
+            self.launch(&services.host, call, guard).await?;
         }
         Ok(())
     }
@@ -170,7 +181,7 @@ impl OwnBrowser {
         ) {
             return Err(abort_site(CommitRefused::OutOfReach));
         }
-        self.planes
+        self.services
             .browser
             .check_live_site(&self.identity, guard, false)
             .await
@@ -198,7 +209,7 @@ impl OwnBrowser {
             _ => false,
         };
         let site = self
-            .planes
+            .services
             .browser
             .check_live_site(&self.identity, guard, initial_blank)
             .await;
@@ -222,17 +233,12 @@ impl OwnBrowser {
 
     async fn launch(
         self: &Arc<Self>,
-        call: &PlaneCall<'_>,
+        host: &super::inner::Host,
+        call: Request<'_>,
         guard: &Arc<InvocationGuard>,
     ) -> Result<(), Answer> {
         crate::grant_enforcement::track_invocation(guard);
-        let reply = crate::tool_dispatch::handle_browser_control(
-            BROWSER_LAUNCH,
-            &json!({}),
-            call.facts,
-            call.planes,
-        )
-        .await;
+        let reply = (host.launch)(call.facts).await;
         if reply["outcome"] != "launched" {
             // The launcher sees a stopped grant check as cancellation. Use
             // the guard's own reason so a deadline does not read as a cancel.
@@ -271,21 +277,8 @@ impl OwnBrowser {
     }
 }
 
-pub(super) fn inner_call<'a>(
-    call: &PlaneCall<'a>,
-    guard: &'a Arc<InvocationGuard>,
-) -> PlaneCall<'a> {
-    PlaneCall {
-        planes: call.planes,
-        facts: call.facts,
-        request: call.request,
-        conversation_key: call.conversation_key,
-        observation: call.observation,
-        inner: Some(InnerChecks {
-            guard,
-            expected_app: None,
-        }),
-    }
+pub(super) fn suppressed(routes: &crate::RouteBindings, call: Request<'_>) -> bool {
+    super::plane::suppressed(routes, call.address, call.conversation_key, true, true)
 }
 
 fn check_url(guard: &InvocationGuard, url: &str) -> Result<(), CommitRefused> {

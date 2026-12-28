@@ -65,13 +65,13 @@ impl Completion {
 
 pub(crate) fn live(
     facts: &AcceptedBindFacts,
-    planes: &Planes,
+    routes: &Arc<crate::RouteBindings>,
     channel: u16,
     epoch: u32,
 ) -> Result<LiveCall, Ending> {
     live_for_conversation(
         facts,
-        planes,
+        routes,
         channel,
         epoch,
         &facts.identity.conversation_key,
@@ -80,7 +80,7 @@ pub(crate) fn live(
 
 pub(crate) fn live_for_conversation(
     facts: &AcceptedBindFacts,
-    planes: &Planes,
+    routes: &Arc<crate::RouteBindings>,
     channel: u16,
     epoch: u32,
     conversation_key: &str,
@@ -96,7 +96,7 @@ pub(crate) fn live_for_conversation(
         stamp,
         &guard,
         Arc::new(BoundRoute {
-            routes: Arc::clone(&planes.routes),
+            routes: Arc::clone(routes),
             channel,
             epoch,
             conversation_key: conversation_key.to_owned(),

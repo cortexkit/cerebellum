@@ -679,16 +679,15 @@ async fn a_cancel_after_the_return_ends_the_wait() {
         }
     })
     .await;
-    let reply = crate::CALL_TERMINAL
-        .scope(
-            under_terminal(),
-            rig.serve(
-                "computer.press_element",
-                json!({"element_id": command}),
-                cancel,
-            ),
-        )
-        .await;
+    let reply = crate::terminal_arbiter::scope_call(
+        under_terminal(),
+        rig.serve(
+            "computer.press_element",
+            json!({"element_id": command}),
+            cancel,
+        ),
+    )
+    .await;
     assert_eq!(
         reads.load(std::sync::atomic::Ordering::SeqCst),
         1,

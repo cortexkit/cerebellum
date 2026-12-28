@@ -507,7 +507,7 @@ impl DispatchFence {
 
 #[derive(Clone)]
 struct CallControl {
-    terminal: Option<Arc<crate::TerminalArbiter>>,
+    terminal: Option<Arc<dyn crate::user_browser::call::ChromeCall>>,
     deadline: Option<tokio::time::Instant>,
     execution: Option<Arc<crate::user_browser::UserExecution>>,
     _permits: Option<Arc<crate::blocking_permits::CallPermits>>,
@@ -518,9 +518,11 @@ struct CallControl {
 
 impl CallControl {
     fn current() -> Self {
-        let terminal = crate::TerminalArbiter::current();
+        let terminal = crate::user_browser::call::CHROME_CALL
+            .try_with(Arc::clone)
+            .ok();
         let witness = crate::browser::activity::current_witness()
-            .or_else(|| terminal.as_ref().map(|terminal| terminal.witness.clone()))
+            .or_else(|| terminal.as_ref().map(|terminal| terminal.witness().clone()))
             .unwrap_or_else(cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls);
         Self {
             terminal,
@@ -551,7 +553,7 @@ impl CallControl {
         !self
             .terminal
             .as_ref()
-            .is_some_and(|terminal| terminal.gate.stopped())
+            .is_some_and(|terminal| terminal.stopped())
             && !self
                 .execution
                 .as_ref()
@@ -1080,7 +1082,10 @@ impl UserBrowserBridge {
                     }
                     Some(
                         crate::browser::activity::admit(
-                            control.terminal.as_deref(),
+                            control
+                                .terminal
+                                .as_deref()
+                                .map(|call| call as &dyn cerebellum_core::call::Call),
                             control.grants.as_deref(),
                             &control.witness,
                             || !cancel.is_cancelled(),
@@ -1106,7 +1111,7 @@ impl UserBrowserBridge {
                         if let (Some(terminal), Some(permits)) =
                             (&control.terminal, &control._permits)
                         {
-                            _release_permit = execution.release_receipt(terminal, permits);
+                            _release_permit = execution.release_receipt(terminal.as_ref(), permits);
                         }
                     }
                 }

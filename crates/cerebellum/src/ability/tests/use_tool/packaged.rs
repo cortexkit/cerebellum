@@ -53,9 +53,13 @@ fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
 
 #[cfg(feature = "test-support")]
 fn seed(fixture: &Fixture) {
-    let found = crate::ability_catalog::lookup::find(&fixture.planes, NAME)
-        .available()
-        .unwrap();
+    let found = crate::ability_catalog::lookup::find(
+        fixture.planes.catalog.as_deref(),
+        &fixture.planes.management.abilities,
+        NAME,
+    )
+    .available()
+    .unwrap();
     let version = AbilityVersion::from_package(found.package());
     let snapshot = fixture.store().snapshot(AGENT, NAME).unwrap();
     let row = GrantRow {
@@ -506,7 +510,7 @@ async fn an_installed_answer_is_withheld_whenever_its_permission_ends_before_it_
                 at_audit_row,
                 crate::call_context::CALL_DEADLINE.scope(
                     deadline,
-                    crate::ability_use::handle(
+                    crate::tool_dispatch::ability_calls::handle(
                         &frame,
                         &writer,
                         &facts,

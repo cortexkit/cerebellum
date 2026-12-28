@@ -6,6 +6,7 @@ use super::{
 };
 use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::apps::TargetResolver;
+use crate::computer_capability::call::DesktopCall;
 use crate::computer_capability::ComputerPlane;
 use crate::computer_grants::{self, AppCode};
 use crate::grant_enforcement::reply_release::Release;
@@ -2998,7 +2999,8 @@ async fn successful_join_at_exact_expiry_or_after_terminal_stop_does_not_publish
         let image = released_picture();
         let cancel = CancelHandle::pending();
         PICTURE_TEXT.scope(PictureTextSlot::default(), async {
-            let mut caller = Box::pin(supplement_released_picture(&image, IMAGE_ID.into(), start + ms(200), terminal.as_ref(), &cancel, Some(job.clone())));
+            let call = terminal.clone().map(|call| call as Arc<dyn DesktopCall>);
+            let mut caller = Box::pin(supplement_released_picture(&image, IMAGE_ID.into(), start + ms(200), call.as_ref(), &cancel, Some(job.clone())));
             tokio::select! {
                 result = joined => result.unwrap(),
                 () = &mut caller => panic!("the caller returned before joining a successful worker"),
@@ -3090,7 +3092,7 @@ fn timeout_and_drop_latch_a_job_still_queued_on_the_blocking_pool() {
 async fn worker_stops_between_passes_if_its_weak_arbiter_is_gone() {
     let (passes, entered, release) = Passes::held();
     let passes = Arc::new(passes);
-    let terminal = Arc::new(TerminalArbiter::new(read_request(1)));
+    let terminal: Arc<dyn DesktopCall> = Arc::new(TerminalArbiter::new(read_request(1)));
     let stop = StopContext {
         terminal: Some(Arc::downgrade(&terminal)),
         cancel: CancelHandle::pending(),
@@ -3460,7 +3462,9 @@ async fn read_while_recognition_is_held(end: EndRead) {
     let terminal =
         (!matches!(end, EndRead::Expire)).then(|| Arc::new(TerminalArbiter::new(read_request(1))));
     let weak = terminal.as_ref().map(Arc::downgrade);
-    *registration.handle.0.terminal.lock().unwrap() = weak.clone();
+    if let Some(terminal) = &terminal {
+        registration.bind_call(terminal);
+    }
     let (passes, entry, release) = Passes::held();
     let passes = Arc::new(passes);
     // Keep virtual time stationary during the ordinary read's off-runtime work.
@@ -3490,7 +3494,7 @@ async fn read_while_recognition_is_held(end: EndRead) {
         let mut caller = Box::pin(async {
             let read = timing_read(&planes, &source, 1, job.clone());
             match &terminal {
-                Some(terminal) => crate::CALL_TERMINAL.scope(terminal.clone(), read).await,
+                Some(terminal) => crate::terminal_arbiter::scope_call(terminal.clone(), read).await,
                 None => read.await,
             }
         });
@@ -3522,14 +3526,14 @@ async fn read_while_recognition_is_held(end: EndRead) {
 
         let expired_reply = match end {
             EndRead::Cancel => {
-                registration.handle.cancel();
+                registration.handle().cancel();
                 assert!(terminal.as_ref().unwrap().answered_by_cancel());
                 assert!(returns_now(async { let _ = caller.as_mut().await; }));
                 None
             }
             EndRead::TerminalStop => {
                 assert!(terminal.as_ref().unwrap().stop(TerminalCause::Draining));
-                assert!(!registration.handle.is_cancelled());
+                assert!(!registration.handle().is_cancelled());
                 assert!(returns_now(async { let _ = caller.as_mut().await; }));
                 None
             }

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ability_source::{SourceUnit, UnitKind, UnitStatus},
     browser::BrowserPlane,
-    HealthState, Planes,
+    HealthState, Planes, TerminalArbiter,
 };
 use cerebellum_ability::{address::Address, schema::token_schemas};
 use serde_json::Map;

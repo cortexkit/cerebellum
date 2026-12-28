@@ -437,8 +437,7 @@ async fn a_served_read_says_in_its_text_to_close_the_notifications() {
                 },
                 |_| PreparedBackend(screen.clone()),
             ));
-            let reply = crate::CALL_TERMINAL
-                .scope(under_terminal(), serve)
+            let reply = crate::terminal_arbiter::scope_call(under_terminal(), serve)
                 .await
                 .expect("the reply keeps its schema");
             serde_json::from_slice(&crate::tool_result::encode(reply).unwrap()).unwrap()

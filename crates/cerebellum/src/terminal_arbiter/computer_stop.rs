@@ -1,4 +1,6 @@
-use crate::terminal_arbiter::{
+//! Desktop stop evidence and validation of the resulting reply.
+
+use super::{
     rebuild_body, unknown_dispatch_reply, HeldState, TerminalArbiter, TerminalCause, TerminalState,
 };
 use crate::{
