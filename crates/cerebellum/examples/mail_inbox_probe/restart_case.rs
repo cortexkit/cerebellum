@@ -63,7 +63,9 @@ pub struct Seen {
     pub sent: Counted,
     /// Messages that programs made in the Mail that runs after the call.
     pub made: Option<u32>,
-    /// What the module would write into its journal.
+    /// From the request to quit until the new Mail process started.
+    pub away_ms: Option<u64>,
+    /// Restart notes from the module's in-memory activity log.
     pub rows: Vec<Value>,
 }
 
@@ -109,11 +111,21 @@ impl Seen {
             self.made.is_some_and(|made| (made < FEW) == works),
             format!("messages made by programs: {:?}", self.made),
         );
-        let journal = match (&self.rows[..], works) {
-            ([row], true) => row["outcome"] == "restarted" && row["away_ms"].is_u64(),
+        expect(self.away_ms.is_some() == works, "restart time".to_owned());
+        let recorded = match (&self.rows[..], works) {
+            ([row], true) => {
+                row["do"] == "note"
+                    && row["what"] == "mail_restart"
+                    && row["where"] == "com.apple.mail"
+                    && row["how"] == "restarted"
+                    && row["t"].is_u64()
+            }
             (rows, works) => rows.is_empty() && !works,
         };
-        expect(journal, format!("rows for the journal: {:?}", self.rows));
+        expect(
+            recorded,
+            format!("rows in the activity log: {:?}", self.rows),
+        );
         problems
     }
 }
@@ -137,8 +149,11 @@ mod tests {
             in_front: Some((7, 7)),
             sent: Some((2, if works { 3 } else { 2 })),
             made: Some(if works { 1 } else { 48 }),
+            away_ms: works.then_some(13_000),
             rows: if works {
-                vec![json!({"outcome": "restarted", "away_ms": 13_000})]
+                vec![
+                    json!({"do":"note", "what":"mail_restart", "where":"com.apple.mail", "how":"restarted", "t":22_000}),
+                ]
             } else {
                 Vec::new()
             },
@@ -154,7 +169,7 @@ mod tests {
         }
         assert_eq!(Case::read("other"), None);
         type Change = fn(&mut Seen);
-        let changes: [(Change, &str); 9] = [
+        let changes: [(Change, &str); 10] = [
             (
                 |seen| seen.unmet = Some("PersonThere".into()),
                 "why no restart",
@@ -170,7 +185,15 @@ mod tests {
             (|seen| seen.sent = Some((2, 4)), "emails at the server"),
             (|seen| seen.made = None, "messages made"),
             (
-                |seen| seen.rows = vec![json!({"outcome": "not_quit"})],
+                |seen| seen.away_ms = seen.away_ms.is_none().then_some(123),
+                "restart time",
+            ),
+            (
+                |seen| {
+                    let mut row = right(Case::Works).rows.pop().unwrap();
+                    row["how"] = json!("not_quit");
+                    seen.rows = vec![row];
+                },
                 "rows",
             ),
         ];
