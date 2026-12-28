@@ -1230,11 +1230,9 @@ fn execute(
             "Page.captureScreenshot" => {
                 image_frames::screenshot_reply(&mut state.screenshot_images, command)
             }
-            "Extension.frameRects" => {
-                state.screenshot_samples.pop_front().unwrap_or_else(|| {
-                    frame_privacy::picture_rects(command, state.frame_change, results.len())
-                })
-            }
+            "Extension.frameRects" => state.screenshot_samples.pop_front().unwrap_or_else(|| {
+                frame_privacy::picture_rects(command, state.frame_change, results.len())
+            }),
             "DOM.resolveNode" => {
                 state.type_resolved_backend = command["params"]["backendNodeId"].as_u64().unwrap();
                 json!({"object":{"objectId":"typed-node"}})
