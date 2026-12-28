@@ -1,5 +1,6 @@
 use super::{macos::AbilityHelperLauncher, *};
 use crate::ability_source::UnitKind;
+use crate::TerminalArbiter;
 use cerebellum_macos::CodeSigningError;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

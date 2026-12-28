@@ -1179,7 +1179,7 @@ impl Driver {
                     scope: Value::Object(scope),
                 },
                 Instant::now() + SOURCE_LIMIT,
-                &gate(),
+                gate().as_ref(),
             )
             .await
             .map_err(|failure| match failure {
@@ -1255,7 +1255,7 @@ async fn raw_status(manager: &Manager, tokens: &[Token]) -> Verdict<Vec<TokenSta
                 tokens: tokens.to_vec(),
             },
             Instant::now() + SOURCE_LIMIT,
-            &gate(),
+            gate().as_ref(),
         )
         .await
         .map_err(|failure| match failure {
