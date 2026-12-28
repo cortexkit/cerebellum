@@ -99,7 +99,7 @@
       "module": "cerebellum",
       "problem": {
         "reason": "catching_up",
-        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked."
+        "text": "This permission is on hold while this computer checks for changes."
       },
       "scope": "email_send",
       "scope_label": "Send email from this account",
@@ -183,7 +183,7 @@
       "module": "cerebellum",
       "problem": {
         "reason": "catching_up",
-        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked."
+        "text": "This permission is on hold while this computer checks for changes."
       },
       "scope": "site",
       "scope_label": "github.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
@@ -351,7 +351,7 @@
       "module": "cerebellum",
       "problem": {
         "reason": "catching_up",
-        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked."
+        "text": "This permission is on hold while this computer checks for changes."
       },
       "scope": "email_send",
       "scope_label": "Send email from me@example.com to anyone",

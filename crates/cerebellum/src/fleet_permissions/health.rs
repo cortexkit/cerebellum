@@ -121,8 +121,8 @@ impl Trouble {
             Self::DenyOfAnotherGroup => "A \"Don't allow\" that you gave for several computers no longer counts on this computer, because this computer isn't in that group of computers any more.",
             Self::DatedAhead => "Something that you allowed, revoked or don't allow on several computers doesn't count on this computer yet, because its date lies ahead. It counts by itself once that time has come. Check that the clocks of your computers and phones are right.",
             Self::DenyWithoutEffect => "A \"Don't allow\" that you gave for several computers has no effect on this computer, or only in part. For several computers, only sending emails with Apple Mail can be refused here, and only from all accounts at once.",
-            Self::Paused if cfg!(target_os = "macos") => "This computer may not know everything yet that you revoked or don't allow on several computers. Until it does, permissions shared between them don't count here, and your Fonsos ask before every email. This ends by itself once Connected Devices has delivered all of it. If it lasts longer than a few minutes, check that this computer is online.",
-            Self::Paused => "Permissions shared between your computers don't count here at the moment, so your Fonsos ask again. They count again by themselves once Connected Devices has delivered everything that you revoked. If this lasts longer than a few minutes, check that this computer is online.",
+            Self::Paused if cfg!(target_os = "macos") => "This computer is checking for changes to shared permissions. Until then, Fonsos ask again. If this lasts more than a few minutes, check your connection. Until the check finishes, your Fonsos ask before every email.",
+            Self::Paused => Sentence::SharedPaused.text(),
             Self::NearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Revoking permissions frees no room, so ask for help before it's full.",
         }
     }

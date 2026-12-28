@@ -221,7 +221,7 @@ causes! {
     SharedPermissionsNotOpened = "shared_permissions_not_opened", PERMISSION:
         "The permissions shared between the person's computers couldn't be saved at the start, so none counts here, and on a Mac no email goes out. They can check that the disk isn't full.",
     SharedPermissionsPaused = "shared_permissions_paused", PERMISSION:
-        "Permissions shared between the person's computers don't count here until everything that you revoked has arrived, so Fonsos ask again. It ends by itself while this computer is online.",
+        "This computer is checking for changes to shared permissions. Until then, Fonsos ask again. If this lasts more than a few minutes, check your connection.",
     SharedPermissionsUnreadable = "shared_permissions_unreadable", DISK:
         "The permissions shared between the person's computers can't be read, so none counts here, and on a Mac no email goes out. Restarting Browser and Computer Use reads them again.",
     SignerUnread = "signer_unread", UPDATE:

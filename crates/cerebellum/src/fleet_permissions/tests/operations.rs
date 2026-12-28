@@ -612,6 +612,9 @@ async fn health_says_when_a_removal_from_the_queue_couldnt_be_saved() {
 #[tokio::test]
 async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     use crate::email_rules::{Effect, RecipientScope};
+    use subc_protocol::session::ModuleControlResponse;
+
+    const SUMMARY: &str = "This computer is checking for changes to shared permissions. Until then, Fonsos ask again. If this lasts more than a few minutes, check your connection.";
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     let email = signed_mail::sending(CEDAR, "ada@work.example", "anyone");
@@ -664,7 +667,7 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     let during = listed(&desk).await;
     let catching_up = json!({
         "reason": "catching_up",
-        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
+        "text": "This permission is on hold while this computer checks for changes.",
     });
     let mut expected = vec![catching_up; 3];
     expected.push(Value::Null);
@@ -672,9 +675,26 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     assert_eq!(during["incomplete"], true);
     let health = desk.health();
     assert_eq!(health.len(), 1, "{health:?}");
+    let expected_detail = if cfg!(target_os = "macos") {
+        format!("{SUMMARY} Until the check finishes, your Fonsos ask before every email.")
+    } else {
+        SUMMARY.to_owned()
+    };
+    assert_eq!(health[0], expected_detail);
+    let planes = planes(&desk);
+    let state = crate::HealthState::default();
+    let report = crate::control::health_report(&state, &planes.routes, Some(&planes));
+    let ModuleControlResponse::HealthCheck {
+        detail, summary, ..
+    } = report
+    else {
+        panic!("not a health report");
+    };
+    assert_eq!(summary.as_deref(), Some(SUMMARY));
+    let detail = detail.expect("missing health detail");
     assert!(
-        health[0].contains("once Connected Devices has delivered"),
-        "{health:?}"
+        detail.split("; ").any(|reason| reason == expected_detail),
+        "{detail}"
     );
 
     desk.caught_up().await;
