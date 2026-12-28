@@ -3,6 +3,8 @@
 mod automatic;
 mod capture;
 mod control_launch;
+#[cfg(any(target_os = "macos", test))]
+mod profile_backup;
 #[cfg(target_os = "linux")]
 mod screen;
 #[cfg(test)]
@@ -111,6 +113,8 @@ const PROFILE_CUSTODY_DIRECTORY: &str = ".ck-browser-profile-custody";
 #[doc(hidden)]
 pub enum ProductionProfileLifecycleError {
     DataRoot,
+    #[cfg(target_os = "macos")]
+    ProfileBackup,
     Registry(RegistryError),
 }
 
@@ -118,6 +122,8 @@ impl ProductionProfileLifecycleError {
     pub const fn stage(&self) -> &'static str {
         match self {
             Self::DataRoot => "data_root",
+            #[cfg(target_os = "macos")]
+            Self::ProfileBackup => "profile_backup",
             Self::Registry(_) => "profile_registry",
         }
     }
@@ -130,16 +136,13 @@ impl ProductionProfileLifecycleError {
     /// registry failure is a storage problem the stage already names.
     fn into_launch_refusal(self) -> Value {
         match self {
-            Self::DataRoot => {
-                json!({"outcome": "profile_storage_unavailable", "stage": "data_root"})
-            }
             Self::Registry(RegistryError::Untrustworthy(reason)) => {
                 crate::browser_launch::BrowserLaunchOutcome::ProfileRegistryUntrustedRoot { reason }
                     .as_json()
             }
-            Self::Registry(_) => json!({
+            error => json!({
                 "outcome": "profile_storage_unavailable",
-                "stage": "profile_registry",
+                "stage": error.stage(),
             }),
         }
     }
@@ -162,7 +165,7 @@ pub struct ProductionLaunchService {
 /// re-takes for an orphaned browser.
 ///
 /// That state follows the same `JournalPersistence` as the launch journal. The
-/// data home holds the operator's real, backed-up browser profiles and their
+/// data home holds the operator's real browser profiles and their
 /// custody locks, so a service built for a test must never resolve it: a launch
 /// through it would take real custody and write into the real registry.
 enum ProfileStateRoot {
@@ -1987,8 +1990,14 @@ pub fn production_profile_lifecycle() -> Result<ProfileLifecycle, ProductionProf
 fn profile_lifecycle_at(
     root: PathBuf,
 ) -> Result<ProfileLifecycle, ProductionProfileLifecycleError> {
-    ProfileLifecycle::open_with_config(root, production_registry_config())
-        .map_err(ProductionProfileLifecycleError::Registry)
+    let lifecycle = ProfileLifecycle::open_with_config(root, production_registry_config())
+        .map_err(ProductionProfileLifecycleError::Registry)?;
+    // Startup opens the registry even with the browser off. Check again at
+    // each launch and login import, in case the folder has been replaced.
+    #[cfg(target_os = "macos")]
+    profile_backup::protect(lifecycle.registry().root())
+        .map_err(|_| ProductionProfileLifecycleError::ProfileBackup)?;
+    Ok(lifecycle)
 }
 
 fn browser_data_root() -> Result<PathBuf, ()> {
