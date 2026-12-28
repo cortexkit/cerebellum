@@ -26,13 +26,9 @@ mod capability_guides;
 mod views;
 
 const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
-// A tool's minor version rises whenever its description text changes, even
-// when its input schema, and so the schema pins callers send with their calls,
-// stay the same. Browser Use reached 1.4.0 with a
-// description-only change. Computer Use stays at 1.0.0: its description has
-// not changed, and the capability guides are catalog text outside any tool
-// definition, so a guide edit alone does not bump a tool.
-const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 6, 0);
+// Description edits raise the minor version even when the input schema and
+// its identifier stay the same. Guides are outside the tool definition.
+const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 7, 0);
 
 #[cfg(test)]
 thread_local! {
@@ -917,9 +913,9 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "a8649fa609cce15302e3e3eba25c911443db7c375651c2c07ffec469c0f154c4",
-                "7b3afbfea6b0f1c929a12858112d30ae9e83d67900f69612eb142b59ab10fc5c",
-                "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
+                "cf158d6db017e41f61c03181e7ccff5374ebe4db161637470b9d1a474713604e",
+                "2b99ba0d36d62bd99574f18b8e9e09de76829904b2bfa1bac0727919d31fe84d",
+                "678b40e2d9f5090d02d2919925c9fbacaa5194d7a1a376bc762acf4133656b3d",
             ],
         ),
         (
@@ -955,6 +951,19 @@ mod tests {
             let parts = [&entry.guide, &codemode.text, &classify.text];
             let bytes: usize = parts.iter().map(|part| part.len()).sum();
             assert!(bytes <= 16_384, "{tag}: {bytes} bytes exceeds 16 KiB");
+            if tag == "browser.use/v1" {
+                // Check the assembled guide, not just the individual files: all
+                // three sections can occupy the same model context.
+                assert!(bytes <= 6_300, "{tag}: {bytes} bytes exceeds 6300");
+                assert!(entry
+                    .guide
+                    .contains("A held program call can run on approval"));
+                assert!(entry.guide.contains("Never retry a decline"));
+                assert!(!entry.guide.contains("call again with the same arguments"));
+                assert!(codemode.text.contains("person_not_answered"));
+                assert!(codemode.text.contains(r#"e.code === "not_started""#));
+                assert!(codemode.text.contains(r#"e.detail?.consent === "approved""#));
+            }
             for ((part, hash), name) in parts
                 .into_iter()
                 .zip(hashes)
