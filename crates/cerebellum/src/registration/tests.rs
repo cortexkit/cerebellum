@@ -221,12 +221,22 @@ fn channel_routes_never_name_consumer_identity_source_check() {
             "{path} names consumer_identity on the channel path"
         );
     }
-    for source in [
-        include_str!("../cingulate_client/route.rs"),
-        include_str!("../login_capture/vault.rs"),
+    for (path, source) in [
+        (
+            "cingulate_daemon.rs",
+            include_str!("../cingulate_daemon.rs"),
+        ),
+        (
+            "login_capture/vault.rs",
+            include_str!("../login_capture/vault.rs"),
+        ),
     ] {
-        assert!(source.contains("crate::channel_route::open("));
-        assert!(source.contains("crate::registration::bind_consumer("));
+        for call in [
+            "crate::channel_route::open(",
+            "crate::registration::bind_consumer(",
+        ] {
+            assert!(source.contains(call), "{path} is missing {call}");
+        }
     }
 }
 
