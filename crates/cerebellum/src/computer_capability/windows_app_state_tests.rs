@@ -531,6 +531,29 @@ impl crate::computer_capability::apps::TargetResolver for NativeFixture {
     }
 }
 
+#[tokio::test]
+async fn windows_program_name_miss_suggests_list_apps_in_the_reply() {
+    let resolver = NativeFixture(ProcessGrant {
+        pid: 42,
+        bundle_identity: "win-package:Example.Editor_8wekyb3d8bbwe!App".into(),
+        process_generation_evidence: "42".into(),
+    });
+    let planes = rig(
+        &exact_inputs(),
+        Arc::new(resolver),
+        Some(Arc::new(BrokenInventory)),
+    );
+    let (reply, questions) =
+        wire_with_questions(&planes, "read_state", json!({"target":"Missing.exe"})).await;
+    assert_eq!(questions, 0);
+    assert_eq!(reply["outcome"], "no_running_app_named", "{reply}");
+    assert_eq!(reply["target"], "Missing.exe");
+    assert!(reply["remedy"].as_str().unwrap().contains("list_apps"));
+    let canonical = "win-package:Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+    let reply = wire(&planes, "read_state", json!({"target":canonical})).await;
+    assert_eq!(reply["outcome"], "not_running", "{reply}");
+}
+
 /// The dedicated runner provides an owned, signed fixture with two normal
 /// windows, a button in the second window and an ordinary value-bearing edit.
 #[tokio::test]
