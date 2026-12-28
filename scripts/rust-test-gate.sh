@@ -111,8 +111,8 @@ run_phase() {
   echo "    ok ($((SECONDS - started))s)"
 }
 
-# These source-only and script checks use separate scratch paths and do not
-# invoke Cargo, so they can overlap without competing for the shared build tree.
+# These checks have separate scratch paths. None builds into the shared Cargo
+# target directory, so they can run at the same time.
 start_parallel_phase() {
   local label="$1"
   shift
@@ -270,7 +270,6 @@ start_parallel_phase "only allowlisted .cortexkit paths are tracked" \
   bash -c 'scripts/check-cortexkit-layout.test.sh >/dev/null && scripts/check-cortexkit-layout.sh'
 start_parallel_phase "test and script ck-* executions use ckdev names" check_test_binaries_use_ckdev_names
 start_parallel_phase "scripts/module-wiring-gate.sh" ./scripts/module-wiring-gate.sh
-start_parallel_phase "scripts/lib/format-floor-gate.test.sh" scripts/lib/format-floor-gate.test.sh
 start_parallel_phase "scripts/watch-ci.test.sh" scripts/watch-ci.test.sh
 start_parallel_phase "scripts/install-extension.test.sh" scripts/install-extension.test.sh
 start_parallel_phase "ability reader rehearsal checks" bash scripts/desk-build-abilities.sh --self-test
@@ -290,17 +289,25 @@ start_parallel_phase "false tests stop scripts under macOS's bash 3.2 too" \
   bash -c 'python3 scripts/lib/bare-test-scan.test.py && python3 scripts/lib/bare-test-scan.py .'
 wait_parallel_phases
 
+# This check needs the actual reader ceilings. Report the build as its own
+# phase so a cold compilation cannot look like a stalled source scan.
+if [ -n "${FORMAT_VERSIONS_BIN:-}" ]; then
+  format_phase="check format floors with the supplied format_versions binary"
+else
+  format_phase="build the format_versions example and check format floors"
+fi
+run_phase "$format_phase" scripts/lib/format-floor-gate.test.sh
+
 # Mach-O linking and ad-hoc signing require macOS. Keep this phase separate
 # from the parallel scans because it also reads the workspace's Cargo tree.
 if [ "$(uname -s)" = Darwin ]; then
   run_phase "macOS release helper image checks" bash scripts/release/check-helper-image.test.sh
 fi
 
-# Workers run only the source and script checks above before delivering: they
-# take about three minutes, need no workspace build, and catch rule breaks far from
-# the code a worker touched. Every gate run still does the full set below.
+# This mode includes the format-floor check above, but not the full workspace
+# checks below.
 if [ "${RUST_TEST_GATE_SCANS_ONLY:-0}" = 1 ]; then
-  echo "SCANS PASSED: the independent source/script phases are green; no Cargo phase ran"
+  echo "SCANS PASSED: source, script and format-floor checks passed; workspace checks not run"
   finished=1
   exit 0
 fi
