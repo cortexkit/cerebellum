@@ -223,6 +223,7 @@ pub(super) async fn after_focus(
     confirm_focus(context, tab, snapshot, frame, identity, policy).await?;
     input_document(context, tab, snapshot, true).await?;
     Ok(Some(ShownRef {
+        shown: None,
         identity: identity.clone(),
         frame: frame.clone(),
         classification: Some(record),

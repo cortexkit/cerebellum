@@ -40,6 +40,7 @@ struct FakeDesk {
     restore_wait_ms: Option<u64>,
     restore_latencies: latency::RestoreLatencies,
     unit_ms: u64,
+    late_confirmation_ms: Option<u64>,
     /// Fronting requests for this pid are ignored.
     refuse_front_of: Option<u32>,
     /// Input from another source appears once this many units are posted.
@@ -96,6 +97,7 @@ struct FakeDesk {
     /// What happens between two fronts of one call, and whether the host then
     /// allows the second one.
     between_fronts: Option<Between>,
+    after_restore: Option<Box<dyn FnOnce()>>,
     /// Events the bracket's own tap has not handed over yet.
     tap_events: Vec<SourcedInputEvent>,
     /// The hardware table and the tap's state, on a host whose marker counts
@@ -126,6 +128,7 @@ impl FakeDesk {
             restore_wait_ms: None,
             restore_latencies,
             unit_ms: 4,
+            late_confirmation_ms: None,
             refuse_front_of: None,
             input_after_units: None,
             idle_ms: OBSERVED_DISPATCH_IDLE_MS + 500,
@@ -155,6 +158,7 @@ impl FakeDesk {
             input_at: None,
             listing: None,
             between_fronts: None,
+            after_restore: None,
             tap_events: Vec::new(),
             evidence: None,
             focus: None,
@@ -191,6 +195,11 @@ impl FakeDesk {
         if self.frontmost == Some(TARGET) && pid != TARGET {
             let since = self.fronted_since.take().unwrap();
             self.fronted_intervals.push(self.now - since);
+            if pid == PREVIOUS {
+                if let Some(after_restore) = self.after_restore.take() {
+                    after_restore();
+                }
+            }
         }
         if pid == TARGET && self.frontmost != Some(TARGET) {
             self.fronted_since = Some(self.now);
@@ -221,7 +230,20 @@ impl FrontingBracketHost for FakeDesk {
         }
         self.frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
+    fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
         self.front_requests.push(pid);
         self.front_request_times.push(self.now);
         if pid == PREVIOUS && self.refused_restores {
@@ -363,6 +385,20 @@ impl FrontingBracketHost for FakeDesk {
         }
         Ok(posted)
     }
+    fn post_observed_unit(
+        &mut self,
+        index: usize,
+        observation: ObservedUnit<'_, ()>,
+    ) -> Result<UnitPosted, SequencePostFailure> {
+        let posted = self.post_unit(index)?;
+        if let Some(wait) = self.late_confirmation_ms.take() {
+            assert!(self.now < observation.deadline_ms);
+            self.advance(wait);
+            assert!(self.now > observation.deadline_ms);
+            observation.confirmation_wait_ms.set(wait);
+        }
+        Ok(posted)
+    }
     fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
         self.snapshot_reads += 1;
         if self.snapshot_reads == 2 && self.switch_on_second_sample {
@@ -405,6 +441,35 @@ fn already_frontmost_units_still_report_their_bound_overrun() {
     assert_eq!(report.restore, RestoreStatus::NotNeeded);
     assert_eq!(report.longest_fronted_interval_ms, 101);
     assert!(!report.held(100));
+}
+
+#[test]
+fn late_confirmation_is_reported_but_does_not_make_later_posts_too_slow() {
+    let mut desk = FakeDesk::new();
+    desk.unit_costs = Some(latency::UnitPostCosts::new());
+    desk.late_confirmation_ms = Some(150);
+    let report = run(&mut desk, 2);
+    assert_eq!(report.stop, None, "{report:?}");
+    assert_eq!(report.slowest_unit_ms, 4);
+    assert_eq!((report.chunks, report.units_posted), (2, 2));
+    assert_eq!(desk.front_requests, [TARGET, PREVIOUS, TARGET, PREVIOUS]);
+    assert!(report.longest_fronted_interval_ms > 150, "{report:?}");
+    assert_eq!(desk.measured_unit_post_cost_ms(), Some(4));
+
+    let next_call = run(&mut desk, 1);
+    assert_eq!((next_call.stop, next_call.units_posted), (None, 1));
+}
+
+#[test]
+fn a_slow_unit_without_confirmation_allowance_still_stops_the_bracket() {
+    let mut desk = FakeDesk::new();
+    desk.unit_costs = Some(latency::UnitPostCosts::new());
+    desk.unit_ms = 150;
+    let report = run(&mut desk, 2);
+    assert_eq!(report.stop, Some(BracketStop::BoundExceeded));
+    assert_eq!((report.chunks, report.units_posted), (1, 1));
+    assert_eq!(report.slowest_unit_ms, 150);
+    assert_eq!(desk.measured_unit_post_cost_ms(), Some(150));
 }
 
 /// Sixty units at 4 ms each cannot fit one 100 ms interval, so the text is
@@ -703,8 +768,21 @@ fn a_post_failure_is_reported_with_what_it_left_held() {
         fn frontmost_pid(&mut self) -> Option<u32> {
             self.0.frontmost_pid()
         }
-        fn request_front(&mut self, pid: u32) -> bool {
-            self.0.request_front(pid)
+        fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+            self.request_front_while(pid, &mut || {
+                crate::dispatch::may_act(
+                    &crate::dispatch::OpenGate,
+                    || !stopped(),
+                    &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+                )
+                .ok()
+            })
+        }
+        fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
+            self.return_to_previous(pid)
+        }
+        fn return_to_previous(&mut self, pid: u32) -> bool {
+            self.0.return_to_previous(pid)
         }
         fn measured_restore_latency_ms(&mut self) -> Option<u64> {
             self.0.measured_restore_latency_ms()
@@ -783,8 +861,21 @@ impl FrontingBracketHost for FailingDesk {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.desk.frontmost_pid()
     }
-    fn request_front(&mut self, pid: u32) -> bool {
-        self.desk.request_front(pid)
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
+    fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
+        self.desk.return_to_previous(pid)
     }
     fn measured_restore_latency_ms(&mut self) -> Option<u64> {
         self.desk.measured_restore_latency_ms()
@@ -1243,6 +1334,10 @@ fn every_fronting_stop_maps_to_its_not_fronted_reason() {
             NotFrontedReason::ObserverUnavailable,
         ),
         (
+            FrontingStop::AdministratorWindow,
+            NotFrontedReason::AdministratorWindowInFront,
+        ),
+        (
             FrontingStop::IdleGateRefused(unreadable),
             NotFrontedReason::ObserverUnavailable,
         ),
@@ -1362,6 +1457,10 @@ fn observer_aborts_and_unfronted_bracket_stops_map_to_fronting_stops() {
         (
             BracketStop::ObserverUnavailable,
             Some(FrontingStop::ObserverUnavailable),
+        ),
+        (
+            BracketStop::AdministratorWindow,
+            Some(FrontingStop::AdministratorWindow),
         ),
         (BracketStop::FrontFailed, Some(FrontingStop::FrontFailed)),
         (
@@ -1505,7 +1604,7 @@ fn an_owner_watching_an_unconfirmed_activation_stops_watching_at_the_restore_res
     let mut desk = FakeDesk::new();
     desk.front_latency_ms = 800;
     desk.reserve_start_ms = Some(150);
-    desk.request_front(TARGET);
+    desk.front_target(TARGET, &|| false);
     desk.advance(100);
 
     let reply = restore_after_front_attempt(&mut desk, PREVIOUS, TARGET, 0, 300, false);
@@ -1531,7 +1630,7 @@ fn pending_activation_is_not_restored_just_because_previous_is_still_frontmost()
     let mut desk = FakeDesk::new();
     desk.front_latency_ms = 800;
     desk.restore_latency_ms = Some(2);
-    desk.request_front(TARGET);
+    desk.front_target(TARGET, &|| false);
     desk.advance(100);
     let reply = restore_after_front_attempt(&mut desk, PREVIOUS, TARGET, 0, 300, false);
     assert!(matches!(reply.restore, RestoreStatus::Failed { .. }));
@@ -1557,7 +1656,7 @@ fn late_activation_watch_leaves_person_input_and_unknown_coverage_alone() {
     for unknown in [false, true] {
         let mut desk = FakeDesk::new();
         desk.front_latency_ms = 800;
-        desk.request_front(TARGET);
+        desk.front_target(TARGET, &|| false);
         desk.advance(800);
         if unknown {
             desk.observer_lost = true;
@@ -1584,7 +1683,7 @@ fn late_activation_watch_has_a_hard_end_and_honors_stop() {
     for stop in [false, true] {
         let mut desk = FakeDesk::new();
         desk.refuse_front_of = Some(TARGET);
-        desk.request_front(TARGET);
+        desk.front_target(TARGET, &|| false);
         let (restore, latency, _) =
             watch_late_activation(&mut desk, PREVIOUS, TARGET, 0, 5_000, WHOLE_WINDOW, &|| {
                 stop
@@ -1608,7 +1707,7 @@ fn a_late_landing_whose_restore_request_is_ignored_is_put_back_the_second_way() 
     desk.restore_latency_ms = Some(20);
     desk.ignored_restores = usize::MAX;
     desk.fallback_restores = true;
-    desk.request_front(TARGET);
+    desk.front_target(TARGET, &|| false);
     desk.advance(100);
     let reply = restore_after_front_attempt(&mut desk, PREVIOUS, TARGET, 0, 300, false);
     // The late watch follows every landing the call did not see through, as
@@ -1639,7 +1738,7 @@ fn late_watch_keeps_asking_until_the_previous_application_comes_back() {
     desk.restore_latency_ms = Some(20);
     // The first three requests are ignored, and there is no second route.
     desk.ignored_restores = 3;
-    desk.request_front(TARGET);
+    desk.front_target(TARGET, &|| false);
     desk.advance(400);
     let (restore, latency, input) =
         watch_late_activation(&mut desk, PREVIOUS, TARGET, 0, 5_000, WHOLE_WINDOW, &|| {
@@ -1667,7 +1766,7 @@ fn late_watch_puts_back_an_activation_that_lands_twice() {
             desk.landings_at = vec![460];
         } else {
             desk.front_latency_ms = 800;
-            desk.request_front(TARGET);
+            desk.front_target(TARGET, &|| false);
             desk.landings_at = vec![1_500];
         }
         desk.advance(400);
@@ -1708,7 +1807,7 @@ fn late_watch_leaves_a_later_landing_alone_after_person_input() {
     desk.restore_latency_ms = Some(20);
     desk.input_at = Some(1_000);
     desk.landings_at = vec![1_500];
-    desk.request_front(TARGET);
+    desk.front_target(TARGET, &|| false);
     desk.advance(400);
     let (restore, latency, input) =
         watch_late_activation(&mut desk, PREVIOUS, TARGET, 0, 5_000, WHOLE_WINDOW, &|| {
@@ -1736,7 +1835,7 @@ fn the_route_close_watch_makes_one_restore_attempt_and_returns() {
         if !answered {
             desk.ignored_restores = usize::MAX;
         }
-        desk.request_front(TARGET);
+        desk.front_target(TARGET, &|| false);
         desk.advance(800);
         // A further landing the ordinary watch would wait for.
         desk.landings_at = vec![1_500];
@@ -1781,7 +1880,7 @@ fn unhooked_front_timeout_does_not_claim_a_pending_activation_was_restored() {
 fn a_timed_out_activation_landing_during_in_call_cleanup_does_not_restore_over_input() {
     let mut desk = FakeDesk::new();
     desk.front_latency_ms = 200;
-    desk.request_front(TARGET);
+    desk.front_target(TARGET, &|| false);
     desk.advance(200);
     desk.hardware_input_ms = Some(150);
     let outcome = restore_after_front_attempt(&mut desk, PREVIOUS, TARGET, 0, 300, false);

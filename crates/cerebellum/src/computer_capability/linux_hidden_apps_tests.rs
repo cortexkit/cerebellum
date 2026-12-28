@@ -5,8 +5,8 @@ use cerebellum_linux::atspi::fixture::SwitchReading;
 
 use super::*;
 
-const LISTED: &str = "Some open apps can't be seen because the desktop's accessibility support is off. Call `open_app` for the installed app so the person can allow it and switch the support on.";
-const REFUSED: &str = "The app isn't open, or it can't be seen because the desktop's accessibility support is off. Call `open_app` for the installed app so the person can allow it and switch the support on.";
+const LISTED: &str = "Some open apps can't be seen because the desktop's accessibility support is off. Call `open_app` for the app you want. If the person still has to allow it, their yes also switches the support on. If they already did, open_app says what they can do.";
+const REFUSED: &str = "The app isn't open, or it can't be seen because the desktop's accessibility support is off. Call `open_app` for the app you want. If the person still has to allow it, their yes also switches the support on. If they already did, open_app says what they can do.";
 
 /// The words an agent reads for this reply.
 fn shown(reply: &Value) -> String {
@@ -77,16 +77,52 @@ async fn a_missing_app_is_explained_only_when_accessibility_support_is_off() {
         );
         assert_eq!(shown(&missing).contains(LISTED), off, "{reading:?}");
 
-        assert_eq!(refused["outcome"], "not_running", "{refused}");
-        let expected = if off {
-            REFUSED
-        } else {
-            "start the application, then retry"
-        };
-        assert_eq!(refused["remedy"], expected, "{reading:?}");
         let words = shown(&refused);
+        if off {
+            assert_eq!(refused["outcome"], "not_running", "{refused}");
+            assert_eq!(refused["remedy"], REFUSED);
+            // That's only what the reading suggests while apps are hidden.
+            assert!(!words.contains("Not running."), "{words}");
+        } else {
+            // Nothing says that an app of this name exists, so the agent looks
+            // at the list instead of starting it.
+            assert_eq!(refused["outcome"], "no_running_app_named", "{refused}");
+            assert!(words.contains("list_apps"), "{words}");
+        }
         assert_eq!(words.contains(REFUSED), off, "{words}");
-        // "Not running" is only what the reading suggests while apps are hidden.
-        assert_eq!(words.contains("Not running."), !off, "{words}");
     }
+}
+
+fn packaged_proof(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
+    fixture_proof(pid).map(|app| VerifiedApp {
+        subject: "dpkg:gnome-editor".into(),
+        ..app
+    })
+}
+
+/// GNOME's Clocks calls itself "Clocks" and comes in the package
+/// "gnome-clocks". An agent that knows the package asked for it in vain while
+/// the app stood in front.
+#[tokio::test]
+async fn an_open_app_is_found_by_the_name_of_its_package() {
+    let bus = TestAtspiBus::start().await;
+    let _editor = bus.app("Semantic Editor").await;
+    let (planes, _) = rig_with(
+        SessionKind::Wayland,
+        bus.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| session.proof_for_test = Some(packaged_proof),
+    );
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"gnome-editor"}),
+        || {},
+    )
+    .await;
+    assert!(state_text(&read).contains("Message"), "{read}");
+    let other = wire(&planes, "read_state", json!({"target":"gnome-edit"})).await;
+    assert_eq!(other["outcome"], "no_running_app_named", "{other}");
 }

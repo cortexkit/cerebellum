@@ -1,8 +1,7 @@
 use super::{
-    catalog_refusal,
     chosen::{self, Chosen},
-    desktop_operator, invalid, mail_address, pick_refusal, refusal, resolve_named, GrantItem,
-    GrantParams, RequestedPicks,
+    desktop_operator, history, invalid, mail_address, resolve_named, why, GrantItem, GrantParams,
+    RequestedPicks,
 };
 use crate::ability_catalog::{
     lookup::{self, ResolvedPackage},
@@ -15,6 +14,7 @@ use crate::ability_grants::{
     AbilityGrants, GrantCommit, GrantRow, Picks, Snapshot, Stamp, StoreError,
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
+use crate::removal_reports::{Pressed, Report};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 use cerebellum_ability::{package::Package, tokens::TOKENS};
 use serde_json::{json, Value};
@@ -32,10 +32,12 @@ pub(super) struct Call<'a> {
     pub(super) facts: &'a AcceptedBindFacts,
     pub(super) planes: &'a Planes,
     pub(super) gate: Arc<TerminalArbiter>,
+    pub(super) pressed_at: u64,
 }
 
 /// A request that passed the checks made before the operator is asked.
 struct Checked {
+    title: String,
     version: AbilityVersion,
     picks: Picks,
     /// The grant this one replaces, if any. Its addresses stay offered.
@@ -87,13 +89,14 @@ impl Call<'_> {
     ) -> Result<Checked, Option<Value>> {
         let version = AbilityVersion::from_package(package);
         if request.reach_digest != version.reach_digest {
-            return Err(Some(refusal("ability_changed")));
+            return Err(Some(why::changed()));
         }
         let selections = match &request.picks {
             RequestedPicks::Options(selections) => selections,
             RequestedPicks::MailAddress(raw) => {
                 let picks = mail_address::picks(*raw).map_err(Some)?;
                 return Ok(Checked {
+                    title: title(package).into(),
                     version,
                     picks,
                     saved,
@@ -111,10 +114,11 @@ impl Call<'_> {
                 };
                 return Err(Some(invalid("picks", reason)));
             }
-            Err(error) => return Err(pick_refusal(error)),
+            Err(error) => return Err(why::unoffered(error)),
         };
         match map_picks(&offer, selections) {
             Ok(picks) => Ok(Checked {
+                title: title(package).into(),
                 version,
                 picks,
                 saved,
@@ -178,14 +182,15 @@ impl Call<'_> {
         &self,
         identity: Option<&CatalogIdentity>,
         Checked {
+            title,
             version,
             picks,
             saved,
             ..
         }: &Checked,
         requested: &RequestedPicks<'_>,
-    ) -> Result<AbilityVersion, Option<Value>> {
-        let changed = || Err(Some(refusal("ability_changed")));
+    ) -> Result<(AbilityVersion, Option<String>), Option<Value>> {
+        let changed = || Err(Some(why::changed()));
         // Rechecking a confirmed request must not clean up rows or publish a
         // notice. The stamp detects a removal observed by another request,
         // even if the package is back by the time we recheck.
@@ -203,17 +208,23 @@ impl Call<'_> {
         let RequestedPicks::Options(selections) = requested else {
             // Typed text doesn't come from a changing offer. Only the package
             // and the address's availability can change during confirmation.
-            return Ok(current);
+            let reduction = saved
+                .as_ref()
+                .and_then(|saved| history::reduction(title, saved, &current, picks, None));
+            return Ok((current, reduction));
         };
         let offer = match self.choices(&current, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => return changed(),
-            Err(error) => return Err(pick_refusal(error)),
+            Err(error) => return Err(why::unoffered(error)),
         };
         if !map_picks(&offer, selections).is_ok_and(|fresh| fresh == *picks) {
             return changed();
         }
-        Ok(current)
+        let reduction = saved
+            .as_ref()
+            .and_then(|saved| history::reduction(title, saved, &current, picks, Some(&offer)));
+        Ok((current, reduction))
     }
 
     #[cfg(test)]
@@ -246,7 +257,7 @@ impl Call<'_> {
             )),
             Err(error) => Err(error.code()),
         };
-        operator_confirmation::record_result(self.facts, self.planes, subject, recorded).await;
+        operator_confirmation::record_result(self.facts, self.planes, subject, recorded);
         result
     }
 
@@ -269,6 +280,16 @@ impl Call<'_> {
         }
     }
 
+    fn confirmed_reduction(&self, pair: (&str, &str), label: Option<String>) -> Option<Report> {
+        Report::new(
+            pair,
+            label?,
+            Pressed::AbilityReduced,
+            history::by(self.facts, true),
+            self.pressed_at,
+        )
+    }
+
     /// Recheck a confirmed request, then save its row and publish the change.
     /// `Ok(None)` means the request stopped; [`TerminalArbiter`] sends the
     /// only reply.
@@ -281,7 +302,7 @@ impl Call<'_> {
         checked: Checked,
         requested: &RequestedPicks<'_>,
     ) -> Result<Option<Value>, StoreError> {
-        let current = match self.recheck(identity, &checked, requested).await {
+        let (current, reduction) = match self.recheck(identity, &checked, requested).await {
             Ok(current) => current,
             Err(reply) => return Ok(reply),
         };
@@ -300,7 +321,7 @@ impl Call<'_> {
             refused.is_none()
         });
         if let Some(error) = refused {
-            return Ok(Some(catalog_refusal(error.code())));
+            return Ok(Some(why::unselected(&error)));
         }
         let committed = match committed {
             Err(StoreError::AddressTaken { agent_id }) => {
@@ -310,6 +331,10 @@ impl Call<'_> {
         };
         match committed {
             GrantCommit::Saved(change) => {
+                self.planes
+                    .consent_drain
+                    .history
+                    .append(self.confirmed_reduction((agent_id, &ability), reduction));
                 let state = change.state.as_str();
                 if let (Some(catalog), Some(identity)) = (catalog, identity) {
                     // The row is saved, so a failed marker write must not be reported as unsaved.
@@ -319,7 +344,7 @@ impl Call<'_> {
                 self.ask_for_mail(&checked.picks);
                 Ok(Some(json!({"result": {"state": state}})))
             }
-            GrantCommit::Stale => Ok(Some(refusal("ability_changed"))),
+            GrantCommit::Stale => Ok(Some(why::changed())),
             GrantCommit::Stopped => Ok(None),
         }
     }
@@ -425,19 +450,21 @@ impl Call<'_> {
     ) -> Result<Option<Value>, StoreError> {
         let mut refusals = Vec::with_capacity(items.len());
         let mut grants = Vec::with_capacity(items.len());
+        let mut reductions = Vec::with_capacity(items.len());
         for item in &items {
             let checked = &item.checked;
-            let (version, refused) = match self
+            let (version, reduction, refused) = match self
                 .recheck(item.identity(), checked, &item.requested)
                 .await
             {
-                Ok(current) => (current, None),
+                Ok((current, reduction)) => (current, reduction, None),
                 // This row is never saved, but the later checks still run on
                 // every item so that the refusal names all that changed.
-                Err(Some(reply)) => (checked.version.clone(), Some(reply)),
+                Err(Some(reply)) => (checked.version.clone(), None, Some(reply)),
                 Err(None) => return Ok(None),
             };
             refusals.push(refused);
+            reductions.push(reduction);
             let row = grant_row(agent_id, version, checked.picks.clone());
             grants.push((row, item.stamp));
         }
@@ -456,7 +483,7 @@ impl Call<'_> {
             if refused.is_none() {
                 *refused = verify_catalog(catalog, item.identity(), item.ability)
                     .err()
-                    .map(|error| catalog_refusal(error.code()));
+                    .map(|error| why::unselected(&error));
             }
         }
         let mut live = true;
@@ -464,7 +491,7 @@ impl Call<'_> {
             live = self.live();
             for (refused, stale) in refusals.iter_mut().zip(stale) {
                 if *stale {
-                    refused.get_or_insert_with(|| refusal("ability_changed"));
+                    refused.get_or_insert_with(why::changed);
                 }
             }
             live && refusals.iter().all(Option::is_none)
@@ -488,6 +515,11 @@ impl Call<'_> {
                 .collect();
             return Ok(Some(refused_items(refused)));
         };
+        self.planes.consent_drain.history.append(
+            items.iter().zip(reductions).filter_map(|(item, label)| {
+                self.confirmed_reduction((agent_id, item.ability), label)
+            }),
+        );
         if let Some(reconciler) = reconciler {
             let identities: Vec<_> = items.iter().filter_map(CheckedItem::identity).collect();
             // The rows are already saved, and a marker has no effect while its
@@ -535,7 +567,7 @@ fn verify_catalog(
     }
 }
 
-fn title(package: &Package) -> &str {
+pub(super) fn title(package: &Package) -> &str {
     package.manifest()["title"]
         .as_str()
         .expect("validated ability title")

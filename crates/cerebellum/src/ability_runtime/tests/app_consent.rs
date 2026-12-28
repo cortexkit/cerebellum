@@ -5,7 +5,7 @@ use crate::{
     computer_capability::{self, turn_stop_driver},
     computer_grants::{tests::drain_call, GrantNeed, SignedByFixtureTeam},
     journal::call_records::CallRecords,
-    JournalPersistence, TerminalArbiter,
+    TerminalArbiter,
 };
 use cerebellum_computer::{
     app_state::source::{
@@ -52,10 +52,9 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
         let sequence = Arc::new(turn_stop_driver::Sequence::default());
         let driver = sequence.clone();
         planes.computer_for_test = Some(Arc::new(
-            computer_capability::ComputerPlane::with_synthetic_driver(
-                computer_capability::computer_audit(JournalPersistence::Isolated).unwrap(),
-                move || turn_stop_driver::Driver::scripted(driver.clone()),
-            )
+            computer_capability::ComputerPlane::with_synthetic_driver(move || {
+                turn_stop_driver::Driver::scripted(driver.clone())
+            })
             .with_permission_liveness(computer_capability::live_for_test())
             .with_session_lock_for_test(Some(false))
             .with_app_state_source(Arc::new(NoFocusedField)),

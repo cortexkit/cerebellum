@@ -9,6 +9,8 @@ use std::{
 use crate::support::source_scan;
 
 const CDP_PRESENT: &str = "browser/navigation/present.rs";
+const COMMAND_EFFECTS: &str = "browser/navigation/effect.rs";
+const SESSION_HANDOFF: &str = "browser_session/handoff.rs";
 const WINDOWS_CAPTURE: &str = "windows_launch/capture.rs";
 const WINDOWS_PRESENT: &str = "windows_launch/present.rs";
 const WINDOWS_PROCESS: &str = "windows_launch/teardown.rs";
@@ -47,6 +49,13 @@ const HANDOFF: &[(&str, &str, &[&str])] = &[
         CDP_PRESENT,
         "fn activate_page(",
         &["activate_page", BRING_TO_FRONT, ACTIVATE_TARGET],
+    ),
+    // Its own checks for the present action, then `present` of the process.
+    (SESSION_HANDOFF, "fn present_window(", &["present_window"]),
+    (
+        SESSION_HANDOFF,
+        "pub(crate) fn present_for_profile_until<C: MonotonicClock>(",
+        &["present_window"],
     ),
     (WINDOWS_PROCESS, "fn present(", &["present_window"]),
     (
@@ -173,11 +182,15 @@ fn outside_present(relative: &str, source: &str) -> (usize, Vec<(usize, &'static
                 .filter(|character| **character == '\n')
                 .count()
                 + 1;
+            let written = lines[line - 1].trim();
             if relative == "budgets.rs"
                 && marker == ACTIVATE_TARGET
-                && lines[line - 1].trim() == "(\"Target.activateTarget\", CDP_STEP_MS, 1),"
+                && written == "(\"Target.activateTarget\", CDP_STEP_MS, 1),"
             {
                 continue; // Budget metadata names the step but doesn't dispatch it.
+            }
+            if relative == COMMAND_EFFECTS && written.strip_prefix("| ") == Some(marker) {
+                continue; // The pattern that says that this command changes something.
             }
             violations.push((line, marker));
         }

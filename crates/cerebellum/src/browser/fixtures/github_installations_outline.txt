@@ -1,4 +1,4 @@
-Installed GitHub Apps · github.com/organizations/cortexkit/settings/installations · snapshot 0123456789abcdef0123456789abcdef
+"Installed GitHub Apps" · github.com/organizations/cortexkit/settings/installations · snapshot 0123456789abcdef0123456789abcdef
 e7 main
   e8 heading Installed GitHub Apps
   e9 text GitHub Apps augment and extend your workflows on GitHub.

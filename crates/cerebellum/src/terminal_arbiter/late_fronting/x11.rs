@@ -1,8 +1,43 @@
 use super::*;
-use cerebellum_computer::platform::linux::input::bracket::LateRestoreStatus;
 
 type WatchKey = ((usize, u32), usize, crate::egress::RequestId, usize);
 static WATCHES: Mutex<BTreeMap<WatchKey, Watch>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+use cerebellum_computer::platform::linux::input::bracket::LateRestore;
+#[cfg(test)]
+type RestoreReports = tokio::sync::mpsc::UnboundedSender<LateRestore>;
+#[cfg(test)]
+static REPORTS: Mutex<BTreeMap<usize, RestoreReports>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) struct X11WatchObserver {
+    domain: usize,
+    reports: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<LateRestore>>,
+}
+
+#[cfg(test)]
+impl X11WatchObserver {
+    pub(crate) fn new(domain: usize) -> Self {
+        let (sender, reports) = tokio::sync::mpsc::unbounded_channel();
+        assert!(REPORTS.lock().unwrap().insert(domain, sender).is_none());
+        Self {
+            domain,
+            reports: reports.into(),
+        }
+    }
+
+    pub(crate) async fn next(&self) -> Option<LateRestore> {
+        self.reports.lock().await.recv().await
+    }
+}
+
+#[cfg(test)]
+impl Drop for X11WatchObserver {
+    fn drop(&mut self) {
+        REPORTS.lock().unwrap().remove(&self.domain);
+    }
+}
 
 pub(super) fn stop_matching(namespace: usize, matches: impl Fn(crate::egress::RequestId) -> bool) {
     for (&(_, space, id, _), watch) in WATCHES.lock().unwrap().iter() {
@@ -94,35 +129,25 @@ pub(super) fn prepare(
     request: crate::egress::RequestId,
     namespace: usize,
     pending: &PendingRegistration,
-) -> impl FnOnce() -> Option<Value> + Send + 'static {
+) -> impl FnOnce() + Send + 'static {
     let registered = RegisteredWatch::new(target, previous, namespace, request, pending);
     let stop = Arc::clone(&pending.stop);
+    #[cfg(test)]
+    let reports = REPORTS.lock().unwrap().get(&target.0).cloned();
     // New requests may supersede this watch while it waits. The X11 host
     // orders its final checks with the restore write at the X server.
     drop(lock);
     move || {
-        let result = host.watch_late_x11(
+        let _report = host.watch_late_x11(
             Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS),
             &|| stop.load(Ordering::Acquire) != 0,
         );
-        // The recorder can block on persistence. It must not keep the
-        // observer connection alive after the watch ends.
         drop(host);
         drop(registered);
-        result.map(|result| {
-            use LateRestoreStatus::*;
-            let status = match result.status {
-                Restored => "restored",
-                SentWithInputObserved => "sent_with_input_observed",
-                Person => "skipped_person",
-                Coverage => "skipped_coverage",
-                Stale => "skipped_stale",
-                WmRefused => "failed",
-            };
-            json!({"cleanup": "restore", "target_xid": result.target,
-                "previous_xid": result.previous, "restore": status,
-                "person_input_during_fronting": matches!(result.status, Person | SentWithInputObserved)})
-        })
+        #[cfg(test)]
+        if let (Some(reports), Some(report)) = (reports, _report) {
+            let _ = reports.send(report);
+        }
     }
 }
 

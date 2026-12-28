@@ -39,6 +39,8 @@ pub mod double;
 #[doc(hidden)]
 pub use double::{vector, Reply, ScriptedAnswer, ScriptedCingulate};
 #[cfg(test)]
+pub(crate) mod own_cards_vectors;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vectors;

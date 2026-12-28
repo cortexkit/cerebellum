@@ -20,6 +20,7 @@ pub const CONSENT_ACK: &str = "consent.ack";
 pub const CONSENT_WITHDRAW: &str = "consent.withdraw";
 pub const CONSENT_REPORT_EXECUTION: &str = "consent.report_execution";
 pub const CONSENT_DETACH: &str = "consent.detach";
+pub(crate) const PERMISSIONS_REPORT_REMOVED: &str = "permissions.report_removed";
 
 /// The longest single `consent.await` Cingulate honours; a longer timeout is
 /// capped to this, so asking for more only hides how long the wait really is.
@@ -51,6 +52,15 @@ pub fn ack_params(cursor: i64) -> Value {
     json!({"cursor": cursor})
 }
 
+/// The answers to every card of this module, on a route without a session.
+pub fn own_answers_params(since: i64) -> Value {
+    json!({"since": since, "all_scopes": true})
+}
+
+pub fn own_ack_params(cursor: i64) -> Value {
+    json!({"cursor": cursor, "all_scopes": true})
+}
+
 /// What the requester did with an answered card, reported once it is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +78,9 @@ pub enum ExecutionReason {
     TargetGone,
     GrantStoreUnavailable,
     RefusedAtDispatch,
+    /// The permission is saved, but whoever asked is gone, so this one use
+    /// didn't happen.
+    NobodyWaits,
 }
 
 impl ExecutionReason {
@@ -77,6 +90,7 @@ impl ExecutionReason {
             Self::TargetGone => "target_gone",
             Self::GrantStoreUnavailable => "grant_store_unavailable",
             Self::RefusedAtDispatch => "refused_at_dispatch",
+            Self::NobodyWaits => "nobody_waits",
         }
     }
 }
@@ -175,9 +189,18 @@ impl RefusalCode {
 pub struct Refusal {
     pub code: RefusalCode,
     pub message: String,
+    /// The word in the refusal's `detail` that tells apart refusals with one code.
+    pub reason: Option<String>,
 }
 
 impl Refusal {
+    /// Whether the card's facts don't cover exactly its texts. Nothing was filed, and
+    /// the same card without the facts is one that Cingulate takes.
+    pub fn words_incomplete(&self) -> bool {
+        self.code == RefusalCode::InvalidRequest
+            && self.reason.as_deref() == Some("words_incomplete")
+    }
+
     /// The refusal in an Error frame body, or `None` when the body is not
     /// shaped like one.
     pub fn from_error_body(body: &[u8]) -> Option<Self> {
@@ -189,6 +212,10 @@ impl Refusal {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            reason: value
+                .pointer("/detail/reason")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         })
     }
 }

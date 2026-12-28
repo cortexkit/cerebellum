@@ -205,13 +205,12 @@ pub(super) fn capture_cleanup_remedy(
 
 impl Record {
     pub(super) fn after_capture_cancellation(self, disposal: Disposal) -> CaptureOutcome {
-        let record = self.with_deletion(disposal.deleted);
         if disposal.retained {
-            return record.refused(
+            return self.refused(
                 "capture_launch_failed",
                 json!({"stage": "reap", "remedy": RETAINED_SCRATCH_REMEDY}),
             );
         }
-        record.ended("cancelled", None)
+        self.ended("cancelled", None)
     }
 }

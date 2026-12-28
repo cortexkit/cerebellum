@@ -1084,7 +1084,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         for pointer_fronting in [false, true] {
-            let computer_names = cerebellum_computer::audit::ComputerCapability::ALL
+            let computer_names = cerebellum_computer::capability::ComputerCapability::ALL
                 .into_iter()
                 .map(|capability| capability.capability_id().to_string())
                 .filter(|name| crate::computer_capability::servable(name).is_some())
@@ -1438,7 +1438,7 @@ mod admission_tests {
     }
 
     fn computer_names(click: bool, drag: bool) -> Vec<String> {
-        cerebellum_computer::audit::ComputerCapability::ALL
+        cerebellum_computer::capability::ComputerCapability::ALL
             .into_iter()
             .map(|capability| capability.capability_id().to_owned())
             .filter(|name| crate::computer_capability::servable(name).is_some())

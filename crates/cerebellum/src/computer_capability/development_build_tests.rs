@@ -25,7 +25,6 @@ use crate::management::{ListedNameUnreadable, ManagementPlane, TargetResolver};
 use cerebellum_computer::app_state::source::{ReadBounds, RunningApp};
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution, UnreadableReason};
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use std::collections::HashMap;
 
 #[allow(dead_code)]
@@ -39,12 +38,7 @@ mod support {
 
 use support::{InjectedCode, ScriptedCarrier};
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    support::TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend>;
 
 /// The agent that develops the desktop app, as the fixture build names it.
 const CKDESK: &str = BOUND_DRIVER;
@@ -270,15 +264,12 @@ fn rig() -> Rig {
         .iter()
         .filter_map(|app| Some((app.pid, app.executable?)))
         .collect();
-    let plane = ComputerPlane::with_result_schema_enforcement(
-        support::audit(),
-        ResultSchemaEnforcement::Withhold,
-    )
-    .with_permission_liveness(support::live_permissions())
-    .with_app_state_source(desk.source())
-    .with_process_executable_reader(move |process| {
-        executables.get(&process.pid).map(|name| name.to_string())
-    });
+    let plane = ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
+        .with_permission_liveness(support::live_permissions())
+        .with_app_state_source(desk.source())
+        .with_process_executable_reader(move |process| {
+            executables.get(&process.pid).map(|name| name.to_string())
+        });
     Rig {
         desk,
         plane,

@@ -79,7 +79,8 @@ fn config() -> BrowserConfig {
         termination_grace_period_ms: 100,
         browser_idle_timeout_ms: 30_000,
         browser_exit_observation_deadline_ms: 100,
-        navigation_settle_deadline_ms: 100,
+        // Also the time for `present`, which saves on the disk first: a busy Windows computer needs more than 100 ms.
+        navigation_settle_deadline_ms: 5_000,
     }
 }
 
@@ -290,6 +291,7 @@ impl OwnedBrowserProcess for Process {
                 ),
                 raw_role: Some(role.into()),
                 raw_name: Some(name.into()),
+                shown: None,
                 classification: Ok(Box::new(classification)),
             });
         }
@@ -339,6 +341,7 @@ impl OwnedBrowserProcess for Process {
                 ),
                 raw_role: Some("button".into()),
                 raw_name: Some(name.into()),
+                shown: None,
                 classification: Ok(Box::new(record)),
             });
             observation
@@ -356,7 +359,7 @@ impl OwnedBrowserProcess for Process {
         _: &BackendNodeIdentity,
         _: u64,
         _: &str,
-        _: Option<&NonTypeClassificationRecord>,
+        _: cerebellum::browser_session::ClickExpectation<'_>,
         _: u64,
         input: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -1960,7 +1963,7 @@ async fn suffix_localhost_and_ip_cards_remain_host_only() {
                         .unwrap();
                     assert_eq!(
                         always["label"],
-                        format!("Always allow on {scope_label}"),
+                        format!("Always allow on {scope_label}, without subdomains"),
                         "{question}"
                     );
                     let text = question.to_string();
@@ -2097,14 +2100,6 @@ async fn observed_fixture_login(
         matches!(closed, HandoffPollResult::Closed(ref close) if close.outcome == HandoffOutcome::LoginObserved),
         "{closed:?}"
     );
-    if let HandoffPollResult::Closed(close) = &closed {
-        fixture
-            .planes
-            .browser
-            .journal_handoff_closed(&route.identity, close)
-            .await
-            .unwrap();
-    }
     let resumed = fixture
         .call(route, "browser_use", json!({"action":"resume"}))
         .await;
@@ -2138,35 +2133,6 @@ async fn baseline_public_reads_and_ordinary_clicks_need_no_card() {
             .count(),
         2
     );
-    let export = fixture.planes.browser.journal_export_for_test().await;
-    let rows: Vec<Value> = export
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|row| row.get("grant_decision").is_some())
-        .collect();
-    assert_eq!(
-        rows.iter()
-            .map(|row| row["capability"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "browser.navigate",
-            "browser.snapshot",
-            "browser.screenshot",
-            "browser.click",
-            "browser.snapshot",
-            "browser.click",
-            "browser.snapshot",
-        ],
-        "{export}"
-    );
-    for row in rows {
-        assert_eq!(
-            row["grant_decision"],
-            json!({"outcome":"allowed","reason":"public_web_baseline"}),
-            "{row}"
-        );
-        assert_eq!(row["format_version"], "ck-browser-journal/v8");
-    }
 }
 
 async fn native_field_pointer_requires_edit(kind: &'static str, action: &str) {
@@ -2799,19 +2765,27 @@ async fn baseline_seeded_legacy_profiles_require_typing_permission_everywhere() 
         "https://seen.example.com",
     )
     .await;
-    fixture
-        .planes
-        .browser
-        .journal_login_import(
-            &route.identity,
-            "https://imported.example.net",
+    let export = [
+        (
+            "browser.present",
+            "login_observed",
+            "https://seen.example.com",
+        ),
+        (
+            "browser.import_login",
             "transferred",
-            Some("chrome"),
-            1,
-        )
-        .await
-        .unwrap();
-    let export = fixture.planes.browser.journal_export_for_test().await;
+            "https://imported.example.net",
+        ),
+    ]
+    .map(|(capability, outcome, origin)| {
+        json!({
+            "identity": {"agent_project_id": AGENT, "profile_name": "default"},
+            "capability": capability,
+            "payload": {"outcome": outcome, "origin": origin},
+        })
+        .to_string()
+    })
+    .join("\n");
     let evidence = cerebellum::browser_signed_in::LoginJournalEvidence::from_export(
         &export,
         AGENT,

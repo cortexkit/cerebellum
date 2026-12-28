@@ -123,20 +123,6 @@ pub(super) async fn release(context: &Context<'_>, tab: &str) -> Result<Value, V
             reply["input_dispatched"] = json!(false);
             static_refusal(reply)
         })?;
-    context
-        .planes
-        .browser
-        .journal_user_browser(
-            &context.facts.identity,
-            ACTION,
-            None,
-            "dispatch_committed",
-            None,
-            None,
-        )
-        .await
-        .map_err(|_| static_refusal(refusal("journal_unavailable")))?;
-
     let bridge = context.bridge();
     let attempt = Attempt {
         target: context.target(),

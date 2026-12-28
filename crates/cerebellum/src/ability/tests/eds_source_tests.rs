@@ -163,7 +163,7 @@ async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
     assert_eq!(
         choices
             .iter()
-            .map(|choice| (choice.id.as_str(), choice.label.as_str()))
+            .map(|choice| (choice.id.as_str(), choice.label.english()))
             .collect::<Vec<_>>(),
         [
             ("s34e302470c06ca14f65be677", "Work · Home"),
@@ -346,7 +346,7 @@ async fn a_card_without_the_data_service_says_that_the_source_is_missing() {
             .management
             .abilities
             .card_choices(
-                &planes.browser,
+                &planes.activity,
                 &facts("cingulate"),
                 gate,
                 token,

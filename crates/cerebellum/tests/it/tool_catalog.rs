@@ -374,6 +374,8 @@ async fn catalog_matches_hello_and_digest_is_stable() {
         assert_eq!(browser["name"], "browser_use");
         assert!(browser.as_object_mut().unwrap().remove("version").is_some());
         browser_definition_history::restore_browser_definition_before_readback(browser);
+        // The historical browser ceiling included the time to write action records.
+        browser["reply"]["max_ms"] = json!(1_139_001);
         browser["schema_digest"] = json!(schema_digest(&browser["input_schema"]).unwrap());
         legacy["generation"] = json!("");
         legacy["catalog_digest"] = json!("");
@@ -617,20 +619,20 @@ async fn catalog_carries_exact_browser_capability_tags() {
 fn user_browser_budgets_are_target_specific_and_exhaustive() {
     use cerebellum::budgets;
     let expected = [
-        ("open_tab", 82_000, 1, 0),
-        ("claim_tab", 82_000, 1, 0),
-        ("release_tab", 137_000, 2, 0),
+        ("open_tab", 76_000, 1, 0),
+        ("claim_tab", 76_000, 1, 0),
+        ("release_tab", 131_000, 2, 0),
         ("status", 76_000, 1, 0),
         ("close", 76_000, 1, 0),
-        ("present", 82_000, 1, 0),
-        ("resume", 6_000, 0, 0),
-        ("snapshot", 128_000, 5, 1),
-        ("screenshot", 122_000, 5, 1),
-        ("navigate", 158_000, 5, 1),
-        ("scroll", 118_000, 4, 1),
-        ("click", 192_000, 9, 3),
-        ("click_point", 208_000, 10, 3),
-        ("type", 270_000, 15, 1),
+        ("present", 76_000, 1, 0),
+        ("resume", 1_000, 0, 0),
+        ("snapshot", 116_000, 5, 1),
+        ("screenshot", 116_000, 5, 1),
+        ("navigate", 146_000, 5, 1),
+        ("scroll", 106_000, 4, 1),
+        ("click", 156_000, 9, 3),
+        ("click_point", 166_000, 10, 3),
+        ("type", 216_000, 15, 1),
         ("open_grant", 12_000, 0, 1),
         ("revoke_access", 12_000, 0, 0),
     ];
@@ -882,7 +884,7 @@ async fn fork_tool_call_writes_no_call_record_or_journal_row() {
     planes.calls = Arc::new(CallRecords::open(Box::new(records.clone()), 0));
     bind(&planes, 9, "prefrontal").await;
     let pin = browser_status_pin(&planes).await;
-    let journal_before = planes.browser.journal_export_for_test().await;
+    let journal_before = planes.activity_lines_for_test();
     let records_before = records.contents();
     let reply = exchange(
         &planes,
@@ -897,10 +899,7 @@ async fn fork_tool_call_writes_no_call_record_or_journal_row() {
         }),
     )
     .await;
-    assert_eq!(
-        planes.browser.journal_export_for_test().await,
-        journal_before
-    );
+    assert_eq!(planes.activity_lines_for_test(), journal_before);
     assert!(
         records.contents() == records_before,
         "fork call wrote a call record: {}",

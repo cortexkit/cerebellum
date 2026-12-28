@@ -1,0 +1,98 @@
+{
+  "history": {
+    "call": {
+      "method": "consent.history",
+      "params": {}
+    },
+    "reply": {
+      "result": {
+        "entries": [
+          {
+            "answeredAtMs": 1798355470000,
+            "answeredBy": {
+              "kind": "person"
+            },
+            "choice": {
+              "answer": "Removed",
+              "effect": "remove",
+              "id": "all_computers",
+              "label": "Removed"
+            },
+            "details": [
+              {
+                "label": "Removed with",
+                "value": "Switching the plugin off"
+              },
+              {
+                "label": "Permission",
+                "value": "Cedar may use Mail"
+              },
+              {
+                "label": "Kept by",
+                "value": "Service Connections"
+              },
+              {
+                "label": "Removed on",
+                "value": "All computers"
+              }
+            ],
+            "id": "rm_report_plexus:plugin-off",
+            "kind": "permission_removed",
+            "subject": {
+              "agentId": "agent-cedar",
+              "headAgentId": "agent-cedar",
+              "label": "agent-cedar"
+            },
+            "summary": "Removed: Cedar may use Mail"
+          }
+        ],
+        "names": {},
+        "servedAtMs": 1798355500000
+      }
+    }
+  },
+  "reporter": {
+    "harness": "",
+    "principal": "reserved:plexus",
+    "scoped": false
+  },
+  "reports": [
+    {
+      "call": {
+        "method": "permissions.report_removed",
+        "params": {
+          "by": {
+            "place": "this_computer"
+          },
+          "id": "plugin-off",
+          "pressed": "plugin_off",
+          "removed_at_ms": 1798355470000,
+          "rows": [
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "mail-allow",
+              "scope_label": "Cedar may use Mail"
+            },
+            {
+              "holder": {
+                "agent_id": "agent-cedar",
+                "kind": "agent"
+              },
+              "id": "second-mail-allow",
+              "scope_label": "Cedar may use Mail"
+            }
+          ],
+          "scope": "all_computers"
+        }
+      },
+      "reply": {
+        "result": {
+          "recorded": true
+        }
+      }
+    }
+  ]
+}

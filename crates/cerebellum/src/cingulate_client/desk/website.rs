@@ -612,6 +612,7 @@ impl ConsentDesk {
             .values()
             .find(|card| {
                 applicable(card)
+                    && !self.is_lost_to_a_call(card)
                     && card.session == *session
                     && card.subject == subject
                     && website.registered.contains_key(&card.elicitation_id)
@@ -1146,6 +1147,61 @@ mod tests {
             *self.cards.lock().unwrap() = cards.to_vec();
             Ok(())
         }
+    }
+
+    /// Removals come in while the card is saved as used, just before its permission is
+    /// written.
+    struct RemovalsComeIn {
+        cards: std::sync::Mutex<Vec<RaisedCard>>,
+        grants: Arc<AgentGrants>,
+        came: std::sync::atomic::AtomicBool,
+    }
+
+    impl super::super::RegistryStore for RemovalsComeIn {
+        fn load(&self) -> Result<Vec<RaisedCard>, String> {
+            Ok(self.cards.lock().unwrap().clone())
+        }
+
+        fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
+            if !self.came.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.grants.revoke_drain.begin();
+            }
+            *self.cards.lock().unwrap() = cards.to_vec();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn removals_that_come_in_leave_the_answer_for_later() {
+        let mut offered = card("el_always", "a", "https://app.example.com", &[ALWAYS]);
+        let intent = offered.lifecycle.user_browser_grant.as_mut().unwrap();
+        intent.first_insert_choices = vec![ALWAYS.into()];
+        offered.lifecycle.user_browser_detached = true;
+        let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(T + 5));
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("machine".into()))
+                .with_clock(clock)
+                .with_test_website_clock(),
+        );
+        let registry = Arc::new(RemovalsComeIn {
+            cards: std::sync::Mutex::new(vec![offered.clone()]),
+            grants: Arc::clone(&store),
+            came: Default::default(),
+        });
+        let opener = Arc::new(crate::cingulate_client::double::ScriptedCingulate::new());
+        let desk = ConsentDesk::with_store(opener.clone(), registry.clone());
+        let record = Record::parse(serde_json::json!({"elicitation_id":"el_always",
+            "state":"answered","answered_choice_id":ALWAYS,"answered_at_ms":T}))
+        .unwrap();
+        desk.settle_website(&offered, &record, &store, true)
+            .unwrap_err();
+        assert!(registry.came.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(desk.raised("el_always"), Some(offered.clone()));
+        store.revoke_drain.finish_for_test();
+        assert!(desk
+            .settle_website(&offered, &record, &store, true)
+            .unwrap());
+        assert!(desk.raised("el_always").unwrap().applied);
     }
 
     #[test]

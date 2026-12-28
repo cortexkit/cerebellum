@@ -239,6 +239,7 @@ fn a_short_chord_post_releases_only_its_still_down_prefix() {
 
 /// Runs at each thing the sequence asks, with how often it asked that by now.
 type AtStep = fn(&FakeDesk, &'static str, usize);
+type StepCallback = dyn Fn(&FakeDesk, &'static str, usize);
 
 /// A desk with one app in front. `at_step` lets something happen while the
 /// sequence asks or sends.
@@ -248,6 +249,8 @@ struct FakeDesk {
     caret: Cell<Option<(usize, usize)>>,
     person: Cell<bool>,
     touched: Cell<bool>,
+    cancelled: Cell<bool>,
+    window_changed: Cell<bool>,
     tracking: Cell<bool>,
     route_changed: Cell<bool>,
     keyboard: Cell<Keyboard>,
@@ -255,6 +258,7 @@ struct FakeDesk {
     held_before: Cell<bool>,
     /// What Windows takes of the next batch.
     takes: Cell<usize>,
+    sees_batch: Cell<bool>,
     /// The person presses a key when our hook has seen this many of our events.
     person_after: Cell<usize>,
     /// The app keeps the first half of a character to itself.
@@ -269,28 +273,35 @@ struct FakeDesk {
     hook: HeldKeys,
     /// How many further steps fit into the time in front.
     steps_left: Cell<usize>,
+    time: Cell<Instant>,
+    post_end: Cell<Instant>,
+    confirm_until: Cell<Option<Instant>>,
     counts: Cell<(usize, usize)>,
     steps: RefCell<Vec<&'static str>>,
     sent: RefCell<Vec<RawInputPost>>,
-    at_step: AtStep,
+    at_step: Box<StepCallback>,
 }
 
 const NAME: u64 = 1;
 const PASSWORD: u64 = 2;
 
 impl FakeDesk {
-    fn new(at_step: AtStep) -> Self {
+    fn new(at_step: impl Fn(&FakeDesk, &'static str, usize) + 'static) -> Self {
+        let now = Instant::now();
         Self {
             field: Cell::new(NAME),
             unreadable: Default::default(),
             caret: Cell::new(Some((0, 0))),
             person: Default::default(),
             touched: Default::default(),
+            cancelled: Default::default(),
+            window_changed: Default::default(),
             tracking: Default::default(),
             route_changed: Default::default(),
             keyboard: Cell::new(PLAIN),
             held_before: Default::default(),
             takes: Cell::new(usize::MAX),
+            sees_batch: Cell::new(true),
             person_after: Cell::new(usize::MAX),
             hides_halves: Default::default(),
             repeats_last_packet: Default::default(),
@@ -299,10 +310,13 @@ impl FakeDesk {
             unshown: Default::default(),
             hook: Default::default(),
             steps_left: Cell::new(usize::MAX),
+            time: Cell::new(now),
+            post_end: Cell::new(now + Duration::from_millis(500)),
+            confirm_until: Default::default(),
             counts: Default::default(),
             steps: Default::default(),
             sent: Default::default(),
-            at_step,
+            at_step: Box::new(at_step),
         }
     }
 
@@ -333,12 +347,18 @@ impl FakeDesk {
         typing(text).aimed_at(self.focus())
     }
 
+    fn next_front(&self) {
+        self.post_end.set(self.now() + Duration::from_millis(500));
+        self.confirm_until.set(None);
+    }
+
     /// Deliver all pieces, and say how many there were.
     fn deliver_all(&self, sequence: &mut Sequence) -> usize {
         let mut index = 0;
         while index == 0 || index < sequence.pieces.len() {
             assert_eq!(self.deliver(sequence, index), Ok(()), "piece {index}");
             index += 1;
+            self.next_front();
         }
         index
     }
@@ -357,7 +377,7 @@ impl FakeDesk {
 
     /// Deliver one piece and name the reason when it is refused.
     fn deliver(&self, sequence: &mut Sequence, index: usize) -> Result<(), String> {
-        match sequence.deliver(index, self) {
+        match sequence.deliver(index, self, &Cell::new(0)) {
             Ok(_) => Ok(()),
             Err(failure) => match failure.refusal {
                 ProcessEventRefusal::WindowServerUnreadable { reason } => Err(reason),
@@ -451,6 +471,28 @@ impl PieceDesk for FakeDesk {
         }
         Ok(self.focus())
     }
+    fn read_confirmation(&self, need: FocusNeed, end: Instant) -> Result<InputFocus, &'static str> {
+        self.confirm_until.set(Some(end));
+        let focus = self.read_focus(need)?;
+        self.recipient()?;
+        Ok(focus)
+    }
+    fn window_changed(&self) -> bool {
+        self.window_changed.get()
+    }
+    fn now(&self) -> Instant {
+        self.time.get()
+    }
+    fn pause(&self) {
+        self.time.set(self.now() + Duration::from_millis(1));
+    }
+    fn post_end(&self) -> Instant {
+        self.post_end.get()
+    }
+    fn begin_confirmation(&self, _: Duration) -> bool {
+        self.step("extend_confirmation");
+        true
+    }
     fn keyboard(&self) -> Keyboard {
         self.step("keyboard");
         self.keyboard.get()
@@ -468,15 +510,12 @@ impl PieceDesk for FakeDesk {
         false
     }
     fn cancelled(&self) -> bool {
-        false
+        self.cancelled.get()
     }
-    fn late(&self) -> bool {
-        false
-    }
-    fn has_time_for(&self, _: Duration) -> bool {
+    fn has_time_for(&self, step: Duration) -> bool {
         let left = self.steps_left.get();
         self.steps_left.set(left.saturating_sub(1));
-        left != 0
+        left != 0 && self.now() + step < self.post_end()
     }
     fn begin_post(&self) -> bool {
         self.step("begin_post");
@@ -524,7 +563,7 @@ impl PieceDesk for FakeDesk {
         taken
     }
     fn fence(&self, before: (usize, usize), posted: usize) -> bool {
-        self.counts.get() == (before.0 + 1, before.1 + posted)
+        self.sees_batch.get() && self.counts.get() == (before.0 + 1, before.1 + posted)
     }
     fn holds(&self, key: u8) -> bool {
         self.hook.holds(key)
@@ -776,6 +815,163 @@ fn windows_piece_ends_between_two_steps_when_its_time_is_over() {
 }
 
 #[test]
+fn windows_late_caret_confirms_the_piece_and_the_rest_goes_in_a_new_front() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    let mut sequence = desk.aim("Ab");
+    desk.lag.set(650);
+    let began = desk.now();
+    let wait = Cell::new(0);
+    assert!(sequence.deliver(0, &desk, &wait).is_ok());
+    assert_eq!(desk.now(), began + Duration::from_millis(650));
+    assert_eq!(
+        desk.confirm_until.get(),
+        Some(began + Duration::from_secs(2))
+    );
+    assert_eq!(wait.get(), 650);
+    assert_eq!(desk.typed(), "A");
+    assert_eq!((sequence.confirmed, sequence.uncertain), (1, None));
+    assert_eq!(sequence.pieces.len(), 2);
+
+    desk.next_front();
+    desk.lag.set(0);
+    assert_eq!(desk.deliver(&mut sequence, 1), Ok(()));
+    assert_eq!(desk.typed(), "Ab");
+    assert_eq!((sequence.confirmed, sequence.uncertain), (2, None));
+}
+
+#[test]
+fn windows_missing_late_caret_keeps_the_uncertain_piece_and_post_counts() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    let mut sequence = desk.aim("Ab");
+    desk.lag.set(2_001);
+    let began = desk.now();
+    let mut expected = failure("piece_uncertain");
+    expected.posts_returned = 2;
+    assert_eq!(
+        sequence.deliver(0, &desk, &Cell::new(0)).unwrap_err(),
+        expected,
+    );
+    assert_eq!(desk.now(), began + Duration::from_secs(2));
+    assert_eq!(desk.typed(), "A");
+    assert_eq!(
+        (sequence.confirmed, sequence.unverified, sequence.uncertain),
+        (0, 0, Some(1))
+    );
+}
+
+#[test]
+fn windows_person_cancel_and_route_changes_stop_a_late_confirmation() {
+    type Interrupt = fn(&FakeDesk);
+    let cases: [(Interrupt, &str); 5] = [
+        (|desk| desk.person.set(true), "person_active"),
+        (|desk| desk.touched.set(true), "person_active"),
+        (|desk| desk.cancelled.set(true), "piece_uncertain"),
+        (|desk| desk.move_focus(PASSWORD), "piece_uncertain"),
+        (|desk| desk.window_changed.set(true), "piece_uncertain"),
+    ];
+    for (interrupt, reason) in cases {
+        let desk = FakeDesk::new(move |desk, step, _| {
+            if step == "read" && desk.now() == desk.post_end() + Duration::from_millis(200) {
+                interrupt(desk);
+            }
+        });
+        let mut sequence = desk.aim("Ab");
+        let began = desk.now();
+        let interrupted_at = began + Duration::from_millis(700);
+        desk.lag.set(2_001);
+        assert_eq!(desk.deliver(&mut sequence, 0), Err(reason.to_owned()));
+        assert_eq!(desk.now(), interrupted_at);
+        assert_eq!(desk.typed(), "A");
+        assert_eq!((sequence.confirmed, sequence.uncertain), (0, Some(1)));
+    }
+}
+
+#[test]
+fn windows_expiring_before_the_first_key_does_not_wait_for_confirmation() {
+    let desk = FakeDesk::new(|desk, step, nth| {
+        if (step, nth) == ("read", 2) {
+            desk.time.set(desk.post_end());
+        }
+    });
+    let mut sequence = desk.aim("Ab");
+    let refusal = sequence.deliver(0, &desk, &Cell::new(0)).unwrap_err();
+    // Too late, and not cancelled: the piece can come forward again.
+    assert!(came_too_late(&refusal), "{refusal:?}");
+    assert!(desk.sent.borrow().is_empty());
+    assert_eq!(desk.now(), desk.post_end());
+    assert_eq!(desk.confirm_until.get(), None);
+}
+
+#[test]
+fn windows_an_unfenced_batch_does_not_get_a_confirmation_wait() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    let mut sequence = desk.aim("A");
+    desk.sees_batch.set(false);
+    desk.lag.set(650);
+    let began = desk.now();
+    assert_eq!(
+        desk.deliver(&mut sequence, 0),
+        Err("observer_lost".to_owned())
+    );
+    assert_eq!(desk.typed(), "A");
+    assert_eq!(desk.now(), began);
+    assert_eq!(desk.confirm_until.get(), None);
+}
+
+#[test]
+fn windows_shortcut_can_finish_after_a_late_focus_read() {
+    let desk = FakeDesk::new(|desk, step, nth| {
+        if step == "read" && nth > 2 {
+            desk.unreadable
+                .set(desk.now() < desk.post_end() + Duration::from_millis(150));
+        }
+    });
+    let plan = Plan::new(
+        &SyntheticAction::KeyCombination {
+            key: SyntheticKey::A,
+            modifiers: SyntheticKeyModifiers {
+                control: true,
+                ..SyntheticKeyModifiers::default()
+            },
+        },
+        false,
+    )
+    .unwrap();
+    let mut sequence = plan.aimed_at(desk.focus());
+    let began = desk.now();
+    let posted = sequence.deliver(0, &desk, &Cell::new(0)).unwrap();
+    assert_eq!(posted.posts_returned, 4);
+    assert_eq!(desk.now(), began + Duration::from_millis(650));
+    assert_eq!(
+        (sequence.confirmed, sequence.unverified, sequence.uncertain),
+        (0, 1, None)
+    );
+}
+
+#[test]
+fn windows_confirmation_allowance_is_shared_by_the_pieces_of_one_call() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    let mut sequence = desk.aim("AAAAAAAA");
+    desk.lag.set(1_900);
+    for index in 0..7 {
+        assert_eq!(desk.deliver(&mut sequence, index), Ok(()));
+        desk.next_front();
+    }
+    assert_eq!(sequence.confirmed, 7);
+
+    // At 1,400 ms each, the seven pieces used 9,800 ms of the 10 s budget.
+    let began = desk.now();
+    assert_eq!(
+        desk.deliver(&mut sequence, 7),
+        Err("piece_uncertain".to_owned())
+    );
+    assert_eq!(desk.now(), began + Duration::from_millis(700));
+    assert_eq!(desk.confirm_until.get(), Some(desk.now()));
+    assert_eq!((sequence.confirmed, sequence.uncertain), (7, Some(8)));
+    assert_eq!(desk.typed(), "AAAAAAAA");
+}
+
+#[test]
 fn windows_keyboard_and_focus_are_read_again_before_each_piece() {
     let desk = FakeDesk::new(|_, _, _| ());
     let text = "a".repeat(34);
@@ -847,9 +1043,9 @@ fn windows_second_half_of_an_emoji_waits_for_the_first() {
     let desk = FakeDesk::new(|_, _, _| ());
     desk.hides_halves.set(true);
     let mut sequence = desk.aim("😀");
-    let began = Instant::now();
+    let began = desk.now();
     assert_eq!(desk.deliver(&mut sequence, 0), Ok(()));
-    assert!(began.elapsed() >= PART_WAIT);
+    assert!(desk.now().duration_since(began) >= PART_WAIT);
     assert_eq!((desk.typed().as_str(), sequence.confirmed), ("😀", 1));
 
     // The person comes in between.

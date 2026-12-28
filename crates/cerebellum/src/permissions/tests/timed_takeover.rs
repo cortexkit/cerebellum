@@ -56,13 +56,21 @@ async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_ro
     )
     .await;
     let row = &inventory["grants"][0];
-    assert_eq!(row["subject_label"], "Takeover in TextEdit");
-    assert_eq!(
-        row["scope_label"],
-        "using your mouse in the app com.apple.TextEdit"
-    );
-    assert_eq!(row["expires_at_ms"], NOW + 30 * 60 * 1000);
     let id = row["id"].as_str().unwrap();
+    assert_eq!(
+        inventory,
+        json!({"grants":[{
+            "id": id, "agent_id": "test-project", "holder": {"kind":"agent", "agent_id":"test-project"},
+            "module":"cerebellum", "scope":"app", "group":"danger",
+            "granted_at_ms":NOW, "expires_at_ms":NOW + 30 * 60 * 1000,
+            "subject_label":"Mouse control in TextEdit",
+            "scope_label":"Using your mouse in the app com.apple.TextEdit",
+            "words":{
+                "subject_label":{"code":"mouse_control_in_app","values":{"app":"TextEdit"}},
+                "scope_label":{"code":"mouse_by_identifier","values":{"app":"com.apple.TextEdit"}},
+            },
+        }]})
+    );
     let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":id})).await;
     assert_eq!(reply, json!({"outcome":"revoked"}));
     let (_, withdrawn) = call(&planes, aggregator(), LIST, json!({})).await;

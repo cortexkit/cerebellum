@@ -9,8 +9,12 @@
       "id": "grt_01",
       "module": "cerebellum",
       "scope": "app",
-      "scope_label": "the app com.apple.TextEdit",
-      "subject_label": "TextEdit"
+      "scope_label": "The app com.apple.TextEdit",
+      "subject_label": "TextEdit",
+      "words": {
+        "scope_label": { "code": "app_by_identifier", "values": { "app": "com.apple.TextEdit" } },
+        "subject_label": "as_written"
+      }
     },
     {
       "agent_id": "agent-alf",
@@ -21,8 +25,12 @@
       "id": "grt_02",
       "module": "cerebellum",
       "scope": "whole_computer",
-      "scope_label": "the whole computer, including your mouse and keyboard",
-      "subject_label": "Whole computer"
+      "scope_label": "The whole computer, including your mouse and keyboard",
+      "subject_label": "Whole computer",
+      "words": {
+        "scope_label": { "code": "whole_computer_with_mouse" },
+        "subject_label": { "code": "whole_computer" }
+      }
     },
     {
       "agent_id": "agent-alf",
@@ -32,8 +40,15 @@
       "id": "grt_03",
       "module": "cerebellum",
       "scope": "site",
-      "scope_label": "github.com and its subdomains in the Fonso browser. Only over HTTPS on the standard port (443).",
-      "subject_label": "github.com and its subdomains: Edit"
+      "scope_label": "github.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
+      "subject_label": "github.com and its subdomains: Edit",
+      "words": {
+        "scope_label": { "join": "sentences", "of": [
+          { "code": "site_with_subdomains_in_browser", "values": { "browser": "own", "site": "github.com" } },
+          { "code": "only_over_https" }
+        ] },
+        "subject_label": { "code": "website_permission", "values": { "access": "edit", "reach": "with_subdomains", "site": "github.com" } }
+      }
     },
     {
       "agent_id": "agent-alf",
@@ -45,8 +60,15 @@
       "id": "grt_04",
       "module": "cerebellum",
       "scope": "all_sites",
-      "scope_label": "eligible public sites in the Fonso browser. Ends early if Browser and Computer Use restarts.",
-      "subject_label": "Eligible public sites: Edit"
+      "scope_label": "All public websites, in the Fonso's own browser. Ends early if Browser and Computer Use restarts.",
+      "subject_label": "All public websites: Edit",
+      "words": {
+        "scope_label": { "join": "sentences", "of": [
+          { "code": "all_public_websites_in_browser", "values": { "browser": "own" } },
+          { "code": "ends_early_after_a_restart" }
+        ] },
+        "subject_label": { "code": "all_public_websites_permission", "values": { "access": "edit" } }
+      }
     },
     {
       "agent_id": "agent-alf",
@@ -61,8 +83,12 @@
       "id": "grt_05",
       "module": "cerebellum",
       "scope": "app",
-      "scope_label": "the app com.apple.Preview",
-      "subject_label": "Preview"
+      "scope_label": "The app com.apple.Preview",
+      "subject_label": "Preview",
+      "words": {
+        "scope_label": { "code": "app_by_identifier", "values": { "app": "com.apple.Preview" } },
+        "subject_label": "as_written"
+      }
     }
   ]
 }

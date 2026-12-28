@@ -4,43 +4,20 @@
 
 use super::support;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use cerebellum::computer_capability::{
-    servable, ComputerPlane, ComputerPlaneUnavailable, ResultSchemaEnforcement, ServeContext,
+    servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
 };
 use cerebellum::management::ManagementPlane;
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::platform::{TargetResolution, UnreadableReason};
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{IoDiagnostic, StorageError};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, granted_management, identity, management, no_relay, relayed, Fixed, ScriptedCarrier,
+    granted_management, identity, management, no_relay, relayed, Fixed, ScriptedCarrier,
 };
-
-#[test]
-fn journal_boot_failure_message_names_its_path_and_typed_cause() {
-    let path = PathBuf::from("/unwritable/cortexkit/cerebellum/journal/computer.json");
-    let reason = ComputerPlaneUnavailable::JournalStorage {
-        path: path.clone(),
-        error: StorageError::CreateDirectory {
-            path: path.parent().expect("journal directory").to_path_buf(),
-            source: IoDiagnostic {
-                kind: std::io::ErrorKind::PermissionDenied,
-                message: "permission denied".to_string(),
-            },
-        },
-    };
-
-    let message = reason.to_string();
-
-    assert!(message.contains(path.to_str().expect("UTF-8 fixture path")));
-    assert!(message.contains("CreateDirectory"));
-    assert!(message.contains("PermissionDenied"));
-}
 
 /// Exactly the capabilities with a wire handler are servable.
 ///
@@ -133,8 +110,8 @@ async fn serve_wait(
     clock: &FakeClock,
     arguments: Value,
 ) -> Value {
-    let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
-        ComputerPlane::with_result_schema_enforcement(audit(), ResultSchemaEnforcement::Withhold);
+    let plane: ComputerPlane<InMemoryCaptureBackend> =
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
     plane
         .serve(
             servable("computer.wait").expect("wait is servable"),

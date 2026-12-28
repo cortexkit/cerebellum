@@ -143,7 +143,7 @@ impl AgentGrants {
         permission: &SignedPermission,
         write: impl FnOnce() -> T,
     ) -> Option<T> {
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let records = self.fleet.records();
             let can_count = match records.computer() {
                 Some(computer) if records.unusable.is_none() => {

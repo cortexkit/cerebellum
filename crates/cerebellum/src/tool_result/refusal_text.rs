@@ -41,6 +41,10 @@ const EXTENSION_SLOW: &str = "The Alfonso extension in Chrome didn't answer in t
 const MESSAGE_TOO_LARGE: &str = "This call was too large to send to Chrome. Split it into smaller calls, for example a long text into parts.";
 
 const BROWSER_NOT_VERIFIED: &str = "Google Chrome on this computer couldn't be verified, so it wasn't started. Repeating the call won't help. Tell the person to check the Chrome installation.";
+pub(crate) const TARGET_MOVED: &str = "The press was stopped before any button, link or field got it: the page changed at the last moment, and something else was in that place. Read the page and click again.";
+pub(crate) const WINDOW_CLOSED: &str = "The window of the Fonso's browser was closed. Call navigate with the page's address: it opens a new one. Most sign-ins in this browser are kept.";
+
+pub(crate) const CLOSED_DURING_NAVIGATION: &str = "The window of the Fonso's browser was closed while this page was loading. The site may have got the request already. If opening this address changes something there, look at another page of the site first. Otherwise call navigate again: it opens a new window.";
 
 const PROFILE_UNAVAILABLE: &str = "The browser's own profile folder can't be used now, so the browser wasn't started. Repeating the call won't help. Tell the person.";
 
@@ -117,6 +121,8 @@ const TEXTS: &[(&str, &str)] = &[
     ("fresh_read_required", "You can only act on a page as you last read it. This one changed, was used by the person, or wasn't read yet. Take a snapshot, then act on it."),
     ("state_changed_by_person", PAGE_USED),
     ("interaction_epoch_changed", PAGE_USED),
+    ("target_moved", TARGET_MOVED),
+    ("target_changed", "Nothing was pressed: the target no longer says what it did when you read the page. Read the page and choose again."),
     ("interaction_continuity_lost", "It couldn't be confirmed that the person left the page alone since your last read, so nothing more was sent. Take a new snapshot before you act."),
     ("observer_unavailable", "It couldn't be confirmed that the person left the page or the app alone since your last read, so nothing more was sent. Read it again before you act. If this keeps happening, tell the person."),
     ("snapshot_scope_mismatch", "The snapshot this call refers to isn't available for this tab: it's too old, or it belongs to another tab or session. Take a new snapshot of this tab and use its snapshot_id and refs."),
@@ -228,6 +234,7 @@ const TEXTS: &[(&str, &str)] = &[
 
     // The Fonso browser.
     ("browser_launch_pending", "The Fonso browser is still starting. Call status until it says ready, then call again."),
+    ("window_closed", WINDOW_CLOSED),
     ("no_session", "No Fonso browser is open. Call navigate with the page's address: it starts the browser."),
     ("browser_session_not_found", "There is no browser session with this id. It may have ended already. Call status to see the current one."),
     ("browser_session_exists", "A Fonso browser is already open for this conversation. Use the browser_session_id below instead of starting another one."),
@@ -275,7 +282,6 @@ const TEXTS: &[(&str, &str)] = &[
     ("mail_not_found", "This message is no longer there, or it isn't for the address the person chose. List the messages again and use an id from that list."),
 
     // Faults of this tool.
-    ("journal_unavailable", "This tool couldn't write its record of actions, so the call was stopped. Take a snapshot to see what the page shows. If this happens again, tell the person."),
     ("call_record_unavailable", MODULE_FAULT),
     ("internal_error", MODULE_FAULT),
     ("internal_failure", MODULE_FAULT),

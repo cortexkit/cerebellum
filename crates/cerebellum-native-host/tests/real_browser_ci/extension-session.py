@@ -1112,6 +1112,25 @@ console.info = (message, ...args) => {
   }
   return info(message, ...args);
 };
+const send = chrome.debugger.sendCommand.bind(chrome.debugger);
+chrome.debugger.sendCommand = async (target, method, params) => {
+  if (method === 'Runtime.callFunctionOn' && params.functionDeclaration?.includes('expectedLabel')) {
+    // Let Chrome change the label only after the service's last DOM read.
+    await send(target, 'Runtime.evaluate', {expression: `
+      if (location.pathname === '/shown-words') changeOptionLabel();`});
+  }
+  if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed' && params.x === 47 && params.y === 23) {
+    // This is on the disposable extension's transport, after the last hit
+    // and before the browser actually receives the press.
+    await send(target, 'Runtime.evaluate', {awaitPromise: true, expression: `
+      (async () => {
+        if (location.pathname !== '/press-guard-row') return;
+        insertRow();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      })()`});
+  }
+  return send(target, method, params);
+};
 const fixture = start(globalThis.chrome);
 globalThis.__ckFixturePeers = fixture.peers;
 """
@@ -1263,7 +1282,7 @@ def relay_windows_debugger_pipe(args):
                 pass
 
 
-def input_origin_session(browser, root, clock_step=False):
+def input_origin_session(browser, root, probe):
     from input_origin_probe import os_input_control, run
     import clock_step_probe
 
@@ -1284,7 +1303,7 @@ def input_origin_session(browser, root, clock_step=False):
 
     args = [str(browser), f"--user-data-dir={root / 'chrome-profile'}", "--no-first-run",
             "--no-default-browser-check", "--disable-background-networking", "--remote-debugging-pipe",
-            *(clock_step_probe.CHROME_ARGS if clock_step else []), "about:blank"]
+            *(clock_step_probe.CHROME_ARGS if probe == "--clock-step-probe" else []), "about:blank"]
     with contextlib.ExitStack() as stack:
         command_read, command_write = os.pipe()
         response_read, response_write = os.pipe()
@@ -1297,10 +1316,15 @@ def input_origin_session(browser, root, clock_step=False):
         pid, exited = stack.enter_context(launch(args, env, stderr, [child_in.fileno(), child_out.fileno()]))
         child_in.close()
         child_out.close()
-        if clock_step:
-            clock_step_probe.run(cdp_pipe(command, response), exited, wait_for)
+        call = cdp_pipe(command, response)
+        if probe == "--clock-step-probe":
+            clock_step_probe.run(call, exited, wait_for)
+        elif probe == "--clock-slew-probe":
+            import clock_slew_probe
+
+            clock_slew_probe.run(call, exited, wait_for)
         else:
-            run(cdp_pipe(command, response), exited, wait_for, lambda: os_input_control(pid, env))
+            run(call, exited, wait_for, lambda: os_input_control(pid, env))
 
 
 def main(args):
@@ -1312,13 +1336,15 @@ def main(args):
     if WINDOWS and args and args[0] == "--relay-debugger-pipe":
         relay_windows_debugger_pipe(args[1:])
         return
-    if len(args) == 2 and args[0] in ("--input-origin-probe", "--clock-step-probe"):
+    if len(args) == 2 and args[0] in ("--input-origin-probe", "--clock-step-probe", "--clock-slew-probe"):
         if not WINDOWS:
+            if args[0] == "--clock-slew-probe":
+                raise RuntimeError("the clock slew probe requires Windows")
             assert os.geteuid() != 0 and os.environ.get("DISPLAY"), "use an unprivileged user under Xvfb"
         base = os.environ["RUNNER_TEMP"] if WINDOWS else "/tmp"
         root = Path(tempfile.mkdtemp(prefix="ck-input-origin-", dir=base))
         try:
-            input_origin_session(Path(args[1]), root, clock_step=args[0] == "--clock-step-probe")
+            input_origin_session(Path(args[1]), root, args[0])
         except Exception:
             print_evidence(root)
             raise

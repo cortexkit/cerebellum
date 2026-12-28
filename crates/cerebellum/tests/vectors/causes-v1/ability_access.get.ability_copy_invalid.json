@@ -1,0 +1,1 @@
+{"causes":[{"code":"ability_copy_invalid","group":"other"}],"message":"The local copy of this ability is missing or didn't pass verification.","outcome":"ability_copy_invalid","remedy":"Remove the ability and reinstall it from the Catalog page."}

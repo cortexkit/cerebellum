@@ -7,14 +7,23 @@
 //!
 //! A sentence says what it means for the person and what to do, and it's the same on every
 //! system.
+//!
+//! Every sentence also has a code, from which an app makes the sentence in the person's
+//! language. Several things can be wrong at once: the sentence is only about the worst, and
+//! the codes are about all of them.
 
-use subc_protocol::session::ModuleControlResponse;
+use std::collections::BTreeSet;
+
+use cortexkit_causes::Causes;
+use subc_protocol::session::{HealthAnswer, ModuleControlResponse};
+
+use crate::causes::{self, Code};
 
 macro_rules! sentences {
     ($($(#[$about:meta])* $name:ident => $text:expr,)+) => {
         /// A sentence for the person. **The order decides:** if several things are wrong at
         /// once, the first one in this list is shown.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub(crate) enum Sentence {
             $($(#[$about])* $name,)+
         }
@@ -41,34 +50,34 @@ macro_rules! sentences {
 // 4. Something is slow. That often ends by itself.
 sentences! {
     // 1. What still happens.
-    RemovalRefused => "A permission that you removed still counts on this computer, because the removal couldn't be saved, and trying again won't help. Ask for help.",
+    RemovalRefused => "A permission that you revoked still counts on this computer, because that couldn't be saved, and trying again won't help. Ask for help.",
     ChangeNotSaved => "A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full.",
-    RemovalUnfinished => "A permission that you removed may still count on this computer, and what you allowed on cards waits for that. If this lasts longer than a few minutes, restart Connected Devices.",
+    RemovalUnfinished => "A permission that you revoked may still count on this computer, and what you allowed on cards waits for that. If this lasts longer than a few minutes, restart Connected Devices.",
     DenyUnread => "A \"Don't allow\" for several computers isn't applied on this one, because this version of Browser and Computer Use can't read it. Update Browser and Computer Use.",
     DenyOfAnotherGroup => "A \"Don't allow\" that you gave for several computers no longer counts on this one, because it isn't in that group of computers any more.",
     DenyWithoutEffect => "A \"Don't allow\" for several computers has no effect here, or only in part. For several computers you can only refuse emails with Apple Mail, and only from all accounts at once.",
 
     // What may still happen.
     PermissionsWereOpen => "Other accounts on this computer could change your saved permissions. That is closed now. Look through your permissions in Alfonso, because another account may have changed them.",
-    SignerUnread => "What you allow, don't allow or remove with one of your phones or computers may not count here yet, because this version can't check it. Update Browser and Computer Use.",
-    KeyBookGone => "Connected Devices hasn't answered for a while, so this computer doesn't hear what you allow, don't allow or remove on your others. If this lasts, restart Connected Devices.",
-    DatedAhead => "A permission, a removal or a \"Don't allow\" doesn't count here yet, because its date lies ahead. Check that the clocks of your computers and phones are right.",
+    SignerUnread => "What you allow, don't allow or revoke with one of your phones or computers may not count here yet, because this version can't check it. Update Browser and Computer Use.",
+    KeyBookGone => "Connected Devices hasn't answered for a while, so this computer doesn't hear what you allow, don't allow or revoke on your others. If this lasts, restart Connected Devices.",
+    DatedAhead => "Something that you allowed, revoked or don't allow doesn't count here yet, because its date lies ahead. Check that the clocks of your computers and phones are right.",
     /// Removals come from Approvals over the message service.
-    BusUnreachable => "Browser and Computer Use can't reach CortexKit's message service, so a permission that you remove may still count for a while. If this lasts, restart the computer.",
+    BusUnreachable => "Browser and Computer Use can't reach CortexKit's message service, so a permission that you revoke may still count for a while. If this lasts, restart the computer.",
 
     // What the person allowed and what doesn't count.
     PermissionsUnsafe => "Your saved permissions don't count at the moment, because other accounts on this computer could change their files. To see what to do: `ck doctor`",
     PermissionsUnreadable => "Your saved permissions can't be read, so your Fonsos ask again for what you had allowed. To see what's wrong: `ck doctor`",
-    RemovalNewer => "What you allowed on cards doesn't count here, because this version can't read something that you removed. Update Browser and Computer Use.",
-    RemovalNotSaved => "What you allowed on cards doesn't count yet, because something that you removed couldn't be saved. Check that the disk isn't full.",
-    RemovalsUnreachable => "What you allowed on cards doesn't count yet, because Browser and Computer Use can't find out what you removed. If this lasts, restart the computer.",
-    RemovalsStillChecked => "What you allowed on cards doesn't count yet, because Browser and Computer Use is still checking what you removed. If this lasts, restart the computer.",
+    RemovalNewer => "What you allowed on cards doesn't count here, because this version can't read something that you revoked. Update Browser and Computer Use.",
+    RemovalNotSaved => "What you allowed on cards doesn't count yet, because something that you revoked couldn't be saved. Check that the disk isn't full.",
+    RemovalsUnreachable => "What you allowed on cards doesn't count yet, because Browser and Computer Use can't find out what you revoked. If this lasts, restart the computer.",
+    RemovalsStillChecked => "What you allowed on cards doesn't count yet, because Browser and Computer Use is still checking what you revoked. If this lasts, restart the computer.",
     PermissionChangeInterrupted => "A change to your permissions was interrupted, so what you allow for websites and apps has to wait. Restart Browser and Computer Use: `ck module restart cerebellum`",
     SharedUnreadable => "Permissions shared between your computers can't be read, so none counts here, and on a Mac no email goes out. Restart Browser and Computer Use: `ck module restart cerebellum`",
     SharedNewer => "A newer version saved the permissions shared between your computers, so none of them counts here, and on a Mac no Fonso can send emails. Update Browser and Computer Use.",
     SharedNotOpened => "The permissions shared between your computers couldn't be saved, so none of them counts here, and on a Mac no Fonso can send emails. Check that the disk isn't full.",
-    SharedFileMissing => "The permissions shared between your computers are missing here, so none of them counts. If this lasts longer than a few minutes, restart Connected Devices.",
-    SharedPaused => "Permissions shared between your computers don't count here until every removal has arrived, so your Fonsos ask again. If this lasts, check that this computer is online.",
+    SharedFileMissing => "The permissions shared between your computers are missing here, so none of them counts, and on a Mac no Fonso can send emails. If this lasts longer than a few minutes, restart Connected Devices.",
+    SharedPaused => "Permissions shared between your computers don't count here until everything that you revoked has arrived, so your Fonsos ask again. If this lasts, check that this computer is online.",
     EmailStillHandedOver => "What you allowed on cards doesn't count yet, because Apple Mail is still busy with an email. If this lasts longer than a few minutes, quit Mail and open it again.",
 
     // 2. What was left behind.
@@ -88,25 +97,131 @@ sentences! {
     ChromeNotListened => "Your Fonsos can't reach your Chrome, because the connection for the Alfonso extension couldn't be opened. If this lasts, restart the computer.",
     PrivateRecordUnreadable => "The record of private content that your Fonsos have read can't be read, so everything counts as private for now. To see what's wrong: `ck doctor`",
     PermissionsCantBeSaved => "Nothing that you allow can be saved, because the ID of this computer can't be read, so your Fonsos ask every time. Restart the computer. If that doesn't help, ask for help.",
-    SharedNearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Removing permissions frees no room, so ask for help before it's full.",
+    SharedNearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Revoking permissions frees no room, so ask for help before it's full.",
 
     // 4. What is slow.
     ActionDoesntEnd => cerebellum_core::health::ACTION_DOESNT_END,
     ActionTakesLong => cerebellum_core::health::ACTION_TAKES_LONG,
     AnswersSlowly => cerebellum_core::health::ANSWERS_SLOWLY,
     SavesSlowly => "Browser and Computer Use can save only very slowly, so some actions of your Fonsos are turned down. If this lasts, check that the disk isn't full, and restart the computer.",
+    ActivityLogUnavailable => cerebellum_core::activity::TROUBLE_SENTENCE,
 }
 
-/// Show this sentence, unless the report has one that matters more. A sentence that isn't in
-/// the list matters less than any that is.
-pub(crate) fn show(report: &mut ModuleControlResponse, sentence: Sentence) {
-    let ModuleControlResponse::HealthCheck { summary, .. } = report else {
-        return;
-    };
-    let place = |text: &str| Sentence::ALL.iter().position(|other| other.text() == text);
-    let shown = summary.as_deref().and_then(place);
-    if shown.is_none_or(|shown| (sentence as usize) < shown) {
-        *summary = Some(sentence.text().to_owned());
+impl Sentence {
+    /// The same trouble as a fact. Each sentence has a code of its own.
+    pub(crate) const fn code(self) -> Code {
+        match self {
+            Self::RemovalRefused => Code::RemovalRefused,
+            Self::ChangeNotSaved => Code::SharedChangeNotSaved,
+            Self::RemovalUnfinished => Code::RemovalUnfinished,
+            Self::DenyUnread => Code::DenyUnread,
+            Self::DenyOfAnotherGroup => Code::DenyOfAnotherGroup,
+            Self::DenyWithoutEffect => Code::DenyWithoutEffect,
+            Self::PermissionsWereOpen => Code::PermissionsWereOpen,
+            Self::SignerUnread => Code::SignerUnread,
+            Self::KeyBookGone => Code::ConnectedDevicesSilent,
+            Self::DatedAhead => Code::PermissionDatedAhead,
+            Self::BusUnreachable => Code::MessageServiceUnreachable,
+            Self::PermissionsUnsafe => Code::PermissionFilesUnsafe,
+            Self::PermissionsUnreadable => Code::PermissionsUnreadable,
+            Self::RemovalNewer => Code::RemovalNewer,
+            Self::RemovalNotSaved => Code::RemovalNotSaved,
+            Self::RemovalsUnreachable => Code::RemovalsUnreachable,
+            Self::RemovalsStillChecked => Code::RemovalsStillChecked,
+            Self::PermissionChangeInterrupted => Code::PermissionChangeInterrupted,
+            Self::SharedUnreadable => Code::SharedPermissionsUnreadable,
+            Self::SharedNewer => Code::SharedPermissionsNewer,
+            Self::SharedNotOpened => Code::SharedPermissionsNotOpened,
+            Self::SharedFileMissing => Code::SharedPermissionsMissing,
+            Self::SharedPaused => Code::SharedPermissionsPaused,
+            Self::EmailStillHandedOver => Code::EmailStillHandedOver,
+            Self::BrowserLeft => Code::DeletedFonsoBrowserLeft,
+            Self::MailTextLeftWithoutPermission => Code::MailTextLeftNoPermission,
+            Self::MailTextLeft => Code::MailTextLeft,
+            Self::CortexKitTooOld => Code::ServiceTooOld,
+            Self::SettingsRefused => Code::SettingsRefused,
+            Self::SettingsMissing => Code::SettingsMissing,
+            Self::StillStarting => Code::StillStarting,
+            Self::MovesUnreadable => Code::MovesUnreadable,
+            Self::CallsNotSaved => Code::CallsNotSaved,
+            Self::CardsNewer => Code::CardsNewer,
+            Self::CardsUnreadable => Code::CardsUnreadable,
+            Self::ChromeNotListened => Code::ChromeNotListened,
+            Self::PrivateRecordUnreadable => Code::PrivateRecordUnreadable,
+            Self::PermissionsCantBeSaved => Code::ComputerIdMissing,
+            Self::SharedNearlyFull => Code::SharedPermissionsNearlyFull,
+            Self::ActionDoesntEnd => Code::ActionDoesntEnd,
+            Self::ActionTakesLong => Code::ActionTakesLong,
+            Self::AnswersSlowly => Code::AnswersSlowly,
+            Self::SavesSlowly => Code::SavesSlowly,
+            Self::ActivityLogUnavailable => Code::ActivityNotSaved,
+        }
+    }
+}
+
+/// A health report while it's put together, with everything in it that is wrong for the
+/// person. The report itself has only one sentence for them.
+#[derive(Clone, Debug)]
+pub(crate) struct Report {
+    pub(crate) response: ModuleControlResponse,
+    holding: BTreeSet<Sentence>,
+}
+
+impl From<ModuleControlResponse> for Report {
+    fn from(response: ModuleControlResponse) -> Self {
+        Self {
+            response,
+            holding: BTreeSet::new(),
+        }
+    }
+}
+
+impl Report {
+    /// The report of the core crate, which has three sentences of its own.
+    pub(crate) fn of(health: &crate::HealthState) -> Self {
+        let (response, sentences) = health.report_with_sentences();
+        let of_text = |text: &&str| Sentence::ALL.iter().find(|other| other.text() == *text);
+        let holding = sentences.iter().filter_map(of_text).copied().collect();
+        Self { response, holding }
+    }
+
+    /// Show this sentence, unless the report has one that matters more. A sentence that isn't
+    /// in the list matters less than any that is.
+    pub(crate) fn show(&mut self, sentence: Sentence) {
+        self.also(sentence);
+        let ModuleControlResponse::HealthCheck { summary, .. } = &mut self.response else {
+            return;
+        };
+        let place = |text: &str| Sentence::ALL.iter().position(|other| other.text() == text);
+        let shown = summary.as_deref().and_then(place);
+        if shown.is_none_or(|shown| (sentence as usize) < shown) {
+            *summary = Some(sentence.text().to_owned());
+        }
+    }
+
+    /// This is wrong as well, and the report already has a sentence that matters more.
+    pub(crate) fn also(&mut self, sentence: Sentence) {
+        self.holding.insert(sentence);
+    }
+
+    /// Everything that is wrong for the person, the worst first, or `None` if nothing is. The
+    /// first one says the same as the `summary`.
+    pub(crate) fn causes(&self) -> Option<Causes> {
+        causes::of_codes(self.holding.iter().map(|sentence| sentence.code()))
+    }
+
+    /// The report as it's sent, with everything that is wrong as facts beside the one sentence.
+    pub(crate) fn into_answer(self) -> HealthAnswer {
+        let report = self
+            .response
+            .health_report()
+            .expect("a report is made of a health report");
+        HealthAnswer::new(report).with_causes(self.causes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_response(self) -> ModuleControlResponse {
+        self.response
     }
 }
 

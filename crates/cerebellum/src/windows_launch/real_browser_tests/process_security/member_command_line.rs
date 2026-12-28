@@ -1,6 +1,8 @@
 use std::{io, path::PathBuf};
 
-const RETRIES: usize = 5;
+/// Twenty milliseconds lie between two reads. On a busy computer a process can take more
+/// than a second to end.
+const RETRIES: usize = 150;
 
 #[derive(Debug)]
 pub(super) enum CommandLine {

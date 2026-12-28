@@ -27,10 +27,9 @@ const JOURNAL_SCHEMA_VERSION: u64 = 5;
 const POSITIONED_JOURNAL_SCHEMA_VERSION: u64 = 4;
 const ORIGIN_JOURNAL_SCHEMA_VERSION: u64 = 3;
 
-/// The journal file format, shared by every audit journal this module keeps
-/// (browser, computer and launch): they are written and read by this one
-/// storage, so they rise and fall together. Its version is the newest one read
-/// here; a save raises the floor only to the version it writes.
+/// The audit-journal envelope used by browser launches and understood by the
+/// legacy activity importer. This constant names the newest readable version;
+/// a save raises the floor only to the version it writes.
 pub const AUDIT_JOURNAL_FORMAT: DurableFormat =
     DurableFormat::new("audit-journal", JOURNAL_SCHEMA_VERSION);
 const LEGACY_JOURNAL_SCHEMA_VERSION: u64 = 1;
@@ -136,12 +135,15 @@ impl FilesystemJournalStorage {
         self
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn format_floor(&self) -> &FormatFloor {
-        &self.floor
+    /// Read finalized rows without probing, recovering or writing the journal.
+    pub fn load_finalized_export(&self) -> Result<String, StorageError> {
+        let state = self.load()?;
+        let bytes: Vec<u8> = state
+            .entries
+            .into_values()
+            .flat_map(|entry| entry.bytes)
+            .collect();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// Create and verify the journal directory before capabilities are offered.
@@ -670,7 +672,7 @@ fn io_diagnostic(error: io::Error) -> super::IoDiagnostic {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{FilesystemJournalStorage, JournalStorage, JOURNAL_SCHEMA_VERSION};
@@ -1198,7 +1200,7 @@ mod tests {
     fn a_journal_outside_the_data_home_raises_no_floor() {
         let directory = TemporaryDirectory::new("floor-isolated");
         let storage = FilesystemJournalStorage::new(directory.join("journal.json"));
-        assert_eq!(storage.format_floor().path(), None);
+        assert_eq!(storage.floor.path(), None);
     }
 
     #[test]
@@ -1246,7 +1248,7 @@ mod tests {
 
         let storage = FilesystemJournalStorage::prepare(&path).expect("prepare journal storage");
 
-        assert_eq!(storage.path(), Path::new(&path));
+        assert_eq!(storage.path, path);
         assert!(path.parent().expect("journal parent").is_dir());
         assert_eq!(
             fs::read_dir(path.parent().expect("journal parent"))

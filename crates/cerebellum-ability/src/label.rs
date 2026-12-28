@@ -578,13 +578,25 @@ pub fn clean_mail_label(text: &str) -> Option<String> {
 /// Show an address only when the caller supplied it to tell accounts apart.
 /// Shorten the account name first so the address stays readable when it fits.
 pub fn mail_account_label(name: &str, address: Option<&str>, bytes: usize) -> String {
+    match mail_account_parts(name, address, bytes) {
+        (name, Some(address)) => format!("{name} ({address})"),
+        (name, None) => name,
+    }
+}
+
+/// The name and the address of [`mail_account_label`], each shortened as it is there.
+pub fn mail_account_parts(
+    name: &str,
+    address: Option<&str>,
+    bytes: usize,
+) -> (String, Option<String>) {
     let minimum = mail_name_reserve(name);
     if let Some(address) = address.filter(|_| bytes >= minimum + " ()…".len()) {
         let address = mail_label_prefix(address, bytes - minimum - " ()".len());
         let name = mail_label_prefix(name, bytes - address.len() - " ()".len());
-        format!("{name} ({address})")
+        (name, Some(address))
     } else {
-        mail_label_prefix(name, bytes)
+        (mail_label_prefix(name, bytes), None)
     }
 }
 

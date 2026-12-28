@@ -251,8 +251,7 @@ impl ConnectionWorker {
             {
                 Err(E::unavailable())
             } else {
-                let _scope =
-                    context.map(|context| DriveScope::enter(context.terminal, &context.watch));
+                let _scope = context.map(DriveScope::install);
                 call(process)
             };
             let _ = tx.send(result);
@@ -547,8 +546,7 @@ impl ConnectionWorker {
                     let _ = tx.send(Reply::Done(Err(E::unavailable())));
                     return;
                 }
-                let _scope =
-                    context.map(|context| DriveScope::enter(context.terminal, &context.watch));
+                let _scope = context.map(DriveScope::install);
                 let result = call(driver, &mut |event| {
                     let (ack, wait) = std::sync::mpsc::sync_channel(0);
                     if tx.send(Reply::Input(event, ack)).is_ok() {
@@ -752,7 +750,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
         identity: &BackendNodeIdentity,
         epoch: u64,
         origin: &str,
-        expected: Option<&crate::classification::NonTypeClassificationRecord>,
+        expected: crate::browser_session::ClickExpectation<'_>,
         deadline: u64,
         callback: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -760,7 +758,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
             context.to_owned(),
             identity.clone(),
             origin.to_owned(),
-            expected.cloned(),
+            (expected.0.cloned(), expected.1.cloned()),
         );
         self.input(callback, move |p, callback| {
             p.click_classified(
@@ -768,7 +766,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
                 &identity,
                 epoch,
                 &origin,
-                expected.as_ref(),
+                (expected.0.as_ref(), expected.1.as_ref()),
                 deadline,
                 callback,
             )

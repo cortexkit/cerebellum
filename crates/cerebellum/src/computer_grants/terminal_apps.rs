@@ -10,7 +10,7 @@
 //! files, its published manifest or its package index.
 
 use super::AppCode;
-use cerebellum_ability::label::clean_app_name;
+use crate::consent_card::{Fonso, Phrase};
 use cerebellum_computer::platform::windows_principal::Principal;
 
 /// The operating systems whose apps are identified in different ways.
@@ -498,11 +498,10 @@ pub(crate) fn is_terminal(identity: &str, code: &dyn AppCode) -> bool {
 }
 
 /// What a terminal's card says in addition to every other app's.
-pub(super) fn warning(agent: Option<&str>) -> String {
-    let agent = agent
-        .and_then(clean_app_name)
-        .unwrap_or_else(|| "a Fonso".into());
-    format!("In a terminal, {agent} can run any command as you.")
+pub(super) fn warning(fonso: Option<&Fonso>) -> Phrase {
+    Phrase::TerminalRunsCommands {
+        fonso: fonso.cloned(),
+    }
 }
 
 /// A terminal as this computer's system identifies it, for tests of the rules.

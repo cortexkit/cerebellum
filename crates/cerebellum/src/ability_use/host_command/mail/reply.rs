@@ -18,11 +18,12 @@ use tokio::time::Instant;
 use super::{
     kind::{Kind, Request},
     place::{self, Drafts},
-    send::{Card, Note},
+    send::Card,
     Adapter, Budget, Context, MailDraft, MailError, Refusal, Window,
 };
 use crate::{
     ability_grants::{GuardRefusal, InvocationGuard},
+    consent_card::Phrase,
     mail_address::{
         cursor::GrantDigest,
         reads::{Limits, Reader},
@@ -163,6 +164,30 @@ impl Reply {
     }
 }
 
+/// The card for a reply about whose original email these signs are known.
+pub(super) fn card(signs: &[Sign], quoted: bool) -> Card {
+    let note = signs
+        .iter()
+        .map(|sign| match sign {
+            Sign::Unchecked => Phrase::EmailNotChecked,
+            Sign::NotProven => Phrase::EmailSenderNotProven,
+            Sign::Automatic => Phrase::EmailLooksAutomatic,
+            Sign::Answered => Phrase::EmailAlreadyAnswered,
+        })
+        .collect();
+    let original = (Phrase::OriginalEmail, Phrase::MailAddsItBelow);
+    Card {
+        title: Phrase::ReplyToThisEmail,
+        prompt: Phrase::AskToSendThisReply,
+        operation: "mail.reply",
+        send: Phrase::Reply,
+        decline: Phrase::DontReply,
+        lifetime: Duration::from_secs(30 * 60),
+        note,
+        facts: quoted.then_some(original).into_iter().collect(),
+    }
+}
+
 impl Kind for Reply {
     const ADDS_RECIPIENTS: bool = false;
     const ALLOWS_COUNT: bool = false;
@@ -205,34 +230,7 @@ impl Kind for Reply {
     }
 
     fn card(&self) -> Card {
-        let note = self
-            .signs
-            .iter()
-            .map(|sign| {
-                let (code, text) = match sign {
-                    Sign::Unchecked => ("unchecked", texts::NOTE_UNCHECKED),
-                    Sign::NotProven => ("not_proven", texts::NOTE_NOT_PROVEN),
-                    Sign::Automatic => ("automatic", texts::NOTE_AUTOMATIC),
-                    Sign::Answered => ("answered", texts::NOTE_ANSWERED),
-                };
-                Note {
-                    code,
-                    label: texts::REPLY_NOTE,
-                    text,
-                }
-            })
-            .collect();
-        let quoted = (texts::REPLY_ORIGINAL, texts::REPLY_ORIGINAL_BELOW);
-        Card {
-            title: texts::REPLY_TITLE,
-            prompt: texts::REPLY_PROMPT,
-            operation: "mail.reply",
-            send: texts::REPLY_SEND,
-            decline: texts::REPLY_DECLINE,
-            lifetime: Duration::from_secs(30 * 60),
-            note,
-            facts: self.original.quoted.then_some(quoted).into_iter().collect(),
-        }
+        card(&self.signs, self.original.quoted)
     }
 
     async fn look_again(&mut self, cutoff: Instant) -> Result<(), Refusal> {

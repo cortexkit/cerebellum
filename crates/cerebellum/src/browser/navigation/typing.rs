@@ -1,7 +1,7 @@
 use super::*;
 use crate::browser_type::{
     BrowserTypeDriver, BrowserTypeExecutor, BrowserTypeRequest, BrowserTypeResult,
-    RecordingAuthorizer, RecordingJournal, TypeDispatch, TypeDriverError, TypeGeometry, TypeTarget,
+    RecordingAuthorizer, TypeDispatch, TypeDriverError, TypeGeometry, TypeTarget,
 };
 
 pub(super) const TYPE_CLEAR_SOURCE: &str = include_str!("../../../../../extension/type-clear.mjs");
@@ -24,6 +24,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .ensure_attached(context_key, deadline, &mut clock)
             .is_err()
         {
+            self.check_window_open()?;
             return Ok(BrowserTypeResult::NotReady {
                 reason_code: "type_attachment_not_ready".into(),
                 command_sent: None,
@@ -40,24 +41,51 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             clear_key_attempted: false,
             text_missed: false,
             runtime_enabled: false,
+            input_sent: false,
+            focused: false,
+            words_changed: None,
         };
         let snapshot = match adapter.observe_type_target() {
             Ok(snapshot) => snapshot,
-            Err(error) => return Ok(crate::browser_type::observation_failure(&error)),
+            Err(error) => {
+                adapter.driver.check_window_open()?;
+                if let Some(result) = adapter.words_changed() {
+                    return Ok(result);
+                }
+                return Ok(crate::browser_type::observation_failure(&error));
+            }
         };
         let mut request = BrowserTypeRequest::new("ref", "snapshot", text);
         request.replace = clear_first;
-        // The caller authorized and journaled this dispatch before it reached
-        // the driver. The executor runs here only to re-check the target
-        // before and after focus, so it gets throwaway in-memory journal and
-        // authorizer stand-ins: no second journal record, no stored text.
+        // The caller selected the grant before driving the page. Recheck it
+        // at each step without authorizing a different target after focus.
+        let context = crate::browser_session::drive_context();
+        let direct = cerebellum_core::dispatch_witness::DispatchWitness::armed();
         let mut result = BrowserTypeExecutor::execute(
             &mut adapter,
-            &mut RecordingJournal::default(),
+            || {
+                crate::browser::activity::admit(
+                    context
+                        .as_ref()
+                        .and_then(|context| context.terminal.as_deref()),
+                    context
+                        .as_ref()
+                        .and_then(|context| context.grants.as_deref()),
+                    context.as_ref().map_or(&direct, |context| &context.witness),
+                    || true,
+                )
+            },
             &mut RecordingAuthorizer::allowing(),
             &snapshot,
             &request,
         );
+        if let Err(closed) = adapter.driver.check_window_open() {
+            return Err(if adapter.input_sent {
+                NavigationDriveError::ClickUnconfirmed
+            } else {
+                closed
+            });
+        }
         match &mut result {
             BrowserTypeResult::NotReady {
                 reason_code,
@@ -70,11 +98,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             }
             _ => {}
         }
-        Ok(result)
+        Ok(adapter.words_changed().unwrap_or(result))
     }
 }
 
 struct TypeAdapter<'a, IO: CdpPipeIo> {
+    focused: bool,
+    words_changed: Option<shown::Changed>,
     driver: &'a mut CdpNavigationDriver<IO>,
     context_key: &'a str,
     target: &'a TypeDispatch,
@@ -86,9 +116,21 @@ struct TypeAdapter<'a, IO: CdpPipeIo> {
     /// The text was sent, but the field's document never saw it.
     text_missed: bool,
     runtime_enabled: bool,
+    input_sent: bool,
 }
 
 impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
+    fn words_changed(&mut self) -> Option<BrowserTypeResult> {
+        let change = self.words_changed.take()?;
+        Some(BrowserTypeResult::TargetChanged {
+            remedy: if self.focused {
+                change.after_focus()
+            } else {
+                change.remedy()
+            },
+            focused: self.focused,
+        })
+    }
     fn type_clear_state(&mut self, object_id: &str, mode: &str) -> Result<Value, TypeDriverError> {
         let declaration = TYPE_CLEAR_SOURCE.trim_start_matches("export default ");
         let reply = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":declaration,"returnByValue":true,"arguments":[{"value":mode}]}))?;
@@ -165,6 +207,8 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
             }
             _ => "type_focus_not_ready",
         };
+        let input_sent = &mut self.input_sent;
+        let mut dispatched = || *input_sent |= method.starts_with("Input.");
         let response = self
             .driver
             .command_response(
@@ -173,7 +217,7 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
                 Some(attachment.session_id),
                 self.deadline,
                 None,
-                None,
+                Some(&mut dispatched),
                 &mut self.clock,
             )
             .map_err(|_| {
@@ -235,6 +279,14 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
         {
             return Err(TypeDriverError::new("classification_changed"));
         }
+        if let Err(change) = shown::check(
+            &nodes,
+            self.target.identity.backend_node_id,
+            self.target.shown.as_ref(),
+        ) {
+            self.words_changed = Some(change);
+            return Err(TypeDriverError::new("classification_changed"));
+        }
         let node = nodes
             .iter()
             .find(|node| node.backend_node_id == self.target.identity.backend_node_id)
@@ -286,7 +338,11 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
         })
     }
 
-    fn focus_type_target(&mut self, _: &str) -> Result<(), TypeDriverError> {
+    fn focus_type_target(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        _: &str,
+    ) -> Result<(), TypeDriverError> {
         // Emulate document focus without activating Chrome or raising its window.
         // Separate frame targets have their own sessions and need their own setting.
         let session = self
@@ -305,10 +361,15 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
             "DOM.focus",
             serde_json::json!({"backendNodeId":self.target.identity.backend_node_id}),
         )?;
+        self.focused = true;
         Ok(())
     }
 
-    fn select_type_target_contents(&mut self, _: &str) -> Result<(), TypeDriverError> {
+    fn select_type_target_contents(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        _: &str,
+    ) -> Result<(), TypeDriverError> {
         let object_id = self.resolve_field()?;
         let state = self.type_clear_state(&object_id, "prepare")?;
         let kind = state["kind"]
@@ -330,7 +391,12 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
         Ok(())
     }
 
-    fn insert_type_text(&mut self, _: &str, text: &str) -> Result<(), TypeDriverError> {
+    fn insert_type_text(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        _: &str,
+        text: &str,
+    ) -> Result<(), TypeDriverError> {
         // The executor has rechecked the page document and target classification
         // after selecting. Only now may deleting the selection change the value.
         //

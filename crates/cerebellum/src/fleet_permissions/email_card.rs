@@ -1,5 +1,5 @@
-//! "Always allow emails to …" on the card about one email, as a permission for all of the
-//! person's computers.
+//! "Send, and always allow … to email …" on the card about one email, as a permission
+//! for all of the person's computers.
 
 use std::collections::BTreeMap;
 

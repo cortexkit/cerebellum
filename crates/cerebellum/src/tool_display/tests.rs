@@ -1716,10 +1716,8 @@ async fn finder_target_records_its_resolved_bundle_id_not_its_display_name() {
         pid: 101,
         frontmost: true,
     }]);
-    let computer = computer_capability::ComputerPlane::<InMemoryCaptureBackend, _, _, _>::new(
-        computer_support::audit(),
-    )
-    .with_app_state_source(desk.source());
+    let computer = computer_capability::ComputerPlane::<InMemoryCaptureBackend>::new()
+        .with_app_state_source(desk.source());
     let planes = planes();
     let facts = install(&planes);
     let mut request = request();
@@ -1876,11 +1874,10 @@ async fn unconfirmed_fronting_restore_is_an_error_in_the_delivered_display_recor
     call["arguments"] =
         json!({"action":"keys", "target":"com.example.Editor", "keys":["command","a"]});
     planes.routes.display.arm(&frame(call), &facts).unwrap();
-    let reply = cerebellum_computer::audit::FinalFrontingResult::new(json!({
+    let reply = json!({
         "outcome":"restore_failed", "effect_status":"not_dispatched",
         "fronting":{"fronted":false,"restore":"failed","purpose":"needs_front","mode":"background"}
-    }))
-    .into_value();
+    });
     deliver(&planes, reply).await;
     let writes = planes.routes.display.recorded();
     assert_eq!(writes[0].body["outcome"], "error");

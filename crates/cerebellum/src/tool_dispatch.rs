@@ -15,6 +15,27 @@ pub(super) async fn capture_browser_login(
     request: &login_capture::CaptureRequest,
     call_key: &str,
 ) -> Value {
+    browser::activity::record(
+        &planes.activity,
+        &facts.identity,
+        facts.flow_id.as_deref(),
+        "browser.capture_login",
+        None,
+        async {
+            capture_browser_login_inner(planes, facts, writer, address, request, call_key).await
+        },
+    )
+    .await
+}
+
+async fn capture_browser_login_inner(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    writer: &mpsc::Sender<Frame>,
+    address: (u16, u32, u64),
+    request: &login_capture::CaptureRequest,
+    call_key: &str,
+) -> Value {
     let (channel, epoch, corr) = address;
     if !computer_grants::admits_consent(facts) {
         let why = if facts.flow_id.is_some() {
@@ -102,11 +123,11 @@ pub(super) async fn capture_browser_login(
         biased;
         ready = &mut handed_over => ready.ok(),
         outcome = &mut running => {
-            return journal_capture_outcome(&planes.browser, &facts.identity, outcome).await;
+            return outcome.reply;
         }
     };
     let Some(handoff) = handoff else {
-        return journal_capture_outcome(&planes.browser, &facts.identity, running.await).await;
+        return running.await.reply;
     };
     // A Cancel that came in while the window was being shown is honoured
     // before any settlement obligation is saved.
@@ -115,7 +136,7 @@ pub(super) async fn capture_browser_login(
         .is_some_and(CancelHandle::is_cancelled)
     {
         let _ = handoff.proceed.send(false);
-        return journal_capture_outcome(&planes.browser, &facts.identity, running.await).await;
+        return running.await.reply;
     }
     let principal = journal::call_records::principal_label(facts.principal.as_ref());
     let scope = facts
@@ -137,18 +158,18 @@ pub(super) async fn capture_browser_login(
     .await;
     if !matches!(saved, Ok(Ok(()))) {
         let _ = handoff.proceed.send(false);
-        let _ = journal_capture_outcome(&planes.browser, &facts.identity, running.await).await;
+        let _ = running.await;
         return json!({"outcome":"internal_failure","reason":"call_record_unavailable"});
     }
     // The capture is handed over only once `capture_pending` is this call's
     // reply. Until then a Cancel (or another stop) can still choose the
     // reply, and the capture must then end even though its hold is saved.
     let reply_chosen = capture_pending_chosen(TerminalArbiter::current(), cancel_for_handover);
-    let browser = Arc::clone(&planes.browser);
+    let activity = planes.activity.clone();
     let identity = facts.identity.clone();
+    let flow = facts.flow_id.clone();
+    let capture_origin = handoff.origin.clone();
     let calls = Arc::clone(&planes.calls);
-    #[cfg(test)]
-    let journal_finalization = planes.capture.take_journal_finalization();
     #[cfg(test)]
     let module = Arc::clone(&planes.capture);
     tokio::spawn(async move {
@@ -162,8 +183,20 @@ pub(super) async fn capture_browser_login(
             module.note_detached();
         }
         // A capture stopped here ends as cancelled, which settles the saved
-        // hold as interrupted.
-        let outcome = running.await;
+        // hold as interrupted. The call's own record ended with the handover, so
+        // the capture's end gets one, too.
+        let outcome = browser::activity::record(
+            &activity,
+            &identity,
+            flow.as_deref(),
+            "browser.capture_login",
+            None,
+            async {
+                browser::activity::at(&capture_origin);
+                running.await
+            },
+        )
+        .await;
         let ending = if outcome.deposit_unknown {
             journal::call_records::HandoffEnding::Unknown
         } else {
@@ -173,12 +206,8 @@ pub(super) async fn capture_browser_login(
             calls.finish_handoff(&principal, &key, ending, wall_clock_ms())
         })
         .await;
-        // Audit congestion must not hold back the capture's already-known result.
-        let _ = journal_capture_outcome(&browser, &identity, outcome).await;
         #[cfg(test)]
-        if let Some(finalized) = journal_finalization {
-            let _ = finalized.send(());
-        }
+        module.note_detached_settlement();
     });
     let mut reply = json!({
         "outcome":"capture_pending", "origin":handoff.origin,
@@ -228,24 +257,6 @@ fn capture_ending(reply: &Value) -> journal::call_records::HandoffEnding {
         ) => HandoffEnding::SessionInvalid,
         _ => HandoffEnding::HandoffInterrupted,
     }
-}
-
-async fn journal_capture_outcome(
-    browser: &BrowserPlane,
-    identity: &RouteIdentity,
-    outcome: login_capture::CaptureOutcome,
-) -> Value {
-    // A deposit already made stays in the vault when this record cannot be
-    // written: the vault cannot be asked to withdraw it, and its own audit
-    // row, bound to the consent card's id, still describes it.
-    if browser
-        .journal_login_capture(identity, outcome.journal)
-        .await
-        .is_err()
-    {
-        return json!({"outcome":"internal_failure","reason":"journal_unavailable"});
-    }
-    outcome.reply
 }
 
 /// Direct callers skip processing approval answers and resuming waiting calls.
@@ -2479,20 +2490,31 @@ pub(super) async fn serve_browser_with_consent(
     arguments: &Value,
     park_limit: Duration,
 ) -> Result<Value, cerebellum_computer::platform::vocabulary::CapabilityResultValidationError> {
-    let mut reply = serve_browser_with_consent_inner(
-        planes,
-        facts,
-        conversation_key,
-        request,
-        capability,
-        arguments,
-        park_limit,
+    let (what, detail) = browser::activity::action_label(capability);
+    browser::activity::record(
+        &planes.activity,
+        &facts.identity,
+        facts.flow_id.as_deref(),
+        what,
+        detail,
+        async {
+            let mut reply = Box::pin(serve_browser_with_consent_inner(
+                planes,
+                facts,
+                conversation_key,
+                request,
+                capability,
+                arguments,
+                park_limit,
+            ))
+            .await?;
+            if let Some(store) = planes.management.unified_agent_grants() {
+                browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+            }
+            Ok(reply)
+        },
     )
-    .await?;
-    if let Some(store) = planes.management.unified_agent_grants() {
-        browser::apply_pending_grant_recovery_remedy(&mut reply, store);
-    }
-    Ok(reply)
+    .await
 }
 
 async fn serve_browser_with_consent_inner(
@@ -2513,7 +2535,12 @@ async fn serve_browser_with_consent_inner(
                     planes.management.unified_agent_grants().cloned(),
                     browser::login_press::with_login_press(
                         browser::login_press::may_press(facts),
-                        Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
+                        Box::pin(planes.browser.serve_with_flow(
+                            &facts.identity,
+                            facts.flow_id.as_deref(),
+                            capability,
+                            arguments,
+                        )),
                     ),
                 ),
             ),
@@ -2721,7 +2748,7 @@ async fn serve_browser_with_consent_inner(
     let cancelled = async {
         tokio::select! {
             biased;
-            _ = drain.wait_for(|value| *value) => { draining = true; LetGo::Withdraw },
+            _ = drain.wait_for(|value| *value) => { draining = true; LetGo::Stopping },
             _ = cancel.cancelled() => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
             _ = invocation_ended => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
         }
@@ -2867,7 +2894,7 @@ pub(super) fn in_call_grant_remedy(decision: &str) -> Option<&'static str> {
         "not_put_to_anyone" => Some("the question was shown to no one, and repeating this action puts it to no one either until the caller's consent route can put it to a person"),
         "undeliverable" => Some("the question could not be sent; retry once, and if it fails again the module needs attention"),
         "unrecognized_answer" => Some("the answer was not one this question offered; retry this action to ask again"),
-        "removed_since_asked" => Some("The person removed a permission for this site after this question was asked, so this answer doesn't count. Retry the action to ask again."),
+        "removed_since_asked" => Some("The person revoked a permission for this site after this question was asked, so this answer doesn't count. Retry the action to ask again."),
         _ => None,
     }
 }

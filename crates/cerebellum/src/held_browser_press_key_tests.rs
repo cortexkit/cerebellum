@@ -80,6 +80,7 @@ pub(crate) async fn read_control_at(
             backend_identity: Some(node),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Ok(Box::new(classification)),
         })
         .collect();
@@ -324,9 +325,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
                 ]
             );
             assert!(planes
-                .browser
-                .journal_export_for_test()
-                .await
+                .activity_lines_for_test()
                 .contains("\"key\":\"backspace\""));
         }
     }
@@ -349,16 +348,9 @@ async fn own_press_key_enter_submits_after_approval() {
     assert_eq!(result["outcome"], "ok", "{reply}");
     assert_eq!(result["navigation"], "main_frame", "{reply}");
     assert_eq!(page.submits.load(Ordering::SeqCst), 1);
-    let journal = planes.browser.journal_export_for_test().await;
-    assert!(journal.contains("\"key\":\"enter\""));
-    assert!(journal.contains("\"intent_redacted\":\"press enter\""));
-    let line = journal
-        .lines()
-        .find(|line| line.contains("\"key\":\"enter\""))
-        .unwrap();
-    let old_entry = journal::assert_legacy_key_entry(line);
-    assert_eq!(old_entry.capability, Some(journal::Capability::Click));
-    assert_eq!(old_entry.intent_redacted.as_deref(), Some("press enter"));
+    let log = planes.activity_lines_for_test();
+    assert!(log.contains("\"what\":\"browser.press_key\""), "{log}");
+    assert!(log.contains("\"key\":\"enter\""), "{log}");
 }
 
 #[tokio::test]

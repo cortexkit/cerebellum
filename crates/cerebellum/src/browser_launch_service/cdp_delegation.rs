@@ -344,7 +344,7 @@ macro_rules! delegate_cdp_operations {
             identity: &crate::snapshot_store::BackendNodeIdentity,
             document_epoch: u64,
             current_origin: &str,
-            expected: Option<&crate::classification::NonTypeClassificationRecord>,
+            expected: crate::browser_session::ClickExpectation<'_>,
             deadline_ms: u64,
             input_dispatched: &mut dyn FnMut(crate::browser_session::BrowserInputEvent),
         ) -> Result<crate::browser_session::BrowserClickOutcome, crate::browser_session::ClickDriveError> {

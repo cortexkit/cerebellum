@@ -520,6 +520,10 @@ impl CaptureBrowser for WindowsCaptureBrowser {
         )
     }
 
+    fn has_open_tab(&mut self, deadline_ms: u64) -> Result<bool, CaptureDriveError> {
+        drive(self.process()?.capture_driver().has_open_tab(deadline_ms))
+    }
+
     fn liveness(&mut self) -> BrowserProcessLiveness {
         match &self.process {
             None => BrowserProcessLiveness::Gone,

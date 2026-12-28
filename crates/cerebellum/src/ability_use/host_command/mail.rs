@@ -53,6 +53,8 @@ use kind::{Kind, NewEmail};
 #[cfg(mail_address_reviewed)]
 pub(crate) use reply::ReplyRequest;
 pub(super) use restart::{add_restarted_first, AUTOMATION_TIME};
+#[cfg(all(test, mail_reviewed))]
+pub(crate) use send::sample_cards;
 pub(super) use send::Services as SendServices;
 use text::hold;
 pub(super) use text::Temporary;
@@ -171,10 +173,6 @@ impl Refusal {
             told: Some(NO_MORE_EMAILS),
             ..Self::new(RESTART_NEEDED)
         }
-    }
-
-    pub(super) fn residual_message(&self) -> bool {
-        self.residual.is_some()
     }
 
     pub(super) fn reply(&self) -> Value {
@@ -899,25 +897,25 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             Ok(issue) => issue,
             Err(refusal) => return self.give_up(refusal),
         };
-        let mut issued = false;
+        let mut begun = None;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
             let deadline = time.deadline;
             let wait = Self::permissions_wait(time);
             self.adapter.save(time, target, || {
-                let handoff = issue
+                let (handoff, action) = issue
                     .issue(deadline, wait, None, || Ok(()))
                     .map_err(|why| MailError::IssueRefused(why.code))?;
-                issued = true;
+                begun = Some(action);
                 Ok(handoff)
             })
         });
-        if !issued {
+        let Some(begun) = begun else {
             let error = result.err().unwrap_or(MailError::Failed);
             return self.give_up(error.refusal());
-        }
+        };
         // Once issued, even a failed Save may have taken effect.
-        if result.is_err()
+        let outcome = if result.is_err()
             || self
                 .budget
                 .event(|time| self.adapter.id(time, target))
@@ -926,7 +924,9 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             Outcome::DraftUncertain
         } else {
             self.with_copy(Outcome::Created, sender)
-        }
+        };
+        begun.end(cerebellum_core::activity::Code::new(outcome.code()));
+        outcome
     }
 
     const COMMIT_RESERVE: Duration = A::COMMIT_TIMEOUT.saturating_add(COMMIT_START_MARGIN);
@@ -1076,11 +1076,10 @@ pub(crate) fn remove_leftovers_at_start(planes: &crate::Planes) {
 #[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
 pub(crate) fn connect_restarts(planes: &crate::Planes) {
     let restarts = &planes.management.email_rules.restarts;
-    let journal = crate::mail_restart::journal(
-        Arc::clone(&planes.browser),
-        tokio::runtime::Handle::current(),
+    restarts.connect(
+        Arc::new(native_restart::NativeMail::default()),
+        planes.activity.clone(),
     );
-    restarts.connect(Arc::new(native_restart::NativeMail::default()), journal);
     restarts.resume();
 }
 

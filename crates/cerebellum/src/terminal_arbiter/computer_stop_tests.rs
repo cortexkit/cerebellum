@@ -81,12 +81,6 @@ async fn computer_stop_replies_match_their_frozen_schemas() {
                 "{capability}, flat={flat}, {}, dispatched={dispatched}",
                 cause.name()
             );
-            if action == "list_apps" && matches!(cause, TerminalCause::Cancelled) {
-                if reply.header.ty != FrameType::Error || body["code"] != cause.name() {
-                    failures.push(format!("{case}: expected a route error, got {body}"));
-                }
-                continue;
-            }
             let outcome = if dispatched {
                 "dispatch_outcome_unknown"
             } else {
@@ -104,7 +98,7 @@ async fn computer_stop_replies_match_their_frozen_schemas() {
             } else if matches!(cause, TerminalCause::Deadline) || action == "open_app" {
                 assert_eq!(body["detail"]["dispatched"], false, "{case}: {body}");
             } else if action == "list_apps" {
-                assert_eq!(body, json!({"outcome":"module_draining"}), "{case}");
+                assert_eq!(body, json!({"outcome":cause.name()}), "{case}");
             } else if action == "wait" {
                 assert_eq!(body["attempts"], 0, "{case}: {body}");
             } else if matches!(action, "type" | "keys") {
@@ -114,6 +108,22 @@ async fn computer_stop_replies_match_their_frozen_schemas() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_list_apps_answers_like_cancelled_read_state() {
+    let mut replies = Vec::new();
+    for (action, flat, request) in computer_requests() {
+        if flat && matches!(action, "read_state" | "list_apps") {
+            let reply = stop_computer_call(request, TerminalCause::Cancelled, false).await;
+            assert_eq!(reply.header.ty, FrameType::Response, "{action}: {reply:?}");
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(body["outcome"], "cancelled", "{action}: {body}");
+            replies.push(crate::tool_result::encode(body).unwrap());
+        }
+    }
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0], replies[1]);
 }
 
 fn bound_planes() -> Planes {
@@ -219,12 +229,7 @@ async fn computer_stop_checks_a_cooperative_worker_reply_before_forwarding() {
             };
             let capability = format!("computer.{action}");
             assert!(validate_capability_result(&capability, &invalid).is_err());
-            let expected = if action == "list_apps" && matches!(cause, TerminalCause::Cancelled) {
-                // The arbiter keeps this route Error instead of adopting the worker response.
-                cause.name()
-            } else {
-                "computer_result_schema_violation"
-            };
+            let expected = "computer_result_schema_violation";
             let reply = cooperative_stop_reply(request.clone(), cause, invalid)
                 .await
                 .expect("a cooperative refusal is forwarded");
@@ -261,16 +266,12 @@ async fn cooperative_stop_reply(
     let planes = crate::tests::management_bound_planes(1, 1);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let planes = {
-        use crate::computer_capability::{
-            computer_audit, ComputerPlane, NativeComputerPlatformDriver,
-        };
+        use crate::computer_capability::{ComputerPlane, NativeComputerPlatformDriver};
 
         let mut planes = planes;
-        let audit = computer_audit(crate::JournalPersistence::Isolated).unwrap();
         // This plane ordinarily records malformed replies without withholding
         // them. The test injects a worker reply without calling the driver.
         planes.computer = Ok(Arc::new(ComputerPlane::with_synthetic_driver(
-            audit,
             NativeComputerPlatformDriver::default,
         )));
         planes

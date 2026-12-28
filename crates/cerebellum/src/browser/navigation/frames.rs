@@ -307,6 +307,17 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     }
 
     pub(super) fn observe_frame_session(&mut self, event: &CdpEvent) {
+        if event.session_id.is_none() && event.method == "Target.detachedFromTarget" {
+            if let Some(session) = event
+                .params
+                .as_ref()
+                .and_then(|params| params.get("sessionId"))
+                .and_then(Value::as_str)
+            {
+                self.observe_page_detach(session);
+            }
+            return;
+        }
         let owned = event.session_id.as_ref().is_some_and(|s| {
             self.attachment.as_ref().is_some_and(|a| &a.session_id == s)
                 || self.frame_sessions.values().any(|v| v == s)
@@ -823,6 +834,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             Ok(observation)
         })();
         self.active_frame = None;
+        self.check_window_open()?;
         self.read_frames = Some(allowed);
         result
     }
@@ -990,6 +1002,48 @@ fn frame_local_point(
 }
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
+    pub(super) fn press_client_point<C: NavigationClock>(
+        &mut self,
+        frame_id: &str,
+        position: BrowserClickPosition,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<BrowserClickPosition, NavigationDriveError> {
+        let Some((frame, parent)) = self
+            .frame_documents
+            .iter()
+            .find(|frame| frame.frame_id == frame_id)
+            .and_then(|frame| {
+                self.frame_documents
+                    .iter()
+                    .find(|parent| Some(&parent.frame_id) == frame.parent_id.as_ref())
+                    .map(|parent| (frame, parent))
+            })
+        else {
+            return Ok(position);
+        };
+        if frame.session_id != parent.session_id {
+            return Ok(position);
+        }
+        // CDP input and owner quads share the session's coordinates. The
+        // event in a same-session child starts at the owner's content box.
+        let parent = parent.clone();
+        let owner = self.command(
+            "DOM.getFrameOwner",
+            serde_json::json!({"frameId":frame_id}).as_object().cloned(),
+            Some(parent.session_id.clone()),
+            deadline,
+            None,
+            clock,
+        )?;
+        let backend = owner
+            .get("backendNodeId")
+            .and_then(Value::as_u64)
+            .ok_or(NavigationDriveError::CdpFailure)?;
+        let (quad, viewport) = self.frame_owner_geometry(&parent, backend, deadline, clock)?;
+        frame_local_point(position, quad, viewport)?.ok_or(NavigationDriveError::CdpFailure)
+    }
+
     fn frame_owner_geometry<C: NavigationClock>(
         &mut self,
         parent: &FrameDocument,
@@ -1277,6 +1331,14 @@ mod tests {
                 "DOM.resolveNode" => {
                     json!({"object":{"objectId":if request["params"]["executionContextId"] == 7 { "native-owner" } else { "page-owner" }}})
                 }
+                "Runtime.callFunctionOn" if request["params"]["arguments"][0]["value"] == "arm" => {
+                    json!({"result":{"value":true}})
+                }
+                "Runtime.callFunctionOn"
+                    if request["params"]["arguments"][0]["value"] == "read" =>
+                {
+                    json!({"result":{"value":"reached"}})
+                }
                 "Runtime.callFunctionOn" => {
                     let native = request["params"]["objectId"] == "native-owner";
                     json!({"result":{"value":{"width":if native {300.} else {1.},"height":if native {100.} else {1.}}}})
@@ -1350,6 +1412,7 @@ mod tests {
             frame_document: Some(frame.clone()),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         }
     }

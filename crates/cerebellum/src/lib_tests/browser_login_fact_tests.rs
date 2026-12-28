@@ -25,7 +25,7 @@ async fn only_successful_imports_record_a_signed_in_domain() {
     for ending in ["denied", "hand_off", "transfer_failed"] {
         let result =
             login_import::ImportResult::refusal("https://login.example.com", ending, "retry");
-        let reply = journal_login_import_result(&planes, &identity, result).await;
+        let reply = login_import_reply(&planes, &identity, result).await;
         assert_eq!(reply["outcome"], ending);
         assert!(!signed_in.is_signed_in("agent", "default", "https://account.example.com"));
     }
@@ -34,7 +34,7 @@ async fn only_successful_imports_record_a_signed_in_domain() {
     imported.remedy = None;
     imported.browser = Some("chrome".into());
     imported.rows = 1;
-    let reply = journal_login_import_result(&planes, &identity, imported).await;
+    let reply = login_import_reply(&planes, &identity, imported).await;
     assert_eq!(reply["outcome"], "transferred");
     assert!(signed_in.is_signed_in("agent", "default", "https://account.example.com"));
     assert!(!signed_in.is_signed_in("other-agent", "default", "https://account.example.com"));

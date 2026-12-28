@@ -11,7 +11,6 @@
 use std::collections::BTreeSet;
 
 use cerebellum_computer::{
-    audit::{AuditCapabilityGate, ComputerCapability},
     dispatch::FrozenDispatchRow,
     grounding::{
         ContainmentRung, GroundingPath, GroundingPolicy, GroundingRequirement,
@@ -26,7 +25,7 @@ use cerebellum_computer::{
 };
 use serde_json::Value;
 
-const VOCABULARY: &str = include_str!("../../resources/computer_action_vocabulary-v45.json");
+const VOCABULARY: &str = include_str!("../../resources/computer_action_vocabulary-v46.json");
 
 /// These frozen fields have no per-capability code counterpart to compare.
 ///
@@ -93,54 +92,6 @@ fn implemented_synthetic_paths(capability: &str) -> BTreeSet<SyntheticPath> {
         paths.insert(SyntheticPath::Global);
     }
     paths
-}
-
-/// When a row's audit record must exist relative to the action.
-///
-/// The two required forms are DIFFERENT GUARANTEES and are kept apart. Before
-/// dispatch means the intent is recorded before the machine changes, so an
-/// action that crashes mid-flight still left a statement that it was about to
-/// happen. Before result means the observation is accounted for before anyone
-/// is told about it, which is weaker: nothing was going to change anyway.
-///
-/// Collapsing them would let a row be implemented with the wrong one and still
-/// report agreement — and the wrong one for an actuating row is the weaker one,
-/// which is the direction a mistake naturally takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuditObligation {
-    None,
-    RequiredBeforeDispatch,
-    RequiredBeforeResult,
-}
-
-fn frozen_audit_obligation(row: &Value) -> AuditObligation {
-    match row["audit_obligation"].as_str() {
-        Some("none") => AuditObligation::None,
-        Some("required_before_dispatch") => AuditObligation::RequiredBeforeDispatch,
-        Some("required_before_result") => AuditObligation::RequiredBeforeResult,
-        Some(obligation) => panic!("{obligation} is not a frozen audit obligation"),
-        None => panic!("every audit obligation is a string"),
-    }
-}
-
-fn code_requires_wait_audit() -> AuditObligation {
-    let gate = AuditCapabilityGate {
-        journal_available: true,
-        severity_available: true,
-        custody_available: false,
-        clock_available: false,
-        grant_authority_available: false,
-        redactor_available: false,
-    };
-    if gate.advertised(ComputerCapability::Wait) {
-        // The gate answers whether an audit is required at all, and cannot say
-        // WHEN. Waiting changes nothing, so before-result is the only form its
-        // obligation could take; a row that actuates would need the ordering
-        // read from its dispatch path rather than from this gate.
-        AuditObligation::RequiredBeforeResult
-    } else {
-        AuditObligation::None
-    }
 }
 
 fn frozen_permission_services(row: &Value) -> Vec<PermissionService> {
@@ -257,29 +208,6 @@ fn synthetic_paths_agree_with_the_frozen_vocabulary() {
     }
 }
 
-/// The wait row's audit exception remains explicit: the frozen vocabulary says
-/// it has no audit obligation, while the fail-closed advertisement gate requires
-/// a durable journal obligation. This must fail when the two statements agree.
-#[test]
-fn known_wait_audit_obligation_disagreement_remains_asserted() {
-    let vocabulary: Value = serde_json::from_str(VOCABULARY).expect("the vocabulary parses");
-    let wait = vocabulary["rows"]
-        .as_array()
-        .expect("rows")
-        .iter()
-        .find(|row| row["capability_id"].as_str() == Some("computer.wait"))
-        .expect("the frozen vocabulary contains wait");
-    let frozen = frozen_audit_obligation(wait);
-    let implemented = code_requires_wait_audit();
-
-    assert_eq!(frozen, AuditObligation::None);
-    assert_ne!(
-        frozen, implemented,
-        "wait audit obligations now agree; remove this asserted exception"
-    );
-    assert_eq!(implemented, AuditObligation::RequiredBeforeResult);
-}
-
 /// Platform declarations require exactly the permission services each frozen
 /// row lists. Deriving them from the vocabulary is what keeps a missing service
 /// (for example input monitoring) from being something the driver never probes
@@ -313,54 +241,6 @@ fn the_code_serves_every_capability_the_vocabulary_names() {
             "{capability} is frozen in the vocabulary and unknown to the code"
         );
     }
-}
-
-/// The two required audit obligations stay distinct from one another.
-///
-/// Eight rows require a record BEFORE DISPATCH and one requires it before the
-/// RESULT, and those are different guarantees: the first says the intent was
-/// written down before the machine changed, so an action that dies mid-flight
-/// still left a statement it was about to happen; the second only says an
-/// observation was accounted for before anyone was told, which costs nothing
-/// because nothing was going to change.
-///
-/// Asserted because a reader who sees two names for "an audit is required" has
-/// every reason to simplify them into one, and the collapse is invisible: every
-/// row still reports agreement, and the first implementation of an actuating
-/// row would be free to take the weaker ordering.
-#[test]
-fn the_two_required_audit_obligations_are_not_interchangeable() {
-    let vocabulary: Value = serde_json::from_str(VOCABULARY).expect("the vocabulary parses");
-
-    let mut before_dispatch = 0;
-    let mut before_result = 0;
-    for row in vocabulary["rows"].as_array().expect("rows") {
-        match frozen_audit_obligation(row) {
-            AuditObligation::RequiredBeforeDispatch => before_dispatch += 1,
-            AuditObligation::RequiredBeforeResult => before_result += 1,
-            AuditObligation::None => {}
-        }
-    }
-
-    assert_ne!(
-        AuditObligation::RequiredBeforeDispatch,
-        AuditObligation::RequiredBeforeResult,
-        "the two required obligations compare equal, so no row can be checked \
-         against the ordering it was frozen with"
-    );
-
-    // Absolute counts rather than "at least one of each": a mapping that sent
-    // every row to the same variant would satisfy a presence check.
-    assert_eq!(
-        before_dispatch, 10,
-        "ten actuating rows must record intent before the machine changes"
-    );
-    assert_eq!(
-        before_result, 2,
-        "only the state read, whose image passes through capture custody, and \
-         the application list, which changes nothing, may account for their \
-         record after the fact"
-    );
 }
 
 /// No row declares a semantic scroll path, because nothing implements one.

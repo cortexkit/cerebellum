@@ -477,6 +477,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         &mut self,
         deadline: Instant,
     ) -> Result<(), NavigationDriveError> {
+        self.check_window_open()?;
         if self
             .handoff_evidence
             .as_ref()
@@ -492,7 +493,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             }
             result?;
         }
-        Ok(())
+        self.check_window_open()
     }
 
     pub(crate) fn finish_handoff_evidence(

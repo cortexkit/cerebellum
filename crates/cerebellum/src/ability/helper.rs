@@ -17,7 +17,6 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{
-    journal::Summary,
     serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice},
     Availability, Refusal,
 };
@@ -208,10 +207,8 @@ pub(super) async fn serve(
     lease: &SourceLease,
     request: ReadRequest,
 ) -> ReadResult {
-    let completion = request._reservation.completion();
     let gate = request.gate.clone();
     let result = serve_inner(helpers, lease, request).await;
-    *completion.lock().unwrap() = Some(Summary::from_result(&result));
     if gate.gate.stopped() {
         Ok(None)
     } else {

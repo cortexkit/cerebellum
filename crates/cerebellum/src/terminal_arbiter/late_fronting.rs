@@ -6,7 +6,7 @@ use super::*;
 use crate::computer::dispatch::FrontingBracketHost;
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,7 +122,7 @@ static WATCHES: LazyLock<Mutex<BTreeMap<(usize, u32), Watch>>> = LazyLock::new(M
 mod x11;
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use x11::x11_watch_stop_for_test;
+pub(crate) use x11::{x11_watch_stop_for_test, X11WatchObserver};
 
 struct RegisteredWatch {
     key: (usize, u32),
@@ -368,25 +368,19 @@ impl TakenRestore {
 
 impl Drop for TakenRestore {
     fn drop(&mut self) {
-        let Some(terminal) = self.terminal.take() else {
+        if self.terminal.take().is_none() {
             return;
-        };
-        let recorder = terminal
-            .late_fronting_recorder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let result = catch_unwind(AssertUnwindSafe(|| forgo_unhanded(&self.cell, recorder)));
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| forgo_unhanded(&self.cell)));
         if let Err(payload) = result {
             discard_panic(payload);
         }
     }
 }
 
-fn forgo_unhanded(cell: &Arc<RestoreCell>, recorder: Option<LateFrontingRecorder>) {
+fn forgo_unhanded(cell: &Arc<RestoreCell>) {
     use crate::computer::dispatch::FrontAttemptState;
     let weak = Arc::downgrade(cell);
-    let record = LateRecord::new(cell, recorder);
     let forgo_pending = move || {
         let Some(cell) = weak.upgrade() else { return };
         let (host, lock) = {
@@ -396,7 +390,7 @@ fn forgo_unhanded(cell: &Arc<RestoreCell>, recorder: Option<LateFrontingRecorder
             }
             (inner.host.take(), inner.lock.take())
         };
-        release_and_forgo(host, lock, &record);
+        release_and_forgo(host, lock);
     };
     let mut inner = cell.inner();
     // Close the gate before checking for held input: no new post or front can
@@ -428,102 +422,7 @@ enum Run {
     Cleanup,
 }
 
-#[derive(Clone)]
-struct LateRecord {
-    recorder: Option<LateFrontingRecorder>,
-    target: u32,
-    previous: u32,
-}
-
-type ForgoWrite = (
-    LateFrontingRecorder,
-    Value,
-    cerebellum_computer::audit::AuditPending,
-);
-const FORGO_QUEUE_CAPACITY: usize = 64;
-static JOURNAL_FAILURES: AtomicU64 = AtomicU64::new(0);
-
-/// Process-lifetime count of late focus-cleanup records that could not be
-/// persisted. Health exposes only the count, never journal content or logs.
-pub(crate) fn late_fronting_journal_failures() -> u64 {
-    JOURNAL_FAILURES.load(Ordering::Relaxed)
-}
-
-pub(crate) fn note_late_fronting_journal_failure() {
-    JOURNAL_FAILURES.fetch_add(1, Ordering::Relaxed);
-}
-
-static FORGO_WRITER: LazyLock<Option<std::sync::mpsc::SyncSender<ForgoWrite>>> =
-    LazyLock::new(|| start_forgo_writer().ok().map(|(sender, _)| sender));
-
-fn start_forgo_writer() -> std::io::Result<(
-    std::sync::mpsc::SyncSender<ForgoWrite>,
-    std::thread::JoinHandle<()>,
-)> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<ForgoWrite>(FORGO_QUEUE_CAPACITY);
-    let worker = std::thread::Builder::new()
-        .name("late-fronting-forgo".into())
-        .spawn(crate::thread_entry::protect(move || {
-            for (record, outcome, _pending) in receiver {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| record(outcome))) {
-                    discard_panic(payload);
-                    note_late_fronting_journal_failure();
-                }
-            }
-        }))?;
-    Ok((sender, worker))
-}
-
-fn queue_forgo(
-    sender: &std::sync::mpsc::SyncSender<ForgoWrite>,
-    shutdown: &Arc<cerebellum_computer::audit::AuditShutdown>,
-    record: LateFrontingRecorder,
-    outcome: Value,
-) -> bool {
-    sender.try_send((record, outcome, shutdown.track())).is_ok()
-}
-
-impl LateRecord {
-    fn new(cell: &RestoreCell, recorder: Option<LateFrontingRecorder>) -> Self {
-        Self {
-            recorder,
-            target: cell.target_pid,
-            previous: cell.previous_pid,
-        }
-    }
-
-    fn write(&self, outcome: Option<Value>) {
-        if let (Some(record), Some(outcome)) = (&self.recorder, outcome) {
-            record(outcome);
-        }
-    }
-
-    fn forgo(&self) {
-        RESTORE_FORGONE.fetch_add(1, Ordering::Relaxed);
-        let Some(record) = &self.recorder else { return };
-        let outcome = json!({"cleanup": "restore", "target_pid": self.target,
-            "previous_pid": self.previous, "restore": "failed",
-            "person_input_during_fronting": false, "activation_latency_ms": null});
-        // No persistence wait, even from a drop on a Tokio worker. The
-        // native writer can drain the bounded queue after Tokio shuts down.
-        if !FORGO_WRITER.as_ref().is_some_and(|sender| {
-            queue_forgo(
-                sender,
-                &cerebellum_computer::audit::process_audit_shutdown(),
-                Arc::clone(record),
-                outcome,
-            )
-        }) {
-            note_late_fronting_journal_failure();
-        }
-    }
-}
-
-fn release_and_forgo(
-    host: Option<Box<dyn RestoreHost>>,
-    lock: Option<FrontingLockGuard>,
-    record: &LateRecord,
-) {
+fn release_and_forgo(host: Option<Box<dyn RestoreHost>>, lock: Option<FrontingLockGuard>) {
     for result in [
         catch_unwind(AssertUnwindSafe(|| drop(host))),
         catch_unwind(AssertUnwindSafe(|| drop(lock))),
@@ -532,44 +431,35 @@ fn release_and_forgo(
             discard_panic(payload);
         }
     }
-    record.forgo();
+    RESTORE_FORGONE.fetch_add(1, Ordering::Relaxed);
 }
 
 fn start_with(
-    record: LateRecord,
-    job: impl FnOnce() -> Option<Value> + Send + 'static,
+    job: impl FnOnce() + Send + 'static,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 ) {
-    let worker_record = record.clone();
     let started = spawn(Box::new(move || {
-        // The job releases its host and registration before recording, even
-        // on unwind. Audit persistence must not hold up the next front.
-        match catch_unwind(AssertUnwindSafe(job)) {
-            Ok(outcome) => worker_record.write(outcome),
-            Err(payload) => {
-                discard_panic(payload);
-                worker_record.forgo();
-            }
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(job)) {
+            discard_panic(payload);
+            RESTORE_FORGONE.fetch_add(1, Ordering::Relaxed);
         }
     }));
     if started.is_err() {
-        record.forgo();
+        RESTORE_FORGONE.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 struct Prepared<F> {
-    record: LateRecord,
     job: Option<F>,
 }
 
 impl<F> Prepared<F> {
     fn start(mut self, run: Run)
     where
-        F: FnOnce(Run) -> Option<Value> + Send + 'static,
+        F: FnOnce(Run) + Send + 'static,
     {
         let job = self.job.take().expect("only a prepared watch can start");
         start_with(
-            self.record.clone(),
             move || job(run),
             |work| std::thread::Builder::new().spawn(work).map(drop),
         );
@@ -580,11 +470,11 @@ impl<F> Drop for Prepared<F> {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {
             // An unpolled or aborted waiter still owns its registration and
-            // lock. Release both before recording the forgo.
+            // lock. Release both even when a host's destructor panics.
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(job))) {
                 discard_panic(payload);
             }
-            self.record.forgo();
+            RESTORE_FORGONE.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -592,13 +482,9 @@ impl<F> Drop for Prepared<F> {
 fn launch(
     delivery: Option<Delivery>,
     watch_end: std::time::Instant,
-    record: LateRecord,
-    job: impl FnOnce(Run) -> Option<Value> + Send + 'static,
+    job: impl FnOnce(Run) + Send + 'static,
 ) {
-    let prepared = Prepared {
-        record,
-        job: Some(job),
-    };
+    let prepared = Prepared { job: Some(job) };
     let Some(Delivery { runtime, flushed }) = delivery else {
         // A worker that finishes without choosing a reply has no flush to await.
         prepared.start(Run::Watch);
@@ -633,8 +519,8 @@ pub(super) fn handoff(
     domain: usize,
     route_namespace: usize,
     cause: Option<TerminalCause>,
-    recorder: Option<LateFrontingRecorder>,
     delivery: Option<Delivery>,
+    #[cfg(any(test, all(windows, feature = "desk-probe")))] completed: Option<LateWatchObserver>,
 ) {
     #[cfg(target_os = "linux")]
     let is_x11 = cell.inner().x11_late_pending;
@@ -651,9 +537,8 @@ pub(super) fn handoff(
             already_restored,
         )
     };
-    let record = LateRecord::new(cell, recorder);
     let Some(mut host) = host else {
-        release_and_forgo(None, lock, &record);
+        release_and_forgo(None, lock);
         return;
     };
     let stop = Arc::clone(&cell.pending_watch.stop);
@@ -677,7 +562,7 @@ pub(super) fn handoff(
         }
         Err(payload) => {
             discard_panic(payload);
-            release_and_forgo(Some(host), lock, &record);
+            release_and_forgo(Some(host), lock);
             return;
         }
     };
@@ -694,7 +579,13 @@ pub(super) fn handoff(
         );
         // X11 uses one bounded routine for both modes. Its saved state decides
         // whether to issue a restore or only confirm an earlier request.
-        launch(delivery, watch_end, record, move |_| restore());
+        launch(delivery, watch_end, move |_| {
+            restore();
+            #[cfg(test)]
+            if let Some(completed) = completed {
+                completed(None);
+            }
+        });
         return;
     }
     let Some(registered) = RegisteredWatch::try_new(
@@ -704,14 +595,14 @@ pub(super) fn handoff(
         route_namespace,
         &cell.pending_watch,
     ) else {
-        release_and_forgo(Some(host), lock, &record);
+        release_and_forgo(Some(host), lock);
         return;
     };
     // The prepared watch owns the host and lock even while delivery is pending.
     cell.inner().watch_holds = true;
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     let probe_timing = cell.probe_timing.clone();
-    launch(delivery, watch_end, record, move |run| {
+    launch(delivery, watch_end, move |run| {
         #[cfg(windows)]
         subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
         let _lock = lock;
@@ -728,7 +619,7 @@ pub(super) fn handoff(
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &probe_timing,
         };
-        let ended = crate::computer::dispatch::watch_late_activation_ending(
+        let _ended = crate::computer::dispatch::watch_late_activation_ending(
             &mut adapter,
             previous,
             target,
@@ -737,9 +628,10 @@ pub(super) fn handoff(
             crate::computer::dispatch::LateWatch::WholeWindow { already_restored },
             &|| run == Run::Cleanup || stop.load(Ordering::Acquire) != 0,
         );
-        let (mut restore, latency, mut input) =
-            (ended.restore, ended.first_landing_ms, ended.person_input);
-        let mut coverage_lost = ended.coverage_lost;
+        #[cfg(all(feature = "desk-probe", target_os = "macos"))]
+        let mut restore = _ended.restore;
+        #[cfg(any(test, all(windows, feature = "desk-probe")))]
+        let mut observed = _ended;
         // Closing the route or cleaning up without a flush does not wait for
         // another landing. Put back a target already in front only if input
         // observation still shows the person has not used it.
@@ -752,7 +644,7 @@ pub(super) fn handoff(
             )
         {
             adapter.late_permit = Some(&cleanup_permit);
-            let last = crate::computer::dispatch::watch_late_activation_ending(
+            let _last = crate::computer::dispatch::watch_late_activation_ending(
                 &mut adapter,
                 previous,
                 target,
@@ -761,44 +653,26 @@ pub(super) fn handoff(
                 crate::computer::dispatch::LateWatch::FirstAttempt,
                 &|| stop.load(Ordering::Acquire) == 1,
             );
-            restore = last.restore;
-            coverage_lost = last.coverage_lost;
-            input |= last.person_input;
+            #[cfg(all(feature = "desk-probe", target_os = "macos"))]
+            {
+                restore = _last.restore;
+            }
+            #[cfg(any(test, all(windows, feature = "desk-probe")))]
+            {
+                observed.restore = _last.restore;
+                observed.coverage_lost = _last.coverage_lost;
+                observed.person_input |= _last.person_input;
+            }
         }
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         probe_timing.watch_finished(restore);
-        // No focus operation follows these drops. Slow audit persistence must
-        // not extend the fronting lock or hold up a new call on this app.
         drop(_lock);
         drop(registered);
-        let status = recorded_restore(restore, coverage_lost, input);
-        Some(json!({"cleanup": "restore", "target_pid": target,
-            "previous_pid": previous, "restore": status,
-            "person_input_during_fronting": input,
-            "activation_latency_ms": latency}))
+        #[cfg(any(test, all(windows, feature = "desk-probe")))]
+        if let Some(completed) = completed {
+            completed(Some(observed));
+        }
     });
-}
-
-/// The late watch record's `restore` word. A watch that left focus alone
-/// because the input observer lost coverage records `skipped_coverage`,
-/// distinct from `skipped_person` (observed input) and `skipped_stale`
-/// (focus no longer matches the restore).
-fn recorded_restore(
-    restore: crate::computer::dispatch::RestoreStatus,
-    coverage_lost: bool,
-    person_input: bool,
-) -> &'static str {
-    match restore {
-        crate::computer::dispatch::RestoreStatus::Restored => "restored",
-        crate::computer::dispatch::RestoreStatus::SkippedPerson { .. } if coverage_lost => {
-            "skipped_coverage"
-        }
-        crate::computer::dispatch::RestoreStatus::SkippedPerson { .. } if person_input => {
-            "skipped_person"
-        }
-        crate::computer::dispatch::RestoreStatus::SkippedPerson { .. } => "skipped_stale",
-        _ => "failed",
-    }
 }
 
 #[cfg(test)]
@@ -905,69 +779,50 @@ mod tests {
     }
 
     #[test]
-    fn shutting_down_before_the_waiter_polls_records_the_prepared_watch_as_forgone() {
+    fn shutting_down_before_the_waiter_polls_releases_the_watch() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-        let held = hold_watch_for_test(usize::MAX - 4, u32::MAX - 4);
-        let (recorded, outcomes) = std::sync::mpsc::channel();
+        let key = (usize::MAX - 4, u32::MAX - 4);
+        let held = hold_watch_for_test(key.0, key.1);
         let (_ack, receipt) = crate::egress::flush_receipt();
+        let before = restore_forgone();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_in_worker = Arc::clone(&ran);
         {
             let _entered = runtime.enter();
             launch(
                 Some(Delivery::new(receipt)),
                 std::time::Instant::now() + Duration::from_secs(5),
-                LateRecord {
-                    target: u32::MAX - 4,
-                    previous: 100,
-                    recorder: Some(Arc::new(move |outcome| {
-                        assert!(!WATCHES
-                            .lock()
-                            .unwrap()
-                            .contains_key(&(usize::MAX - 4, u32::MAX - 4)));
-                        recorded.send(outcome).unwrap();
-                    })),
-                },
                 move |_| {
                     let _held = held;
-                    panic!("a waiter that never polled must not start a watch");
+                    ran_in_worker.store(true, Ordering::Relaxed);
                 },
             );
         }
         drop(runtime);
-        let outcome = outcomes
-            .recv_timeout(crate::test_support::HANG_GUARD)
-            .unwrap();
-        assert_eq!(outcome["restore"], "failed");
-        assert!(outcomes.try_recv().is_err());
+        assert!(!ran.load(Ordering::Relaxed));
+        assert!(!WATCHES.lock().unwrap().contains_key(&key));
+        assert!(restore_forgone() > before);
     }
 
     #[test]
-    fn late_watch_creation_failure_records_one_forgo_and_drops_registration() {
-        assert_watch_failure_is_recorded((usize::MAX - 2, u32::MAX - 2), true);
+    fn late_watch_creation_failure_forgoes_and_drops_registration() {
+        assert_watch_failure_releases_registration((usize::MAX - 2, u32::MAX - 2), true);
     }
 
     #[test]
-    fn late_watch_unwind_records_one_forgo_and_drops_registration() {
-        assert_watch_failure_is_recorded((usize::MAX - 3, u32::MAX - 3), false);
+    fn late_watch_unwind_forgoes_and_drops_registration() {
+        assert_watch_failure_releases_registration((usize::MAX - 3, u32::MAX - 3), false);
     }
 
-    fn assert_watch_failure_is_recorded(key: (usize, u32), refuse_creation: bool) {
+    fn assert_watch_failure_releases_registration(key: (usize, u32), refuse_creation: bool) {
         let held = hold_watch_for_test(key.0, key.1);
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_in_worker = Arc::clone(&ran);
-        let (recorded, outcomes) = std::sync::mpsc::channel();
         let before = restore_forgone();
         start_with(
-            LateRecord {
-                target: key.1,
-                previous: 100,
-                recorder: Some(Arc::new(move |outcome| {
-                    assert!(!WATCHES.lock().unwrap().contains_key(&key));
-                    recorded.send(outcome).unwrap();
-                })),
-            },
             move || {
                 let _held = held;
                 ran_in_worker.store(true, Ordering::Relaxed);
@@ -982,98 +837,9 @@ mod tests {
             },
         );
         assert_eq!(ran.load(Ordering::Relaxed), !refuse_creation);
+        assert!(!WATCHES.lock().unwrap().contains_key(&key));
         assert!(restore_forgone() > before);
-        assert_eq!(
-            outcomes
-                .recv_timeout(crate::test_support::HANG_GUARD)
-                .unwrap(),
-            json!({"cleanup": "restore",
-            "target_pid": key.1, "previous_pid": 100, "restore": "failed",
-            "person_input_during_fronting": false, "activation_latency_ms": null})
-        );
-        assert!(outcomes.try_recv().is_err());
     }
-
-    #[tokio::test]
-    async fn a_dropped_waiter_records_forgo_off_the_tokio_worker() {
-        let caller = std::thread::current().id();
-        let (recorded, outcome) = tokio::sync::oneshot::channel();
-        let recorded = Mutex::new(Some(recorded));
-        let prepared = Prepared {
-            record: LateRecord {
-                target: 201,
-                previous: 100,
-                recorder: Some(Arc::new(move |_| {
-                    recorded
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap()
-                        .send(std::thread::current().id())
-                        .unwrap();
-                })),
-            },
-            job: Some(()),
-        };
-        drop(prepared);
-        let writer = tokio::time::timeout(crate::test_support::HANG_GUARD, outcome)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(
-            caller, writer,
-            "the waiter ran persistence on the Tokio worker"
-        );
-    }
-
-    #[test]
-    fn a_queued_forgo_holds_the_audit_drain_until_forwarded() {
-        let shutdown = Arc::new(cerebellum_computer::audit::AuditShutdown::default());
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let recorder: LateFrontingRecorder = Arc::new(|_| ());
-        assert!(queue_forgo(
-            &sender,
-            &shutdown,
-            recorder.clone(),
-            Value::Null
-        ));
-        assert!(!queue_forgo(&sender, &shutdown, recorder, Value::Null));
-        shutdown.stop_waiting();
-        assert!(!shutdown.drain(Duration::ZERO));
-        drop(receiver.try_recv().unwrap());
-        assert!(shutdown.drain(Duration::ZERO));
-    }
-
-    #[test]
-    fn forgo_forwarding_holds_the_audit_drain_inside_the_recorder() {
-        use crate::test_support::HANG_GUARD;
-
-        let shutdown = Arc::new(cerebellum_computer::audit::AuditShutdown::default());
-        let (sender, worker) = start_forgo_writer().unwrap();
-        let (entered, entered_rx) = std::sync::mpsc::channel();
-        let (resume, resume_rx) = std::sync::mpsc::channel();
-        let resume_rx = std::sync::Mutex::new(resume_rx);
-        let recorder: LateFrontingRecorder = Arc::new(move |outcome| {
-            entered.send(outcome).unwrap();
-            let _ = resume_rx.lock().unwrap().recv_timeout(HANG_GUARD);
-        });
-        assert!(queue_forgo(&sender, &shutdown, recorder, Value::Bool(true)));
-        assert_eq!(
-            entered_rx.recv_timeout(HANG_GUARD).unwrap(),
-            Value::Bool(true)
-        );
-        shutdown.stop_waiting();
-        let drained_while_forwarding = shutdown.drain(Duration::ZERO);
-        resume.send(()).unwrap();
-        drop(sender);
-        worker.join().unwrap();
-        assert!(
-            !drained_while_forwarding,
-            "drained while the recorder was blocked"
-        );
-        assert!(shutdown.drain(Duration::ZERO));
-    }
-
     #[test]
     fn late_watch_cancellation_is_scoped_to_request_route_and_fronting_domain() {
         let key = (usize::MAX, u32::MAX);
@@ -1119,33 +885,5 @@ mod tests {
         assert_eq!(pending.stop.load(Ordering::Acquire), 1);
         drop(pending);
         assert!(!PENDING.lock().unwrap().watches.contains_key(&key));
-    }
-}
-
-#[cfg(test)]
-mod record_tests {
-    use super::*;
-    use crate::computer::dispatch::RestoreStatus;
-
-    #[test]
-    fn a_watch_stopped_by_lost_coverage_is_recorded_apart_from_a_person() {
-        let skipped = RestoreStatus::SkippedPerson { now_front: None };
-        assert_eq!(recorded_restore(skipped, true, false), "skipped_coverage");
-        assert_eq!(recorded_restore(skipped, false, true), "skipped_person");
-        assert_eq!(recorded_restore(skipped, false, false), "skipped_stale");
-        assert_eq!(
-            recorded_restore(RestoreStatus::Restored, true, false),
-            "restored"
-        );
-        assert_eq!(
-            recorded_restore(
-                RestoreStatus::Failed {
-                    left_in_front: None
-                },
-                false,
-                false,
-            ),
-            "failed"
-        );
     }
 }

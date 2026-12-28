@@ -50,6 +50,57 @@ field.addEventListener('keydown', event => fetch('/key?' + event.key));
 fetch('/when-told', {cache: 'no-store'}).then(() => { frame.focus(); fetch('/moved'); });
 </script>"#;
 
+const MOVING_ROW: &str = r#"<!doctype html>
+<style>button { display:block; width:150px; height:40px; }</style>
+<button id="open">Open</button><iframe src="EMBEDDED"></iframe>
+<script>
+const openButton = document.querySelector('#open');
+openButton.addEventListener('click', () => fetch('/opened'));
+fetch('/when-told', {cache:'no-store'}).then(() => {
+  const remove = document.createElement('button');
+  remove.textContent = 'Delete';
+  for (const kind of ['pointerdown', 'mousedown', 'focus', 'click']) {
+    remove.addEventListener(kind, () => fetch('/wrong-' + kind));
+  }
+  openButton.before(remove);
+  requestAnimationFrame(() => { requestAnimationFrame(() => fetch('/moved')); });
+});
+</script>"#;
+
+/// Buttons and links where the hit test, the event and the page's own redrawing
+/// name different elements, although nothing is wrong.
+const ORDINARY_CONTROLS: &str = r##"<!doctype html>
+<style>
+div, x-button { display:block; position:relative; width:220px; height:60px; margin:8px; }
+.card a::after, .covered::before { content:""; position:absolute; inset:0; }
+.covered, .tile { display:block; position:relative; width:200px; height:50px; }
+</style>
+<div class="card"><a href="#card" aria-label="Card">Card</a> with text</div>
+<button class="covered" aria-label="Covered">Covered</button>
+<x-button>Save now</x-button>
+<a class="tile" href="#tile" aria-label="Tile"><img width="200" height="50" alt=""></a>
+<label><input type="checkbox" aria-label="Agree" style="opacity:0"> I agree</label>
+<iframe src="EMBEDDED"></iframe>
+<script>
+document.querySelector('x-button').attachShadow({mode:'open'}).innerHTML =
+  '<button aria-label="Component" style="width:200px;height:50px"><slot></slot></button>';
+const tile = document.querySelector('.tile');
+tile.addEventListener('mouseenter', () => {
+  const look = document.createElement('button');
+  look.textContent = 'Quick look';
+  look.style = 'position:absolute;inset:0';
+  look.addEventListener('click', () => fetch('/wrong-look'));
+  tile.append(look);
+}, {once:true});
+const inside = document.querySelector('x-button').shadowRoot.querySelector('button');
+for (const control of [...document.querySelectorAll('[aria-label]'), inside]) {
+  control.addEventListener('click', event => {
+    if (control.matches('a')) event.preventDefault();
+    fetch('/pressed-' + control.getAttribute('aria-label'));
+  });
+}
+</script>"##;
+
 /// Fields that behave as fields do on ordinary pages.
 const ORDINARY: &str = r#"<!doctype html>
 <input aria-label="Text" value="old"><textarea aria-label="Area">old</textarea>
@@ -87,6 +138,7 @@ struct Shared {
     page: Mutex<String>,
     seen: Mutex<Vec<String>>,
     told: Mutex<bool>,
+    told_option: Mutex<bool>,
     changed: Condvar,
     stopped: AtomicBool,
 }
@@ -117,6 +169,11 @@ impl Site {
         *self.shared.page.lock().unwrap() = page;
         *self.shared.told.lock().unwrap() = false;
         self.shared.seen.lock().unwrap().clear();
+    }
+
+    fn tell(&self) {
+        *self.shared.told.lock().unwrap() = true;
+        self.shared.changed.notify_all();
     }
 
     fn seen(&self, what: &str) -> bool {
@@ -176,8 +233,13 @@ impl Shared {
             "embedded" => EMBEDDED.into(),
             _ => String::new(),
         };
-        if path == "when-told" {
-            let mut told = self.told.lock().unwrap();
+        if matches!(path.as_str(), "when-told" | "when-option") {
+            let gate = if path == "when-option" {
+                &self.told_option
+            } else {
+                &self.told
+            };
+            let mut told = gate.lock().unwrap();
             while !*told && !self.stopped.load(Ordering::Acquire) {
                 told = self
                     .changed
@@ -210,7 +272,12 @@ impl Pipe {
         let command: Value = serde_json::from_slice(bytes).unwrap();
         let input = command["method"] == "Input.insertText"
             || (command["method"] == "Input.dispatchKeyEvent"
-                && command["params"]["type"] == "keyDown");
+                && command["params"]["type"] == "keyDown")
+            || (command["method"] == "Input.dispatchMouseEvent"
+                && command["params"]["type"] == "mousePressed")
+            || (command["method"] == "Runtime.callFunctionOn"
+                && command["params"]["functionDeclaration"]
+                    == crate::user_browser::functions::LABELLED_CHOOSE_OPTION);
         if input {
             if let Some(step) = self.before_input.lock().unwrap().take() {
                 step();
@@ -336,6 +403,7 @@ impl Chrome {
     ) -> BrowserTypeResult {
         let field = read.field(label);
         let target = TypeDispatch {
+            shown: field.shown.clone(),
             identity: field.backend_identity.clone().unwrap(),
             classification: *field.classification.clone().unwrap(),
             frame: field.frame_document.clone(),
@@ -360,6 +428,7 @@ impl Chrome {
                 .unwrap());
         }
         let target = KeyTarget {
+            shown: field.shown.clone(),
             key,
             node: field.backend_identity.clone().unwrap(),
             origin: field
@@ -439,6 +508,111 @@ impl PageRead {
             .iter()
             .find(|field| field.captured.name == label)
             .unwrap_or_else(|| panic!("no field {label:?} in {:?}", self.refs))
+    }
+}
+
+#[test]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package"]
+fn linux_browser_real_click_binds_the_words_that_were_read() {
+    let sites = Sites {
+        main: Site::open(),
+        embedded: Site::open(),
+        embedded_host: "localhost",
+    };
+    let mut chrome = Chrome::start();
+    let page = concat!(
+        include_str!("../../../../tests/fixtures/browser_shown_words.html"),
+        r#"<iframe title="Fixture frame" src="EMBEDDED"></iframe>"#
+    );
+    let read = chrome.open(&sites, page);
+    let click = |chrome: &mut Chrome, read: &PageRead, name: &str| {
+        let control = read.field(name);
+        assert!(control.shown.is_some(), "snapshot has no words for {name}");
+        if let Some(frame) = &control.frame_document {
+            assert!(chrome
+                .driver
+                .prepare_frame(CONTEXT, frame, DEADLINE_MS)
+                .unwrap());
+        }
+        chrome.driver.click_classified(
+            CONTEXT,
+            control.backend_identity.as_ref().unwrap(),
+            1,
+            &read.origin,
+            (
+                control.classification.as_deref().ok(),
+                control.shown.as_ref(),
+            ),
+            DEADLINE_MS,
+            &mut |_| {},
+        )
+    };
+
+    sites.main.tell();
+    assert!(sites.main.waits_for("shown-ready", SETTLE));
+    for (name, old, now) in [
+        ("Delete indexed", "Alder 201", "Kestrel 965"),
+        ("Delete virtual", "Client0", "Client600"),
+        ("Follow", "Follow", "Following"),
+    ] {
+        let result = click(&mut chrome, &read, name);
+        let Err(ClickDriveError::TargetChanged {
+            focused: false,
+            remedy,
+        }) = result
+        else {
+            panic!("{name} acted on words it had not read: {result:?}");
+        };
+        assert!(remedy.contains(old) && remedy.contains(now), "{remedy}");
+    }
+    for (name, event) in [
+        ("Check invoice", "counter-pressed"),
+        ("Save for later", "saved"),
+        ("Cart (1)", "cart-pressed"),
+    ] {
+        let result = click(&mut chrome, &read, name);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert!(sites.main.waits_for(&format!("shown-{event}"), SETTLE));
+    }
+    let fresh = chrome.read(&read.origin);
+    assert!(click(&mut chrome, &fresh, "Following").is_ok());
+    assert!(sites.main.waits_for("shown-follow-pressed", SETTLE));
+
+    let site = sites.main.shared.clone();
+    *chrome.before_input.lock().unwrap() = Some(Box::new(move || {
+        *site.told_option.lock().unwrap() = true;
+        site.changed.notify_all();
+        let deadline = Instant::now() + SETTLE;
+        while !site
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request == "shown-option-label-changed")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "option label did not change before the choice"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let selection = click(&mut chrome, &fresh, "Size 42");
+    assert!(
+        matches!(selection, Err(ClickDriveError::TargetChanged { focused: false, ref remedy })
+        if remedy.contains("Size 43")),
+        "{selection:?}"
+    );
+    for event in [
+        "indexed-deleted",
+        "virtual-deleted",
+        "option-input",
+        "option-change",
+    ] {
+        assert!(
+            !sites.main.seen(&format!("shown-{event}")),
+            "unexpected {event}"
+        );
     }
 }
 
@@ -541,6 +715,144 @@ fn linux_browser_real_input_that_missed_the_page_is_noticed() {
         assert!(!sites.main.seen("key?Enter"));
         super::assert_focus_lost(&pressed);
     });
+}
+
+#[test]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package"]
+fn linux_browser_real_press_guard_stops_a_row_inserted_after_the_last_look() {
+    let sites = Sites {
+        main: Site::open(),
+        embedded: Site::open(),
+        embedded_host: "localhost",
+    };
+    let mut chrome = Chrome::start();
+    let read = chrome.open(&sites, MOVING_ROW);
+    let open = read.field("Open");
+    let target = open.backend_identity.as_ref().unwrap();
+    let expected = (open.classification.as_deref().ok(), open.shown.as_ref());
+    chrome.move_focus_before_input(&sites);
+    let first = chrome.driver.click_classified(
+        CONTEXT,
+        target,
+        1,
+        &read.origin,
+        expected,
+        DEADLINE_MS,
+        &mut |_| {},
+    );
+    assert_eq!(
+        first,
+        Err(ClickDriveError::Navigation(
+            NavigationDriveError::TargetMoved
+        ))
+    );
+    assert!(sites.main.seen("moved"));
+    assert!(!sites.main.seen("opened"));
+
+    let second = chrome.driver.click_classified(
+        CONTEXT,
+        target,
+        1,
+        &read.origin,
+        expected,
+        DEADLINE_MS,
+        &mut |_| {},
+    );
+    assert!(second.is_ok(), "{second:?}");
+    assert!(
+        sites.main.waits_for("opened", SETTLE),
+        "{:?}",
+        sites.main.requests()
+    );
+    assert!(!sites
+        .main
+        .requests()
+        .iter()
+        .any(|request| request.starts_with("wrong-")));
+}
+
+#[test]
+#[ignore = "ci: requires the hosted Ubuntu Chrome Stable package"]
+fn linux_browser_real_press_guard_lets_ordinary_controls_be_pressed() {
+    let sites = Sites {
+        main: Site::open(),
+        embedded: Site::open(),
+        embedded_host: "localhost",
+    };
+    let mut chrome = Chrome::start();
+    chrome.open(&sites, ORDINARY_CONTROLS);
+    for label in ["Card", "Covered", "Component", "Tile", "Agree"] {
+        let read = chrome.read(&sites.main.at("127.0.0.1"));
+        let control = read.field(label);
+        let clicked = chrome.driver.click_classified(
+            CONTEXT,
+            control.backend_identity.as_ref().unwrap(),
+            1,
+            &read.origin,
+            (
+                control.classification.as_deref().ok(),
+                control.shown.as_ref(),
+            ),
+            DEADLINE_MS,
+            &mut |_| {},
+        );
+        assert!(clicked.is_ok(), "{label}: {clicked:?}");
+        assert!(
+            sites.main.waits_for(&format!("pressed-{label}"), SETTLE),
+            "{label}: {:?}",
+            sites.main.requests()
+        );
+    }
+    assert!(!sites.main.seen("wrong-look"));
+
+    // By a picture's point: the free part of the card, which only the link's
+    // `::after` covers, and the text and the padding of the component.
+    let origin = sites.main.at("127.0.0.1");
+    let inside = chrome
+        .read(&origin)
+        .field("Component")
+        .classification
+        .clone()
+        .unwrap();
+    for (x_css, y_css, name) in [
+        (200.0, 58.0, Some("Card")),
+        (116.0, 159.0, Some("Component")),
+        (230.0, 159.0, None),
+    ] {
+        let position = BrowserClickPosition { x_css, y_css };
+        let presses = || {
+            let name = format!("pressed-{}", name.unwrap_or_default());
+            let requests = sites.main.requests();
+            requests.iter().filter(|seen| **seen == name).count()
+        };
+        let before = presses();
+        let point = chrome
+            .driver
+            .classify_point(CONTEXT, position, 1, &origin, DEADLINE_MS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            point.activation_target_identity == inside.activation_target_identity,
+            name == Some("Component"),
+            "{x_css}: {point:?}"
+        );
+        let clicked = chrome.driver.click_point_classified(
+            CONTEXT,
+            position,
+            1,
+            &origin,
+            &point,
+            DEADLINE_MS,
+            &mut |_| {},
+        );
+        assert!(clicked.is_ok(), "{x_css}: {clicked:?}");
+        let end = Instant::now() + SETTLE;
+        while name.is_some() && presses() == before && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let more = usize::from(name.is_some());
+        assert_eq!(presses(), before + more, "{:?}", sites.main.requests());
+    }
 }
 
 #[test]

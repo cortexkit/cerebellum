@@ -33,6 +33,11 @@ struct Page {
     /// Scroll once this many more reads of the page's position were answered.
     scroll_after_reads: Option<usize>,
     mouse_events: usize,
+    guard_receipts: VecDeque<&'static str>,
+    different_hit_after_stop: bool,
+    hit_changed: bool,
+    bare_body: bool,
+    armed_body: bool,
 }
 
 struct PagePipe {
@@ -62,13 +67,41 @@ impl CdpPipeIo for PagePipe {
             }
             "Runtime.evaluate" => json!({"result":{"type":"number","value":1.0}}),
             "Page.captureScreenshot" => json!({"data":ONE_BY_ONE_PNG_B64}),
-            "DOM.getNodeForLocation" => json!({"backendNodeId":42,"frameId":"frame-main"}),
+            "DOM.getNodeForLocation" => {
+                json!({"backendNodeId":if page.hit_changed {43} else if page.bare_body {41} else {42},"frameId":"frame-main"})
+            }
             "DOM.getFlattenedDocument" => json!({"nodes":[
                 {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"","nodeName":"#document"},
-                {"nodeId":2,"backendNodeId":42,"parentId":1,"nodeType":1,"localName":"button","nodeName":"BUTTON","attributes":["type","button"]}
+                {"nodeId":2,"backendNodeId":41,"parentId":1,"nodeType":1,"localName":"body","nodeName":"BODY","attributes":[]},
+                {"nodeId":3,"backendNodeId":42,"parentId":2,"nodeType":1,"localName":"button","nodeName":"BUTTON","attributes":["type","button"]},
+                {"nodeId":4,"backendNodeId":43,"parentId":2,"nodeType":1,"localName":"button","nodeName":"BUTTON","attributes":["type","button"]}
             ]}),
+            "Page.createIsolatedWorld" => json!({"executionContextId":7}),
+            "DOM.resolveNode" => {
+                json!({"object":{"objectId":format!("node-{}", request["params"]["backendNodeId"])}})
+            }
+            "Runtime.callFunctionOn" => match request["params"]["arguments"][0]["value"].as_str() {
+                Some("arm") => {
+                    page.armed_body = request["params"]["objectId"] == "node-41"
+                        && request["params"]["arguments"][4]["objectId"] == "node-41";
+                    json!({"result":{"value":true}})
+                }
+                Some("read") => {
+                    let receipt = page.guard_receipts.pop_front().unwrap_or(
+                        if page.armed_body && page.hit_changed {
+                            "stopped"
+                        } else {
+                            "reached"
+                        },
+                    );
+                    page.hit_changed |= receipt == "stopped" && page.different_hit_after_stop;
+                    json!({"result":{"value":receipt}})
+                }
+                mode => panic!("unexpected renderer call: {mode:?}"),
+            },
             "Input.dispatchMouseEvent" => {
                 page.mouse_events += 1;
+                page.hit_changed |= page.bare_body && request["params"]["type"] == "mousePressed";
                 json!({})
             }
             _ => json!({}),
@@ -344,4 +377,76 @@ async fn a_scroll_between_the_check_of_a_point_and_its_press_stops_the_press() {
         fixture.assert_refused_without_a_press(&whole).await;
         assert_eq!(fixture.page.lock().unwrap().scroll_after_reads, None);
     }
+}
+
+#[tokio::test]
+async fn press_guard_rechecks_the_picture_once_after_a_stopped_press() {
+    for (receipts, outcome) in [
+        (["stopped", "reached"], "ok"),
+        (["stopped", "stopped"], "target_moved"),
+    ] {
+        let fixture = Fixture::new().await;
+        let picture = fixture.picture(json!({})).await;
+        fixture.page.lock().unwrap().guard_receipts = receipts.into();
+        let reply = fixture.click(&picture).await;
+        assert_eq!(reply["outcome"], outcome, "{reply}");
+        assert_eq!(fixture.page.lock().unwrap().mouse_events, 4);
+        if outcome == "target_moved" {
+            assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
+            assert_eq!(
+                reply["remedy"],
+                crate::tool_result::refusal_text::TARGET_MOVED
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn press_guard_does_not_repeat_input_the_frame_never_saw() {
+    let fixture = Fixture::new().await;
+    let picture = fixture.picture(json!({})).await;
+    fixture
+        .page
+        .lock()
+        .unwrap()
+        .guard_receipts
+        .push_back("unseen");
+    let reply = fixture.click(&picture).await;
+    assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+    assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
+    assert_eq!(fixture.page.lock().unwrap().mouse_events, 2);
+}
+
+#[tokio::test]
+async fn press_guard_does_not_rebind_a_picture_to_an_equal_looking_control() {
+    let fixture = Fixture::new().await;
+    let picture = fixture.picture(json!({})).await;
+    {
+        let mut page = fixture.page.lock().unwrap();
+        page.guard_receipts.push_back("stopped");
+        page.different_hit_after_stop = true;
+    }
+    let reply = fixture.click(&picture).await;
+    assert_eq!(reply["outcome"], "target_moved", "{reply}");
+    assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
+    assert_eq!(fixture.page.lock().unwrap().mouse_events, 2);
+}
+
+#[tokio::test]
+async fn press_guard_a_button_inserted_inside_the_body_after_the_last_look_gets_no_press() {
+    let fixture = Fixture::new().await;
+    fixture.page.lock().unwrap().bare_body = true;
+    let picture = fixture.picture(json!({})).await;
+    let reply = fixture.click(&picture).await;
+    assert_eq!(reply["outcome"], "target_moved", "{reply}");
+    assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
+    let page = fixture.page.lock().unwrap();
+    assert!(
+        page.armed_body,
+        "the approved and seen nodes must both be the body"
+    );
+    assert_eq!(
+        page.mouse_events, 2,
+        "the now-stale picture cannot authorize another press"
+    );
 }

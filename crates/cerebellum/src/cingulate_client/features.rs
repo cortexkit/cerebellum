@@ -14,6 +14,8 @@ pub struct CingulateFeatures {
     pub secret_use_approval: bool,
     /// The requester can attach pick sections to a consent card.
     pub card_picks: bool,
+    /// The card's pick options can describe parents and children.
+    pub card_pick_layers: bool,
     /// The requester can require the person's device check on a consent card.
     pub card_presence: bool,
     /// The receiving service enforces Send-once choices on complete temporary previews.
@@ -36,6 +38,14 @@ pub struct CingulateFeatures {
     /// A choice of a consent card can carry a permission that the person's
     /// device signs. Older versions refuse such a card.
     pub option_grant: bool,
+    /// Our module can read the answers to all of its cards on a route of its own,
+    /// without the session that asked.
+    pub own_cards: bool,
+    /// `None` when Approvals has no entry, not when it has an older entry.
+    pub history_removals: Option<bool>,
+    /// A card can carry the facts of its texts beside the English, from which the
+    /// apps make the sentences in the person's language.
+    pub card_words: bool,
 }
 
 impl CingulateFeatures {
@@ -57,6 +67,7 @@ pub(crate) fn negotiated(reported: Option<CingulateFeatures>) -> CingulateFeatur
 pub(crate) fn test_answer_uptime() -> Option<CingulateFeatures> {
     Some(CingulateFeatures {
         answer_uptime: true,
+        history_removals: Some(false),
         ..Default::default()
     })
 }
@@ -74,6 +85,7 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         no_expiry: provides("consent-no-expiry/v1"),
         secret_use_approval: provides("secret-use-approval/v1"),
         card_picks: provides("consent-card-picks/v1"),
+        card_pick_layers: provides("card-pick-layers/v1"),
         card_presence: provides("card-presence/v1"),
         transient_preview_once: provides("transient-preview-once/v1"),
         option_presence: provides("option-presence/v1"),
@@ -82,6 +94,12 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         card_check_setting: provides("card-check-setting/v1"),
         permissions_sign: provides("permissions-sign/v1"),
         option_grant: provides("option-grant/v1"),
+        own_cards: provides("consent-own-cards/v1"),
+        history_removals: modules
+            .iter()
+            .any(|entry| entry.module_id == "cingulate")
+            .then(|| provides("history-removals/v1")),
+        card_words: provides("card-words/v1"),
     })
 }
 
@@ -202,6 +220,17 @@ impl super::card::CardDetails {
                 .retain(|id| options.iter().any(|option| option["id"] == *id));
             self.next_steps
                 .retain(|id, _| options.iter().any(|option| option["id"] == *id));
+            // The facts must cover the texts on the card and no others.
+            let texts = self
+                .words
+                .as_mut()
+                .and_then(|words| words.get_mut("options"));
+            if let Some(texts) = texts.and_then(serde_json::Value::as_object_mut) {
+                texts.retain(|id, _| options.iter().any(|option| option["id"] == *id));
+            }
+        }
+        if let Some(words) = self.words.take().filter(|_| features.card_words) {
+            params.insert("words".into(), words);
         }
         self
     }
@@ -230,6 +259,32 @@ mod tests {
     }
 
     #[test]
+    fn history_removals_distinguishes_an_old_approvals_from_no_approvals() {
+        let read = |module, names: &[&str]| {
+            from_catalog(&catalog(module, names))
+                .unwrap()
+                .history_removals
+        };
+        assert_eq!(read("cingulate", &["history-removals/v1"]), Some(true));
+        assert_eq!(read("cingulate", &["history-removals/v10"]), Some(false));
+        assert_eq!(read("cingulate", &[]), Some(false));
+        assert_eq!(read("unrelated", &["history-removals/v1"]), None);
+    }
+
+    #[test]
+    fn card_pick_layers_requires_the_exact_approvals_declaration() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides))
+                .unwrap()
+                .card_pick_layers
+        };
+        assert!(read("cingulate", &["card-pick-layers/v1"]));
+        assert!(!read("cingulate", &["consent-card-picks/v1"]));
+        assert!(!read("cingulate", &["card-pick-layers/v10"]));
+        assert!(!read("unrelated", &["card-pick-layers/v1"]));
+    }
+
+    #[test]
     fn only_cingulate_advertising_exactly_v1_decides_on_everyday_cards() {
         let read = |module: &str, provides: &[&str]| {
             from_catalog(&catalog(module, provides))
@@ -254,6 +309,28 @@ mod tests {
         assert!(!read("cingulate", &["option-grant/v10"]));
         assert!(!read("cingulate", &["option-presence/v1"]));
         assert!(!read("unrelated", &["option-grant/v1"]));
+    }
+
+    #[test]
+    fn only_cingulate_advertising_exactly_v1_shows_the_module_its_own_cards() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides)).unwrap().own_cards
+        };
+        assert!(read("cingulate", &["other/v1", "consent-own-cards/v1"]));
+        assert!(!read("cingulate", &["consent-own-cards/v10"]));
+        assert!(!read("cingulate", &[]));
+        assert!(!read("unrelated", &["consent-own-cards/v1"]));
+    }
+
+    #[test]
+    fn only_cingulate_advertising_exactly_v1_takes_the_facts_of_a_cards_texts() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides)).unwrap().card_words
+        };
+        assert!(read("cingulate", &["other/v1", "card-words/v1"]));
+        assert!(!read("cingulate", &["card-words/v10"]));
+        assert!(!read("cingulate", &["consent-card-picks/v1"]));
+        assert!(!read("unrelated", &["card-words/v1"]));
     }
 
     #[test]

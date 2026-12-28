@@ -139,8 +139,7 @@ pub(super) struct FrontedPress<'a> {
     pub(super) element_id: String,
     pub(super) handle: ElementHandle,
     pub(super) imaged_window: Option<ImagedWindow>,
-    /// What the hit test of a point press read, carried to the press's row.
-    pub(super) reads: Option<&'static str>,
+    pub(super) effects: ElementEffects,
     pub(super) gate: Arc<BadgeGate>,
     pub(super) work: super::super::quarantine::CallWork,
     pub(super) settle: Duration,
@@ -153,12 +152,7 @@ pub(super) struct FrontedPress<'a> {
 /// The platform and the call, as the press run sees them from its blocking
 /// thread. Step 0 is the press that needed the front; any later steps are a
 /// batch's.
-struct FrontedPressHost<'a, R, T, S>
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
+struct FrontedPressHost<'a> {
     session: Box<dyn FrontingSession>,
     source: &'a dyn AppStateSource,
     sessions: &'a AppStateSessions,
@@ -166,14 +160,9 @@ where
     grant: &'a ProcessGrant,
     steps: &'a [PressStep],
     imaged_window: Option<ImagedWindow>,
-    /// One journal per step, each finished only after the restore decision
-    /// so its row records how the front ended.
-    journals: Vec<ElementJournal<'a, R, T, S>>,
-    /// Starts one more journal, for a press that opens a menu.
-    new_journal: &'a dyn Fn() -> ElementJournal<'a, R, T, S>,
-    /// The journals of the presses that opened a menu, finished with the
-    /// steps' own.
-    menu_journals: Vec<ElementJournal<'a, R, T, S>>,
+    readbacks: Vec<ElementReadback>,
+    capability: ComputerCapability,
+    effects: &'a ElementEffects,
     menus: RunMenus,
     held: &'a super::super::held_input::HeldInput,
     cancel: &'a CancelHandle,
@@ -200,12 +189,7 @@ where
     person_input_in_front: bool,
 }
 
-impl<R, T, S> FrontingBracketHost for FrontedPressHost<'_, R, T, S>
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
+impl FrontingBracketHost for FrontedPressHost<'_> {
     type Tap = ();
 
     fn now_ms(&mut self) -> u64 {
@@ -217,8 +201,12 @@ where
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.session.as_mut().frontmost_pid()
     }
-    fn request_front(&mut self, pid: u32) -> bool {
-        self.session.as_mut().request_front(pid)
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // front_press_target checks permission before requesting a front.
+        false
+    }
+    fn request_front(&mut self, pid: u32, leave: MayAct) -> bool {
+        self.session.as_mut().request_front(pid, leave)
     }
     fn our_pid(&self) -> i64 {
         self.session.as_ref().our_pid()
@@ -260,12 +248,7 @@ where
     }
 }
 
-impl<R, T, S> FrontingPressHost for FrontedPressHost<'_, R, T, S>
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
+impl FrontingPressHost for FrontedPressHost<'_> {
     fn pre_read(&mut self, _step: usize) -> PressPreRead {
         // The async side already read the first step disabled with the
         // application in the background, which is why this run exists; the
@@ -286,13 +269,7 @@ where
         let handle = &self.steps[step].handle;
         let can_preview = self.source.element_facts(handle).is_ok_and(|facts| {
             facts.pid.is_none_or(|pid| pid == self.grant.pid)
-                && super::press_available(
-                    self.source,
-                    &facts,
-                    handle,
-                    self.journals[step].capability,
-                )
-                .is_ok()
+                && super::press_available(self.source, &facts, handle, self.capability).is_ok()
         });
         if let Some(later) = self.later.as_mut().filter(|_| can_preview) {
             if let Some(badge) = later.badges.get_mut(step - 1).and_then(Option::take) {
@@ -364,7 +341,7 @@ where
         self.cancel.is_cancelled()
     }
     fn dispatch_gate_open(&mut self) -> bool {
-        self.gate.begin_mutation()
+        !self.gate.stopped()
     }
     fn register_restore_obligation(
         &mut self,
@@ -387,10 +364,30 @@ where
             None => Err(FrontingStop::TerminalAlreadyChosen),
         }
     }
-    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool {
-        self.cell
-            .as_ref()
-            .is_some_and(|cell| cell.begin_front_attempt(front_instant_ms))
+    fn front_press_target(&mut self, pid: u32, at: u64) -> Result<bool, FrontingStop> {
+        let mut began = None;
+        let mut attempted = false;
+        let mut refused = None;
+        let cell = self.cell.as_ref();
+        let requested = self.session.as_mut().request_front_while(pid, &mut || {
+            if attempted || self.cancel.is_cancelled() {
+                refused = Some(FrontingStop::Cancelled);
+                return None;
+            }
+            let Some(leave) = self.effects.permit() else {
+                refused = Some(FrontingStop::DispatchGateClosed);
+                return None;
+            };
+            if !cell.is_some_and(|cell| cell.begin_front_attempt(at)) {
+                refused = Some(FrontingStop::CleanupTookObligation);
+                return None;
+            }
+            began = self.effects.begin(Detail::Fronting("needs_front"));
+            attempted = true;
+            Some(leave)
+        });
+        self.effects.returned(began);
+        refused.map_or(Ok(requested), Err)
     }
     fn front_attempt_returned(&mut self) {
         if let Some(cell) = &self.cell {
@@ -437,45 +434,24 @@ where
                 return MenuOpening::Refused;
             }
             NextMenu::Blocked(facts) => {
-                let refused =
-                    self.journals[step].refused(journal_role(Some(&facts)), "blocked_menu_item");
-                self.press_replies[step] = Some(match refused {
-                    Ok(()) => blocked_menu_item_reply(facts.title.as_deref()),
-                    Err(()) => audit_unavailable_reply(false),
-                });
+                self.press_replies[step] = Some(blocked_menu_item_reply(facts.title.as_deref()));
                 return MenuOpening::Refused;
             }
         };
-        // Opening a menu acts on the application, so like the press it is
-        // journaled before it is sent.
-        let mut journal = (self.new_journal)();
-        let token = match journal.intent(self.grant, &element.element_id, "open_menu", role) {
-            Ok(token) => token,
-            Err(refused) => {
+        match self.effects.run(Detail::Element(role), |leave| {
+            self.menus.open(leave, &opener)
+        }) {
+            Ok(Ok(())) | Ok(Err(ElementActionError::Indeterminate)) => MenuOpening::Asked,
+            Ok(Err(_)) => MenuOpening::NothingToOpen,
+            Err(refusal) => {
                 self.press_replies[step] = Some(if self.gate.refused_for_end() {
                     cancelled_before_dispatch_reply()
                 } else {
-                    refused.reply()
+                    refusal
                 });
-                self.menu_journals.push(journal);
-                return MenuOpening::Refused;
+                MenuOpening::Refused
             }
-        };
-        let (opening, outcome) = match self.menus.open(&opener) {
-            Ok(()) => (MenuOpening::Asked, "completed"),
-            // An application that is busy showing the menu may answer late.
-            Err(ElementActionError::Indeterminate) => {
-                (MenuOpening::Asked, "dispatch_outcome_unknown")
-            }
-            Err(_) => (MenuOpening::NothingToOpen, "no_press_action"),
-        };
-        let recorded = journal.outcome(token, outcome);
-        self.menu_journals.push(journal);
-        if recorded.is_err() {
-            self.press_replies[step] = Some(audit_unavailable_reply(false));
-            return MenuOpening::Refused;
         }
-        opening
     }
     fn close_menus(&mut self) {
         self.menus.close(self.person_input_in_settle);
@@ -493,7 +469,9 @@ where
         };
         let mut reply = press_blocking(
             self.source,
-            &mut self.journals[step],
+            self.effects,
+            &mut self.readbacks[step],
+            self.capability,
             self.grant,
             &pressed.element_id,
             &pressed.handle,
@@ -532,15 +510,15 @@ where
         // `acted` says how the settle ended.
         let work = self.work;
         let mut acted = false;
-        let mut effects = std::mem::take(&mut self.journals[step].effects);
+        let mut effects = std::mem::take(&mut self.readbacks[step].effects);
         let bound = Duration::from_millis(bound_ms);
         let start = std::time::Instant::now();
-        if let Some(mut toggle) = self.journals[step].toggle.take() {
+        if let Some(mut toggle) = self.readbacks[step].toggle.take() {
             toggle.confirm(source, grant, &pressed.handle, bound, || {
                 acted = acted || person_acted(self);
                 acted || work.screen_locked()
             });
-            self.journals[step].toggle = Some(toggle);
+            self.readbacks[step].toggle = Some(toggle);
         }
         let observed = settle_and_observe_view(
             source,
@@ -548,7 +526,7 @@ where
             conversation_key,
             grant,
             bound.saturating_sub(start.elapsed()),
-            expand_menus,
+            expand_menus.then_some(self.effects),
             PersonWatch::Watched(&mut || {
                 acted = acted || person_acted(self);
                 acted || work.screen_locked()
@@ -559,7 +537,7 @@ where
             }),
             Some(&mut effects),
         );
-        self.journals[step].effects = effects;
+        self.readbacks[step].effects = effects;
         self.observed[step] = observed;
         if acted {
             self.person_input_in_settle = true;
@@ -604,41 +582,13 @@ where
     }
 }
 
-/// Journal the press's one `element_disabled` refusal and answer it.
-fn refuse_disabled<R, T, S>(
-    source: &dyn AppStateSource,
-    journal: &mut ElementJournal<'_, R, T, S>,
-    element_id: &str,
-    handle: &ElementHandle,
-) -> Value
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
+fn refuse_disabled(source: &dyn AppStateSource, element_id: &str, handle: &ElementHandle) -> Value {
     let facts = source.element_facts(handle).ok();
-    let role = journal_role(facts.as_ref());
-    if journal.refused(role, "element_disabled").is_err() {
-        return audit_unavailable_reply(false);
-    }
     element_disabled_reply(
         facts.as_ref().and_then(|facts| facts.title.as_deref()),
         element_id,
         true,
     )
-}
-
-/// Whether a press that didn't complete may still have reached the
-/// application, by its reply. Saying "not sent" of such a press makes an agent
-/// repeat it, which can send an email twice.
-fn press_may_have_landed(reply: &Value) -> bool {
-    match reply["outcome"].as_str() {
-        Some("dispatch_outcome_unknown") => true,
-        Some("audit_unavailable") => reply["reason"] == "outcome_not_recorded",
-        // The application was asked and answered with an error.
-        Some("no_press_action") => reply["reason"] == "press_refused",
-        _ => false,
-    }
 }
 
 /// The refusal of a batch step that would have had to ask the person while
@@ -680,12 +630,9 @@ fn disclose_failed_press_restore(
     ));
 }
 
-impl<B, R, T, S, D> crate::computer_capability::ComputerPlane<B, R, T, S, D>
+impl<B, D> crate::computer_capability::ComputerPlane<B, D>
 where
     B: cerebellum_computer::capture::CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: cerebellum_computer::platform::PlatformDriver + 'static,
 {
     /// Press an element that reads disabled while its application is in
@@ -703,7 +650,7 @@ where
             element_id,
             handle,
             imaged_window,
-            reads,
+            effects,
             gate,
             work,
             settle,
@@ -727,7 +674,6 @@ where
                 false,
             )
             .await;
-        let audit = self.audit.clone();
         let parts = match parts {
             Ok(parts) => Some(parts),
             Err(prepared) => {
@@ -752,7 +698,6 @@ where
         let conversation_key = identity.conversation_key.clone();
         tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
-            let _scope = AccessibilityReadScope::new(grant.pid, reads);
             let mut later = later;
             let mut steps = vec![PressStep { element_id, handle }];
             if let Some(later) = later.as_mut() {
@@ -767,33 +712,16 @@ where
             }) {
                 steps.truncate(blocked + 1);
             }
-            let new_journal = || {
-                let mut journal = ElementJournal::new(
-                    audit_thread::token(audit.clone(), gate.clone(), work.dispatch_deadline()),
-                    identity.clone(),
-                    capability,
-                    &grant,
-                );
-                journal.hold_refusals();
-                journal
-            };
-            let mut journals: Vec<_> = steps.iter().map(|_| new_journal()).collect();
+            let readbacks: Vec<_> = steps.iter().map(|_| ElementReadback::default()).collect();
             let session = parts
                 .as_ref()
                 .and_then(|_| make_driver().fronting_session().ok());
             let (Some(parts), Some(session)) = (parts, session) else {
-                let journal = &mut journals[0];
-                if let Some(record) = Fronting::untouched(mode).row_record() {
-                    journal.set_fronting(record);
-                }
-                let reply = refuse_disabled(
+                return PressDone::alone(refuse_disabled(
                     source.as_ref(),
-                    journal,
                     &steps[0].element_id,
                     &steps[0].handle,
-                );
-                let _ = journal.finish();
-                return PressDone::alone(reply);
+                ));
             };
             let estimator = session.user_idle();
             let mut estimator = estimator
@@ -809,9 +737,9 @@ where
                 grant: &grant,
                 steps: &steps,
                 imaged_window,
-                journals,
-                new_journal: &new_journal,
-                menu_journals: Vec::new(),
+                readbacks,
+                capability,
+                effects: &effects,
                 menus: RunMenus::new(source.clone()),
                 held: &held,
                 cancel: &cancel,
@@ -860,8 +788,7 @@ where
             };
             let FrontedPressHost {
                 session,
-                mut journals,
-                mut menu_journals,
+                mut readbacks,
                 decided,
                 cell,
                 change,
@@ -893,23 +820,21 @@ where
                     ),
                 };
                 if let Some(open_wait) = open_wait {
-                    // Leave time to write this call's journal rows afterwards.
-                    let call_ends =
-                        work.dispatch_deadline() - Duration::from_millis(crate::budgets::STORE_MS);
+                    let call_ends = work.dispatch_deadline();
                     let settled = super::menu_settle::go_on_after_return(
                         source.as_ref(),
                         &sessions,
                         &conversation_key,
                         &grant,
                         call_ends,
-                        expand_menus,
+                        expand_menus.then_some(&effects),
                         &|| cancel.is_cancelled() || work.must_end(),
                         PressedElement {
                             element_id: &steps[last].element_id,
                             handle: &steps[last].handle,
                         },
                         open_wait,
-                        &mut journals[last].effects,
+                        &mut readbacks[last].effects,
                     );
                     if settled.is_some() {
                         observed[last] = settled;
@@ -964,7 +889,7 @@ where
                 let stop = report.stop.filter(|_| report.stopped_at == Some(step));
                 let reply = match stop {
                     None | Some(PressRunStop::PressFailed) => {
-                        let mut reply = pressed.unwrap_or_else(|| audit_unavailable_reply(false));
+                        let mut reply = pressed.unwrap_or_else(stale_element_reply);
                         if reply["outcome"] == "completed" {
                             let diff_line = add_diff_view(
                                 &mut reply,
@@ -973,7 +898,7 @@ where
                             );
                             if step == 0 {
                                 line = Some(
-                                    journals[step]
+                                    readbacks[step]
                                         .toggle
                                         .as_ref()
                                         .map_or(diff_line, |toggle| toggle.result),
@@ -985,7 +910,6 @@ where
                     Some(PressRunStop::StepNeedsWait) => step_needs_wait_reply(),
                     Some(PressRunStop::ElementDisabled) => refuse_disabled(
                         source.as_ref(),
-                        &mut journals[step],
                         &steps[step].element_id,
                         &steps[step].handle,
                     ),
@@ -1008,25 +932,6 @@ where
                 };
                 replies.push(reply);
             }
-            // The rows are written now that the restore decision is made, so
-            // each records how the front ended.
-            let mut journaled = true;
-            for journal in menu_journals.iter_mut().chain(&mut journals) {
-                journal.set_fronting(fronting.record());
-                journaled &= journal.finish().is_ok();
-            }
-            if !journaled {
-                if let Some(last) = replies.last_mut() {
-                    // The count holds only presses that completed, so it misses
-                    // one that closed its own window before the application
-                    // answered.
-                    let sent = report.steps_pressed > 0 || press_may_have_landed(last);
-                    *last = audit_unavailable_reply(sent);
-                }
-                if attempted == 1 {
-                    line = None;
-                }
-            }
             let mut restore_failed = json!({});
             if let Some(decided) = decided {
                 disclose_failed_press_restore(
@@ -1037,14 +942,12 @@ where
                 );
             }
             let mut replies = replies.into_iter();
-            let effects = journals
+            let effects = readbacks
                 .into_iter()
-                .flat_map(|journal| journal.effects.lines)
+                .flat_map(|readback| readback.effects.lines)
                 .collect();
             PressDone {
-                reply: replies
-                    .next()
-                    .unwrap_or_else(|| audit_unavailable_reply(false)),
+                reply: replies.next().unwrap_or_else(stale_element_reply),
                 later: replies.collect(),
                 effects,
                 line,
@@ -1059,6 +962,6 @@ where
             }
         })
         .await
-        .unwrap_or_else(|_| PressDone::alone(audit_unavailable_reply(true)))
+        .unwrap_or_else(|_| PressDone::alone(maybe_sent_reply("press")))
     }
 }

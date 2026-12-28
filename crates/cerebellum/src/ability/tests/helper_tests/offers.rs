@@ -237,7 +237,7 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
     assert_eq!(
         options
             .iter()
-            .map(|option| option.label.as_str())
+            .map(|option| option.label.english())
             .collect::<Vec<_>>(),
         ["Work · iCloud · 1", "Work · iCloud · 2"]
     );
@@ -363,7 +363,7 @@ async fn desktop_fda_pick_needs_setup_until_permission_is_granted() {
     let facts = facts("prefrontal");
     let pick = || {
         planes.management.abilities.offer_choices(
-            &planes.browser,
+            &planes.activity,
             &facts,
             Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
             Token::Mail,
@@ -452,7 +452,12 @@ async fn declined_or_unanswered_setup_never_lists_choices() {
             ..Config::default()
         });
         let error = offer(&planes, PickRequest::AttendedCall).await.unwrap_err();
-        assert_eq!(error, PickError::SetupDeclined);
+        assert_eq!(
+            error,
+            PickError::SetupDeclined {
+                store: Token::Calendar
+            }
+        );
         assert_eq!(error.code(), Some("ability_setup_declined"));
         assert_eq!(methods(&fake), ["status", "setup", "proceed"]);
     }

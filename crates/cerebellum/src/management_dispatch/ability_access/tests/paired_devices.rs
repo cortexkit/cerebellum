@@ -9,18 +9,22 @@ use super::grant::{
 use super::*;
 use crate::test_support::HANG_GUARD;
 
-fn production() -> RouteBindPeer {
+pub(super) fn production() -> RouteBindPeer {
     RouteBindPeer::new().with_peer_build(Some("production".into()))
 }
 
 /// A fixture with no route bound yet, so a refused bind leaves none.
-fn unbound() -> Fixture {
+pub(super) fn unbound() -> Fixture {
     let fixture = Fixture::new();
     fixture.planes.routes.remove(19, 1).unwrap();
     fixture
 }
 
-async fn bind_device(f: &Fixture, harness: &str, stamps: RouteBindPeer) -> (FrameType, Value) {
+pub(super) async fn bind_device(
+    f: &Fixture,
+    harness: &str,
+    stamps: RouteBindPeer,
+) -> (FrameType, Value) {
     let identity = BindIdentity::new(harness, "settings");
     bind_as(
         &f.planes,

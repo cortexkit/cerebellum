@@ -1,8 +1,9 @@
 //! Lasting permissions that count on all of a person's computers, and what the
 //! person doesn't allow on any of them.
 //!
-//! "Always allow on example.com", and in Apple Mail "Always allow emails to …" and
-//! "Don't allow", can be given once for every computer that the person has paired.
+//! "Always allow on example.com and its subdomains", and in Apple Mail "Send, and always
+//! allow … to email …" and "Don't allow", can be given once for every computer that the
+//! person has paired.
 //! The answer then travels as a record that a device of the person signed. This
 //! module takes such records in, keeps them, and publishes what they put in force
 //! here: website permissions to `AgentGrants`, and everything about Apple Mail to
@@ -16,7 +17,7 @@
 //! - [`rules`]: whether this version knows what a record allows, and which rows
 //!   that gives.
 //! - [`levels`]: what "Browse", "Edit" and "Full site access" mean in a record.
-//! - [`mail`]: the same for "Always allow emails to …".
+//! - [`mail`]: the same for "Send, and always allow … to email …".
 //! - [`offer`]: the record behind a lasting choice of a card about websites, and its
 //!   answer.
 //! - [`stand_in`]: what counts for 30 minutes while such a record can't count yet.
@@ -168,7 +169,8 @@ struct Records {
     mark: Option<Mark>,
     /// Whether the mark or the email rules said at the start that something was shared.
     something_was_shared: bool,
-    /// The service's restore notice. The backed-up records may lack later removals or refusals.
+    /// The person brought the permissions back from a backup, which may lack later
+    /// removals or refusals. The file says so until the pause for it is saved.
     restore_note: Option<std::path::PathBuf>,
     /// Answers that Connected Devices hasn't taken over, by record.
     answers: BTreeMap<String, Answer>,
@@ -235,7 +237,7 @@ impl Records {
 
     fn acknowledge_restore(&mut self) {
         if let Some(note) = self.restore_note.take() {
-            // If deletion fails, the next start treats the notice as new and pauses again.
+            // If deletion fails, the next start treats the note as new and pauses again.
             let _ = std::fs::remove_file(note);
         }
     }
@@ -298,19 +300,19 @@ impl Problem {
             Self::NotOpened => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here. Check that the disk has free space. Saving is tried again by itself.",
             Self::CatchingUp => "This computer is still catching up with your other computers, so it isn't known yet whether this permission is gone. It doesn't count until then. Try again in a minute.",
             Self::LiftRequired => "This \"Don't allow\" counts on several of your computers. Choose \"Allow again\" for it on the Permissions page and confirm that it's you.",
-            Self::StillCounts => "Only a part of this permission could be removed at once, so it still counts. The rest is removed by itself in a moment.",
-            Self::SendOutstanding => "The permission is removed. Apple Mail may still finish an email that was already handed to it.",
+            Self::StillCounts => "Only a part of this permission could be revoked at once, so it still counts. The rest is revoked by itself in a moment.",
+            Self::SendOutstanding => "The permission is revoked. Apple Mail may still finish an email that was already handed to it.",
             Self::Refused(refusal) => match refusal {
                 Refusal::NoCurrentFleet => "This computer shares no permissions, because it isn't in a group with other computers. Pair it with another computer, then try again.",
                 Refusal::FleetMismatch => "This permission belongs to another group of computers than the one this computer is in. Try again when this computer is in that group.",
                 Refusal::RecordUnsettled => "Another permission with the same id still waits for its check. Try again later.",
-                Refusal::StateFull => "There is no more room on this computer for changes to shared permissions. What counted before still counts. Removing permissions frees no room, so ask for help.",
+                Refusal::StateFull => "There is no more room on this computer for changes to shared permissions. What counted before still counts. Revoking permissions frees no room, so ask for help.",
                 Refusal::CursorInvalid => "This list has no such position. Start again from the beginning.",
                 _ => "This computer can't use this permission, and trying again won't help.",
             },
             Self::NotRemoved(refusal) => match refusal {
-                Refusal::StateFull => "There is no room to save this removal, so the permission still counts. Removing other permissions frees no room. Ask for help.",
-                _ => "This removal was refused, so the permission still counts. Trying again won't help. Ask for help.",
+                Refusal::StateFull => "There is no room to save this, so the permission still counts. Revoking other permissions frees no room. Ask for help.",
+                _ => "Revoking this permission was refused, so it still counts. Trying again won't help. Ask for help.",
             },
         }
     }
@@ -324,6 +326,22 @@ impl Problem {
             _ => "No email was sent, because the start of Browser and Computer Use couldn't save which emails the person doesn't allow. Try again in a minute. If it fails again, tell the person that the disk may be full.",
         }
     }
+}
+
+/// It stands beside the permissions, so an undo of the restore takes it away with them.
+pub(crate) const RESTORED: &str = "permissions-restored.json";
+
+/// Write down that the permissions in `module` come from a backup. They pause until
+/// Connected Devices has delivered what was removed since, however long that takes.
+pub(crate) fn note_restore(module: &Path) -> std::io::Result<()> {
+    let note = module.join("journal").join(RESTORED);
+    crate::agent_grants::save_private_atomic(&note, br#"{"version":1}"#)
+}
+
+/// If that can't be said, they count as restored.
+pub(crate) fn restore_noted(module: &Path) -> bool {
+    let note = module.join("journal").join(RESTORED);
+    note.try_exists().unwrap_or(true)
 }
 
 impl Fleet {
@@ -351,8 +369,9 @@ impl Fleet {
     ) -> Self {
         let place = Place::new(module, exclusion, machine);
         let mark = place.load_mark();
-        let note = module.join("restored.json");
-        let restore_note = note.try_exists().unwrap_or(true).then_some(note);
+        // If the service's own note is still there, the start couldn't take it over.
+        let restore_note = (restore_noted(module) || crate::restored::waits(module))
+            .then(|| module.join("journal").join(RESTORED));
         let mut records = Records {
             something_was_shared: mark.is_some(),
             mark: if restore_note.is_some() { None } else { mark },
@@ -392,7 +411,9 @@ impl Fleet {
     /// Another step can hold the lock while it saves. While an async caller waits
     /// for it, the other tasks of its runtime thread go on elsewhere.
     fn records(&self) -> MutexGuard<'_, Records> {
-        crate::journal::off_worker(|| self.records.lock().unwrap_or_else(PoisonError::into_inner))
+        crate::blocking_permits::block_in_place_if_supported(|| {
+            self.records.lock().unwrap_or_else(PoisonError::into_inner)
+        })
     }
 
     /// Why it can't be said which shared permissions there are. None of them counts
@@ -707,7 +728,7 @@ impl AgentGrants {
     ) -> Result<Stepped<T>, Problem> {
         // The email rules first, then the records. See the module's description.
         let mut mail = self.fleet.mail().lock().await;
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             self.fleet_step_locked(&mut mail, &mut records, None, run)
         })
@@ -975,7 +996,7 @@ impl AgentGrants {
 
     /// Write the mark that waited for the proof.
     fn mark_folder_is_proven(&self) {
-        crate::journal::off_worker(|| {
+        crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
             // Before the first look at the records, the missing mark is what says that a
             // removal may be missing, too.

@@ -4,14 +4,10 @@
 mod card;
 mod rule;
 
+#[cfg(all(test, mail_reviewed))]
+pub(crate) use card::samples as sample_cards;
 pub(super) use card::Card;
-#[cfg(mail_address_reviewed)]
-pub(super) use card::Note;
-
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use tokio::{sync::oneshot, task::spawn_blocking, time::Instant};
 
@@ -43,17 +39,6 @@ pub(in super::super) struct Services {
     desk: Arc<ConsentDesk>,
     live: Option<Arc<LiveCall>>,
     agent: String,
-    /// What the call's journal row says about the card.
-    pub(in super::super) card: CardRecord,
-}
-
-#[derive(Clone, Default)]
-pub(in super::super) struct CardRecord {
-    pub(in super::super) review_id: Arc<OnceLock<String>>,
-    /// Which notes the filed card had, in their order.
-    pub(in super::super) notes: Arc<OnceLock<Vec<&'static str>>>,
-    /// The id and source of the rule that the card's answer asked for.
-    pub(in super::super) rule: Arc<OnceLock<(String, &'static str)>>,
 }
 
 /// When the card must have its answer, so that the rest still fits in the
@@ -108,7 +93,6 @@ impl Services {
             agent: super::super::super::agent(call.facts)
                 .expect("host command resolved for an admitted agent")
                 .to_owned(),
-            card: CardRecord::default(),
         }
     }
 
@@ -205,7 +189,6 @@ impl Services {
         let Path::Review(review) = path else {
             return Ok(Approval::Granted);
         };
-        let _ = self.card.review_id.set(review.id().to_owned());
         let live = self
             .live
             .as_ref()
@@ -220,10 +203,6 @@ impl Services {
             _ = tokio::time::sleep_until(cutoff) => return Err(Refusal::new("expired")),
             opened = card::open(&self.desk, live) => opened?,
         };
-        if !card.note.is_empty() {
-            let codes: Vec<&'static str> = card.note.iter().map(|note| note.code).collect();
-            let _ = self.card.notes.set(codes);
-        }
         // An older Approvals would take this answer without a device check.
         let features = route.features().unwrap_or_default();
         let offer = if features.option_presence {
@@ -839,12 +818,12 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             return self.give_up(Refusal::new("expired"));
         }
         let drain = &services.management.agent_grants().revoke_drain;
-        let mut issued = false;
+        let mut begun = None;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
             let deadline = time.deadline;
             let wait = Self::permissions_wait(time);
-            let issued = &mut issued;
+            let begun = &mut begun;
             self.adapter.send(time, target, move || {
                 Ok(move || {
                     // Only once the permissions are held: a call that holds them
@@ -859,17 +838,18 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                     };
                     let result = issue.issue(deadline, wait, Some(scope), ready);
                     drop(rules);
-                    let handoff = result.map_err(|why| MailError::IssueRefused(why.code))?;
-                    *issued = true;
+                    let (handoff, action) =
+                        result.map_err(|why| MailError::IssueRefused(why.code))?;
+                    *begun = Some(action);
                     Ok(handoff)
                 })
             })
         });
-        if !issued {
+        let Some(begun) = begun else {
             let error = result.err().unwrap_or(MailError::Failed);
             self.kind.never_left();
             return self.give_up(error.refusal());
-        }
+        };
         if !result.is_err_and(|error| !error.may_have_arrived()) {
             services
                 .management
@@ -877,9 +857,11 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                 .restarts
                 .mail_took_an_email();
         }
-        match result {
+        let outcome = match result {
             Ok(true) => self.with_copy(Outcome::Sent, sender),
             _ => Outcome::SendUncertain,
-        }
+        };
+        begun.end(cerebellum_core::activity::Code::new(outcome.code()));
+        outcome
     }
 }

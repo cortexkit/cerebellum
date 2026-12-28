@@ -75,6 +75,17 @@ pub(crate) fn mark_exit_unconfirmed(body: &mut Value) {
     body["detail"]["exit_confirmed"] = json!(false);
 }
 
+pub(crate) fn apply_open_app_resume_evidence(
+    body: &mut Value,
+    dispatched: bool,
+    exit_unconfirmed: bool,
+) {
+    body["detail"]["dispatched"] = json!(dispatched);
+    if exit_unconfirmed {
+        mark_exit_unconfirmed(body);
+    }
+}
+
 pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>, inner: bool) {
     let daemon_no_request = state.daemon_creation
         && state
@@ -115,23 +126,23 @@ pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>
 pub(crate) struct LaunchPermit(u64);
 
 /// Resume once `admit` passes, at the call's own terminal boundary or, for a
-/// call without a terminal, on its `latch` alone. Whatever `admit` returns is
-/// held only until the latch has started.
-fn resume_admitted<G>(
+/// call without a terminal, on its `latch` alone. The grant locks are held
+/// only until the latch starts; the permission to resume goes to the effect.
+fn resume_admitted<G, Leave>(
     terminal: Option<&(Arc<TerminalArbiter>, LaunchPermit)>,
     latch: &LaunchLatch,
-    admit: impl FnOnce() -> Option<G>,
-    native: impl FnOnce() -> Result<(), WindowsResumeFailure>,
+    admit: impl FnOnce() -> Option<(G, Leave)>,
+    native: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
 ) -> Option<Result<(), WindowsResumeFailure>> {
     if let Some((terminal, permit)) = terminal {
         return terminal.resume_at_boundary(*permit, admit, native);
     }
-    let held = admit()?;
+    let (held, leave) = admit()?;
     if !latch.start() {
         return None;
     }
     drop(held);
-    let result = native();
+    let result = native(leave);
     latch.complete();
     Some(result)
 }
@@ -240,16 +251,16 @@ impl TerminalArbiter {
         permit: LaunchPermit,
         resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
-        self.resume_at_boundary(permit, || Some(()), resume)
+        self.resume_at_boundary(permit, || Some(((), ())), |()| resume())
     }
 
-    /// `admit` is the final authority check. Whatever it returns is held
-    /// across starting the latch and released before the native call.
-    fn resume_at_boundary<G>(
+    /// `admit` is the final authority check. It locks the grants until the
+    /// latch starts, then hands the permission to the native call.
+    fn resume_at_boundary<G, Leave>(
         &self,
         permit: LaunchPermit,
-        admit: impl FnOnce() -> Option<G>,
-        resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
+        admit: impl FnOnce() -> Option<(G, Leave)>,
+        resume: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
         let launch = {
             let state = self.state.lock().unwrap();
@@ -265,12 +276,12 @@ impl TerminalArbiter {
         };
         // A suspended child cannot run. ResumeThread is the launch boundary;
         // a stop that loses admission must not wait for that native call.
-        let admitted = admit();
-        if admitted.is_none() || !launch.start() {
+        let (held, leave) = admit()?;
+        if !launch.start() {
             return None;
         }
-        drop(admitted);
-        let result = resume();
+        drop(held);
+        let result = resume(leave);
         launch.complete();
         let mut state = self.state.lock().unwrap();
         if state.launch_generation == permit.0 {
@@ -414,9 +425,9 @@ mod tests {
                     || {
                         at_boundary.wait();
                         resume.wait();
-                        Some(())
+                        Some(((), ()))
                     },
-                    || panic!("stop won"),
+                    |()| panic!("stop won"),
                 )
             });
             at_boundary.wait();

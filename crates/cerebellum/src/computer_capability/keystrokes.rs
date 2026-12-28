@@ -761,8 +761,10 @@ pub(crate) fn post_call_made(
             refusal,
             held_state,
         } => Some(*posts_returned > 0 || failed_call(refusal) || released(held_state)),
-        // Stopped at the gate before the intent was committed: no post call.
-        DispatchError::DispatchStopped => Some(false),
+        // The driver returned from delivery, but its evidence did not establish containment.
+        DispatchError::DispatchOutcomeUnknown { .. } => Some(true),
+        // These refusals happen before any input can be posted.
+        DispatchError::DispatchStopped | DispatchError::AdministratorWindow => Some(false),
         _ => None,
     };
     match bracket {
@@ -801,7 +803,7 @@ pub(crate) enum FocusRefusal {
 }
 
 impl FocusRefusal {
-    /// The reason, as the reply and the action's journal row name it.
+    /// The reason code used in the reply.
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Secure => "secure_field_focused",

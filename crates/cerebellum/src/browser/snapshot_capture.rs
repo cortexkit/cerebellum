@@ -8,7 +8,6 @@ impl BrowserPlane {
         identity: &RouteIdentity,
         kind: SnapshotKind,
         max_bytes: usize,
-        persist_journal: bool,
         zoom: Option<&str>,
         filters: &state_text::Filters,
     ) -> Result<Value, BrowserError> {
@@ -62,7 +61,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         session_operation = operation;
         if invocation.is_some() && frames.is_err() {
@@ -129,14 +128,12 @@ impl BrowserPlane {
             })
             .await
             .map_err(|_| BrowserError::Internal {
-                reason_code: JournalReasonCode::InternalFailure,
+                reason_code: FailureCode::InternalFailure,
             })?;
             session_operation = operation;
             result.map_err(map_navigation_drive_error)?;
         }
-        self.reserve_journal(identity, BrowserCapability::Snapshot, persist_journal)
-            .await?;
-        self.commit(identity, BrowserCapability::Snapshot).await?;
+        check_read_permission()?;
         {
             let mut state = self.state.lock().await;
             Self::op(
@@ -174,7 +171,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         let (session_operation, drive_result, live_after) = driven;
         session_operation.finish();
@@ -202,13 +199,7 @@ impl BrowserPlane {
                     .as_ref()
                     .is_ok_and(|live| *live != source_document)
                 {
-                    self.confirm_read_document(
-                        identity,
-                        BrowserCapability::Snapshot,
-                        &source_document,
-                        live_after,
-                    )
-                    .await?;
+                    Self::confirm_read_document(&source_document, live_after)?;
                 }
                 let error = match map_navigation_drive_error(error) {
                     BrowserError::CdpStepFailure { step } if zoom.is_some() => {
@@ -216,31 +207,10 @@ impl BrowserPlane {
                     }
                     error => error,
                 };
-                if let BrowserError::PageNavigatedDuringRead { live_origin, .. } = &error {
-                    self.record_snapshot_refusal(
-                        identity,
-                        live_origin,
-                        SnapshotRefusalReason::PageNavigatedDuringRead,
-                    )
-                    .await?;
-                    self.finalize(
-                        identity,
-                        BrowserCapability::Snapshot,
-                        Outcome::Denied,
-                        error.detail().unwrap_or(Value::Null),
-                    )
-                    .await?;
-                }
                 return Err(error);
             }
         };
-        self.confirm_read_document(
-            identity,
-            BrowserCapability::Snapshot,
-            &source_document,
-            live_after,
-        )
-        .await?;
+        Self::confirm_read_document(&source_document, live_after)?;
         if let Some(guard) = &invocation {
             let documents = observation
                 .documents
@@ -276,7 +246,7 @@ impl BrowserPlane {
                 .get_or_insert_with(String::new)
                 .push_str(&format!("\n<!-- {note} -->\n"));
         }
-        let (result, ref_count) = self
+        let (result, _) = self
             .retain_text_snapshot_inner(
                 identity,
                 kind,
@@ -292,27 +262,6 @@ impl BrowserPlane {
                 Some(source_document),
             )
             .await?;
-        // The journal records sizes, never page text: the page text's bytes
-        // and how many refs it names.
-        let content_bytes = result
-            .get(state_text::STATE_TEXT_FIELD)
-            .and_then(Value::as_str)
-            .map(str::len)
-            .unwrap_or_default();
-        self.finalize(
-            identity,
-            BrowserCapability::Snapshot,
-            Outcome::Success,
-            json!({
-                "outcome": "ok",
-                "snapshot_id": result["snapshot_id"],
-                "content_bytes": content_bytes,
-                "ref_count": ref_count,
-                "truncated": result["truncated"],
-                "refs_truncated": result["refs_truncated"],
-            }),
-        )
-        .await?;
         Ok(result)
     }
 }

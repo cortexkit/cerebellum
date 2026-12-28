@@ -5,7 +5,6 @@
 use cerebellum_computer::app_state::image::{
     ImageDecision, ImageFronting, ImageUnavailable, WindowImageCapture,
 };
-use cerebellum_computer::app_state::ImageReadEvidence;
 use cerebellum_computer::capture::{
     CaptureBackend, CaptureError, ScopedCaptureController, SingleWindowCapture,
     SingleWindowCaptureError,
@@ -17,7 +16,7 @@ use super::image_freshness::{image_freshness_decision, ImageFreshnessSource, Win
 use super::image_withholding::ImageWithholding;
 
 pub(super) struct ImageReadTrace {
-    pub evidence: std::cell::RefCell<ImageReadEvidence>,
+    pub fronting: std::cell::Cell<Option<ImageFronting>>,
     pub withholding: std::cell::Cell<Option<ImageWithholding>>,
     pub fronting_bound_ms: std::cell::Cell<Option<u64>>,
     pub background_fronting: std::cell::Cell<Option<super::fronting::Fronting>>,
@@ -25,7 +24,6 @@ pub(super) struct ImageReadTrace {
 
 #[derive(Default)]
 pub(super) struct ImageReadPlan {
-    pub requested: bool,
     pub bring_to_front: bool,
     pub cancel: Option<crate::CancelHandle>,
     pub now_ms: u64,
@@ -35,8 +33,6 @@ pub(super) struct ImageReadPlan {
     /// Set when the read fronts under the fronting lock and the call's
     /// restore obligation; the driver then runs its bracket through them.
     pub hooks: Option<super::fronting::CellHooks>,
-    /// What the read's row records of the front, as known before the image.
-    pub fronting: Option<super::fronting::Fronting>,
     pub background_picture: Option<super::read_image_background::PicturePlan>,
 }
 
@@ -64,8 +60,6 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
             Ok(captured)
         };
     }
-    let (_, _, decision) = freshness.inspect_decision(grant, None);
-    trace.evidence.borrow_mut().decision = Some(decision);
     let hooks = plan
         .hooks
         .as_ref()
@@ -177,20 +171,6 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
                     if let Some(visibility) = &mut prepared_visibility {
                         let (decision, proof) = visibility.check_before();
                         capture_proof = proof;
-                        for exemption in visibility.exemptions() {
-                            use cerebellum_macos::SystemOverlay;
-                            let mut evidence = trace.evidence.borrow_mut();
-                            let recorded = match exemption.owner {
-                                SystemOverlay::Dock => &mut evidence.dock_overlay_exemption,
-                                SystemOverlay::NotificationCenter => {
-                                    &mut evidence.notification_center_exemption
-                                }
-                            };
-                            *recorded = Some(cerebellum_computer::app_state::OverlayExemption {
-                                window_id: exemption.window_id,
-                                sample_count: exemption.sample_count,
-                            });
-                        }
                         return record_native_visibility(
                             trace,
                             ImageWithholding::BeforeCapture,
@@ -270,21 +250,9 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
             probe.deadline = gate.deadline();
         }
     });
-    trace.evidence.borrow_mut().fronting = Some(ImageFronting::from(&report));
-    if let Some(hooks) = &plan.hooks {
-        // The bracket ran the call's restore decision through the hooks, so
-        // the row can say how the front ended before it is finalized.
-        let mode = plan
-            .fronting
-            .map_or(cerebellum_core::config::AppUse::Background, |fronting| {
-                fronting.mode
-            });
-        trace.evidence.borrow_mut().fronting_record = super::fronting::hooked_fronting(
-            mode,
-            super::fronting::Purpose::NeedsFront,
-            &hooks.peek(),
-        )
-        .row_record();
+    trace.fronting.set(Some(ImageFronting::from(&report)));
+    if report.stop == Some(BracketStop::AdministratorWindow) {
+        return Err(ImageUnavailable::AdministratorWindow);
     }
     if matches!(report.restore, RestoreStatus::Failed { .. }) {
         return Err(ImageUnavailable::RestoreFailed);
@@ -318,9 +286,6 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
     let captured = controller
         .encode_window_for_vision(pending)
         .map_err(image_capture_error)?;
-    if report.previous_frontmost != Some(grant.pid) {
-        trace.evidence.borrow_mut().decision = Some(ImageDecision::FrontedThenVisible);
-    }
     Ok(window_image(captured))
 }
 
@@ -388,16 +353,15 @@ fn record_visibility(
     trace: &ImageReadTrace,
     stage: ImageWithholding,
     allow_covered_repainting: bool,
-    (repaints, visibility, decision): (bool, WindowVisibility, ImageDecision),
+    (repaints, visibility, _decision): (bool, WindowVisibility, ImageDecision),
 ) -> Result<(), ImageUnavailable> {
-    trace.evidence.borrow_mut().decision = Some(decision);
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     if !allow_covered_repainting {
         crate::desk_probe::note_picture_bracket_probe(|probe| {
             if matches!(stage, ImageWithholding::AfterCapture) {
-                probe.after_capture = Some(decision);
+                probe.after_capture = Some(_decision);
             } else {
-                probe.before_capture = Some(decision);
+                probe.before_capture = Some(_decision);
             }
         });
     }

@@ -2,8 +2,14 @@ use super::*;
 use crate::browser_choice::{
     BrowserChoice, BrowserSettings, BrowserTiming, PlaneInputs, SessionInputs,
 };
+use cerebellum_core::activity::ActivityLog;
 
 impl Planes {
+    #[doc(hidden)]
+    pub fn activity_lines_for_test(&self) -> String {
+        assert!(self.activity.flush(Duration::from_secs(2)));
+        self.activity.lines()
+    }
     /// Share the clock used by existing leases without replacing its epoch.
     pub fn lease_clock(&self) -> &Arc<cerebellum_core::clock::SystemClock> {
         &self.lease_clock
@@ -80,6 +86,7 @@ impl Planes {
         browser_consent::register(&self);
         login_fill_consent::register(&self);
         user_browser::register(&self);
+        self.consent_drain.guard(&self);
         self
     }
 
@@ -288,6 +295,13 @@ impl Planes {
             .with_signed_in_domains(Arc::clone(&signed_in))
             .with_health(Arc::clone(&health));
         let browser_grants = management.browser_grants();
+        let activity = match journal {
+            JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
+                .map_or_else(ActivityLog::off, |home| {
+                    ActivityLog::open(&cerebellum_core::format_floor::module_directory(&home))
+                }),
+            JournalPersistence::Isolated => ActivityLog::in_memory(),
+        };
         // An own-browser action still requires a session, even when no
         // executable is configured.
         let browser = if browser_config.is_some() || journal == JournalPersistence::Durable {
@@ -303,30 +317,17 @@ impl Planes {
                     computer_capability::ResultSchemaEnforcement::Withhold,
                 )
                 .with_shared_grants(browser_grants)
-                .with_journal_persistence(
-                    matches!(journal, JournalPersistence::Durable),
-                    journal::JournalConfig {
-                        journal_retention_bytes: BROWSER_DRIVE_JOURNAL_BYTES,
-                        journal_max_entry_bytes: BROWSER_DRIVE_JOURNAL_MAX_ENTRY_BYTES,
-                    },
-                ),
+                .with_activity(activity.clone()),
             )
         } else {
-            // An isolated management fixture can journal import refusals without
-            // installing a session gate for an unused action surface.
+            // Management fixtures need no session gate for an unused action surface.
             Arc::new(
                 BrowserPlane::new()
                     .with_result_schema_enforcement(
                         computer_capability::ResultSchemaEnforcement::Withhold,
                     )
                     .with_shared_grants(browser_grants)
-                    .with_journal_persistence(
-                        matches!(journal, JournalPersistence::Durable),
-                        journal::JournalConfig {
-                            journal_retention_bytes: BROWSER_DRIVE_JOURNAL_BYTES,
-                            journal_max_entry_bytes: BROWSER_DRIVE_JOURNAL_MAX_ENTRY_BYTES,
-                        },
-                    ),
+                    .with_activity(activity.clone()),
             )
         };
         let calls = Arc::new(match journal {
@@ -374,6 +375,7 @@ impl Planes {
         );
         let planes = Self {
             health,
+            activity: activity.clone(),
             catalog: None,
             deleted_fonsos,
             permission_setup: Arc::new(permission_setup::Signals::for_planes(journal.is_durable())),
@@ -402,11 +404,14 @@ impl Planes {
             consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
                 consent_drain::UnconfiguredCingulate,
             ))),
-            consent_drain: Arc::new(consent_drain::ConsentDrain::default()),
+            consent_drain: Arc::new(match journal {
+                JournalPersistence::Durable => consent_drain::ConsentDrain::production(),
+                JournalPersistence::Isolated => consent_drain::ConsentDrain::default(),
+            }),
             user_browser_cards: Arc::default(),
             approvals: Arc::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            computer: computer_capability::computer_audit(journal).map(|audit| {
+            computer: {
                 #[cfg(target_os = "macos")]
                 let make_driver = computer_capability::mac_driver::mac_driver_factory(
                     computer_capability::mac_driver::MacDriverReviews::of_this_build(),
@@ -425,15 +430,15 @@ impl Planes {
                             .with_shared_user_idle(Arc::clone(&user_idle))
                     }
                 };
-                Arc::new(
+                Ok(Arc::new(
                     computer_capability::ComputerPlane::with_synthetic_driver(
-                        audit,
                         // Built fresh per dispatch: each platform driver caches
                         // accessibility trees, and a stale cache may name a process
                         // generation that is gone. Synthetic requests declare no
                         // post-condition, so their effects remain indeterminate.
                         make_driver,
                     )
+                    .with_activity(activity.clone())
                     .with_launch_history(match journal {
                         JournalPersistence::Durable => {
                             open_app_history::LaunchHistory::production()
@@ -454,13 +459,13 @@ impl Planes {
                     // and the app-use review both bind; otherwise every
                     // preview shows the application's icon.
                     .with_native_preview_capture(preview_capture),
-                )
-            }),
+                ))
+            },
             #[cfg(target_os = "linux")]
             computer: computer_capability::linux::plane(
                 &computer_context.inputs,
                 Arc::clone(&computer_admitted),
-                journal,
+                activity,
             ),
             #[cfg(target_os = "linux")]
             computer_admitted,
@@ -560,6 +565,7 @@ impl Clone for Planes {
             #[cfg(all(test, target_os = "macos"))]
             computer_for_test: self.computer_for_test.clone(),
             health: Arc::clone(&self.health),
+            activity: self.activity.clone(),
             private_content: Arc::clone(&self.private_content),
             agent_data: Arc::clone(&self.agent_data),
             catalog: self.catalog.clone(),

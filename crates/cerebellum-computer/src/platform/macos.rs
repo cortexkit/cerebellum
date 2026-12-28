@@ -120,7 +120,6 @@ pub struct MacOs26PlatformDriver {
     takeover_pointer_fronting_review_revision: Option<String>,
     pointer_fronting: Option<super::GlobalPointerGuard>,
     global_scroll_guard: Option<super::GlobalScrollGuard>,
-    input_route_evidence: super::input_route::InputRouteEvidence,
     /// Shared across every driver the plane builds. The plane builds a driver
     /// per dispatch (its accessibility cache must not outlive a process
     /// generation), but the idle estimator's whole purpose is to remember the
@@ -132,10 +131,15 @@ pub struct MacOs26PlatformDriver {
     /// Set for one admitted fronted dispatch or read with a restore obligation.
     fronted_hooks: CallSlot<dyn FrontedDispatchHooks>,
     typed_text_guard: CallSlot<dyn TypedTextGuard>,
+    #[cfg(target_os = "macos")]
+    wait_opt_in: Option<CallSlot<WaitOptIn>>,
     /// Without one, every shortcut that a layout could turn into a refused one
     /// is refused, and the others go to their US positions.
     keyboard_layout_reader: Option<KeyboardLayoutReader>,
 }
+
+#[cfg(target_os = "macos")]
+type WaitOptIn = dyn FnOnce(u32) + Send;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccessibilityReaderFailure {
@@ -595,14 +599,25 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
     // Every front is bound to the admitted process generation, whatever the
     // unit: a picture or a keystroke is never fronted for a process that has
     // since taken over the pid.
-    fn request_front(&mut self, pid: u32) -> bool {
-        self.request_front_while(pid, &mut || true)
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // HookedHost authorizes fronting before calling request_front.
+        false
+    }
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
+        let mut leave = Some(leave);
+        self.request_front_while(pid, &mut || leave.take())
     }
 
-    fn request_front_while(&mut self, pid: u32, permitted: &mut dyn FnMut() -> bool) -> bool {
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         self.request_front_with(pid, |still_ours| {
-            cerebellum_macos::request_frontmost_while(pid, &mut || still_ours() && permitted())
-                .is_ok()
+            cerebellum_macos::request_frontmost_while(pid, &mut || {
+                still_ours() && permitted().is_some()
+            })
+            .is_ok()
         })
     }
 
@@ -1035,11 +1050,23 @@ impl FrontingSession for MacFrontingSession {
         cerebellum_macos::frontmost_process_id().and_then(|pid| u32::try_from(pid).ok())
     }
 
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
         cerebellum_macos::request_frontmost(pid).is_ok()
     }
 
-    fn request_granted_front(&mut self, grant: &ProcessGrant) -> bool {
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
+        cerebellum_macos::request_frontmost_while(pid, &mut || permitted().is_some()).is_ok()
+    }
+
+    fn request_granted_front(
+        &mut self,
+        grant: &ProcessGrant,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         use super::process_event::mac_process_generation;
         let Ok(start_time_micros) = grant.process_generation_evidence.parse() else {
             return false;
@@ -1052,7 +1079,12 @@ impl FrontingSession for MacFrontingSession {
             }),
             pid,
             || mac_process_generation(pid),
-            |still_ours| cerebellum_macos::request_frontmost_while(pid, still_ours).is_ok(),
+            |still_ours| {
+                cerebellum_macos::request_frontmost_while(pid, &mut || {
+                    still_ours() && permitted().is_some()
+                })
+                .is_ok()
+            },
         )
     }
 
@@ -1761,9 +1793,10 @@ impl MacOs26PlatformDriver {
             takeover_pointer_fronting_review_revision: None,
             pointer_fronting: None,
             global_scroll_guard: None,
-            input_route_evidence: Default::default(),
             user_idle: Arc::new(Mutex::new(UserIdleEstimator::new())),
             fronted_hooks: CallSlot(None),
+            #[cfg(target_os = "macos")]
+            wait_opt_in: None,
             typed_text_guard: CallSlot(None),
             keyboard_layout_reader: None,
         }
@@ -1805,7 +1838,7 @@ impl MacOs26PlatformDriver {
 
     /// Mark a request surface that cannot express an expected post-condition.
     ///
-    /// The semantic action still runs and is journaled, but effect observation
+    /// The semantic action still runs, but effect observation
     /// must not invent a predicate and then report that invented claim as the
     /// caller's. The existing vocabulary represents this as an indeterminate
     /// effect with an undeclarable post-condition.
@@ -1842,9 +1875,18 @@ impl MacOs26PlatformDriver {
         id: &str,
         context: &CapabilityAdvertisementContext,
     ) -> CapabilityDeclaration {
-        let capability = crate::audit::ComputerCapability::parse(id)
+        let capability = crate::capability::ComputerCapability::parse(id)
             .unwrap_or_else(|| panic!("{id} is not a current capability"));
         capability_declaration(capability, context, true)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacOs26PlatformDriver {
+    /// Ask just before a wait first opts the app in to accessibility.
+    pub fn with_wait_opt_in(mut self, opt_in: impl FnOnce(u32) + Send + 'static) -> Self {
+        self.wait_opt_in = Some(CallSlot(Some(Box::new(opt_in))));
+        self
     }
 }
 
@@ -1961,7 +2003,13 @@ impl PlatformDriver for MacOs26PlatformDriver {
                     ))
                 }
             }
-            cerebellum_macos::prepare_manual_accessibility(request.target.pid);
+            if let Some(wait) = self.wait_opt_in.as_mut() {
+                if let Some(opt_in) = wait.0.take() {
+                    opt_in(request.target.pid);
+                }
+            } else {
+                cerebellum_macos::prepare_manual_accessibility(request.target.pid);
+            }
             let attribute = match request.attribute {
                 AccessibilityReadbackAttribute::Presence => {
                     cerebellum_macos::AxReadbackAttribute::Presence
@@ -2028,6 +2076,7 @@ impl PlatformDriver for MacOs26PlatformDriver {
     }
     fn dispatch_semantic(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         #[cfg(not(target_os = "macos"))]
@@ -2074,37 +2123,18 @@ impl PlatformDriver for MacOs26PlatformDriver {
             Ok(dispatch_result_for_accepted_action(outcome))
         }
     }
-    fn take_input_route_evidence(&mut self) -> super::input_route::InputRouteEvidence {
-        std::mem::take(&mut self.input_route_evidence)
-    }
-    fn per_process_transport(
-        &self,
-        action: &SyntheticAction,
-    ) -> Option<super::process_event::PerProcessTransport> {
-        Some(
-            if matches!(
-                action,
-                SyntheticAction::TypeText { .. } | SyntheticAction::KeyCombination { .. }
-            ) {
-                super::process_event::keyboard_transport(
-                    super::input_route::private_route_review_bound()
-                        && cerebellum_macos::skylight_available(),
-                )
-            } else {
-                super::process_event::PerProcessTransport::PublicCoreGraphics
-            },
-        )
-    }
     fn dispatch_per_pid(
         &mut self,
+        leave: crate::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
-        self.dispatch_per_pid_paced(request, Duration::ZERO, cancelled)
+        self.dispatch_per_pid_paced(leave, request, Duration::ZERO, cancelled)
     }
 
     fn dispatch_per_pid_paced(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         character_interval: Duration,
         cancelled: &dyn Fn() -> bool,
@@ -2132,16 +2162,14 @@ impl PlatformDriver for MacOs26PlatformDriver {
         };
         let keys = Keys::new(&request.action, self.keyboard_layout_reader.as_ref())?;
         let mut guard = self.typed_text_guard.0.take();
-        let result = dispatch_synthetic_to_pid_paced(
+        dispatch_synthetic_to_pid_paced(
             &request,
             keys,
             &mut transport,
             character_interval,
             guard.as_mut().map(|guard| guard.as_mut() as _),
             cancelled,
-        );
-        self.input_route_evidence = transport.evidence;
-        result
+        )
     }
     fn release_held(
         &mut self,
@@ -2157,12 +2185,11 @@ impl PlatformDriver for MacOs26PlatformDriver {
         } else {
             MacOsPerProcessEventTransport::new(WINDOW_LIST_READ_TIMEOUT)
         };
-        let result = release_held_to_pid(target, action, &mut transport);
-        self.input_route_evidence = transport.evidence;
-        result
+        release_held_to_pid(target, action, &mut transport)
     }
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -2320,6 +2347,7 @@ impl PlatformDriver for MacOs26PlatformDriver {
     }
     fn dispatch_fronted(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: FrontedDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::dispatch::BracketReport, DriverError> {
@@ -2394,7 +2422,6 @@ impl PlatformDriver for MacOs26PlatformDriver {
             None,
         )
         .report;
-        self.input_route_evidence = host.transport.evidence;
         Ok(report)
     }
     fn read_fronted(
@@ -2786,6 +2813,12 @@ mod tests {
         assert_eq!(
             driver
                 .dispatch_fronted(
+                    crate::dispatch::may_act(
+                        &crate::dispatch::OpenGate,
+                        || true,
+                        &cerebellum_core::dispatch_witness::DispatchWitness::armed()
+                    )
+                    .unwrap(),
                     FrontedDispatchRequest {
                         synthetic: SyntheticDispatchRequest {
                             target,
@@ -2853,6 +2886,12 @@ mod tests {
                 )))
             );
             let result = driver.dispatch_global(
+                crate::dispatch::may_act(
+                    &crate::dispatch::OpenGate,
+                    || true,
+                    &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+                )
+                .unwrap(),
                 GlobalDispatchRequest {
                     synthetic: SyntheticDispatchRequest {
                         target: ProcessGrant {
@@ -2938,10 +2977,12 @@ mod tests {
             startup: driver.startup_probe().clone(),
         };
 
-        // A retired capability is one the vocabulary no longer lists, so its
-        // permission lookup fails the way any unlisted capability's would.
-        let declaration =
-            capability_declaration(crate::audit::ComputerCapability::Click, &context, true);
+        let declaration = super::super::declare_capability(
+            crate::capability::ComputerCapability::PressElement,
+            "computer.not_listed",
+            &context,
+            true,
+        );
 
         assert!(
             !declaration.advertised,
@@ -4045,9 +4086,16 @@ mod cached_element_tests {
                 )))
             );
             assert_eq!(
-                driver.dispatch_global(request, &|| panic!(
-                    "mismatched authority cannot start posting"
-                )),
+                driver.dispatch_global(
+                    crate::dispatch::may_act(
+                        &crate::dispatch::OpenGate,
+                        || true,
+                        &cerebellum_core::dispatch_witness::DispatchWitness::armed()
+                    )
+                    .unwrap(),
+                    request,
+                    &|| panic!("mismatched authority cannot start posting")
+                ),
                 Err(DriverError::InvalidRequest(
                     "takeover token does not admit this action"
                 ))
@@ -4137,7 +4185,16 @@ mod cached_element_tests {
                 SyntheticAction::drag_pointer(point, point),
             ] {
                 let mut driver = MacOs26PlatformDriver::default();
-                let result = driver.dispatch_per_pid(request(action), &|| false);
+                let result = driver.dispatch_per_pid(
+                    crate::dispatch::may_act(
+                        &crate::dispatch::OpenGate,
+                        || true,
+                        &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+                    )
+                    .unwrap(),
+                    request(action),
+                    &|| false,
+                );
                 assert_eq!(
                     result.unwrap_err(),
                     DriverError::StartupRefused(
@@ -4446,6 +4503,12 @@ mod cached_element_tests {
             let mut driver = MacOs26PlatformDriver::default();
             let refusal = driver
                 .dispatch_global(
+                    crate::dispatch::may_act(
+                        &crate::dispatch::OpenGate,
+                        || true,
+                        &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+                    )
+                    .unwrap(),
                     global_request(SyntheticAction::move_pointer(SyntheticPoint {
                         x: 0.0,
                         y: 0.0,

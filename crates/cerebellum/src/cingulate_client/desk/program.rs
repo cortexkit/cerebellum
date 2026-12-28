@@ -47,6 +47,8 @@ impl Drop for Waiting<'_> {
             *count -= 1;
             if *count == 0 {
                 waiting.remove(&self.id);
+                drop(waiting);
+                self.desk.left_waiting.notify_waiters();
             }
         }
     }

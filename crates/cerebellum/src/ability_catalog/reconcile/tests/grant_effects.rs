@@ -14,7 +14,7 @@ use crate::cingulate_client::{
     route::BoxFuture,
     wire, Reply, ScriptedCingulate,
 };
-use crate::{AcceptedBindFacts, Planes};
+use crate::{test_support::cause_samples, AcceptedBindFacts, Planes};
 use cerebellum_ability::{page::ScopeChoice, Platform, Token};
 use subc_protocol::{
     peer::OperatorApp,
@@ -826,16 +826,22 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     let refusals = COMMIT_REFUSED.load(Relaxed);
+    let listed = settings(&planes, "ability_access.list", json!({"agent_id":"agent"})).await;
+    let granted = settings(
+        &planes,
+        "ability_access.grant",
+        json!({"agent_id":"agent","ability":ROOT,"reach_digest":"sha256:test","picks":{}}),
+    )
+    .await;
+    for (name, frame) in [("list", &listed), ("grant", &granted)] {
+        let name = format!("ability_access.{name}.updating");
+        cause_samples::sample(&name, frame.header.ty, &reply(frame));
+    }
     for frame in [
         invoke(&planes, ROOT, false).await,
         invoke(&planes, ROOT, true).await,
-        settings(&planes, "ability_access.list", json!({"agent_id":"agent"})).await,
-        settings(
-            &planes,
-            "ability_access.grant",
-            json!({"agent_id":"agent","ability":ROOT,"reach_digest":"sha256:test","picks":{}}),
-        )
-        .await,
+        listed,
+        granted,
     ] {
         assert_eq!(frame.header.ty, FrameType::Error, "{}", reply(&frame));
         assert_eq!(reply(&frame)["code"], "unavailable");

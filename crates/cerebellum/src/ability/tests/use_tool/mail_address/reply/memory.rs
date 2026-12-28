@@ -62,7 +62,7 @@ async fn a_lost_or_damaged_file_is_said_on_the_card_before_the_reply_goes_out() 
         let shown = rig.shown().await;
         assert_eq!(note(&shown.card), Some(UNCHECKED));
         assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
-        assert_eq!(rig.journal().await[0]["card_notes"], json!(["unchecked"]));
+        assert!(rig.journal().await[0].get("card_notes").is_none());
     }
 }
 

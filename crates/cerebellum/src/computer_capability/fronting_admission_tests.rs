@@ -228,14 +228,12 @@ async fn without_the_review_foreground_typing_and_writes_request_no_front() {
 
 /// Background mode in a build without the app-use review: a press on a
 /// button disabled in the background is refused `element_disabled` without
-/// the pre-read that decides whether to front the application: the press's
-/// own row is the only one it writes.
+/// requesting a front or pressing anything.
 #[tokio::test]
 async fn without_the_review_a_disabled_background_press_skips_the_needs_front_pre_read() {
     let rig = unadmitted(AppUse::Background, mail_desk(), true).await;
     let send = rig.send_id().await;
     rig.desk.state().elements.get_mut(&10).unwrap().enabled = Some(false);
-    let before = journal_results(&rig).len();
     let reply = rig
         .call_under(
             &under_terminal(),
@@ -247,9 +245,6 @@ async fn without_the_review_a_disabled_background_press_skips_the_needs_front_pr
     assert!(reply.get("fronting").is_none(), "{reply}");
     assert!(rig.desk.state().presses.is_empty());
     assert!(rig.screen.log().is_empty(), "{:?}", rig.screen.log());
-    let rows = journal_results(&rig);
-    let added = &rows[before..];
-    assert_eq!(added.len(), 1, "only the press's own row: {added:?}");
     assert!(!rig.lock.held());
 }
 

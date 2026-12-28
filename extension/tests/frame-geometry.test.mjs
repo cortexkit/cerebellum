@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { FrameGeometry, transformPoint } from "../frame-geometry.mjs";
+import { runInNewContext } from "node:vm";
+import { ELEMENT_AT, FrameGeometry, transformPoint } from "../frame-geometry.mjs";
 import { classifyCommand } from "../commands.mjs";
 import { fakeChrome } from "./fake-chrome.mjs";
 
@@ -16,6 +17,26 @@ test("frame geometry refuses perspective and degenerate quads rather than guessi
   for (const quad of [[100, 50, 500, 50, 490, 250, 100, 250], Array(8).fill(0)]) {
     assert.throws(() => transformPoint({ x: 20, y: 30 }, { ...geometry, quad }), { reason: "frame_geometry_unavailable" });
   }
+});
+
+// The answers of elementFromPoint and elementsFromPoint are the ones of Chrome 158.
+test("a hit on text that a web component shows is the slot that shows it", () => {
+  const html = {};
+  const component = (inner, slot, shown) => {
+    const node = { childNodes: [{ nodeType: 1 }, { nodeType: 3, assignedSlot: slot }] };
+    node.shadowRoot = { elementFromPoint: () => inner ?? node, elementsFromPoint: () => [...shown ? [shown] : [], node, html] };
+    return node;
+  };
+  const at = node => runInNewContext(`(${ELEMENT_AT})(1, 2)`, { document: { elementFromPoint: () => node } });
+  const button = {}, slot = {};
+  assert.equal(at(button), button);
+  assert.equal(at(null), null);
+  assert.equal(at(component(null, slot, button)), slot);
+  assert.equal(at(component(button, slot, button)), button, "beside the text");
+  const plain = component(null, slot, null);
+  assert.equal(at(plain), plain, "the component's own padding");
+  const outer = component(component(null, slot, button), {}, button);
+  assert.equal(at(outer), slot, "a component in a component");
 });
 
 test("frame geometry does not widen the caller runtime or target vocabulary", () => {

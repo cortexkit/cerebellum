@@ -51,17 +51,8 @@ fn main() {
 
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async move {
-        let audit = match cerebellum::computer_capability::computer_audit(
-            cerebellum::JournalPersistence::Isolated,
-        ) {
-            Ok(audit) => audit,
-            Err(reason) => {
-                println!("FAILED: the isolated audit could not be assembled: {reason}");
-                return;
-            }
-        };
         let plane: cerebellum::computer_capability::RunningComputerPlane =
-            ComputerPlane::with_synthetic_driver(audit, || {
+            ComputerPlane::with_synthetic_driver(|| {
                 cerebellum_computer::platform::MacOs26PlatformDriver::default()
                     .without_expected_post_condition()
             });
@@ -150,7 +141,5 @@ fn main() {
             }
             None => println!("  detail: {result}"),
         }
-
-        println!("journal entries: {}", plane.journal_entry_count().await);
     });
 }

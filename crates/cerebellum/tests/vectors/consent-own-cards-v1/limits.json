@@ -1,0 +1,259 @@
+{
+  "case": "limits",
+  "steps": [
+    {
+      "clockMs": 1799827260000,
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "request": {
+        "method": "consent.request",
+        "params": {
+          "default": "deny",
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_always",
+              "label": "Always allow"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      },
+      "route": "session",
+      "story": "the module files a card for a session"
+    },
+    {
+      "clockMs": 1799827320000,
+      "reply": {
+        "result": {
+          "created_at_ms": 1799827260000,
+          "default": "deny",
+          "detached": true,
+          "elicitation_id": "el_1",
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_always",
+              "label": "Always allow"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "pending",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      },
+      "request": {
+        "method": "consent.detach",
+        "params": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "route": "session",
+      "story": "the call ends without an answer"
+    },
+    {
+      "clockMs": 1799827380000,
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 1799827380000,
+            "answeredChoiceId": "allow_always",
+            "answeredDevice": "11111111111111111111111111111111",
+            "createdAtMs": 1799827260000,
+            "default": "deny",
+            "elicitationId": "el_1",
+            "facts": [],
+            "kind": "consent",
+            "lateExecution": "execute",
+            "materialDamage": true,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_always",
+                "label": "Always allow"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Not now"
+              }
+            ],
+            "prompt": "Allow interaction with this app?",
+            "requesterLabel": "reserved:cerebellum",
+            "requesterName": "Browser and Computer Use",
+            "scope": {
+              "app": "com.apple.TextEdit"
+            },
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "app",
+              "label": "TextEdit"
+            },
+            "title": "Allow app access",
+            "urgency": "normal"
+          },
+          "ok": true
+        }
+      },
+      "request": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "allow_always",
+          "elicitationId": "el_1"
+        }
+      },
+      "route": "phone",
+      "story": "the person answers later"
+    },
+    {
+      "clockMs": 1799827440000,
+      "reply": {
+        "result": {
+          "cursor": 1,
+          "records": []
+        }
+      },
+      "request": {
+        "method": "consent.answers",
+        "params": {
+          "since": 0
+        }
+      },
+      "route": "module",
+      "story": "without all_scopes only cards filed on this route"
+    },
+    {
+      "clockMs": 1799827500000,
+      "reply": {
+        "code": "elicitation_requester_refused",
+        "message": "all_scopes needs the module's own route, without an agent's scope"
+      },
+      "request": {
+        "method": "consent.answers",
+        "params": {
+          "all_scopes": true,
+          "since": 0
+        }
+      },
+      "route": "session",
+      "story": "a session can't read for the others"
+    },
+    {
+      "clockMs": 1799827560000,
+      "reply": {
+        "code": "elicitation_invalid_request",
+        "message": "all_scopes must be true or omitted"
+      },
+      "request": {
+        "method": "consent.answers",
+        "params": {
+          "all_scopes": false,
+          "since": 0
+        }
+      },
+      "route": "module",
+      "story": "only true is allowed"
+    },
+    {
+      "clockMs": 1799827620000,
+      "reply": {
+        "result": {
+          "cursor": 1,
+          "records": []
+        }
+      },
+      "request": {
+        "method": "consent.answers",
+        "params": {
+          "all_scopes": true,
+          "since": 0
+        }
+      },
+      "route": "other_module",
+      "story": "another module's answers"
+    },
+    {
+      "clockMs": 1799827680000,
+      "reply": {
+        "code": "elicitation_not_owner",
+        "message": "elicitation has no matching owner"
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "route": "other_module",
+      "story": "another module's card"
+    },
+    {
+      "clockMs": 1799827740000,
+      "reply": {
+        "code": "elicitation_not_owner",
+        "message": "elicitation has no matching owner"
+      },
+      "request": {
+        "method": "consent.await",
+        "params": {
+          "elicitation_id": "el_1",
+          "timeout_ms": 0
+        }
+      },
+      "route": "module",
+      "story": "waiting needs the session's route"
+    }
+  ]
+}

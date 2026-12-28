@@ -21,7 +21,7 @@ function withheldAddress(tab) {
   return tab;
 }
 
-export function fakeChrome({ documentAgeMs } = {}) {
+export function fakeChrome({ documentAgeMs, os = "linux", wallFractionMs } = {}) {
   const calls = [];
   const tabData = new Map([[1, { id: 1, windowId: 3, groupId: -1, active: true }], [2, { id: 2, windowId: 3, groupId: -1, active: false }]]);
   const groups = new Map();
@@ -182,6 +182,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
     },
     runtime: {
       id: "test-extension", onMessage: new Event(), onStartup: new Event(), onInstalled: new Event(),
+      async getPlatformInfo() { calls.push(["platformInfo"]); return { os }; },
       connectNative(name) {
         calls.push(["connectNative", name]);
         const port = { onMessage: new Event(), onDisconnect: new Event(), onPost: new Event(), sent: [], postMessage(frame) { this.sent.push(structuredClone(frame)); this.onPost.emit(frame); }, disconnect() { this.onDisconnect.emit(); } };
@@ -290,7 +291,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
       const key = `${options.target.tabId}:${frameId}`;
       const existing = sentinels.get(key)?.send("sample");
       if (existing?.enabled) { observations.set(key, existing); return []; }
-      const observer = sentinel({ documentAgeMs, documentId: `doc-${++nextDocument}`, onInteraction: message => {
+      const observer = sentinel({ documentAgeMs, wallFractionMs, documentId: `doc-${++nextDocument}`, onInteraction: message => {
         observations.set(key, message);
         chrome.runtime.onMessage.emit(message, { id: chrome.runtime.id, tab: { id: options.target.tabId }, frameId });
       } });

@@ -11,7 +11,7 @@ Your Fonso, the AI partner you work with in Alfonso, can use a separate browser,
 - **Reads your calendar, reminders and contacts on macOS and Linux, and your messages and mail on macOS**, when you turn that on for a Fonso and choose what it may read. It can't change anything there.
 - **Writes emails in Apple Mail on macOS**, when you turn that on for a Fonso: drafts, new emails, and replies to mail that came to one address you chose. You see each email on a card before it goes out, unless you always allow emails to that person.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and a Fonso can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
-- **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
+- **Keeps a log** of what your Fonsos do in browsers and apps: which Fonso, which site or app, which action and how it ended. It never keeps typed text or anything from a page or window.
 
 In both the Fonso's own browser and the Chrome tabs you hand over, a click, typing or a key press reports what changed in the page outline, which is the list of texts and controls that the Fonso reads: `+` new, `~` changed and `-` gone. A new document gets a new outline. The report is limited to 4 KB and withholds credential and payment field values. If the page is still settling, the reply says so. A text snapshot shows an open modal dialog first, with its text and controls expanded.
 
@@ -25,7 +25,7 @@ Other modules it works with:
 - **Chat Views** shows each browser and desktop action as a row in the conversation.
 - **Agents and Projects** supplies each Fonso's name and picture, which it shows on the Fonso's cursor.
 - **Automations** can run browser and app actions in a flow, within approvals you have already given, since nobody is there to answer a card.
-- **Backup and Restore** includes journals and approvals, but excludes browser profiles because they hold signed-in sessions.
+- **Backup and Restore** includes approvals, but leaves out the log of actions. It also leaves out browser profiles because they hold signed-in sessions.
 
 ## How to use it
 
@@ -88,16 +88,18 @@ Approval cards appear in the Alfonso apps. A site card names the access level. T
 
 A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.
 
-With **Ask by level**, the card asks for the level the action needs. If a later action needs more access, the Fonso asks again. With **Full site access**, the card offers all three levels on the named sites, even for a read that needs approval. Check the sites and level under each choice:
+With **Ask by level**, the card asks for the level the action needs. If a later action needs more access, the Fonso asks again. With **Full site access**, the default, the card asks once for everything on the named sites, also when the Fonso only wants to read. To be asked for Browse first, choose **Ask by level**. Check the sites and level under each choice:
 
-- **Up to 30 minutes** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
-- **Always** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443. For public sites in the Fonso's own browser, it counts on every computer that was paired with this one when the card was made. Where it counts on one computer only although you have several, the choice says **on this computer**.
-- **Eligible public sites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access.
+- **Allow on [sites] for up to 30 minutes, without subdomains** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
+- **Always allow** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443. For public sites in the Fonso's own browser, it counts on every computer that was paired with this one when the card was made. Where it counts on one computer only although you have several, the choice says **on this computer only**.
+- **All public websites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access. It doesn't cover addresses without a domain name, such as `203.0.113.7`, addresses with a port of their own, such as `example.com:8443`, and anything in your own network; for those the Fonso asks.
 - **Don't allow** refuses the request. An unanswered card also expires without granting access.
 
 If the computer's clock moves back and Approvals can't establish which answer came last, Browser and Computer Use leaves the existing permission unchanged. You can still withdraw it in Permissions.
 
-An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
+On the Permissions page, a website row names the site and access level, for example **github.com: Browse · Your Chrome**. Its line says where it counts: "github.com without its subdomains, in your Chrome." For access across public websites, the heading can say **All public websites: Browse**. If it ends early after a restart, the row says so.
+
+An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Allow** the app **for 30 minutes** or **Allow once, only for this one action**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
 
 Some programs run many different apps, such as Python, Java or Node. For those there's no **Always allow**, because one yes would count for every app that runs in them: on Windows the permission lasts until the program closes, on macOS 30 minutes. On Linux a Fonso can't use them as apps.
 
@@ -105,9 +107,9 @@ A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is diffe
 
 ### Approve a mouse takeover
 
-Moving, clicking, dragging and scrolling with your real pointer need your approval. The card asks, for example, "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. It ends earlier if the app closes or Browser and Computer Use restarts, and you can withdraw it on the Permissions page.
+Moving, clicking, dragging and scrolling with your real pointer need your approval. The card asks, for example, "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. You'll see **Mouse control in Notes** on the Permissions page, where you can withdraw it. It ends earlier if the app closes or Browser and Computer Use restarts.
 
-If you set **Takeover approval** in Settings to ask for every action, you get the **Allow mouse and keyboard control** card instead. **Allow this takeover once** covers that one action only; the next one asks again.
+If you set **Takeover approval** in Settings to ask for every action, you get the **Allow mouse and keyboard control** card instead. **Allow your mouse and keyboard once, only for this one action** covers that one action only; the next one asks again.
 
 Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
 
@@ -126,7 +128,7 @@ A Fonso can also fill a sign-in form in its own browser from a login you saved i
 This works on macOS; on Linux for calendar, reminders and contacts. Each of the five is an ability that you turn on for one Fonso at a time.
 
 1. In the Alfonso desktop app, right-click the Fonso in the list on the left and choose **Details…**. In the row **Made of**, press **Change…** and open the tab **Abilities**.
-2. Tick the box beside the ability, for example Calendar, and choose below it what the Fonso may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list.
+2. Tick the box beside the ability, for example Calendar, and choose below it what the Fonso may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list. In Apple Mail, you can also allow an entire account, including new mailboxes; Junk, Spam and Trash normally stay out unless you pick them separately.
 3. Press **Save** and confirm that it's you.
 4. Only on macOS: it asks for its own permission the first time. Calendar, Reminders and Contacts each ask once. Messages and Mail need **Full Disk Access** for the small helper app **Mail and Messages for Fonsos**; Alfonso shows you where to turn it on.
 
@@ -146,7 +148,7 @@ This works on macOS, with the accounts you set up in Mail.
 2. Keep Mail open. Alfonso doesn't open it by itself.
 3. The first time, macOS asks whether Browser and Computer Use may control Mail. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
 
-Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Always allow emails to** that address, which asks to verify that it's you. You can remove it again on the page **Permissions**. If Mail is set to add a copy to yourself to every message, that copy goes along, although the card doesn't list it. If Mail copies to another address of yours than the one that sends, the Fonso can't send.
+Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Send, and always allow** this Fonso **to email** that address, which asks to verify that it's you. You can revoke it on the page **Permissions**. If Mail is set to add a copy to yourself to every message, that copy goes along, although the card doesn't list it. If Mail copies to another address of yours than the one that sends, the Fonso can't send.
 
 If the Fonso also has **Mail to one address**, it can answer that mail. A reply goes only to the sender, and you see every one on a card, whatever you allow for new emails. The card tells you when Alfonso can't be sure who really sent the original email. An automation can't reply.
 
@@ -210,11 +212,12 @@ On Linux with X11, desktop actions reach only the screen of your own signed-in s
 
 Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/share` on macOS and Linux, `%LOCALAPPDATA%` on Windows, or `XDG_DATA_HOME` when that is set. It holds:
 
-- **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
+- **A log of actions** in the `activity` folder: which Fonso, which site or app, which action and how it ended. It never keeps typed text or anything from a page or window. The log holds up to 10 MB and stays on this computer. You can delete the folder at any time. When you delete a Fonso, its lines stay in the log until newer ones push them out.
+- **Browser starts**, so Cerebellum knows which browser is running with which profile.
 - **Your approvals** for sites, apps, abilities and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions). For an ability, this includes what you chose, such as a calendar's internal number or a phone number in Messages.
-- **Which permissions were removed** for sites, apps and the whole computer (`journal/permission-removals.json`), with the Fonso, the site or app, and the time, so that no answer you gave earlier brings them back. A removal is kept for a week. After that it's deleted at the next start or with the next removal.
-- **Permissions that count on several of your computers** (`journal/fleet-permissions.json`): for websites and for sending emails with Apple Mail. They are signed by your phone or computer, and their removals are kept with them. For emails they hold the addresses. Beside them, in the folder `fleet-guard`, are two codes: one says which removals this computer knows, the other in which file, in which folder and on which computer it was written.
-- **Unread permission removals** (`journal/grant-revokes-unread.json`): keeps saved approvals from counting after a restart if Browser and Computer Use could not understand a removal. A newer build clears the mark after checking the removal queue. After eight days, the same version can clear it once the queue is empty. If the removal comes again and is applied, that clears its mark too.
+- **Which permissions were revoked** for sites, apps and the whole computer (`journal/permission-removals.json`), with the Fonso, the site or app, and the time, so that no answer you gave earlier brings them back. Each one stays in this file for a week. After that it's deleted at the next start, or when you revoke the next one.
+- **Permissions that count on several of your computers** (`journal/fleet-permissions.json`): for websites and for sending emails with Apple Mail. They are signed by your phone or computer, and the revoked ones are kept with them. For emails they hold the addresses. Beside them, in the folder `fleet-guard`, are two codes: one says which revoked permissions this computer knows, the other in which file, in which folder and on which computer it was written.
+- **A revoked permission that couldn't be read** (`journal/grant-revokes-unread.json`): if Browser and Computer Use couldn't understand which permission was revoked, saved approvals don't count after a restart either. A newer version clears this mark once it has read all that waits. The same version clears it after eight days when nothing waits any more, or when the same message comes again and can be used.
 - **Which Fonsos read private content, and when**, without the content. Other parts of CortexKit use this to protect it.
 - **To whom your Fonsos may send emails without asking**, with the addresses.
 - **For which macOS permissions it restarted itself**, so that it doesn't do that again and again when a restart doesn't help.
@@ -225,15 +228,15 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Fonsos that moved** to or from another computer: the steps of the move, and which Fonsos have left this computer.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit's backups include the audit journals, your approvals and which ones were removed, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, how long apps took to return to the front, and the list of permissions it restarted for.
+CortexKit's backups include the record of browser starts, your approvals and which ones were revoked, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out the log of actions, browser profiles, installed abilities, the rows waiting to be shown, how long apps took to return to the front, and the list of permissions it restarted for.
 
-They also leave out the `fleet-guard` folder, and on macOS so does Time Machine. After you restore a backup, permissions that count on several computers therefore pause, and your Fonsos ask again, until Connected Devices has delivered every removal. Every other copy of this data folder pauses them as well, whichever program made it, and so does a new computer. Only two cases can't be noticed: a whole disk or virtual machine that is turned back, also to a snapshot, and a program that overwrites the files in place instead of making new ones. So a permission that you removed after the backup doesn't come back, if its removal had left this computer: Connected Devices had taken it over before you restored the backup. A removal that only this computer knew is lost with the restore, and you have to remove the permission again.
+They also leave out the `fleet-guard` folder, and on macOS so does Time Machine. After you restore a backup, permissions that count on several computers therefore pause, and your Fonsos ask again, until Connected Devices has said which ones were revoked. Every other copy of this data folder pauses them as well, whichever program made it, and so does a new computer. Only two cases can't be noticed: a whole disk or virtual machine that is turned back, also to a snapshot, and a program that overwrites the files in place instead of making new ones. So a permission that you revoked after the backup doesn't come back if Connected Devices had heard of it before you restored the backup. If only this computer knew that you had revoked one, that is lost with the restore, and you have to revoke it again.
 
 Until then every email asks you, too, even where you always allow emails to that address on this computer.
 
 If a computer leaves your group of computers, or joins another one, the permissions that were shared in the old group end on it. When the computer comes back into the group, what counts in the group counts there again.
 
-A computer that is off or offline keeps its shared permissions until it's on again and has heard of the removal.
+A computer that is off or offline keeps its shared permissions until it's on again and has heard that you revoked them.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 
@@ -285,7 +288,9 @@ Programs running under your own account are a different matter. They can't be ke
 
 **Shortcuts of other programs on Windows.** A shortcut that another program has reserved with Windows isn't covered by the permission for the app: it needs the one for the whole computer. Windows doesn't tell about every such shortcut, so in rare cases a key can reach the other program.
 
-**An answer that a Fonso hasn't used yet.** If you answer a card after the Fonso has stopped waiting, the answer counts from its next call in that conversation on. Until then the permission isn't on the Permissions page, so you can't remove it there. Once a permission for a site, an app or the whole computer is removed, no answer you gave earlier brings it back, also not one that allows more, such as all public sites, and not after a restart. The Fonso asks again. This holds for its own browser, for your Chrome and for apps. If it can't tell which came first, it asks again, too. As long as it can't read which removals still wait, for example right after a start, no answer is saved: the Fonso hears that, and its next call uses the answer. With `signed_apps`, an app that you removed asks as well, until you allow it on a card again. One exception: an answer for several of your computers counts on all of them, and stands on the Permissions page as soon as it does.
+**When your answer counts.** What you allow on a card counts right away, also if no Fonso is working, the conversation is over or Browser and Computer Use has restarted since. A moment later it's on the Permissions page, where you can revoke it. 30 minutes always count from your answer. **Allow this call once** does nothing if the Fonso has stopped waiting. After a restart, a Fonso asks again about your mouse and keyboard, and for 30 minutes in your Chrome. The card that switches on an ability, such as Calendar, is different: your answer counts while the Fonso waits for it or as soon as it uses the ability again in that conversation, but not after a restart. Then it asks again. In Alfonso's settings you can switch on an ability at any time. With an older version of Approvals, an answer that comes after the Fonso has stopped waiting counts only from its next call in that conversation on.
+
+Once a permission for a site, an app or the whole computer is revoked, no answer you gave earlier brings it back, also not one that allows more, such as all public sites, and not after a restart. The Fonso asks again. This holds for its own browser, for your Chrome and for apps. If it can't tell which came first, it asks again, too. As long as it can't read which permissions you revoked in the meantime, for example right after a start, no answer is saved. That follows by itself as soon as it can. With `signed_apps`, an app whose permission you revoked asks as well, until you allow it on a card again. One exception: an answer for several of your computers counts on all of them, and stands on the Permissions page as soon as it does.
 
 **Company networks.** Some networks reach the internet only through a proxy, or open encrypted connections with a certificate of their own. The Fonso's own browser is Google Chrome, and behaves there as yours does:
 
@@ -328,7 +333,9 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/app_approval`
 
-**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on lines of their own, its publisher and its identifier. The app chooses its name, but not those lines. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. Every app that a Fonso has used this way is listed for it on the Permissions page, but it's allowed only while the setting says `signed_apps`. When you switch back to `each_app`, or when your settings can't be read, these apps ask again at once, also one that a Fonso is using at that moment. What you allowed on a card stays. An app that you remove there asks from then on with `signed_apps`, too, until you allow it on a card. This also holds for an app that you had allowed on a card, and after you switch the setting back and forth. Unsigned and ad-hoc-signed apps still ask, terminal apps and programs that different apps run in, such as Python or Java, always ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring, Phone Link or approval windows. Switching to `signed_apps` applies from the next call on.
+If Settings protection is off, `signed_apps` counts only after you confirmed it with "Verify it's you". A Fonso's first use of a signed app asks for that. Without it, each new app asks as with `each_app`.
+
+**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on lines of their own, its publisher and its identifier. The app chooses its name, but not those lines. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. Every app that a Fonso has used this way is listed for it on the Permissions page, but it's allowed only while the setting says `signed_apps`. When you switch back to `each_app`, or when your settings can't be read, these apps ask again at once, also one that a Fonso is using at that moment. What you allowed on a card stays. An app whose permission you revoke there asks from then on with `signed_apps`, too, until you allow it on a card. This also holds for an app that you had allowed on a card, and after you switch the setting back and forth. Unsigned and ad-hoc-signed apps still ask, terminal apps and programs that different apps run in, such as Python or Java, always ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring, Phone Link or approval windows. Switching to `signed_apps` applies from the next call on.
 
 ### `/computer_use/takeover_approval`
 
@@ -354,7 +361,7 @@ Withdrawing an approval stops every action that hasn't started yet. An action th
 
 ### `/approvals/website_access`
 
-**Website access per approval.** **Full site access** (`full_site`, the default) offers one approval for all three levels on named sites. **Ask by level** (`by_level`) offers Browse, Edit or Full site access as needed. Until version 0.2.0, Ask by level was the default. With Settings protection on, a computer that had CortexKit before keeps that until you change it. Changing this setting doesn't grant access or change open cards or existing approvals. The safety level you choose in Settings can change this value, too.
+**Website access per approval.** **Full site access** (`full_site`, the default) asks once for everything on the named sites: Browse, Edit and Full site access in one approval. **Ask by level** (`by_level`) offers Browse, Edit or Full site access as needed. Until version 0.2.0, Ask by level was the default. With Settings protection on, a computer that had CortexKit before keeps that until you change it. Changing this setting doesn't grant access or change open cards or existing approvals. The safety level you choose in Settings can change this value, too.
 
 ### `/approvals/device_check`
 

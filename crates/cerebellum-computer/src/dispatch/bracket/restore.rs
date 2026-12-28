@@ -609,7 +609,7 @@ pub(super) fn request_restore<H: FrontingBracketHost + ?Sized>(
     wait_ms: u64,
 ) -> RestoreStatus {
     let previous = request.previous;
-    let first_accepted = host.request_front(previous);
+    let first_accepted = host.return_to_previous(previous);
     if host.restore_deadline_missed() {
         // Refused at its deadline: no second route and no confirmation wait.
         // Terminal cleanup starts the late watch once the owner hands over

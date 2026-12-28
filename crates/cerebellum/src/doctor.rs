@@ -9,6 +9,8 @@ use std::process::ExitCode;
 use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::{Evidence, Finding, FindingId, Fix, Severity};
 
+use crate::causes::Code;
+
 #[cfg(windows)]
 mod windows;
 
@@ -117,7 +119,15 @@ impl Doctor {
     }
 }
 
-fn finding(id: &str, level: Severity, summary: &str, evidence: Vec<Evidence>, fix: Fix) -> Finding {
+/// The cause says the same as the summary, for apps that show it in the person's language.
+fn finding(
+    id: &str,
+    level: Severity,
+    summary: &str,
+    cause: Code,
+    evidence: Vec<Evidence>,
+    fix: Fix,
+) -> Finding {
     Finding::new(
         FindingId::new(id).expect("fixed doctor id"),
         level,
@@ -125,5 +135,6 @@ fn finding(id: &str, level: Severity, summary: &str, evidence: Vec<Evidence>, fi
         evidence,
         fix,
     )
+    .and_then(|finding| finding.with_causes(vec![cause.cause()]))
     .expect("valid doctor finding")
 }

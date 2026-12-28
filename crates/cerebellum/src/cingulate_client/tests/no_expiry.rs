@@ -21,6 +21,7 @@ fn features(enabled: bool) -> CingulateFeatures {
         no_expiry: enabled,
         secret_use_approval: false,
         card_picks: false,
+        card_pick_layers: false,
         card_presence: false,
         transient_preview_once: false,
         option_presence: false,
@@ -29,6 +30,9 @@ fn features(enabled: bool) -> CingulateFeatures {
         card_check_setting: false,
         permissions_sign: false,
         option_grant: false,
+        own_cards: false,
+        history_removals: None,
+        card_words: false,
     }
 }
 fn saved_card(kind: CardKind) -> RaisedCard {

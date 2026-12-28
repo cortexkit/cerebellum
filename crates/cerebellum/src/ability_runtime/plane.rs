@@ -464,11 +464,7 @@ impl<'a> PlaneCall<'a> {
                 grantee: &accepted_facts.identity.agent_project_id,
                 identity: cerebellum_core::journal::JournalIdentity {
                     witness: accepted_facts.identity.witness.clone(),
-                    principal: accepted_facts
-                        .principal
-                        .as_ref()
-                        .map(|principal| format!("{principal:?}"))
-                        .unwrap_or_default(),
+                    principal: crate::principal_label(&accepted_facts.principal),
                     conversation_key: accepted_facts.identity.conversation_key.clone(),
                     agent_project_id: accepted_facts.identity.agent_project_id.clone(),
                     session_kind: accepted_facts.identity.session_kind,
@@ -577,10 +573,14 @@ impl<'a> PlaneCall<'a> {
                 format!("'{name}' is not served here: {}", withheld.remedy()),
             );
         };
-        // These browser capabilities all pass `BrowserPlane::commit` before any
-        // browser command. `wait_for` has no dispatch commitment, so for it an
-        // unmarked witness proves nothing.
-        if capability != browser::BrowserCapability::WaitFor {
+        // A missing dispatch witness proves that no page mutation took place.
+        // Reads and waits don't mark it, even when they complete successfully.
+        if !matches!(
+            capability,
+            browser::BrowserCapability::WaitFor
+                | browser::BrowserCapability::Snapshot
+                | browser::BrowserCapability::Screenshot
+        ) {
             call.commit_point_follows();
         }
         let serve = || {

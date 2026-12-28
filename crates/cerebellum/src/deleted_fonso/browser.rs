@@ -58,6 +58,7 @@ pub(super) async fn end_live_work(
     counts: &mut Counts,
 ) -> bool {
     let cards = planes.consent.forget_agent(agent);
+    planes.consent_drain.look();
     counts.add("open_cards", *cards.as_ref().unwrap_or(&0));
     let mut conversations = launched;
     for ((channel, epoch), facts) in routes_of(planes, agent) {

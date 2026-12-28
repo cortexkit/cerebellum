@@ -160,9 +160,7 @@ fn permission_states_never_change_serialized_tool_definitions() {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn missing_startup_input_permissions_recover_on_a_later_call() {
-    use super::{
-        computer_audit, permissions::CallPermissions, servable, ComputerPlane, ServeContext,
-    };
+    use super::{permissions::CallPermissions, servable, ComputerPlane, ServeContext};
     use cerebellum_computer::{capture::InMemoryCaptureBackend, platform::TargetResolution};
     use cerebellum_core::{clock::FakeClock, journal::JournalIdentity};
     use serde_json::json;
@@ -196,9 +194,7 @@ async fn missing_startup_input_permissions_recover_on_a_later_call() {
         result(PermissionService::PostEvent, PermissionLiveness::Live),
     ]);
     let reads = Arc::new(AtomicUsize::new(0));
-    let mut plane = ComputerPlane::<InMemoryCaptureBackend, _, _, _>::new(
-        computer_audit(crate::JournalPersistence::Isolated).unwrap(),
-    );
+    let mut plane = ComputerPlane::<InMemoryCaptureBackend>::new();
     plane.permissions = CallPermissions::fixed(startup).with_refresh("ck-cerebellum".into(), {
         let reads = reads.clone();
         move |services| {
@@ -263,7 +259,7 @@ async fn missing_startup_input_permissions_recover_on_a_later_call() {
 mod wire {
     use super::*;
     use crate::computer_capability::permissions::live_for_test;
-    use crate::computer_capability::{computer_audit, ComputerPlane, ResultSchemaEnforcement};
+    use crate::computer_capability::{ComputerPlane, ResultSchemaEnforcement};
     use crate::test_support::HANG_GUARD;
     use cerebellum_computer::platform::TargetResolution;
     use serde_json::{json, Value};
@@ -307,9 +303,8 @@ mod wire {
         planes.management = Arc::new(crate::management::ManagementPlane::new(Arc::new(
             NothingRuns(lookups.clone()),
         )));
-        planes.computer = computer_audit(crate::JournalPersistence::Isolated).map(|audit| {
+        planes.computer = {
             let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-                audit,
                 ResultSchemaEnforcement::Withhold,
                 || panic!("permission refusal must not construct a dispatch driver"),
             )
@@ -317,8 +312,8 @@ mod wire {
             .with_session_lock_for_test(Some(false));
             #[cfg(target_os = "windows")]
             let plane = plane.with_wire_dispatch_for_test();
-            Arc::new(plane)
-        });
+            Ok(Arc::new(plane))
+        };
         // Missing-permission calls must be advertised before they can return a
         // permission refusal. Build the admitted set with the production
         // advertisement function rather than installing a test-only list.
@@ -374,12 +369,6 @@ mod wire {
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         prepare(&mut planes, &tx);
-        let journal_before = planes
-            .computer
-            .as_ref()
-            .unwrap()
-            .journal_entry_count()
-            .await;
         crate::handle_frame(
             Frame::build(
                 FrameType::Request,
@@ -406,15 +395,6 @@ mod wire {
             String::from_utf8_lossy(&frame.body)
         );
         let reply = serde_json::from_slice(&frame.body).unwrap();
-        assert_eq!(
-            planes
-                .computer
-                .as_ref()
-                .unwrap()
-                .journal_entry_count()
-                .await,
-            journal_before
-        );
         (reply, lookups.load(Ordering::SeqCst), (tx, rx))
     }
 
@@ -440,7 +420,7 @@ mod wire {
             if state == PermissionLiveness::GrantedPendingRelaunch {
                 assert!(
                     crate::computer_capability::setup_observation(
-                        cerebellum_computer::audit::ComputerCapability::Type,
+                        cerebellum_computer::capability::ComputerCapability::Type,
                         &reply,
                     )
                     .is_none(),
@@ -792,7 +772,9 @@ fn assert_linux_advertisement(context: &CapabilityAdvertisementContext, expected
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_down_gesture_measurement_does_not_require_fronting_for_drag() {
-    use cerebellum_computer::{audit::ComputerCapability::*, platform::LinuxReleaseInputs as Keys};
+    use cerebellum_computer::{
+        capability::ComputerCapability::*, platform::LinuxReleaseInputs as Keys,
+    };
     let bound = |gate: &str| gate != Keys::FRONTING;
     for row in [TakeoverMove, TakeoverScroll] {
         assert!(Keys::row_reviewed(row, bound, false));
@@ -806,7 +788,9 @@ fn linux_down_gesture_measurement_does_not_require_fronting_for_drag() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_unmeasured_down_gestures_are_withheld_even_with_all_reviews_bound() {
-    use cerebellum_computer::{audit::ComputerCapability::*, platform::LinuxReleaseInputs as Keys};
+    use cerebellum_computer::{
+        capability::ComputerCapability::*, platform::LinuxReleaseInputs as Keys,
+    };
     let all_reviews_bound = |_: &str| true;
     for row in [TakeoverClick, TakeoverDrag] {
         assert!(!Keys::row_reviewed(row, all_reviews_bound, false));

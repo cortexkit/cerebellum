@@ -1633,46 +1633,28 @@ struct KeyboardRig {
     listener: x11::Connection,
     devices: x11::InputDevices,
     app: Arc<cerebellum_linux::atspi::fixture::TestAtspiApp>,
+    restore_reports: crate::terminal_arbiter::X11WatchObserver,
     bus: TestAtspiBus,
 }
 
 impl KeyboardRig {
     async fn late_cleanup(&self, status: &str) {
-        let audit = &self.wire.computer.as_ref().unwrap().audit;
-        let record = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let bytes = audit
-                    .request(|audit| Ok(audit.journal().export_bytes()))
-                    .receive()
-                    .await
-                    .unwrap();
-                for entry in serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>() {
-                    let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-                        entry.unwrap().to_string().as_bytes(),
-                    )
-                    .unwrap();
-                    let Some(material) = entry.get("completed_result") else {
-                        continue;
-                    };
-                    let material: Vec<u8> = serde_json::from_value(material.clone()).unwrap();
-                    let result: Value = serde_json::from_slice(&material).unwrap();
-                    if result["cleanup"] == "restore" {
-                        return result;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("late restore is recorded in the journal");
-        assert_eq!(record["restore"], status, "{record}");
-        assert_eq!(record["target_xid"], self.desk.target, "{record}");
-        assert_eq!(record["previous_xid"], self.desk.previous, "{record}");
-        assert_eq!(
-            record["person_input_during_fronting"],
-            matches!(status, "skipped_person" | "sent_with_input_observed"),
-            "{record}"
-        );
+        use cerebellum_computer::platform::linux::input::bracket::LateRestoreStatus;
+        let report = tokio::time::timeout(Duration::from_secs(2), self.restore_reports.next())
+            .await
+            .expect("the late restore returns")
+            .expect("the restore observer stays open");
+        let outcome = match report.status {
+            LateRestoreStatus::Restored => "restored",
+            LateRestoreStatus::SentWithInputObserved => "sent_with_input_observed",
+            LateRestoreStatus::Person => "skipped_person",
+            LateRestoreStatus::Coverage => "skipped_coverage",
+            LateRestoreStatus::Stale => "skipped_stale",
+            LateRestoreStatus::WmRefused => "wm_refused",
+        };
+        assert_eq!(outcome, status);
+        assert_eq!(report.target, self.desk.target);
+        assert_eq!(report.previous, Some(self.desk.previous));
     }
 
     async fn start() -> Self {
@@ -1716,7 +1698,7 @@ impl KeyboardRig {
             ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
             ("HOME".into(), "/nonexistent/ck-x11-keyboard-fixture".into()),
         ]);
-        let (wire, _) = rig_with(
+        let (mut wire, _) = rig_with(
             SessionKind::X11,
             bus.selected.clone(),
             false,
@@ -1732,7 +1714,12 @@ impl KeyboardRig {
                 configure(session);
             },
         );
+        let computer = Arc::get_mut(wire.computer.as_mut().unwrap()).unwrap();
+        computer.fronting_lock = crate::computer_capability::fronting::FrontingLock::isolated();
+        let restore_reports =
+            crate::terminal_arbiter::X11WatchObserver::new(computer.fronting_lock.domain());
         let rig = Self {
+            restore_reports,
             desk,
             wire,
             listener,
@@ -1849,6 +1836,12 @@ impl KeyboardRig {
                 .find_map(|app| app.grant.filter(|grant| grant.pid == std::process::id()))
                 .expect("the fixture application is bound to this process");
             driver.dispatch_per_pid_paced(
+                cerebellum_computer::dispatch::may_act(
+                    &cerebellum_computer::dispatch::OpenGate,
+                    || true,
+                    &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+                )
+                .unwrap(),
                 SyntheticDispatchRequest { target, action },
                 interval,
                 &cancelled,

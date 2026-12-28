@@ -146,7 +146,7 @@ fn a_runtime_that_many_apps_share_gets_no_lasting_choice_of_its_own() {
         let card = question_body(&need, &offered, false, None);
         assert_eq!(
             card["params"]["options"][0]["detail"],
-            "Different apps can run in this program"
+            "Different apps can run in this program. Your yes covers all of them."
         );
     }
     assert!(grants.grant_signed_app(&caller, &need(EDITOR)).is_some());
@@ -404,7 +404,7 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
         (
             TERMINAL,
             false,
-            Some("In a terminal, a Fonso can run any command as you."),
+            Some("In a terminal, this Fonso can run any command as you."),
         ),
         (EDITOR, true, None),
     ] {
@@ -577,8 +577,8 @@ async fn a_terminal_approved_for_one_run_asks_again_after_30_minutes() {
         json!({
             "id": "allow_running_app",
             "effect": "grant",
-            "label": "Use Ghostty for 30 minutes",
-            "detail": "Other programs can change this app's files",
+            "label": "Allow Ghostty for 30 minutes",
+            "detail": "Other programs can change this app's files.",
         })
     );
     let facts = card["facts"].as_array().unwrap();
@@ -621,7 +621,7 @@ async fn an_app_that_opens_a_console_window_later_asks_again_as_a_terminal() {
     assert!(!admitted.commit() && !session.allowed());
 
     let (again, card) = session.approve().await;
-    assert_eq!(card["options"][0]["label"], "Use Ghostty for 30 minutes");
+    assert_eq!(card["options"][0]["label"], "Allow Ghostty for 30 minutes");
     assert!(again.commit() && session.allowed());
     session.uptime.advance_ms(30 * MINUTE);
     assert!(!again.commit() && !session.allowed());

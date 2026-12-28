@@ -7,14 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 mod eds_source_tests;
 #[path = "helper_tests.rs"]
 mod helper_tests;
-#[path = "journal_tests.rs"]
-mod journal_tests;
 #[path = "outlook_guard_tests.rs"]
 mod outlook_guard_tests;
 #[path = "outlook_source_tests.rs"]
 mod outlook_source_tests;
 #[path = "reader_cases.rs"]
 mod reader_cases;
+#[path = "source_admission_tests.rs"]
+mod source_admission_tests;
 
 struct Data {
     items: Vec<Item>,
@@ -408,7 +408,7 @@ async fn reply_byte_cut_keeps_whole_items_and_normalized_truncation_flags() {
 }
 
 #[tokio::test]
-async fn internal_reader_serves_with_a_real_journal_reservation() {
+async fn internal_reader_lists_items_and_choices_on_the_same_source() {
     let (planes, source) = setup(
         Data {
             items: vec![item(Token::Calendar, "one", "bound")],
@@ -427,7 +427,7 @@ async fn internal_reader_serves_with_a_real_journal_reservation() {
         .management
         .abilities
         .offer_choices(
-            &planes.browser,
+            &planes.activity,
             &facts("prefrontal"),
             Arc::new(TerminalArbiter::new(request(json!({})))),
             Token::Calendar,
@@ -438,15 +438,13 @@ async fn internal_reader_serves_with_a_real_journal_reservation() {
         .unwrap();
     assert!(choices.is_empty());
     assert_eq!(source.calls.load(Ordering::SeqCst), 4);
-    assert_eq!(
-        planes
-            .browser
-            .journal_export_for_test()
-            .await
-            .lines()
-            .count(),
-        2
-    );
+    let lines = planes.activity_lines_for_test();
+    let [line] = lines.lines().collect::<Vec<_>>()[..] else {
+        panic!("{lines}");
+    };
+    let note: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(note["what"], "ability.scope_choices");
+    assert_eq!(note["with"]["items"], 0);
 }
 
 #[tokio::test]

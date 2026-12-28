@@ -33,7 +33,7 @@ pub(crate) enum Cause {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Failure {
+pub(crate) enum Failure {
     Declined,
     Backoff { retry_after_ms: u64 },
     PresenceUnavailable,

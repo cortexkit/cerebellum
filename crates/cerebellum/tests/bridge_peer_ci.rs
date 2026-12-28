@@ -9,6 +9,9 @@ mod foreign_frame;
 mod managed_settings;
 #[path = "bridge_peer_ci/navigation_guard.rs"]
 mod navigation_guard;
+#[cfg(target_os = "linux")]
+#[path = "bridge_peer_ci/shown_words.rs"]
+mod shown_words;
 mod support;
 #[path = "bridge_peer_ci/tab_return.rs"]
 mod tab_return;
@@ -22,7 +25,7 @@ const RUN_LIMIT: Duration = Duration::from_secs(120);
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "ci: requires the real-browser job's signed listener and installed extension"]
 async fn signed_listener_round_trips_with_real_extension() {
-    use cerebellum::user_browser_bridge::{BridgeListener, Route, Terminal, UserBrowserBridge};
+    use cerebellum::user_browser_bridge::{BridgeListener, Route, Terminal};
 
     // The program closes its process before it listens (`main`), so this session
     // does, too. A hosted runner's administrator can open closed processes, so a
@@ -33,7 +36,12 @@ async fn signed_listener_round_trips_with_real_extension() {
         cerebellum_windows::leave_image_query_to_the_person().unwrap();
     }
     let coord = PathBuf::from(std::env::var_os("CK_BRIDGE_CI_COORD").unwrap());
-    let bridge = UserBrowserBridge::new();
+    #[cfg(target_os = "linux")]
+    let planes = shown_words::planes();
+    #[cfg(target_os = "linux")]
+    let bridge = planes.user_browser.clone();
+    #[cfg(windows)]
+    let bridge = cerebellum::user_browser_bridge::UserBrowserBridge::new();
     let _listener = BridgeListener::bind(bridge.clone()).expect("bind the real bridge listener");
     fs::write(coord.join("listener-ready"), []).unwrap();
     let epoch = tokio::time::timeout(Duration::from_secs(40), async {
@@ -105,6 +113,9 @@ async fn signed_listener_round_trips_with_real_extension() {
     }
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_NAVIGATION_URL") {
         navigation_guard::blocks_unapproved_document_requests(&bridge, &url, &coord).await;
+        #[cfg(target_os = "linux")]
+        shown_words::real_chrome_user_click_binds_the_words_that_were_read(&planes, &url, &coord)
+            .await;
     }
 }
 

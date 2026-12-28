@@ -1,5 +1,44 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffOutcome {
+    LoginObserved,
+    Expired,
+    ClosedByCaller,
+    WindowClosed,
+}
+
+impl HandoffOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LoginObserved => "login_observed",
+            Self::Expired => "expired",
+            Self::ClosedByCaller => "closed_by_caller",
+            Self::WindowClosed => "window_closed",
+        }
+    }
+}
+
+fn present_refusal(error: NavigationDriveError) -> PresentRefusal {
+    match error {
+        NavigationDriveError::WindowClosed => PresentRefusal::WindowClosed,
+        other => PresentRefusal::PresentFailed {
+            error_text: navigation_drive_error_text(other),
+        },
+    }
+}
+
+fn present_window(
+    process: &mut dyn OwnedBrowserProcess,
+    route: &str,
+    remaining: u64,
+    _may_act: cerebellum_computer::dispatch::MayAct,
+    context: &DriveContext,
+) -> Result<(), NavigationDriveError> {
+    crate::browser::activity::begin(&context.activity);
+    process.present(route, remaining)
+}
+
 use crate::budgets::{HANDOFF_CLOSE_MS, HANDOFF_OPEN_EVIDENCE_MS, HANDOFF_PRESENT_MS};
 
 fn time_left(deadline: Instant) -> Result<u64, NavigationDriveError> {
@@ -33,7 +72,6 @@ pub(crate) fn handoff_close_deadline() -> Instant {
 pub(crate) struct PreparedResume {
     cell: Arc<SessionCell>,
     generation: u64,
-    should_journal: bool,
 }
 
 impl PreparedResume {
@@ -45,7 +83,7 @@ impl PreparedResume {
         if closed.handoff.generation != self.generation {
             return Err(ResumeRefusal::NoHandoff);
         }
-        let result = handoff_close(closed, self.should_journal);
+        let result = handoff_close(closed);
         meta.handoff = None;
         Ok(result)
     }
@@ -138,15 +176,14 @@ impl BrowserSessions {
         let job_origin = origin.to_owned();
         let signed_in = Arc::clone(&self.signed_in);
         let (job_profile, job_profile_name) = (profile.to_owned(), profile_name.to_owned());
+        let context = admission.drive_context.clone();
         let (opening_cookie_names, saw_credential_field, mark, read_failed) = cell
-            .handoff_job(admission.terminal.clone(), move |process| {
+            .handoff_job(admission.drive_context.clone(), move |process| {
                 let route_key = job_route.as_str();
                 let origin = job_origin.as_str();
                 let current_url = time_left(deadline)
                     .and_then(|left| process.main_frame_url(route_key, left))
-                    .map_err(|error| PresentRefusal::PresentFailed {
-                        error_text: navigation_drive_error_text(error),
-                    })?;
+                    .map_err(present_refusal)?;
                 let current_origin = main_frame_origin(&current_url);
                 if current_origin != origin {
                     return Err(PresentRefusal::OriginMismatch { current_origin });
@@ -163,14 +200,25 @@ impl BrowserSessions {
                         )
                         .is_err();
                 let opened = (|| {
-                    process.present(route_key, time_left(deadline)?)?;
+                    let remaining = time_left(deadline)?;
+                    let effect =
+                        context
+                            .admit()
+                            .map_err(|_| NavigationDriveError::CommandDeadline {
+                                method: "present".into(),
+                                command_sent: false,
+                            })?;
+                    present_window(process, route_key, remaining, effect, &context)?;
                     let cookie_names =
                         process.cookie_names_for_origin(route_key, origin, time_left(deadline)?)?;
                     // This is only the quick check for returning after a login.
                     // It need not recognize a login for the privacy record to hold.
                     let credential_field = time_left(deadline)
                         .and_then(|left| process.has_credential_field(route_key, left))
-                        .unwrap_or(false);
+                        .or_else(|error| match error {
+                            NavigationDriveError::WindowClosed => Err(error),
+                            _ => Ok(false),
+                        })?;
                     Ok::<_, NavigationDriveError>((cookie_names, credential_field))
                 })();
                 match opened {
@@ -181,15 +229,11 @@ impl BrowserSessions {
                                 .finish_handoff_evidence(deadline.min(handoff_close_deadline()));
                             signed_in.finish_handoff(mark, None);
                         }
-                        Err(PresentRefusal::PresentFailed {
-                            error_text: navigation_drive_error_text(error),
-                        })
+                        Err(present_refusal(error))
                     }
                 }
             })
-            .map_err(|error| PresentRefusal::PresentFailed {
-                error_text: navigation_drive_error_text(error),
-            })??;
+            .map_err(present_refusal)??;
 
         let mut meta = cell.meta().map_err(|_| PresentRefusal::NoSession)?;
         if !meta.admits_calls() {
@@ -259,7 +303,7 @@ impl BrowserSessions {
             .flatten()
             .ok_or(ResumeRefusal::NoHandoff)?;
         let mut meta = cell.meta().map_err(|_| ResumeRefusal::NoHandoff)?;
-        let (generation, should_journal) = loop {
+        let generation = loop {
             match meta.handoff.as_ref().ok_or(ResumeRefusal::NoHandoff)? {
                 HandoffState::Open(open) => {
                     let generation = open.generation;
@@ -269,7 +313,7 @@ impl BrowserSessions {
                         HandoffOutcome::ClosedByCaller
                     };
                     self.finish_open_handoff(&cell, meta, outcome, deadline);
-                    break (generation, true);
+                    break generation;
                 }
                 HandoffState::Closing(_) if meta.admits_calls() => {
                     let wait = deadline.saturating_duration_since(Instant::now());
@@ -284,15 +328,11 @@ impl BrowserSessions {
                 HandoffState::Closed(closed) => {
                     let generation = closed.handoff.generation;
                     drop(meta);
-                    break (generation, false);
+                    break generation;
                 }
             }
         };
-        Ok(PreparedResume {
-            cell,
-            generation,
-            should_journal,
-        })
+        Ok(PreparedResume { cell, generation })
     }
 
     pub fn human_in_control<C: MonotonicClock>(
@@ -321,7 +361,7 @@ impl BrowserSessions {
             handoff: open,
             outcome,
         };
-        let result = handoff_close(&closing, true);
+        let result = handoff_close(&closing);
         // This transition ends the person's turn, before the final reads. Keep
         // the Fonso out until the evidence is saved; reading first would leave
         // actions at the end of the person's turn unaccounted for.
@@ -331,7 +371,7 @@ impl BrowserSessions {
 
         if let Some(mark) = mark {
             let domains = time_left(deadline).ok().and_then(|_| {
-                cell.handoff_job(admission.terminal.clone(), move |process| {
+                cell.handoff_job(admission.drive_context.clone(), move |process| {
                     process.finish_handoff_evidence(deadline)
                 })
                 .ok()
@@ -390,7 +430,7 @@ impl BrowserSessions {
                     // Another caller may have noticed the deadline first. The
                     // poller still needs the handoff's closed result, but must
                     // not journal that result twice.
-                    return HandoffPollResult::Closed(handoff_close(closed, false));
+                    return HandoffPollResult::Closed(handoff_close(closed));
                 }
                 Some(HandoffState::Closing(closing))
                     if closing.handoff.generation == generation =>
@@ -444,7 +484,7 @@ impl BrowserSessions {
         // time than resume can wait, and closing has its own deadline.
         let deadline = Instant::now()
             + Duration::from_millis(deadline_ms.min(expires_in_ms).min(HANDOFF_CLOSE_MS));
-        let polled = cell.handoff_job(admission.terminal.clone(), move |process| {
+        let polled = cell.handoff_job(admission.drive_context.clone(), move |process| {
             let remaining = || -> Result<u64, NavigationDriveError> {
                 let cell = job_cell.upgrade().ok_or(NavigationDriveError::Unavailable)?;
                 let meta = cell.meta().map_err(|_| NavigationDriveError::StateUnavailable)?;
@@ -460,7 +500,9 @@ impl BrowserSessions {
                 // This read is independent of the quick login check. The
                 // tracker remembers failures so even a later reply cannot
                 // narrow a record made from incomplete evidence.
-                let _ = process.sample_handoff_evidence(deadline);
+                if let Err(NavigationDriveError::WindowClosed) = process.sample_handoff_evidence(deadline) {
+                    return Err(NavigationDriveError::WindowClosed);
+                }
             }
             Ok::<_, NavigationDriveError>((names, url, fields))
         });
@@ -480,18 +522,25 @@ impl BrowserSessions {
                     HandoffPollResult::Open
                 }
                 Some(HandoffState::Closed(closed)) if closed.handoff.generation == generation => {
-                    HandoffPollResult::Closed(handoff_close(closed, false))
+                    HandoffPollResult::Closed(handoff_close(closed))
                 }
                 _ => HandoffPollResult::Gone,
             };
         }
-        if matches!(meta.handoff.as_ref(), Some(HandoffState::Open(handoff)) if clock.now() >= handoff.expires_at)
+        let ending = if matches!(polled, Ok(Err(NavigationDriveError::WindowClosed))) {
+            Some(HandoffOutcome::WindowClosed)
+        } else if matches!(meta.handoff.as_ref(), Some(HandoffState::Open(handoff)) if clock.now() >= handoff.expires_at)
         {
+            Some(HandoffOutcome::Expired)
+        } else {
+            None
+        };
+        if let Some(ending) = ending {
             admission.release_locked(&mut meta);
             return HandoffPollResult::Closed(self.finish_open_handoff(
                 &cell,
                 meta,
-                HandoffOutcome::Expired,
+                ending,
                 handoff_close_deadline(),
             ));
         }

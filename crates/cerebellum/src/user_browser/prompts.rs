@@ -74,19 +74,6 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
         }
     }
     revision::require_revision(context, revision::PRESENT_MIN_REVISION).await?;
-    context
-        .planes
-        .browser
-        .journal_user_browser(
-            &context.facts.identity,
-            "present",
-            None,
-            "dispatch_committed",
-            None,
-            None,
-        )
-        .await
-        .map_err(|_| refusal("journal_unavailable"))?;
     if !crate::grant_enforcement::commit_current() {
         return Err(refusal("grant_revoked"));
     }

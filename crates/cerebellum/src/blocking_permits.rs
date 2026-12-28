@@ -77,6 +77,15 @@ impl CallPermits {
     }
 }
 
+/// Let other async tasks run while this caller completes a synchronous store
+/// operation. Current-thread and non-async callers run the operation inline.
+pub(crate) fn block_in_place_if_supported<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

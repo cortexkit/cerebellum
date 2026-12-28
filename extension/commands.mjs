@@ -22,7 +22,7 @@ export const HAS_FOCUS_METHOD = "Extension.hasFocus";
 export const TYPE_CLEAR_STATE_METHOD = "Extension.typeClearState";
 export const PREPARE_TYPE_CLEAR_METHOD = "Extension.prepareTypeClear";
 
-export function classifyCommand(command, boundNativeSelect = true) {
+export function classifyCommand(command, boundNativeSelect = true, revision45 = true) {
   if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command");
   if (command.method === "Extension.wait") {
     if (Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.ms) || command.params.ms < 0 || command.params.ms > 2000) throw new Refusal("invalid_command");
@@ -43,10 +43,12 @@ export function classifyCommand(command, boundNativeSelect = true) {
   if ([NATIVE_SELECT_METHOD, HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD].includes(command.method)) {
     const read = command.method === HAS_FOCUS_METHOD || command.method === TYPE_CLEAR_STATE_METHOD;
     const needsSelect = boundNativeSelect && command.method === NATIVE_SELECT_METHOD;
-    const { backendNodeId, selectBackendNodeId } = command.params;
+    const needsLabel = needsSelect && revision45;
+    const { backendNodeId, selectBackendNodeId, optionLabel } = command.params;
     const nodeId = id => Number.isSafeInteger(id) && id > 0;
-    if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== (needsSelect ? 2 : 1)
-        || !nodeId(backendNodeId) || (needsSelect && (!nodeId(selectBackendNodeId) || backendNodeId === selectBackendNodeId))) {
+    if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== (needsLabel ? 3 : needsSelect ? 2 : 1)
+        || !nodeId(backendNodeId) || needsLabel && typeof optionLabel !== "string"
+        || (needsSelect && (!nodeId(selectBackendNodeId) || backendNodeId === selectBackendNodeId))) {
       throw new Refusal("invalid_command");
     }
     return read ? "read" : "input";
@@ -60,7 +62,8 @@ export function classifyCommand(command, boundNativeSelect = true) {
     const { clickTarget, type, x, y } = command.params;
     const nodeId = id => Number.isSafeInteger(id) && id > 0;
     if (type !== "mousePressed" || !command.frame_id || typeof command.loader_id !== "string" || !command.session_id || ![x, y].every(Number.isFinite)
-      || !clickTarget || Object.keys(clickTarget).some(key => !["backendNodeId", "rowAncestors"].includes(key)) || !nodeId(clickTarget.backendNodeId)
+      || !clickTarget || Object.keys(clickTarget).some(key => !["backendNodeId", "rowAncestors", "approvedBackendNodeId"].includes(key)) || !nodeId(clickTarget.backendNodeId)
+      || "approvedBackendNodeId" in clickTarget && (!revision45 || !nodeId(clickTarget.approvedBackendNodeId))
       || !Array.isArray(clickTarget.rowAncestors) || clickTarget.rowAncestors.length > 64 || !clickTarget.rowAncestors.every(nodeId)) throw new Refusal("invalid_command");
   }
   if (INPUT_METHODS.has(command.method)) return "input";

@@ -21,8 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerebellum_computer::app_state::person::{OwnInputLedger, Posting};
-use cerebellum_computer::dispatch::MutationGate;
+use cerebellum_computer::dispatch::{may_act, MayAct, MutationGate};
 use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_core::dispatch_witness::DispatchWitness;
 use serde_json::{json, Value};
 
 use super::screen_lock::ScreenWatch;
@@ -209,7 +210,7 @@ pub(crate) fn capacity_exhausted_reply(step: &str, call: &str) -> Value {
 
 /// The reply a worker returns when its call was stopped before the action
 /// could start. The call's terminal decision has already been sent, so this
-/// reply is evidence for the journal and for direct callers of the plane.
+/// reply tells direct callers of the plane that no action was dispatched.
 pub(crate) fn stopped_before_dispatch_reply() -> Value {
     json!({
         "outcome": "action_deadline_exceeded",
@@ -233,6 +234,7 @@ pub(crate) struct CallWork {
     lease: Option<Arc<WorkerLease>>,
     permits: Option<Arc<CallPermits>>,
     disclosures: Arc<Mutex<Vec<String>>>,
+    activity: Option<Arc<super::activity::Activity>>,
 }
 
 tokio::task_local! {
@@ -261,6 +263,7 @@ impl CallWork {
             lease,
             permits,
             disclosures: Arc::default(),
+            activity: None,
         }
     }
 
@@ -293,6 +296,55 @@ impl CallWork {
         self
     }
 
+    pub(super) fn with_activity(
+        mut self,
+        activity: Option<Arc<super::activity::Activity>>,
+    ) -> Self {
+        self.activity = activity;
+        self
+    }
+
+    pub(super) fn note_app(&self, identity: &str) {
+        if let Some(activity) = &self.activity {
+            activity.at_app(identity);
+        }
+    }
+
+    pub(super) fn note_items_read(&self, count: usize) {
+        if let Some(activity) = &self.activity {
+            activity.items_read(count);
+        }
+    }
+
+    pub(super) fn begin_effect(&self) -> Option<cerebellum_core::activity::Begun> {
+        self.activity.as_ref().and_then(|activity| activity.begin())
+    }
+
+    pub(super) fn effect_returned(&self, begun: Option<cerebellum_core::activity::Begun>) {
+        if let (Some(activity), Some(begun)) = (&self.activity, begun) {
+            activity.returned(begun);
+        }
+    }
+
+    pub(super) fn may_act(
+        &self,
+        target: Option<&ProcessGrant>,
+        witness: &DispatchWitness,
+        check_permission: impl FnOnce() -> bool,
+    ) -> Option<MayAct> {
+        if self.cancel.is_cancelled() || Instant::now() >= self.dispatch_deadline() {
+            return None;
+        }
+        let the_gate_asks = self.terminal.is_some();
+        let gate = self.ability_gate(target);
+        may_act(&*gate, || the_gate_asks || check_permission(), witness).ok()
+    }
+
+    /// The call's budget and cancellation also apply when there is no route arbiter.
+    pub(super) fn dispatch_expired(&self) -> bool {
+        self.cancel.is_cancelled() || Instant::now() >= self.dispatch_deadline()
+    }
+
     /// Close this call's gates once `screen` finds the screen locked.
     pub(super) fn with_screen(mut self, screen: ScreenWatch) -> Self {
         self.screen = screen;
@@ -310,7 +362,7 @@ impl CallWork {
     /// [`super::screen_lock::settle_reply`].
     pub(super) fn settle_for_lock(
         &self,
-        capability: cerebellum_computer::audit::ComputerCapability,
+        capability: cerebellum_computer::capability::ComputerCapability,
         reply: &mut Value,
     ) {
         super::screen_lock::settle_reply(capability, &self.screen, reply);
@@ -349,16 +401,6 @@ impl CallWork {
         self.process_check =
             super::ability_reach::ProcessCheck::new(&context.consent, context.management);
         self
-    }
-
-    pub(crate) fn begin_mutation(&self) -> bool {
-        self.gate().begin_mutation()
-    }
-
-    // Fronting calls begin_mutation before starting the blocking worker.
-    // The worker checks the process before it brings the window forward.
-    pub(super) fn begin_fronting_work(&self) -> bool {
-        !self.screen_locked() && self.gate.begin_mutation()
     }
 
     pub(super) fn process_live(&self, process: &ProcessGrant) -> bool {
@@ -407,6 +449,7 @@ impl CallWork {
         quarantine: &ExecutionQuarantine,
         grant: &ProcessGrant,
     ) -> Option<Value> {
+        self.note_app(&grant.bundle_identity);
         if let Some(lease) = &self.lease {
             let lease = Arc::clone(lease);
             let grant = grant.clone();

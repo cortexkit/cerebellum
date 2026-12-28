@@ -3,8 +3,10 @@
 mod automations;
 mod chosen;
 mod grant;
+mod history;
 mod listing;
 mod mail_address;
+mod why;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -380,6 +382,7 @@ fn mark_withdrawal(
     {
         reply["withdrawal"] = json!("unconfirmed");
         reply["message"] = json!(crate::mail_handoffs::ACCESS_IS_OFF);
+        *reply = why::unconfirmed(reply.take());
     }
 }
 
@@ -466,17 +469,22 @@ pub(super) async fn handle(
             )
             .await
             {
+                // A grant is refused only before its row is saved.
+                Ok(reply) if method == GRANT => {
+                    reply.map(crate::causes::answered_before_any_change)
+                }
                 Ok(reply) => reply,
                 Err(StoreError::CatalogCommitting) if !gate.gate.stopped() => {
                     let h = &frame.header;
+                    let cause = why::store_cause(&StoreError::CatalogCommitting, method == GRANT);
                     return crate::tool_provider::send_error(
-                        reconcile::retryable_error(),
+                        crate::causes::in_detail(reconcile::retryable_error(), cause),
                         (h.ver, h.channel, h.epoch, h.corr),
                         writer,
                     )
                     .await;
                 }
-                Err(error) => Some(refusal(error.code())),
+                Err(error) => Some(why::unusable_store(&error, method == GRANT)),
             },
         },
     };
@@ -504,6 +512,7 @@ async fn dispatch(
     params: Params<'_>,
     (frame, writer): (&Frame, &mpsc::Sender<Frame>),
 ) -> Result<Option<Value>, StoreError> {
+    let pressed_at = crate::wall_clock_ms();
     crate::ability_catalog::reconcile_in_call(planes).await;
     let store = planes
         .management
@@ -533,6 +542,7 @@ async fn dispatch(
         facts,
         planes,
         gate: gate.clone(),
+        pressed_at,
     };
     if let Some(items) = params.items {
         return call.run_items(store, params.agent_id, items).await;
@@ -543,20 +553,41 @@ async fn dispatch(
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
     if method == REVOKE {
-        let capture_mail = || {
-            hands_over_to_mail(params.ability).then(|| {
-                planes
-                    .management
-                    .email_rules
-                    .handoffs
-                    .for_ability(params.agent_id, params.ability)
-            })
+        let capture_mail = |removed| {
+            (
+                removed,
+                hands_over_to_mail(params.ability).then(|| {
+                    planes
+                        .management
+                        .email_rules
+                        .handoffs
+                        .for_ability(params.agent_id, params.ability)
+                }),
+            )
+        };
+        let report = |title: Option<&str>| {
+            history::report_off(
+                planes,
+                facts,
+                (params.agent_id, params.ability),
+                title,
+                pressed_at,
+            );
         };
         let (owed, drain) = {
             let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
             if let Some(catalog) = catalog.filter(|catalog| catalog.installed(params.ability)) {
-                let (change, drain) =
+                let (change, (removed, drain)) =
                     store.revoke_then(params.agent_id, params.ability, capture_mail)?;
+                if removed {
+                    let applied = catalog.applied_snapshot();
+                    report(
+                        applied
+                            .packages
+                            .get(params.ability)
+                            .map(|p| p.title.as_str()),
+                    );
+                }
                 if let Some(change) = change {
                     if change.row_removed {
                         publish(change);
@@ -565,14 +596,27 @@ async fn dispatch(
                 }
                 (None, drain)
             } else {
-                store.revoke_named_then(
+                let mut package = None;
+                let (owed, (removed, drain)) = store.revoke_named_then(
                     params.agent_id,
                     params.ability,
-                    || lookup::find(planes, params.ability),
+                    || {
+                        lookup::find(planes, params.ability).map(|resolved| {
+                            package = Some(resolved);
+                        })
+                    },
                     invalidate_external,
                     publish,
                     capture_mail,
-                )?
+                )?;
+                if removed {
+                    report(
+                        package
+                            .as_ref()
+                            .map(|resolved| grant::title(resolved.package())),
+                    );
+                }
+                (owed, drain)
             }
         };
         if hands_over_to_mail(params.ability) {
@@ -596,7 +640,8 @@ async fn dispatch(
                 });
             }
             if drain.wait().await == Settlement::Unsettled {
-                return Ok(Some(crate::mail_handoffs::unconfirmed_withdrawal()));
+                let reply = crate::mail_handoffs::unconfirmed_withdrawal();
+                return Ok(Some(why::unconfirmed(reply)));
             }
         }
         if let Some(owed) = owed {
@@ -652,7 +697,7 @@ async fn dispatch(
         .await
         {
             Ok(offer) => offer,
-            Err(error) => return Ok(pick_refusal(error)),
+            Err(error) => return Ok(why::unoffered(error)),
         };
     // A saved grant, whether it still covers or not, comes back with explicit
     // picks for the scopes it already named that would otherwise start from a
@@ -685,7 +730,7 @@ async fn dispatch(
         "version": manifest["version"],
         "reach_digest": version.reach_digest,
         "acts": version.acts,
-        "sections": offer.choice_sections(),
+        "sections": offer.settings_sections(),
     });
     if let Some(row) = row.or(saved.filter(|_| !explicit.is_empty())) {
         let mut picks = surviving_ids(&offer, row, &version);
@@ -721,8 +766,8 @@ fn resolve_named(
             |change| planes.calls.events.ability_access_changed(change),
         )? {
             NamedResolution::Resolved { ability, grant } => Ok((ability, *grant)),
-            NamedResolution::Missing(missing) => Err(refusal(missing.code())),
-            NamedResolution::Invalid(error) => Err(error.reply()),
+            NamedResolution::Missing(missing) => Err(why::missing(missing)),
+            NamedResolution::Invalid(error) => Err(why::unresolved(error)),
         },
     )
 }

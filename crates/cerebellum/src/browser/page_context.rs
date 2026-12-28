@@ -86,9 +86,7 @@ impl BrowserPlane {
         // browser.wait_for on the new browser would report events it never had.
         state.late_events.remove(&key);
         if replaced {
-            state.invocations.remove(&key);
             drop(state);
-            self.journal.lock().await.invocations.remove(&key);
             self.grants
                 .lock()
                 .await
@@ -131,10 +129,8 @@ impl BrowserPlane {
                 state.retired_snapshot_seed =
                     state.retired_snapshot_seed.max(context.next_snapshot_seed);
             }
-            state.invocations.remove(key);
             state.late_events.remove(key);
         }
-        self.journal.lock().await.invocations.remove(key);
         self.grants
             .lock()
             .await

@@ -1203,7 +1203,7 @@ async fn capture_scope_ended_settles_once_and_disposes_without_deposit() {
         &decode(exchange(&planes, 9, 3, capture_request("scope-held")).await),
         "consent",
     );
-    let finalized = planes.capture.expect_journal_finalization();
+    let finalized = planes.capture.expect_detached_settlement();
     consent.feed(json!([answered("scope-capture-card", "allow")]));
     let waiting = late(&planes, 9).await;
     capture_waiting(&planes).await;
@@ -1301,7 +1301,7 @@ async fn capture_of_a_fonso_deleted_while_its_browser_closes_saves_nothing() {
             &decode(exchange(&planes, 9, 3, capture_request("scope-held")).await),
             "consent",
         );
-        let finalized = planes.capture.expect_journal_finalization();
+        let finalized = planes.capture.expect_detached_settlement();
         consent.feed(json!([answered("deleted-card", "allow")]));
         let _ = late(&planes, 9).await;
         capture_waiting(&planes).await;
@@ -1381,7 +1381,7 @@ async fn capture_scope_ended_during_deposit_preserves_the_observed_result_or_unk
             &decode(exchange(&planes, 9, 3, capture_request("scope-held")).await),
             "consent",
         );
-        let finalized = planes.capture.expect_journal_finalization();
+        let finalized = planes.capture.expect_detached_settlement();
         consent.feed(json!([answered("deposit-card", "allow")]));
         let waiting = late(&planes, 9).await;
         capture_waiting(&planes).await;

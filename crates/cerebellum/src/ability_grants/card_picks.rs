@@ -1,6 +1,12 @@
 //! One offer and one id mapping for the consent card and settings page.
 
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+mod layers;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::Arc,
+};
 
 use cerebellum_ability::{
     app_command::AppCommand, canonical::canonical_json_bytes, label::is_label, page::ScopeChoice,
@@ -11,8 +17,10 @@ use sha2::{Digest, Sha256};
 
 use super::{card_text, card_text::SectionKind, scope_keys, AppCommandReach, GrantRow, Reach};
 use crate::{
-    cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
-    Planes,
+    cingulate_client::desk::DeskSession,
+    consent_card::{words, Phrase, Said},
+    terminal_arbiter::TerminalArbiter,
+    AcceptedBindFacts, Planes,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,8 +41,11 @@ impl PickRequest {
 #[derive(Debug, Eq, PartialEq)]
 pub enum PickError {
     CardUnsupported,
+    CardTooLarge,
     NothingToPick,
-    SetupDeclined,
+    SetupDeclined {
+        store: Token,
+    },
     StoreUnavailable {
         token: String,
         reason: &'static str,
@@ -46,9 +57,9 @@ pub enum PickError {
 impl PickError {
     pub const fn code(&self) -> Option<&'static str> {
         match self {
-            Self::CardUnsupported => Some("ability_card_unsupported"),
+            Self::CardUnsupported | Self::CardTooLarge => Some("ability_card_unsupported"),
             Self::NothingToPick => Some("ability_nothing_to_pick"),
-            Self::SetupDeclined => Some("ability_setup_declined"),
+            Self::SetupDeclined { .. } => Some("ability_setup_declined"),
             Self::StoreUnavailable { .. } => Some("ability_store_unavailable"),
             Self::Stopped => None,
         }
@@ -56,6 +67,7 @@ impl PickError {
 
     pub fn remedy(&self) -> Option<&'static str> {
         match self {
+            Self::CardTooLarge => Some("Choose what this ability may read in Alfonso's settings."),
             Self::StoreUnavailable {
                 reason: "setup_needed",
                 ..
@@ -82,16 +94,16 @@ impl PickError {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct CardPicks {
     pub sections: Vec<Section>,
 }
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Section {
     pub key: &'static str,
     pub kind: String,
-    pub label: &'static str,
+    pub(crate) label: Said,
     pub min: usize,
     pub max: usize,
     pub options: Vec<PickOption>,
@@ -107,13 +119,31 @@ pub struct Section {
     /// Shown when `options` holds no person entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub empty: Option<&'static str>,
-    item_noun: &'static str,
+    item_noun: Said,
+    /// Only the settings pages get it, see [`OfferedPicks::settings_sections`].
+    #[serde(skip)]
+    item_kind: &'static str,
 }
 
 impl Section {
     /// One of the listed items, such as "calendar".
-    pub(crate) fn item_noun(&self) -> &'static str {
-        self.item_noun
+    pub(crate) fn item_noun(&self) -> &str {
+        self.item_noun.english()
+    }
+
+    fn words(&self) -> words::Section<'_> {
+        fn row(option: &PickOption) -> (&str, words::Members<'_>) {
+            let mut texts = vec![("label", &option.label)];
+            texts.extend(option.detail.iter().map(|text| ("detail", text)));
+            texts.extend(option.layers.name.iter().map(|text| ("name", text)));
+            (&option.id, texts)
+        }
+        words::Section {
+            key: self.key,
+            label: &self.label,
+            item_noun: &self.item_noun,
+            rows: self.options.iter().map(row).collect(),
+        }
     }
 }
 
@@ -121,12 +151,26 @@ impl Section {
 /// listing first (by recent activity); this keeps the apps' bound regardless.
 pub const MAX_SECTION_OPTIONS: usize = 1_000;
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct PickOption {
     pub id: String,
-    pub label: String,
+    pub(crate) label: Said,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    pub(crate) detail: Option<Said>,
+    #[serde(flatten)]
+    pub layers: PickLayers,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct PickLayers {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<Said>,
+    #[serde(rename = "in", skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stays_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,11 +181,12 @@ pub enum Target {
     AppCommand(AppCommandReach),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OfferedPicks {
     pub card_picks: CardPicks,
     pub picks_digest: String,
     targets: BTreeMap<&'static str, BTreeMap<String, Target>>,
+    covered: BTreeMap<&'static str, BTreeMap<String, String>>,
 }
 
 impl OfferedPicks {
@@ -149,8 +194,44 @@ impl OfferedPicks {
         self.card_picks.sections.iter().collect()
     }
 
+    /// The sections as the settings pages get them. Approvals refuses a card with a member
+    /// that it doesn't know, so the kind of the items never stands on one.
+    pub(crate) fn settings_sections(&self) -> Vec<serde_json::Value> {
+        let section = |section: &Section| {
+            let mut sent = serde_json::to_value(section).expect("a section serializes");
+            sent["item_kind"] = section.item_kind.into();
+            sent
+        };
+        self.card_picks.sections.iter().map(section).collect()
+    }
+
+    /// The texts of the sections for the facts of a card.
+    pub(crate) fn words(&self) -> Vec<words::Section<'_>> {
+        self.card_picks
+            .sections
+            .iter()
+            .map(Section::words)
+            .collect()
+    }
+
     pub fn target(&self, section: &str, id: &str) -> Option<&Target> {
         self.targets.get(section)?.get(id)
+    }
+
+    pub(crate) fn covered_by(&self, section: &str, id: &str) -> Option<&str> {
+        self.covered.get(section)?.get(id).map(String::as_str)
+    }
+
+    pub(crate) fn account_summary(&self, section: &str, option: &PickOption) -> Option<String> {
+        match self.target(section, &option.id) {
+            Some(Target::Store {
+                token: Token::Mail,
+                id,
+            }) if cerebellum_ability::mailboxes::is_account_id(id) => {
+                layers::account_summary(option.label.english())
+            }
+            _ => None,
+        }
     }
 
     /// Whether a store is offered through the id covering everything in it.
@@ -202,6 +283,14 @@ impl OfferedPicks {
         let checked = session
             .check_ability_turn_on()
             .map_err(|_| PickError::CardUnsupported);
+        let surface = if session
+            .features()
+            .is_some_and(|features| features.card_pick_layers)
+        {
+            Surface::LayeredCard
+        } else {
+            Surface::Card
+        };
         async move {
             checked?;
             Self::read_from_source(
@@ -210,6 +299,7 @@ impl OfferedPicks {
                 gate,
                 reach,
                 PickRequest::AttendedCall,
+                surface,
                 None,
                 installed_name,
             )
@@ -234,15 +324,27 @@ impl OfferedPicks {
         if request == PickRequest::AttendedCall {
             return Err(PickError::CardUnsupported);
         }
-        Self::read_from_source(planes, facts, gate, reach, request, saved, installed_name).await
+        Self::read_from_source(
+            planes,
+            facts,
+            gate,
+            reach,
+            request,
+            Surface::Settings,
+            saved,
+            installed_name,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_from_source(
         planes: &Planes,
         facts: &AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
         reach: &Reach,
         request: PickRequest,
+        surface: Surface,
         saved: Option<&GrantRow>,
         installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     ) -> Result<Self, PickError> {
@@ -250,29 +352,38 @@ impl OfferedPicks {
             return Err(PickError::Stopped);
         }
         let plane = &planes.management.abilities;
-        let surface = if request == PickRequest::AttendedCall {
-            Surface::Card
-        } else {
-            Surface::Settings
-        };
-        let result = build(reach, plane.platform, surface, installed_name, |token| {
-            let gate = gate.clone();
-            let saved = saved_addresses(saved, reach, token);
-            async move {
-                match surface {
-                    Surface::Card => {
-                        plane
-                            .card_choices(&planes.browser, facts, gate, token, request)
-                            .await
-                    }
-                    Surface::Settings => {
-                        plane
-                            .offer_choices(&planes.browser, facts, gate, token, request, saved)
-                            .await
+        let saved_mail = saved
+            .map(|row| row.preselected_picks(reach, |_, _| true))
+            .and_then(|mut picks| picks.stores.remove(Token::Mail.as_str()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| store_option_id(Token::Mail, plane.platform, &id))
+            .collect();
+        let result = build_with_saved(
+            reach,
+            plane.platform,
+            surface,
+            &saved_mail,
+            installed_name,
+            |token| {
+                let gate = gate.clone();
+                let saved = saved_addresses(saved, reach, token);
+                async move {
+                    match surface {
+                        Surface::Card | Surface::LayeredCard => {
+                            plane
+                                .card_choices(&planes.activity, facts, gate, token, request)
+                                .await
+                        }
+                        Surface::Settings => {
+                            plane
+                                .offer_choices(&planes.activity, facts, gate, token, request, saved)
+                                .await
+                        }
                     }
                 }
-            }
-        })
+            },
+        )
         .await;
         if gate.gate.stopped() {
             return Err(PickError::Stopped);
@@ -319,18 +430,26 @@ struct Sections {
 /// answer to a card is never read as a settings choice or the reverse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Surface {
-    /// The settings page, which lists every choice.
+    /// Settings uses layered choices, and can keep picks beyond the display cap.
     Settings,
     /// A turn-on card in the Approvals service, whose sections hold plain
     /// options only. A store with an id covering everything offers just that
     /// id there; see `AbilityPlane::card_choices`.
     Card,
+    LayeredCard,
+}
+
+impl Surface {
+    fn is_card(self) -> bool {
+        self != Self::Settings
+    }
 }
 
 /// The section members a covering-scope store sets.
 #[derive(Default)]
 struct SectionShape {
     min: usize,
+    label: Option<Phrase>,
     empty: Option<&'static str>,
     default: Vec<String>,
     exclusive: Vec<String>,
@@ -377,7 +496,7 @@ impl Sections {
         self.sections.push(Section {
             key,
             kind,
-            label: text.label,
+            label: shape.label.unwrap_or(text.label).into(),
             min: shape.min,
             max,
             options,
@@ -385,15 +504,44 @@ impl Sections {
             exclusive: shape.exclusive,
             searchable: shape.searchable,
             empty: shape.empty,
-            item_noun: text.item_noun,
+            item_noun: text.item_noun.into(),
+            item_kind: text.item_kind,
         });
         self.targets.insert(key, targets);
         true
     }
 
-    fn finish(self) -> Result<OfferedPicks, PickError> {
+    fn finish(
+        mut self,
+        surface: Surface,
+        saved_mail: &BTreeSet<String>,
+        platform: Platform,
+    ) -> Result<OfferedPicks, PickError> {
         if self.sections.is_empty() {
             return Err(PickError::NothingToPick);
+        }
+        if surface.is_card() || platform == Platform::MacOs {
+            layers::cut(&mut self, surface, saved_mail, platform)?;
+        }
+        let mut covered = BTreeMap::new();
+        for section in &mut self.sections {
+            for option in &mut section.options {
+                if let Some(parent) = option
+                    .layers
+                    .parent
+                    .as_ref()
+                    .filter(|_| !option.layers.stays_out)
+                {
+                    covered
+                        .entry(section.key)
+                        .or_insert_with(BTreeMap::new)
+                        .insert(option.id.clone(), parent.clone());
+                }
+                if surface == Surface::Card {
+                    option.layers = PickLayers::default();
+                    option.detail = None;
+                }
+            }
         }
         let card_picks = CardPicks {
             sections: self.sections,
@@ -403,6 +551,7 @@ impl Sections {
             card_picks,
             picks_digest,
             targets: self.targets,
+            covered,
         })
     }
 }
@@ -427,10 +576,30 @@ fn picks_digest(card_picks: &CardPicks) -> String {
     format!("sha256:{:x}", Sha256::digest(canonical))
 }
 
+#[cfg(test)]
 pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>>>(
     reach: &Reach,
     platform: Platform,
     surface: Surface,
+    installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+    store_choices: impl FnMut(Token) -> F,
+) -> Result<OfferedPicks, PickError> {
+    build_with_saved(
+        reach,
+        platform,
+        surface,
+        &BTreeSet::new(),
+        installed_name,
+        store_choices,
+    )
+    .await
+}
+
+async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>>>(
+    reach: &Reach,
+    platform: Platform,
+    surface: Surface,
+    saved_mail: &BTreeSet<String>,
     mut installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     mut store_choices: impl FnMut(Token) -> F,
 ) -> Result<OfferedPicks, PickError> {
@@ -465,8 +634,9 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 (
                     PickOption {
                         id: index.to_string(),
-                        label,
+                        label: Said::as_written(label),
                         detail: None,
+                        layers: PickLayers::default(),
                     },
                     Target::App(app.title.clone()),
                 )
@@ -486,8 +656,9 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 (
                     PickOption {
                         id: index.to_string(),
-                        label: site.clone(),
+                        label: Said::as_written(site),
                         detail: None,
+                        layers: PickLayers::default(),
                     },
                     Target::Site(site.clone()),
                 )
@@ -500,7 +671,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             .filter_map(|choice| card_text::presentable(token, choice))
             .collect();
         let covering = token.info().scope_check.covering_id();
-        if let (Some(all), Surface::Card) = (covering, surface) {
+        if let Some(all) = covering.filter(|_| surface.is_card()) {
             // Whatever a source listed, a card never names anyone.
             choices = vec![card_text::covering_choice(all)];
             shape.min = 1;
@@ -521,11 +692,26 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             shape.searchable = true;
             shape.empty = Some(card_text::NO_CHATS);
         }
+        if token == Token::Mail && platform == Platform::MacOs {
+            shape.label = Some(Phrase::MailItMayRead);
+            if !sections.add(
+                SectionKind::Store(token),
+                shape,
+                layers::mail(choices, platform)?.into_iter(),
+            ) {
+                return Err(PickError::unavailable(
+                    token.as_str(),
+                    "choice_id_collision",
+                ));
+            }
+            continue;
+        }
         let labels = card_text::store_options(token, &choices);
         if !sections.add(
             SectionKind::Store(token),
             shape,
             choices.into_iter().zip(labels).map(|(choice, label)| {
+                let label = card_text::store_row(token, &choice, label);
                 // The labels are settled first: this line is the same for
                 // every unmatched address, so it tells none of them apart.
                 let unmatched = covering.is_some_and(|all| choice.id != all);
@@ -544,7 +730,8 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                     PickOption {
                         id: store_option_id(token, platform, &choice.id),
                         label,
-                        detail,
+                        detail: detail.map(Said::as_written),
+                        layers: PickLayers::default(),
                     },
                     Target::Store {
                         token,
@@ -568,14 +755,15 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             return Err(PickError::NothingToPick);
         };
         let label = match command {
-            AppCommand::MailCreateDraft => "Create a draft email in Mail",
-            AppCommand::MailSend => "Send an email in Mail",
+            AppCommand::MailCreateDraft => Phrase::CreateDraftInMail,
+            AppCommand::MailSend => Phrase::SendEmailInMail,
         };
         commands.push((
             PickOption {
                 id: command.spec().command.into(),
                 label: label.into(),
                 detail: None,
+                layers: PickLayers::default(),
             },
             Target::AppCommand(declaration.clone()),
         ));
@@ -588,7 +776,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     if !sections.add(SectionKind::AppCommands, shape, commands.into_iter()) {
         return Err(PickError::NothingToPick);
     }
-    sections.finish()
+    sections.finish(surface, saved_mail, platform)
 }
 
 #[cfg(test)]

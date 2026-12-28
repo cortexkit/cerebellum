@@ -20,20 +20,17 @@ use cerebellum_computer::app_state::source::{
 };
 use cerebellum_computer::capture::{EnumeratedWindow, InMemoryCaptureBackend, WindowFrame};
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
+use cerebellum_core::activity::ActivityLog;
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, JournalIdentity, JournalStorage};
+use cerebellum_core::journal::JournalIdentity;
 use serde_json::{json, Value};
 use support::computer::{
-    audit, facts, grant, granted_management, identity, no_relay, Desk, DeskElement,
-    MutableTargetResolver, ScriptedCarrier, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    activity_rows, facts, grant, granted_management, identity, no_relay, Desk, DeskElement,
+    MutableTargetResolver, ScriptedCarrier, GRANTEE, TARGET_BUNDLE_ID,
 };
 
-type Plane<S = InMemoryJournalStorage> = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    cerebellum_core::journal::ValidatedSeverityTaxonomy,
-    S,
->;
+type Plane<D = cerebellum_computer::platform::UnsupportedPlatformDriver> =
+    ComputerPlane<InMemoryCaptureBackend, D>;
 
 // Point-action fixtures capture fake windows, whose visibility cannot be read
 // from the real desktop. Certify only the fixture's fully visible window.
@@ -55,14 +52,14 @@ impl cerebellum::computer_capability::image_freshness::ImageFreshnessSource for 
 }
 
 fn plane(desk: &Desk) -> Plane {
-    ComputerPlane::with_result_schema_enforcement(audit(), ResultSchemaEnforcement::Withhold)
+    ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
         .with_permission_liveness(super::support::computer::live_permissions())
         .with_app_state_source(desk.source())
         .with_image_freshness_source(Arc::new(VisibleFixture))
 }
 
-async fn serve_as<S: JournalStorage + Send + 'static>(
-    plane: &Plane<S>,
+async fn serve_as<D: cerebellum_computer::platform::PlatformDriver + 'static>(
+    plane: &Plane<D>,
     management: &Arc<ManagementPlane>,
     identity: JournalIdentity,
     consent: ConsentContext,
@@ -311,13 +308,8 @@ async fn action_result_lines_follow_desktop_dispatch_and_readback() {
 #[tokio::test]
 async fn a_write_that_was_sent_and_then_failed_may_have_happened() {
     let desk = desk();
-    let storage = InMemoryJournalStorage::new();
-    let plane: Plane = ComputerPlane::with_result_schema_enforcement(
-        support::computer::audit_with_storage(storage.clone()),
-        ResultSchemaEnforcement::Withhold,
-    )
-    .with_permission_liveness(support::computer::live_permissions())
-    .with_app_state_source(desk.source());
+    let activity = ActivityLog::in_memory();
+    let plane = plane(&desk).with_activity(activity.clone());
     let management = granted_management().await;
     let tree = read(&plane, &management).await;
     desk.state().write_error = Some(ElementActionError::Indeterminate);
@@ -334,10 +326,12 @@ async fn a_write_that_was_sent_and_then_failed_may_have_happened() {
     assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
     assert_eq!(reply["detail"]["call"], "AXValue", "{reply}");
     assert_action_result_line(&reply, "Maybe sent: the app didn't answer. Read the state before you try again; trying again may do it twice.");
-    assert!(journal_contains(
-        &storage,
-        r#""outcome":"dispatch_outcome_unknown""#
-    ));
+    let rows = effects(&activity, "computer.write_text");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["do"], "begin");
+    assert_eq!(rows[1]["do"], "end");
+    assert_eq!(rows[0]["id"], rows[1]["id"]);
+    assert_eq!(rows[1]["how"], "dispatch_outcome_unknown");
 }
 
 #[tokio::test]
@@ -381,7 +375,8 @@ fn assert_action_result_line(reply: &Value, expected: &str) {
 async fn a_press_reports_a_foreground_change_during_settle() {
     let desk = desk();
     desk.state().after_action = Some(after_send());
-    let plane = plane(&desk);
+    let activity = ActivityLog::in_memory();
+    let plane = plane(&desk).with_activity(activity.clone());
     let management = granted_management().await;
     let send = id_of(&read(&plane, &management).await, " button Send");
     let changed = desk.clone();
@@ -720,11 +715,11 @@ async fn a_write_reports_a_foreground_switch_even_if_the_tree_read_is_unavailabl
 async fn pressing_a_live_element_presses_it_and_returns_the_diff() {
     let desk = desk();
     desk.state().after_action = Some(after_send());
-    let plane = plane(&desk);
+    let activity = ActivityLog::in_memory();
+    let plane = plane(&desk).with_activity(activity.clone());
     let management = granted_management().await;
     let tree = read(&plane, &management).await;
     let send = id_of(&tree, " button Send");
-    let journaled = plane.journal_entry_count().await;
 
     let reply = serve(
         &plane,
@@ -740,7 +735,7 @@ async fn pressing_a_live_element_presses_it_and_returns_the_diff() {
     assert_eq!(ids(&reply, "added").len(), 1, "{reply}");
     assert!(ids(&reply, "changed").is_empty() && ids(&reply, "removed").is_empty());
     assert_eq!(reply["unreadable_subtrees"], 0);
-    assert!(plane.journal_entry_count().await > journaled);
+    assert_eq!(begins(&activity, "computer.press_element").len(), 1);
     assert!(plane.result_schema_findings().is_empty());
 }
 
@@ -748,12 +743,12 @@ async fn pressing_a_live_element_presses_it_and_returns_the_diff() {
 async fn a_press_batch_stops_at_the_first_failed_press() {
     let desk = desk();
     desk.state().after_action = Some(after_send());
-    let plane = plane(&desk);
+    let activity = ActivityLog::in_memory();
+    let plane = plane(&desk).with_activity(activity.clone());
     let management = granted_management().await;
     let tree = read(&plane, &management).await;
     let send = id_of(&tree, " button Send");
     let label = id_of(&tree, " text Hello");
-    let journaled = plane.journal_entry_count().await;
     let reply = serve(
         &plane,
         &management,
@@ -776,11 +771,7 @@ async fn a_press_batch_stops_at_the_first_failed_press() {
         !reply["state_text"].as_str().unwrap().contains("~"),
         "a parent's new child must not pretend its unchanged line changed: {reply}"
     );
-    assert_eq!(
-        plane.journal_entry_count().await - journaled,
-        2,
-        "each attempted press has its own journal row"
-    );
+    assert_eq!(begins(&activity, "computer.press_element").len(), 1);
 }
 
 #[tokio::test]
@@ -805,7 +796,8 @@ async fn four_disclosure_presses_share_one_report_and_keep_their_order() {
             },
         );
     }
-    let plane = plane(&desk);
+    let activity = ActivityLog::in_memory();
+    let plane = plane(&desk).with_activity(activity.clone());
     let management = granted_management().await;
     let tree = serve(
         &plane,
@@ -820,7 +812,6 @@ async fn four_disclosure_presses_share_one_report_and_keep_their_order() {
     let ids: Vec<_> = (10..14)
         .map(|id| id_of(&tree, &format!("Automation {id}")))
         .collect();
-    let journaled = plane.journal_entry_count().await;
     let reply = serve(
         &plane,
         &management,
@@ -832,7 +823,7 @@ async fn four_disclosure_presses_share_one_report_and_keep_their_order() {
     assert_eq!(desk.state().presses, [10, 11, 12, 13]);
     assert_eq!(reply["steps"].as_array().unwrap().len(), 4);
     assert!(reply.get("stopped_at").is_none());
-    assert_eq!(plane.journal_entry_count().await - journaled, 4);
+    assert_eq!(begins(&activity, "computer.press_element").len(), 4);
     assert_eq!(reply["state_report"], "diff");
     assert!(reply["state_text"]
         .as_str()
@@ -1067,7 +1058,8 @@ fn context_menu_desk(role: &str) -> Desk {
 async fn pressing_a_context_menu_only_element_refuses_without_dispatch() {
     for role in ["AXStaticText", "AXGroup"] {
         let desk = context_menu_desk(role);
-        let plane = plane(&desk);
+        let activity = ActivityLog::in_memory();
+        let plane = plane(&desk).with_activity(activity.clone());
         let management = granted_management().await;
         let tree = read(&plane, &management).await;
         let reply = serve(
@@ -1122,12 +1114,12 @@ async fn a_point_on_a_context_menu_only_element_refuses_without_dispatch() {
 async fn a_press_batch_stops_at_a_context_menu_only_element() {
     for role in ["AXStaticText", "AXGroup"] {
         let desk = context_menu_desk(role);
-        let plane = plane(&desk);
+        let activity = ActivityLog::in_memory();
+        let plane = plane(&desk).with_activity(activity.clone());
         let management = granted_management().await;
         let tree = read(&plane, &management).await;
         let send = id_of(&tree, " button Send");
         let label = id_of(&tree, "Hello");
-        let journaled = plane.journal_entry_count().await;
         let reply = serve(
             &plane,
             &management,
@@ -1142,7 +1134,7 @@ async fn a_press_batch_stops_at_a_context_menu_only_element() {
         assert_eq!(reply["steps"][1]["outcome"], "no_press_action");
         assert_eq!(desk.state().presses, [10]);
         assert!(desk.state().shown_menus.is_empty());
-        assert_eq!(plane.journal_entry_count().await - journaled, 2);
+        assert_eq!(begins(&activity, "computer.press_element").len(), 1);
         assert!(plane.result_schema_findings().is_empty());
     }
 }
@@ -1313,8 +1305,8 @@ async fn an_id_from_an_ended_process_generation_is_stale() {
 }
 
 /// The application reports the button disabled at press time: nothing is
-/// pressed, the reply says so by name, and the refusal is journaled before
-/// anything is sent. The application is frontmost, so the remedy does not
+/// pressed, the reply names the disabled button, and the log contains one
+/// refusal note. The application is frontmost, so the remedy does not
 /// blame its being in the background.
 #[tokio::test]
 async fn a_disabled_element_is_not_pressed() {
@@ -1325,10 +1317,10 @@ async fn a_disabled_element_is_not_pressed() {
         send.enabled = Some(false);
         send.facts.title = Some("Send".into());
     }
-    let plane = plane(&desk);
+    let activity = ActivityLog::in_memory();
+    let plane = plane(&desk).with_activity(activity.clone());
     let management = granted_management().await;
     let tree = read(&plane, &management).await;
-    let journaled = plane.journal_entry_count().await;
     let reply = serve(
         &plane,
         &management,
@@ -1345,11 +1337,10 @@ async fn a_disabled_element_is_not_pressed() {
     );
     assert!(desk.state().presses.is_empty());
     assert!(reply.get("state_text").is_none(), "{reply}");
-    assert_eq!(
-        plane.journal_entry_count().await - journaled,
-        1,
-        "the refusal has its own journal row"
-    );
+    let rows = effects(&activity, "computer.press_element");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["do"], "note");
+    assert_eq!(rows[0]["how"], "element_disabled");
     assert!(plane.result_schema_findings().is_empty());
 }
 
@@ -2206,102 +2197,33 @@ async fn an_insert_without_a_readable_caret_writes_nothing() {
     assert!(desk.state().writes.is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// The journal never holds written text
-// ---------------------------------------------------------------------------
-
-/// Every string the journal's serialized state holds, however it is encoded.
-///
-/// Journal byte fields are base64, and inside a decoded record the material
-/// fields are JSON arrays of byte values, so a secret can sit two encodings
-/// deep. A plain search of the serialized state would miss both and pass for
-/// the wrong reason; each decoded layer is searched again until nothing new
-/// decodes.
-fn journal_strings(text: &str) -> Vec<String> {
-    let mut found = vec![text.to_string()];
-    let mut index = 0;
-    while index < found.len() {
-        let current = found[index].clone();
-        found.extend(base64_layers(&current));
-        found.extend(byte_array_layers(&current));
-        index += 1;
-    }
-    found
+fn effects(activity: &ActivityLog, what: &str) -> Vec<Value> {
+    let rows = activity_rows(activity);
+    rows.iter()
+        .filter(|row| {
+            row["what"] == what
+                || row["do"] == "end"
+                    && rows.iter().any(|begin| {
+                        begin["what"] == what && begin["do"] == "begin" && begin["id"] == row["id"]
+                    })
+        })
+        .cloned()
+        .collect()
 }
 
-fn base64_layers(text: &str) -> Vec<String> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    for token in
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='))
-    {
-        if token.len() < 8 {
-            continue;
-        }
-        let (mut buffer, mut accumulator, mut bits) = (Vec::new(), 0u32, 0u32);
-        let mut usable = true;
-        for byte in token.bytes().take_while(|b| *b != b'=') {
-            let Some(index) = ALPHABET.iter().position(|c| *c == byte) else {
-                usable = false;
-                break;
-            };
-            accumulator = (accumulator << 6) | index as u32;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                buffer.push((accumulator >> bits) as u8);
-            }
-        }
-        if usable {
-            if let Ok(decoded) = String::from_utf8(buffer) {
-                if decoded != token {
-                    out.push(decoded);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The text of every `[n,n,...]` array of byte values in `text`.
-fn byte_array_layers(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for piece in text.split('[').skip(1) {
-        let Some(body) = piece.split(']').next() else {
-            continue;
-        };
-        let bytes: Option<Vec<u8>> = body
-            .split(',')
-            .map(|number| number.trim().parse::<u8>().ok())
-            .collect();
-        if let Some(bytes) = bytes.filter(|bytes| bytes.len() >= 4) {
-            if let Ok(decoded) = String::from_utf8(bytes) {
-                out.push(decoded);
-            }
-        }
-    }
-    out
-}
-
-fn journal_contains(storage: &InMemoryJournalStorage, needle: &str) -> bool {
-    let state = storage.load().expect("the journal loads");
-    let serialized = serde_json::to_string(&state).expect("the journal serializes");
-    journal_strings(&serialized)
-        .iter()
-        .any(|text| text.contains(needle))
+fn begins(activity: &ActivityLog, what: &str) -> Vec<Value> {
+    effects(activity, what)
+        .into_iter()
+        .filter(|row| row["do"] == "begin")
+        .collect()
 }
 
 #[tokio::test]
-async fn application_supplied_roles_do_not_reach_the_pressed_or_refused_journal() {
+async fn application_supplied_roles_do_not_reach_the_activity_log() {
     const PRIVATE_ROLE: &str = "AXPrivateTextSentinel";
     let desk = desk();
-    let storage = InMemoryJournalStorage::new();
-    let plane: Plane = ComputerPlane::with_result_schema_enforcement(
-        support::computer::audit_with_storage(storage.clone()),
-        ResultSchemaEnforcement::Withhold,
-    )
-    .with_permission_liveness(support::computer::live_permissions())
-    .with_app_state_source(desk.source());
+    let activity = ActivityLog::in_memory();
+    let plane = plane(&desk).with_activity(activity.clone());
     let management = granted_management().await;
     let read = serve(
         &plane,
@@ -2314,20 +2236,23 @@ async fn application_supplied_roles_do_not_reach_the_pressed_or_refused_journal(
     let args = json!({"element_id": send});
     let known = serve(&plane, &management, "computer.press_element", args.clone()).await;
     assert_eq!(known["outcome"], "completed", "{known}");
-    assert!(journal_contains(&storage, "AXPress AXButton"));
+    let rows = effects(&activity, "computer.press_element");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["do"], "begin");
+    assert_eq!(rows[1]["do"], "end");
+    assert_eq!(rows[1]["id"], rows[0]["id"]);
+    assert_eq!(rows[1]["with"]["element"], "AXButton");
 
     let provisional = Arc::new(std::sync::Mutex::new(None));
     {
         let mut state = desk.state();
         // The returned tree showed a button; only live action facts supply the role.
         state.elements.get_mut(&10).unwrap().facts.role = Some(PRIVATE_ROLE.into());
-        let storage = storage.clone();
+        let activity = activity.clone();
         let provisional = provisional.clone();
         state.on_press = Some(support::computer::DeskHook(Arc::new(move || {
-            *provisional.lock().unwrap() = Some((
-                journal_contains(&storage, "AXPress AXUnknown"),
-                journal_contains(&storage, PRIVATE_ROLE),
-            ));
+            let rows = effects(&activity, "computer.press_element");
+            *provisional.lock().unwrap() = rows.last().cloned();
         })));
     }
     let pressed = serve(&plane, &management, "computer.press_element", args.clone()).await;
@@ -2337,19 +2262,27 @@ async fn application_supplied_roles_do_not_reach_the_pressed_or_refused_journal(
     let refused = serve(&plane, &management, "computer.press_element", args).await;
     assert_eq!(refused["outcome"], "element_disabled", "{refused}");
     assert_eq!(desk.state().presses, [10, 10]);
-    assert_eq!(*provisional.lock().unwrap(), Some((true, false)));
-    assert!(journal_contains(&storage, "AXPress AXUnknown"));
-    assert!(journal_contains(&storage, "\"role\":\"AXUnknown\""));
-    assert!(!journal_contains(&storage, PRIVATE_ROLE));
+    let before_effect = provisional
+        .lock()
+        .unwrap()
+        .take()
+        .expect("press reached the desktop");
+    assert_eq!(before_effect["do"], "begin");
+    assert_eq!(before_effect["where"], TARGET_BUNDLE_ID);
+    assert!(!before_effect.to_string().contains(PRIVATE_ROLE));
+    let rows = effects(&activity, "computer.press_element");
+    let end = rows
+        .iter()
+        .find(|row| row["do"] == "end" && row["id"] == before_effect["id"])
+        .expect("the press logged its result");
+    assert_eq!(end["with"]["element"], "AXUnknown");
+    assert_eq!(rows.last().unwrap()["do"], "note");
+    assert_eq!(rows.last().unwrap()["how"], "element_disabled");
+    assert!(!activity.lines().contains(PRIVATE_ROLE));
 }
 
-/// Written and typed text never reach the journal, and the scan that says so is
-/// first shown to find a planted positive in the same journal: the
-/// application's bundle identity carries a marker, and the journal records
-/// the grant it acted under, so a scan that cannot find the marker cannot be
-/// trusted to report the secret absent.
 #[tokio::test]
-async fn written_and_typed_text_never_reach_the_journal() {
+async fn written_and_typed_text_never_reach_the_activity_log() {
     const PLANTED: &str = "PlantedPositive7f3a";
     const SECRET: &str = "Sw0rdf1sh-written-secret";
     let target = ProcessGrant {
@@ -2359,12 +2292,13 @@ async fn written_and_typed_text_never_reach_the_journal() {
     let management = support::computer::management_with(Arc::new(support::computer::Fixed(
         TargetResolution::Resolved(target.clone()),
     )));
-    let storage = InMemoryJournalStorage::new();
-    let plane: Plane = ComputerPlane::with_result_schema_enforcement(
-        support::computer::audit_with_storage(storage.clone()),
+    let activity = ActivityLog::in_memory();
+    let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
         ResultSchemaEnforcement::Withhold,
+        super::computer_synthetic::typing_driver,
     )
-    .with_permission_liveness(super::support::computer::live_permissions())
+    .with_activity(activity.clone())
+    .with_permission_liveness(support::computer::live_permissions())
     .with_app_state_source(desk().source());
     let carrier = ScriptedCarrier::answering(&["allow_30m"]);
     let consent = || {
@@ -2402,10 +2336,6 @@ async fn written_and_typed_text_never_reach_the_journal() {
         .await;
         assert_eq!(reply["outcome"], "completed", "{reply}");
     }
-    // Typed text too. This plane has no platform driver, so nothing is
-    // posted, but the dispatcher journals the intent before it reaches the
-    // driver, which is the record typed text could leak into.
-    let before = plane.journal_entry_count().await;
     let typed = serve_as(
         &plane,
         &management,
@@ -2417,17 +2347,17 @@ async fn written_and_typed_text_never_reach_the_journal() {
     )
     .await;
     assert!(
-        plane.journal_entry_count().await > before,
-        "the type intent was not journaled, so its absence proves nothing: {typed}"
+        !begins(&activity, "computer.type").is_empty(),
+        "typing did not reach the platform driver: {typed}"
     );
 
     assert!(
-        journal_contains(&storage, PLANTED),
-        "the scan cannot find the planted marker in the journal, so it proves nothing"
+        activity.lines().contains(PLANTED),
+        "the activity log did not contain the planted application marker"
     );
     assert!(
-        !journal_contains(&storage, SECRET),
-        "written or typed text reached the journal"
+        !activity.lines().contains(SECRET),
+        "written or typed text reached the activity log"
     );
 }
 
@@ -2645,14 +2575,13 @@ async fn an_element_action_refuses_a_target_naming_another_application() {
     assert!(plane.result_schema_findings().is_empty());
 }
 
-/// list_apps is served in withholding mode without any application's grant:
-/// one line per running application, the frontmost marked. Its journal row
-/// holds the count alone. The scan that finds no application name is first
-/// shown to find a planted marker the journal does record, the bundle
-/// identity of the application a read was granted for, so its silence
-/// about the names means something.
+/// list_apps is served without any application's grant:
+/// one line per running application, the frontmost marked. Its activity note
+/// holds the count alone.
 #[tokio::test]
-async fn list_apps_is_served_without_a_grant_and_journals_only_the_count() {
+async fn list_apps_is_served_without_a_grant_and_logs_only_the_count() {
+    use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
+
     const PLANTED: &str = "PlantedPositive9d2c";
     const SECRET_NAME: &str = "Sw0rdf1sh Private Ledger";
     const SECRET_BUNDLE: &str = "com.example.LedgerSecret4e1b";
@@ -2668,19 +2597,23 @@ async fn list_apps_is_served_without_a_grant_and_journals_only_the_count() {
     if let Some(apps) = desk.state().running.as_mut() {
         apps[0].frontmost = true;
     }
-    let storage = InMemoryJournalStorage::new();
-    let plane: Plane = ComputerPlane::with_result_schema_enforcement(
-        support::computer::audit_with_storage(storage.clone()),
-        ResultSchemaEnforcement::Withhold,
-    )
-    .with_permission_liveness(super::support::computer::live_permissions())
-    .with_app_state_source(desk.source());
+    let activity = ActivityLog::in_memory();
+    activity.note(
+        Who::new(&identity(), None),
+        Code::new("computer.read_state"),
+        Place::app(&target.bundle_identity),
+        Code::new("completed"),
+    );
+    let plane: Plane =
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
+            .with_activity(activity.clone())
+            .with_permission_liveness(super::support::computer::live_permissions())
+            .with_app_state_source(desk.source());
     let management = support::computer::management_with(Arc::new(support::computer::Fixed(
         TargetResolution::Resolved(target.clone()),
     )));
 
     // No grant is held and no question can be asked: the list needs neither.
-    let before = plane.journal_entry_count().await;
     let listed = serve(&plane, &management, "computer.list_apps", json!({})).await;
     assert_eq!(listed["outcome"], "completed", "{listed}");
     assert_eq!(
@@ -2692,47 +2625,24 @@ async fn list_apps_is_served_without_a_grant_and_journals_only_the_count() {
         )
     );
     assert_eq!(listed["apps"].as_array().unwrap().len(), 2);
+    assert!(activity.flush(std::time::Duration::from_secs(1)));
+    let lines = activity.lines();
     assert!(
-        plane.journal_entry_count().await > before,
-        "the listing was not journaled, so its absence of names proves nothing"
+        lines.contains(PLANTED),
+        "the scan cannot find the planted marker in the log"
     );
-
-    // A granted read journals the bundle identity it was granted for.
-    let carrier = ScriptedCarrier::answering(&["allow_30m"]);
-    let (drain_sender, drain) = tokio::sync::watch::channel(false);
-    std::mem::forget(drain_sender);
-    let consent = ConsentContext::new(
-        GrantCaller::new(identity().conversation_key, GRANTEE.into(), false),
-        Some(Arc::new(carrier) as Arc<dyn QuestionCarrier>),
-        Arc::new(cerebellum::computer_grants::AlwaysOpenRoute),
-        drain,
-        None,
-    );
-    let read = serve_as(
-        &plane,
-        &management,
-        identity(),
-        consent,
-        "computer.read_state",
-        json!({"target": target.bundle_identity}),
-        InMemoryCaptureBackend::default(),
-    )
-    .await;
-    assert_eq!(read["outcome"], "completed", "{read}");
-
-    assert!(
-        journal_contains(&storage, PLANTED),
-        "the scan cannot find the planted marker in the journal, so it proves nothing"
-    );
-    assert!(
-        journal_contains(&storage, "app_count"),
-        "the count was not recorded"
-    );
-    for secret in [SECRET_NAME, SECRET_BUNDLE, "Sw0rdf1sh"] {
-        assert!(
-            !journal_contains(&storage, secret),
-            "{secret} reached the journal"
-        );
+    let notes: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["what"] == "computer.list_apps")
+        .collect();
+    assert_eq!(notes.len(), 1, "{lines}");
+    assert_eq!(notes[0]["do"], "note");
+    assert_eq!(notes[0]["how"], "completed");
+    assert_eq!(notes[0]["with"]["items"], 2);
+    assert!(!notes[0].to_string().contains(PLANTED));
+    for secret in [SECRET_NAME, SECRET_BUNDLE] {
+        assert!(!lines.contains(secret), "{secret} reached the log");
     }
 
     // An unreadable list is disclosed, never shown as no applications.
@@ -2867,7 +2777,7 @@ async fn cursor_every_action_reply_is_byte_identical_on_off_and_dead_transport()
 }
 
 #[tokio::test]
-async fn cursor_planted_label_reaches_pipe_but_not_journal_or_call_records() {
+async fn cursor_planted_label_reaches_pipe_but_not_activity_or_call_records() {
     use cerebellum::computer_capability::cursor::Coordinator;
     use cerebellum::journal::call_records::{
         Begin, CallRecords, DispatchEvidence, InMemoryCallRecordStorage, Settlement,
@@ -2877,9 +2787,10 @@ async fn cursor_planted_label_reaches_pipe_but_not_journal_or_call_records() {
     desk.state().cursor_visible = true;
     desk.state().cursor_frame = Some([100.0, 60.0, 80.0, 20.0]);
     desk.state().elements.get_mut(&10).unwrap().facts.title = Some(PLANT.into());
-    let storage = InMemoryJournalStorage::new();
+    let activity = ActivityLog::in_memory();
     // Foreground mode: the on-screen badge's label is what is checked here.
-    let base: Plane = ComputerPlane::new(support::computer::audit_with_storage(storage.clone()))
+    let base: Plane = ComputerPlane::new()
+        .with_activity(activity.clone())
         .with_permission_liveness(support::computer::live_permissions())
         .with_app_state_source(desk.source())
         .with_foreground_app_use_for_test();
@@ -2937,7 +2848,10 @@ async fn cursor_planted_label_reaches_pipe_but_not_journal_or_call_records() {
         ),
         2,
     );
-    assert!(!format!("{:?}", storage.load().unwrap()).contains(PLANT));
+    let rows = begins(&activity, "computer.press_element");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["where"], TARGET_BUNDLE_ID);
+    assert!(!activity.lines().contains(PLANT));
     let recorded = String::from_utf8(records.contents().unwrap()).unwrap();
     assert!(
         recorded.contains("cursor-test"),

@@ -38,6 +38,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .values()
             .chain(self.configured_frame_sessions.iter())
             .chain(self.focus_emulated_sessions.iter())
+            .chain(self.closed_page_sessions.iter())
             .chain(
                 self.attachment
                     .iter()
@@ -103,6 +104,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             + self.live_frame_parents.capacity() * 96
             + self.configured_frame_sessions.capacity() * 64
             + self.focus_emulated_sessions.capacity() * 64
+            + self.closed_page_sessions.capacity() * 64
             + self
                 .live_frame_parents
                 .iter()
@@ -122,6 +124,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 .configured_frame_sessions
                 .iter()
                 .chain(self.focus_emulated_sessions.iter())
+                .chain(self.closed_page_sessions.iter())
                 .map(|s| 256 + s.capacity())
                 .sum::<usize>()
             + self

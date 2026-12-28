@@ -1,4 +1,21 @@
 use super::*;
+
+#[test]
+fn scoped_read_stops_waiting_for_a_worker_that_has_not_replied() {
+    let (_worker, reply) = std::sync::mpsc::channel::<()>();
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() == 3
+    };
+    let end = Instant::now() + std::time::Duration::from_secs(3);
+    assert!(matches!(
+        wait_for_reply(&reply, end, Some(&stop)),
+        Err(Failure::RetryableDeadlineExceeded)
+    ));
+    assert_eq!(polls.get(), 3);
+    assert!(Instant::now() < end);
+}
 use std::sync::mpsc::{channel, TryRecvError};
 
 #[test]

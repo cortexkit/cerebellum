@@ -4566,7 +4566,7 @@ mod orphan_recovery_tests {
             let message = question["params"]["facts"].to_string();
             assert!(!message.contains(PROJECT), "{message}");
             assert!(!message.contains("attestation_untrusted"), "{message}");
-            assert!(message.contains("1970-01-01T00:00:00.000Z"), "{message}");
+            assert!(message.contains("1 Jan 1970, 00:00 UTC"), "{message}");
             // The card says so in plain words; the process number stays out of it.
             assert!(
                 message.contains("The browser's lock points to a program that has closed"),

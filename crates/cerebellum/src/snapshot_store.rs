@@ -167,6 +167,8 @@ pub struct RefRecord {
     pub backend_identity: Option<BackendNodeIdentity>,
     pub raw_role: Option<String>,
     pub raw_name: Option<String>,
+    /// What the control and its list entry said, never part of its authorization.
+    pub shown: Option<crate::browser::navigation::shown::Shown>,
     /// Form facts captured from the same document epoch as this reference.
     /// An error is an unknown classification with its named cause, not an
     /// assertion that no hazard exists.
@@ -1422,6 +1424,7 @@ mod tests {
                     backend_identity: None,
                     raw_role: None,
                     raw_name: None,
+                    shown: None,
                     classification: Err(
                         crate::classification::ClassificationUnavailable::NotCaptured,
                     ),

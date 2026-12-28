@@ -7,7 +7,7 @@ use super::super::image_freshness::{
 };
 use super::super::read_image::{capture, ImageReadPlan, ImageReadTrace};
 use super::*;
-use cerebellum_computer::app_state::image::{ImageDecision, ImageUnavailable};
+use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::capture::*;
 use cerebellum_computer::platform::PermissionLiveness;
 use cerebellum_macos::SystemOverlay;
@@ -182,7 +182,6 @@ struct Taken {
     stage: Option<Value>,
     /// The sentence the reply's text adds.
     note: Option<&'static str>,
-    decision: Option<ImageDecision>,
     /// Every sample, window list, pixel request, front and restore, in order.
     log: Vec<String>,
 }
@@ -199,14 +198,13 @@ async fn take(scene: Scene) -> Taken {
     }
     let lock = FrontingLock::isolated();
     let plan = ImageReadPlan {
-        requested: true,
         bring_to_front: true,
         cancel: Some(cancel),
         hooks: Some(CellHooks::new(restore_parts(&lock).await)),
         ..Default::default()
     };
     let trace = ImageReadTrace {
-        evidence: Default::default(),
+        fronting: Default::default(),
         withholding: Default::default(),
         fronting_bound_ms: Default::default(),
         background_fronting: Default::default(),
@@ -231,12 +229,10 @@ async fn take(scene: Scene) -> Taken {
     )
     .map(|picture| picture.window_id);
     assert_eq!(screen.frontmost(), Some(PREVIOUS));
-    let decision = trace.evidence.borrow().decision;
     Taken {
         picture,
         stage: trace.withholding.get().map(|stage| stage.detail()),
         note: trace.withholding.get().and_then(|stage| stage.note()),
-        decision,
         log: screen.log(),
     }
 }
@@ -272,7 +268,6 @@ fn assert_withheld(taken: &Taken, stage: &str) {
 async fn the_dock_is_sampled_only_before_the_front_and_after_the_restore() {
     let taken = take(COVERED_BY_CLEAR_DOCK).await;
     assert_eq!(taken.picture, Ok(WINDOW.to_string()));
-    assert_eq!(taken.decision, Some(ImageDecision::FrontedThenVisible));
     assert_eq!(taken.log, around(&["dock sample"], &["dock sample"]));
 }
 
@@ -286,7 +281,6 @@ async fn a_failed_or_opaque_first_sample_never_brings_the_app_forward() {
         .await;
         assert_withheld(&taken, "dock_witness");
         assert_eq!(taken.note, None, "closing notifications wouldn't help");
-        assert_eq!(taken.decision, Some(ImageDecision::FullyOverlaid));
         assert_eq!(taken.log, ["dock sample"], "no front request, no pixels");
     }
 }
@@ -397,7 +391,6 @@ async fn a_served_read_says_in_its_text_to_close_the_notifications() {
     let screen = Screen::new(&mail_desk());
     let driver_screen = screen.clone();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        support::audit(),
         ResultSchemaEnforcement::Withhold,
         move || FakeDriver {
             screen: driver_screen.clone(),

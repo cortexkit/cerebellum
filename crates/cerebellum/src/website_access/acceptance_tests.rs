@@ -518,7 +518,9 @@ fn assert_site_card(card: &Value, target: BrowserTarget, level: u8, added: bool)
     assert_eq!(card["prompt"], format!("{browser}: {first_line}"), "{card}");
     let card_facts = card["facts"].as_array().unwrap();
     assert!(
-        card_facts.contains(&json!({"label":format!("{name} on the listed sites"),"value":facts})),
+        card_facts.contains(
+            &json!({"label":format!("{name} on the sites named on this card"),"value":facts})
+        ),
         "{card}"
     );
     // Browse and Edit cards warn that a site can still save changes; a card
@@ -527,7 +529,7 @@ fn assert_site_card(card: &Value, target: BrowserTarget, level: u8, added: bool)
     assert_eq!(card_facts.contains(&warning), level < 4, "{card}");
     assert_eq!(
         option(card, SITE)["label"],
-        "Allow on app.example.com:8443 for up to 30 minutes"
+        "Allow on app.example.com:8443 for up to 30 minutes, without subdomains"
     );
     assert_eq!(
         option(card, SITE)["detail"],
@@ -540,7 +542,10 @@ fn assert_site_card(card: &Value, target: BrowserTarget, level: u8, added: bool)
         .iter()
         .find(|option| option["id"] == ALWAYS)
     {
-        assert_eq!(always["label"], "Always allow on app.example.com:8443");
+        assert_eq!(
+            always["label"],
+            "Always allow on app.example.com:8443, without subdomains"
+        );
         assert_eq!(always["detail"], format!("{name}: {facts}"));
     }
 }
@@ -1244,11 +1249,11 @@ async fn all_public_and_always_answers_grant_only_the_disclosed_scope() {
         };
         assert_eq!(
             card["prompt"],
-            format!("{browser}: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?")
+            format!("{browser}: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?")
         );
         assert_eq!(
             option(card, ALL_PUBLIC)["label"],
-            "Allow on eligible public sites for up to 30 minutes"
+            "Allow on all public websites for up to 30 minutes"
         );
         assert_eq!(
             option(card, ALL_PUBLIC)["detail"],
@@ -1258,7 +1263,7 @@ async fn all_public_and_always_answers_grant_only_the_disclosed_scope() {
         let full = "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.";
         assert_eq!(
             option(card, SITE)["label"],
-            "Allow on app.example.com for up to 30 minutes"
+            "Allow on app.example.com for up to 30 minutes, without subdomains"
         );
         assert_eq!(
             option(card, SITE)["detail"],

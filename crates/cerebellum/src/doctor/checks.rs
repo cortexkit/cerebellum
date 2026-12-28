@@ -6,6 +6,7 @@ use super::{finding, Doctor};
     all(test, unix)
 ))]
 use crate::ability_source::UnitKind;
+use crate::causes::Code;
 use cortexkit_doctor::module::{FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
@@ -38,6 +39,8 @@ const FULL_JOURNAL_LIMIT: u64 = 64 * 1024 * 1024;
 
 struct Wording {
     id: &'static str,
+    /// Says the same as the summary.
+    cause: Code,
     summary: &'static str,
     step: Option<&'static str>,
 }
@@ -46,52 +49,62 @@ struct Wording {
 const WORDING: &[Wording] = &[
     Wording {
         id: FORMAT_NEWER,
+        cause: Code::DataNewer,
         summary: "Browser and Computer Use data was saved by a newer version, so this version can't open it. Run `ck upgrade` to install the newest release.",
         step: None,
     },
     Wording {
         id: GRANTS_PENDING,
+        cause: Code::PermissionChangeInterrupted,
         summary: "A permission change was interrupted, so new website and app approvals wait. Restart Browser and Computer Use with `ck module restart cerebellum`.",
         step: None,
     },
     Wording {
         id: PROFILE_UNIDENTIFIED,
+        cause: Code::FonsoBrowserMoved,
         summary: "The Fonso browser's profile folder was moved or restored, so the Fonso browser won't open it. Ask a Fonso to use its browser, then choose \"Use them here\" on the \"Browser profiles moved\" card.",
         step: None,
     },
     Wording {
         id: STORE_UNREADABLE,
+        cause: Code::DataUnreadable,
         summary: "A Browser and Computer Use permission or privacy file can't be read, so actions that depend on it are refused. Restore Browser and Computer Use from Backup & Restore in Alfonso Desktop.",
         step: None,
     },
     Wording {
         id: CALENDAR_HELPER_MISSING,
+        cause: Code::CalendarReaderMissing,
         summary: "The Calendar, Reminders and Contacts reader is missing from this install. Run `ck setup cerebellum` to put back its current release.",
         step: None,
     },
     Wording {
         id: MAIL_HELPER_MISSING,
+        cause: Code::MailReaderMissing,
         summary: "The Mail and Messages reader is missing from this install. Run `ck setup cerebellum` to put back its current release.",
         step: None,
     },
     Wording {
         id: PERMISSIONS_OPEN,
+        cause: Code::DataFolderOpen,
         summary: "Browser and Computer Use's data folder can be read by other accounts on this computer.",
         step: Some("Make the data folder readable only by you."),
     },
     Wording {
         id: PERMISSIONS_UNTRUSTED,
+        cause: Code::PermissionFolderUnsafe,
         summary: "Saved permissions are unavailable. Make sure only your account can change this folder and its files, then restart Browser and Computer Use with `ck module restart cerebellum`.",
         step: None,
     },
     Wording {
         id: PERMISSIONS_WERE_OPEN,
+        cause: Code::PermissionsWereOpen,
         summary: "Other accounts on this computer could change saved permissions here. That is closed now. Look through the permissions in Alfonso Desktop, because another account may have changed them.",
         step: None,
     },
     // Provisional wording: the product owner hasn't approved it yet.
     Wording {
         id: MAIL_TEXT_LEFT,
+        cause: Code::MailTextMayBeLeft,
         summary: mail_text_left(cfg!(mail_reviewed)),
         step: Some(stop_mail_warning(cfg!(mail_reviewed))),
     },
@@ -140,7 +153,7 @@ fn diagnosed(id: &str, severity: Severity, evidence: Vec<Evidence>) -> Finding {
         _ => unreachable!("only these two findings have a step"),
     }
     .expect("valid doctor plan");
-    finding(id, severity, wording.summary, evidence, fix)
+    finding(id, severity, wording.summary, wording.cause, evidence, fix)
 }
 
 pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> {
@@ -203,19 +216,9 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     if mode == Mode::Full {
         for (code, relative, decode) in [
             (
-                "browser_journal",
-                "journal/browser.json",
-                journal_snapshot as fn(&Path, &[u8]) -> bool,
-            ),
-            (
-                "computer_journal",
-                "journal/computer.json",
-                journal_snapshot,
-            ),
-            (
                 "launch_journal",
                 "journal/browser-launch.json",
-                journal_snapshot,
+                journal_snapshot as fn(&Path, &[u8]) -> bool,
             ),
             (
                 "call_records",
@@ -234,11 +237,15 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     output.extend(store_finding(doctor, &unreadable));
 
     if let Some(folder) = crate::permission_files::first_untrusted_folder(&doctor.module_root()) {
-        output.push(diagnosed(
+        let cause = Code::PermissionFolderUnsafe.in_folder(&native_separators(&folder));
+        let finding = diagnosed(
             PERMISSIONS_UNTRUSTED,
             Severity::Warning,
             vec![data_path(folder)],
-        ));
+        );
+        // A path that looks like a secret isn't accepted. The cause then names no folder.
+        let naming_it = finding.clone().with_causes(vec![cause]);
+        output.push(naming_it.unwrap_or(finding));
     }
 
     // Only a start on macOS or Linux closes folders and remembers it.

@@ -508,7 +508,8 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
         &planes,
         &facts,
         Kind::OwnBrowser,
-        &json!({"action":"click"}),
+        &json!({"action":"click","ref":"e1","snapshot_id":"none","intent":"press it",
+            "severity":{"tier":1,"credential":false,"financial":false}}),
     )
     .unwrap();
     let cancel = crate::CancelHandle::pending();
@@ -625,10 +626,7 @@ async fn ready_browser(planes: &mut Planes, identity: &crate::RouteIdentity) {
             Severity::new(1, false, false),
             [ORIGIN],
         )]))
-        .with_in_memory_journal(crate::journal::JournalConfig {
-            journal_retention_bytes: 1_000_000,
-            journal_max_entry_bytes: 64_000,
-        }),
+        .with_activity(cerebellum_core::activity::ActivityLog::in_memory()),
     );
     planes.browser.open_context(identity.clone()).await.unwrap();
 }

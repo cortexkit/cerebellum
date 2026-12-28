@@ -131,60 +131,15 @@ pub(crate) async fn serve(
     arguments: &Value,
     park_limit: Duration,
 ) -> Result<Value, CapabilityResultValidationError> {
-    let mut origin = None;
-    let reply = Box::pin(serve_inner(
-        planes,
-        facts,
-        request,
-        arguments,
-        park_limit,
-        &mut origin,
-    ))
-    .await;
-    let outcome = reply
-        .as_ref()
-        .ok()
-        .and_then(|reply| reply["outcome"].as_str())
-        .unwrap_or("internal_failure")
-        .to_string();
-    let filled = reply
-        .as_ref()
-        .ok()
-        .and_then(|reply| reply["filled"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|field| match field.as_str()? {
-            "username" => Some(crate::journal::LoginFillField::Username),
-            "password" => Some(crate::journal::LoginFillField::Password),
-            "otp" => Some(crate::journal::LoginFillField::Otp),
-            _ => None,
-        })
-        .collect();
-    if let Err(error) = planes
-        .browser
-        .journal_login_fill(
-            &facts.identity,
-            crate::journal::LoginFillPayload {
-                outcome,
-                origin,
-                filled,
-            },
-        )
-        .await
-    {
-        return planes.browser.finish_fill_reply(
-            planes
-                .browser
-                .fill_reply(
-                    &facts.identity,
-                    Err(BrowserError::Internal {
-                        reason_code: error.reason_code,
-                    }),
-                )
-                .await,
-        );
-    }
-    reply
+    crate::browser::activity::record(
+        &planes.activity,
+        &facts.identity,
+        facts.flow_id.as_deref(),
+        "browser.fill_login",
+        None,
+        Box::pin(serve_inner(planes, facts, request, arguments, park_limit)),
+    )
+    .await
 }
 
 async fn serve_inner(
@@ -193,7 +148,6 @@ async fn serve_inner(
     request: (u16, u32, u64),
     arguments: &Value,
     park_limit: Duration,
-    origin: &mut Option<String>,
 ) -> Result<Value, CapabilityResultValidationError> {
     let browser = &planes.browser;
     let identity = &facts.identity;
@@ -206,7 +160,7 @@ async fn serve_inner(
             return browser.finish_fill_reply(browser.fill_reply(identity, Err(error)).await)
         }
     };
-    *origin = Some(plan.origin.clone());
+    crate::browser::activity::at(&plan.origin);
     // The scope the call arrived on, the head's for a codemode run: the vault
     // decides who is asking from it alone.
     let Some(stamp) = facts
@@ -296,7 +250,7 @@ async fn fill_released(
         .signed_in
         .record(&identity.agent_project_id, &profile, &plan.origin)
         .map_err(|_| BrowserError::Internal {
-            reason_code: crate::journal::JournalReasonCode::InternalFailure,
+            reason_code: crate::browser::FailureCode::InternalFailure,
         })?;
     planes
         .browser

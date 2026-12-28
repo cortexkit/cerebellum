@@ -37,11 +37,10 @@ use cerebellum_computer::platform::{
     SyntheticAction, SyntheticDispatchRequest, TargetResolution,
 };
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, LifecycleState, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, caller, focused_text_desk, grant, identity, relayed, Desk, InjectedCode,
-    ScriptedCarrier, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    caller, focused_text_desk, grant, identity, relayed, Desk, InjectedCode, ScriptedCarrier,
+    GRANTEE, TARGET_BUNDLE_ID,
 };
 
 /// What the platform reports about the screen, shared by every driver the
@@ -156,6 +155,7 @@ impl PlatformDriver for LockDriver {
     }
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         self.posted.lock().unwrap().push("semantic");
@@ -165,6 +165,7 @@ impl PlatformDriver for LockDriver {
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -180,6 +181,7 @@ impl PlatformDriver for LockDriver {
     }
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -256,13 +258,7 @@ impl TargetResolver for CountingResolver {
     }
 }
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    LockDriver,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend, LockDriver>;
 
 struct Rig {
     lock: LockState,
@@ -272,6 +268,7 @@ struct Rig {
     desk: Desk,
     plane: Plane,
     management: Arc<ManagementPlane>,
+    activity: cerebellum_core::activity::ActivityLog,
 }
 
 /// The fixture application frontmost with a plain text field focused, no
@@ -286,11 +283,12 @@ fn rig(lock: Option<bool>) -> Rig {
         posted: Arc::clone(&posted),
         sequence: Arc::clone(&sequence),
     };
+    let activity = cerebellum_core::activity::ActivityLog::in_memory();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit(),
         ResultSchemaEnforcement::Withhold,
         move || driver.clone(),
     )
+    .with_activity(activity.clone())
     .with_permission_liveness(super::support::computer::live_permissions())
     .with_app_state_source(desk.source())
     // Admitted so a keystroke into a background target reaches the fronting
@@ -306,6 +304,7 @@ fn rig(lock: Option<bool>) -> Rig {
         desk,
         plane,
         management: Arc::new(ManagementPlane::new(Arc::new(resolver))),
+        activity,
     }
 }
 
@@ -442,7 +441,7 @@ fn prepare_scroll_recipient(desk: &Desk) {
 
 /// A locked screen refuses every row by name, and the refusal comes first:
 /// no application is resolved, nobody is asked, no element is read, pressed,
-/// written or hit-tested, nothing is posted and nothing is journaled.
+/// written or hit-tested, nothing is posted, and each call logs only a refusal.
 ///
 /// The carrier would answer every question with an allow, so a call that did
 /// reach the consent step would be admitted and show up here as a question
@@ -452,8 +451,6 @@ async fn a_locked_screen_refuses_every_row_before_resolving_asking_or_posting() 
     let rig = rig(Some(true));
     prepare_scroll_recipient(&rig.desk);
     let carrier = ScriptedCarrier::answering(&["allow_30m"; 20]);
-    let journal_before = rig.plane.journal_entry_count().await;
-
     for (name, arguments) in every_row() {
         let reply = serve(&rig, name, &arguments, relayed(&carrier)).await;
         assert_screen_locked(name, &reply);
@@ -488,11 +485,13 @@ async fn a_locked_screen_refuses_every_row_before_resolving_asking_or_posting() 
             "a locked call prepared the recipient helper"
         );
     }
-    assert_eq!(
-        rig.plane.journal_entry_count().await,
-        journal_before,
-        "a locked call was journaled as an action"
-    );
+    let rows = super::support::computer::activity_rows(&rig.activity);
+    for (name, _) in every_row() {
+        let notes: Vec<_> = rows.iter().filter(|row| row["what"] == name).collect();
+        assert_eq!(notes.len(), 1, "{name}: {notes:?}");
+        assert_eq!(notes[0]["do"], "note");
+        assert_eq!(notes[0]["how"], "screen_locked");
+    }
 }
 
 /// The screen locks while the call waits for the person's answer: the answer
@@ -757,21 +756,39 @@ async fn an_unreadable_lock_state_proceeds_and_is_disclosed() {
 }
 
 /// Serve one call while the screen starts unlocked, and check that every
-/// journal row it opened was closed.
+/// effect it began has an end with the call's outcome.
 async fn serve_recorded(rig: &Rig, name: &str, arguments: &Value) -> Value {
-    let before = rig.plane.journal_entry_count().await;
+    let before = activity_for(rig, name).len();
     let carrier = ScriptedCarrier::answering(&["computer_30m"]);
     let reply = serve(rig, name, arguments, relayed(&carrier)).await;
-    for sequence in before..rig.plane.journal_entry_count().await {
-        assert!(
-            matches!(
-                rig.plane.obligation_lifecycle(sequence).await,
-                Some(LifecycleState::Finalized | LifecycleState::Rejected)
-            ),
-            "{name}: row {sequence} was left open"
-        );
+    let activity = activity_for(rig, name);
+    let rows = &activity[before..];
+    assert!(!rows.is_empty(), "{name} wrote no activity");
+    for begin in rows.iter().filter(|row| row["do"] == "begin") {
+        let ends: Vec<_> = rows
+            .iter()
+            .filter(|row| row["do"] == "end" && row["id"] == begin["id"])
+            .collect();
+        assert_eq!(ends.len(), 1, "{name}: unmatched effect: {rows:?}");
+        assert_eq!(ends[0]["how"], reply["outcome"], "{name}: {rows:?}");
     }
     reply
+}
+
+fn activity_for(rig: &Rig, capability: &str) -> Vec<Value> {
+    let rows = super::support::computer::activity_rows(&rig.activity);
+    rows.iter()
+        .filter(|line| {
+            line["what"] == capability
+                || line["do"] == "end"
+                    && rows.iter().any(|begin| {
+                        begin["do"] == "begin"
+                            && begin["what"] == capability
+                            && begin["id"] == line["id"]
+                    })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Read the desk's window into the session and return its text field's id.
@@ -831,6 +848,12 @@ async fn a_lock_between_posts_stops_the_sequence_and_says_input_was_sent() {
         let reply = serve_recorded(&rig, name, &arguments).await;
 
         assert_screen_locked(name, &reply);
+        let activity = activity_for(&rig, name);
+        assert_eq!(activity.len(), 2, "{activity:?}");
+        assert_eq!(activity[0]["do"], "begin", "{activity:?}");
+        assert_eq!(activity[1]["do"], "end", "{activity:?}");
+        assert_eq!(activity[0]["id"], activity[1]["id"]);
+        assert_eq!(activity[1]["how"], "screen_locked", "{activity:?}");
         {
             let sequence = rig.sequence.lock().unwrap();
             assert_eq!(sequence.posts, lock_after, "{name} posted after the lock");
@@ -853,8 +876,7 @@ async fn a_lock_between_posts_stops_the_sequence_and_says_input_was_sent() {
 }
 
 /// The screen locks after the call was admitted and before its first input,
-/// while the module still reads focus or waits for its journal row. Nothing
-/// is sent, and the reply says so.
+/// while the module is checking where input would go. The reply says nothing was sent.
 #[tokio::test]
 async fn a_lock_before_the_first_input_sends_nothing_and_says_so() {
     for name in [
@@ -877,6 +899,10 @@ async fn a_lock_before_the_first_input_sends_nothing_and_says_so() {
         let reply = serve_recorded(&rig, name, &arguments).await;
 
         assert_screen_locked(name, &reply);
+        let activity = activity_for(&rig, name);
+        assert_eq!(activity.len(), 1, "{activity:?}");
+        assert_eq!(activity[0]["do"], "note", "{activity:?}");
+        assert_eq!(activity[0]["how"], "screen_locked", "{activity:?}");
         assert!(
             reply["remedy"]
                 .as_str()
@@ -966,19 +992,21 @@ async fn a_state_read_taken_across_a_lock_is_thrown_away() {
         .is_none());
 }
 
-/// A list of applications read across the lock is recorded and withheld.
+/// A list of applications read across the lock is withheld.
 #[tokio::test]
 async fn a_list_of_applications_read_across_a_lock_is_withheld() {
     let rig = rig(Some(false));
     rig.desk.state().running = Some(Vec::new());
-    let journal_before = rig.plane.journal_entry_count().await;
     rig.lock.lock_after(1);
 
     let reply = serve_recorded(&rig, "computer.list_apps", &json!({})).await;
 
     assert_screen_locked("computer.list_apps", &reply);
     assert!(reply.get("apps").is_none(), "{reply}");
-    assert!(rig.plane.journal_entry_count().await > journal_before);
+    let activity = activity_for(&rig, "computer.list_apps");
+    assert_eq!(activity.len(), 1, "{activity:?}");
+    assert_eq!(activity[0]["do"], "note", "{activity:?}");
+    assert_eq!(activity[0]["how"], "screen_locked", "{activity:?}");
 }
 
 /// A batch of presses stops at the step the lock came before, and its reply

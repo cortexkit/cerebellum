@@ -29,6 +29,8 @@ pub enum FrontingStop {
     TargetNotRead,
     /// No input observer could be started.
     ObserverUnavailable,
+    /// The foreground window has administrator rights, so its input cannot be observed.
+    AdministratorWindow,
     /// The idle gate refused: unreadable, or the person was recently active.
     IdleGateRefused(IdleGateRefusal),
     /// The observer's heartbeat did not come back, or it could not keep up.
@@ -84,6 +86,7 @@ impl FrontingStop {
         match stop {
             BracketStop::PreviousUnknown => Some(Self::PreviousUnknown),
             BracketStop::ObserverUnavailable => Some(Self::ObserverUnavailable),
+            BracketStop::AdministratorWindow => Some(Self::AdministratorWindow),
             BracketStop::FrontFailed => Some(Self::FrontFailed),
             BracketStop::BoundExceeded => Some(Self::BoundExceeded),
             BracketStop::Aborted(abort) => Some(Self::from_abort(abort.reason)),
@@ -100,6 +103,7 @@ pub enum NotFrontedReason {
     HeldInputUnconfirmed,
     PersonChangedTarget,
     ObserverUnavailable,
+    AdministratorWindowInFront,
     PersonActive,
     PreviousUnknown,
     FrontFailed,
@@ -112,10 +116,11 @@ pub enum NotFrontedReason {
 
 impl NotFrontedReason {
     /// Every reason, in the order the reply vocabulary lists them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::HeldInputUnconfirmed,
         Self::PersonChangedTarget,
         Self::ObserverUnavailable,
+        Self::AdministratorWindowInFront,
         Self::PersonActive,
         Self::PreviousUnknown,
         Self::FrontFailed,
@@ -132,6 +137,7 @@ impl NotFrontedReason {
             Self::HeldInputUnconfirmed => "held_input_unconfirmed",
             Self::PersonChangedTarget => "person_changed_target",
             Self::ObserverUnavailable => "observer_unavailable",
+            Self::AdministratorWindowInFront => "administrator_window_in_front",
             Self::PersonActive => "person_active",
             Self::PreviousUnknown => "previous_unknown",
             Self::FrontFailed => "front_failed",
@@ -159,6 +165,7 @@ impl NotFrontedReason {
                 "person input could not be observed, so the application was not brought forward; \
                  check that Input Monitoring is granted, then retry"
             }
+            Self::AdministratorWindowInFront => ADMINISTRATOR_WINDOW_REMEDY,
             Self::PersonActive => "the person is using the computer; wait a moment, then retry",
             Self::PreviousUnknown => {
                 "the frontmost application could not be read, so it could not have been put back; \
@@ -182,12 +189,15 @@ impl NotFrontedReason {
     }
 }
 
+const ADMINISTRATOR_WINDOW_REMEDY: &str = "A window with administrator rights is in front, for example Task Manager. Windows hides what the person types there, so nothing was sent and no app was brought forward. Ask the person to minimize it or click another window, then try again.";
+
 /// The reason a fronting stop is reported with. Total: every stop has one.
 pub fn not_fronted_reason(stop: FrontingStop) -> NotFrontedReason {
     match stop {
         FrontingStop::HeldInputUnconfirmed => NotFrontedReason::HeldInputUnconfirmed,
         FrontingStop::PersonChangedTarget => NotFrontedReason::PersonChangedTarget,
         FrontingStop::TargetNotRead => NotFrontedReason::TargetNotRead,
+        FrontingStop::AdministratorWindow => NotFrontedReason::AdministratorWindowInFront,
         FrontingStop::PersonCheckUnreadable
         | FrontingStop::ObserverUnavailable
         | FrontingStop::IdleGateRefused(IdleGateRefusal::Unreadable(_))

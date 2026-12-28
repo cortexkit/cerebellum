@@ -204,12 +204,11 @@ fn windows_a_program_put_in_a_running_programs_place_is_read_for_the_new_process
 
     let moved = folder.0.join("moved.exe");
     std::fs::rename(&path, &moved).unwrap();
-    folder.program("fixture.exe");
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .and_then(|mut file| file.write_all(b"another build"))
-        .unwrap();
+    // Written in one go: a virus scanner may hold a new program for a moment, and then it
+    // can't be opened again to change it.
+    let mut another = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    another.extend_from_slice(b"another build");
+    std::fs::write(&path, another).unwrap();
     let second = Running::start(&path);
     let new = sha256(&path);
     assert_ne!(old, new);

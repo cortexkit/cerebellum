@@ -180,6 +180,9 @@ pub struct ObservedUnit<'a, T> {
     pub heartbeat: HeartbeatObservation,
     pub cancelled: &'a dyn Fn() -> bool,
     pub deadline_ms: u64,
+    /// Time spent confirming already-posted input when confirmation ran past
+    /// the posting deadline. Leave at zero for units that cannot wait longer.
+    pub confirmation_wait_ms: &'a std::cell::Cell<u64>,
     /// The bracket's cutoff gate, when its host keeps one. A unit that
     /// checks it itself ([`FrontingBracketHost::unit_checks_cutoff`]) must
     /// call [`CutoffGate::begin_post`] before each post.
@@ -202,10 +205,21 @@ pub trait FrontingBracketHost {
     fn frontmost_pid(&mut self) -> Option<u32>;
     /// Ask the application `pid` runs to become frontmost. `false` when the
     /// request itself was refused.
-    fn request_front(&mut self, pid: u32) -> bool;
+    fn request_front(&mut self, pid: u32, leave: super::MayAct) -> bool;
     /// Ask to front `pid` only if `permitted` still holds at the native write.
-    fn request_front_while(&mut self, pid: u32, permitted: &mut dyn FnMut() -> bool) -> bool {
-        permitted() && self.request_front(pid)
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<super::MayAct>,
+    ) -> bool {
+        permitted().is_some_and(|leave| self.request_front(pid, leave))
+    }
+    /// Ask for a new target front. The host must authorize the native write
+    /// and register the restore before requesting the front.
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool;
+    /// Restore the previous application of this bracket, not a new target.
+    fn return_to_previous(&mut self, _previous: u32) -> bool {
+        false
     }
     /// The native request failed and readback still shows the saved window.
     /// A host that cannot prove both facts must keep the activation pending.
@@ -422,6 +436,8 @@ pub enum BracketStop {
     PreviousUnknown,
     /// No input observer could be started; nothing was fronted.
     ObserverUnavailable,
+    /// The foreground window was found to have administrator rights; nothing was fronted.
+    AdministratorWindow,
     /// The target did not become frontmost within the bound.
     FrontFailed,
     /// A chunk could not fit inside the bound, or ran past it.
@@ -812,7 +828,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
         let requested = if plan.target_pid == previous {
             host.borrow_mut().begin_without_switch(previous)
         } else {
-            host.borrow_mut().request_front(plan.target_pid)
+            host.borrow_mut().front_target(plan.target_pid, cancelled)
         };
         let mut front_ok = requested;
         while front_ok {
@@ -865,6 +881,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
 
         let front_latency = host.borrow_mut().now_ms().saturating_sub(fronted_at);
         let mut chunk_units = 0;
+        let mut chunk_confirmation_wait_ms = 0;
         let mut stop = None;
         // The unit did not fit only because the full allowance stood in for
         // a restore nobody had measured yet.
@@ -970,6 +987,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             }
             let index = next_unit;
             debug_assert!(!checks_focus || focus_checked == Some(index));
+            let confirmation_wait_ms = std::cell::Cell::new(0);
             let posted = dispatch_observed_post_in_order(
                 &mut watcher,
                 index,
@@ -989,6 +1007,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
                         heartbeat,
                         cancelled,
                         deadline_ms: fronted_at.saturating_add(bound),
+                        confirmation_wait_ms: &confirmation_wait_ms,
                         cutoff: cutoff.as_deref(),
                     },
                 );
@@ -1016,7 +1035,9 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
                     report.posts_returned += unit.posts_returned;
                     report.generation_verifications += unit.generation_verifications;
                     let after = host.borrow_mut().now_ms();
-                    let unit_cost = after.saturating_sub(now);
+                    let elapsed = after.saturating_sub(now);
+                    chunk_confirmation_wait_ms = confirmation_wait_ms.get().min(elapsed);
+                    let unit_cost = elapsed - chunk_confirmation_wait_ms;
                     report.slowest_unit_ms = report.slowest_unit_ms.max(unit_cost);
                     host.borrow_mut().record_unit_post_cost_ms(unit_cost);
                     chunk_units += 1;
@@ -1039,6 +1060,11 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             observe_drained_events(&mut watcher, drained, our_pid, next_unit);
             if let Some(abort) = watcher.abort_decision() {
                 stop = Some(BracketStop::Aborted(abort));
+                break;
+            }
+            // The posting deadline has passed. Restore before another unit,
+            // even though the last one eventually confirmed.
+            if chunk_confirmation_wait_ms != 0 {
                 break;
             }
         }
@@ -1133,7 +1159,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             }
             break;
         }
-        if interval > bound {
+        if interval.saturating_sub(chunk_confirmation_wait_ms) > bound {
             // Past the bound with units still to post: stop, so the target is
             // not fronted again. Once every unit is posted the keystrokes have
             // landed, and the overrun is reported through the interval rather
@@ -1296,8 +1322,14 @@ pub(crate) fn run_fronting_read_with_predictor<'a, H: FrontingBracketHost>(
         fn frontmost_pid(&mut self) -> Option<u32> {
             self.host.frontmost_pid()
         }
-        fn request_front(&mut self, pid: u32) -> bool {
-            self.host.request_front(pid)
+        fn request_front(&mut self, pid: u32, leave: super::MayAct) -> bool {
+            self.host.request_front(pid, leave)
+        }
+        fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+            self.host.front_target(pid, stopped)
+        }
+        fn return_to_previous(&mut self, previous: u32) -> bool {
+            self.host.return_to_previous(previous)
         }
         fn begin_without_switch(&mut self, pid: u32) -> bool {
             self.host.begin_without_switch(pid)
@@ -1499,7 +1531,7 @@ fn restore<H: FrontingBracketHost>(
     // A failed request is not given up on at once: the previous application
     // being left behind the target is the failure this exists to prevent, so
     // the whole bound is spent trying before it is reported.
-    let _ = host.borrow_mut().request_front(previous);
+    let _ = host.borrow_mut().return_to_previous(previous);
     let restored = await_front(host, previous, restore_at, bound);
     let now = host.borrow_mut().now_ms();
     report.slowest_restore_ms = report

@@ -3,7 +3,7 @@
   "expires_in_ms": 1800000,
   "facts": [
     {
-      "label": "Location",
+      "label": "New location",
       "value": "/Users/someone/Library/Application Support/cerebellum/profiles"
     },
     {
@@ -11,7 +11,7 @@
       "value": "3"
     },
     {
-      "label": "Limit",
+      "label": "What it affects",
       "value": "Only Fonso browser profiles are affected."
     }
   ],

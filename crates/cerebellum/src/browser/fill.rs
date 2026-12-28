@@ -39,8 +39,7 @@ use super::{
     bounded_call_reply_schema, browser_result_outcome_schema, closed_object,
     collect_result_violations, context_result_schema, enum_schema, integer_schema,
     map_navigation_drive_error, map_snapshot_error, refusal_detail_schema, required_string,
-    string_array_schema, string_schema, BrowserCapability, BrowserError, BrowserPlane,
-    JournalReasonCode,
+    string_array_schema, string_schema, BrowserCapability, BrowserError, BrowserPlane, FailureCode,
 };
 use crate::classification::{NonTypeClassificationRecord, TargetKind};
 use crate::snapshot_store::{self, BackendNodeIdentity, CommittedDocument, FrameDocument};
@@ -1005,7 +1004,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         let mut state = self.state.lock().await;
         let context = state
@@ -1520,7 +1519,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         operation.finish();
         match result.map_err(map_navigation_drive_error)? {
@@ -1634,9 +1633,6 @@ impl BrowserPlane {
             }
             checkpoint
         };
-        // Commit before the value-bearing dispatch. The earlier precheck only
-        // reads the page and cannot insert a credential.
-        identity.witness.mark_committed();
         let route = identity.conversation_key.clone();
         let expected = document.clone();
         let cleared = filled.clone();
@@ -1684,7 +1680,7 @@ impl BrowserPlane {
             }
         }
         let (operation, result) = dispatched.map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         operation.finish();
         match result.map_err(map_navigation_drive_error)? {
@@ -2301,6 +2297,7 @@ mod tests {
             frame_path: vec![],
             raw_role: None,
             raw_name: Some("retained-secret".into()),
+            shown: None,
             classification: Err(crate::classification::ClassificationUnavailable::NotCaptured),
         }];
         let reply = plane
@@ -2405,6 +2402,7 @@ mod tests {
                 frame_path: vec![],
                 raw_role: None,
                 raw_name: Some("new page value".into()),
+                shown: None,
                 classification: Err(crate::classification::ClassificationUnavailable::NotCaptured),
             }],
             facts: Default::default(),

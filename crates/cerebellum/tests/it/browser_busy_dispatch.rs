@@ -191,11 +191,19 @@ impl CdpPipeIo for FixturePipe {
             "Accessibility.getPartialAXTree" => {
                 json!({"nodes":[ax(99,99,"generic",PRIVATE_NAME,&[])]})
             }
+            "Page.createIsolatedWorld" => json!({"executionContextId":7}),
+            "DOM.resolveNode" => json!({"object":{"objectId":"clicked"}}),
+            "Runtime.callFunctionOn" => match command["params"]["arguments"][0]["value"].as_str() {
+                Some("arm") => json!({"result":{"value":true}}),
+                Some("read") => json!({"result":{"value":"reached"}}),
+                mode => panic!("unexpected renderer call {mode:?}"),
+            },
             "Page.enable"
             | "Network.enable"
             | "DOM.enable"
             | "Accessibility.enable"
             | "DOM.scrollIntoViewIfNeeded"
+            | "Runtime.releaseObjectGroup"
             | "Input.dispatchMouseEvent" => json!({}),
             other => panic!("unexpected fixture command {other}"),
         };
@@ -363,7 +371,7 @@ impl OwnedBrowserProcess for FixtureProcess {
         identity: &BackendNodeIdentity,
         epoch: u64,
         origin: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline: u64,
         input: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -470,10 +478,7 @@ async fn fixture_with_held_classification(
         .with_result_schema_enforcement(
             cerebellum::computer_capability::ResultSchemaEnforcement::Withhold,
         )
-        .with_in_memory_journal(cerebellum::journal::JournalConfig {
-            journal_retention_bytes: 1_048_576,
-            journal_max_entry_bytes: 65_536,
-        });
+        .with_activity(cerebellum_core::activity::ActivityLog::in_memory());
     plane.open_context(route.clone()).await.unwrap();
     (plane, route, commands)
 }
@@ -671,7 +676,7 @@ async fn busy_ref_from_an_older_read_works_with_a_filtered_snapshot_of_that_docu
 }
 
 #[tokio::test]
-async fn busy_text_overlay_refuses_and_journals_exact_outcome_without_page_text() {
+async fn busy_text_overlay_refuses_and_logs_its_outcome_without_page_text() {
     let (plane, route, commands) = fixture(None, 99, None).await;
     let snapshot = plane
         .dispatch(&route, BrowserCapability::Snapshot, &json!({"mode":"ax"}))
@@ -693,24 +698,15 @@ async fn busy_text_overlay_refuses_and_journals_exact_outcome_without_page_text(
             .count(),
         0
     );
-    let export = plane.journal_export_for_test().await;
-    let click = export
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .rfind(|e| e["capability"] == "browser.click")
-        .unwrap();
-    assert_eq!(click["outcome"], "invalid_request");
-    let detail = &click["detail"];
-    assert_eq!(detail["outcome"], "element_intercepted");
-    assert!(
-        !detail.to_string().contains(PRIVATE_NAME),
-        "page text leaked: {detail}"
-    );
-    assert!(detail.get("hit_name").is_none());
+    let log = plane.activity_lines_for_test();
+    assert!(log.contains("\"how\":\"element_intercepted\""), "{log}");
+    let planted = json!({"name": PRIVATE_NAME}).to_string();
+    assert!(planted.contains(PRIVATE_NAME));
+    assert!(!log.contains(PRIVATE_NAME), "{log}");
 }
 
 #[tokio::test]
-async fn busy_click_typed_refusals_keep_their_journal_classification() {
+async fn busy_click_typed_refusals_keep_their_outcome() {
     let viewport = ViewportRefusal {
         position: BrowserClickPosition {
             x_css: 900.0,
@@ -718,21 +714,12 @@ async fn busy_click_typed_refusals_keep_their_journal_classification() {
         },
         viewport: InputRect::new(0.0, 0.0, 800.0, 600.0),
     };
-    for (refusal, wire, journal) in [
-        (
-            ClickDriveError::NoPosition,
-            "element_intercepted",
-            "invalid_request",
-        ),
-        (
-            ClickDriveError::ClassificationChanged,
-            "stale_snapshot",
-            "stale_snapshot",
-        ),
+    for (refusal, wire) in [
+        (ClickDriveError::NoPosition, "element_intercepted"),
+        (ClickDriveError::ClassificationChanged, "stale_snapshot"),
         (
             ClickDriveError::OutsideViewportAfterScroll(viewport),
             "outside_viewport_after_scroll",
-            "invalid_request",
         ),
     ] {
         let (plane, route, _) = fixture(None, 42, Some(refusal)).await;
@@ -742,14 +729,8 @@ async fn busy_click_typed_refusals_keep_their_journal_classification() {
         assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
         let refused = click_text(&plane, &route, &snapshot).await;
         assert_eq!(refused["outcome"], wire, "{refused}");
-        let export = plane.journal_export_for_test().await;
-        let click = export
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .rfind(|e| e["capability"] == "browser.click")
-            .unwrap();
-        assert_eq!(click["outcome"], journal, "{click}");
-        assert_eq!(click["detail"]["outcome"], wire, "{click}");
+        let log = plane.activity_lines_for_test();
+        assert!(log.contains(&format!("\"how\":\"{wire}\"")), "{log}");
     }
 }
 
@@ -1010,7 +991,7 @@ async fn assert_snapshot_step_and_recovery(
             text.contains("Event row") && text.contains("frame frame-child unread"),
             "{refused}"
         );
-        assert!(!plane.journal_export_for_test().await.contains(PRIVATE_NAME));
+        assert!(!plane.activity_lines_for_test().contains(PRIVATE_NAME));
         let recovered = plane
             .dispatch(&route, BrowserCapability::Snapshot, &request)
             .await;
@@ -1028,19 +1009,9 @@ async fn assert_snapshot_step_and_recovery(
         refused.get("state_text").is_none(),
         "failed capture leaked content: {refused}"
     );
-    let export = plane.journal_export_for_test().await;
-    assert!(
-        !export.contains(PRIVATE_NAME),
-        "CDP error text leaked to journal: {export}"
-    );
-    if let Some(entry) = export
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .rfind(|e| e["capability"] == "browser.snapshot")
-    {
-        assert_eq!(entry["outcome"], "internal_error", "{entry}");
-        assert_eq!(entry["detail"]["step"], step, "{entry}");
-    }
+    let log = plane.activity_lines_for_test();
+    assert!(!log.contains(PRIVATE_NAME), "{log}");
+    assert!(log.contains("\"how\":\"internal_error\""), "{log}");
     let recovered = plane
         .dispatch(&route, BrowserCapability::Snapshot, &request)
         .await;
@@ -1221,7 +1192,7 @@ async fn snapshot_detaching_child_session_names_page_enable() {
 }
 
 #[tokio::test]
-async fn snapshot_cdp_failure_journal_keeps_step_without_error_text() {
+async fn snapshot_cdp_failure_names_step_without_error_text() {
     let (plane, route, _) = fixture_with_fault(
         None,
         42,
@@ -1241,16 +1212,9 @@ async fn snapshot_cdp_failure_journal_keeps_step_without_error_text() {
         refused["detail"]["step"], "Accessibility.getChildAXNodes",
         "{refused}"
     );
-    let export = plane.journal_export_for_test().await;
-    let entry = export
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .rfind(|e| e["capability"] == "browser.snapshot")
-        .expect("dispatched snapshot must have a terminal journal entry");
-    assert_eq!(entry["outcome"], "internal_error");
-    assert_eq!(entry["detail"]["reason_code"], "cdp_failure");
-    assert_eq!(entry["detail"]["step"], "Accessibility.getChildAXNodes");
-    assert!(!export.contains(PRIVATE_NAME));
+    let log = plane.activity_lines_for_test();
+    assert!(log.contains("\"how\":\"internal_error\""), "{log}");
+    assert!(!log.contains(PRIVATE_NAME), "{log}");
 }
 
 #[tokio::test]

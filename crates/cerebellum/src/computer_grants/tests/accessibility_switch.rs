@@ -3,7 +3,7 @@ use crate::computer_grants::linux_accessibility::{Attempt, TestSwitch, TEST_SWIT
 use std::sync::atomic::AtomicUsize;
 
 const WARNING: &str =
-    "This also switches on your desktop's accessibility support, so that Fonsos can see your apps.";
+    "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps.";
 
 fn switch(state: Option<bool>, accepts_write: bool) -> Arc<TestSwitch> {
     Arc::new(TestSwitch {

@@ -15,6 +15,8 @@ use super::live_call::LiveCall;
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{Refusal, RefusalCode};
 
+#[cfg(test)]
+pub(crate) mod approvals;
 pub mod card_picks;
 
 pub const VECTORS: &str = concat!(
@@ -91,6 +93,7 @@ pub fn refusal(code: &str) -> CallError {
     CallError::Refused(Refusal {
         code: RefusalCode::parse(code),
         message: format!("scripted {code}"),
+        reason: None,
     })
 }
 
@@ -126,6 +129,7 @@ impl ScriptedCingulate {
             no_expiry: false,
             secret_use_approval: true,
             card_picks: false,
+            card_pick_layers: false,
             card_presence: false,
             transient_preview_once: false,
             option_presence: false,
@@ -134,6 +138,9 @@ impl ScriptedCingulate {
             card_check_setting: false,
             permissions_sign: false,
             option_grant: false,
+            own_cards: false,
+            history_removals: Some(false),
+            card_words: false,
         }));
         service
     }
@@ -150,6 +157,12 @@ impl ScriptedCingulate {
             .get_or_insert_with(Default::default)
             .answer_uptime = true;
         Arc::clone(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offer_own_cards(&self, offered: bool) {
+        let mut features = self.features.lock().unwrap();
+        features.get_or_insert_with(Default::default).own_cards = offered;
     }
 
     pub fn then(self: &Arc<Self>, method: &'static str, reply: Reply) -> &Arc<Self> {
@@ -210,6 +223,12 @@ impl CingulateOpener for Arc<ScriptedCingulate> {
         })
     }
 
+    fn open_own(&self) -> BoxFuture<'_, Result<Box<dyn CingulateRoute>, CallError>> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let route = Box::new(ScriptedRoute(Arc::clone(self))) as Box<dyn CingulateRoute>;
+        Box::pin(async { Ok(route) })
+    }
+
     fn features(&self) -> BoxFuture<'_, Option<super::features::CingulateFeatures>> {
         let features = *self.features.lock().unwrap();
         Box::pin(async move { features })
@@ -227,7 +246,15 @@ impl CingulateRoute for ScriptedRoute {
     ) -> BoxFuture<'a, Result<Value, CallError>> {
         Box::pin(async move {
             if let Some(picks) = params.get("card_picks") {
-                if let Err(reason) = card_picks::decode(picks) {
+                let result = if self
+                    .features()
+                    .is_some_and(|features| features.card_pick_layers)
+                {
+                    card_picks::decode_with_layers(picks, true)
+                } else {
+                    card_picks::decode(picks)
+                };
+                if let Err(reason) = result {
                     panic!("Approvals would refuse this card: {reason}");
                 }
             }

@@ -374,12 +374,11 @@ async fn everything_that_can_be_left_leads_to_another_attempt() {
     assert!(ended.has_something_left(), "the id isn't saved");
     ended.save_ended();
     assert!(!ended.has_something_left());
-    let leave: [fn(&mut State); 5] = [
+    let leave: [fn(&mut State); 4] = [
         |state| state.unanswered = true,
         |state| state.unfinished = [GONE.to_owned()].into(),
         |state| state.browsers_left = [GONE.to_owned()].into(),
         |state| state.folders_left = true,
-        |state| state.unjournaled = [(GONE.to_owned(), Counts::default())].into(),
     ];
     for leave in leave {
         let ended = Ended::default();

@@ -1057,6 +1057,7 @@ impl PlatformDriver for WindowsPlatformDriver {
     #[cfg(windows)]
     fn dispatch_fronted(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: FrontedDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::dispatch::BracketReport, DriverError> {
@@ -1267,6 +1268,7 @@ impl PlatformDriver for WindowsPlatformDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         #[cfg(target_os = "windows")]
@@ -1303,6 +1305,7 @@ impl PlatformDriver for WindowsPlatformDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SyntheticDispatchRequest,
         // Windows synthetic delivery is unsupported; no post loop can ignore an interrupt.
         _cancelled: &dyn Fn() -> bool,
@@ -1315,6 +1318,7 @@ impl PlatformDriver for WindowsPlatformDriver {
     #[cfg(windows)]
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -1345,6 +1349,7 @@ impl PlatformDriver for WindowsPlatformDriver {
     #[cfg(not(windows))]
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: GlobalDispatchRequest,
         // Windows synthetic delivery is unsupported; no post loop can ignore an interrupt.
         _cancelled: &dyn Fn() -> bool,

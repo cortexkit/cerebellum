@@ -12,7 +12,7 @@ use crate::fleet_permissions::tests::signed_mail::{one, sending, Phone};
 
 const SENDER: &str = "from@example.net";
 const ZOE: &str = "exact:zoe@example.com";
-const HERE: &str = " on this computer";
+const HERE: &str = ", on this computer only";
 const STILL_COUNTS: &str =
     "The person's lasting permission for this address was signed and still counts.";
 
@@ -21,6 +21,8 @@ fn can_sign() -> CingulateFeatures {
         transient_preview_once: true,
         option_presence: true,
         option_grant: true,
+        own_cards: false,
+        card_words: false,
         ..Default::default()
     }
 }
@@ -82,7 +84,7 @@ async fn the_choice_carries_a_record_and_says_what_an_older_app_gives() {
     let mut card = ask(&f, TO_ZOE).await.card;
     let option = card["options"][1].as_object_mut().unwrap();
     let grant = option.remove("grant").unwrap();
-    let label = "Always allow emails to zoe@example.com";
+    let label = "Send, and always allow this Fonso to email zoe@example.com";
     assert_eq!(
         card["options"][1],
         json!({"id": ALWAYS, "label": label, "effect": "grant", "require_presence": true,
@@ -109,13 +111,15 @@ async fn where_it_cant_be_signed_the_choice_says_that_it_stays_here() {
         } else {
             f.service.report_features(Some(CingulateFeatures {
                 option_grant: false,
+                own_cards: false,
+                card_words: false,
                 ..can_sign()
             }));
         }
         let asked = ask(&f, TO_ZOE).await;
         assert_eq!(
             asked.card["options"][1],
-            json!({"id": ALWAYS, "label": format!("Always allow emails to zoe@example.com{HERE}"),
+            json!({"id": ALWAYS, "label": format!("Send, and always allow this Fonso to email zoe@example.com{HERE}"),
                 "effect": "grant", "require_presence": true}),
             "{case}"
         );
@@ -128,14 +132,14 @@ async fn where_it_cant_be_signed_the_choice_says_that_it_stays_here() {
     }
 }
 
-/// "Always allow emails to " and " on this computer" leave 160 of the 200 characters.
+/// The email offer prefix and ", on this computer only" leave 134 of the 200 characters.
 #[tokio::test]
 async fn a_computer_in_a_group_offers_the_choice_only_if_it_can_say_where_it_counts() {
     let long = |length: usize| {
         let domain = format!("{}.{}.com", "d".repeat(60), "e".repeat(48));
         format!("{}@{domain}", "a".repeat(length - domain.len() - 1))
     };
-    for (to, offered) in [(long(160), true), (long(161), false)] {
+    for (to, offered) in [(long(134), true), (long(135), false)] {
         let (f, _phone) = paired(&Fake::sole_owner()).await;
         let input = json!({"from": "From@example.net", "to": [to],
             "subject": "private-message-marker", "body": "private-body-marker"});
@@ -167,8 +171,8 @@ async fn a_signed_answer_counts_everywhere_and_the_email_goes_by_it() {
     let ids = in_force(&f).await;
     assert_eq!(ids.len(), 1);
     let row = audited(&f).await;
-    assert_eq!(row["rule_id"], ids[0]);
-    assert_eq!(row["rule_source"], "card_answer");
+    assert_eq!(row["how"], "sent");
+    assert!(row.get("rule_id").is_none());
     assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
     assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
     sends_without_a_card(&f, &fake, "next").await;
@@ -461,7 +465,7 @@ async fn a_rule_of_this_computer_that_is_saved_during_a_pause_still_sends_this_e
     assert_eq!(sent(&fake), 1);
     let saved = rules(&f).await;
     assert_eq!(saved.len(), 1);
-    assert_eq!(audited(&f).await["rule_id"], saved[0].rule_id);
+    assert!(audited(&f).await.get("rule_id").is_none());
     assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
 
     // The next email asks until the pause ends.
@@ -597,6 +601,8 @@ async fn an_unreadable_or_second_container_and_one_that_nobody_offered_send_noth
         if case == "not offered" {
             f.service.report_features(Some(CingulateFeatures {
                 option_grant: false,
+                own_cards: false,
+                card_words: false,
                 ..can_sign()
             }));
         }

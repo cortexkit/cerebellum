@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::cause_samples;
 use crate::{call_context::CALL_DEADLINE, run_arbitrated_route, HealthState};
 use std::time::Duration;
 use subc_protocol::{BindIdentity, FrameType, RouteTarget};
@@ -47,7 +48,7 @@ impl Fixture {
         summary: &str,
         budget: Duration,
     ) -> Check {
-        TerminalArbiter::scope_for_test(
+        let check = TerminalArbiter::scope_for_test(
             self.request.clone(),
             CALL_DEADLINE.scope(
                 Instant::now() + budget,
@@ -61,21 +62,25 @@ impl Fixture {
                 ),
             ),
         )
-        .await
+        .await;
+        without_causes(check)
     }
 
     async fn audit(&self) -> Vec<Value> {
-        let export = self.planes.browser.journal_export_for_test().await;
+        let export = self.planes.activity_lines_for_test();
         assert!(!export.contains(SUMMARY));
         export
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .map(|row| {
-                assert_eq!(row["detail"]["event"], "operator.confirm");
-                assert_eq!(row["detail"]["operation"], "ability_access.grant");
-                assert_eq!(row["detail"]["agent_id"], SUBJECT.agent_id);
-                assert_eq!(row["detail"]["abilities"], json!(SUBJECT.abilities));
-                row["detail"].clone()
+                assert_eq!(row["do"], "note");
+                assert_eq!(row["what"], "operator.confirm");
+                assert_eq!(row["agent"], SUBJECT.agent_id);
+                let [ability] = SUBJECT.abilities else {
+                    panic!("expected one ability")
+                };
+                assert_eq!(row["where"], *ability);
+                row
             })
             .collect()
     }
@@ -98,6 +103,18 @@ async fn recv(receiver: &mut mpsc::Receiver<Frame>) -> Frame {
         .await
         .expect("frame receive deadline")
         .expect("fixture writer remains open")
+}
+
+/// Every refusal says what went wrong. The recorded samples of the settings check with which
+/// code, so the tests here compare the rest.
+fn without_causes(check: Check) -> Check {
+    match check {
+        Check::Refused(reply) => {
+            assert!(reply["causes"][0]["code"].is_string(), "{reply}");
+            Check::Refused(cause_samples::without_causes(reply))
+        }
+        other => other,
+    }
 }
 
 fn unavailable(reason: &str) -> Check {
@@ -188,8 +205,8 @@ async fn daemon_outcomes_are_refused_or_confirmed_and_audited_once_each() {
         assert_eq!(result, expected);
         let audit = f.audit().await;
         assert_eq!(audit.len(), index + 1);
-        assert_eq!(audit[index]["outcome"], outcome);
-        assert_eq!(audit[index]["reason"].as_str(), reason);
+        assert_eq!(audit[index]["how"], outcome);
+        assert_eq!(audit[index]["with"]["reason"].as_str(), reason);
     }
 }
 
@@ -198,7 +215,7 @@ async fn local_refusals_are_audited_and_do_not_send_requests() {
     let f = Fixture::new();
     let (writer, mut outgoing) = mpsc::channel(8);
     assert_eq!(
-        confirm(&f.request, &writer, &f.facts, &f.planes, SUBJECT, SUMMARY).await,
+        without_causes(confirm(&f.request, &writer, &f.facts, &f.planes, SUBJECT, SUMMARY).await),
         unavailable("no_channel")
     );
     assert_eq!(
@@ -224,7 +241,7 @@ async fn local_refusals_are_audited_and_do_not_send_requests() {
     let audit = f.audit().await;
     let reasons: Vec<_> = audit
         .iter()
-        .map(|row| row["reason"].as_str().unwrap())
+        .map(|row| row["with"]["reason"].as_str().unwrap())
         .collect();
     assert_eq!(
         reasons,
@@ -255,7 +272,7 @@ async fn management_timeout_refuses_and_withdraws_at_295_seconds() {
     assert_eq!(cancel.header.corr, request.header.corr);
     let audit = f.audit().await;
     assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0]["reason"], "timeout");
+    assert_eq!(audit[0]["with"]["reason"], "timeout");
 }
 
 #[tokio::test(start_paused = true)]
@@ -361,5 +378,5 @@ async fn assert_withdrawal(stop: Frame, terminal_outcome: Option<&str>, audit_re
     ));
     let audit = f.audit().await;
     assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0]["reason"], audit_reason);
+    assert_eq!(audit[0]["with"]["reason"], audit_reason);
 }

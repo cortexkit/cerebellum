@@ -1,0 +1,94 @@
+{
+  "history": {
+    "call": {
+      "method": "consent.history",
+      "params": {}
+    },
+    "reply": {
+      "result": {
+        "entries": [
+          {
+            "answeredAtMs": 1798355470000,
+            "answeredBy": {
+              "device": "0123456789abcdef0123456789abcdef",
+              "kind": "person",
+              "verified": true
+            },
+            "choice": {
+              "answer": "Removed",
+              "effect": "remove",
+              "id": "this_computer",
+              "label": "Removed"
+            },
+            "details": [
+              {
+                "label": "Removed with",
+                "value": "Keeping fewer choices for the ability"
+              },
+              {
+                "label": "Permission",
+                "value": "Calendar: Work and Home"
+              },
+              {
+                "label": "Kept by",
+                "value": "Browser and Computer Use"
+              },
+              {
+                "label": "Removed on",
+                "value": "This computer"
+              }
+            ],
+            "id": "rm_report_cerebellum:ability-reduced",
+            "kind": "permission_removed",
+            "subject": {
+              "agentId": "agent-alder",
+              "headAgentId": "agent-alder",
+              "label": "agent-alder"
+            },
+            "summary": "Removed: Calendar: Work and Home"
+          }
+        ],
+        "names": {},
+        "servedAtMs": 1798355500000
+      }
+    }
+  },
+  "reporter": {
+    "harness": "",
+    "principal": "reserved:cerebellum",
+    "scoped": false
+  },
+  "reports": [
+    {
+      "call": {
+        "method": "permissions.report_removed",
+        "params": {
+          "by": {
+            "device": "0123456789abcdef0123456789abcdef",
+            "place": "phone",
+            "verified": true
+          },
+          "id": "ability-reduced",
+          "pressed": "ability_reduced",
+          "removed_at_ms": 1798355470000,
+          "rows": [
+            {
+              "holder": {
+                "agent_id": "agent-alder",
+                "kind": "agent"
+              },
+              "id": "calendar",
+              "scope_label": "Calendar: Work and Home"
+            }
+          ],
+          "scope": "this_computer"
+        }
+      },
+      "reply": {
+        "result": {
+          "recorded": true
+        }
+      }
+    }
+  ]
+}

@@ -1,12 +1,13 @@
 //! Browser capabilities exposed by the browser plane.
 //!
-//! This module integrates route admission, journal and context interfaces, CDP
+//! This module integrates route admission, page contexts, CDP
 //! transport, and browser geometry, extraction, and screenshot primitives.
 //! Browser-specific state is kept behind a per-context lane so CDP operations
 //! and final verification cannot interleave across invocations.
 
 pub(crate) mod ability_reach;
 mod action_readback;
+pub(crate) mod activity;
 mod click;
 pub mod document_network;
 pub(crate) mod dom_layout;
@@ -27,7 +28,6 @@ mod scroll;
 mod session_admission;
 mod snapshot_capture;
 pub mod state_text;
-mod url_privacy;
 mod user_result;
 pub(crate) use user_result::validate_user_browser_result;
 pub(crate) mod zoom;
@@ -39,9 +39,6 @@ use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use cerebellum_core::journal::{
-    journal_data_path, CallerRefusalHistory, RefusalRing, RefusalRingConfig,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -54,16 +51,8 @@ use crate::coordinate::{
     InvalidCoordinatesReason, ScreenshotPayload, TransformInputs, ViewportObservation,
     MAX_ENCODED_IMAGE_BYTES,
 };
-use crate::journal;
-use crate::journal::reservation::{
-    CompletedResult, DispatchCommitmentToken, DispatchMaterial, FinalContextAssociation,
-    RejectionMaterial, ReservationHandle,
-};
-use crate::journal::store::JournalStore;
-use crate::journal::{
-    Action as JournalAction, Capability as JournalCapability, GoverningObservation, GrantDecision,
-    JournalError, JournalIdentity, JournalReasonCode, Outcome, SessionKind as JournalSessionKind,
-};
+pub use failure_code::FailureCode;
+mod failure_code;
 use crate::snapshot_store::{
     self, AxRecord, BrowserSnapshotStore, CommittedDocument, DocumentEpoch, DocumentTransition,
     SameDocumentChange, SnapshotError, SnapshotKind, TextSnapshot, AX_SCHEMA, DOM_SCHEMA, MAX_REFS,
@@ -94,6 +83,16 @@ pub const ALL_TOOLS: [&str; 8] = [
     WAIT_FOR,
 ];
 
+fn check_read_permission() -> Result<(), BrowserError> {
+    if crate::grant_enforcement::commit_current() {
+        Ok(())
+    } else {
+        Err(BrowserError::AuthorizationDenied {
+            reason: "grant_revoked",
+        })
+    }
+}
+
 /// Whether a browser capability has a working module-wire dispatch route.
 ///
 /// Deliberately admit only operations with working wire dispatch routes. The
@@ -117,8 +116,6 @@ pub fn has_wire_dispatch_route(name: &str) -> bool {
 pub const SETTLEMENT_MS: u64 = 30_000;
 pub const QUIET_MS: u64 = 500;
 const DEFAULT_READ_PAGE_MAX_BYTES: u64 = 5_000;
-const DEFAULT_REFUSAL_RECORDS_PER_CALLER: usize = 64;
-const BROWSER_REFUSAL_RING_FILE: &str = "browser-refusals.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserCapability {
@@ -176,485 +173,8 @@ pub enum SnapshotRefusalReason {
     PageNavigatedDuringRead,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum BrowserError {
-    InvalidRequest {
-        field: String,
-        reason_code: &'static str,
-    },
-    TypeField {
-        reason_code: &'static str,
-        input_type: String,
-    },
-    NoSession,
-    BrowserLaunchPending,
-    HumanInControl {
-        origin: String,
-        expires_in_ms: u64,
-    },
-    StaleSnapshot {
-        reason_code: &'static str,
-    },
-    /// The page no longer shows the document the addressed snapshot or
-    /// screenshot was taken from, so its refs or pixels name nothing there.
-    PageChangedSinceSnapshot {
-        snapshot_origin: String,
-        live_origin: String,
-    },
-    RefNotFound {
-        reference: String,
-    },
-    RefAmbiguous {
-        candidate_count: usize,
-    },
-    ElementIntercepted,
-    Intercepted(Value),
-    ClassificationUnavailable(ClassificationUnavailable),
-    OutsideViewportAfterScroll {
-        refusal: crate::browser_session::ViewportRefusal,
-    },
-    PointOutsideViewport {
-        refusal: crate::browser_session::ViewportRefusal,
-    },
-    InvalidCoordinates {
-        reason: InvalidCoordinatesReason,
-    },
-    ImageTooLarge {
-        bytes: usize,
-        bound_bytes: usize,
-    },
-    AuthorizationDenied {
-        reason: &'static str,
-    },
-    /// Grants reach the severity but none names the attempted origin.
-    /// `required` and `required_hazards` are what a grant for that origin
-    /// must cover, so the reply can name the grant that admits the retry.
-    AuthorizationOriginScope {
-        attempted_origin: String,
-        granted_origins: Vec<String>,
-        required: crate::authorization::Severity,
-        required_hazards: std::collections::BTreeSet<HazardClass>,
-    },
-    /// The conversation holds no grant. Reported as `no_grant`, with the
-    /// origin and severity a grant must cover to admit this action.
-    AuthorizationNoGrantForAction {
-        attempted_origin: String,
-        required: crate::authorization::Severity,
-    },
-    /// A picture would show an embedded page of the local network, and what allows
-    /// reading the page itself doesn't cover that.
-    EmbeddedLocalPage {
-        attempted_origin: String,
-        required: crate::authorization::Severity,
-    },
-    /// The page's visible area changed during a picture, or embedded frames appeared
-    /// during the last one and nobody knows what they showed, so no picture is used.
-    PageKeptChanging,
-    /// The conversation holds grants, but no ceiling reaches the severity this
-    /// action needs.
-    AuthorizationSeverityInsufficient {
-        attempted_origin: String,
-        required: crate::authorization::Severity,
-        granted_ceilings: Vec<crate::authorization::Severity>,
-    },
-    HazardNotDisclosed {
-        missing: HazardClass,
-        /// Why the target had no classification, when that is what made the
-        /// hazard unverified. `None` for a classified target.
-        classification_unavailable: Option<ClassificationUnavailable>,
-        /// The origin, severity and every hazard a grant must cover to admit
-        /// this action; `missing` alone can leave another one uncovered.
-        attempted_origin: String,
-        required: crate::authorization::Severity,
-        required_hazards: std::collections::BTreeSet<HazardClass>,
-    },
-    /// The requested severity is under the action's floor. `required` is the
-    /// value the authorization check computed for this target.
-    SeverityBelowFloor {
-        required: crate::authorization::Severity,
-        classification_unavailable: Option<ClassificationUnavailable>,
-    },
-    NavigationPolicyRejected {
-        reason_code: &'static str,
-    },
-    NavigationFailed {
-        error_text: String,
-    },
-    /// A page read was authorized for `authorized_origin`, and by the time the
-    /// capture returned the page showed a document from `live_origin`. The
-    /// captured content is withheld because no grant was consulted for it.
-    PageNavigatedDuringRead {
-        authorized_origin: String,
-        live_origin: String,
-    },
-    NotSettled {
-        url_final: Option<String>,
-        lifecycle: Vec<String>,
-        inflight_count: u64,
-        deadline_ms: u64,
-    },
-    NavigateNotReady {
-        reason_code: &'static str,
-        navigation_sent: bool,
-    },
-    TypeNotReady(&'static str, Option<bool>),
-    CommandTimeout {
-        step: String,
-        command_sent: bool,
-    },
-    CdpStepFailure {
-        step: String,
-    },
-    ZoomStepFailure {
-        step: String,
-    },
-    BrowserCrashed,
-    Internal {
-        reason_code: JournalReasonCode,
-    },
-    /// The browser session table's lock is poisoned, so whether a session
-    /// exists is unknown and no browser action can be admitted.
-    SessionStateUnavailable,
-    /// A refusal of `browser.fill_login`, or of a read of a tab holding a
-    /// filled login.
-    FillRefused(fill::FillRefusal),
-}
-
-impl BrowserError {
-    fn outcome(&self) -> &'static str {
-        match self {
-            Self::InvalidRequest { .. }
-            | Self::TypeField { .. }
-            | Self::SeverityBelowFloor { .. } => "invalid_request",
-            Self::NoSession => "no_session",
-            Self::BrowserLaunchPending => "browser_launch_pending",
-            Self::HumanInControl { .. } => "human_in_control",
-            Self::StaleSnapshot { .. } | Self::PageChangedSinceSnapshot { .. } => "stale_snapshot",
-            Self::RefNotFound { .. } => "ref_not_found",
-            Self::RefAmbiguous { .. } => "ref_ambiguous",
-            Self::ClassificationUnavailable(_) => "classification_unavailable",
-            Self::ElementIntercepted | Self::Intercepted(_) => "element_intercepted",
-            Self::OutsideViewportAfterScroll { .. } => "outside_viewport_after_scroll",
-            Self::PointOutsideViewport { .. } => "point_outside_viewport",
-            Self::InvalidCoordinates { .. } => "invalid_coordinates",
-            Self::ImageTooLarge { .. } => "image_too_large",
-            Self::AuthorizationDenied { .. }
-            | Self::AuthorizationOriginScope { .. }
-            | Self::AuthorizationNoGrantForAction { .. }
-            | Self::EmbeddedLocalPage { .. }
-            | Self::AuthorizationSeverityInsufficient { .. } => "authorization_denied",
-            Self::HazardNotDisclosed { .. } => "hazard_not_disclosed",
-            Self::NavigationPolicyRejected { .. } => "navigation_policy_rejected",
-            Self::NavigationFailed { .. } => "navigation_failed",
-            Self::PageNavigatedDuringRead { .. } => "page_navigated_during_read",
-            Self::NotSettled { .. } | Self::PageKeptChanging => "not_settled",
-            Self::NavigateNotReady { .. } => "navigate_not_ready",
-            Self::TypeNotReady(..) => "type_not_ready",
-            Self::CommandTimeout { .. } => "command_timeout",
-            Self::BrowserCrashed => "browser_crashed",
-            Self::ZoomStepFailure { .. } => "zoom_not_ready",
-            Self::Internal { .. } | Self::CdpStepFailure { .. } => "internal_error",
-            Self::SessionStateUnavailable => "internal_failure",
-            Self::FillRefused(refusal) => refusal.outcome(),
-        }
-    }
-    /// Tell a caller which action can change this refusal, or explicitly when none exists.
-    fn remedy(&self) -> String {
-        match self {
-            Self::TypeField { reason_code, input_type } => return crate::classification::type_field_remedy(reason_code, input_type, false),
-            Self::InvalidRequest { reason_code, .. } if *reason_code == "path_abandons_custody" => {
-                "omit path; authenticated-session pixels stay inside this module's retention machinery"
-            }
-            Self::InvalidRequest { reason_code: "credential_input_unsupported", .. } => {
-                "use browser_use present to hand sign-in or payment input to the person; resume afterward"
-            }
-            Self::InvalidRequest { field, reason_code: "unsupported_mode" } => return format!("{field} is not accepted in dom_full or ax mode. Use actionable mode or omit {field}."),
-            Self::NavigateNotReady { navigation_sent: false, .. } => "The browser didn't get ready in time, so the navigation wasn't sent. Call navigate once more. If that fails too, call close and then launch.",
-            Self::NavigateNotReady { navigation_sent: true, .. } => "The navigation was sent, but Chrome didn't confirm it in time, so the page may still load. Take a snapshot to see what the tab shows before you navigate again.",
-            Self::TypeNotReady(reason_code, command_sent) => return typing::type_not_ready_remedy(reason_code, *command_sent),
-            Self::CommandTimeout { .. } => "Chrome didn't finish a step of this call in time. If the call clicked or typed, that may have worked, so don't repeat it yet. Take a snapshot to see what the page shows. If snapshots fail too, navigate to the page again, or call close and then launch.",
-            Self::CdpStepFailure { .. } | Self::ZoomStepFailure { .. } => "Chrome didn't carry out a step of this call. If the call clicked or typed, that may have worked, so don't repeat it yet. Take a snapshot to see what the page shows. If snapshots fail too, navigate to the page again, or call close and then launch. If that doesn't help, tell the person.",
-            Self::InvalidRequest { reason_code, .. } => {
-                refusal_text::for_code(reason_code)
-                    .unwrap_or("Correct the argument named below, then call again.")
-            }
-            Self::SeverityBelowFloor { .. } => {
-                "The severity you gave is too low for this action. Call again with detail.required as the severity. The person's permission must cover it."
-            }
-            Self::NoSession => "No Fonso browser is open. Call navigate with the page's address: it starts the browser.",
-            Self::BrowserLaunchPending => {
-                "The Fonso browser is still starting. Call status until it says ready, then call again."
-            }
-            Self::HumanInControl { .. } => "The person is using this page after you called present. Wait until they are done, then call resume before you act on it.",
-            Self::StaleSnapshot {
-                reason_code: "ref_from_older_snapshot",
-            } => {
-                "This ref comes from an older snapshot and can't be used for zoom any more. Take a snapshot without zoom and use its refs."
-            }
-            Self::StaleSnapshot { reason_code: "classification_changed" } => {
-                crate::classification::CLASSIFICATION_CHANGED_REMEDY
-            }
-            Self::StaleSnapshot { reason_code: "viewport_transform_changed" } => {
-                refusal_text::for_code("viewport_transform_changed").expect("a text for this reason")
-            }
-            Self::StaleSnapshot { .. } => {
-                "This snapshot, or the ref from it, can't be used any more. Take a new one and use only its snapshot_id and refs."
-            }
-            Self::PageChangedSinceSnapshot { .. } => {
-                "take a fresh snapshot (or screenshot for click_point) of the page as it is now and act on its snapshot_id; if detail.live_origin is not granted, that read needs open_grant for it first"
-            }
-            Self::RefNotFound { .. } => {
-                "This ref isn't in the snapshot you named. Use a ref that snapshot lists, or take a new one."
-            }
-            Self::RefAmbiguous { .. } => {
-                "This ref matches more than one element now. Take a new snapshot and use a ref from it."
-            }
-            Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "The page changed, and this element isn't on it any more. Take a new snapshot and use a ref from it. The old ref won't work again.",
-            Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::NotCaptured) => "It isn't known yet what this element does. Take a new snapshot, then click a ref from it.",
-            Self::ClassificationUnavailable(_) => "It couldn't be checked what this element does, so it wasn't used. Take a new snapshot once the page has loaded, and use a ref from it. If it's refused again, tell the person.",
-            Self::Intercepted(detail) => return click::intercepted_remedy(Some(detail)),
-            Self::ElementIntercepted => return click::intercepted_remedy(None),
-            Self::OutsideViewportAfterScroll { .. } => {
-                "The element couldn't be scrolled into view. Take a new snapshot, open or close what hides it, and use a ref from the page as it is then."
-            }
-            Self::PointOutsideViewport { .. } => {
-                "The point is outside the visible part of the page. Take a new screenshot and choose a point inside it."
-            }
-            Self::InvalidCoordinates { reason } => reason.remedy(),
-            Self::ImageTooLarge { .. } => {
-                "the screenshot still exceeds max_bytes at the smallest scale (1/16 of the initial linear size); increase max_bytes or request a text snapshot"
-            }
-            // The bare form is only produced when the grant selected for this
-            // action changed before it was committed. Nothing about what a new
-            // grant must cover is known here, and a retry re-runs selection,
-            // whose refusal (if any) names the exact grant to open.
-            Self::AuthorizationDenied { .. } => {
-                "The person's permission changed while this call was starting, so nothing was done. Call again once. If it's refused again, that reply says what to ask for."
-            }
-            Self::EmbeddedLocalPage { .. } => {
-                refusal_text::for_code("embedded_local_page").expect("a text for this reason")
-            }
-            Self::AuthorizationNoGrantForAction {
-                attempted_origin,
-                required,
-            }
-            | Self::AuthorizationSeverityInsufficient {
-                attempted_origin,
-                required,
-                ..
-            }
-            | Self::AuthorizationOriginScope {
-                attempted_origin,
-                required,
-                ..
-            }
-            | Self::HazardNotDisclosed {
-                attempted_origin,
-                required,
-                ..
-            } => grant_remedy(attempted_origin, *required),
-            Self::NavigationPolicyRejected { .. } => {
-                "Only http and https pages can be opened here. Call navigate with a full address such as https://example.com."
-            }
-            Self::NavigationFailed { .. } => {
-                "Chrome couldn't open the page: see detail.error_text. Check the address. If it's right, the site may be down: tell the person."
-            }
-            Self::PageNavigatedDuringRead { .. } => {
-                "read the page again with snapshot or screenshot; if it stays on detail.live_origin, that read needs open_grant for detail.live_origin first"
-            }
-            Self::NotSettled { .. } => {
-                "take a snapshot to re-observe the page before depending on its current state"
-            }
-            Self::PageKeptChanging => "The page kept changing while its picture was taken, so there is no picture. Wait a moment and take the screenshot again, or take a snapshot to read the page.",
-            Self::BrowserCrashed => {
-                "The browser crashed. Call launch to start a new one, then navigate to the page again. If it crashes again on the same page, tell the person."
-            }
-            Self::Internal { .. } => {
-                "This tool hit an internal error, so it isn't certain what was done. Take a snapshot before you act again. If the same call fails again, stop and tell the person, with the code below."
-            }
-            Self::SessionStateUnavailable => {
-                "The state of the browser can't be read until Browser and Computer Use restarts. Repeating the call won't help. Tell the person to restart it with `ck module restart cerebellum`."
-            }
-            Self::FillRefused(refusal) => refusal.remedy(),
-        }.into()
-    }
-
-    fn detail(&self) -> Option<Value> {
-        Some(match self {
-            Self::InvalidRequest { field, reason_code }
-                if *reason_code == "path_abandons_custody" =>
-            {
-                json!({
-                    "field": field,
-                    "reason_code": reason_code,
-                    "reason": "writing authenticated-session pixels to a caller-chosen path abandons custody: outside the retention machinery, with no eviction and no audit of where they went",
-                })
-            }
-            Self::InvalidRequest { field, reason_code } => {
-                json!({"field":field,"reason_code":reason_code})
-            }
-            Self::TypeField { reason_code, .. } => {
-                json!({"field":"ref","reason_code":reason_code})
-            }
-            Self::NavigateNotReady {
-                reason_code,
-                navigation_sent,
-            } => json!({"reason_code":reason_code,"navigation_sent":navigation_sent}),
-            Self::TypeNotReady(reason_code, command_sent) => {
-                typing::type_not_ready_detail(reason_code, *command_sent)
-            }
-            Self::CommandTimeout { step, command_sent } => {
-                json!({"reason_code":"command_deadline_expired","step":step,"command_sent":command_sent})
-            }
-            Self::CdpStepFailure { step } | Self::ZoomStepFailure { step } => {
-                json!({"reason_code":"cdp_failure","step":step})
-            }
-            Self::StaleSnapshot { reason_code } => json!({"reason_code":reason_code}),
-            Self::PageChangedSinceSnapshot {
-                snapshot_origin,
-                live_origin,
-            } => json!({
-                "reason_code":"page_changed_since_snapshot",
-                "snapshot_origin":snapshot_origin,
-                "live_origin":live_origin,
-            }),
-            Self::RefNotFound { reference } => json!({"ref":reference}),
-            Self::RefAmbiguous { candidate_count } => json!({"candidates":candidate_count}),
-            Self::InvalidCoordinates { reason } => {
-                json!({"reason_code":reason.reason_code()})
-            }
-            Self::ImageTooLarge { bytes, bound_bytes } => {
-                json!({"bytes":bytes,"bound_bytes":bound_bytes})
-            }
-            Self::AuthorizationDenied { reason } => json!({"reason":reason}),
-            Self::AuthorizationOriginScope {
-                attempted_origin,
-                granted_origins,
-                required,
-                required_hazards,
-            } => {
-                let mut detail = grant_requirement_detail(
-                    "origin_scope",
-                    attempted_origin,
-                    *required,
-                    required_hazards,
-                );
-                detail["granted_origins"] = json!(granted_origins);
-                detail
-            }
-            Self::AuthorizationNoGrantForAction {
-                attempted_origin,
-                required,
-            } => grant_requirement_detail(
-                "no_grant",
-                attempted_origin,
-                *required,
-                &Default::default(),
-            ),
-            Self::EmbeddedLocalPage {
-                attempted_origin,
-                required,
-            } => grant_requirement_detail(
-                "embedded_local_page",
-                attempted_origin,
-                *required,
-                &Default::default(),
-            ),
-            Self::AuthorizationSeverityInsufficient {
-                attempted_origin,
-                required,
-                granted_ceilings,
-            } => {
-                let mut detail = grant_requirement_detail(
-                    "grant_severity_insufficient",
-                    attempted_origin,
-                    *required,
-                    &Default::default(),
-                );
-                detail["granted_ceilings"] = Value::Array(
-                    granted_ceilings
-                        .iter()
-                        .copied()
-                        .map(severity_value)
-                        .collect(),
-                );
-                detail
-            }
-            Self::HazardNotDisclosed {
-                missing,
-                classification_unavailable,
-                attempted_origin,
-                required,
-                required_hazards,
-            } => {
-                let mut detail = grant_requirement_detail(
-                    "hazard_not_disclosed",
-                    attempted_origin,
-                    *required,
-                    required_hazards,
-                );
-                detail["missing_hazard"] = json!(missing.as_str());
-                with_classification_unavailable(detail, classification_unavailable.as_ref())
-            }
-            Self::SeverityBelowFloor {
-                required,
-                classification_unavailable,
-            } => with_classification_unavailable(
-                json!({
-                    "field":"severity",
-                    "reason_code":"severity_below_floor",
-                    "required":{
-                        "tier":required.tier,
-                        "credential":required.credential,
-                        "financial":required.financial,
-                    },
-                }),
-                classification_unavailable.as_ref(),
-            ),
-            Self::NotSettled {
-                url_final,
-                lifecycle,
-                inflight_count,
-                deadline_ms,
-            } => {
-                json!({"url_final":url_final,"lifecycle":lifecycle,"inflight_count":inflight_count,"deadline_ms":deadline_ms})
-            }
-            Self::NavigationPolicyRejected { reason_code } => json!({"reason_code":reason_code}),
-            Self::NavigationFailed { error_text } => json!({"error_text":error_text}),
-            Self::PageNavigatedDuringRead {
-                authorized_origin,
-                live_origin,
-            } => json!({
-                "reason_code":"page_navigated_during_read",
-                "authorized_origin":authorized_origin,
-                "live_origin":live_origin,
-            }),
-            Self::Internal { reason_code } => json!({"reason_code":reason_code.as_str()}),
-            Self::NoSession => {
-                json!({"reason_code":"no_session","reason":"no browser session is open"})
-            }
-            Self::BrowserLaunchPending => json!({"reason_code":"browser_launch_pending"}),
-            Self::HumanInControl { .. }
-            | Self::SessionStateUnavailable
-            | Self::PageKeptChanging => return None,
-            Self::ClassificationUnavailable(reason) => {
-                json!({"classification_unavailable":reason.reason_code(), "classification_unavailable_facts":reason.facts()})
-            }
-            Self::Intercepted(detail) => click::intercepted_detail(detail),
-            Self::ElementIntercepted => {
-                json!({"hit_role":null,"hit_name":null,"hit_inside_target":null,"reason_code":"click_position_unavailable"})
-            }
-            Self::OutsideViewportAfterScroll { refusal } => {
-                viewport_refusal_detail("outside_viewport_after_scroll", *refusal)
-            }
-            Self::PointOutsideViewport { refusal } => {
-                viewport_refusal_detail("point_outside_viewport", *refusal)
-            }
-            Self::BrowserCrashed => json!({"reason_code":"browser_crashed"}),
-            Self::FillRefused(refusal) => refusal.detail(),
-        })
-    }
-}
+mod error;
+pub use error::BrowserError;
 
 fn severity_value(severity: crate::authorization::Severity) -> Value {
     json!({
@@ -1280,174 +800,11 @@ impl LateEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
-    Reserve,
-    FinalizeRejected,
-    CommitDispatched,
-    FinalizeDispatched,
     CdpObserve,
     CdpNavigate,
     CdpInputPress,
     CdpInputRelease,
     CloseContext,
-}
-
-/// One invocation-bound handle into the plane's journal store.
-///
-/// The reservation and commitment stay together so finalization cannot address
-/// another invocation's entry. The journal store itself belongs to the plane.
-struct JournalInvocation {
-    browser_capability: BrowserCapability,
-    capability: JournalCapability,
-    handle: Option<ReservationHandle>,
-    token: Option<DispatchCommitmentToken>,
-    terminal: bool,
-}
-
-impl JournalInvocation {
-    fn new(browser_capability: BrowserCapability) -> Self {
-        Self {
-            browser_capability,
-            capability: journal_capability(browser_capability),
-            handle: None,
-            token: None,
-            terminal: false,
-        }
-    }
-
-    fn reserve(
-        &mut self,
-        store: &mut JournalStore,
-        identity: JournalIdentity,
-    ) -> Result<ReservationHandle, JournalError> {
-        if self.terminal {
-            return Err(JournalError::internal_failure());
-        }
-        if let Some(handle) = self.handle {
-            return Ok(handle);
-        }
-        let handle = store.reserve(identity, self.capability)?;
-        self.handle = Some(handle);
-        Ok(handle)
-    }
-
-    fn commit_dispatched(
-        &mut self,
-        store: &mut JournalStore,
-        material: DispatchMaterial,
-    ) -> Result<DispatchCommitmentToken, JournalError> {
-        let handle = self.handle.ok_or_else(JournalError::internal_failure)?;
-        if self.terminal {
-            return Err(JournalError::internal_failure());
-        }
-        let token = store.commit_dispatched(handle, &material)?;
-        self.token = Some(token);
-        Ok(token)
-    }
-
-    fn finalize_rejected(
-        &mut self,
-        store: &mut JournalStore,
-        material: RejectionMaterial,
-    ) -> Result<(), JournalError> {
-        if self.terminal {
-            return Err(JournalError::internal_failure());
-        }
-        let handle = self.handle.ok_or_else(JournalError::internal_failure)?;
-        store.finalize_rejected(handle, &material).map(|_| {
-            self.terminal = true;
-        })
-    }
-
-    fn finalize_dispatched(
-        &mut self,
-        store: &mut JournalStore,
-        context: FinalContextAssociation,
-        result: CompletedResult,
-    ) -> Result<(), JournalError> {
-        if self.terminal {
-            return Err(JournalError::internal_failure());
-        }
-        let token = self.token.ok_or_else(JournalError::internal_failure)?;
-        store
-            .finalize_dispatched(token, &context, &result)
-            .map(|_| {
-                self.terminal = true;
-            })
-    }
-}
-
-/// Build the journal identity projection from the immutable route identity facts
-/// established during route binding.
-pub fn journal_identity(identity: &RouteIdentity) -> JournalIdentity {
-    JournalIdentity {
-        principal: "first_party".to_string(),
-        conversation_key: identity.conversation_key.clone(),
-        agent_project_id: identity.agent_project_id.clone(),
-        session_kind: match identity.session_kind {
-            SessionKind::Primary => JournalSessionKind::Primary,
-            SessionKind::Subagent => JournalSessionKind::Subagent,
-            SessionKind::Ephemeral => JournalSessionKind::Ephemeral,
-        },
-        profile_uuid: None,
-        profile_name: identity.resolve_profile().profile_name,
-        origin: identity.origin.clone(),
-        witness: identity.witness.clone(),
-    }
-}
-
-/// The action a dispatch performed, or None for an observation.
-///
-/// Observations return None rather than a placeholder: a snapshot performs no
-/// navigation, and naming one would put a page load in the record of a read.
-/// What a read is worth recording -- which page, when, under whose grant -- is
-/// carried by the capability and identity beside this, not by an invented
-/// action.
-pub fn journal_action(capability: JournalCapability) -> Option<JournalAction> {
-    Some(match capability {
-        JournalCapability::Navigate => JournalAction::Navigate {
-            url_redacted: "https://redacted.invalid".to_string(),
-            wait: journal::NavigateWait::None,
-        },
-        JournalCapability::Click => JournalAction::Click {
-            reference: "e1".to_string(),
-            snapshot_id: "00000000000000000000000000000000".to_string(),
-            key: keys::PRESS_KEY.try_with(|key| key.name().to_owned()).ok(),
-        },
-        JournalCapability::ClickPoint => JournalAction::ClickPoint {
-            snapshot_id: "00000000000000000000000000000000".to_string(),
-            x_px: 0,
-            y_px: 0,
-        },
-        JournalCapability::Type => JournalAction::Type {
-            reference: "e1".to_string(),
-            snapshot_id: "00000000000000000000000000000000".to_string(),
-            text_bytes_utf8: 0,
-            replace: false,
-        },
-        JournalCapability::Scroll => JournalAction::Scroll,
-        JournalCapability::Snapshot
-        | JournalCapability::Screenshot
-        | JournalCapability::WaitFor
-        | JournalCapability::Present
-        | JournalCapability::ImportLogin
-        | JournalCapability::CaptureLogin
-        | JournalCapability::FillLogin => return None,
-    })
-}
-
-pub fn rejection_material(outcome: Outcome, detail: Value) -> RejectionMaterial {
-    RejectionMaterial {
-        intent_redacted: None,
-        requested_severity: None,
-        effective_severity: None,
-        grant_decision: GrantDecision::not_reached(),
-        governing_observation: GoverningObservation::observation_not_required(),
-        action: None,
-        locator: None,
-        snapshot_ids: Vec::new(),
-        outcome,
-        detail,
-    }
 }
 
 #[derive(Debug)]
@@ -1547,95 +904,17 @@ struct BrowserState {
     contexts: HashMap<String, ContextState>,
     late_events: HashMap<String, VecDeque<LateEvent>>,
     operations: VecDeque<(String, Operation)>,
-    operation_sequence: u64,
-    invocations: HashMap<String, Vec<BrowserInvocation>>,
     retired_refs: refs::StableRefs,
     retired_snapshot_seed: u64,
 }
 
 const MAX_OPERATION_HISTORY: usize = 4096;
-const MAX_INVOCATION_HISTORY: usize = 256;
-
-#[derive(Debug, Clone, Copy)]
-struct BrowserInvocation {
-    capability: BrowserCapability,
-    outcome: Option<Outcome>,
-    reserve_sequence: u64,
-    committed: bool,
-}
-
-#[derive(Debug, Default)]
-enum BrowserRefusalRing {
-    #[default]
-    Disabled,
-    Durable(Option<RefusalRing<SnapshotRefusalReason>>),
-    InMemory(RefusalRing<SnapshotRefusalReason>),
-}
-
-#[derive(Clone, Copy, Default)]
-enum BrowserJournalMode {
-    #[default]
-    Disabled,
-    Durable(journal::JournalConfig),
-    InMemory(journal::JournalConfig),
-}
-
-impl BrowserJournalMode {
-    fn open_store(self) -> Result<Option<JournalStore>, JournalError> {
-        match self {
-            Self::Disabled => Ok(None),
-            Self::Durable(config) => JournalStore::new(config).map(Some),
-            Self::InMemory(config) => JournalStore::new_in_memory(config).map(Some),
-        }
-    }
-
-    fn is_enabled(self) -> bool {
-        !matches!(self, Self::Disabled)
-    }
-}
-
-#[derive(Default)]
-struct BrowserJournalState {
-    store: Option<JournalStore>,
-    invocations: HashMap<String, Vec<JournalInvocation>>,
-    authorization: HashMap<String, GrantDecision>,
-}
-
-impl BrowserJournalState {
-    fn active_invocation_mut(
-        &mut self,
-        key: &str,
-        capability: BrowserCapability,
-    ) -> Option<(&mut JournalStore, &mut JournalInvocation)> {
-        let store = self.store.as_mut()?;
-        let invocation = self
-            .invocations
-            .get_mut(key)?
-            .iter_mut()
-            .rev()
-            .find(|invocation| {
-                invocation.browser_capability == capability && !invocation.terminal
-            })?;
-        Some((store, invocation))
-    }
-
-    fn release_terminal_invocations(&mut self, key: &str) {
-        if let Some(invocations) = self.invocations.get_mut(key) {
-            invocations.retain(|invocation| !invocation.terminal);
-            if invocations.is_empty() {
-                self.invocations.remove(key);
-            }
-        }
-    }
-}
 
 pub struct BrowserPlane {
     state: Arc<Mutex<BrowserState>>,
     lanes: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     grants: Arc<Mutex<GrantStore>>,
-    journal_mode: BrowserJournalMode,
-    refusal_ring: Arc<Mutex<BrowserRefusalRing>>,
-    journal: Arc<Mutex<BrowserJournalState>>,
+    activity: cerebellum_core::activity::ActivityLog,
     session_gate: Option<(
         crate::browser_session::BrowserSessions,
         Arc<cerebellum_core::clock::SystemClock>,
@@ -1669,55 +948,7 @@ impl BrowserPlane {
                 false,
             );
         }
-        self.seed_legacy_profile(identity).await;
     }
-
-    async fn seed_legacy_profile(&self, identity: &RouteIdentity) {
-        let signed_in = self.grants.lock().await.signed_in_domains().cloned();
-        let Some(signed_in) = signed_in else {
-            return;
-        };
-        let profile = crate::browser_signed_in::SignedInDomains::profile_name(identity);
-        let Some(uuid) = signed_in.needs_legacy_seed(&identity.agent_project_id, &profile) else {
-            return;
-        };
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            let Ok(store) = self.journal_mode.open_store() else {
-                return;
-            };
-            journal.store = store;
-        }
-        let export = journal
-            .store
-            .as_ref()
-            .map(|store| store.export())
-            .unwrap_or_default();
-        drop(journal);
-        let evidence = crate::browser_signed_in::LoginJournalEvidence::from_export(
-            &export,
-            &identity.agent_project_id,
-            &profile,
-            &uuid,
-        );
-        let _ = signed_in.seed_legacy(&identity.agent_project_id, &profile, &uuid, evidence);
-    }
-    async fn remember_authorization(
-        &self,
-        identity: &RouteIdentity,
-        decision: &crate::authorization::AuthorizationDecision,
-    ) {
-        self.journal.lock().await.authorization.insert(
-            identity.conversation_key.clone(),
-            GrantDecision {
-                outcome: crate::journal::GrantOutcome::Allowed,
-                reason: decision
-                    .is_public_web_baseline()
-                    .then(|| crate::authorization::PUBLIC_WEB_BASELINE.to_string()),
-            },
-        );
-    }
-
     pub async fn record_signed_in(&self, profile: &str, origin: &str) -> Result<(), String> {
         let grants = self.grants.lock().await;
         grants
@@ -1733,9 +964,7 @@ impl BrowserPlane {
             state: Arc::new(Mutex::new(BrowserState::default())),
             lanes: Arc::new(Mutex::new(HashMap::new())),
             grants: Arc::new(Mutex::new(grants)),
-            journal_mode: BrowserJournalMode::Disabled,
-            refusal_ring: Arc::new(Mutex::new(BrowserRefusalRing::Disabled)),
-            journal: Arc::new(Mutex::new(BrowserJournalState::default())),
+            activity: cerebellum_core::activity::ActivityLog::off(),
             session_gate: None,
             result_schema_enforcement: ResultSchemaEnforcement::DetectOnly,
             result_schema_findings: StdMutex::new(BTreeMap::new()),
@@ -1802,382 +1031,20 @@ impl BrowserPlane {
         self
     }
 
-    /// How many loaded journal stores this plane retains.
-    pub async fn retained_journal_store_count_for_test(&self) -> usize {
-        usize::from(self.journal.lock().await.store.is_some())
+    pub fn with_activity(mut self, activity: cerebellum_core::activity::ActivityLog) -> Self {
+        self.activity = activity;
+        self
     }
 
     #[doc(hidden)]
-    pub async fn hold_journal_for_test(&self) -> impl Drop + '_ {
-        self.journal.lock().await
-    }
-
-    /// Bytes still held by reservations that have not reached a terminal state.
-    ///
-    /// The export cannot answer this: it merges finalized entries with
-    /// reservations in `dispatched` state, so a record appearing there proves
-    /// the dispatch was committed and NOT that it was finalized. Zero here is
-    /// what distinguishes "the journal closed this out" from "the journal is
-    /// still holding it open" -- and an entry held open is what startup
-    /// recovery reads as a process that died mid-dispatch.
-    pub async fn active_reserved_bytes_for_test(&self) -> u64 {
-        self.journal
-            .lock()
-            .await
-            .store
-            .as_ref()
-            .map_or(0, |store| store.active_reserved_bytes())
-    }
-
-    /// Dispatches this plane committed and never closed out.
-    ///
-    /// Zero is the property crash coverage needs and neither the export nor the
-    /// byte count can express: both read identically whether a dispatch was
-    /// finalized or left open, and an open one is what startup recovery treats
-    /// as a process that died mid-dispatch.
-    pub async fn unfinalized_dispatch_count_for_test(&self) -> usize {
-        self.journal
-            .lock()
-            .await
-            .store
-            .as_ref()
-            .map_or(0, |store| store.unfinalized_dispatch_count())
-    }
-
-    pub async fn journal_handoff_opened(
-        &self,
-        identity: &RouteIdentity,
-        origin: &str,
-    ) -> Result<(), JournalError> {
-        self.journal_handoff(
-            identity,
-            origin,
-            journal::HandoffJournalOutcome::Opened,
-            None,
-        )
-        .await
-    }
-
-    pub async fn journal_handoff_closed(
-        &self,
-        identity: &RouteIdentity,
-        close: &crate::browser_session::HandoffClose,
-    ) -> Result<(), JournalError> {
-        let outcome = match close.outcome {
-            crate::browser_session::HandoffOutcome::LoginObserved => {
-                journal::HandoffJournalOutcome::LoginObserved
-            }
-            crate::browser_session::HandoffOutcome::Expired => {
-                journal::HandoffJournalOutcome::Expired
-            }
-            crate::browser_session::HandoffOutcome::ClosedByCaller => {
-                journal::HandoffJournalOutcome::ClosedByCaller
-            }
-        };
-        self.journal_handoff(
-            identity,
-            &close.origin,
-            outcome,
-            Some(close.cookie_names_added as u64),
-        )
-        .await
-    }
-
-    /// Ability reads share the browser journal, including its disabled mode and
-    /// lazy-open failure. The closure keeps the reader's reservation and
-    /// commit under one hold of the journal lock.
-    pub(crate) async fn with_ability_journal<T>(
-        &self,
-        work: impl FnOnce(Option<&mut journal::store::JournalStore>) -> Result<T, JournalError>,
-    ) -> Result<T, JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return work(None);
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        work(journal.store.as_mut())
-    }
-
-    /// Record only aggregate permission answers, never targets or screen text.
-    pub(crate) async fn journal_would_ask(
-        &self,
-        identity: &RouteIdentity,
-        principal: String,
-        agent_id: &str,
-        flow_id: &str,
-        counts: Value,
-    ) -> Result<(), JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return Ok(());
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        journal
-            .store
-            .as_mut()
-            .expect("an enabled journal opens a store")
-            .commit_would_ask(
-                JournalIdentity {
-                    principal,
-                    ..journal_identity(identity)
-                },
-                agent_id,
-                flow_id,
-                counts,
-            )
-    }
-
-    /// Record user-target actions without page text, typed text, or URL paths.
-    /// Existing own-browser entries are deliberately unchanged.
-    pub(crate) async fn journal_user_browser<'a>(
-        &self,
-        identity: &RouteIdentity,
-        action: &str,
-        origin: Option<&str>,
-        ending: impl Into<crate::journal::UserBrowserEnding<'a>>,
-        input_dispatched: Option<bool>,
-        key: Option<keys::Key>,
-    ) -> Result<(), JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return Ok(());
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        journal
-            .store
-            .as_mut()
-            .expect("enabled journal opens a store")
-            .commit_user_browser(
-                journal_identity(identity),
-                action,
-                origin,
-                ending,
-                input_dispatched,
-                key,
-            )
-    }
-
-    /// Check the handoff after waiting for the journal lock, just before
-    /// recording a mutating user-browser dispatch.
-    pub(crate) async fn journal_user_browser_dispatch(
-        &self,
-        identity: &RouteIdentity,
-        action: &str,
-        key: Option<keys::Key>,
-        check_handoff: impl FnOnce() -> Result<(), Value>,
-    ) -> Result<Result<(), Value>, JournalError> {
-        self.with_ability_journal(|store| {
-            if let Err(refusal) = check_handoff() {
-                return Ok(Err(refusal));
-            }
-            if let Some(store) = store {
-                store.commit_user_browser(
-                    journal_identity(identity),
-                    action,
-                    None,
-                    "dispatch_committed",
-                    None,
-                    key,
-                )?;
-            }
-            Ok(Ok(()))
-        })
-        .await
-    }
-
-    /// Record one login-import decision without cookie names or values.
-    pub async fn journal_login_import(
-        &self,
-        identity: &RouteIdentity,
-        origin: &str,
-        outcome: &str,
-        source_browser: Option<&str>,
-        rows: u64,
-    ) -> Result<(), JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return Ok(());
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        journal
-            .store
-            .as_mut()
-            .expect("an enabled journal mode opens one store")
-            .commit_login_import(
-                journal_identity(identity),
-                origin.to_string(),
-                outcome.to_string(),
-                source_browser.map(str::to_string),
-                rows,
-            )
-    }
-
-    /// Record one login-capture attempt. The payload type has no field that
-    /// could carry a cookie name or value.
-    pub async fn journal_login_capture(
-        &self,
-        identity: &RouteIdentity,
-        payload: journal::LoginCapturePayload,
-    ) -> Result<(), JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return Ok(());
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        match journal.store.as_mut() {
-            Some(store) => store.commit_login_capture(journal_identity(identity), payload),
-            // An enabled mode that opened no store is a journal that cannot
-            // record; the caller refuses rather than acting unrecorded.
-            None => Err(JournalError::internal_failure()),
-        }
-    }
-
-    /// Record one fill result using only its non-material metadata.
-    pub(crate) async fn journal_login_fill(
-        &self,
-        identity: &RouteIdentity,
-        payload: journal::LoginFillPayload,
-    ) -> Result<(), JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return Ok(());
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        match journal.store.as_mut() {
-            Some(store) => store.commit_login_fill(journal_identity(identity), payload),
-            None => Err(JournalError::internal_failure()),
-        }
-    }
-
-    async fn journal_handoff(
-        &self,
-        identity: &RouteIdentity,
-        origin: &str,
-        outcome: journal::HandoffJournalOutcome,
-        cookie_names_added: Option<u64>,
-    ) -> Result<(), JournalError> {
-        if !self.journal_mode.is_enabled() {
-            return Ok(());
-        }
-        let mut journal = self.journal.lock().await;
-        if journal.store.is_none() {
-            journal.store = self.journal_mode.open_store()?;
-        }
-        journal
-            .store
-            .as_mut()
-            .expect("an enabled journal mode opens one store")
-            .commit_handoff(
-                journal_identity(identity),
-                origin.to_string(),
-                outcome,
-                cookie_names_added,
-            )
-    }
-
-    /// The journal as a reader sees it, for tests that drive the lifecycle.
-    pub async fn journal_export_for_test(&self) -> String {
-        self.journal
-            .lock()
-            .await
-            .store
-            .as_ref()
-            .map(JournalStore::export)
-            .unwrap_or_default()
+    pub fn activity_lines_for_test(&self) -> String {
+        assert!(self.activity.flush(Duration::from_secs(2)));
+        self.activity.lines()
     }
 
     #[cfg(test)]
     pub async fn grant_count_for_test(&self) -> usize {
         self.grants.lock().await.current_grants().count()
-    }
-
-    /// Install a journal on a plane that already has a session gate.
-    ///
-    /// Chainable for the reason `with_grants_installed` is: a driving capability
-    /// needs the session gate too, and a constructor reaching `Self::default()`
-    /// would discard it.
-    ///
-    /// It replaces a `with_journal` constructor that built a plane with NO
-    /// session gate, which could not drive anything and had zero callers -- so
-    /// every reserve, commit and finalize on this path was unreachable code
-    /// behind a flag nothing set. That is why the lifecycle test below is the
-    /// first execution any of it has had.
-    pub fn with_journal_installed(mut self, config: journal::JournalConfig) -> Self {
-        self.journal_mode = BrowserJournalMode::Durable(config);
-        self.journal = Arc::new(Mutex::new(BrowserJournalState::default()));
-        self.refusal_ring = Arc::new(Mutex::new(BrowserRefusalRing::Durable(None)));
-        self
-    }
-
-    /// Install a journal, durable or isolated as the caller states.
-    ///
-    /// One entry point taking a boolean rather than two constructors, because
-    /// the two differ only in where bytes land and a caller choosing between
-    /// them should see the choice at the call site rather than in a method
-    /// name it might not read.
-    pub fn with_journal_persistence(self, durable: bool, config: journal::JournalConfig) -> Self {
-        if durable {
-            self.with_journal_installed(config)
-        } else {
-            self.with_in_memory_journal(config)
-        }
-    }
-
-    /// Install a journal that never touches the operator's durable audit data.
-    ///
-    /// Separate constructor rather than a parameter on the one above, so a
-    /// fixture cannot reach the production path by leaving an argument at its
-    /// default. The durable path is what a caller gets by asking for it.
-    pub fn with_in_memory_journal(mut self, config: journal::JournalConfig) -> Self {
-        self.journal_mode = BrowserJournalMode::InMemory(config);
-        self.journal = Arc::new(Mutex::new(BrowserJournalState::default()));
-        let ring = RefusalRing::new_in_memory(refusal_ring_config())
-            .expect("the fixed browser refusal-ring capacity is valid");
-        self.refusal_ring = Arc::new(Mutex::new(BrowserRefusalRing::InMemory(ring)));
-        self
-    }
-
-    /// Serialize refusal state as JSON for test inspection.
-    #[doc(hidden)]
-    pub async fn refusal_ring_export_for_test(&self) -> String {
-        let ring = self.refusal_ring.lock().await;
-        let bytes = match &*ring {
-            BrowserRefusalRing::Disabled | BrowserRefusalRing::Durable(None) => {
-                return String::new()
-            }
-            BrowserRefusalRing::Durable(Some(ring)) | BrowserRefusalRing::InMemory(ring) => {
-                ring.export_bytes()
-            }
-        }
-        .expect("an in-process refusal state serializes");
-        String::from_utf8(bytes).expect("JSON refusal state is UTF-8")
-    }
-
-    /// Typed refusal history for one caller.
-    #[doc(hidden)]
-    pub async fn refusal_history_for_test(
-        &self,
-        caller: &str,
-    ) -> Option<CallerRefusalHistory<SnapshotRefusalReason>> {
-        let ring = self.refusal_ring.lock().await;
-        match &*ring {
-            BrowserRefusalRing::Disabled | BrowserRefusalRing::Durable(None) => None,
-            BrowserRefusalRing::Durable(Some(ring)) | BrowserRefusalRing::InMemory(ring) => {
-                ring.history(caller).cloned()
-            }
-        }
     }
 
     pub async fn queue_event(&self, identity: &RouteIdentity, event: LateEvent) {
@@ -2192,47 +1059,49 @@ impl BrowserPlane {
         self.state.lock().await.operations.iter().cloned().collect()
     }
 
-    /// Test seam for checking that nested browser operations retain distinct
-    /// capability outcomes even when the durable journal cannot name one.
-    pub async fn invocation_outcomes_for_test(
-        &self,
-        identity: &RouteIdentity,
-    ) -> Vec<(BrowserCapability, Option<Outcome>)> {
-        self.state
-            .lock()
-            .await
-            .invocations
-            .get(&identity.conversation_key)
-            .into_iter()
-            .flatten()
-            .map(|invocation| (invocation.capability, invocation.outcome))
-            .collect()
-    }
-
     fn op(state: &mut BrowserState, key: &str, operation: Operation) {
-        state.operation_sequence = state.operation_sequence.saturating_add(1);
         if state.operations.len() == MAX_OPERATION_HISTORY {
             state.operations.pop_front();
         }
         state.operations.push_back((key.to_string(), operation));
     }
 
-    fn record_invocation_outcome(
-        state: &mut BrowserState,
-        key: &str,
+    pub async fn dispatch(
+        &self,
+        identity: &RouteIdentity,
         capability: BrowserCapability,
-        outcome: Outcome,
-    ) {
-        if let Some(invocation) = state.invocations.get_mut(key).and_then(|invocations| {
-            invocations.iter_mut().rev().find(|invocation| {
-                invocation.capability == capability && invocation.outcome.is_none()
-            })
-        }) {
-            invocation.outcome = Some(outcome);
-        }
+        args: &Value,
+    ) -> Value {
+        self.dispatch_with_flow(identity, None, capability, args)
+            .await
     }
 
-    pub async fn dispatch(
+    async fn dispatch_with_flow(
+        &self,
+        identity: &RouteIdentity,
+        flow: Option<&str>,
+        capability: BrowserCapability,
+        args: &Value,
+    ) -> Value {
+        let (what, detail) = activity::action_label(capability);
+        let reply = activity::record(
+            &self.activity,
+            identity,
+            flow,
+            what,
+            detail,
+            Box::pin(self.dispatch_call(identity, capability, args)),
+        )
+        .await;
+        if reply["outcome"] == "ok" {
+            // A call that only read passes no gate. Its reply is a result all the same, and
+            // a call that is repeated must not hear that it never ran.
+            identity.witness.mark_committed();
+        }
+        reply
+    }
+
+    async fn dispatch_call(
         &self,
         identity: &RouteIdentity,
         capability: BrowserCapability,
@@ -2270,12 +1139,6 @@ impl BrowserPlane {
         // for direct first-party callers because it serializes all CDP operations
         // for a conversation and prevents concurrent invocations from interleaving them.
         let _lane = self.lane(&identity.conversation_key).await;
-        self.journal
-            .lock()
-            .await
-            .authorization
-            .remove(&identity.conversation_key);
-        self.seed_legacy_profile(identity).await;
         if let Some((sessions, clock, _)) = &self.session_gate {
             if let Some(handoff) =
                 sessions.human_in_control(&identity.conversation_key, clock.as_ref())
@@ -2291,7 +1154,6 @@ impl BrowserPlane {
                     .await;
             }
         }
-        let start = self.state.lock().await.operation_sequence;
         let mut result = self.dispatch_inner(identity, capability, args).await;
         if let Ok(reply) = &mut result {
             if matches!(
@@ -2300,10 +1162,6 @@ impl BrowserPlane {
             ) {
                 Box::pin(self.action_readback(identity, args, reply)).await;
             }
-        }
-        if let Err(error) = &result {
-            self.terminal_on_error(identity, capability, start, error)
-                .await;
         }
         let mut reply = self.result(identity, result).await;
         // Every reply about a tab in a fill window loses the filled password,
@@ -2323,7 +1181,19 @@ impl BrowserPlane {
         capability: BrowserCapability,
         args: &Value,
     ) -> Result<Value, CapabilityResultValidationError> {
-        let reply = self.dispatch(identity, capability, args).await;
+        self.serve_with_flow(identity, None, capability, args).await
+    }
+
+    pub(crate) async fn serve_with_flow(
+        &self,
+        identity: &RouteIdentity,
+        flow: Option<&str>,
+        capability: BrowserCapability,
+        args: &Value,
+    ) -> Result<Value, CapabilityResultValidationError> {
+        let reply = self
+            .dispatch_with_flow(identity, flow, capability, args)
+            .await;
         self.finish_reply(capability.name(), reply)
     }
 
@@ -2369,86 +1239,6 @@ impl BrowserPlane {
         }
     }
 
-    async fn terminal_on_error(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
-        start: u64,
-        error: &BrowserError,
-    ) {
-        // Finalization looks up the live invocation. Other conversations may
-        // overwrite the bounded operation log while a call awaits CDP.
-        let committed = {
-            let state = self.state.lock().await;
-            let invocation = state
-                .invocations
-                .get(&identity.conversation_key)
-                .and_then(|items| {
-                    items.iter().rev().find(|item| {
-                        item.capability == capability
-                            && item.reserve_sequence > start
-                            && item.outcome.is_none()
-                    })
-                });
-            let Some(invocation) = invocation else {
-                return;
-            };
-            invocation.committed
-        };
-        let outcome = journal_outcome(error);
-        let detail = journal_refusal_detail(error);
-        if committed {
-            let mut state = self.state.lock().await;
-            Self::record_invocation_outcome(
-                &mut state,
-                &identity.conversation_key,
-                capability,
-                outcome,
-            );
-            Self::op(
-                &mut state,
-                &identity.conversation_key,
-                Operation::FinalizeDispatched,
-            );
-            drop(state);
-            let mut journal = self.journal.lock().await;
-            if let Some((store, invocation)) =
-                journal.active_invocation_mut(&identity.conversation_key, capability)
-            {
-                let _ = invocation.finalize_dispatched(
-                    store,
-                    FinalContextAssociation {
-                        profile_uuid: None,
-                        profile_name: None,
-                    },
-                    CompletedResult { outcome, detail },
-                );
-            }
-            journal.release_terminal_invocations(&identity.conversation_key);
-        } else {
-            let mut state = self.state.lock().await;
-            Self::record_invocation_outcome(
-                &mut state,
-                &identity.conversation_key,
-                capability,
-                outcome,
-            );
-            Self::op(
-                &mut state,
-                &identity.conversation_key,
-                Operation::FinalizeRejected,
-            );
-            drop(state);
-            let mut journal = self.journal.lock().await;
-            if let Some((store, invocation)) =
-                journal.active_invocation_mut(&identity.conversation_key, capability)
-            {
-                let _ = invocation.finalize_rejected(store, rejection_material(outcome, detail));
-            }
-            journal.release_terminal_invocations(&identity.conversation_key);
-        }
-    }
-
     async fn result(&self, identity: &RouteIdentity, result: Result<Value, BrowserError>) -> Value {
         let context = BrowserContextResult::from_identity(identity).json();
         match result {
@@ -2486,167 +1276,6 @@ impl BrowserPlane {
         Ok(object)
     }
 
-    async fn reserve_journal(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
-        persist_journal: bool,
-    ) -> Result<(), BrowserError> {
-        {
-            let mut state = self.state.lock().await;
-            if let Some(invocations) = state.invocations.get_mut(&identity.conversation_key) {
-                while invocations.len() >= MAX_INVOCATION_HISTORY {
-                    let Some(oldest) = invocations.iter().position(|item| item.outcome.is_some())
-                    else {
-                        // Keep unfinished calls available for journal recovery,
-                        // and refuse more work rather than growing without limit.
-                        return Err(map_journal_error(JournalError::reservation_failed()));
-                    };
-                    invocations.remove(oldest);
-                }
-            }
-        }
-        if persist_journal && self.journal_mode.is_enabled() {
-            let mut journal = self.journal.lock().await;
-            if journal.store.is_none() {
-                journal.store = self.journal_mode.open_store().map_err(map_journal_error)?;
-            }
-            let mut invocation = JournalInvocation::new(capability);
-            invocation
-                .reserve(
-                    journal
-                        .store
-                        .as_mut()
-                        .expect("an enabled journal mode opens one store"),
-                    journal_identity(identity),
-                )
-                .map_err(map_journal_error)?;
-            journal
-                .invocations
-                .entry(identity.conversation_key.clone())
-                .or_default()
-                .push(invocation);
-        }
-        let mut state = self.state.lock().await;
-        let reserve_sequence = state.operation_sequence.saturating_add(1);
-        let invocations = state
-            .invocations
-            .entry(identity.conversation_key.clone())
-            .or_default();
-        invocations.push(BrowserInvocation {
-            capability,
-            outcome: None,
-            reserve_sequence,
-            committed: false,
-        });
-        Self::op(&mut state, &identity.conversation_key, Operation::Reserve);
-        Ok(())
-    }
-    async fn commit(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
-    ) -> Result<(), BrowserError> {
-        if !crate::grant_enforcement::commit_current() {
-            return Err(BrowserError::AuthorizationDenied {
-                reason: "grant_revoked",
-            });
-        }
-        if self.journal_mode.is_enabled() {
-            let mut journal = self.journal.lock().await;
-            let grant_decision = journal
-                .authorization
-                .remove(&identity.conversation_key)
-                .unwrap_or_else(GrantDecision::not_reached);
-            if let Some((store, invocation)) =
-                journal.active_invocation_mut(&identity.conversation_key, capability)
-            {
-                invocation
-                    .commit_dispatched(
-                        store,
-                        DispatchMaterial {
-                            intent_redacted: keys::PRESS_KEY
-                                .try_with(|key| format!("press {}", key.name()))
-                                .ok(),
-                            requested_severity: None,
-                            effective_severity: None,
-                            grant_decision,
-                            action: journal_action(invocation.capability),
-                            locator: None,
-                            snapshot_ids: Vec::new(),
-                            governing_observation: GoverningObservation::observation_not_required(),
-                        },
-                    )
-                    .map_err(map_journal_error)?;
-            }
-        }
-        // The browser plane's dispatch commitment, reached before any CDP
-        // command and only once the journal (when enabled) has committed. The
-        // journal's own commit marks the request too; with the journal
-        // disabled this is the only mark.
-        identity.witness.mark_committed();
-        let mut state = self.state.lock().await;
-        if let Some(invocation) = state
-            .invocations
-            .get_mut(&identity.conversation_key)
-            .and_then(|items| {
-                items
-                    .iter_mut()
-                    .rev()
-                    .find(|item| item.capability == capability && item.outcome.is_none())
-            })
-        {
-            invocation.committed = true;
-        }
-        Self::op(
-            &mut state,
-            &identity.conversation_key,
-            Operation::CommitDispatched,
-        );
-        Ok(())
-    }
-    async fn finalize(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
-        outcome: Outcome,
-        mut detail: Value,
-    ) -> Result<(), BrowserError> {
-        url_privacy::urls_to_origins(&mut detail);
-        let mut state = self.state.lock().await;
-        Self::record_invocation_outcome(
-            &mut state,
-            &identity.conversation_key,
-            capability,
-            outcome,
-        );
-        Self::op(
-            &mut state,
-            &identity.conversation_key,
-            Operation::FinalizeDispatched,
-        );
-        drop(state);
-        if self.journal_mode.is_enabled() {
-            let mut journal = self.journal.lock().await;
-            if let Some((store, invocation)) =
-                journal.active_invocation_mut(&identity.conversation_key, capability)
-            {
-                invocation
-                    .finalize_dispatched(
-                        store,
-                        FinalContextAssociation {
-                            profile_uuid: None,
-                            profile_name: identity.resolve_profile().profile_name,
-                        },
-                        CompletedResult { outcome, detail },
-                    )
-                    .map_err(map_journal_error)?;
-            }
-            journal.release_terminal_invocations(&identity.conversation_key);
-        }
-        Ok(())
-    }
-
     async fn navigate(
         &self,
         identity: &RouteIdentity,
@@ -2660,10 +1289,10 @@ impl BrowserPlane {
             wait,
             requested_severity,
         } = navigate_request::NavigateRequest::parse(self, args).await?;
+        activity::at(url);
         {
             let origin = origin_from_url(url);
-            let decision = self
-                .grants
+            self.grants
                 .lock()
                 .await
                 .authorize(
@@ -2676,7 +1305,6 @@ impl BrowserPlane {
                     &origin,
                 )
                 .map_err(map_authorization_error)?;
-            self.remember_authorization(identity, &decision).await;
         }
         if scheme != "http" && scheme != "https" {
             return Err(BrowserError::NavigationPolicyRejected {
@@ -2684,11 +1312,10 @@ impl BrowserPlane {
             });
         }
         let Some(mut session_operation) =
-            self.reserve(identity, BrowserCapability::Navigate).await?
+            self.admit_operation(identity, BrowserCapability::Navigate)?
         else {
             return Err(BrowserError::NoSession);
         };
-        self.commit(identity, BrowserCapability::Navigate).await?;
         let (tracker, has_fill_window) = {
             let mut state = self.state.lock().await;
             let (tracker, has_fill_window) = {
@@ -2740,7 +1367,7 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         let (session_operation, tracker, drive_result, live) = driven;
         session_operation.finish();
@@ -2768,8 +1395,7 @@ impl BrowserPlane {
                 && (tracker.main_frame_network.remote_ip_address.is_some()
                     || tracker.main_frame_network.private_origin_seen)
             {
-                let decision = self
-                    .grants
+                self.grants
                     .lock()
                     .await
                     .authorize_document(
@@ -2783,26 +1409,11 @@ impl BrowserPlane {
                         false,
                     )
                     .map_err(map_authorization_error)?;
-                self.remember_authorization(identity, &decision).await;
             }
         }
 
         let should_settle = wait == crate::browser_session::NavigationWait::Settle;
         let mut response = navigate_reply(&tracker, should_settle);
-        let outcome = if response["outcome"] == "ok" {
-            Outcome::Success
-        } else if response["outcome"] == "unsupported_download" {
-            Outcome::Denied
-        } else {
-            Outcome::InternalError
-        };
-        self.finalize(
-            identity,
-            BrowserCapability::Navigate,
-            outcome,
-            click::navigation_journal_detail(&response),
-        )
-        .await?;
         if !read_page {
             return Ok(response);
         }
@@ -2817,12 +1428,6 @@ impl BrowserPlane {
         // anything the origin does not already narrow. The read still
         // authorizes against the URL the page is on when it is read, not the
         // one requested, because a redirect can leave the granted origin.
-        //
-        // The read journals under its own capability. It did not when this landed
-        // -- the vocabulary had no Snapshot member, so recording the read would
-        // have written it as a navigation -- and that hole closed when the
-        // members were added rather than by anything here changing.
-        let read_start = self.state.lock().await.operation_sequence;
         // An inline snapshot future reserves stack space for its frame
         // observations in every navigation, even without a page read.
         // Box it to keep navigation within the route thread's stack budget.
@@ -2830,19 +1435,15 @@ impl BrowserPlane {
             identity,
             SnapshotKind::Actionable,
             read_max_bytes,
-            true,
             None,
             &state_text::Filters::default(),
         ))
         .await
         {
             Ok(snapshot) => snapshot,
-            Err(error) => {
-                self.terminal_on_error(identity, BrowserCapability::Snapshot, read_start, &error)
-                    .await;
-                partial_error_result(&error)
-            }
+            Err(error) => partial_error_result(&error),
         };
+        activity::at(url);
         let response_object = response
             .as_object_mut()
             .expect("navigation response is an object");
@@ -2936,51 +1537,13 @@ impl BrowserPlane {
         } else {
             None
         };
-        let mut reply = Box::pin(self.capture_snapshot(
-            identity,
-            kind,
-            max_bytes,
-            true,
-            zoom.as_deref(),
-            &filters,
-        ))
-        .await?;
+        let mut reply =
+            Box::pin(self.capture_snapshot(identity, kind, max_bytes, zoom.as_deref(), &filters))
+                .await?;
         if let Some(settled) = settled {
             state_text::action_report::mark_settlement(&mut reply, settled);
         }
         Ok(reply)
-    }
-
-    async fn record_snapshot_refusal(
-        &self,
-        identity: &RouteIdentity,
-        claimed_addressing: &str,
-        reason: SnapshotRefusalReason,
-    ) -> Result<(), BrowserError> {
-        let mut binding = self.refusal_ring.lock().await;
-        let ring = match &mut *binding {
-            BrowserRefusalRing::Disabled => return Ok(()),
-            BrowserRefusalRing::InMemory(ring) => ring,
-            BrowserRefusalRing::Durable(slot) => {
-                if slot.is_none() {
-                    let path = journal_data_path(BROWSER_REFUSAL_RING_FILE).map_err(|_| {
-                        BrowserError::Internal {
-                            reason_code: JournalReasonCode::InternalFailure,
-                        }
-                    })?;
-                    *slot = Some(RefusalRing::new(path, refusal_ring_config()).map_err(|_| {
-                        BrowserError::Internal {
-                            reason_code: JournalReasonCode::InternalFailure,
-                        }
-                    })?);
-                }
-                slot.as_mut().expect("initialized above")
-            }
-        };
-        ring.record_refusal(&identity.agent_project_id, claimed_addressing, reason)
-            .map_err(|_| BrowserError::Internal {
-                reason_code: JournalReasonCode::InternalFailure,
-            })
     }
 
     /// Ask the browser which document its main frame has committed to.
@@ -3005,13 +1568,12 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         Ok((session_operation, live.map_err(map_navigation_drive_error)?))
     }
 
-    /// Authorize one page read against the page's live URL, recording a
-    /// consent refusal in the refusal ring rather than the actuation journal.
+    /// Authorize one page read against the page's live URL.
     /// Returns whether the read must leave out embedded pages of the local network.
     async fn authorize_read(
         &self,
@@ -3020,6 +1582,7 @@ impl BrowserPlane {
         document: &CommittedDocument,
     ) -> Result<bool, BrowserError> {
         let live_url = &document.url;
+        activity::at(live_url);
         let origin = origin_from_url(live_url);
         let grants = self.grants.lock().await;
         let request = if capability == BrowserCapability::Screenshot {
@@ -3035,38 +1598,13 @@ impl BrowserPlane {
                 &identity.agent_project_id,
             )
         };
-        let (error, reason) = match grants.authorize_document(
-            request,
-            &origin,
-            document.network.is_public(&origin),
-        ) {
-            Ok(decision) => {
-                if grants.commit(&decision).is_ok() {
-                    self.remember_authorization(identity, &decision).await;
-                    return Ok(decision.reads_public_frames_only());
-                }
-                (
-                    BrowserError::AuthorizationDenied { reason: "no_grant" },
-                    SnapshotRefusalReason::NoGrant,
-                )
-            }
-            Err(
-                error @ (crate::authorization::AuthorizationError::NoGrant
-                | crate::authorization::AuthorizationError::NoGrantForAction { .. }),
-            ) => (
-                map_authorization_error(error),
-                SnapshotRefusalReason::NoGrant,
-            ),
-            Err(error @ crate::authorization::AuthorizationError::OriginScope { .. }) => (
-                map_authorization_error(error),
-                SnapshotRefusalReason::OriginScope,
-            ),
-            Err(error) => return Err(map_authorization_error(error)),
-        };
-        drop(grants);
-        self.record_snapshot_refusal(identity, live_url, reason)
-            .await?;
-        Err(error)
+        let decision = grants
+            .authorize_document(request, &origin, document.network.is_public(&origin))
+            .map_err(map_authorization_error)?;
+        grants
+            .commit(&decision)
+            .map_err(|_| BrowserError::AuthorizationDenied { reason: "no_grant" })?;
+        Ok(decision.reads_public_frames_only())
     }
 
     /// Refuse a completed capture whose page committed any navigation while
@@ -3081,10 +1619,7 @@ impl BrowserPlane {
     /// loader -- refuses, even a same-origin or same-document one. The
     /// captured content is dropped by the caller; this records the refusal and
     /// closes the already-dispatched journal entry as denied.
-    async fn confirm_read_document(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
+    fn confirm_read_document(
         authorized: &CommittedDocument,
         live_after: Result<CommittedDocument, crate::browser_session::NavigationDriveError>,
     ) -> Result<(), BrowserError> {
@@ -3092,24 +1627,10 @@ impl BrowserPlane {
         if live_after == *authorized {
             return Ok(());
         }
-        let error = BrowserError::PageNavigatedDuringRead {
+        Err(BrowserError::PageNavigatedDuringRead {
             authorized_origin: origin_from_url(&authorized.url),
             live_origin: origin_from_url(&live_after.url),
-        };
-        self.record_snapshot_refusal(
-            identity,
-            &live_after.url,
-            SnapshotRefusalReason::PageNavigatedDuringRead,
-        )
-        .await?;
-        self.finalize(
-            identity,
-            capability,
-            Outcome::Denied,
-            error.detail().unwrap_or(Value::Null),
-        )
-        .await?;
-        Err(error)
+        })
     }
 
     /// Retain a completed extraction observation supplied by the CDP adapter.
@@ -3409,37 +1930,6 @@ impl BrowserPlane {
         Ok((reply, ref_count))
     }
 
-    /// Close an already-committed action that `check_snapshot_document`
-    /// stopped before any input. When the page no longer shows the snapshot's
-    /// document, the action is journaled with the stale-snapshot outcome, the
-    /// same outcome a click gets when its target's form classification
-    /// changed since the snapshot. A failure to read the page is left to the
-    /// ordinary error path.
-    async fn refuse_moved_page<T>(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
-        drive_result: Result<T, BrowserError>,
-    ) -> Result<T, BrowserError> {
-        let error = match drive_result {
-            Ok(result) => return Ok(result),
-            Err(error) => error,
-        };
-        if matches!(
-            error,
-            BrowserError::PageChangedSinceSnapshot { .. } | BrowserError::StaleSnapshot { .. }
-        ) {
-            self.finalize(
-                identity,
-                capability,
-                Outcome::StaleSnapshot,
-                error.detail().unwrap_or_else(|| json!({})),
-            )
-            .await?;
-        }
-        Err(error)
-    }
-
     async fn unpin_snapshot(&self, identity: &RouteIdentity, snapshot_id: &str) {
         let mut state = self.state.lock().await;
         if let Some(context) = state.contexts.get_mut(&identity.conversation_key) {
@@ -3570,7 +2060,7 @@ impl BrowserPlane {
             )
         };
 
-        let reservation = self.reserve(identity, BrowserCapability::ClickPoint).await;
+        let reservation = self.admit_operation(identity, BrowserCapability::ClickPoint);
         let mut session_operation = match reservation {
             Ok(Some(operation)) => operation,
             Ok(None) => {
@@ -3631,7 +2121,7 @@ impl BrowserPlane {
             Err(_) => {
                 self.unpin_snapshot(identity, snapshot_id).await;
                 return Err(BrowserError::Internal {
-                    reason_code: JournalReasonCode::InternalFailure,
+                    reason_code: FailureCode::InternalFailure,
                 });
             }
         };
@@ -3680,16 +2170,7 @@ impl BrowserPlane {
             self.unpin_snapshot(identity, snapshot_id).await;
             return Err(map_authorization_error(error));
         }
-        self.remember_authorization(
-            identity,
-            authorization.as_ref().expect("authorization succeeded"),
-        )
-        .await;
-        if let Err(error) = self.commit(identity, BrowserCapability::ClickPoint).await {
-            session_operation.finish();
-            self.unpin_snapshot(identity, snapshot_id).await;
-            return Err(error);
-        }
+        activity::at(&source_origin);
         self.note_page_input(
             identity,
             source_document.as_ref(),
@@ -3735,15 +2216,26 @@ impl BrowserPlane {
                     }
                 }
             }
-            let result = session_operation.click_point_classified(
-                &route_key,
-                position,
-                document_epoch,
-                &source_origin,
-                &classification,
-                deadline_ms,
-                &mut input_dispatched,
-            );
+            let result = click::retry_moved_click(Some(&classification), |retrying| {
+                if retrying
+                    && check_snapshot_document(
+                        source_document.as_ref(),
+                        session_operation.committed_document(&route_key, deadline_ms),
+                    )
+                    .is_err()
+                {
+                    return Err(crate::browser_session::ClickDriveError::ClassificationChanged);
+                }
+                session_operation.click_point_classified(
+                    &route_key,
+                    position,
+                    document_epoch,
+                    &source_origin,
+                    &classification,
+                    deadline_ms,
+                    &mut input_dispatched,
+                )
+            });
             let result = match result {
                 Err(crate::browser_session::ClickDriveError::Navigation(error))
                     if navigation::page_moved_since_picture(&error) =>
@@ -3760,15 +2252,13 @@ impl BrowserPlane {
             Err(_) => {
                 self.unpin_snapshot(identity, snapshot_id).await;
                 return Err(BrowserError::Internal {
-                    reason_code: JournalReasonCode::InternalFailure,
+                    reason_code: FailureCode::InternalFailure,
                 });
             }
         };
         session_operation.finish();
         self.unpin_snapshot(identity, snapshot_id).await;
-        let drive_result = self
-            .refuse_moved_page(identity, BrowserCapability::ClickPoint, drive_result)
-            .await?;
+        let drive_result = drive_result?;
         let mut response = match drive_result {
             Ok(outcome) => self.click_reply(identity, outcome).await,
             Err(crate::browser_session::ClickDriveError::OutsideViewportAfterScroll(refusal)) => {
@@ -3788,11 +2278,12 @@ impl BrowserPlane {
             Err(crate::browser_session::ClickDriveError::Navigation(error)) => {
                 return Err(map_navigation_drive_error(error));
             }
+            Err(crate::browser_session::ClickDriveError::TargetChanged { remedy, focused }) => {
+                return Err(BrowserError::TargetChanged { remedy, focused });
+            }
         };
 
         response["activated_element"] = activated_element;
-        self.finish_click(identity, BrowserCapability::ClickPoint, &response)
-            .await?;
         Ok(response)
     }
 
@@ -3803,7 +2294,7 @@ impl BrowserPlane {
     ) -> Result<Value, BrowserError> {
         let object = self.validate_request(args, &["deadline_ms"]).await?;
         let deadline = optional_integer(object, "deadline_ms", 0, 30_000)?.unwrap_or(30_000);
-        let _session_operation = self.reserve(identity, BrowserCapability::WaitFor).await?;
+        let _session_operation = self.admit_operation(identity, BrowserCapability::WaitFor)?;
         let mut state = self.state.lock().await;
         if let Some(events) = state.late_events.get_mut(&identity.conversation_key) {
             if let Some(event) = events.pop_front() {
@@ -4072,7 +2563,8 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
             result_schema: json!({"type":"object","required":["outcome"],"additionalProperties":false,"properties":{
                 "outcome":{"type":"string","enum":["presented","login_pending","login_observed","handoff_expired","handoff_interrupted","closed_by_caller","no_session","origin_mismatch","handoff_open","present_failed","internal_failure"]},
                 "origin":{"type":"string"},"expires_in_ms":{"type":"integer"},
-                "current_origin":{"type":"string"},"remedy":{"type":"string"},"error_text":{"type":"string"}
+                "current_origin":{"type":"string"},"remedy":{"type":"string"},"error_text":{"type":"string"},
+                "detail":{"type":"object","required":["reason_code"],"additionalProperties":false,"properties":{"reason_code":{"type":"string","enum":["window_closed"]}}}
             }}),
         },
         BrowserToolDefinition {
@@ -4081,7 +2573,7 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
             request_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             result_schema: json!({"type":"object","required":["outcome"],"additionalProperties":false,"properties":{
                 "outcome":{"type":"string","enum":["resumed","no_handoff","internal_failure"]},
-                "handoff":{"type":"string","enum":["login_observed","expired","closed_by_caller"]},
+                "handoff":{"type":"string","enum":["login_observed","expired","closed_by_caller","window_closed"]},
                 "origin":{"type":"string"},"remedy":{"type":"string"}
             }}),
         },
@@ -4206,6 +2698,7 @@ fn refusal_detail_schema() -> Value {
             "decision":string_schema(),
             "reason_code":string_schema(),
             "navigation_sent":boolean_schema(),
+            "dispatched":boolean_schema(),
             "step":string_schema(),
             "command_sent":boolean_schema(),
             "reason":string_schema(),
@@ -4338,6 +2831,8 @@ pub(crate) fn browser_result_outcome_schema() -> Value {
         "ref_ambiguous",
         "classification_unavailable",
         "element_intercepted",
+        "target_moved",
+        "target_changed",
         "outside_viewport_after_scroll",
         "point_outside_viewport",
         "invalid_coordinates",
@@ -4366,6 +2861,7 @@ fn reply_schema(mut properties: Value, required: &[&str]) -> Value {
     properties.insert("outcome".into(), browser_result_outcome_schema());
     properties.insert("browser".into(), enum_schema(&["user"]));
     properties.insert("remedy".into(), string_schema());
+    properties.insert("effect_status".into(), enum_schema(&["not_dispatched"]));
     properties.insert("detail".into(), refusal_detail_schema());
     properties.insert("context".into(), context_result_schema());
     properties.insert("origin".into(), string_schema());
@@ -5370,12 +3866,6 @@ fn required_signed_integer(object: &Map<String, Value>, field: &str) -> Result<i
     }
     Ok(value as i128)
 }
-fn refusal_ring_config() -> RefusalRingConfig {
-    RefusalRingConfig {
-        records_per_caller: DEFAULT_REFUSAL_RECORDS_PER_CALLER,
-    }
-}
-
 fn map_authorization_error(error: crate::authorization::AuthorizationError) -> BrowserError {
     match error {
         crate::authorization::AuthorizationError::NoGrant => {
@@ -5433,7 +3923,7 @@ fn map_authorization_error(error: crate::authorization::AuthorizationError) -> B
             }
         }
         _ => BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         },
     }
 }
@@ -5482,84 +3972,6 @@ fn origin_from_url(url: &str) -> String {
 }
 /// Durable refusal details describe the decision, not the page under the mouse.
 /// Accessible names can contain private page text and must not enter the journal.
-fn journal_refusal_detail(error: &BrowserError) -> Value {
-    let mut detail = error.detail().unwrap_or_else(|| json!({}));
-    if let Some(object) = detail.as_object_mut() {
-        object.remove("hit_name");
-        object.insert("outcome".into(), json!(error.outcome()));
-    }
-    url_privacy::urls_to_origins(&mut detail);
-    detail
-}
-
-fn journal_outcome(error: &BrowserError) -> Outcome {
-    match error {
-        BrowserError::InvalidRequest { .. }
-        | BrowserError::TypeField { .. }
-        | BrowserError::SeverityBelowFloor { .. } => Outcome::InvalidRequest,
-        BrowserError::AuthorizationDenied { .. }
-        | BrowserError::AuthorizationOriginScope { .. }
-        | BrowserError::AuthorizationNoGrantForAction { .. }
-        | BrowserError::EmbeddedLocalPage { .. }
-        | BrowserError::AuthorizationSeverityInsufficient { .. }
-        | BrowserError::HazardNotDisclosed { .. }
-        | BrowserError::PageNavigatedDuringRead { .. } => Outcome::Denied,
-        BrowserError::StaleSnapshot { .. }
-        | BrowserError::PageChangedSinceSnapshot { .. }
-        | BrowserError::RefNotFound { .. }
-        | BrowserError::RefAmbiguous { .. } => Outcome::StaleSnapshot,
-        BrowserError::ClassificationUnavailable(_)
-        | BrowserError::Intercepted(_)
-        | BrowserError::ElementIntercepted
-        | BrowserError::OutsideViewportAfterScroll { .. }
-        | BrowserError::PointOutsideViewport { .. }
-        | BrowserError::InvalidCoordinates { .. }
-        | BrowserError::PageKeptChanging
-        | BrowserError::ImageTooLarge { .. } => Outcome::InvalidRequest,
-        BrowserError::NoSession
-        | BrowserError::BrowserLaunchPending
-        | BrowserError::HumanInControl { .. }
-        | BrowserError::Internal { .. }
-        | BrowserError::CdpStepFailure { .. }
-        | BrowserError::ZoomStepFailure { .. }
-        | BrowserError::SessionStateUnavailable
-        | BrowserError::BrowserCrashed
-        | BrowserError::NotSettled { .. }
-        | BrowserError::NavigationFailed { .. }
-        | BrowserError::NavigationPolicyRejected { .. } => Outcome::InternalError,
-        BrowserError::CommandTimeout { .. }
-        | BrowserError::TypeNotReady(..)
-        | BrowserError::NavigateNotReady { .. } => Outcome::InvalidRequest,
-        // Screenshot and read refusals of a tab in a fill window are
-        // decided before any journal entry is reserved; a fill writes none.
-        BrowserError::FillRefused(_) => Outcome::Denied,
-    }
-}
-/// One journal capability per browser capability, with no collapsing.
-///
-/// The three observations used to fold onto Navigate, so a read of a page in a
-/// durable profile persisted as a page load. That is worse than not recording
-/// it: an absent entry is honest about being absent, and a wrong one is read as
-/// authoritative -- permanently, since the journal directory is enrolled for
-/// fleet backup.
-fn journal_capability(capability: BrowserCapability) -> JournalCapability {
-    match capability {
-        BrowserCapability::Navigate => JournalCapability::Navigate,
-        BrowserCapability::Click => JournalCapability::Click,
-        BrowserCapability::Type => JournalCapability::Type,
-        BrowserCapability::ClickPoint => JournalCapability::ClickPoint,
-        BrowserCapability::Snapshot => JournalCapability::Snapshot,
-        BrowserCapability::Screenshot => JournalCapability::Screenshot,
-        BrowserCapability::Scroll => JournalCapability::Scroll,
-        BrowserCapability::WaitFor => JournalCapability::WaitFor,
-    }
-}
-fn map_journal_error(error: JournalError) -> BrowserError {
-    BrowserError::Internal {
-        reason_code: error.reason_code,
-    }
-}
-
 fn map_point_drive_error(error: crate::browser_session::NavigationDriveError) -> BrowserError {
     if navigation::page_moved_since_picture(&error) {
         return BrowserError::StaleSnapshot {
@@ -5571,6 +3983,14 @@ fn map_point_drive_error(error: crate::browser_session::NavigationDriveError) ->
 
 fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveError) -> BrowserError {
     match error {
+        crate::browser_session::NavigationDriveError::WindowClosed => BrowserError::WindowClosed,
+        crate::browser_session::NavigationDriveError::TargetMoved => BrowserError::TargetMoved,
+        crate::browser_session::NavigationDriveError::ClickUnconfirmed => {
+            BrowserError::ClickUnconfirmed
+        }
+        crate::browser_session::NavigationDriveError::ClosedDuringNavigation => {
+            BrowserError::ClosedDuringNavigation
+        }
         crate::browser_session::NavigationDriveError::NavigateNotReady {
             reason_code,
             navigation_sent,
@@ -5591,7 +4011,7 @@ fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveErro
         crate::browser_session::NavigationDriveError::Unavailable
         | crate::browser_session::NavigationDriveError::ConnectorFailure => {
             BrowserError::Internal {
-                reason_code: JournalReasonCode::ConnectorFailure,
+                reason_code: FailureCode::ConnectorFailure,
             }
         }
         crate::browser_session::NavigationDriveError::CommandDeadline {
@@ -5608,7 +4028,7 @@ fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveErro
         crate::browser_session::NavigationDriveError::CdpFailure
         | crate::browser_session::NavigationDriveError::CommandFailed { .. } => {
             BrowserError::Internal {
-                reason_code: JournalReasonCode::CdpFailure,
+                reason_code: FailureCode::CdpFailure,
             }
         }
         crate::browser_session::NavigationDriveError::StateUnavailable => {
@@ -5632,7 +4052,7 @@ fn map_snapshot_error(error: SnapshotError) -> BrowserError {
             BrowserError::RefAmbiguous { candidate_count }
         }
         SnapshotError::RetentionFull => BrowserError::Internal {
-            reason_code: JournalReasonCode::ResultSerializationLimit,
+            reason_code: FailureCode::ResultSerializationLimit,
         },
         SnapshotError::EpochOverflow
         | SnapshotError::BoundExceeded
@@ -5641,7 +4061,7 @@ fn map_snapshot_error(error: SnapshotError) -> BrowserError {
         | SnapshotError::IdentityOutOfBounds
         | SnapshotError::Serialization
         | SnapshotError::Teardown => BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         },
     }
 }
@@ -5658,7 +4078,7 @@ fn map_coordinate_error(error: CoordinateError) -> BrowserError {
             bound_bytes,
         },
         CoordinateError::CdpFailure => BrowserError::Internal {
-            reason_code: JournalReasonCode::CdpFailure,
+            reason_code: FailureCode::CdpFailure,
         },
     }
 }
@@ -5760,121 +4180,13 @@ mod tests {
         let plane = BrowserPlane::new();
         let mut state = plane.state.lock().await;
         for _ in 0..8192 {
-            BrowserPlane::op(&mut state, "conversation", Operation::Reserve);
+            BrowserPlane::op(&mut state, "conversation", Operation::CdpObserve);
         }
         assert_eq!(state.operations.len(), 4096);
         assert!(state
             .operations
             .iter()
-            .all(|(_, op)| *op == Operation::Reserve));
-    }
-
-    #[tokio::test]
-    async fn audit_browser_invocation_history_is_bounded_and_errors_still_finalize() {
-        let plane = BrowserPlane::new();
-        let route = identity();
-        for _ in 0..1024 {
-            plane
-                .reserve_journal(&route, BrowserCapability::Click, false)
-                .await
-                .unwrap();
-            plane
-                .commit(&route, BrowserCapability::Click)
-                .await
-                .unwrap();
-            plane
-                .finalize(
-                    &route,
-                    BrowserCapability::Click,
-                    Outcome::Success,
-                    json!({}),
-                )
-                .await
-                .unwrap();
-        }
-        assert_eq!(plane.invocation_outcomes_for_test(&route).await.len(), 256);
-        let start = plane.state.lock().await.operation_sequence;
-        plane
-            .reserve_journal(&route, BrowserCapability::Click, false)
-            .await
-            .unwrap();
-        plane
-            .commit(&route, BrowserCapability::Click)
-            .await
-            .unwrap();
-        {
-            let mut state = plane.state.lock().await;
-            for _ in 0..8192 {
-                BrowserPlane::op(
-                    &mut state,
-                    "other-conversation",
-                    Operation::FinalizeRejected,
-                );
-            }
-        }
-        plane
-            .terminal_on_error(
-                &route,
-                BrowserCapability::Click,
-                start,
-                &BrowserError::ElementIntercepted,
-            )
-            .await;
-        assert!(plane
-            .invocation_outcomes_for_test(&route)
-            .await
-            .iter()
-            .all(|(_, result)| result.is_some()));
-        assert_eq!(
-            plane.operation_log().await.last().unwrap(),
-            &(route.conversation_key, Operation::FinalizeDispatched)
-        );
-    }
-
-    #[tokio::test]
-    async fn audit_browser_unfinished_invocations_bound_admission_without_eviction() {
-        let plane = BrowserPlane::new();
-        let route = identity();
-        for _ in 0..256 {
-            plane
-                .reserve_journal(&route, BrowserCapability::Click, false)
-                .await
-                .unwrap();
-        }
-        assert!(plane
-            .reserve_journal(&route, BrowserCapability::Click, false)
-            .await
-            .is_err());
-        let outcomes = plane.invocation_outcomes_for_test(&route).await;
-        assert_eq!(outcomes.len(), 256);
-        assert!(outcomes.iter().all(|(_, outcome)| outcome.is_none()));
-    }
-
-    #[tokio::test]
-    async fn audit_browser_ended_contexts_and_invocations_are_released() {
-        let plane = BrowserPlane::new();
-        for n in 0..128 {
-            let mut route = identity();
-            route.conversation_key = format!("conversation-{n}");
-            plane.open_context(route.clone()).await.unwrap();
-            plane
-                .reserve_journal(&route, BrowserCapability::Click, false)
-                .await
-                .unwrap();
-            plane
-                .finalize(
-                    &route,
-                    BrowserCapability::Click,
-                    Outcome::Success,
-                    json!({}),
-                )
-                .await
-                .unwrap();
-            plane.end_context(&route, false).await;
-            let state = plane.state.lock().await;
-            assert!(state.contexts.is_empty());
-            assert!(state.invocations.is_empty());
-        }
+            .all(|(_, op)| *op == Operation::CdpObserve));
     }
 
     #[tokio::test]
@@ -5920,6 +4232,7 @@ mod tests {
             ),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let records = [AxRecord {
@@ -5985,6 +4298,7 @@ mod tests {
             ),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let ax = |reference: &str| AxRecord {
@@ -6250,6 +4564,7 @@ mod tests {
                 backend_identity: None,
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Err(crate::classification::ClassificationUnavailable::NotCaptured),
             })
             .collect();
@@ -6326,6 +4641,7 @@ mod tests {
                 backend_identity: None,
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Err(crate::classification::ClassificationUnavailable::NotCaptured),
             })
             .collect();
@@ -6458,81 +4774,6 @@ mod tests {
         assert!(context.refs.shown("e4").is_none());
     }
 
-    /// Each browser capability maps to its OWN journal capability.
-    ///
-    /// Asserting the mapping rather than the enum, which is the mistake I made
-    /// first: a test over `Capability::as_str` checks that the names differ
-    /// from each other and never calls the function that decides which name a
-    /// dispatch gets. Restoring the old fold -- Snapshot onto Navigate -- left
-    /// that test green, because the enum was still correct and the mapping was
-    /// not what it examined.
-    ///
-    /// The pairs are literals so a mapping change cannot satisfy this by moving
-    /// both sides at once, and the injectivity check is what actually catches a
-    /// fold, since a fold produces a duplicate rather than a wrong name.
-    #[test]
-    fn every_browser_capability_journals_under_its_own_name() {
-        use std::collections::BTreeSet;
-
-        let pairs = [
-            (BrowserCapability::Navigate, JournalCapability::Navigate),
-            (BrowserCapability::Click, JournalCapability::Click),
-            (BrowserCapability::ClickPoint, JournalCapability::ClickPoint),
-            (BrowserCapability::Snapshot, JournalCapability::Snapshot),
-            (BrowserCapability::Screenshot, JournalCapability::Screenshot),
-            (BrowserCapability::Scroll, JournalCapability::Scroll),
-            (BrowserCapability::WaitFor, JournalCapability::WaitFor),
-        ];
-
-        let mut journaled = BTreeSet::new();
-        for (browser, expected) in pairs {
-            let actual = journal_capability(browser);
-            assert_eq!(
-                actual, expected,
-                "{browser:?} journals as {actual:?}, not as itself"
-            );
-            assert!(
-                journaled.insert(actual.as_str()),
-                "{browser:?} shares a journal name with another capability"
-            );
-        }
-        assert_eq!(
-            journaled.len(),
-            7,
-            "a browser capability was added without a journal name of its own"
-        );
-    }
-
-    /// An observation records no action, and an actuation records one.
-    ///
-    /// Both directions, because asserting only the None side passes if every
-    /// capability returns None, which would empty the record of every action
-    /// this journal exists to hold.
-    #[test]
-    fn only_actuating_capabilities_record_an_action() {
-        for capability in [
-            JournalCapability::Snapshot,
-            JournalCapability::Screenshot,
-            JournalCapability::WaitFor,
-        ] {
-            assert!(
-                journal_action(capability).is_none(),
-                "{capability:?} is an observation and performs no action"
-            );
-        }
-        for capability in [
-            JournalCapability::Navigate,
-            JournalCapability::Click,
-            JournalCapability::ClickPoint,
-            JournalCapability::Type,
-            JournalCapability::Scroll,
-        ] {
-            assert!(
-                journal_action(capability).is_some(),
-                "{capability:?} actuates and must record what it did"
-            );
-        }
-    }
     use super::*;
     use serde_json::json;
 
@@ -6979,7 +5220,7 @@ mod tests {
             (
                 "internal_error",
                 BrowserError::Internal {
-                    reason_code: JournalReasonCode::InternalFailure,
+                    reason_code: FailureCode::InternalFailure,
                 },
                 "internal_error",
                 "This tool hit an internal error, so it isn't certain what was done. Take a snapshot before you act again. If the same call fails again, stop and tell the person, with the code below.",
@@ -7113,6 +5354,42 @@ mod tests {
         assert_eq!(reply["remedy"], "The form or target changed since the last read. Take a new snapshot and use its snapshot_id and refs.");
     }
 
+    #[tokio::test]
+    async fn target_changed_counts_as_safe_to_repeat() {
+        for focused in [false, true] {
+            let reply = BrowserPlane::new()
+                .result(
+                    &identity(),
+                    Err(BrowserError::TargetChanged {
+                        remedy: "this control says \"Following\" now, not \"Follow\"".into(),
+                        focused,
+                    }),
+                )
+                .await;
+            validate_browser_result(CLICK, &reply)
+                .unwrap_or_else(|error| panic!("{error:?}: {reply}"));
+            assert_eq!(reply["detail"]["dispatched"], focused, "{reply}");
+            assert_eq!(
+                reply["effect_status"],
+                if focused {
+                    "effect_indeterminate"
+                } else {
+                    "not_dispatched"
+                },
+                "{reply}"
+            );
+            assert_eq!(
+                reply["outcome"],
+                if focused {
+                    "dispatch_outcome_unknown"
+                } else {
+                    "target_changed"
+                },
+                "{reply}"
+            );
+        }
+    }
+
     /// One name per `BrowserError` variant. The match has no catch-all, so a
     /// new variant does not compile until it is named here, and the guard
     /// below then refuses to pass until `every_browser_error` samples it.
@@ -7121,6 +5398,7 @@ mod tests {
             BrowserError::InvalidRequest { .. } => "InvalidRequest",
             BrowserError::TypeField { .. } => "TypeField",
             BrowserError::NoSession => "NoSession",
+            BrowserError::WindowClosed => "WindowClosed",
             BrowserError::BrowserLaunchPending => "BrowserLaunchPending",
             BrowserError::HumanInControl { .. } => "HumanInControl",
             BrowserError::StaleSnapshot { .. } => "StaleSnapshot",
@@ -7157,10 +5435,14 @@ mod tests {
             BrowserError::Internal { .. } => "Internal",
             BrowserError::SessionStateUnavailable => "SessionStateUnavailable",
             BrowserError::FillRefused(_) => "FillRefused",
+            BrowserError::TargetMoved => "TargetMoved",
+            BrowserError::TargetChanged { .. } => "TargetChanged",
+            BrowserError::ClickUnconfirmed => "ClickUnconfirmed",
+            BrowserError::ClosedDuringNavigation => "ClosedDuringNavigation",
         }
     }
 
-    const BROWSER_ERROR_VARIANTS: usize = 36;
+    const BROWSER_ERROR_VARIANTS: usize = 38;
 
     /// A sample of every `BrowserError` variant, with one more sample for
     /// each case `remedy` words differently (a reason code, a sent flag, a
@@ -7181,6 +5463,10 @@ mod tests {
         };
         let origin = || "https://example.test".to_string();
         let mut errors = vec![
+            BrowserError::TargetChanged {
+                remedy: "Nothing was pressed: this control says \"Following\" now, not \"Follow\". Read the page and choose again.".into(),
+                focused: false,
+            },
             BrowserError::InvalidRequest {
                 field: "url".into(),
                 reason_code: "wrong_type",
@@ -7194,6 +5480,7 @@ mod tests {
                 reason_code: "credential_input_unsupported",
             },
             BrowserError::NoSession,
+            BrowserError::WindowClosed,
             BrowserError::BrowserLaunchPending,
             BrowserError::HumanInControl {
                 origin: origin(),
@@ -7296,7 +5583,7 @@ mod tests {
             },
             BrowserError::BrowserCrashed,
             BrowserError::Internal {
-                reason_code: JournalReasonCode::InternalFailure,
+                reason_code: FailureCode::InternalFailure,
             },
             BrowserError::SessionStateUnavailable,
         ];
@@ -7525,6 +5812,7 @@ mod tests {
                 ),
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Err(ClassificationUnavailable::NotCaptured),
             };
         let mut records = vec![AxRecord {
@@ -7774,6 +6062,19 @@ mod tests {
                 json!({"vendor":"cloudflare","evidence":"cf-mitigated: challenge"}),
             );
         assert!(validate_browser_result(NAVIGATE, &present).is_ok());
+    }
+
+    #[test]
+    fn browser_handoff_schemas_accept_the_window_closed_replies() {
+        assert!(validate_browser_result(
+            crate::management::PRESENT,
+            &json!({"outcome":"no_session","detail":{"reason_code":"window_closed"}}),
+        )
+        .is_ok());
+        assert!(validate_browser_result(
+            crate::management::RESUME,
+            &json!({"outcome":"resumed","handoff":"window_closed","origin":"https://login.example"}),
+        ).is_ok());
     }
 
     #[test]

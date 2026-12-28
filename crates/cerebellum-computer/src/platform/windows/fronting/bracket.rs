@@ -60,6 +60,7 @@ trait Desktop: Send + Sync + 'static {
     fn pid(&self, window: &Self::Window) -> u32;
     fn current(&self, window: &Self::Window) -> bool;
     fn safe_integrity(&self, window: &Self::Window) -> bool;
+    fn previous_integrity_stop(&self, window: &Self::Window) -> Option<BracketStop>;
     fn activate(&self, window: &Self::Window) -> bool;
 
     fn target_ready(&self, window: &Self::Window) -> bool {
@@ -127,6 +128,11 @@ impl Desktop for NativeDesktop {
     }
     fn safe_integrity(&self, window: &Binding) -> bool {
         window.safe_integrity()
+    }
+    fn previous_integrity_stop(&self, window: &Binding) -> Option<BracketStop> {
+        // The native admission already checked for elevation. These rechecks
+        // run with the observer active, possibly between pieces that posted.
+        (!window.safe_integrity()).then_some(BracketStop::ObserverUnavailable)
     }
     fn activate(&self, window: &Binding) -> bool {
         let accepted = set_foreground_window(window.number);
@@ -201,14 +207,25 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
             None
         }
     }
-    fn request_front(&mut self, pid: u32) -> bool {
-        self.request_front_while(pid, &mut || true)
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // HookedHost authorizes fronting before calling request_front.
+        false
     }
-    fn request_front_while(&mut self, pid: u32, permitted: &mut dyn FnMut() -> bool) -> bool {
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
+        let mut leave = Some(leave);
+        self.request_front_while(pid, &mut || leave.take())
+    }
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         self.denied = false;
         if pid != self.desk.pid(&self.target)
             || !self.safe_to_start()
-            || !permitted()
+            || !self.observer.may_front()
+            || permitted().is_none()
+            // Asking takes time, and the person may have begun to type meanwhile.
             || !self.observer.may_front()
         {
             return false;
@@ -456,9 +473,9 @@ fn run<D: Desktop>(
     let Some(previous) = desk.foreground().and_then(|hwnd| desk.bind(hwnd)) else {
         return refused(hooks, BracketStop::PreviousUnknown);
     };
-    if !desk.safe_integrity(&previous) {
+    if let Some(stop) = desk.previous_integrity_stop(&previous) {
         cerebellum_windows::desk_note!("input_observer.preflight", "refused=previous_integrity");
-        return refused(hooks, BracketStop::ObserverUnavailable);
+        return refused(hooks, stop);
     }
     let target = Arc::new(target()?);
     if desk.pid(&previous) == plan.target_pid && desk.number(&previous) != desk.number(&target) {
@@ -539,6 +556,26 @@ pub(in crate::platform::windows) enum PreflightRefusal {
     Changed,
 }
 
+impl PreflightRefusal {
+    fn bracket_stop(self) -> BracketStop {
+        match self {
+            Self::Elevated => BracketStop::AdministratorWindow,
+            Self::UnboundForeground => BracketStop::PreviousUnknown,
+            Self::UnsafeDesktop | Self::UnreadableIntegrity | Self::Changed => {
+                BracketStop::ObserverUnavailable
+            }
+        }
+    }
+}
+
+fn integrity_refusal(integrity: TokenIntegrity) -> Option<PreflightRefusal> {
+    match integrity {
+        TokenIntegrity::Safe => None,
+        TokenIntegrity::Elevated => Some(PreflightRefusal::Elevated),
+        TokenIntegrity::Unreadable => Some(PreflightRefusal::UnreadableIntegrity),
+    }
+}
+
 fn foreground_preflight<const CONFIRM_ELEVATION: bool, W>(
     desktop_safe: impl FnOnce() -> bool,
     read_foreground: impl FnOnce() -> Option<W>,
@@ -549,19 +586,19 @@ fn foreground_preflight<const CONFIRM_ELEVATION: bool, W>(
         return Err(PreflightRefusal::UnsafeDesktop);
     }
     let previous = read_foreground().ok_or(PreflightRefusal::UnboundForeground)?;
-    match integrity(&previous) {
-        TokenIntegrity::Unreadable => return Err(PreflightRefusal::UnreadableIntegrity),
-        TokenIntegrity::Elevated => {
-            // An action is refused here either way. The desk check run by a
-            // person also reports which window was refused, so it asks whether
-            // the elevated window is still the one in front.
-            return Err(if CONFIRM_ELEVATION && !is_foreground(&previous) {
+    if let Some(refusal) = integrity_refusal(integrity(&previous)) {
+        // A caller asking what is in front now needs to confirm that the window
+        // whose token was read is still there. A caller refusing to post does not.
+        return Err(
+            if CONFIRM_ELEVATION
+                && refusal == PreflightRefusal::Elevated
+                && !is_foreground(&previous)
+            {
                 PreflightRefusal::Changed
             } else {
-                PreflightRefusal::Elevated
-            });
-        }
-        TokenIntegrity::Safe => {}
+                refusal
+            },
+        );
     }
     if !is_foreground(&previous) {
         return Err(PreflightRefusal::Changed);
@@ -608,26 +645,29 @@ pub(in crate::platform::windows) fn run_native(
     // subscribing to input or sending probes.
     let previous = match native_preflight::<false>(Instant::now() + IDENTITY_BOUND) {
         Ok(previous) => previous,
-        Err(PreflightRefusal::UnsafeDesktop) => {
-            cerebellum_windows::desk_note!("input_observer.preflight", "refused=unsafe_desktop");
-            return refuse(hooks, BracketStop::ObserverUnavailable);
-        }
-        Err(PreflightRefusal::UnboundForeground) => {
-            return refuse(hooks, BracketStop::PreviousUnknown);
-        }
-        Err(PreflightRefusal::UnreadableIntegrity | PreflightRefusal::Elevated) => {
-            cerebellum_windows::desk_note!(
-                "input_observer.preflight",
-                "refused=previous_integrity"
-            );
-            return refuse(hooks, BracketStop::ObserverUnavailable);
-        }
-        Err(PreflightRefusal::Changed) => {
-            cerebellum_windows::desk_note!(
-                "input_observer.preflight",
-                "refused=foreground_changed"
-            );
-            return refuse(hooks, BracketStop::ObserverUnavailable);
+        Err(refusal) => {
+            match refusal {
+                PreflightRefusal::UnsafeDesktop => {
+                    cerebellum_windows::desk_note!(
+                        "input_observer.preflight",
+                        "refused=unsafe_desktop"
+                    );
+                }
+                PreflightRefusal::UnboundForeground => {}
+                PreflightRefusal::UnreadableIntegrity | PreflightRefusal::Elevated => {
+                    cerebellum_windows::desk_note!(
+                        "input_observer.preflight",
+                        "refused=previous_integrity"
+                    );
+                }
+                PreflightRefusal::Changed => {
+                    cerebellum_windows::desk_note!(
+                        "input_observer.preflight",
+                        "refused=foreground_changed"
+                    );
+                }
+            }
+            return refuse(hooks, refusal.bracket_stop());
         }
     };
     let picture = matches!(&work, NativeWork::Read(_));
@@ -754,14 +794,7 @@ pub(in crate::platform::windows) fn run_native(
             hooks,
             cancelled,
             Work::Dispatch(&mut |binding, observed| {
-                input.post(
-                    index,
-                    binding,
-                    &observer,
-                    observed.deadline_ms,
-                    observed.cutoff,
-                    observed.cancelled,
-                )
+                input.post(index, binding, &observer, observed)
             }),
         );
         pieces.set(input.pieces());
@@ -832,6 +865,27 @@ fn run_watched_pieces(
     report
 }
 
+/// How often the app may come forward for one piece without a key being sent. A busy
+/// computer can take so long for it that nothing fits before the person's window has to
+/// go back. That is no reason to leave a text half typed.
+const FRONTS_FOR_ONE_PIECE: usize = 4;
+
+/// Whether a piece ended before its first key only because its time in front was over,
+/// and the person's window is back.
+fn came_too_late(piece: &BracketReport) -> bool {
+    piece.posts_returned == 0
+        && piece.units_posted == 0
+        && matches!(
+            piece.restore,
+            RestoreStatus::Restored | RestoreStatus::NotNeeded
+        )
+        && match &piece.stop {
+            Some(BracketStop::BoundExceeded) => true,
+            Some(BracketStop::PostFailed(failure)) => super::pieces::came_too_late(failure),
+            _ => false,
+        }
+}
+
 fn run_pieces(
     count: impl Fn() -> usize,
     hooks: &mut dyn FrontedDispatchHooks,
@@ -840,19 +894,29 @@ fn run_pieces(
 ) -> Result<BracketReport, DriverError> {
     let mut report = refusal(BracketStop::Cancelled);
     let mut index = 0;
+    let mut fronts = 0;
     while index < count() {
         if let Some(stop) = stop() {
             report.stop = Some(stop);
             break;
         }
-        if index != 0
-            && report.restore == RestoreStatus::Restored
-            && !hooks.prepare_next_windows_piece()
-        {
+        // The app was in front before, for an earlier piece or for this one.
+        if report.restore == RestoreStatus::Restored && !hooks.prepare_next_windows_piece() {
             report.stop = Some(BracketStop::Cancelled);
             break;
         }
-        combine(&mut report, run_one(index, hooks)?);
+        let mut piece = run_one(index, hooks)?;
+        fronts += 1;
+        if came_too_late(&piece) {
+            piece.stop = (fronts == FRONTS_FOR_ONE_PIECE).then_some(BracketStop::BoundExceeded);
+            combine(&mut report, piece);
+            if report.stop.is_some() {
+                break;
+            }
+            continue;
+        }
+        fronts = 0;
+        combine(&mut report, piece);
         if report.stop.is_some() {
             break;
         }

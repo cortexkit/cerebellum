@@ -38,12 +38,9 @@ pub(super) async fn read_inventory(
     .unwrap_or(Err(AppStateReadError::Unreadable))
 }
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     pub(super) fn uses_linux_semantics(&self) -> bool {
@@ -327,7 +324,7 @@ pub(super) fn match_target_name(
     }
 }
 
-fn not_named(wanted: &str) -> Value {
+pub(super) fn not_named(wanted: &str) -> Value {
     json!({
             "outcome": "no_running_app_named",
             "target": wanted,

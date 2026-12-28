@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use super::super::operations::{CAUGHT_UP, DELIVER, HELD};
 use super::*;
 use crate::authorization::COMPOSE;
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{cause_samples, HANG_GUARD};
 use crate::{AcceptedBindFacts, Planes};
 
 const SITE: &str = "https://www.example.com";
@@ -263,7 +263,14 @@ async fn the_permissions_page_lists_a_shared_row_and_removes_it() {
         "module": "cerebellum",
         "subject_label": "example.com and its subdomains: Browse",
         "scope": "site",
-        "scope_label": "example.com and its subdomains in the Fonso browser. Only over HTTPS on the standard port (443).",
+        "scope_label": "example.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
+        "words": {
+            "subject_label":{"code":"website_permission","values":{"access":"browse","reach":"with_subdomains","site":"example.com"}},
+            "scope_label":{"join":"sentences","of":[
+                {"code":"site_with_subdomains_in_browser","values":{"browser":"own","site":"example.com"}},
+                {"code":"only_over_https"},
+            ]},
+        },
         "granted_at_ms": NOW - 999,
         "fleet": {
             "grant_id": id(1),
@@ -406,7 +413,10 @@ async fn a_list_says_when_shared_permissions_couldnt_be_read() {
 /// are, and returns what makes it right again.
 type Trouble = fn(&mut Desk) -> Box<dyn FnOnce(&mut Desk)>;
 
-const TROUBLES: [(&str, Trouble); 3] = [
+/// How the recorded refusals of these are named, in the same order.
+const TROUBLE_NAMES: [&str; 4] = ["newer", "not_opened", "silent", "damaged"];
+
+const TROUBLES: [(&str, Trouble); 4] = [
     ("a newer file", |desk| {
         let good = std::fs::read(desk.file()).unwrap();
         let mut newer: Value = serde_json::from_slice(&good).unwrap();
@@ -428,6 +438,15 @@ const TROUBLES: [(&str, Trouble); 3] = [
         desk.restart();
         Box::new(|_| {})
     }),
+    ("a damaged file", |desk| {
+        let good = std::fs::read(desk.file()).unwrap();
+        std::fs::write(desk.file(), "not JSON").unwrap();
+        desk.restart();
+        Box::new(move |desk| {
+            std::fs::write(desk.file(), good).unwrap();
+            desk.restart();
+        })
+    }),
 ];
 
 /// "Not found" would mean for the person that the permission is gone. It would count
@@ -442,7 +461,7 @@ async fn a_removal_isnt_answered_while_nobody_can_tell_what_is_there() {
         2,
         vec![signed_mail::sending(CEDAR, "ada@work.example", "anyone")],
     );
-    for (case, trouble) in TROUBLES {
+    for ((case, trouble), name) in TROUBLES.into_iter().zip(TROUBLE_NAMES) {
         let mut desk = Desk::ready().await;
         desk.deliver(&permission(1)).await.unwrap();
         desk.deliver(&email.sign()).await.unwrap();
@@ -457,6 +476,11 @@ async fn a_removal_isnt_answered_while_nobody_can_tell_what_is_there() {
                 let (kind, reply) = ask(method, json!({"id": row})).await;
                 assert_eq!(kind, FrameType::Error, "{case}: {reply}");
                 assert_eq!(reply["code"], "permissions_unavailable", "{case}");
+                // The sentence says more on a Mac. The samples are those of the others.
+                if row == &ids[0] && !cfg!(target_os = "macos") {
+                    let name = format!("{method}.shared_{name}");
+                    cause_samples::sample(&name, kind, &reply);
+                }
             }
             comes_again(&before, row, None).await;
         }
@@ -615,7 +639,20 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
             .filter(|row| row.get("fleet").is_none() && row.get("effect").is_none());
         let refused = rows.iter().filter(|row| row["effect"] == "deny");
         let all: Vec<_> = shared.chain(allowed).chain(refused).collect();
-        all.iter().map(|row| row["problem"].clone()).collect()
+        all.iter()
+            .map(|row| {
+                let problem = &row["problem"];
+                if problem.is_null() {
+                    assert!(row["words"].get("problem").is_none());
+                } else {
+                    assert_eq!(
+                        row["words"]["problem"],
+                        json!({"code":"permission_catching_up"})
+                    );
+                }
+                problem.clone()
+            })
+            .collect()
     };
     let before = listed(&desk).await;
     assert_eq!(problems(&before), vec![Value::Null; 4]);
@@ -635,7 +672,10 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     assert_eq!(during["incomplete"], true);
     let health = desk.health();
     assert_eq!(health.len(), 1, "{health:?}");
-    assert!(health[0].contains("delivered every removal"), "{health:?}");
+    assert!(
+        health[0].contains("once Connected Devices has delivered"),
+        "{health:?}"
+    );
 
     desk.caught_up().await;
     let after = listed(&desk).await;
@@ -654,4 +694,22 @@ async fn no_debug_output_shows_a_record() {
     for secret in [CEDAR, "example.com", &id(1), HERE] {
         assert!(!shown.contains(secret), "{shown}");
     }
+}
+
+#[tokio::test]
+async fn a_removal_that_isnt_saved_and_a_record_that_isnt_there_say_so() {
+    use crate::permissions::{RECORD, REVOKE};
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let planes = planes(&desk);
+    let ask = |method, params| call(&planes, route("cingulate"), method, params);
+    let row = json!({"id": format!("fleet:{}:0", id(1))});
+    let unblock = super::durable::block(&desk.file());
+    let (kind, reply) = ask(REVOKE, row.clone()).await;
+    unblock();
+    assert_eq!(reply["code"], "permissions_unavailable", "{reply}");
+    cause_samples::sample("permissions.revoke.shared_not_saved", kind, &reply);
+    let (kind, reply) = ask(RECORD, json!({"id": "grt_nobody"})).await;
+    assert_eq!(reply["code"], "not_found", "{reply}");
+    cause_samples::sample("permissions.record.not_found", kind, &reply);
 }

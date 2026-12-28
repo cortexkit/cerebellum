@@ -3,12 +3,12 @@ import { ServiceContract } from "./contract.mjs";
 import { MARK_ACK_MS, observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, DETACH_MS, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
-import { CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "./runtime-functions.mjs";
+import { CHOOSE_OPTION, LABELLED_CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsKey, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, frameTypeClearState, frameWatchesKey, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
+import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsKey, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, frameTypeClearState, frameWatchesKey, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, drawBeforeFocus, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal, LEAVE_WITH_NAVIGATE } from "./attach-errors.mjs";
 import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
@@ -85,7 +85,7 @@ function isFocusTraversalPair(down, up) {
     && isTab(down.params) && isTab(up.params);
 }
 
-export function validatePlan(plan, boundNativeSelect = true) {
+export function validatePlan(plan, boundNativeSelect = true, pressGuard = true) {
   if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold", "leave_extension_frame"]) || plan.version !== 2) throw new Refusal("invalid_plan");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
@@ -105,8 +105,14 @@ export function validatePlan(plan, boundNativeSelect = true) {
       // Chrome can expose an empty loader before a document commits. Preserve
       // top-level reads; frame resolution still rejects such a scope for input.
       if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan");
-      classifyCommand(command, boundNativeSelect);
+      classifyCommand(command, boundNativeSelect, pressGuard);
       const { method, params } = command;
+      if (params.clickTarget?.approvedBackendNodeId !== undefined) {
+        const release = plan.commands[index + 1];
+        if (release?.method !== method || release.params?.type !== "mouseReleased"
+            || !["x", "y", "button", "clickCount"].every(key => release.params[key] === params[key])
+            || !["frame_id", "loader_id", "session_id"].every(key => release[key] === command[key])) throw new Refusal("invalid_command");
+      }
       if (method === PREPARE_TYPE_CLEAR_METHOD && !plan.navigation_guard) throw new Refusal("invalid_command");
       const keyEvent = method === "Input.dispatchKeyEvent";
       const keyUp = keyEvent && params.type === "keyUp";
@@ -569,9 +575,10 @@ export class Agent {
 
   async prepare(route, command, epoch) {
     const boundNativeSelect = this.contract.has(43);
-    const plan = validatePlan(command, boundNativeSelect);
+    const revision45 = this.contract.has(45);
+    const plan = validatePlan(command, boundNativeSelect, revision45);
     for (const item of plan.commands ?? []) await verifyRuntime(item);
-    const state = { plan, boundNativeSelect, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
+    const state = { plan, boundNativeSelect, revision45, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
     this.active.add(state);
     try {
       this.alive(state);
@@ -627,6 +634,8 @@ export class Agent {
     probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_start" });
     const pending = this.attach(state).then(async () => {
       probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_done" });
+      const held = this.focusHolds.get(state.tabId);
+      if (held?.cancelled) await this.finishDetach(held);
       state.attached = true;
       if (this.tabs.tabs.get(state.tabId) === state.tabRecord) state.inputAction = this.epochs.beginAction(state.tabId);
       if (state.cancelled || this.connectionEpoch !== state.epoch) {
@@ -770,10 +779,11 @@ export class Agent {
     const held = this.focusHolds.get(tabId);
     if (!held) return;
     held.cancelled = true;
-    // If Chrome keeps the attachment, the next attach takes back our own.
-    // The next plan waits for this, so it gets less time than other cleanups.
-    try { await bounded(this.detach(held), "cancel"); } catch { /* Nothing of the plan still runs. */ }
-    finally { this.forgetFocus(held); }
+    clearTimeout(held.focusTimer);
+    // Nothing of the plan still runs, but a refused or unanswered detach
+    // does not prove that Chrome stopped emulating focus.
+    try { await bounded(held.focusDetach ?? this.detach(held), "cancel"); }
+    catch { if (this.focusHolds.get(tabId) === held) this.endLater(tabId); }
   }
 
   async attach(state) {
@@ -785,9 +795,12 @@ export class Agent {
       if (attachFailureKind(error) !== "another_debugger") throw await this.attachRejection(state, error);
       // detach only affects this extension's session, but it must never take
       // an attachment away from another live plan of ours on the same tab.
-      if ([...this.active].some(other => other !== state && other.tabId === state.tabId && other.attached)) throw attachRefusal(error, "active_plan");
+      const held = this.focusHolds.get(state.tabId);
+      if ([...this.active].some(other => other !== state && other.tabId === state.tabId && other.attached
+          && !(other === held && held.cancelled))) throw attachRefusal(error, "active_plan");
       try { await this.chrome.debugger.detach(target); }
       catch { throw attachRefusal(error, "another_debugger"); }
+      if (held?.cancelled) await this.finishDetach(held);
       // A successful detach proves the busy session belonged to this extension.
       // Membership and cancellation may have changed while Chrome answered.
       await this.guard(state);
@@ -839,16 +852,16 @@ export class Agent {
   // over, and the session is ended as soon as Chrome allows it.
   async letGoOfTab(state) {
     for (let left = SELF_END_MS / DETACH_RETRY_MS; ; left--) {
-      try { return await this.chrome.debugger.detach({ tabId: state.tabId }); }
+      try { await this.chrome.debugger.detach({ tabId: state.tabId }); return true; }
       catch (error) {
         const kind = attachFailureKind(error);
-        if (!state.attached || kind === "not_attached" || kind === "tab_gone") return;
+        if (!state.attached || kind === "not_attached" || kind === "tab_gone") return true;
         if (kind !== "extension_page" && kind !== "browser_page") throw error;
-        if (state.sessionEnded) return;
-        if (left <= 0) return this.endLater(state.tabId);
+        if (state.sessionEnded) return true;
+        if (left <= 0) { this.endLater(state.tabId); return false; }
       }
       await new Promise(resolve => setTimeout(resolve, DETACH_RETRY_MS));
-      if (!state.attached) return;
+      if (!state.attached) return true;
     }
   }
 
@@ -858,14 +871,16 @@ export class Agent {
     clearTimeout(this.lingering.get(tabId));
     this.lingering.set(tabId, setTimeout(async () => {
       const again = () => this.endLater(tabId, Math.min(wait * 2, LINGER_MS[1]));
+      const held = this.focusHolds.get(tabId);
       // A plan on this tab may have taken the session over, and ends it itself.
-      if ([...this.active].some(state => state.tabId === tabId)) return again();
+      if (held?.focusDetach || [...this.active].some(state => state.tabId === tabId && !(state === held && held.cancelled))) return again();
       try { await this.chrome.debugger.detach({ tabId }); }
       catch (error) {
         // Any other refusal doesn't say that the session is over.
         const kind = attachFailureKind(error);
         if (kind !== "not_attached" && kind !== "tab_gone") return again();
       }
+      if (held?.cancelled) await this.finishDetach(held);
       this.sessionOver(tabId);
     }, wait));
   }
@@ -873,6 +888,16 @@ export class Agent {
   sessionOver(tabId) {
     clearTimeout(this.lingering.get(tabId));
     this.lingering.delete(tabId);
+  }
+
+  finishDetach(state) {
+    state.attached = false;
+    state.frames?.close();
+    this.epochs.endAction(state.inputAction);
+    if (this.focusHolds.get(state.tabId) === state) this.sessionOver(state.tabId);
+    this.forgetFocus(state);
+    if (state.cancelled) this.active.delete(state);
+    return state.navigationGuard?.close();
   }
 
   async detach(state) {
@@ -885,6 +910,7 @@ export class Agent {
     }
     if (state.detaching) return state.detaching;
     if (!state.attached) return state.navigationGuard?.close();
+    if (state.focusDetach) return bounded(state.focusDetach, "cancel", DETACH_MS);
     state.detaching = Promise.resolve().then(async () => {
       try {
         try { await this.releaseHeld(state); } finally {
@@ -898,15 +924,17 @@ export class Agent {
       } finally {
         probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_start" });
         try {
-          const pending = this.letGoOfTab(state).then(() => {
+          const parked = this.focusHolds.get(state.tabId) === state;
+          const pending = this.letGoOfTab(state).then(confirmed => {
+            if (!confirmed && parked) return;
             probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_done" });
-            state.attached = false;
-            state.frames?.close();
-            this.epochs.endAction(state.inputAction);
-            this.forgetFocus(state);
-            if (state.cancelled) this.active.delete(state);
-            return state.navigationGuard?.close();
+            return this.finishDetach(state);
           });
+          if (parked) {
+            state.focusDetach = pending;
+            const clear = () => { state.focusDetach = undefined; };
+            void pending.then(clear, clear);
+          }
           await bounded(pending, "cancel", DETACH_MS);
         } finally { await state.navigationGuard?.close(); }
       }
@@ -946,7 +974,7 @@ export class Agent {
           }
           popups?.noteInput();
           try {
-            const timestamp = mark?.timestamp ?? this.epochs.cleanupTimestamp(state.tabId, frameId);
+            const timestamp = mark?.timestamp ?? await this.epochs.cleanupTimestamp(state.tabId, frameId);
             await bounded(this.chrome.debugger.sendCommand(target, method, { ...params, timestamp }), "reply");
             state.held.delete(key);
           } catch { unconfirmed = true; }
@@ -983,7 +1011,7 @@ export class Agent {
 
   async waitForInputStamp(state, frameId) {
     for (;;) {
-      const { delay } = this.epochs.inputStamp(state.tabId, frameId);
+      const { delay } = await this.epochs.inputStamp(state.tabId, frameId);
       if (delay === 0) return;
       const remaining = () => Math.floor(state.replyDeadline - performance.now());
       if (!Number.isFinite(delay) || delay + 250 >= remaining()) throw observerUnavailable("sample_timeout");
@@ -1336,13 +1364,15 @@ export class Agent {
     let readObservation = null;
     let preSampleAttempted = false;
     let readFailure;
-    const hasInput = state.plan.commands.some(command => classifyCommand(command, state.boundNativeSelect) === "input");
+    const hasInput = state.plan.commands.some(command => classifyCommand(command, state.boundNativeSelect, state.revision45) === "input");
     // A focus result can authorize later input, but taking the sample is not input.
     const needsInputBaseline = hasInput || state.plan.commands.some(command => [HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD].includes(command.method));
     const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
+    // The steps of one input follow each other at once: a page that isn't drawn by then refuses them.
+    const drawsFirst = !state.plan.commands.some(command => FRAME_INPUT_METHODS.has(command.method));
     const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
-    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect) === "read");
+    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect, state.revision45) === "read");
     const baseline = this.baselines.get(state.tabId);
     probeReadDiagnostic("plan_baseline", { tabId: state.tabId, hasInput, hasRead, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, commandCount: state.plan.commands.length });
     if (needsInputBaseline && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
@@ -1378,7 +1408,8 @@ export class Agent {
         previousCapture = undefined;
         continue;
       }
-      const kind = classifyCommand(command, state.boundNativeSelect);
+      const kind = classifyCommand(command, state.boundNativeSelect, state.revision45);
+      const labelledOption = state.revision45 && command.method === NATIVE_SELECT_METHOD;
       const checkInput = kind === "input" || focusCheck || clearState;
       const rootRead = kind === "read" && !needsInputBaseline;
       const scope = command.frame_id ? await state.frames.resolve(command, rootRead) : null;
@@ -1411,6 +1442,10 @@ export class Agent {
             if (typeof select?.objectId !== "string" || !select.objectId) throw new Error("Native select unavailable");
             params.arguments = [{ objectId: select.objectId }];
             params.functionDeclaration = CHOOSE_OPTION;
+            if (labelledOption) {
+              params.functionDeclaration = LABELLED_CHOOSE_OPTION;
+              params.arguments.push({ value: command.params.optionLabel });
+            }
           }
           await state.frames.resolve(command);
           command = { ...command, method: "Runtime.callFunctionOn", params };
@@ -1459,6 +1494,7 @@ export class Agent {
         const owedKey = command.method === "Input.dispatchKeyEvent" && !!releaseOwed(command);
         let reviewRangeDown = focusBackendNodeId !== undefined && isRangeDownKey(command);
         let groupChecks = 0;
+        let pressGuard;
         let retryingHint = false;
         let omitLineBreak = false;
         // The page's thread can be preempted during the short clock measurement
@@ -1493,7 +1529,7 @@ export class Agent {
           }
           if (current && clickTarget) {
             const { mappings } = await state.frames.read();
-            await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
+            pressGuard = await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
           }
           if (current && focusBackendNodeId !== undefined) {
             if (lineBreak) {
@@ -1580,7 +1616,7 @@ export class Agent {
         // A press or key-down owes its release from before it is sent until
         // Chrome acknowledges that release (see releaseHeld).
         const owed = releaseOwed(command);
-        if (owed) (state.held ??= new Map()).set(owed.key, { target, ...owed.release, focusBackendNodeId, scope });
+        if (owed) (state.held ??= new Map()).set(owed.key, { target, ...owed.release, focusBackendNodeId, scope, pressGuard, priorInput });
         let result;
         if (kind === "wait") {
           result = await this.wait(state, command.params.ms);
@@ -1630,7 +1666,12 @@ export class Agent {
           if (click) state.clickObservation = click;
           if (kind === "input") state.navigationGuard?.popups.noteInput();
           try {
-            const params = stampedInput ? { ...command.params, timestamp: inputMark.timestamp } : command.params;
+            // Option text can have a space in its own node between two spans.
+            // The default DOM read omits that node, which would join the words.
+            const params = stampedInput ? { ...command.params, timestamp: inputMark.timestamp }
+              : state.revision45 && command.method === "DOM.enable" ? { ...command.params, includeWhitespace: "all" }
+              : command.params;
+            if (drawsFirst && command.method === FOCUS_EMULATION) await drawBeforeFocus(this.chrome, state.tabId, target, scope?.frame, () => this.guard(state));
             result = await bounded(this.chrome.debugger.sendCommand(target, command.method, params), "reply");
           } finally {
             inputMark?.close();
@@ -1643,6 +1684,25 @@ export class Agent {
           }
         }
         if (discharged) state.held?.delete(discharged);
+        if (labelledOption && !result.exceptionDetails && result.result?.value?.optionLabelChanged === true) {
+          state.input = priorInput;
+        }
+        if (pressed?.pressGuard) {
+          let receipt = "unseen";
+          try {
+            const reply = await state.frames.send(pressed.target, "Runtime.callFunctionOn", pressed.pressGuard);
+            if (!reply.exceptionDetails) receipt = reply.result?.value ?? "unseen";
+          } catch (error) {
+            // Navigation can destroy the world after a click. Other failures
+            // to read it do not confirm whether the press reached the target.
+            if (/^(Could not find object with given id|Cannot find context with specified id|Execution context was destroyed|Inspected target navigated or closed|No session with given id|The debugger was detached from the tab)\.?$/i.test(debuggerError(error).message)) receipt = "gone";
+          }
+          if (receipt === "stopped") {
+            state.input = pressed.priorInput;
+            throw new Refusal("target_moved", undefined, { input_dispatched: state.input });
+          }
+          if (receipt === "unseen") result = { ...result, press_guard: "unseen" };
+        }
         const readbackNode = command.method === "Input.insertText" || isCharInput(command) ? focusBackendNodeId : pressed?.focusBackendNodeId;
         if (readbackNode !== undefined) {
           let confirmed = false;

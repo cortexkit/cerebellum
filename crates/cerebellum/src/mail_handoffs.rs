@@ -59,7 +59,7 @@ pub(crate) const ACCESS_IS_OFF: &str =
 pub(crate) fn unconfirmed_rule_removal() -> Value {
     json!({
         "outcome": "save_unconfirmed",
-        "message": "The rule is removed. Apple Mail may still finish an email or draft that was already handed to it.",
+        "message": "The permission is revoked. Apple Mail may still finish an email or draft that was already handed to it.",
     })
 }
 

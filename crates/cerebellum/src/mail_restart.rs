@@ -29,9 +29,11 @@ use std::{
     time::Duration,
 };
 
-use cerebellum_core::format_floor::FormatFloor;
+use cerebellum_core::{
+    activity::{ActivityLog, Code, Place, Who},
+    format_floor::FormatFloor,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::mail_threads::Threads;
@@ -174,32 +176,6 @@ pub(crate) trait Mail: Send + Sync {
     fn wall_ms(&self) -> u64;
 }
 
-/// Writes one row. It blocks.
-pub(crate) type Journal = Arc<dyn Fn(Value) + Send + Sync>;
-
-/// Write the rows into the module's journal. They belong to no Fonso.
-pub(crate) fn journal(
-    browser: Arc<crate::browser::BrowserPlane>,
-    runtime: tokio::runtime::Handle,
-) -> Journal {
-    use crate::journal::{JournalIdentity, SessionKind};
-
-    Arc::new(move |detail| {
-        let identity = JournalIdentity {
-            principal: "reserved:cerebellum".into(),
-            conversation_key: "mail_restart".into(),
-            agent_project_id: "cerebellum".into(),
-            session_kind: SessionKind::Primary,
-            profile_uuid: None,
-            profile_name: None,
-            origin: Default::default(),
-            witness: Default::default(),
-        };
-        // The restart itself doesn't depend on its row.
-        let _ = runtime.block_on(crate::ability_use::commit_audit(&browser, identity, detail));
-    })
-}
-
 /// Why Mail isn't restarted now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unmet {
@@ -295,7 +271,7 @@ impl Wait {
 
 struct Connected {
     mail: Arc<dyn Mail>,
-    journal: Journal,
+    activity: ActivityLog,
 }
 
 struct State {
@@ -414,8 +390,8 @@ impl MailRestarts {
     }
 
     /// Without this, Mail is never restarted.
-    pub(crate) fn connect(&self, mail: Arc<dyn Mail>, journal: Journal) {
-        let _ = self.connected.set(Connected { mail, journal });
+    pub(crate) fn connect(&self, mail: Arc<dyn Mail>, activity: ActivityLog) {
+        let _ = self.connected.set(Connected { mail, activity });
         self.mail_took_an_email();
     }
 
@@ -447,6 +423,16 @@ impl MailRestarts {
     pub(crate) fn shorten_for_attended_check(&self, nobody_there: Duration) {
         let time = nobody_there.min(NOBODY_THERE).as_millis() as u64;
         self.nobody_there_ms.store(time, Ordering::Relaxed);
+    }
+
+    #[cfg(all(
+        feature = "desk-probe",
+        target_os = "macos",
+        mail_address_reviewed,
+        not(test)
+    ))]
+    pub(crate) fn requested_ms_for_probe(&self) -> std::io::Result<Option<u64>> {
+        Ok(self.state().storage.load()?.asked_at_ms)
     }
 
     fn nobody_there(&self) -> Duration {
@@ -747,7 +733,7 @@ impl Running {
                     Quit::NotSent => {
                         drop(held);
                         self.end(Ended::NotQuit);
-                        self.row(connected, &asked.duty, "not_quit", None);
+                        Self::note(connected, "not_quit");
                         return;
                     }
                 };
@@ -845,7 +831,7 @@ impl Running {
     }
 
     /// `first` is how long the calls wait for the end of Mail. `outcomes` are what
-    /// the journal says if Mail ends in time, and if it ends late.
+    /// the log says if Mail ends in time, and if it ends late.
     fn after_quit(
         &self,
         connected: &Connected,
@@ -867,7 +853,7 @@ impl Running {
             Late::Over => self.no_longer_owed(duty),
             Late::AskedAgain => {}
         }
-        self.row(connected, duty, "not_quit", None);
+        Self::note(connected, "not_quit");
     }
 
     /// Nobody is at the computer when Mail is asked, so its question to the person
@@ -927,7 +913,7 @@ impl Running {
             self.end(Ended::NotAllowed);
             let open = mail.runs(&duty.process);
             let outcome = if open { "not_quit" } else { "not_reopened" };
-            self.row(connected, &duty, outcome, None);
+            Self::note(connected, outcome);
             return;
         }
         let first = QUIT_LIMIT.saturating_sub(passed);
@@ -942,9 +928,7 @@ impl Running {
         self.after_quit(connected, held, &asked, first, ["module_stopped"; 2]);
     }
 
-    /// Mail is closed. `outcome` is what the journal says if it opens again. The
-    /// row comes last: the journal may be busy, and neither the calls nor the
-    /// other Mail commands wait for it.
+    /// Mail is closed. `outcome` describes the restart if it opens again.
     fn open_again(
         &self,
         connected: &Connected,
@@ -956,18 +940,16 @@ impl Running {
         self.restarts.ended_runs.fetch_add(1, Ordering::AcqRel);
         // The person or macOS may have opened it meanwhile.
         let open = || mail.running().is_some() || mail.open(&duty.process.app);
-        let away = || Some(mail.wall_ms().saturating_sub(duty.asked_at_ms));
         if open() {
-            let away = away();
             self.no_longer_owed(duty);
             let answers = wait_until(mail, ANSWER_LIMIT, BETWEEN_LOOKS, || mail.answers());
             drop(held);
             if answers {
                 self.end(Ended::Restarted);
-                self.row(connected, duty, outcome, away);
+                Self::note(connected, outcome);
             } else {
                 self.end(Ended::Slow);
-                self.row(connected, duty, "no_answer", away);
+                Self::note(connected, "no_answer");
             }
             return;
         }
@@ -977,11 +959,11 @@ impl Running {
             mail.sleep(pause);
             if open() {
                 self.no_longer_owed(duty);
-                self.row(connected, duty, "reopened_late", away());
+                Self::note(connected, "reopened_late");
                 return;
             }
         }
-        self.row(connected, duty, "not_reopened", None);
+        Self::note(connected, "not_reopened");
         // Once somebody else has opened Mail, it isn't ours to open any more,
         // also when they close it again.
         let mut last_try = Some(mail.clock());
@@ -994,7 +976,7 @@ impl Running {
             };
             if last_try.take_if(somebody_there).is_some() && mail.open(&duty.process.app) {
                 self.no_longer_owed(duty);
-                self.row(connected, duty, "reopened_late", away());
+                Self::note(connected, "reopened_late");
                 return;
             }
             mail.sleep(BETWEEN_LOOKS_FOR_ANOTHER);
@@ -1002,15 +984,12 @@ impl Running {
         self.no_longer_owed(duty);
     }
 
-    /// The row of a restart, or the second one if Mail opened only after the first
-    /// one said that it didn't. It names nobody and nothing of an email.
-    fn row(&self, connected: &Connected, duty: &Duty, outcome: &str, away_ms: Option<u64>) {
-        (connected.journal)(json!({
-            "event": "mail_restart",
-            "reason": "limit_of_program_messages",
-            "asked_at_ms": duty.asked_at_ms,
-            "outcome": outcome,
-            "away_ms": away_ms,
-        }));
+    fn note(connected: &Connected, outcome: &str) {
+        connected.activity.note(
+            Who::module(None),
+            Code::new("mail_restart"),
+            Place::app("com.apple.mail"),
+            Code::new(outcome),
+        );
     }
 }

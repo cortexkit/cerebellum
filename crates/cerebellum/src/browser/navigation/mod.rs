@@ -1,5 +1,7 @@
 mod actuation;
+mod attachment;
 pub(crate) mod ax_index;
+mod ax_tree;
 mod capture;
 #[cfg(test)]
 mod classification_golden;
@@ -8,6 +10,7 @@ mod classification_index;
 #[path = "hit/own_click_tests.rs"]
 mod click_hit_tests;
 mod cookies;
+mod effect;
 mod fill;
 #[cfg_attr(
     all(windows, not(windows_agent_browser_reviewed)),
@@ -27,6 +30,9 @@ pub(crate) use hit::{
 mod implicit_submit;
 mod input_focus;
 pub(crate) mod native_select;
+mod raw_dom;
+pub(crate) mod shown;
+use raw_dom::{parse_flattened_dom_nodes, RawDomNode};
 mod peers;
 mod point_view;
 mod present;
@@ -37,8 +43,15 @@ mod service_tests;
 pub(crate) use point_view::page_moved_since_picture;
 pub use service::ConnectionMetadata;
 mod typing;
+#[cfg(test)]
+mod window_closed_tests;
+use ax_tree::{required_ax_node, required_ax_nodes, traverse_ax_tree, RawAxNode};
 pub use capture::{BrowserSnapshotObservation, SnapshotTimings};
 use classification_index::{classify_refs, CountedNodes, DomClassificationBatch, DomIndexes};
+use effect::{
+    admit_command, command_effect, settle_command, write_effect, CommandEffect, KEY_EVENT,
+    MOUSE_EVENT,
+};
 
 use std::cmp;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -52,8 +65,8 @@ use crate::browser::Tracker;
 use crate::browser_launch_readiness::{CdpPipeIo, PipeRead};
 use crate::browser_session::{
     BrowserClickOutcome, BrowserClickPosition, BrowserInputEvent, BrowserJavaScriptDialog,
-    ClickDriveError, ClickNavigation, ClickPointDriveError, DriveContext, HeldPress,
-    JavaScriptDialogResponse, NavigationDriveError, NavigationWait, ViewportRefusal,
+    ClickDriveError, ClickNavigation, ClickPointDriveError, HeldPress, JavaScriptDialogResponse,
+    NavigationDriveError, NavigationWait, ViewportRefusal,
 };
 use crate::cdp::{Attachment, CdpEvent, CdpFrameDecoder, CdpResponse, CdpTransport, IdentityMap};
 use crate::classification::{
@@ -185,43 +198,13 @@ pub fn committed_document_from(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RawAxNode {
-    node_id: String,
-    ignored: bool,
-    role: String,
-    name: String,
-    value: Option<String>,
-    child_ids: Vec<String>,
-    backend_node_id: Option<u64>,
-    frame_id: Option<String>,
-    /// Printable states from the node's `properties`, in [`AX_STATES`] order.
-    states: Vec<String>,
-    /// A link's absolute URL, from its `url` property.
-    url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RawDomNode {
-    node_id: u64,
-    parent_id: Option<u64>,
-    backend_node_id: u64,
-    local_name: String,
-    attributes: HashMap<String, String>,
-    assigned_slot_backend_node_id: Option<u64>,
-    has_closed_shadow_root: bool,
-}
-
-struct PendingAxNode {
-    node: Option<RawAxNode>,
-    node_id: String,
-    depth: usize,
-    frame_path: Vec<String>,
-    ancestors: HashSet<String>,
-    /// The node ids of this node's ignored ancestors, innermost first, up to
-    /// its nearest ancestor that is not ignored; see
-    /// `NodeFacts::ignored_ancestors`.
-    ignored_ancestors: Vec<String>,
+/// A page can stretch a link over a whole card with its `::after`. A press there
+/// goes to the link, so the element stands for its pseudo-elements.
+fn element_of_pseudo(nodes: &[RawDomNode], backend: u64) -> u64 {
+    nodes
+        .iter()
+        .find(|node| node.pseudo_backend_node_ids.contains(&backend))
+        .map_or(backend, |node| node.backend_node_id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +312,7 @@ pub struct CdpNavigationDriver<IO> {
     decoder: CdpFrameDecoder,
     identities: IdentityMap,
     attachment: Option<AttachedTarget>,
+    closed_page_sessions: HashSet<String>,
     pending_responses: HashMap<u64, CdpResponse>,
     pending_javascript_dialogs: VecDeque<PendingJavaScriptDialog>,
     read_buffer: Vec<u8>,
@@ -410,6 +394,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             decoder,
             identities: IdentityMap::new(),
             attachment: None,
+            closed_page_sessions: HashSet::new(),
             pending_responses: HashMap::new(),
             pending_javascript_dialogs: VecDeque::new(),
             read_buffer: vec![0; READ_CHUNK_BYTES],
@@ -643,7 +628,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         identity: &BackendNodeIdentity,
         document_epoch: u64,
         current_origin: &str,
-        expected: Option<&NonTypeClassificationRecord>,
+        expected: crate::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -653,7 +638,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             identity,
             deadline_ms,
             input_dispatched,
-            Some((document_epoch, current_origin, expected)),
+            Some((document_epoch, current_origin, expected.0, expected.1)),
             &mut clock,
         )
     }
@@ -681,6 +666,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline,
             &mut clock,
         )
+        .map(|result| result.map(|(record, _)| record))
     }
 
     fn classify_point_before<C: NavigationClock>(
@@ -691,8 +677,10 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         document_url: &str,
         deadline: Instant,
         clock: &mut C,
-    ) -> Result<Result<NonTypeClassificationRecord, ClassificationUnavailable>, NavigationDriveError>
-    {
+    ) -> Result<
+        Result<(NonTypeClassificationRecord, BackendNodeIdentity), ClassificationUnavailable>,
+        NavigationDriveError,
+    > {
         self.ensure_attached(context_key, deadline, clock)?;
         let attachment = self
             .attachment
@@ -742,14 +730,31 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             self.active_frame = Some(frame.clone());
             self.point_frame = Some(frame);
         }
-        self.classify_click_before(
-            context_key,
-            &identity,
-            document_epoch,
-            &document_url,
-            deadline,
-            clock,
-        )
+        let classify = |driver: &mut Self, identity: &BackendNodeIdentity, clock: &mut C| {
+            driver.classify_element_before(
+                context_key,
+                identity,
+                document_epoch,
+                &document_url,
+                deadline,
+                clock,
+            )
+        };
+        let mut found = classify(self, &identity, clock)?;
+        if let Ok((_, element, true)) = &found {
+            let (session, local) = self
+                .point_target
+                .clone()
+                .unwrap_or((attachment.session_id, position));
+            let shown = BackendNodeIdentity {
+                backend_node_id: self.component_hit(element, &session, local, deadline, clock)?,
+                ..element.clone()
+            };
+            if shown != *element {
+                found = classify(self, &shown, clock)?;
+            }
+        }
+        Ok(found.map(|(record, element, _)| (record, element)))
     }
 
     /// Re-hit-test immediately before dispatch so a moved overlay cannot inherit authorization.
@@ -795,7 +800,8 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 &mut clock,
             )
             .map_err(ClickDriveError::Navigation)?;
-        if actual.as_ref().ok() != Some(expected) || self.point_frame != expected_frame {
+        let (actual, node) = actual.map_err(|_| ClickDriveError::ClassificationChanged)?;
+        if &actual != expected || self.point_frame != expected_frame {
             return Err(ClickDriveError::ClassificationChanged);
         }
         let target = self.point_target.clone();
@@ -811,7 +817,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline_ms,
             input_dispatched,
             &mut clock,
-            Some((target, tracker)),
+            Some((target, tracker, &node)),
         )
         .map_err(|error| match error {
             ClickPointDriveError::Navigation(error) => ClickDriveError::Navigation(error),
@@ -929,6 +935,32 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         clock: &mut C,
     ) -> Result<Result<NonTypeClassificationRecord, ClassificationUnavailable>, NavigationDriveError>
     {
+        self.classify_element_before(
+            context_key,
+            identity,
+            document_epoch,
+            document_url,
+            deadline,
+            clock,
+        )
+        .map(|result| result.map(|(record, ..)| record))
+    }
+
+    /// The classification, and the element that it's about: for a hit on a
+    /// `::before` or `::after`, that's the element that has it. Then whether the
+    /// element is a web component, whose inside can be asked for a closer hit.
+    fn classify_element_before<C: NavigationClock>(
+        &mut self,
+        context_key: &str,
+        identity: &BackendNodeIdentity,
+        document_epoch: u64,
+        document_url: &str,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<
+        Result<(NonTypeClassificationRecord, BackendNodeIdentity, bool), ClassificationUnavailable>,
+        NavigationDriveError,
+    > {
         let attachment = self.frame_attachment(identity)?;
         if attachment.context_key != context_key {
             return Err(NavigationDriveError::CdpFailure);
@@ -939,7 +971,18 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         };
         let nodes = self.flattened_dom_nodes_before(&attachment, deadline, clock)?;
         Ok(nodes.and_then(|nodes| {
-            build_non_type_classification(&nodes, identity, document_epoch, &current_origin)
+            let element = BackendNodeIdentity {
+                backend_node_id: element_of_pseudo(&nodes, identity.backend_node_id),
+                ..identity.clone()
+            };
+            build_non_type_classification(&nodes, &element, document_epoch, &current_origin).map(
+                |record| {
+                    let component = nodes.iter().any(|node| {
+                        node.backend_node_id == element.backend_node_id && node.has_open_shadow_root
+                    });
+                    (record, element, component)
+                },
+            )
         }))
     }
 
@@ -951,7 +994,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     ) -> Result<Map<String, Value>, NavigationDriveError> {
         self.command(
             "DOM.enable",
-            None,
+            Some(
+                serde_json::json!({"includeWhitespace":"all"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
             Some(attachment.session_id.clone()),
             deadline,
             None,
@@ -980,7 +1028,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     ) -> Result<Result<Vec<RawDomNode>, ClassificationUnavailable>, NavigationDriveError> {
         let enabled = self.command_response(
             "DOM.enable",
-            None,
+            Some(
+                serde_json::json!({"includeWhitespace":"all"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
             Some(attachment.session_id.clone()),
             deadline,
             None,
@@ -1018,7 +1071,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         identity: &BackendNodeIdentity,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-        revalidation: Option<(u64, &str, Option<&NonTypeClassificationRecord>)>,
+        revalidation: Option<(
+            u64,
+            &str,
+            Option<&NonTypeClassificationRecord>,
+            Option<&shown::Shown>,
+        )>,
         clock: &mut C,
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
         let deadline = clock
@@ -1048,7 +1106,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let mut candidates = vec![(identity.clone(), "activation_content_quads")];
         let mut label_geometry = false;
         let mut text_geometry = false;
-        if let Some((epoch, origin, expected)) = revalidation {
+        if let Some((epoch, origin, expected, shown)) = revalidation {
             let origin =
                 document_origin(origin).map_err(|_| ClickDriveError::ClassificationChanged)?;
             let origin = origin.as_str();
@@ -1069,7 +1127,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                         context_key,
                         identity,
                         &attachment,
-                        (epoch, origin, &actual),
+                        (epoch, origin, &actual, shown),
                         deadline,
                         deadline_ms,
                         clock,
@@ -1206,7 +1264,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             }
         }
         if selected.is_none() {
-            if let Some((epoch, origin, expected)) = revalidation {
+            if let Some((epoch, origin, expected, _)) = revalidation {
                 let actual = self
                     .classify_click_before(
                         context_key,
@@ -1307,12 +1365,18 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             observed
         };
         let hit_frame_id = observed.frame_id;
-        let hit_backend_node_id = observed.backend_node_id;
+        let mut hit_backend_node_id = observed.backend_node_id;
         if hit_frame_id != identity.frame_id {
             return Err(unavailable_position("document_hit_frame mismatch"));
         }
-        let interceptor =
-            self.click_interceptor(identity, &attachment, hit_backend_node_id, deadline, clock)?;
+        let interceptor = self.click_interceptor(
+            identity,
+            &attachment,
+            &mut hit_backend_node_id,
+            position,
+            deadline,
+            clock,
+        )?;
         if let Some(backend) =
             interceptor.filter(|_| revalidation.is_none() || label_geometry || text_geometry)
         {
@@ -1326,7 +1390,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         }
 
         if label_geometry || text_geometry {
-            let (epoch, origin, expected) =
+            let (epoch, origin, expected, _) =
                 revalidation.ok_or(ClickDriveError::ClassificationChanged)?;
             let hit_identity = BackendNodeIdentity {
                 backend_node_id: hit_backend_node_id,
@@ -1371,109 +1435,34 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             clock,
         )?;
 
+        let guard = if revalidation.is_some() {
+            let client = self
+                .press_client_point(&hit_frame_id, position, deadline, clock)
+                .map_err(ClickDriveError::Navigation)?;
+            Some(actuation::PressTarget {
+                node: requested_identity,
+                alternate: (interceptor.is_some() || label_geometry || text_geometry)
+                    .then_some(hit_backend_node_id)
+                    .filter(|hit| *hit != requested_identity.backend_node_id),
+                seen: hit_backend_node_id,
+                client,
+            })
+        } else {
+            None
+        };
         self.send_input(
             context_key,
             &attachment.session_id,
-            actuation::Input::Mouse(position),
+            actuation::Input::Mouse(position, guard),
             tracker,
             deadline,
             deadline_ms,
             input_dispatched,
             clock,
         )
-        .map_err(ClickDriveError::Navigation)
-    }
-
-    /// `prepared` is for a point that was classified: the document that input
-    /// into it goes to, and what `prepare_actuation` returned for that one.
-    fn click_point_with_clock<C: NavigationClock>(
-        &mut self,
-        context_key: &str,
-        position: BrowserClickPosition,
-        deadline_ms: u64,
-        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-        clock: &mut C,
-        prepared: Option<(Option<(String, BrowserClickPosition)>, Tracker)>,
-    ) -> Result<BrowserClickOutcome, ClickPointDriveError> {
-        let deadline = clock
-            .now()
-            .checked_add(Duration::from_millis(deadline_ms))
-            .ok_or(ClickPointDriveError::Navigation(
-                NavigationDriveError::CdpFailure,
-            ))?;
-        self.ensure_attached(context_key, deadline, clock)
-            .map_err(ClickPointDriveError::Navigation)?;
-        let attachment = self
-            .attachment
-            .clone()
-            .filter(|attachment| attachment.context_key == context_key)
-            .ok_or(ClickPointDriveError::Navigation(
-                NavigationDriveError::CdpFailure,
-            ))?;
-        // For a classified point this is the very last look. A scroll keeps the
-        // document and can put an equal element under the point, so classifying
-        // the point again misses it.
-        let viewport = self
-            .read_css_visual_viewport(&attachment.session_id, deadline, clock)
-            .and_then(|visual| {
-                self.check_point_viewport(&visual)?;
-                Ok(visual.rect)
-            })
-            .map_err(ClickPointDriveError::Navigation)?;
-        match geometry::require_point_in_viewport(position.x_css, position.y_css, viewport) {
-            Ok(()) => {}
-            Err(geometry::GeometryError::OutsideViewport) => {
-                return Err(ClickPointDriveError::OutsideViewport(ViewportRefusal {
-                    position,
-                    viewport,
-                }));
-            }
-            Err(_) => {
-                return Err(ClickPointDriveError::Navigation(
-                    NavigationDriveError::CdpFailure,
-                ));
-            }
-        }
-        let (target, tracker) = match prepared {
-            Some(prepared) => prepared,
-            None => {
-                let tracker = self
-                    .prepare_actuation(&attachment.session_id, deadline, clock)
-                    .map_err(ClickPointDriveError::Navigation)?;
-                (None, tracker)
-            }
-        };
-        let (session, local) = target.unwrap_or((attachment.session_id, position));
-        let outcome = self
-            .send_input(
-                context_key,
-                &session,
-                actuation::Input::Mouse(local),
-                tracker,
-                deadline,
-                deadline_ms,
-                input_dispatched,
-                clock,
-            )
-            .map_err(ClickPointDriveError::Navigation)?;
-        // The public point is in the addressed screenshot's coordinate system,
-        // even when input used a child renderer's local coordinate system.
-        Ok(match outcome {
-            other @ (BrowserClickOutcome::NativeOption { .. }
-            | BrowserClickOutcome::KeyPressed { .. }) => other,
-            BrowserClickOutcome::Clicked { navigation, .. } => BrowserClickOutcome::Clicked {
-                position,
-                navigation,
-            },
-            BrowserClickOutcome::JavaScriptDialogDismissed {
-                dialogs,
-                navigation,
-                ..
-            } => BrowserClickOutcome::JavaScriptDialogDismissed {
-                position,
-                dialogs,
-                navigation,
-            },
+        .map_err(|error| match error {
+            NavigationDriveError::NodeUnavailable { .. } => ClickDriveError::NoPosition,
+            other => ClickDriveError::Navigation(other),
         })
     }
 
@@ -1587,7 +1576,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 clock,
             );
         }
-        self.snapshot_frame_with_clock(
+        let result = self.snapshot_frame_with_clock(
             context_key,
             mode,
             deadline_ms,
@@ -1595,7 +1584,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             subtree,
             filled,
             clock,
-        )
+        );
+        self.check_window_open()?;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2406,6 +2397,30 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         Ok(())
     }
 
+    /// Whether the browser has any tab. Asked of the browser itself, so it needs
+    /// no page that still answers.
+    #[cfg_attr(
+        all(windows, not(windows_agent_browser_reviewed)),
+        allow(
+            dead_code,
+            reason = "a build without the review key has no sign-in window to watch"
+        )
+    )]
+    pub(crate) fn has_open_tab(&mut self, deadline_ms: u64) -> Result<bool, NavigationDriveError> {
+        let mut clock = SystemNavigationClock;
+        let deadline = clock
+            .now()
+            .checked_add(Duration::from_millis(deadline_ms))
+            .ok_or(NavigationDriveError::CdpFailure)?;
+        let targets = self.command("Target.getTargets", None, None, deadline, None, &mut clock)?;
+        Ok(targets
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .ok_or(NavigationDriveError::CdpFailure)?
+            .iter()
+            .any(|target| target["type"] == "page"))
+    }
+
     fn main_frame_url_with_clock<C: NavigationClock>(
         &mut self,
         context_key: &str,
@@ -2535,81 +2550,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             })
     }
 
-    fn navigate_before_deadline<C: NavigationClock>(
-        &mut self,
-        context_key: &str,
-        url: &str,
-        wait: NavigationWait,
-        deadline_ms: u64,
-        tracker: &mut Tracker,
-        clock: &mut C,
-    ) -> Result<(), NavigationDriveError> {
-        let deadline = clock
-            .now()
-            .checked_add(Duration::from_millis(deadline_ms))
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        self.ensure_attached(context_key, deadline, clock)?;
-        let attachment = self
-            .attachment
-            .clone()
-            .ok_or(NavigationDriveError::CdpFailure)?;
-
-        self.configure_frame_session_tracking(
-            &attachment.session_id,
-            deadline,
-            clock,
-            &mut Some((context_key, tracker)),
-        )?;
-
-        if self.continuously_serviced {
-            self.enable_lifecycle_events(deadline, clock)?;
-            tracker.begin_loader_fence(self.frame_generation);
-        }
-        let mut params = Map::new();
-        params.insert("url".into(), Value::String(url.to_string()));
-        let navigate_result = self.command(
-            "Page.navigate",
-            Some(params),
-            Some(attachment.session_id.clone()),
-            deadline,
-            Some((context_key, tracker)),
-            clock,
-        )?;
-        if navigate_result.get("isDownload").and_then(Value::as_bool) == Some(true)
-            && self.downloads_denied
-        {
-            tracker.download_blocked = true;
-            tracker.token("download_blocked");
-        }
-        if tracker.download_blocked {
-            return Ok(());
-        }
-        if let Some(error_text) = navigate_result
-            .get("errorText")
-            .and_then(Value::as_str)
-            .filter(|error_text| !error_text.is_empty())
-        {
-            return Err(NavigationDriveError::NavigationFailed {
-                error_text: error_text.to_string(),
-            });
-        }
-
-        if self.continuously_serviced {
-            if let Some(loader) = navigate_result.get("loaderId").and_then(Value::as_str) {
-                tracker.expect_loader(loader.to_owned());
-            } else {
-                // Same-document navigation has no new loader and must not
-                // borrow the previous document's load token.
-                return Ok(());
-            }
-        }
-        if wait == NavigationWait::None {
-            return Ok(());
-        }
-
-        self.settle_navigation(context_key, tracker, deadline, |_| false, clock)
-    }
-
     /// Feed page events into `tracker` until it settles, `ended` reports the
     /// navigation over without settling, or `deadline` passes. Both
     /// `browser.navigate` and a click that navigated wait through here, so the
@@ -2624,6 +2564,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     ) -> Result<(), NavigationDriveError> {
         while clock.now() < deadline && !read_cancelled() {
             let turn = self.read_turn(None, Some((context_key, tracker)), clock.now())?;
+            self.check_window_open()?;
             if tracker.download_blocked || tracker.poll_settlement(clock.now()) || ended(tracker) {
                 return Ok(());
             }
@@ -2666,6 +2607,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         deadline_ms: u64,
         clock: &mut C,
     ) -> Result<(), NavigationDriveError> {
+        self.forget_closed_page_presses();
         let context =
             crate::browser_session::drive_context().ok_or(NavigationDriveError::Unavailable)?;
         let deadline = clock
@@ -2673,121 +2615,28 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .checked_add(Duration::from_millis(deadline_ms))
             .ok_or(NavigationDriveError::CdpFailure)?;
         for press in context.watch.held() {
-            let response = self.command_response(
-                press.method,
-                Some(press.release.clone()),
-                press.session_id.clone(),
-                deadline,
-                None,
-                None,
-                clock,
-            )?;
-            if response.error.is_some() {
-                return Err(NavigationDriveError::CdpFailure.at_step(press.method));
-            }
+            self.release_press(press, deadline, clock)?;
         }
         Ok(())
     }
 
-    fn ensure_attached<C: NavigationClock>(
+    fn release_press<C: NavigationClock>(
         &mut self,
-        context_key: &str,
+        press: HeldPress,
         deadline: Instant,
         clock: &mut C,
     ) -> Result<(), NavigationDriveError> {
-        if let Some(attachment) = &self.attachment {
-            return if attachment.context_key == context_key {
-                Ok(())
-            } else {
-                Err(NavigationDriveError::CdpFailure.at_step("Target.attachToTarget"))
-            };
-        }
-
-        self.ensure_downloads_denied(deadline, clock)?;
-
-        // A dedicated target makes ownership explicit. Selecting an arbitrary
-        // pre-existing tab would let one route drive a page whose custody was
-        // never established for that route.
-        //
-        // `background: true` keeps the user's frontmost application in front.
-        // Measured on macOS 27 with Chrome 153 (2026-09-23), sampling the
-        // frontmost app every 100 ms: a browser launched with
-        // `--no-startup-window` that then creates a foreground target (or is
-        // handed a startup window, or launched via `open -g` / `open -g -j`)
-        // takes focus within 0.4 s; creating the target with
-        // `background: true` opens one on-screen window and focus never moves.
-        // `newWindow: true` alongside it measured the same, so it is left out:
-        // with no startup window Chrome must open a window for this target
-        // anyway, and omitting it avoids a second window when one already
-        // exists. `browser.present` is the deliberate way to front the page.
-        let mut create_params = Map::new();
-        create_params.insert("url".into(), Value::String("about:blank".into()));
-        create_params.insert("background".into(), Value::Bool(true));
-        let created = self.command(
-            "Target.createTarget",
-            Some(create_params),
-            None,
+        let response = self.command_response(
+            press.method,
+            Some(press.release),
+            press.session_id,
             deadline,
+            None,
             None,
             clock,
         )?;
-        let target_id = required_result_string(&created, "targetId")
-            .map_err(|error| error.at_step("Target.createTarget"))?;
-
-        let mut attach_params = Map::new();
-        attach_params.insert("targetId".into(), Value::String(target_id.clone()));
-        attach_params.insert("flatten".into(), Value::Bool(true));
-        let attached = self.command(
-            "Target.attachToTarget",
-            Some(attach_params),
-            None,
-            deadline,
-            None,
-            clock,
-        )?;
-        let session_id = required_result_string(&attached, "sessionId")
-            .map_err(|error| error.at_step("Target.attachToTarget"))?;
-
-        self.identities
-            .attach(Attachment {
-                target_id: target_id.clone(),
-                session_id: session_id.clone(),
-                frame_ids: Vec::new(),
-                context_key: context_key.to_string(),
-            })
-            .map_err(|_| NavigationDriveError::CdpFailure.at_step("Target.attachToTarget"))?;
-        self.attachment = Some(AttachedTarget {
-            target_id,
-            session_id,
-            context_key: context_key.to_string(),
-        });
-        self.read_settlement = Tracker::default();
-        Ok(())
-    }
-
-    fn ensure_downloads_denied<C: NavigationClock>(
-        &mut self,
-        deadline: Instant,
-        clock: &mut C,
-    ) -> Result<(), NavigationDriveError> {
-        if !self.downloads_denied {
-            // Downloads are not an admitted capability. Deny them on the root
-            // session before any page opens, including login verification tabs.
-            // All owned targets use Chrome's default browser context.
-            self.command(
-                "Browser.setDownloadBehavior",
-                Some(
-                    serde_json::json!({"behavior":"deny","eventsEnabled":true})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
-                None,
-                deadline,
-                None,
-                clock,
-            )?;
-            self.downloads_denied = true;
+        if response.error.is_some() {
+            return Err(NavigationDriveError::CdpFailure.at_step(press.method));
         }
         Ok(())
     }
@@ -2871,6 +2720,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         encoder: Option<&CommandEncoder<'_>>,
         clock: &mut C,
     ) -> Result<CdpResponse, NavigationDriveError> {
+        if self.is_closed_page_session(session_id.as_deref()) {
+            return Err(NavigationDriveError::WindowClosed);
+        }
         if let Some(dialogs) = handled_dialogs.as_deref_mut() {
             self.dismiss_pending_javascript_dialogs(deadline, dialogs, &mut tracking, clock)?;
         }
@@ -2885,13 +2737,10 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         }
         let context = crate::browser_session::drive_context();
         let effect = command_effect(method, params.as_ref(), session_id.as_deref());
-        if let Some(context) = &context {
-            admit_command(context, method, &effect)?;
-        }
         let cap = deadline.saturating_duration_since(clock.now());
         let command = self
             .transport
-            .issue_command(method, params, session_id, clock.now())
+            .issue_command(method, params, session_id.clone(), clock.now())
             .map_err(|_| NavigationDriveError::CdpFailure)?;
         let command_id = command.id;
         let encoded = match encoder {
@@ -2910,7 +2759,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let _in_flight = context
             .as_ref()
             .map(|context| context.watch.begin_command(method, cap));
-        let written = self.pipe.write_frame(&bytes);
+        let admission = admit_command(context.as_ref(), method, &effect).inspect_err(|_| {
+            self.transport.abandon_command(command_id);
+        })?;
+        let written = match admission {
+            Some(admission) => write_effect(&mut self.pipe, &bytes, admission, context.as_ref()),
+            None => self.pipe.write_frame(&bytes),
+        };
         // Do not retain credential-bearing frames while waiting for a response.
         drop(bytes);
         drop(command);
@@ -2944,6 +2799,15 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 )?,
                 None => self.read_turn(Some(command_id), None, clock.now())?,
             };
+            // Navigate must distinguish a definitive rejection before dispatch
+            // from a detach after Chrome may have started loading the page.
+            let navigate_rejected = method == "Page.navigate"
+                && matches!(&response,
+                ReadTurn::Progress(Some(reply)) if reply.error.as_ref().is_some_and(crate::cdp::session_not_found));
+            if self.is_closed_page_session(session_id.as_deref()) && !navigate_rejected {
+                self.transport.abandon_command(command_id);
+                return Err(NavigationDriveError::WindowClosed);
+            }
             if let Some(dialogs) = handled_dialogs.as_deref_mut() {
                 self.dismiss_pending_javascript_dialogs(deadline, dialogs, &mut tracking, clock)?;
             }
@@ -3063,7 +2927,18 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     .transport
                     .take_response_value(value)
                     .map_err(|_| NavigationDriveError::CdpFailure)?;
-                if response.abandoned {
+                if let Some(session) = response.session_id.as_deref().filter(|_| {
+                    response
+                        .error
+                        .as_ref()
+                        .is_some_and(crate::cdp::session_not_found)
+                }) {
+                    self.observe_page_detach(session);
+                }
+                if response.abandoned
+                    || (self.is_closed_page_session(response.session_id.as_deref())
+                        && Some(response.id) != expected_response_id)
+                {
                     continue;
                 }
                 if Some(response.id) == expected_response_id {
@@ -3608,113 +3483,6 @@ pub(crate) fn new_tab_link_from_capture(
     }
 }
 
-fn parse_flattened_dom_nodes(
-    result: &Map<String, Value>,
-) -> Result<Vec<RawDomNode>, ClassificationUnavailable> {
-    let values = result
-        .get("nodes")
-        .and_then(Value::as_array)
-        .ok_or(ClassificationUnavailable::FlattenedNodesMissing)?;
-    let mut pierced_parents = HashMap::new();
-    for value in values {
-        if let Some(parent) = value.get("nodeId").and_then(Value::as_u64) {
-            for key in ["shadowRoots", "pseudoElements"] {
-                if let Some(roots) = value.get(key).and_then(Value::as_array) {
-                    for root in roots {
-                        if let Some(id) = root.get("nodeId").and_then(Value::as_u64) {
-                            pierced_parents.insert(id, parent);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut nodes = Vec::with_capacity(values.len());
-    for (index, value) in values.iter().enumerate() {
-        let field_invalid = |field| ClassificationUnavailable::NodeFieldInvalid { index, field };
-        let object = value
-            .as_object()
-            .ok_or(ClassificationUnavailable::NodeNotObject { index })?;
-        let node_type = object
-            .get("nodeType")
-            .and_then(Value::as_u64)
-            .ok_or(field_invalid("nodeType"))?;
-        if !matches!(node_type, 1 | 3 | 9 | 11) {
-            continue;
-        }
-        let node_id = object
-            .get("nodeId")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .ok_or(field_invalid("nodeId"))?;
-        let backend_node_id = object
-            .get("backendNodeId")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .ok_or(field_invalid("backendNodeId"))?;
-        let local_name = object
-            .get("localName")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .or_else(|| object.get("nodeName").and_then(Value::as_str))
-            .ok_or(field_invalid("localName"))?
-            .to_ascii_lowercase();
-        // DOM.getFlattenedDocument supplies the complete attribute array for
-        // element nodes. Missing it makes security-relevant facts unavailable,
-        // so the entire projection becomes an unknown classification.
-        // Text nodes carry backend identities in AX snapshots but have no attributes.
-        // Retain them so their parent chain can identify the activated element.
-        let empty_attributes = Vec::new();
-        let attribute_values = if node_type != 1 {
-            &empty_attributes
-        } else {
-            object
-                .get("attributes")
-                .and_then(Value::as_array)
-                .ok_or(ClassificationUnavailable::AttributesMissing { node_id })?
-        };
-        if attribute_values.len() % 2 != 0 {
-            return Err(ClassificationUnavailable::AttributesOddLength {
-                node_id,
-                length: attribute_values.len(),
-            });
-        }
-        let attribute_text = |position: usize| {
-            attribute_values[position]
-                .as_str()
-                .ok_or(ClassificationUnavailable::AttributeNotString { node_id, position })
-        };
-        let mut attributes = HashMap::new();
-        for pair in 0..attribute_values.len() / 2 {
-            let name = attribute_text(pair * 2)?.to_ascii_lowercase();
-            let value = attribute_text(pair * 2 + 1)?.to_string();
-            if attributes.insert(name, value).is_some() {
-                return Err(ClassificationUnavailable::DuplicateAttribute { node_id });
-            }
-        }
-        let assigned_slot_backend_node_id = object
-            .get("assignedSlot")
-            .and_then(Value::as_object)
-            .and_then(|slot| slot.get("backendNodeId"))
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0);
-        nodes.push(RawDomNode {
-            node_id,
-            parent_id: object
-                .get("parentId")
-                .and_then(Value::as_u64)
-                .filter(|id| *id > 0)
-                .or_else(|| pierced_parents.get(&node_id).copied()),
-            backend_node_id,
-            local_name,
-            attributes,
-            assigned_slot_backend_node_id,
-            has_closed_shadow_root: hit::has_closed_shadow_root(value),
-        });
-    }
-    Ok(nodes)
-}
-
 /// The origin the classifier compares activation destinations against.
 ///
 /// Callers hold the document's URL (`https://example.com/`), and the
@@ -4072,171 +3840,6 @@ fn mouse_event_params(event_type: &str, position: BrowserClickPosition) -> Map<S
     params
 }
 
-/// What one CDP command does to the page: read it, change it, press a key or
-/// button, or release one. Changes and presses must pass the call's dispatch
-/// gate; a release of a recorded press may pass a stopped gate.
-#[derive(Debug, PartialEq)]
-enum CommandEffect {
-    /// Reads and setup that change nothing a person would see.
-    Read,
-    /// An ordinary mutation: input, navigation, focus, or a change to the
-    /// page's selection.
-    Mutation,
-    /// A key or button press. It may stay held, so it is recorded before it
-    /// is sent, with the release that would end it.
-    Press(HeldPress),
-    /// The release that pairs with a press.
-    Release {
-        session_id: Option<String>,
-        method: &'static str,
-        control: String,
-    },
-}
-
-const MOUSE_EVENT: &str = "Input.dispatchMouseEvent";
-const KEY_EVENT: &str = "Input.dispatchKeyEvent";
-
-/// Runtime helpers that change selection or the viewport must pass the
-/// dispatch gate even though their command is not in CDP's Input domain.
-fn runtime_function_mutating(function: &str) -> bool {
-    if function == crate::user_browser::functions::CHOOSE_OPTION {
-        return true;
-    }
-    [
-        ".select()",
-        "setSelectionRange",
-        "removeAllRanges",
-        "collapse(",
-        ".scrollBy(",
-    ]
-    .iter()
-    .any(|mutation| function.contains(mutation))
-}
-
-fn command_effect(
-    method: &str,
-    params: Option<&Map<String, Value>>,
-    session_id: Option<&str>,
-) -> CommandEffect {
-    let param = |name: &str| {
-        params
-            .and_then(|params| params.get(name))
-            .and_then(Value::as_str)
-    };
-    let input = |method: &'static str, control: &str, release_type: Option<&str>| {
-        let session_id = session_id.map(str::to_owned);
-        let control = control.to_string();
-        match release_type {
-            Some(release_type) => {
-                let mut release = params.cloned().unwrap_or_default();
-                if method == KEY_EVENT {
-                    release.remove("text");
-                    release.remove("unmodifiedText");
-                }
-                release.insert("type".into(), Value::String(release_type.into()));
-                CommandEffect::Press(HeldPress {
-                    session_id,
-                    method,
-                    control,
-                    release,
-                })
-            }
-            None => CommandEffect::Release {
-                session_id,
-                method,
-                control,
-            },
-        }
-    };
-    match method {
-        MOUSE_EVENT => {
-            let button = param("button").unwrap_or("none");
-            match param("type") {
-                Some("mousePressed") => input(MOUSE_EVENT, button, Some("mouseReleased")),
-                Some("mouseReleased") => input(MOUSE_EVENT, button, None),
-                _ => CommandEffect::Mutation,
-            }
-        }
-        KEY_EVENT => {
-            let key = param("key").or(param("code")).unwrap_or("");
-            match param("type") {
-                Some("keyDown" | "rawKeyDown") => input(KEY_EVENT, key, Some("keyUp")),
-                Some("keyUp") => input(KEY_EVENT, key, None),
-                _ => CommandEffect::Mutation,
-            }
-        }
-        "Page.navigate" | "DOM.focus" | "DOM.scrollIntoViewIfNeeded" => CommandEffect::Mutation,
-        "Runtime.callFunctionOn"
-            if param("functionDeclaration").is_some_and(runtime_function_mutating) =>
-        {
-            CommandEffect::Mutation
-        }
-        _ if method.starts_with("Input.") => CommandEffect::Mutation,
-        _ => CommandEffect::Read,
-    }
-}
-
-/// Pass the call's dispatch gate before a command is sent. Every mutation
-/// takes the gate's begin-mutation step, which fails once the call's terminal
-/// has been decided; after that only the release of a recorded press, which
-/// is the bounded held-input release, may still be sent. A read after the
-/// terminal is refused too, since nothing the worker reads can reach the
-/// caller. Background work runs with no call terminal and is not gated.
-fn admit_command(
-    context: &DriveContext,
-    method: &str,
-    effect: &CommandEffect,
-) -> Result<(), NavigationDriveError> {
-    let refused = || NavigationDriveError::CommandDeadline {
-        method: method.to_string(),
-        command_sent: false,
-    };
-    if let CommandEffect::Release {
-        session_id,
-        method,
-        control,
-    } = effect
-    {
-        if context.watch.holds(session_id.as_deref(), method, control) {
-            return Ok(());
-        }
-    }
-    let Some(terminal) = &context.terminal else {
-        if let CommandEffect::Press(press) = effect {
-            context.watch.hold(press.clone());
-        }
-        return Ok(());
-    };
-    match effect {
-        CommandEffect::Read if terminal.gate.stopped() => return Err(refused()),
-        CommandEffect::Read => {}
-        _ if !terminal.gate.begin_mutation() => return Err(refused()),
-        CommandEffect::Press(press) => context.watch.hold(press.clone()),
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Update the possibly held presses once Chrome answers a command. A release
-/// it accepted ends its press; a press it refused never went down.
-fn settle_command(context: &DriveContext, effect: &CommandEffect, accepted: bool) {
-    match effect {
-        CommandEffect::Release {
-            session_id,
-            method,
-            control,
-        } if accepted => context
-            .watch
-            .released(session_id.as_deref(), method, control),
-        CommandEffect::Press(press) if !accepted => {
-            context
-                .watch
-                .released(press.session_id.as_deref(), press.method, &press.control)
-        }
-        _ => {}
-    }
-}
-
 fn required_content_quads(result: &Map<String, Value>) -> Result<Vec<Quad>, NavigationDriveError> {
     let values = result
         .get("quads")
@@ -4282,9 +3885,10 @@ fn described_node_contains(
         if node.get("backendNodeId").and_then(Value::as_u64) == Some(backend_node_id) {
             return Ok(true);
         }
-        // Pierced DOM descriptions place shadow descendants under shadowRoots,
-        // not children. They are part of the target's composed subtree too.
-        for key in ["children", "shadowRoots"] {
+        // Pierced DOM descriptions place shadow descendants under shadowRoots
+        // and `::after` under pseudoElements, not children. They are part of
+        // the target's composed subtree too.
+        for key in ["children", "shadowRoots", "pseudoElements"] {
             if let Some(children) = node.get(key) {
                 let children = children
                     .as_array()
@@ -4296,477 +3900,6 @@ fn described_node_contains(
         }
     }
     Ok(false)
-}
-
-fn required_ax_node(
-    result: &Map<String, Value>,
-    field: &str,
-) -> Result<RawAxNode, NavigationDriveError> {
-    result
-        .get(field)
-        .ok_or(NavigationDriveError::CdpFailure)
-        .and_then(RawAxNode::from_value)
-}
-
-fn required_ax_nodes(result: &Map<String, Value>) -> Result<Vec<RawAxNode>, NavigationDriveError> {
-    result
-        .get("nodes")
-        .and_then(Value::as_array)
-        .ok_or(NavigationDriveError::CdpFailure)?
-        .iter()
-        .map(RawAxNode::from_value)
-        .collect()
-}
-
-impl RawAxNode {
-    fn from_value(value: &Value) -> Result<Self, NavigationDriveError> {
-        let object = value.as_object().ok_or(NavigationDriveError::CdpFailure)?;
-        let node_id = object
-            .get("nodeId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty() && value.len() <= 4_096)
-            .ok_or(NavigationDriveError::CdpFailure)?
-            .to_string();
-        let ignored = object
-            .get("ignored")
-            .and_then(Value::as_bool)
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        let child_ids = match object.get("childIds") {
-            None => Vec::new(),
-            Some(Value::Array(values)) => values
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .filter(|value| !value.is_empty() && value.len() <= 4_096)
-                        .map(str::to_string)
-                        .ok_or(NavigationDriveError::CdpFailure)
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            Some(_) => return Err(NavigationDriveError::CdpFailure),
-        };
-        let backend_node_id = match object.get("backendDOMNodeId") {
-            None => None,
-            Some(value) => Some(
-                value
-                    .as_u64()
-                    .filter(|value| *value > 0)
-                    .ok_or(NavigationDriveError::CdpFailure)?,
-            ),
-        };
-        let frame_id = match object.get("frameId") {
-            None => None,
-            Some(value) => Some(
-                value
-                    .as_str()
-                    .filter(|value| !value.is_empty() && value.len() <= 4_096)
-                    .ok_or(NavigationDriveError::CdpFailure)?
-                    .to_string(),
-            ),
-        };
-        let (states, url) = ax_states_and_url(object.get("properties"));
-        Ok(Self {
-            node_id,
-            ignored,
-            role: ax_value_text(object.get("role")).unwrap_or_default(),
-            name: ax_value_text(object.get("name")).unwrap_or_default(),
-            value: ax_value_text(object.get("value")),
-            child_ids,
-            backend_node_id,
-            frame_id,
-            states,
-            url,
-        })
-    }
-}
-
-/// The accessibility states the page text prints, in the order it prints
-/// them. Others (focusable, settable, live-region settings, relations) describe
-/// how the page is built rather than what a reader sees.
-const AX_STATES: [&str; 10] = [
-    "focused", "disabled", "checked", "pressed", "selected", "expanded", "required", "invalid",
-    "readonly", "modal",
-];
-
-/// Read the printable states and a link's URL from a node's `properties`.
-///
-/// Lenient on purpose: a property of a shape this does not know is skipped
-/// rather than failing the snapshot, because these only decorate a line and
-/// Chrome adds properties over time.
-fn ax_states_and_url(properties: Option<&Value>) -> (Vec<String>, Option<String>) {
-    let mut found: HashMap<&str, String> = HashMap::new();
-    let mut url = None;
-    for property in properties.and_then(Value::as_array).into_iter().flatten() {
-        let Some(name) = property.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let value = property.get("value").and_then(|value| value.get("value"));
-        let text = match value {
-            Some(Value::Bool(value)) => value.to_string(),
-            Some(Value::String(value)) => value.clone(),
-            _ => continue,
-        };
-        if name == "url" {
-            url = Some(text).filter(|url| !url.is_empty() && url.len() <= 4_096);
-            continue;
-        }
-        let state = match (name, text.as_str()) {
-            ("checked" | "pressed", "mixed") => "mixed".to_string(),
-            ("expanded", "false") => "collapsed".to_string(),
-            ("invalid", "false") => continue,
-            ("invalid", _) => "invalid".to_string(),
-            (_, "true") => name.to_string(),
-            _ => continue,
-        };
-        if let Some(known) = AX_STATES.iter().find(|known| **known == name) {
-            found.insert(known, state);
-        }
-    }
-    let states = AX_STATES
-        .iter()
-        .filter_map(|name| found.remove(name))
-        .collect();
-    (states, url)
-}
-
-fn ax_value_text(value: Option<&Value>) -> Option<String> {
-    let value = value?.as_object()?.get("value")?;
-    match value {
-        Value::String(value) => Some(value.clone()),
-        Value::Bool(value) => Some(value.to_string()),
-        Value::Number(value) => Some(value.to_string()),
-        Value::Null | Value::Array(_) | Value::Object(_) => None,
-    }
-}
-
-fn bounded_ax_field(value: &str, max_bytes: usize) -> (String, bool) {
-    let bounded = truncate_ax_field(value, max_bytes);
-    let truncated = bounded.len() != value.len();
-    (bounded, truncated)
-}
-
-fn traverse_ax_tree<F>(
-    root: RawAxNode,
-    target_id: &str,
-    max_nodes: usize,
-    max_depth: usize,
-    mut fetch_children: F,
-) -> Result<BrowserSnapshotObservation, NavigationDriveError>
-where
-    F: FnMut(&str, Option<&str>) -> Result<Vec<RawAxNode>, NavigationDriveError>,
-{
-    if max_nodes == 0 || target_id.is_empty() {
-        return Err(NavigationDriveError::CdpFailure);
-    }
-    let root_frame = root.frame_id.clone();
-    let root_id = root.node_id.clone();
-    let mut scheduled = HashSet::from([root_id.clone()]);
-    let mut stack = vec![PendingAxNode {
-        node: Some(root),
-        node_id: root_id,
-        depth: 0,
-        frame_path: Vec::new(),
-        ancestors: HashSet::new(),
-        ignored_ancestors: Vec::new(),
-    }];
-    let mut records = Vec::new();
-    let mut refs = Vec::new();
-    let mut fallback_counts: HashMap<(Vec<String>, String, String), u64> = HashMap::new();
-    let mut node_cache = HashMap::<String, RawAxNode>::new();
-    let mut facts = HashMap::new();
-    let mut processed = 0usize;
-    let mut ax_truncated = false;
-    let mut refs_truncated = false;
-    let mut missing_ax_children = false;
-
-    while let Some(pending) = stack.pop() {
-        if processed == max_nodes {
-            ax_truncated = true;
-            refs_truncated = true;
-            break;
-        }
-        let node = pending.node.ok_or(NavigationDriveError::CdpFailure)?;
-        if node.node_id != pending.node_id {
-            return Err(NavigationDriveError::CdpFailure);
-        }
-        processed += 1;
-        let record_checkpoint = records.len();
-        let ref_checkpoint = refs.len();
-        let mut fallback_key = None;
-        // Frame-aware snapshots collect each embedded document's own tree.
-        // Ignore nodes explicitly tagged as another frame so that document's
-        // content is collected once, under its own frame binding.
-        if node
-            .frame_id
-            .as_ref()
-            .is_some_and(|frame| root_frame.as_ref().is_some_and(|root| frame != root))
-        {
-            continue;
-        }
-
-        let mut frame_path = pending.frame_path;
-        if let Some(frame_id) = &node.frame_id {
-            if frame_path.last() != Some(frame_id) {
-                frame_path.push(frame_id.clone());
-            }
-        }
-        let (role, role_truncated) = bounded_ax_field(&node.role, MAX_ROLE_BYTES);
-        let (name, name_truncated) = bounded_ax_field(&node.name, MAX_NAME_BYTES);
-        let (value, value_truncated) = match node.value.as_deref() {
-            Some(value) => {
-                let (value, truncated) = bounded_ax_field(value, MAX_VALUE_BYTES);
-                (Some(value), truncated)
-            }
-            None => (None, false),
-        };
-        if role_truncated || name_truncated || value_truncated {
-            ax_truncated = true;
-            refs_truncated = true;
-        }
-
-        let mut reference = None;
-        if !node.ignored {
-            if let (Some(backend_node_id), Some(frame_id)) =
-                (node.backend_node_id, frame_path.last())
-            {
-                if refs.len() == MAX_REFS {
-                    refs_truncated = true;
-                } else {
-                    let key = (frame_path.clone(), role.clone(), name.clone());
-                    fallback_key = Some(key.clone());
-                    let nth = fallback_counts.entry(key).or_insert(0);
-                    let ref_name = format!("e{}", refs.len() + 1);
-                    let captured = SnapshotRef::new(&ref_name, &role, &name, *nth)
-                        .map_err(|_| NavigationDriveError::CdpFailure)?;
-                    let backend_identity =
-                        BackendNodeIdentity::new(target_id, frame_id, backend_node_id)
-                            .map_err(|_| NavigationDriveError::CdpFailure)?;
-                    refs.push(RefRecord {
-                        frame_document: None,
-                        captured,
-                        frame_path: frame_path.clone(),
-                        backend_identity: Some(backend_identity),
-                        raw_role: Some(role.clone()),
-                        raw_name: Some(name.clone()),
-                        classification: Err(ClassificationUnavailable::NotCaptured),
-                    });
-                    *nth = nth.saturating_add(1);
-                    if !node.states.is_empty()
-                        || node.url.is_some()
-                        || !pending.ignored_ancestors.is_empty()
-                    {
-                        facts.insert(
-                            ref_name.clone(),
-                            NodeFacts {
-                                states: node.states.clone(),
-                                url: node.url.clone(),
-                                ignored_ancestors: pending.ignored_ancestors.clone(),
-                                ..NodeFacts::default()
-                            },
-                        );
-                    }
-                    reference = Some(ref_name);
-                }
-            }
-            records.push(AxRecord {
-                depth: pending.depth as i64,
-                role,
-                name,
-                value,
-                reference,
-            });
-        }
-
-        let mut ancestors = pending.ancestors;
-        ancestors.insert(node.node_id.clone());
-        let node_child_ids = node.child_ids;
-        let mut child_ids = Vec::new();
-        for child_id in node_child_ids {
-            // A back-edge names an element already represented on this path. Cutting
-            // it avoids infinite recursion without hiding any accessibility node.
-            if ancestors.contains(&child_id) {
-                continue;
-            }
-            // A repeated node identity elsewhere in the graph is already represented,
-            // so omitting its duplicate edge is lossless for the flattened snapshot.
-            if !scheduled.insert(child_id.clone()) {
-                continue;
-            }
-            child_ids.push(child_id);
-        }
-        if child_ids.is_empty() {
-            continue;
-        }
-        if child_ids.len() > MAX_AX_NODES {
-            // CDP cannot limit getChildAXNodes to selected child ids. Asking
-            // for a fanout larger than the whole snapshot bound makes Chrome
-            // serialize a huge response even though we would discard most of it.
-            ax_truncated = true;
-            refs_truncated = true;
-            continue;
-        }
-        if pending.depth >= max_depth {
-            ax_truncated = true;
-            refs_truncated = true;
-            continue;
-        }
-
-        let available = max_nodes.saturating_sub(processed.saturating_add(stack.len()));
-        if child_ids.len() > available {
-            ax_truncated = true;
-            refs_truncated = true;
-            child_ids.truncate(available);
-        }
-        if child_ids.is_empty() {
-            continue;
-        }
-        if child_ids
-            .iter()
-            .any(|child_id| !node_cache.contains_key(child_id))
-        {
-            // Chromium can return the descendants it traversed while resolving an
-            // ignored child. Caching that bounded response avoids sending one command
-            // per intermediate node and still follows only declared child identities.
-            let selected_ids = child_ids.iter().cloned().collect::<HashSet<_>>();
-            // Cached descendants are an optimization only. Keeping the immediate
-            // children first ensures cache pressure can never make a declared edge
-            // disappear or turn a complete traversal into a protocol failure.
-            node_cache.retain(|node_id, _| selected_ids.contains(node_id));
-            let fetched = match fetch_children(&node.node_id, frame_path.last().map(String::as_str))
-            {
-                Ok(fetched) => fetched,
-                Err(NavigationDriveError::NodeUnavailable { .. }) => {
-                    // Virtualized lists can remove an AX node between reads.
-                    // Omit that vanished node and its children, but still visit
-                    // siblings already on the stack. Retrying a dead ID is futile.
-                    ax_truncated = true;
-                    refs_truncated = true;
-                    records.truncate(record_checkpoint);
-                    for reference in refs.drain(ref_checkpoint..) {
-                        facts.remove(&reference.captured.reference);
-                    }
-                    if let Some(key) = fallback_key {
-                        let count = fallback_counts.get_mut(&key).expect("allocated ref count");
-                        *count -= 1;
-                        if *count == 0 {
-                            fallback_counts.remove(&key);
-                        }
-                    }
-                    node_cache.clear();
-                    continue;
-                }
-                Err(NavigationDriveError::CommandDeadline { .. }) => {
-                    // A stalled subtree does not invalidate observed siblings.
-                    // Continue through cached nodes under the same phase deadline.
-                    ax_truncated = true;
-                    refs_truncated = true;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let mut ordered = fetched
-                .iter()
-                .filter(|child| selected_ids.contains(&child.node_id))
-                .cloned()
-                .collect::<Vec<_>>();
-            ordered.extend(
-                fetched
-                    .into_iter()
-                    .filter(|child| !selected_ids.contains(&child.node_id)),
-            );
-            let mut fetched_ids = HashSet::new();
-            for child in ordered {
-                if !fetched_ids.insert(child.node_id.clone()) {
-                    if node_cache.get(&child.node_id) != Some(&child) {
-                        return Err(NavigationDriveError::CdpFailure);
-                    }
-                    continue;
-                }
-                if node_cache.len() == max_nodes && !selected_ids.contains(&child.node_id) {
-                    // Descendants omitted only from this command-local cache can be
-                    // fetched when their parent is visited, so this is not a lossy
-                    // traversal cut and does not change completeness flags.
-                    continue;
-                }
-                match node_cache.entry(child.node_id.clone()) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(child);
-                    }
-                    std::collections::hash_map::Entry::Occupied(entry) if entry.get() == &child => {
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        // A later read can observe a changed node already cached
-                        // as a descendant. Keep its newest observation, without
-                        // claiming the walk was an atomic view of the tree.
-                        ax_truncated = true;
-                        refs_truncated = true;
-                        entry.insert(child);
-                    }
-                }
-            }
-        }
-        let mut selected = child_ids
-            .into_iter()
-            .filter_map(|child_id| {
-                match node_cache.remove(&child_id) {
-                    Some(child) => Some((child_id, child)),
-                    None => {
-                        // Replies can change the declared children between the
-                        // parent and child reads. Preserve observed siblings and
-                        // disclose the missing edge instead of failing every
-                        // snapshot of a continuously changing list.
-                        ax_truncated = true;
-                        refs_truncated = true;
-                        missing_ax_children = true;
-                        None
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-        selected.reverse();
-        // A child of an ignored node keeps that node and the ignored nodes
-        // above it as its ignored ancestors; a child of a recorded node has
-        // none, since that node's record already groups its children.
-        let child_ignored_ancestors: Vec<String> = if node.ignored {
-            std::iter::once(node.node_id.clone())
-                .chain(pending.ignored_ancestors.iter().cloned())
-                .take(state_text::MAX_IGNORED_ANCESTORS)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for (child_id, child) in selected {
-            stack.push(PendingAxNode {
-                node: Some(child),
-                node_id: child_id,
-                // Ignored AX containers have no record. Count only represented
-                // ancestors so a later sibling cannot appear beneath an earlier
-                // sibling's text just because its DOM wrappers were ignored.
-                depth: pending.depth + usize::from(!node.ignored),
-                frame_path: frame_path.clone(),
-                ancestors: ancestors.clone(),
-                ignored_ancestors: child_ignored_ancestors.clone(),
-            });
-        }
-    }
-
-    // A document that declares children but supplies no page content may still
-    // be building its AX tree. Preserve the caller's not-ready refusal instead
-    // of exposing an empty partial page. A root with no declared children can
-    // be genuinely empty, and missing edges beside observed content are partial.
-    if missing_ax_children && records.iter().all(|record| record.role == "RootWebArea") {
-        return Err(NavigationDriveError::CdpFailure);
-    }
-
-    Ok(BrowserSnapshotObservation {
-        records,
-        documents: None,
-        dom_text: None,
-        refs,
-        ax_truncated,
-        refs_truncated,
-        facts,
-    })
 }
 
 /// How many landmarks a dom_full capture reads the markup of. Pages have a
@@ -4837,11 +3970,14 @@ fn cdp_node_disappeared(method: &str, error: &Map<String, Value>) -> bool {
         return false;
     };
     let message = message.trim().trim_end_matches('.').to_ascii_lowercase();
-    // Only these read commands can omit a vanished subtree. Unrelated errors,
+    // Only these read commands recognize a vanished node. Unrelated errors,
     // including invalid parameters and detached sessions, must still fail.
     matches!(
         method,
-        "Accessibility.getChildAXNodes" | "Accessibility.getPartialAXTree" | "DOM.getFrameOwner"
+        "Accessibility.getChildAXNodes"
+            | "Accessibility.getPartialAXTree"
+            | "DOM.getFrameOwner"
+            | "DOM.resolveNode"
     ) && (matches!(
         message.as_str(),
         "invalid id"
@@ -5229,6 +4365,7 @@ mod tests {
             frame_document: None,
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let mut driver = attached_driver([]);
@@ -5523,9 +4660,8 @@ mod tests {
             json!({"id":9,"sessionId":"session-own","result":{}}),
             json!({"id":10,"sessionId":"session-own","result":{}}),
             json!({"id":11,"sessionId":"session-own","result":dom}),
-            json!({"id":12,"sessionId":"session-own","result":{}}),
-            json!({"id":13,"sessionId":"session-own","result":{}}),
-        ]);
+        ].into_iter().chain(actuation::order_tests::press_replies(false).into_iter().enumerate()
+            .map(|(i, result)| json!({"id":i+12,"sessionId":"session-own","result":result}))));
         let mut events = Vec::new();
         click
             .click_with_clock(
@@ -5533,7 +4669,7 @@ mod tests {
                 reference.backend_identity.as_ref().unwrap(),
                 1000,
                 &mut |event| events.push(event),
-                Some((7, "https://example.com/", Some(classified))),
+                Some((7, "https://example.com/", Some(classified), None)),
                 &mut clock,
             )
             .unwrap();
@@ -7127,7 +6263,7 @@ mod tests {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, "https://login.example", Some(&initial))),
+            Some((7, "https://login.example", Some(&initial), None)),
             &mut FakeClock::new(),
         );
         assert_eq!(result, Err(ClickDriveError::ClassificationChanged));
@@ -7190,7 +6326,7 @@ mod tests {
             &identity,
             1_000,
             &mut |event| input_events.push(event),
-            Some((7, "https://login.example", Some(&initial))),
+            Some((7, "https://login.example", Some(&initial), None)),
             &mut clock,
         );
 
@@ -7287,14 +6423,8 @@ mod tests {
         if backend == 44 {
             results.extend([json!({}), github_link_document()]);
         }
-        results.extend([
-            json!({}),
-            json!({}),
-            json!({}),
-            github_link_document(),
-            json!({}),
-            json!({}),
-        ]);
+        results.extend([json!({}), json!({}), json!({}), github_link_document()]);
+        results.extend(actuation::order_tests::press_replies(backend != 44));
         let mut driver = attached_driver(results.into_iter().enumerate().map(
             |(index, result)| json!({"id":index+1,"sessionId":"session-own","result":result}),
         ));
@@ -7305,7 +6435,7 @@ mod tests {
                 &BackendNodeIdentity::new("target-own", "frame-main", backend).unwrap(),
                 1000,
                 &mut |event| events.push(event),
-                Some((7, "https://github.com", Some(&record))),
+                Some((7, "https://github.com", Some(&record), None)),
                 &mut FakeClock::new(),
             )
             .unwrap();
@@ -7339,10 +6469,8 @@ mod tests {
             json!({}),
             github_link_document(),
             layout_metrics(0.0, 0.0, 1280.0, 713.0),
-            json!({}),
-            json!({}),
         ];
-        let mut driver = attached_driver(results.into_iter().enumerate().map(
+        let mut driver = attached_driver(results.into_iter().chain(actuation::order_tests::press_replies(false)).enumerate().map(
             |(index, result)| json!({"id":index+1,"sessionId":"session-own","result":result}),
         ));
         let record = github_record(44);
@@ -7517,12 +6645,11 @@ mod tests {
             json!({}),
             json!({}),
             document,
-            json!({}),
-            json!({}),
         ];
         let mut driver = attached_driver(
             results
                 .into_iter()
+                .chain(actuation::order_tests::press_replies(true))
                 .enumerate()
                 .map(|(i, result)| json!({"id":i+1,"sessionId":"session-own","result":result})),
         );
@@ -7532,7 +6659,7 @@ mod tests {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, PAGE_URL, Some(&record))),
+            Some((7, PAGE_URL, Some(&record), None)),
             &mut FakeClock::new(),
         );
         let geometry = driver
@@ -7563,7 +6690,7 @@ mod tests {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, PAGE_URL, Some(&record))),
+            Some((7, PAGE_URL, Some(&record), None)),
             &mut FakeClock::new(),
         );
         assert_eq!(result, Err(ClickDriveError::ClassificationChanged));
@@ -7588,7 +6715,7 @@ mod tests {
         ]);
         let mut clock = FakeClock::new();
         let deadline = clock.now() + Duration::from_secs(1);
-        let record = driver
+        let (record, hit) = driver
             .classify_point_before(
                 "route-own",
                 BrowserClickPosition {
@@ -7603,6 +6730,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.required_tier, 2);
+        assert_eq!(hit.backend_node_id, 42);
         assert_eq!(driver.pipe.writes[1]["method"], "DOM.getNodeForLocation");
         assert_eq!(driver.pipe.writes[1]["params"]["x"], 122);
         assert_eq!(driver.pipe.writes[1]["params"]["y"], 5036);
@@ -7641,7 +6769,7 @@ mod tests {
             &identity,
             1000,
             &mut |event| events.push(event),
-            Some((7, PAGE_URL, Some(&record))),
+            Some((7, PAGE_URL, Some(&record), None)),
             &mut FakeClock::new(),
         );
         let Err(ClickDriveError::Intercepted(detail)) = result else {
@@ -7892,7 +7020,8 @@ mod tests {
             json!({"id":4,"sessionId":"session-own","result":layout_metrics(0.0, 0.0, 1280.0, 713.0)}),
             json!({"id":5,"sessionId":"session-own","result":{"backendNodeId":99,"frameId":"frame-main"}}),
             json!({"id":6,"sessionId":"session-own","result":{"node":{"backendNodeId":42}}}),
-            json!({"id":7,"sessionId":"session-own","result":{"nodes":[{"role":{"value":"banner"},"name":{"value":"Sticky header"}}]}}),
+            json!({"id":7,"sessionId":"session-own","result":{"node":{"backendNodeId":99}}}),
+            json!({"id":8,"sessionId":"session-own","result":{"nodes":[{"role":{"value":"banner"},"name":{"value":"Sticky header"}}]}}),
         ];
         let mut driver = attached_driver(frames);
         let identity = BackendNodeIdentity::new("target-own", "frame-main", 42).unwrap();
@@ -8837,6 +7966,7 @@ mod tests {
             frame_document: None,
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let mut driver = attached_driver([
@@ -9669,6 +8799,7 @@ mod tests {
             driver.pipe.writes
         );
         assert!(watch.held().is_empty());
+        assert!(!terminal.witness.committed());
         assert!(
             !terminal.state.lock().unwrap().possibly_dispatched,
             "nothing was dispatched, so the call may be retried"
@@ -9679,6 +8810,11 @@ mod tests {
     fn a_mutation_marks_its_call_possibly_dispatched_and_a_read_does_not() {
         for (method, params, dispatched) in [
             ("DOM.resolveNode", json!({"backendNodeId": 7}), false),
+            (
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+                false,
+            ),
             ("DOM.focus", json!({"backendNodeId": 7}), true),
         ] {
             let terminal = call_terminal();
@@ -9700,6 +8836,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(possibly_dispatched(&terminal), dispatched, "{method}");
+            assert_eq!(terminal.witness.committed(), dispatched, "{method}");
         }
     }
 
@@ -9710,7 +8847,8 @@ mod tests {
         let _context = DriveScope::enter(Some(Arc::clone(&terminal)), &watch);
         let mut driver = attached_driver([
             json!({"id": 1, "sessionId": "session-own", "result": {}}),
-            json!({"id": 2, "sessionId": "session-own", "result": {}}),
+            // The key press that is withheld in between has used up id 2.
+            json!({"id": 3, "sessionId": "session-own", "result": {}}),
         ]);
         let mut clock = FakeClock::new();
         let deadline = clock.now() + Duration::from_millis(10);

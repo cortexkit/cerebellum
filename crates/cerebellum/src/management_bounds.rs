@@ -47,6 +47,9 @@ pub(crate) async fn on_call_blocking_pool<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
     let terminal = TerminalArbiter::current();
+    let work = crate::browser::activity::inherit_blocking(
+        crate::grant_enforcement::inherit_blocking(work),
+    );
     tokio::task::spawn_blocking(move || match terminal {
         Some(terminal) => CALL_TERMINAL.sync_scope(terminal, work),
         None => work(),
@@ -71,8 +74,8 @@ enum HandoffPollTurn {
     Polled(Result<browser_session::HandoffPollResult, tokio::task::JoinError>),
 }
 
-/// Watch a presented handoff in the background until it ends, journal its
-/// ending, and record that ending against the keyed call that presented it.
+/// Watch a presented handoff in the background and settle the keyed call
+/// that presented it once the handoff ends.
 ///
 /// The poll belongs to no call, and its result is never a call's terminal.
 /// Its last turn falls at `HANDOFF_DURATION_MS`, when the handoff expires.
@@ -91,7 +94,6 @@ pub(crate) fn spawn_handoff_poll(
         let interval = Duration::from_millis(browser_session::HANDOFF_POLL_INTERVAL_MS);
         let stop_at = tokio::time::Instant::now()
             + Duration::from_millis(browser_session::HANDOFF_DURATION_MS);
-        let mut journal_close = None;
         loop {
             let next = tokio::time::Instant::now() + interval;
             let last = next >= stop_at;
@@ -108,23 +110,13 @@ pub(crate) fn spawn_handoff_poll(
                 Ok(browser_session::HandoffPollResult::Open) if last => break,
                 Ok(browser_session::HandoffPollResult::Open) => continue,
                 Ok(browser_session::HandoffPollResult::Closed(close)) => {
-                    let ending = handoff_ending(close.outcome);
-                    if close.should_journal {
-                        journal_close = Some(close);
-                    }
-                    ending
+                    handoff_ending(close.outcome)
                 }
                 Ok(browser_session::HandoffPollResult::Gone) | Err(_) => {
                     journal::call_records::HandoffEnding::HandoffInterrupted
                 }
             };
             let Some(settle) = &settle else {
-                if let Some(close) = journal_close {
-                    let _ = planes
-                        .browser
-                        .journal_handoff_closed(&identity, &close)
-                        .await;
-                }
                 break;
             };
             let written = Arc::new(std::sync::OnceLock::new());
@@ -142,15 +134,6 @@ pub(crate) fn spawn_handoff_poll(
                 // its bound, in which case the late write is left to finish
                 // on its own rather than started a second time.
                 Some(_) | None => {}
-            }
-            // A caller needs the handoff's final result even when an unrelated
-            // audit write holds the browser journal. Publish the late result
-            // before waiting for that journal; no more CDP reads are needed.
-            if let Some(close) = journal_close {
-                let _ = planes
-                    .browser
-                    .journal_handoff_closed(&identity, &close)
-                    .await;
             }
             break;
         }
@@ -429,7 +412,8 @@ mod tests {
     }
 
     fn identity_with_fresh_profile(planes: &Planes) -> RouteIdentity {
-        let identity = planes.routes.get(4, 1).unwrap().identity.clone();
+        let mut identity = planes.routes.get(4, 1).unwrap().identity.clone();
+        identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
         planes
             .signed_in
             .initialize_profile(
@@ -546,8 +530,9 @@ mod tests {
         };
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply.header.corr, 41);
-        assert_eq!(body["outcome"], "action_deadline_exceeded", "{body}");
-        assert_eq!(body["detail"]["dispatched"], false, "{body}");
+        // The window can still come forward after this answer.
+        assert_eq!(body["outcome"], "dispatch_outcome_unknown", "{body}");
+        assert_eq!(body["detail"]["dispatched"], true, "{body}");
 
         assert!(hold.holding("present"));
         assert!(

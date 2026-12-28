@@ -87,6 +87,13 @@ impl OwnedBrowserProcess for Driver {
         _: u64,
         tracker: &mut crate::browser::Tracker,
     ) -> Result<(), NavigationDriveError> {
+        // The real browser asks before it sends the page load.
+        if !crate::browser_session::pass_effect_gate_for_test() {
+            return Err(NavigationDriveError::CommandDeadline {
+                method: "Page.navigate".into(),
+                command_sent: false,
+            });
+        }
         self.launcher
             .navigations
             .lock()
@@ -141,7 +148,7 @@ impl OwnedBrowserProcess for Driver {
         _: &crate::snapshot_store::BackendNodeIdentity,
         _: u64,
         _: &str,
-        _: Option<&crate::classification::NonTypeClassificationRecord>,
+        _: crate::browser_session::ClickExpectation<'_>,
         _: u64,
         input: &mut dyn FnMut(crate::browser_session::BrowserInputEvent),
     ) -> Result<crate::browser_session::BrowserClickOutcome, crate::browser_session::ClickDriveError>

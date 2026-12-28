@@ -6,6 +6,7 @@
 //! event.  The dispatcher chooses one explicitly requested primitive, records
 //! one effect status, and never changes a mode to make a failed post succeed.
 
+mod admission;
 mod attendance;
 mod bracket;
 mod effect;
@@ -15,6 +16,7 @@ mod retry;
 mod seize;
 mod wait;
 
+pub use admission::DispatchEffects;
 pub use attendance::*;
 pub use bracket::*;
 pub use effect::*;
@@ -23,11 +25,7 @@ pub use retry::*;
 pub use seize::*;
 pub use wait::*;
 
-use crate::audit::{
-    ActuationAudit, ActuationElementIdentity, ActuationIntent, ActuationOutcome,
-    ComputerCapability, ComputerPlaneDescriptor, ObservationState,
-};
-use crate::grounding::ContainmentRung;
+use crate::capability::ComputerCapability;
 use crate::platform::containment::{
     finalize_containment, ContainmentEvidence, ContainmentFinalization, ContainmentRefusal,
     ContainmentRung as FinalizedContainmentRung, DeliveryPrimitive, FrontingComparisonEvidence,
@@ -43,7 +41,6 @@ use crate::platform::{
     TargetDisposition,
 };
 use cerebellum_core::consent::OnceDispatchToken;
-use cerebellum_core::journal::{DispatchCommitmentToken, JournalIdentity, ReservationHandle};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -97,11 +94,6 @@ impl FrozenDispatchRow {
                 | ComputerCapability::Wait
                 | ComputerCapability::ListApps
                 | ComputerCapability::OpenApp => (false, false, false),
-                ComputerCapability::Click
-                | ComputerCapability::Scroll
-                | ComputerCapability::Move
-                | ComputerCapability::Drag
-                | ComputerCapability::Screenshot => return None,
             };
         let input = action_kind != ActionKind::Observe;
         Some(Self {
@@ -367,6 +359,8 @@ pub enum DispatchError {
     EnvelopeUnrecognized,
     UnsupportedMode,
     ObserverUnavailable,
+    #[serde(rename = "administrator_window_in_front")]
+    AdministratorWindow,
     SeizeLatencyBoundExceeded,
     /// The machine is in use, or its idleness could not be read. Carries the
     /// refusal so the wire shows the threshold and the observed milliseconds
@@ -396,17 +390,9 @@ pub enum DispatchError {
     EffectObservationUnavailable,
     BackgroundUnsupportedTarget,
     Platform,
-    /// The journal failed. When it failed after input was sent, this replaces
-    /// what the sequence reported, so it carries the one part of that report
-    /// that someone still has to act on.
-    AuditUnavailable {
-        /// What the input sent before the failure left held.
-        ///
-        /// In memory only: the module acts on it, and neither the journal nor
-        /// a reply shows it. An error that was read back says nothing about
-        /// the keys, so it counts as unknown.
-        #[serde(skip, default = "unknown_held_state")]
-        held_state: HeldStateDisposition,
+    /// Delivery returned, but its containment evidence could not confirm what happened.
+    DispatchOutcomeUnknown {
+        posts_returned: u64,
     },
     /// The call reached its terminal decision (deadline, cancel, closed
     /// route or drain) before this action could start, so nothing was sent.
@@ -459,6 +445,7 @@ mod reason_code_tests {
             DispatchError::EnvelopeUnrecognized,
             DispatchError::UnsupportedMode,
             DispatchError::ObserverUnavailable,
+            DispatchError::AdministratorWindow,
             DispatchError::SeizeLatencyBoundExceeded,
             DispatchError::UserSeizedControl {
                 sourced_input_kind: None,
@@ -476,7 +463,7 @@ mod reason_code_tests {
             DispatchError::EffectObservationUnavailable,
             DispatchError::BackgroundUnsupportedTarget,
             DispatchError::Platform,
-            DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
+            DispatchError::DispatchOutcomeUnknown { posts_returned: 1 },
             DispatchError::DispatchStopped,
         ];
 
@@ -502,23 +489,12 @@ mod reason_code_tests {
     }
 }
 
-const fn unknown_held_state() -> HeldStateDisposition {
-    HeldStateDisposition::Unknown
-}
-
 impl DispatchError {
-    /// The journal failed while nothing was held: before anything was sent, or
-    /// after a sequence that sent every release with its press.
-    pub const AUDIT_UNAVAILABLE_NONE_HELD: Self = Self::AuditUnavailable {
-        held_state: HeldStateDisposition::NoneHeld,
-    };
-
     /// What this error says about keys and buttons its input left held.
     pub const fn held_state(&self) -> HeldStateDisposition {
         match self {
             Self::Cancelled { held_state, .. }
-            | Self::SyntheticSequenceFailed { held_state, .. }
-            | Self::AuditUnavailable { held_state } => *held_state,
+            | Self::SyntheticSequenceFailed { held_state, .. } => *held_state,
             // Every other error stopped before a press, or between sequences
             // that had each sent their releases.
             _ => HeldStateDisposition::NoneHeld,
@@ -545,6 +521,7 @@ impl DispatchError {
             Self::EnvelopeUnrecognized => "envelope_unrecognized",
             Self::UnsupportedMode => "unsupported_mode",
             Self::ObserverUnavailable => "observer_unavailable",
+            Self::AdministratorWindow => NotFrontedReason::AdministratorWindowInFront.as_str(),
             Self::SeizeLatencyBoundExceeded => "seize_latency_bound_exceeded",
             Self::IdleGateRefused(IdleGateRefusal::Unreadable(_)) => "idle_unreadable",
             Self::IdleGateRefused(IdleGateRefusal::BelowThreshold { .. }) => "not_idle",
@@ -562,7 +539,7 @@ impl DispatchError {
             Self::EffectObservationUnavailable => "observation_primitive_unavailable",
             Self::BackgroundUnsupportedTarget => "background_unsupported_target",
             Self::Platform => "platform_error",
-            Self::AuditUnavailable { .. } => "audit_unavailable",
+            Self::DispatchOutcomeUnknown { .. } => "dispatch_outcome_unknown",
             Self::DispatchStopped => "dispatch_stopped",
         }
     }
@@ -583,52 +560,6 @@ fn semantic_delivery_selected(request: &DispatchRequest) -> bool {
     })
 }
 
-/// The journal descriptor a dispatch of `request` reserves its entry under.
-pub fn actuation_descriptor(
-    request: &DispatchRequest,
-) -> Result<ComputerPlaneDescriptor, DispatchError> {
-    let capability = ComputerCapability::parse(&request.row.capability_id)
-        .ok_or(DispatchError::InvalidRequest)?;
-    let containment = if semantic_delivery_selected(request) {
-        ContainmentRung::SemanticElement
-    } else {
-        match request.mode {
-            DispatchMode::Background => ContainmentRung::PidStructural,
-            DispatchMode::Observed => ContainmentRung::GlobalNone,
-        }
-    };
-    let observation = match request.mode {
-        DispatchMode::Observed => ObservationState::HumanObserved,
-        DispatchMode::Background => ObservationState::HumanUnobserved,
-    };
-    Ok(ComputerPlaneDescriptor::new(
-        capability,
-        containment,
-        observation,
-    ))
-}
-
-/// Reserve the journal entry a dispatch of `request` will use, before the
-/// blocking worker starts, so the entry exists whatever that worker later
-/// does. An observation reserves nothing, as in [`Dispatcher::dispatch`].
-pub fn reserve_actuation_ahead<R, T, S>(
-    token: &mut crate::audit::AuditToken<R, T, S>,
-    identity: JournalIdentity,
-    request: &DispatchRequest,
-) -> Result<(), DispatchError>
-where
-    R: cerebellum_core::journal::redaction::Redactor + Send + 'static,
-    T: cerebellum_core::journal::severity::SeverityTaxonomy + Send + 'static,
-    S: cerebellum_core::journal::storage::JournalStorage + Send + 'static,
-{
-    if request.row.action_kind == ActionKind::Observe {
-        return Ok(());
-    }
-    token
-        .reserve_ahead(identity, actuation_descriptor(request)?)
-        .map_err(|_| DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
-}
-
 pub struct Dispatcher<'a, D> {
     cancelled: &'a dyn Fn() -> bool,
     driver: D,
@@ -636,31 +567,6 @@ pub struct Dispatcher<'a, D> {
     last_observed_abort: Option<AbortDecision>,
     last_bracket: Option<BracketReport>,
     typing_interval: std::time::Duration,
-}
-
-#[derive(Debug)]
-struct ActuationAuditState {
-    handle: ReservationHandle,
-    descriptor: ComputerPlaneDescriptor,
-    token: Option<DispatchCommitmentToken>,
-    finalized: bool,
-    transition_failed: bool,
-}
-
-impl ActuationAuditState {
-    fn reserved(handle: ReservationHandle, descriptor: ComputerPlaneDescriptor) -> Self {
-        Self {
-            handle,
-            descriptor,
-            token: None,
-            finalized: false,
-            transition_failed: false,
-        }
-    }
-
-    fn needs_no_action_terminal(&self) -> bool {
-        self.token.is_none() && !self.finalized && !self.transition_failed
-    }
 }
 
 impl<'a, D> Dispatcher<'a, D> {
@@ -710,46 +616,13 @@ impl<'a, D> Dispatcher<'a, D> {
 }
 
 impl<D: PlatformDriver> Dispatcher<'_, D> {
-    pub fn dispatch<A: ActuationAudit>(
+    pub fn dispatch(
         &mut self,
-        audit: &mut A,
-        journal_identity: JournalIdentity,
-        request: DispatchRequest,
+        effects: &DispatchEffects<'_>,
+        mut request: DispatchRequest,
     ) -> Result<DispatchReport, DispatchError> {
         self.last_observed_abort = None;
         self.last_bracket = None;
-        let mut audit_state = if request.row.action_kind == ActionKind::Observe {
-            None
-        } else {
-            let descriptor = Self::actuation_descriptor(&request)?;
-            let handle = audit
-                .reserve_actuation(journal_identity, descriptor.clone())
-                .map_err(|_| DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
-            Some(ActuationAuditState::reserved(handle, descriptor))
-        };
-
-        let result = self.dispatch_inner(audit, audit_state.as_mut(), request);
-        if let Err(ref refusal) = result {
-            if let Some(state) = audit_state
-                .as_mut()
-                .filter(|state| state.needs_no_action_terminal())
-            {
-                if audit.finalize_no_action(state.handle, refusal).is_err() {
-                    state.transition_failed = true;
-                    return Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
-                }
-                state.finalized = true;
-            }
-        }
-        result
-    }
-
-    fn dispatch_inner<A: ActuationAudit>(
-        &mut self,
-        audit: &mut A,
-        audit_state: Option<&mut ActuationAuditState>,
-        mut request: DispatchRequest,
-    ) -> Result<DispatchReport, DispatchError> {
         let predicate_bytes = request
             .expected_post_condition
             .serialize_before_dispatch()
@@ -778,7 +651,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         }
 
         let (delivery_primitive, platform_result, focus) =
-            self.deliver(audit, audit_state, &request, once_dispatch_token)?;
+            self.deliver(effects, &request, once_dispatch_token)?;
 
         let effect = EffectEvidence::observe_serialized(
             &mut self.driver,
@@ -833,7 +706,11 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             fronting.clone(),
             request.row.global_none_authorized,
         )?;
-        Self::validate_delivery_containment(delivery_primitive, &containment)?;
+        Self::validate_delivery_containment(
+            delivery_primitive,
+            &containment,
+            platform_result.delivery_posts_returned,
+        )?;
 
         Ok(DispatchReport {
             mode: request.mode,
@@ -920,14 +797,15 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
     fn validate_delivery_containment(
         delivery_primitive: DeliveryPrimitive,
         containment: &ContainmentFinalization,
+        posts_returned: u64,
     ) -> Result<(), DispatchError> {
         if containment.delivery_primitive != delivery_primitive {
-            return Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
+            return Err(DispatchError::DispatchOutcomeUnknown { posts_returned });
         }
         if delivery_primitive == DeliveryPrimitive::SemanticAccessibility
             && containment.rung() != Some(FinalizedContainmentRung::SemanticElement)
         {
-            return Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
+            return Err(DispatchError::DispatchOutcomeUnknown { posts_returned });
         }
         Ok(())
     }
@@ -936,32 +814,9 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         semantic_delivery_selected(request)
     }
 
-    fn actuation_descriptor(
-        request: &DispatchRequest,
-    ) -> Result<ComputerPlaneDescriptor, DispatchError> {
-        actuation_descriptor(request)
-    }
-
-    fn journal_no_action<A: ActuationAudit>(
-        audit: &mut A,
-        journal_identity: JournalIdentity,
-        request: &DispatchRequest,
-        refusal: &DispatchError,
-    ) -> Result<(), DispatchError> {
-        let descriptor = Self::actuation_descriptor(request)?;
-        let handle = audit
-            .reserve_actuation(journal_identity, descriptor)
-            .map_err(|_| DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
-        audit
-            .finalize_no_action(handle, refusal)
-            .map_err(|_| DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
-        Ok(())
-    }
-
-    pub fn dispatch_sequence<A: ActuationAudit>(
+    pub fn dispatch_sequence(
         &mut self,
-        audit: &mut A,
-        journal_identity: &JournalIdentity,
+        effects: &DispatchEffects<'_>,
         requests: impl IntoIterator<Item = DispatchRequest>,
     ) -> Result<SequenceDispatchReport, DispatchError> {
         let mut completed = Vec::new();
@@ -983,13 +838,6 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                                 .maximum_seize_detection_latency_ms,
                             queued_posts_cancelled: 0,
                         };
-                        let refusal = Self::dispatch_error_for_abort(abort);
-                        Self::journal_no_action(
-                            audit,
-                            journal_identity.clone(),
-                            &request,
-                            &refusal,
-                        )?;
                         return Ok(SequenceDispatchReport {
                             completed,
                             abort: Some(abort),
@@ -1002,7 +850,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                 .as_ref()
                 .map(|plan| plan.post_at_ms)
                 .unwrap_or(request.now_ms);
-            match self.dispatch(audit, journal_identity.clone(), request) {
+            match self.dispatch(effects, request) {
                 Ok(report) => {
                     previous_post_at_ms = Some(post_at);
                     completed.push(report);
@@ -1036,7 +884,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
 
     fn validate_row_and_target(&self, request: &DispatchRequest) -> Result<(), DispatchError> {
         if request.target.validate().is_err()
-            || request.row.capability_id.is_empty()
+            || ComputerCapability::parse(&request.row.capability_id).is_none()
             || request.row.maximum_identity_check_to_dispatch_interval_ms == 0
             || request.row.effect_observation.deadline_ms == 0
         {
@@ -1119,10 +967,9 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         Ok(evidence)
     }
 
-    fn deliver<A: ActuationAudit>(
+    fn deliver(
         &mut self,
-        audit: &mut A,
-        mut audit_state: Option<&mut ActuationAuditState>,
+        effects: &DispatchEffects<'_>,
         request: &DispatchRequest,
         once_dispatch_token: Option<OnceDispatchToken>,
     ) -> Result<
@@ -1133,6 +980,9 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         ),
         DispatchError,
     > {
+        if request.row.action_kind == ActionKind::Observe {
+            return Err(DispatchError::UnsupportedMode);
+        }
         if let Some(semantic) = request.semantic.clone() {
             if Self::semantic_delivery_selected(request) {
                 if !semantic
@@ -1147,54 +997,15 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                     });
                 }
 
-                let intent = ActuationIntent {
-                    element: Some(ActuationElementIdentity {
-                        matched_by: semantic.element.element_name.clone(),
-                        alternate_name: semantic.element.alternate_name.clone(),
-                    }),
-                    action: semantic.action.clone(),
-                    grant_identity: request.target.clone(),
-                };
-                let state = audit_state
-                    .as_deref_mut()
-                    .ok_or(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
-                Self::commit_audit_intent(audit, state, &intent)?;
-                // Audit contention or persistence can outlast the gate check
-                // that admitted the intent, before any platform work ran.
-                if (self.cancelled)() || audit.mutation_stopped() {
-                    let refusal = DispatchError::DispatchStopped;
-                    self.finalize_audit_outcome(
-                        audit,
-                        state,
-                        &ActuationOutcome::NoAction {
-                            refusal: refusal.clone(),
-                        },
-                    )?;
-                    return Err(refusal);
-                }
-
-                match self.driver.dispatch_semantic(semantic.clone()) {
+                match effects.perform(self.cancelled, |leave| {
+                    self.driver.dispatch_semantic(leave, semantic.clone())
+                })? {
                     Ok(result) => {
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::HandlerReturned {
-                                unreadable_subtrees: result.unreadable_subtrees,
-                            },
-                        )?;
                         self.trace.push(DispatchPhase::SemanticDispatch);
                         return Ok((DeliveryPrimitive::SemanticAccessibility, result, None));
                     }
                     Err(error) => {
                         let refusal = Self::semantic_refusal(error, &semantic);
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::Refused {
-                                refusal: refusal.clone(),
-                                abort: None,
-                            },
-                        )?;
                         return Err(refusal);
                     }
                 }
@@ -1212,16 +1023,6 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             return Err(DispatchError::InvalidRequest);
         }
 
-        let element = request.semantic.as_ref().and_then(|semantic| {
-            (semantic.element.owning_process == request.target).then(|| ActuationElementIdentity {
-                matched_by: semantic.element.element_name.clone(),
-                alternate_name: semantic.element.alternate_name.clone(),
-            })
-        });
-        let action = request.semantic.as_ref().map_or_else(
-            || request.row.capability_id.clone(),
-            |semantic| semantic.action.clone(),
-        );
         #[cfg(target_os = "linux")]
         let x11_seat = self.driver.uses_x11_seat_keyboard()
             && matches!(
@@ -1235,57 +1036,27 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         } else {
             DeliveryPrimitive::PerPidSynthetic
         };
-        let action = if request.mode == DispatchMode::Background {
-            if x11_seat {
-                format!("{action} via x11_xtest_seat_global")
-            } else {
-                self.driver
-                    .per_process_transport(&synthetic.action)
-                    .map_or_else(
-                        || action.clone(),
-                        |route| format!("{action} via {}", route.journal_name()),
-                    )
-            }
-        } else {
-            action
-        };
-        let intent = ActuationIntent {
-            element,
-            action,
-            grant_identity: request.target.clone(),
-        };
-
         match request.mode {
             DispatchMode::Background => {
                 if !request.row.private_envelope_recognized {
                     return Err(DispatchError::EnvelopeUnrecognized);
                 }
-                let state = audit_state
-                    .as_deref_mut()
-                    .ok_or(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
-                Self::commit_audit_intent(audit, state, &intent)?;
                 if let Some(plan) = request.fronting_bracket {
-                    let result = self.deliver_fronted(audit, state, request, synthetic, plan)?;
+                    let result = self.deliver_fronted(effects, request, synthetic, plan)?;
                     self.trace.push(DispatchPhase::PerPidDispatch);
                     return Ok((background_primitive, result, None));
                 }
                 let cancelled = self.cancelled;
-                let stopped = || cancelled() || audit.mutation_stopped();
-                let result = match self.driver.dispatch_per_pid_paced(
-                    synthetic,
-                    self.typing_interval,
-                    &stopped,
-                ) {
-                    Ok(result) => {
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::HandlerReturned {
-                                unreadable_subtrees: result.unreadable_subtrees,
-                            },
-                        )?;
-                        result
-                    }
+                let stopped = || cancelled() || effects.stopped();
+                let result = match effects.perform(cancelled, |leave| {
+                    self.driver.dispatch_per_pid_paced(
+                        leave,
+                        synthetic,
+                        self.typing_interval,
+                        &stopped,
+                    )
+                })? {
+                    Ok(result) => result,
                     Err(error) => {
                         // A sequence that stopped mid-flight keeps its whole
                         // report: how many post calls returned, why it stopped,
@@ -1311,23 +1082,6 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                             }
                             _ => DispatchError::SyntheticUnavailable,
                         };
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &match &refusal {
-                                DispatchError::Cancelled {
-                                    posts_returned,
-                                    held_state,
-                                } => ActuationOutcome::Cancelled {
-                                    posts_returned: *posts_returned,
-                                    held_state: *held_state,
-                                },
-                                _ => ActuationOutcome::Refused {
-                                    refusal: refusal.clone(),
-                                    abort: None,
-                                },
-                            },
-                        )?;
                         return Err(refusal);
                     }
                 };
@@ -1346,31 +1100,25 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                 {
                     return Err(DispatchError::AttendanceUnavailable);
                 }
-                let state = audit_state.ok_or(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
-                Self::commit_audit_intent(audit, state, &intent)?;
                 let cancelled = self.cancelled;
-                let stopped = || cancelled() || audit.mutation_stopped();
-                let result = match self.driver.dispatch_global(
-                    GlobalDispatchRequest {
-                        synthetic,
-                        once_dispatch_token: token,
-                        maximum_seize_detection_latency_ms: request
-                            .row
-                            .maximum_seize_detection_latency_ms,
-                        minimum_inter_post_interval_ms: request.row.minimum_inter_post_interval_ms,
-                    },
-                    &stopped,
-                ) {
-                    Ok(result) => {
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::HandlerReturned {
-                                unreadable_subtrees: result.unreadable_subtrees,
-                            },
-                        )?;
-                        result
-                    }
+                let stopped = || cancelled() || effects.stopped();
+                let result = match effects.perform(cancelled, |leave| {
+                    self.driver.dispatch_global(
+                        leave,
+                        GlobalDispatchRequest {
+                            synthetic,
+                            once_dispatch_token: token,
+                            maximum_seize_detection_latency_ms: request
+                                .row
+                                .maximum_seize_detection_latency_ms,
+                            minimum_inter_post_interval_ms: request
+                                .row
+                                .minimum_inter_post_interval_ms,
+                        },
+                        &stopped,
+                    )
+                })? {
+                    Ok(result) => result,
                     Err(DriverError::SyntheticDispatchFailed(failure))
                         if failure.refusal == ProcessEventRefusal::Cancelled =>
                     {
@@ -1378,14 +1126,6 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                             posts_returned: failure.posts_returned,
                             held_state: failure.held_state,
                         };
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::Cancelled {
-                                posts_returned: failure.posts_returned,
-                                held_state: failure.held_state,
-                            },
-                        )?;
                         return Err(refusal);
                     }
                     Err(DriverError::ObservedSequenceFailed { abort, failure }) => {
@@ -1396,14 +1136,6 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                             refusal: failure.refusal,
                             held_state: failure.held_state,
                         };
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::Refused {
-                                refusal: refusal.clone(),
-                                abort: Some(abort),
-                            },
-                        )?;
                         return Err(refusal);
                     }
                     Err(DriverError::SyntheticDispatchFailed(failure)) => {
@@ -1412,49 +1144,18 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                             refusal: failure.refusal,
                             held_state: failure.held_state,
                         };
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::Refused {
-                                refusal: refusal.clone(),
-                                abort: None,
-                            },
-                        )?;
                         return Err(refusal);
                     }
                     Err(DriverError::ObservedDispatchAborted(abort)) => {
                         self.last_observed_abort = Some(abort);
                         let refusal = Self::dispatch_error_for_abort(abort);
-                        // The whole stop decision goes to the journal, and only
-                        // to the journal. The caller's refusal keeps the two
-                        // fields the action vocabulary declares for it
-                        // (`user_seized_control` plus which source seized);
-                        // anything else added here would be stripped from the
-                        // reply by result-schema enforcement before it left the
-                        // module, so the numbers an operator needs afterwards --
-                        // how long detection took, which action stopped, how
-                        // many queued posts were cancelled -- are readable from
-                        // the audit record rather than from the wire.
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::Refused {
-                                refusal: refusal.clone(),
-                                abort: Some(abort),
-                            },
-                        )?;
                         return Err(refusal);
+                    }
+                    Err(DriverError::AdministratorWindow) => {
+                        return Err(DispatchError::AdministratorWindow);
                     }
                     Err(_) => {
                         let refusal = DispatchError::SyntheticUnavailable;
-                        self.finalize_audit_outcome(
-                            audit,
-                            state,
-                            &ActuationOutcome::Refused {
-                                refusal: refusal.clone(),
-                                abort: None,
-                            },
-                        )?;
                         return Err(refusal);
                     }
                 };
@@ -1464,29 +1165,33 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         }
     }
 
-    /// Deliver through a fronting bracket, and journal how it ended.
+    /// Deliver while the target application is temporarily brought to the front.
     ///
     /// The bracket's report is kept whatever happens, because a bracket that
     /// stopped can still have left another application in front, and the
     /// caller must be able to say so.
-    fn deliver_fronted<A: ActuationAudit>(
+    fn deliver_fronted(
         &mut self,
-        audit: &mut A,
-        state: &mut ActuationAuditState,
+        effects: &DispatchEffects<'_>,
         request: &DispatchRequest,
         synthetic: SyntheticDispatchRequest,
         plan: FrontingBracketPlan,
     ) -> Result<PlatformDispatchResult, DispatchError> {
         let cancelled = self.cancelled;
-        let stopped = || cancelled() || audit.mutation_stopped();
-        let fronted = self.driver.dispatch_fronted(
-            FrontedDispatchRequest {
-                synthetic,
-                maximum_interval_ms: plan.maximum_interval_ms,
-                maximum_seize_detection_latency_ms: request.row.maximum_seize_detection_latency_ms,
-            },
-            &stopped,
-        );
+        let stopped = || cancelled() || effects.stopped();
+        let fronted = effects.perform(cancelled, |leave| {
+            self.driver.dispatch_fronted(
+                leave,
+                FrontedDispatchRequest {
+                    synthetic,
+                    maximum_interval_ms: plan.maximum_interval_ms,
+                    maximum_seize_detection_latency_ms: request
+                        .row
+                        .maximum_seize_detection_latency_ms,
+                },
+                &stopped,
+            )
+        })?;
         let report = match fronted {
             Ok(report) => report,
             Err(_error) => {
@@ -1511,14 +1216,6 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                     }
                     _ => refusal,
                 };
-                self.finalize_audit_outcome(
-                    audit,
-                    state,
-                    &ActuationOutcome::Refused {
-                        refusal: refusal.clone(),
-                        abort: None,
-                    },
-                )?;
                 return Err(refusal);
             }
         };
@@ -1557,6 +1254,9 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             Some(BracketStop::ObserverUnavailable) => {
                 Some((DispatchError::ObserverUnavailable, None))
             }
+            Some(BracketStop::AdministratorWindow) => {
+                Some((DispatchError::AdministratorWindow, None))
+            }
             Some(BracketStop::BoundExceeded) => Some((DispatchError::FrontingBoundExceeded, None)),
             Some(BracketStop::RestoreFailed) => Some((DispatchError::FrontingRestoreFailed, None)),
         };
@@ -1569,92 +1269,9 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                     delivery_posts_returned: report.posts_returned,
                     delivery_generation_verifications: report.generation_verifications,
                 };
-                self.finalize_audit_outcome(
-                    audit,
-                    state,
-                    &ActuationOutcome::HandlerReturned {
-                        unreadable_subtrees: 0,
-                    },
-                )?;
                 Ok(result)
             }
-            Some((refusal, abort)) => {
-                self.finalize_audit_outcome(
-                    audit,
-                    state,
-                    &match &refusal {
-                        DispatchError::Cancelled {
-                            posts_returned,
-                            held_state,
-                        } => ActuationOutcome::Cancelled {
-                            posts_returned: *posts_returned,
-                            held_state: *held_state,
-                        },
-                        _ => ActuationOutcome::Refused {
-                            refusal: refusal.clone(),
-                            abort,
-                        },
-                    },
-                )?;
-                Err(refusal)
-            }
-        }
-    }
-
-    fn commit_audit_intent<A: ActuationAudit>(
-        audit: &mut A,
-        state: &mut ActuationAuditState,
-        intent: &ActuationIntent,
-    ) -> Result<(), DispatchError> {
-        if state.token.is_some() || state.finalized || state.transition_failed {
-            return Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
-        }
-        // The computer gate point. The call may have been stopped while this
-        // worker was busy; from then on no intent is committed and nothing is
-        // sent, and the dispatch closes its reservation as a no-action.
-        if !audit.begin_mutation() {
-            return Err(DispatchError::DispatchStopped);
-        }
-        match audit.commit_intent(state.handle, &state.descriptor, intent) {
-            Ok(token) => {
-                state.token = Some(token);
-                Ok(())
-            }
-            Err(_) => {
-                state.transition_failed = true;
-                Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
-            }
-        }
-    }
-
-    fn finalize_audit_outcome<A: ActuationAudit>(
-        &mut self,
-        audit: &mut A,
-        state: &mut ActuationAuditState,
-        outcome: &ActuationOutcome,
-    ) -> Result<(), DispatchError> {
-        // The caller returns this error instead of the sequence's own result.
-        let not_recorded = DispatchError::AuditUnavailable {
-            held_state: match outcome {
-                ActuationOutcome::Cancelled { held_state, .. } => *held_state,
-                ActuationOutcome::Refused { refusal, .. }
-                | ActuationOutcome::NoAction { refusal } => refusal.held_state(),
-                ActuationOutcome::HandlerReturned { .. } => HeldStateDisposition::NoneHeld,
-            },
-        };
-        let Some(token) = state.token else {
-            return Err(not_recorded);
-        };
-        let routes = self.driver.take_input_route_evidence();
-        match audit.finalize_outcome(token, outcome, &routes) {
-            Ok(_) => {
-                state.finalized = true;
-                Ok(())
-            }
-            Err(_) => {
-                state.transition_failed = true;
-                Err(not_recorded)
-            }
+            Some((refusal, _)) => Err(refusal),
         }
     }
 
@@ -1724,6 +1341,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             DriverError::WindowVisibilityUnknown { pid } => {
                 DispatchError::WindowVisibilityUnknown { pid }
             }
+            DriverError::AdministratorWindow => DispatchError::AdministratorWindow,
             DriverError::Unsupported(_)
             | DriverError::InvalidRequest(_)
             | DriverError::StartupRefused(_)
@@ -1805,9 +1423,10 @@ mod delivery_containment_validation_tests {
             Dispatcher::<PlatformNeutralTestDriver>::validate_delivery_containment(
                 DeliveryPrimitive::SemanticAccessibility,
                 &mismatched,
+                1,
             ),
-            Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD),
-            "a semantic delivery reporting a non-semantic rung must refuse rather than record it"
+            Err(DispatchError::DispatchOutcomeUnknown { posts_returned: 1 }),
+            "inconsistent containment cannot confirm what the posted input reached"
         );
     }
 
@@ -1825,6 +1444,7 @@ mod delivery_containment_validation_tests {
             Dispatcher::<PlatformNeutralTestDriver>::validate_delivery_containment(
                 DeliveryPrimitive::SemanticAccessibility,
                 &agreeing,
+                1,
             ),
             Ok(())
         );

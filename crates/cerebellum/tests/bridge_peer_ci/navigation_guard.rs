@@ -207,6 +207,7 @@ pub(super) async fn blocks_unapproved_document_requests(
         }
     }
     keyboard_defaults(bridge, base, coord).await;
+    press_guard_stops_a_row_inserted_after_the_last_look(bridge, base).await;
     young_frame_press(bridge, base, coord).await;
 }
 
@@ -417,6 +418,115 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
     wait_marker(&coord.join("dropdown-opened")).await;
     println!("guarded single-line line break sent no keys, left the field unchanged, and submitted nothing");
     println!("keyboard_defaults passed for Backspace, Enter activation and implicit submit, Space toggle, and ArrowDown");
+}
+
+async fn press_guard_stops_a_row_inserted_after_the_last_look(
+    bridge: &UserBrowserBridge,
+    base: &str,
+) {
+    let tab = open(bridge).await;
+    let guard = guard_for(json!([base]), 0, 1);
+    let reply = invoke(bridge, json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/press-guard-row")}}]})).await;
+    assert_eq!(reply.terminal, Terminal::Completed, "{reply:?}");
+    let shown = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
+    let (_, backend) = read_control(bridge, &tab, "BUTTON").await;
+    let tree = invoke(bridge, json!({"version":2,"action":"cdp","tab":tab,"commands":[{"method":"Page.getFrameTree","params":{}}]})).await.result.unwrap();
+    let frame = &tree["results"][0]["result"]["frameTree"]["frame"];
+    let scope = |method: &str, params: Value| {
+        json!({"method":method,"params":params,
+        "frame_id":frame["id"],"loader_id":frame["loaderId"],"session_id":"root"})
+    };
+    let mouse = |kind, y| json!({"type":kind,"x":47,"y":y,"button":"left","clickCount":1});
+    // A busy computer can take seconds to draw the new tab, and the extension
+    // presses nothing before that. So read and press again until it has.
+    let click = async |y, target: Value| {
+        let end = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (reading, _) = read_control(bridge, &tab, "BUTTON").await;
+            let mut press = mouse("mousePressed", y);
+            press["clickTarget"] = target.clone();
+            let reply = invoke(
+                bridge,
+                json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+                "interaction_epoch":reading["interaction_epoch"],"observer_continuity":reading["observer_continuity"],"commands":[
+                    scope("Emulation.setFocusEmulationEnabled", json!({"enabled":true})),
+                    scope("Input.dispatchMouseEvent", press),
+                    scope("Input.dispatchMouseEvent", mouse("mouseReleased", y)),
+                ]}),
+            )
+            .await;
+            let undrawn = reply
+                .extension_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("\"viewport_not_ready\""));
+            if !undrawn || tokio::time::Instant::now() >= end {
+                return reply;
+            }
+        }
+    };
+    let open_button =
+        json!({"backendNodeId":backend,"approvedBackendNodeId":backend,"rowAncestors":[]});
+    let stopped = click(23, open_button.clone()).await;
+    assert_eq!(stopped.terminal, Terminal::Refused, "{stopped:?}");
+    assert_eq!(stopped.input_dispatched, Some(false), "{stopped:?}");
+    let refusal: Value =
+        serde_json::from_str(stopped.extension_reason.as_deref().unwrap()).unwrap();
+    assert_eq!(refusal["reason"], "target_moved", "{refusal}");
+
+    let second = click(63, open_button).await;
+    assert_eq!(second.terminal, Terminal::Completed, "{second:?}");
+    let (after, _) = read_control(bridge, &tab, "BUTTON").await;
+    let nodes = after["results"][3]["result"]["nodes"].as_array().unwrap();
+    let attributes = |id| {
+        nodes
+            .iter()
+            .filter_map(|node| node["attributes"].as_array())
+            .find(|attrs| {
+                attrs
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|pair| pair[0] == "id" && pair[1] == id)
+            })
+            .unwrap()
+    };
+    assert!(!attributes("delete").contains(&json!("data-wrong")));
+    assert!(attributes("open").contains(&json!("data-clicked")));
+
+    // For text that a web component shows, the hit is the slot in its button.
+    let read = invoke(bridge, json!({"version":2,"action":"cdp","tab":tab,"commands":[
+        {"method":"DOM.enable","params":{}},
+        {"method":"DOM.getNodeForLocation","params":{"x":47,"y":108,"includeUserAgentShadowDOM":false}},
+        {"method":"DOM.getFlattenedDocument","params":{"depth":-1,"pierce":true}}
+    ]}))
+    .await;
+    let read = read.result.unwrap();
+    let nodes = read["results"][2]["result"]["nodes"].as_array().unwrap();
+    let node = |key: &str, value: &Value| nodes.iter().find(|node| node[key] == *value).unwrap();
+    let slot = node("nodeName", &json!("SLOT"));
+    assert_eq!(
+        read["results"][1]["result"]["backendNodeId"], slot["backendNodeId"],
+        "{read}"
+    );
+    let button = &node("nodeId", &slot["parentId"])["backendNodeId"];
+    let shown = click(
+        108,
+        json!({"backendNodeId":slot["backendNodeId"],"approvedBackendNodeId":button,"rowAncestors":[]}),
+    )
+    .await;
+    assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
+    let (after, _) = read_control(bridge, &tab, "BUTTON").await;
+    assert!(after["results"][3]["result"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|node| node["nodeName"] == "X-BUTTON"
+            && node["attributes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("data-clicked"))));
 }
 
 async fn young_frame_press(bridge: &UserBrowserBridge, base: &str, coord: &Path) {

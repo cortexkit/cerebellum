@@ -109,6 +109,41 @@ test("plans that don't share an attachment focus the page every time", async t =
   assert.deepEqual([f.page.focused, f.page.blurred], [2, 2]);
 });
 
+test("a focus hold survives a refused detach and ends after the next plan attaches", async t => {
+  const f = await fixture(t);
+  await f.begin();
+  const detach = f.chrome.debugger.detach;
+  f.chrome.debugger.detach = async () => { throw new Error("Temporary detach refusal"); };
+  await f.agent.endFocus(TAB);
+  assert.ok(f.agent.focusHolds.has(TAB));
+  assert.equal(f.page.emulated, true);
+
+  f.chrome.debugger.detach = detach;
+  assert.equal((await f.plan(undefined, [look])).type, "completed");
+  assert.equal(f.agent.focusHolds.has(TAB), false);
+  assert.equal(f.page.emulated, false);
+  assert.equal(f.agent.lingering.has(TAB), false);
+});
+
+test("a focus hold stays parked while Chrome has not answered detach", async t => {
+  const f = await fixture(t);
+  await f.begin();
+  const answer = deferred();
+  const detach = f.chrome.debugger.detach;
+  f.chrome.debugger.detach = async (...args) => { await answer.promise; return detach(...args); };
+  try {
+    await f.agent.endFocus(TAB);
+    assert.ok(f.agent.focusHolds.has(TAB));
+    assert.equal(f.page.emulated, true);
+  } finally {
+    answer.resolve();
+    await turn();
+  }
+  assert.equal(f.agent.focusHolds.has(TAB), false);
+  assert.equal(f.page.emulated, false);
+  assert.equal(f.agent.lingering.has(TAB), false);
+});
+
 test("the first plan waits for one request the page starts when it gets focus", async t => {
   const f = await fixture(t);
   let answered = false;

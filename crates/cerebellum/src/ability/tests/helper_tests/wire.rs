@@ -54,6 +54,39 @@ async fn pre_move_helper_frames_round_trip_byte_identically() {
 }
 
 #[tokio::test]
+async fn five_hundred_maximum_size_escaped_picks_fit_the_helper_request() {
+    use cerebellum_ability::{ids::MAX_ID_BYTES, validate_scope};
+
+    let ids: Vec<_> = (0..500)
+        .map(|i| format!("{i:04}{}", "\0".repeat(MAX_ID_BYTES - 4)))
+        .collect();
+    let scope = validate_scope(Token::Mail, &json!({"mailbox":ids})).unwrap();
+    let request = Request::Call {
+        token: Token::Mail,
+        op: "mailboxes.list".into(),
+        args: json!({}),
+        scope: scope.as_json(),
+    };
+    let (mut writer, mut reader) = tokio::io::duplex(host::REQUEST_MAX + 4);
+    host::write_frame(&mut writer, &request, host::REQUEST_MAX)
+        .await
+        .unwrap();
+    drop(writer);
+    let mut frame = Vec::new();
+    reader.read_to_end(&mut frame).await.unwrap();
+    assert!(frame.len() > 6_000_000);
+    let server::Request::Call { scope, .. } = serde_json::from_slice(&frame[4..]).unwrap() else {
+        panic!("expected a call frame");
+    };
+    assert_eq!(scope["mailbox"].as_array().unwrap().len(), 500);
+    assert!(scope["mailbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|id| id.as_str().unwrap().len() == MAX_ID_BYTES));
+}
+
+#[tokio::test]
 async fn every_helper_request_round_trips_in_both_directions() {
     for (request, expected) in [
         (

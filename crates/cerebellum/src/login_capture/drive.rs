@@ -19,6 +19,8 @@ use crate::browser_session::NavigationDriveError;
 pub enum CaptureDriveError {
     /// The browser ended, or its connection closed.
     BrowserEnded,
+    /// The sign-in page's window closed while the browser was running.
+    WindowClosed,
     /// The browser didn't answer in time.
     NoAnswer,
     /// Chrome gave up on a page. `None` when it named no network error.
@@ -36,10 +38,13 @@ impl From<NavigationDriveError> for CaptureDriveError {
             }
             Drive::CommandDeadline { .. } | Drive::NavigateNotReady { .. } => Self::NoAnswer,
             Drive::ConnectorFailure | Drive::Unavailable => Self::BrowserEnded,
+            Drive::WindowClosed | Drive::ClosedDuringNavigation => Self::WindowClosed,
             Drive::StateUnavailable
             | Drive::CdpFailure
             | Drive::CdpStepFailure { .. }
             | Drive::NodeUnavailable { .. }
+            | Drive::TargetMoved
+            | Drive::ClickUnconfirmed
             | Drive::FrameChanged { .. }
             | Drive::CommandFailed { .. } => Self::StepFailed,
         }
@@ -76,6 +81,9 @@ impl Trouble {
         {
             return Self::BrowserEnded;
         }
+        if *error == CaptureDriveError::WindowClosed {
+            return Self::WindowClosed;
+        }
         // Chrome answers this question for every open page, whatever the page
         // does. A refusal therefore means the page isn't there any more.
         match browser.main_frame_url(deadline_ms.min(ANSWER_CHECK_MS)) {
@@ -83,28 +91,20 @@ impl Trouble {
             Ok(_) => Self::StepRefused,
             Err(CaptureDriveError::BrowserEnded) => Self::BrowserEnded,
             Err(CaptureDriveError::NoAnswer) => Self::BrowserHung,
-            Err(CaptureDriveError::PageFailed(_) | CaptureDriveError::StepFailed) => {
-                Self::WindowClosed
-            }
+            Err(
+                CaptureDriveError::WindowClosed
+                | CaptureDriveError::PageFailed(_)
+                | CaptureDriveError::StepFailed,
+            ) => Self::WindowClosed,
         }
     }
 
     fn browser_still_answers(self) -> bool {
         matches!(self, Self::StepTimedOut | Self::StepRefused)
     }
-
-    /// The kind of failure as the journal's outcome text names it.
-    pub(super) fn kind(self) -> &'static str {
-        match self {
-            Self::BrowserEnded => "browser_ended",
-            Self::WindowClosed => "window_closed",
-            Self::BrowserHung => "browser_not_responding",
-            Self::StepTimedOut => "browser_step_timed_out",
-            Self::StepRefused => "browser_step_failed",
-            Self::ToolFailed => "tool_failed",
-        }
-    }
 }
+
+pub(super) const CLOSED_WITHOUT_SIGN_IN: &str = "The browser window was closed before a finished sign-in was seen, so nothing was saved. Ask the person whether they still want to sign in. Capture again only if they do.";
 
 /// The refusal when the sign-in window couldn't be shown to the person.
 pub(super) fn present_refusal(trouble: Trouble) -> Value {

@@ -164,11 +164,11 @@ async fn wire_release_returns_exactly_one_tab_and_keeps_sibling_refs() {
         assert!(fake.tabs["sibling"].group);
         assert!(fake.inputs.is_empty());
     }
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    assert!(journal
+    let log = fixture.planes.activity_lines_for_test();
+    assert!(log
         .lines()
-        .any(|line| line.contains("release_tab") && line.contains("dispatch_committed")));
-    assert!(journal
+        .any(|line| line.contains("browser.release_tab") && line.contains("\"do\":\"begin\"")));
+    assert!(log
         .lines()
         .filter(|line| line.contains("release_tab"))
         .all(|line| !line.contains("connection_epoch") && !line.contains("handed")));
@@ -627,64 +627,83 @@ async fn release_cancellation_divides_at_dispatch_not_attach() {
 }
 
 #[tokio::test]
-async fn release_journal_failures_do_not_dispatch_early_or_restore_the_claim() {
-    for after_handoff in [false, true] {
-        let fixture = Fixture::new();
-        let tab = fixture.claim(1).await;
-        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-        if after_handoff {
-            fixture.state.lock().unwrap().hang_action = Some("release_tab");
-        } else {
-            fixture
-                .planes
-                .browser
-                .fail_next_user_journal_commit_for_test()
-                .await;
+async fn a_full_activity_disk_does_not_change_the_release_reply() {
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
         }
-        let started = fixture.start(1, args(&tab), "deny");
-        if after_handoff {
-            until(|| release_dispatches(&fixture) == 1).await;
-            fixture
-                .planes
-                .browser
-                .fail_next_user_journal_commit_for_test()
-                .await;
-            let id = fixture
-                .state
-                .lock()
-                .unwrap()
-                .release
-                .last_dispatch_id
-                .unwrap();
-            fixture.planes.user_browser.receive_for_policy_test(Message {
-                id,
-                epoch: fixture.epoch,
-                body: MessageBody::Completed {
-                    result: json!({"tab":tab,"connection_epoch":fixture.epoch,"extension_revision":EXTENSION_REVISION}),
-                    input_dispatched: false,
-                    detached: true,
-                },
-            });
-        }
-        let reply = fixture.finish(started).await;
-        assert_eq!(reply["reason"], "journal_unavailable");
-        assert_eq!(reply["input_dispatched"], false);
-        if after_handoff {
-            assert_eq!(reply["effect_status"], "effect_indeterminate");
-            assert_no_local_claim(&fixture, &tab, 1).await;
-        } else {
-            assert!(reply.get("effect_status").is_none());
-            assert_eq!(release_dispatches(&fixture), 0);
-            let (next, _) = fixture
-                .call(
-                    1,
-                    click(&tab, &snapshot, &reference(&snapshot, "Go")),
-                    "allow_30m",
-                )
-                .await;
-            assert_eq!(next["outcome"], "ok");
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
+
+    let fixture = Fixture::with_log(cerebellum_core::activity::ActivityLog::with_test_writer(
+        Full,
+    ));
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert!(fixture.planes.activity.flush(Duration::from_secs(2)));
+    let (reply, _) = fixture.call(1, args(&tab), "deny").await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(reply["input_dispatched"], false);
+    assert_eq!(release_dispatches(&fixture), 1);
+    assert_no_local_claim(&fixture, &tab, 1).await;
+    assert!(fixture.planes.activity.flush(Duration::from_secs(2)));
+    assert_eq!(
+        fixture.planes.activity.trouble(),
+        Some(cerebellum_core::activity::Trouble::WriteFailed(
+            std::io::ErrorKind::StorageFull
+        ))
+    );
+}
+
+#[tokio::test]
+async fn page_read_and_click_finish_while_the_activity_writer_is_stuck() {
+    struct Stuck {
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl std::io::Write for Stuck {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let fixture = Fixture::with_log(cerebellum_core::activity::ActivityLog::with_test_writer(
+        Stuck {
+            entered: Some(entered),
+            release: held,
+        },
+    ));
+    let tab = fixture.claim(1).await;
+    waiting
+        .recv_timeout(Duration::from_secs(2))
+        .expect("writer started");
+    let elapsed = std::time::Instant::now();
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    let (reply, _) = fixture
+        .call(
+            1,
+            click(&tab, &snapshot, &reference(&snapshot, "Go")),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert!(elapsed.elapsed() < Duration::from_secs(3));
+    release.send(()).unwrap();
+    assert!(fixture.planes.activity.flush(Duration::from_secs(2)));
 }
 
 #[tokio::test]

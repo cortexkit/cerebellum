@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
-use crate::consent_card::{ConsentOption, Fact};
+use crate::consent_card::{ConsentOption, Fact, Fonso, Name, Phrase, Said};
 use cerebellum_ability::label::{
     clean_app_description, clean_app_identifier, clean_publisher, MAX_APP_IDENTIFIER_BYTES,
     MAX_APP_NAME_BYTES,
@@ -31,21 +31,24 @@ impl AppProvenance {
         let publisher = self
             .publisher
             .as_deref()
-            .and_then(|line| finished_or(line, MAX_APP_NAME_BYTES, clean_publisher))
-            .unwrap_or_else(|| "unknown".into());
+            .and_then(|line| finished_or(line, MAX_APP_NAME_BYTES, clean_publisher));
         let app = self
             .identifier
             .as_deref()
             .and_then(|line| finished_or(line, MAX_APP_IDENTIFIER_BYTES, clean_app_identifier))
-            .or_else(|| clean_app_identifier(identity))
-            .unwrap_or_else(|| "unknown".into());
-        [Fact::new("Publisher", publisher), Fact::new("App", app)]
+            .or_else(|| clean_app_identifier(identity));
+        let known = |line: Option<String>| line.map_or(Phrase::Unknown.into(), Said::as_written);
+        [
+            Fact::new(Phrase::Publisher, known(publisher)),
+            Fact::new(Phrase::App, known(app)),
+        ]
     }
 
     /// The values of [`Self::facts`]: the publisher, then the app.
     #[cfg(test)]
     pub(crate) fn shown(&self, identity: &str) -> [String; 2] {
-        self.facts(identity).map(|fact| fact.value)
+        self.facts(identity)
+            .map(|fact| fact.value.english().to_owned())
     }
 }
 
@@ -117,12 +120,16 @@ impl ComputerGrants {
 pub(super) fn render_options(
     need: &GrantNeed,
     offered: &[&str],
-    agent_name: Option<&str>,
+    fonso: Option<&Fonso>,
     #[cfg(takeover_timed_approval_reviewed)] timed_app: Option<&str>,
 ) -> Vec<ConsentOption> {
     let app = match need {
         GrantNeed::App { display_name, .. } => display_name.as_str(),
         GrantNeed::Takeover => "the computer",
+    };
+    let for_a_while = || Phrase::UseAppForAWhile {
+        app: Name::of_app(app),
+        time: super::THIRTY_MINUTES,
     };
     offered
         .iter()
@@ -134,42 +141,55 @@ pub(super) fn render_options(
                         return None;
                     };
                     let label = if need.is_terminal() {
-                        format!("Use {app} for 30 minutes")
+                        for_a_while()
                     } else {
-                        super::process_approval::LABEL.into()
+                        Phrase::AllowUntilAppCloses
                     };
                     ConsentOption::grant(*id, label)
                         .with_detail(code.process_approval_reason().warning())
                 }
                 ALLOW_30M => {
-                    let option = ConsentOption::grant(*id, format!("Use {app} for 30 minutes"));
+                    let option = ConsentOption::grant(*id, for_a_while());
                     if need.is_shared_runtime() {
                         option.with_detail(super::shared_runtimes::WARNING)
                     } else {
                         option
                     }
                 }
-                ALLOW_ALWAYS => ConsentOption::grant(*id, format!("Always allow {app}")),
+                ALLOW_ALWAYS => ConsentOption::grant(
+                    *id,
+                    Phrase::AlwaysAllowApp {
+                        app: Name::of_app(app),
+                    },
+                ),
                 ALLOW_ONCE => {
                     #[cfg(takeover_timed_approval_reviewed)]
                     if let Some(app) = timed_app {
                         return Some(ConsentOption::grant(
                             *id,
-                            format!("Allow in {app} for 30 minutes"),
+                            Phrase::AllowInAppForAWhile {
+                                app: Name::of_app(app),
+                                time: super::THIRTY_MINUTES,
+                            },
                         ));
                     }
                     let label = if matches!(need, GrantNeed::Takeover) {
-                        "Allow this takeover once"
+                        Phrase::AllowThisTakeoverOnce
                     } else {
-                        "Allow this call once"
+                        Phrase::AllowThisCallOnce
                     };
                     ConsentOption::grant(*id, label)
                 }
-                COMPUTER_30M => ConsentOption::grant(*id, "Use the whole computer for 30 minutes")
-                    .with_detail(whole_computer_detail(need, agent_name))
-                    .danger(),
-                COMPUTER_ALWAYS => ConsentOption::grant(*id, "Always allow the whole computer")
-                    .with_detail("Covers every app except terminals, including taking over your mouse and keyboard.")
+                COMPUTER_30M => ConsentOption::grant(
+                    *id,
+                    Phrase::UseComputerForAWhile {
+                        time: super::THIRTY_MINUTES,
+                    },
+                )
+                .with_detail(whole_computer_detail(need, fonso))
+                .danger(),
+                COMPUTER_ALWAYS => ConsentOption::grant(*id, Phrase::AlwaysAllowComputer)
+                    .with_detail(Phrase::CoversEveryAppButTerminals)
                     .danger(),
                 _ => return None,
             })
@@ -180,12 +200,12 @@ pub(super) fn render_options(
 /// What the 30 minutes for the whole computer open. They cover terminals, which
 /// nothing else on the card of another app says. A terminal's own card already
 /// says it as a fact.
-fn whole_computer_detail(need: &GrantNeed, agent_name: Option<&str>) -> String {
-    let covers = "Covers every app, including taking over your mouse and keyboard.";
+fn whole_computer_detail(need: &GrantNeed, fonso: Option<&Fonso>) -> Said {
+    let covers = Said::from(Phrase::CoversEveryApp);
     if need.is_terminal() {
-        return covers.into();
+        return covers;
     }
-    format!("{covers} {}", super::terminal_apps::warning(agent_name))
+    Said::sentences([covers, super::terminal_apps::warning(fonso).into()])
 }
 
 pub(super) fn subject(

@@ -1098,7 +1098,9 @@ impl ManagementPlane {
             pending_browser_grants: SyncMutex::new(BTreeMap::new()),
             agent_website_order: SyncMutex::default(),
             profile_lifecycle: None,
-            isolated_storage: false,
+            // Only `Planes` opens the real profiles of this computer. A plane made
+            // by a test once listed the Fonsos of the person who ran it.
+            isolated_storage: true,
             pending_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
             launch_recovery: Arc::new(LaunchRecoveryRegistry::new()),
             pending_launch_recovery_clears: SyncMutex::new(BTreeMap::new()),
@@ -1847,16 +1849,17 @@ impl ManagementPlane {
             // Looked up when the card is filed, once its holder is settled.
             embedded_local_page: false,
         };
+        let body = website_offer::requested_question(
+            &authorized_origins,
+            &pending.disclosed_hazards,
+            severity,
+            urgency,
+            &choices,
+        );
         let question = Question {
             prepared: PreparedConsent::Browser(pending),
             ask_id: ask_id.clone(),
-            body: browser_grant_question(
-                &authorized_origins,
-                &disclosed_hazards_wire,
-                severity,
-                urgency,
-                &choices,
-            ),
+            body,
             deadline: PHONE_CONSENT_DEADLINE,
         };
         let mut reply = json!({
@@ -2226,10 +2229,18 @@ impl ManagementPlane {
     /// does not come here: browser grants outlive a route, and a session that
     /// reconnects keeps them.
     pub async fn end_browser_conversation(&self, conversation_key: &str) {
+        let mut over = Vec::new();
         self.pending_browser_grants
             .lock()
             .unwrap()
-            .retain(|_, pending| pending.conversation_key != conversation_key);
+            .retain(|id, pending| {
+                let ends = pending.conversation_key == conversation_key;
+                if ends {
+                    over.push(id.clone());
+                }
+                !ends
+            });
+        self.browser_consent.forget(&over);
         self.agent_website_order
             .lock()
             .unwrap()
@@ -2537,7 +2548,7 @@ impl ManagementPlane {
             "agent_project_id": preview.agent_project_id,
             "sequence": preview.sequence,
             "reason": preview.reason.as_str(),
-            "launched_at": preview.launched_at,
+            "launched_at": preview.launched_at.map(crate::browser_session::render_rfc3339_millis),
             "evidence": preview.evidence.as_json(),
         });
         if !can_raise_card {
@@ -2745,87 +2756,6 @@ fn browser_grant_severity(hazards: &BTreeSet<HazardClass>) -> Severity {
     }
 }
 
-/// The consent question's text, written for the person answering, often on a
-/// phone. It states what the grant allows and, just as plainly, what it still
-/// refuses, because that is what the person is deciding. The card keeps the
-/// exact origins, hazards and severity ceiling in its scope.
-fn browser_grant_message(origins: &[String], hazards: &[String], ceiling_tier: u8) -> String {
-    // Each hazard class unlocks submitting one kind of form. Listed in a fixed
-    // order so the sentence does not change with the order a caller sent them.
-    const FORM_KINDS: [(&str, &str); 3] = [
-        ("credential_form_submit", "sign-in forms"),
-        ("financial_form_submit", "payment forms"),
-        (
-            "unverified_form_contents",
-            "forms whose purpose it couldn't check",
-        ),
-    ];
-    let mut allowed: Vec<&str> = Vec::new();
-    let mut refused: Vec<&str> = Vec::new();
-    for (class, kind) in FORM_KINDS {
-        if hazards.iter().any(|hazard| hazard == class) {
-            allowed.push(kind);
-        } else {
-            refused.push(kind);
-        }
-    }
-
-    // The sentence follows the ceiling the grant is minted at, whatever raised
-    // it. A disclosed hazard also lifts the ceiling to the durable tier, and
-    // that tier admits every lasting-change click, not only the one form kind
-    // the hazard names; describing only the form kind would ask the person to
-    // approve less than the grant allows.
-    let mut message = format!(
-        "Allow use of {} in the Fonso browser? {}",
-        join_words(
-            &origins.iter().map(String::as_str).collect::<Vec<_>>(),
-            "and"
-        ),
-        browser_grant_capabilities(ceiling_tier, true)
-    );
-    if !allowed.is_empty() {
-        message.push_str(&format!(
-            " It can also submit {}.",
-            join_words(&allowed, "and")
-        ));
-    }
-    if !refused.is_empty() {
-        message.push_str(&format!(" It can't submit {}.", join_words(&refused, "or")));
-    }
-    message
-}
-
-pub(crate) fn browser_grant_capabilities(tier: u8, beyond_site: bool) -> String {
-    let mut text =
-        "It can open and read pages there and click ordinary buttons and links.".to_string();
-    match tier {
-        MUTATE_DURABLE if beyond_site => text.push_str(
-            " It can also follow links that lead to other sites and submit other forms, \
-             which can make lasting changes such as posting, saving or sending something.",
-        ),
-        MUTATE_DURABLE => text.push_str(
-            " It can also submit forms that make lasting changes, such as posting, saving or sending something.",
-        ),
-        MUTATE_REVERSIBLE if beyond_site => {
-            text.push_str(" It can also make changes on those sites that can be undone afterwards.")
-        }
-        MUTATE_REVERSIBLE => {
-            text.push_str(" It can also make changes there that can be undone afterwards.")
-        }
-        _ => {}
-    }
-    text
-}
-
-/// `a`, `a and b`, `a, b and c`, with the given final conjunction.
-fn join_words(items: &[&str], conjunction: &str) -> String {
-    match items {
-        [] => String::new(),
-        [only] => (*only).to_string(),
-        [head @ .., last] => format!("{} {conjunction} {last}", head.join(", ")),
-    }
-}
-
 fn browser_grant_severity_value(severity: Severity) -> Value {
     json!({
         "tier": severity.tier,
@@ -2841,7 +2771,7 @@ fn browser_grant_severity_value(severity: Severity) -> Value {
     })
 }
 
-/// What a grant at this ceiling lets the agent do, as an option's detail.
+/// What a grant at this ceiling lets the agent do.
 fn browser_grant_level_words(tier: u8) -> &'static str {
     match tier {
         OBSERVE => "Up to reading pages.",
@@ -2849,132 +2779,6 @@ fn browser_grant_level_words(tier: u8) -> &'static str {
         MUTATE_REVERSIBLE => "Up to filling in forms and other changes that can be undone.",
         _ => "Up to making lasting changes.",
     }
-}
-
-/// What an all-sites option adds to its level words: how far it reaches and
-/// how to take it back.
-const ALL_SITES_DETAIL: &str = "Covers every public site. Sign-in and payment pages still ask.";
-
-/// The card option for one granting choice.
-pub(crate) fn browser_grant_option(
-    choice: BrowserGrantChoice,
-    hosts: &[String],
-    severity: Severity,
-) -> crate::consent_card::ConsentOption {
-    let level = browser_grant_level_words(severity.tier);
-    let (label, detail) = match choice {
-        BrowserGrantChoice::SiteThirtyMinutes => (
-            format!(
-                "Allow on {} for 30 minutes",
-                join_words(&hosts.iter().map(String::as_str).collect::<Vec<_>>(), "and")
-            ),
-            level.to_string(),
-        ),
-        BrowserGrantChoice::OriginAlways => (
-            format!(
-                "Always allow on {}",
-                join_words(&hosts.iter().map(String::as_str).collect::<Vec<_>>(), "and")
-            ),
-            level.to_string(),
-        ),
-        BrowserGrantChoice::AllSitesThirtyMinutes => (
-            "Allow on all sites for 30 minutes".to_string(),
-            ALL_SITES_DETAIL.to_string(),
-        ),
-        BrowserGrantChoice::AllSitesAlways => (
-            "Always allow on all sites".to_string(),
-            ALL_SITES_DETAIL.to_string(),
-        ),
-    };
-    let option =
-        crate::consent_card::ConsentOption::grant(choice.option_id(), label).with_detail(detail);
-    if matches!(
-        choice,
-        BrowserGrantChoice::AllSitesThirtyMinutes | BrowserGrantChoice::AllSitesAlways
-    ) {
-        option.danger()
-    } else {
-        option
-    }
-}
-
-pub(crate) fn browser_grant_question(
-    origins: &[String],
-    hazards: &[String],
-    severity: Severity,
-    urgency: crate::consent_card::Urgency,
-    choices: &[BrowserGrantChoice],
-) -> Value {
-    use crate::consent_card::*;
-    let hosts: Vec<String> = origins
-        .iter()
-        .map(|origin| crate::login_import::origin_host(origin).unwrap_or_else(|| origin.clone()))
-        .collect();
-    let standing_scopes: Vec<String> = origins
-        .iter()
-        .map(|origin| {
-            crate::browser_standing_grants::domain_scope(origin).map_or_else(
-                || crate::login_import::origin_host(origin).unwrap_or_else(|| origin.clone()),
-                |domain| format!("{domain} and its subdomains"),
-            )
-        })
-        .collect();
-    let mut facts = Vec::new();
-    if choices.contains(&BrowserGrantChoice::OriginAlways) && standing_scopes != hosts {
-        facts.push(Fact::new("Standing access", standing_scopes.join(", ")));
-    }
-    let message = browser_grant_message(&hosts, hazards, severity.tier);
-    // Separate the capabilities from the headline without losing the ceiling's meaning.
-    if let Some((_, capabilities)) = message.split_once("? ") {
-        for sentence in capabilities.split(". ") {
-            facts.push(Fact::new(
-                if sentence.contains("can't") {
-                    "Can't"
-                } else {
-                    "Can"
-                },
-                sentence.trim_end_matches('.'),
-            ));
-        }
-    }
-    if origins.iter().any(|o| !o.starts_with("https://"))
-        || hosts
-            .iter()
-            .enumerate()
-            .any(|(i, h)| hosts[..i].contains(h))
-    {
-        facts.push(Fact::new("Exact sites", origins.join(", ")));
-    }
-    ConsentCard {
-        title: "Allow browser access".into(),
-        prompt: format!("Allow use of {} in the Fonso browser?", hosts.join(", ")),
-        target: Target {
-            kind: TargetKind::Site,
-            label: hosts.join(", "),
-        },
-        facts,
-        grants: choices
-            .iter()
-            .map(|choice| {
-                browser_grant_option(
-                    *choice,
-                    if *choice == BrowserGrantChoice::SiteThirtyMinutes {
-                        &hosts
-                    } else {
-                        &standing_scopes
-                    },
-                    severity,
-                )
-            })
-            .collect(),
-        decline: ConsentOption::decline(BROWSER_GRANT_DECLINE, "Don't allow"),
-        expires_in: PHONE_CONSENT_DEADLINE,
-        material_damage: true,
-        late_execution: LateExecution::Execute,
-        urgency,
-        scope: browser_grant_scope(origins, hazards, severity),
-    }
-    .render()
 }
 
 /// The values `settle_browser_grant` mints the grant from: its authorized
@@ -2999,24 +2803,29 @@ fn browser_grant_scope(
 fn profile_root_rebind_card(
     root_path: &str,
     record_count: usize,
-    prompt: String,
+    prompt: crate::consent_card::Said,
     scope: crate::consent_card::Scope,
 ) -> Value {
     use crate::consent_card::*;
     ConsentCard {
-        title: "Browser profiles moved".into(),
+        title: Phrase::BrowserProfilesMoved.into(),
         prompt,
         target: Target {
             kind: TargetKind::Machine,
-            label: "the Fonso browser profiles".into(),
+            label: Phrase::TheFonsoBrowserProfiles.into(),
         },
         facts: vec![
-            Fact::new("Location", root_path),
-            Fact::new("Profiles affected", record_count.to_string()),
-            Fact::new("Limit", "Only Fonso browser profiles are affected."),
+            Fact::new(Phrase::Location, Said::as_written(root_path)),
+            Fact::new(
+                Phrase::ProfilesAffected,
+                Phrase::NumberOfProfiles {
+                    count: record_count as u64,
+                },
+            ),
+            Fact::new(Phrase::Limit, Phrase::OnlyFonsoProfiles),
         ],
-        grants: vec![ConsentOption::grant("allow", "Use them here")],
-        decline: ConsentOption::decline("deny", "Don't allow"),
+        grants: vec![ConsentOption::grant("allow", Phrase::UseThemHere)],
+        decline: ConsentOption::decline("deny", Phrase::DontAllow),
         expires_in: PHONE_CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,
@@ -3028,14 +2837,38 @@ fn profile_root_rebind_card(
     .render()
 }
 
-const REBIND_PROMPT: &str = "Use the Fonso browser profiles at their new location?";
+/// The question on the Windows card, which has a second line.
+#[cfg(any(windows, test))]
+fn windows_rebind_prompt(record_count: usize) -> crate::consent_card::Said {
+    use crate::consent_card::{Phrase, Said};
+    let count = record_count as u64;
+    Said::lines([
+        Phrase::AskToUseProfilesHere.into(),
+        Phrase::KeepsProfiles { count }.into(),
+    ])
+}
+
+/// The card about moved profiles as either system makes it, for tests of cards.
+#[cfg(test)]
+pub(crate) fn sample_rebind_question(root_path: &str, record_count: usize, windows: bool) -> Value {
+    let prompt = if windows {
+        windows_rebind_prompt(record_count)
+    } else {
+        crate::consent_card::Phrase::AskToUseProfilesHere.into()
+    };
+    let scope = crate::consent_card::Scope::new()
+        .with("old_identity", json!({"digest": "a1b2c3"}))
+        .with("new_identity", json!({"formula": 2, "inode": 42}))
+        .with("generation", 7);
+    profile_root_rebind_card(root_path, record_count, prompt, scope)
+}
 
 #[cfg(any(not(windows), test))]
 pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> Value {
     profile_root_rebind_card(
         root_path,
         preview.record_count,
-        REBIND_PROMPT.into(),
+        crate::consent_card::Phrase::AskToUseProfilesHere.into(),
         profile_root_rebind_scope(preview),
     )
 }
@@ -3050,10 +2883,7 @@ fn windows_profile_root_rebind_question(root_path: &str, preview: &ActiveRebindR
     profile_root_rebind_card(
         root_path,
         preview.record_count,
-        format!(
-            "{REBIND_PROMPT}\nKeeps {} browser profiles.",
-            preview.record_count
-        ),
+        windows_rebind_prompt(preview.record_count),
         scope,
     )
 }
@@ -3085,29 +2915,25 @@ fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Sco
 pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     use crate::consent_card::*;
     ConsentCard {
-        title: "Fix the Fonso browser".into(),
-        prompt: "Clear the stuck record so the Fonso browser can open again?".into(),
+        title: Phrase::FixTheFonsoBrowser.into(),
+        prompt: Phrase::AskToClearTheRecord.into(),
         target: Target {
             kind: TargetKind::Machine,
-            label: "the Fonso browser profile".into(),
+            label: Phrase::TheFonsoBrowserProfile.into(),
         },
         facts: vec![
             Fact::new(
-                "Browser launched",
+                Phrase::BrowserLaunched,
                 preview
                     .launched_at
-                    .as_deref()
-                    .unwrap_or("Time not recorded"),
+                    .map_or(Phrase::TimeNotRecorded, |at| Phrase::LaunchedAt { at }),
             ),
-            Fact::new("Checked", clearance_evidence_text(&preview.evidence)),
-            Fact::new(
-                "Why",
-                "After a restart, CortexKit couldn't confirm the last Fonso browser had closed.",
-            ),
-            Fact::new("Before clearing", "These checks run again."),
+            Fact::new(Phrase::Checked, clearance_checks(&preview.evidence)),
+            Fact::new(Phrase::Why, Phrase::LastBrowserNotConfirmedClosed),
+            Fact::new(Phrase::BeforeClearing, Phrase::ChecksRunAgain),
         ],
-        grants: vec![ConsentOption::grant("clear", "Clear it")],
-        decline: ConsentOption::decline("keep", "Keep it locked"),
+        grants: vec![ConsentOption::grant("clear", Phrase::ClearIt)],
+        decline: ConsentOption::decline("keep", Phrase::KeepItLocked),
         expires_in: PHONE_CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,
@@ -3124,36 +2950,26 @@ pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     .render()
 }
 
-fn clearance_evidence_text(evidence: &crate::launch_recovery::ProfileEvidence) -> String {
-    let readings = evidence.as_json();
-    let processes = readings["processes"]["reading"].as_str().unwrap_or("");
-    let lock = readings["singleton_lock"]["reading"].as_str().unwrap_or("");
-    format!(
-        "{}; {}",
-        clearance_process_text(processes),
-        clearance_lock_text(lock)
-    )
-}
-
-fn clearance_process_text(reading: &str) -> &'static str {
-    match reading {
-        "none_names_profile" => "No running program is using the Fonso browser profile",
-        "named_by" => "A running program is using the Fonso browser profile",
-        "unreadable" => "The running programs could not all be checked",
-        _ => "The running programs could not be checked",
-    }
-}
-
-fn clearance_lock_text(reading: &str) -> &'static str {
-    match reading {
-        "absent" => "The browser's lock file is gone",
-        "pid_not_alive" => "The browser's lock points to a program that has closed",
-        // The program is still running; it just isn't a browser, so the lock is stale.
-        "pid_not_a_browser" => "The browser's lock points to a program that isn't a browser",
-        "live_browser" => "The browser's lock points to a running browser",
-        "other_host" => "The browser's lock was created on another computer",
-        "unreadable" => "The browser's lock could not be read",
-        _ => "The browser's lock could not be checked",
+fn clearance_checks(
+    evidence: &crate::launch_recovery::ProfileEvidence,
+) -> crate::consent_card::Phrase {
+    use crate::consent_card::words::{LockCheck, Phrase, ProgramCheck};
+    use crate::launch_recovery::{ProcessReading, SingletonLockReading};
+    Phrase::BrowserChecks {
+        programs: match evidence.processes {
+            ProcessReading::NoneNamesDirectory { .. } => ProgramCheck::NoneUsesIt,
+            ProcessReading::NamedBy { .. } => ProgramCheck::OneUsesIt,
+            ProcessReading::Unreadable => ProgramCheck::NotAllChecked,
+        },
+        lock: match evidence.singleton_lock {
+            SingletonLockReading::Absent => LockCheck::Gone,
+            SingletonLockReading::PidNotAlive { .. } => LockCheck::ClosedProgram,
+            // The program is still running; it just isn't a browser, so the lock is stale.
+            SingletonLockReading::PidNotABrowser { .. } => LockCheck::OtherProgram,
+            SingletonLockReading::LiveBrowser { .. } => LockCheck::RunningBrowser,
+            SingletonLockReading::OtherHost => LockCheck::OtherComputer,
+            SingletonLockReading::Unreadable => LockCheck::Unreadable,
+        },
     }
 }
 
@@ -3852,7 +3668,7 @@ mod tests {
                 singleton_lock: L::Absent,
             };
             assert_eq!(
-                clearance_evidence_text(&evidence),
+                clearance_checks(&evidence).english(),
                 format!("{expected}; The browser's lock file is gone")
             );
         }
@@ -3881,18 +3697,10 @@ mod tests {
                 singleton_lock: reading,
             };
             assert_eq!(
-                clearance_evidence_text(&evidence),
+                clearance_checks(&evidence).english(),
                 format!("No running program is using the Fonso browser profile; {expected}")
             );
         }
-        assert_eq!(
-            clearance_process_text("future diagnostic 12345"),
-            "The running programs could not be checked"
-        );
-        assert_eq!(
-            clearance_lock_text("future diagnostic 12345"),
-            "The browser's lock could not be checked"
-        );
     }
 
     struct Fixed(TargetResolution);
@@ -4016,52 +3824,6 @@ mod tests {
             PlatformResolver::new().app_code(&replaced).identity(),
             Err(AppIdentityUnreadable::Failed { .. })
         ));
-    }
-
-    #[test]
-    fn site_card_discloses_ambiguous_origins() {
-        for origins in [
-            vec!["https://github.com", "http://localhost:3000"],
-            vec!["https://github.com", "https://github.com:8443"],
-        ] {
-            let origins = origins.into_iter().map(str::to_string).collect::<Vec<_>>();
-            let body = browser_grant_question(
-                &origins,
-                &[],
-                Severity::new(2, false, false),
-                crate::consent_card::Urgency::Normal,
-                &[BrowserGrantChoice::SiteThirtyMinutes],
-            );
-            assert_eq!(body["params"]["scope"]["origins"], json!(origins));
-            assert!(body["params"]["facts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["label"] == "Exact sites" && f["value"] == origins.join(", ")));
-        }
-        let body = browser_grant_question(
-            &["https://github.com".into()],
-            &[],
-            Severity::new(2, false, false),
-            crate::consent_card::Urgency::Normal,
-            &[BrowserGrantChoice::SiteThirtyMinutes],
-        );
-        assert!(!body["params"]["facts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["label"] == "Exact sites"));
-    }
-
-    fn card_capabilities(body: &Value) -> String {
-        body["params"]["facts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|f| f["label"] == "Can" || f["label"] == "Can't")
-            .map(|f| format!("{}.", f["value"].as_str().unwrap()))
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 
     async fn answer_browser_grant(
@@ -4188,18 +3950,12 @@ mod tests {
         );
         assert_eq!(
             question.body["params"]["target"]["label"],
-            "docs.example.com, example.net"
+            "docs.example.com and example.net"
         );
-        let prompt = question.body["params"]["prompt"].as_str().unwrap();
-        assert!(prompt.contains("example.com") && prompt.contains("example.net"));
         assert_eq!(reply["outcome"], "consent_pending");
         assert_eq!(
             question.body["params"]["scope"]["origins"],
             reply["origins"]
-        );
-        assert_eq!(
-            question.body["params"]["scope"]["hazards"],
-            reply["hazards"]
         );
         assert_eq!(
             question.body["params"]["scope"]["tier"],
@@ -4208,15 +3964,10 @@ mod tests {
         // `open_browser_grant` replies consent_pending without waiting for the
         // answer, so the card is not an interrupting alert.
         assert_eq!(question.body["params"]["urgency"], "normal");
-        // The prose is for the person; the structured fields above are the
-        // scope. It must say what the grant allows AND what it still refuses.
+        // Signing in and paying are offered only together, as full access.
         assert_eq!(
-            card_capabilities(&question.body),
-            "It can open and read pages there and click ordinary \
-             buttons and links. It can also follow links that lead to other sites and \
-             submit other forms, which can make lasting changes such as posting, saving \
-             or sending something. It can also submit sign-in forms and payment forms. \
-             It can't submit forms whose purpose it couldn't check."
+            question.body["params"]["prompt"],
+            "Fonso's own browser: allow Full site access, including sign-in and payment forms?"
         );
         // Answered from a phone, so its deadline is the phone one, not the
         // five minutes an application-control question gets.
@@ -4309,26 +4060,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_grant_with_no_hazards_says_which_forms_it_still_refuses() {
-        let plane = plane(TargetResolution::NotRunning);
-        let (_, question) = plane
-            .open_browser_grant(
-                "conversation",
-                vec!["https://example.com".to_string()],
-                vec![],
-                true,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            card_capabilities(&question.unwrap().body),
-            "It can open and \
-             read pages there and click ordinary buttons and links. It can't submit \
-             sign-in forms, payment forms or forms whose purpose it couldn't check."
-        );
-    }
-
     /// A requested tier above the default must be spelled out for the person,
     /// must raise only the tier, and must never turn on the credential or
     /// financial flags, which only a disclosed hazard can grant.
@@ -4356,15 +4087,15 @@ mod tests {
         );
         assert_eq!(
             question.body["params"]["scope"],
-            json!({"origins": ["https://example.com"], "tier": 4})
+            json!({
+                "origins": ["https://example.com"],
+                "tier": 4,
+                "hazards": HazardClass::ALL.map(HazardClass::as_str),
+            })
         );
         assert_eq!(
-            card_capabilities(&question.body),
-            "It can open and \
-             read pages there and click ordinary buttons and links. It can also follow \
-             links that lead to other sites and submit other forms, which can make \
-             lasting changes such as posting, saving or sending something. It can't \
-             submit sign-in forms, payment forms or forms whose purpose it couldn't check."
+            question.body["params"]["prompt"],
+            "Fonso's own browser: allow Full site access, including sign-in and payment forms?"
         );
         answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
         let rows = plane
@@ -4388,11 +4119,8 @@ mod tests {
             .unwrap();
         assert_eq!(reply["severity_ceiling"]["name"], "mutate_reversible");
         assert_eq!(
-            card_capabilities(&question.unwrap().body),
-            "It can open and \
-             read pages there and click ordinary buttons and links. It can also make \
-             changes on those sites that can be undone afterwards. It can't submit \
-             sign-in forms, payment forms or forms whose purpose it couldn't check."
+            question.unwrap().body["params"]["prompt"],
+            "Fonso's own browser: allow Edit access?"
         );
 
         // A tier at or below what the hazards imply changes neither the
@@ -4410,10 +4138,8 @@ mod tests {
             .unwrap();
         assert_eq!(reply["severity_ceiling"]["tier"], 2);
         assert_eq!(
-            card_capabilities(&question.unwrap().body),
-            "It can open and \
-             read pages there and click ordinary buttons and links. It can't submit \
-             sign-in forms, payment forms or forms whose purpose it couldn't check."
+            question.unwrap().body["params"]["prompt"],
+            "Fonso's own browser: allow Browse access?"
         );
     }
 
@@ -4542,6 +4268,7 @@ mod tests {
 }
 
 mod agent_enforcement;
+pub(crate) use agent_enforcement::website_writes;
 pub(crate) use agent_enforcement::{lasting_choice_on, WebsiteAnswer};
 mod existing_profiles;
 pub(crate) mod retained_browser_ops;

@@ -15,12 +15,11 @@ use super::{extension_frame, focus_hold, input, invoke, refusal, screenshot, set
 /// running an old copy that reports the same `version`, and replies
 /// from such a copy must refuse with a remedy instead of failing to
 /// decode.
-pub(crate) const EXTENSION_REVISION: u64 = 43;
+pub(crate) const EXTENSION_REVISION: u64 = 45;
 
 // An extension newer than this build stamps this build's revision, so that number
 // has to meet every minimum below. A revision never switches a check off. A lower
-// one gets the operation refused, or, for `FOCUS_HOLD_MIN_REVISION` alone, the same
-// checks with one debugger attachment per plan instead of one for the call.
+// one gets the operation refused, except for features with a legacy path.
 const _: () = {
     let minimums = [
         SETTLE_MIN_REVISION,
@@ -37,6 +36,8 @@ const _: () = {
         MINIMUM_EXTENSION_REVISION,
         NATIVE_SELECT_MIN_REVISION,
         BOUND_NATIVE_SELECT_MIN_REVISION,
+        PRESS_GUARD_MIN_REVISION,
+        LABELLED_NATIVE_SELECT_MIN_REVISION,
     ];
     let mut index = 0;
     while index < minimums.len() {
@@ -68,6 +69,18 @@ pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
 pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
 /// Older extensions still use the original command, which binds only the option.
 pub(super) const BOUND_NATIVE_SELECT_MIN_REVISION: u64 = 43;
+/// Older extensions still use the verified hit test without an event guard.
+pub(crate) const PRESS_GUARD_MIN_REVISION: u64 = 45;
+/// Older contracts bind the option but cannot check its words in the same step.
+pub(super) const LABELLED_NATIVE_SELECT_MIN_REVISION: u64 = 45;
+
+pub(crate) fn needs_press_guard(command: &Value) -> bool {
+    command["commands"].as_array().is_some_and(|commands| {
+        commands
+            .iter()
+            .any(|command| command["params"]["clickTarget"]["approvedBackendNodeId"].is_u64())
+    })
+}
 
 /// Cerebellum can't tell a copy from the Chrome Web Store from one loaded from a
 /// folder, because both have the same ID. So this says what to do for each.
@@ -84,7 +97,9 @@ pub(super) fn needed(command: &Value) -> (u64, u64) {
             .as_array()
             .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
     };
-    let minimum = if focus_hold::needed(command) {
+    let minimum = if needs_press_guard(command) {
+        PRESS_GUARD_MIN_REVISION
+    } else if focus_hold::needed(command) {
         FOCUS_HOLD_MIN_REVISION
     } else if extension_frame::needed(command) {
         LEAVE_FRAME_MIN_REVISION

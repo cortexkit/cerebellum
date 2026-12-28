@@ -409,6 +409,7 @@ impl FrameReadFailure {
 
 #[derive(Clone)]
 struct ShownRef {
+    shown: Option<crate::browser::navigation::shown::Shown>,
     identity: BackendNodeIdentity,
     frame: FrameDocument,
     classification: Option<NonTypeClassificationRecord>,
@@ -1078,157 +1079,6 @@ fn invalid(field: &str, reason: &str) -> Value {
 
 /// An unanswered user-browser site card chooses `deny`.
 const SITE_DENY: &str = "deny";
-
-/// A legacy card fixture asking the person whether the agent may use their own
-/// signed-in Chrome on `origin`, at severity `tier` with `hazards`. "Always
-/// on this site" is offered only when `standing`: this route's agent may hold
-/// standing grants and the grant store can record one.
-///
-/// `GrantCardRequest::user_browser_site` builds the params sent to Cingulate.
-/// The agent and the standing grant use the elicitation id Cingulate returns.
-#[cfg(test)]
-pub(crate) fn site_question(
-    origin: &str,
-    tier: u8,
-    hazards: &BTreeSet<HazardClass>,
-    standing: bool,
-) -> Value {
-    let mut choices = crate::management::offered_browser_grant_choices(
-        &[origin.into()],
-        hazards,
-        Severity::new(tier, false, false),
-        standing,
-    );
-    choices.retain(|choice| {
-        matches!(
-            choice,
-            crate::management::BrowserGrantChoice::SiteThirtyMinutes
-                | crate::management::BrowserGrantChoice::OriginAlways
-        )
-    });
-    site_question_with_choices(origin, tier, hazards, &choices, false)
-}
-
-#[cfg(test)]
-pub(crate) fn site_question_with_choices(
-    origin: &str,
-    tier: u8,
-    hazards: &BTreeSet<HazardClass>,
-    choices: &[crate::management::BrowserGrantChoice],
-    all_sites: bool,
-) -> Value {
-    use crate::consent_card::*;
-    let tier = site_grant_tier(tier);
-    let hazard_names: Vec<&str> = hazards.iter().map(|hazard| hazard.as_str()).collect();
-    let hazard_detail = site_hazard_detail(tier, hazards);
-    let mut facts = vec![
-        Fact::new("Browser", "Your own Chrome, signed in as you"),
-        Fact::new("Site", origin),
-        Fact::new(
-            "Can",
-            crate::management::browser_grant_capabilities(tier, false).trim_end_matches('.'),
-        ),
-    ];
-    if !hazard_names.is_empty() {
-        facts.push(Fact::new(
-            "Includes",
-            hazard_names
-                .iter()
-                .map(|name| site_hazard_words(name))
-                .collect::<Vec<_>>()
-                .join("; "),
-        ));
-    }
-    let host = crate::login_import::origin_host(origin).unwrap_or_else(|| origin.into());
-    let scope = crate::browser_standing_grants::domain_scope(origin).map_or_else(
-        || host.clone(),
-        |domain| format!("{domain} and its subdomains"),
-    );
-    let options = choices
-        .iter()
-        .filter(|choice| all_sites || !choice.all_sites())
-        .map(|choice| {
-            let option = crate::management::browser_grant_option(
-                *choice,
-                &[
-                    if *choice == crate::management::BrowserGrantChoice::SiteThirtyMinutes {
-                        host.clone()
-                    } else {
-                        scope.clone()
-                    },
-                ],
-                Severity::new(tier, false, false),
-            );
-            if let Some(detail) = &hazard_detail {
-                option.with_detail(detail)
-            } else {
-                option
-            }
-        })
-        .collect();
-    ConsentCard {
-        title: "Allow access in your Chrome".into(),
-        prompt: format!("Allow use of {origin} in your Chrome?"),
-        target: Target {
-            kind: TargetKind::Site,
-            label: origin.into(),
-        },
-        facts,
-        grants: options,
-        decline: ConsentOption::decline(SITE_DENY, "Don't allow"),
-        expires_in: CONSENT_DEADLINE,
-        material_damage: true,
-        late_execution: LateExecution::Execute,
-        urgency: Urgency::High,
-        scope: Scope::new()
-            .with("browser", "user")
-            .with("origins", json!([origin]))
-            .with("severity_tier", tier)
-            .with("hazards", json!(hazard_names)),
-    }
-    .render()
-}
-
-/// The option's main line when the card carries hazards: the ceiling's own
-/// words plus the sensitive forms, so the person sees them without opening
-/// Details. A lasting-changes card keeps saying lasting changes.
-#[cfg(test)]
-fn site_hazard_detail(tier: u8, hazards: &BTreeSet<HazardClass>) -> Option<String> {
-    let sensitive_forms = match (
-        hazards.contains(&HazardClass::CredentialFormSubmit),
-        hazards.contains(&HazardClass::FinancialFormSubmit),
-    ) {
-        (true, true) => Some("sign-in and payment forms"),
-        (true, false) => Some("sign-in forms"),
-        (false, true) => Some("payment forms"),
-        (false, false) => None,
-    };
-    let unverified_forms = hazards
-        .contains(&HazardClass::UnverifiedFormContents)
-        .then_some("forms it can't fully check");
-    let forms = [sensitive_forms, unverified_forms]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    let reach = if tier >= authorization::MUTATE_DURABLE {
-        "Up to making lasting changes"
-    } else if sensitive_forms.is_some() {
-        "Up to filling in and submitting forms"
-    } else {
-        "Up to filling in forms"
-    };
-    (!forms.is_empty()).then(|| format!("{reach}, including {}.", forms.join(" and ")))
-}
-
-#[cfg(test)]
-fn site_hazard_words(hazard: &str) -> &'static str {
-    match hazard {
-        "credential_form_submit" => "submitting sign-in forms",
-        "financial_form_submit" => "submitting payment forms",
-        "unverified_form_contents" => "submitting forms it can't fully check",
-        _ => "other sensitive actions",
-    }
-}
 
 /// A legacy card offered reversible changes even when a read raised the card.
 pub(crate) fn site_grant_tier(tier: u8) -> u8 {
@@ -1918,6 +1768,38 @@ pub(crate) async fn serve(
     let Some(budget) = crate::budgets::user_browser_call(action, args) else {
         return static_refusal(invalid("action", "unsupported_value"));
     };
+    let what = format!("browser.{action}");
+    let detail =
+        request_key(action, args).map(|key| cerebellum_core::activity::Detail::Key(key.name()));
+    crate::browser::activity::record(
+        &planes.activity,
+        &facts.identity,
+        facts.flow_id.as_deref(),
+        &what,
+        detail,
+        Box::pin(serve_with_budget(
+            planes, facts, writer, request, route, action, args, budget,
+        )),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_budget(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    writer: &mpsc::Sender<Frame>,
+    request: (u16, u32, u64),
+    route: Route,
+    action: &str,
+    args: &Value,
+    budget: &'static crate::budgets::ActionBudget,
+) -> Value {
+    if matches!(action, "navigate" | "open_tab") {
+        if let Some(url) = args["url"].as_str() {
+            crate::browser::activity::at(url);
+        }
+    }
     let _work = planes.user_browser.target().begin_work(route);
     let Some(permits) = planes.user_browser.target().workers.try_call() else {
         return static_refusal(
@@ -1937,7 +1819,7 @@ pub(crate) async fn serve(
             tokio::select! {
                 biased;
                 _ = execution.expired() => None,
-                reply = serve_scoped(planes, facts, writer, request, route, action, args) => Some(reply),
+                reply = Box::pin(serve_scoped(planes, facts, writer, request, route, action, args)) => Some(reply),
             }
         })),
     ).await;
@@ -2003,43 +1885,8 @@ async fn serve_scoped(
     }
     reply = dispatched_outcome(reply);
     note_settlement_once(planes.user_browser.target(), &reply);
-    let record_origin = args
-        .get("url")
-        .and_then(Value::as_str)
-        .and_then(|url| origin(url).ok());
-    if planes
-        .browser
-        .journal_user_browser(
-            &facts.identity,
-            action,
-            record_origin.as_deref(),
-            counted_input::ending(&reply),
-            reply.get("input_dispatched").and_then(Value::as_bool),
-            request_key(action, args),
-        )
-        .await
-        .is_err()
-    {
-        let mut failure = refusal("journal_unavailable");
-        // Only a reply made without running a plan leaves this out, so the
-        // refusal's `false` is right for it.
-        if let Some(input) = reply.get("input_dispatched") {
-            failure["input_dispatched"] = input.clone();
-        }
-        failure = dispatched_outcome(failure);
-        if failure["outcome"] != "refused" && reply["outcome"] != "ok" {
-            failure["outcome"] = reply["outcome"].clone();
-        }
-        if action == "release_tab"
-            && (reply["outcome"] == "ok" || reply["effect_status"] == "effect_indeterminate")
-        {
-            failure["effect_status"] = json!("effect_indeterminate");
-            failure["remedy"] = json!(release_tab::STATUS_REMEDY);
-        }
-        if POPUP_SEEN.with(Cell::get) {
-            failure["popup_activated_briefly"] = json!(true);
-        }
-        return static_refusal(failure);
+    for detail in counted_input::ending_details(&reply) {
+        crate::browser::activity::detail(detail);
     }
     reply
 }
@@ -2567,6 +2414,8 @@ impl Context<'_> {
             pending["input_dispatched"] = json!(false);
             return Err(pending);
         }
+        // The module's reader leaves the answer to this call until it is settled.
+        let _waiting = self.planes.consent.wait_in_place(ask_id);
         let holding = SiteCardHold::enter(&self.planes.user_browser_cards, ask_id);
         let mut upgrade = usage.hold(self, &grant, &expected);
         drop(settlement);
@@ -2726,35 +2575,8 @@ impl Context<'_> {
         commands: Vec<Value>,
         policy: Option<&navigation_guard::Policy>,
     ) -> Result<Plan, Value> {
-        let browser = &self.planes.browser;
-        // The audit row for a dispatch also makes a stopped call report that
-        // its action may have run. Giving the page focus is not that yet.
-        let only_focus = focus_hold::begins();
-        if !only_focus && mutating_commands(&commands) {
-            browser
-                .journal_user_browser_dispatch(&self.facts.identity, self.action, self.key, || {
-                    prompts::guard_dispatch(self, tab)
-                })
-                .await
-                .map_err(|_| refusal("journal_unavailable"))??;
-            // A handoff can begin during the journal write itself. Do not send
-            // a mutating plan after the person takes control.
+        if focus_hold::begins() || mutating_commands(&commands) {
             prompts::guard_dispatch(self, tab)?;
-        } else {
-            browser
-                .journal_user_browser(
-                    &self.facts.identity,
-                    self.action,
-                    None,
-                    "read_committed",
-                    None,
-                    self.key,
-                )
-                .await
-                .map_err(|_| refusal("journal_unavailable"))?;
-            if only_focus {
-                prompts::guard_dispatch(self, tab)?;
-            }
         }
         plan(
             self.bridge(),
@@ -2805,6 +2627,11 @@ impl Context<'_> {
                 // commit. Retry only that incomplete read, never stale input.
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 continue;
+            }
+            if !matches!(self.action, "navigate" | "open_tab") {
+                if let Ok(document) = &observed {
+                    crate::browser::activity::at(&document.committed.url);
+                }
             }
             return observed;
         }
@@ -3024,18 +2851,6 @@ async fn serve_inner(
                 fields.remove("url");
             }
         }
-        planes
-            .browser
-            .journal_user_browser(
-                &facts.identity,
-                action,
-                None,
-                "dispatch_committed",
-                None,
-                None,
-            )
-            .await
-            .map_err(|_| refusal("journal_unavailable"))?;
         opened_tab::set(opened_tab::Stage::MayBeOpen);
         let (raw, _) = invoke(
             bridge,
@@ -3906,6 +3721,7 @@ async fn capture_attempt(
                     identity,
                     frame: frame.clone(),
                     classification: reference.classification.ok().map(|record| *record),
+                    shown: reference.shown,
                 },
             );
         }
@@ -4445,10 +4261,14 @@ async fn verify_input(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     identity: &BackendNodeIdentity,
-    expected: (&mut NonTypeClassificationRecord, &input::Destinations),
+    expected: (
+        &mut NonTypeClassificationRecord,
+        &input::Destinations,
+        Option<&crate::browser::navigation::shown::Shown>,
+    ),
     check: InputCheck,
-) -> Result<(), Value> {
-    let (expected, destinations) = expected;
+) -> Result<Option<Box<str>>, Value> {
+    let (expected, destinations, shown) = expected;
     let dispatched = !matches!(check, InputCheck::PreDispatch);
     let observed = input_document(context, tab, snapshot, dispatched).await?;
     if let Some(reason) = observed.unreadable_frames.get(&frame.frame_id) {
@@ -4510,6 +4330,11 @@ async fn verify_input(
         reply["input_dispatched"] = json!(dispatched);
         return Err(reply);
     }
+    let option_label = if matches!(check, InputCheck::PreInsertion) {
+        None
+    } else {
+        input::compare_words(dom, identity, shown, matches!(check, InputCheck::PostFocus))?
+    };
     // Enter must still open the address that was read when the call began. For
     // a click, `verify_click_position` checks that.
     if context.key.is_some()
@@ -4545,7 +4370,7 @@ async fn verify_input(
     if record != *expected {
         *expected = record;
     }
-    Ok(())
+    Ok(option_label)
 }
 
 fn quad_center(result: &Value, viewport: &Value) -> Result<(f64, f64), Value> {
@@ -4669,8 +4494,9 @@ use revision::extension_revision_mismatch;
 #[cfg(test)]
 use revision::MINIMUM_EXTENSION_REVISION;
 pub(crate) use revision::{
-    EXTENSION_OUTDATED_REMEDY, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION,
-    LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+    needs_press_guard, EXTENSION_OUTDATED_REMEDY, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION,
+    LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION, PRESS_GUARD_MIN_REVISION,
+    RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
@@ -4694,7 +4520,7 @@ mod tab_site;
 mod typing;
 mod unconfirmed_read;
 mod unproven;
-mod website_offer;
+pub(crate) mod website_offer;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -4760,10 +4586,14 @@ async fn verify_click_position(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     requested: &BackendNodeIdentity,
-    expected: (&NonTypeClassificationRecord, Option<&str>),
+    expected: (
+        &NonTypeClassificationRecord,
+        Option<&str>,
+        Option<&crate::browser::navigation::shown::Shown>,
+    ),
     position: (f64, f64),
 ) -> Result<Value, Value> {
-    let (expected, destination) = expected;
+    let (expected, destination, words) = expected;
     let (x, y) = position;
     // User-agent shadow roots are excluded for the reason given at the own
     // browser's `document_hit_params`: an input button's centre would resolve
@@ -4828,6 +4658,7 @@ async fn verify_click_position(
         snapshot.interaction,
         CLICK_HIT_CLASSIFICATION_STEP,
     )?;
+    input::compare_words(capture, requested, words, false)?;
     if record.activation_target_identity == expected.activation_target_identity {
         // A label or child can resolve to the admitted activation target. The
         // node itself needn't match, but every field describing its effect must.

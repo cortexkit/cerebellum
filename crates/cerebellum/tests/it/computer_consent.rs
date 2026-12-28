@@ -33,11 +33,10 @@ use cerebellum_computer::platform::{
     TargetResolution,
 };
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, grant, identity, team_identity, Fixed, FixedWithCode, InjectedCode, ScriptedCarrier,
-    TestRedactor, FIXTURE_TEAM, GRANTEE,
+    grant, identity, team_identity, Fixed, FixedWithCode, InjectedCode, ScriptedCarrier,
+    FIXTURE_TEAM, GRANTEE,
 };
 
 const APP: &str = "com.apple.Safari";
@@ -70,6 +69,7 @@ impl PlatformDriver for CountingDriver {
     }
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         Err(DriverError::Unsupported(
@@ -78,6 +78,7 @@ impl PlatformDriver for CountingDriver {
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -92,6 +93,7 @@ impl PlatformDriver for CountingDriver {
     }
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: cerebellum_computer::platform::GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -148,19 +150,13 @@ impl PlatformDriver for CountingDriver {
     }
 }
 
-type TestPlane = ComputerPlane<
-    InMemoryCaptureBackend,
-    TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
-    CountingDriver,
->;
+type TestPlane = ComputerPlane<InMemoryCaptureBackend, CountingDriver>;
 
 /// A plane whose target is frontmost with a plain text field focused, so a
 /// keystroke call that is admitted reaches the driver.
 fn plane(driver: &CountingDriver) -> TestPlane {
     let driver = driver.clone();
-    ComputerPlane::with_synthetic_driver(audit(), move || driver.clone())
+    ComputerPlane::with_synthetic_driver(move || driver.clone())
         .with_permission_liveness(super::support::computer::live_permissions())
         .with_app_state_source(support::computer::focused_text_desk().source())
 }
@@ -534,7 +530,7 @@ async fn an_always_answer_survives_a_module_restart() {
     );
     assert_eq!(
         params["options"][0]["label"],
-        format!("Use {APP} for 30 minutes")
+        format!("Allow {APP} for 30 minutes")
     );
     assert_eq!(params["options"][1]["label"], format!("Always allow {APP}"));
     assert_eq!(params["options"][4]["effect"], "decline");
@@ -926,7 +922,7 @@ async fn takeover_is_asked_separately_and_no_app_grant_satisfies_it() {
     );
     assert_eq!(
         fact("To stop"),
-        Some(json!("Touch your mouse or keyboard."))
+        Some(json!("Move your mouse or press a key."))
     );
     assert!(grants.holds(&attested, &GrantNeed::Takeover));
     assert!(grants.holds(&caller("conversation-2", true), &GrantNeed::Takeover));
@@ -1124,7 +1120,7 @@ fn question_message(question: &Value) -> String {
     question["params"]["facts"].to_string()
 }
 
-const SIGNATURE_CHANGED: &str = "code signature has changed since it was approved";
+const SIGNATURE_CHANGED: &str = "digital signature has changed since you allowed it";
 
 /// Both grant lifetimes retain the verified app code-signing requirement and
 /// admit that app for the same agent in later conversations without asking again.

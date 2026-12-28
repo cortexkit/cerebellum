@@ -1,10 +1,7 @@
-//! The one window image a state read may return: its size, how its pixels
-//! map back to the screen, and the custody it passes through before any of
-//! its bytes leave the module.
+//! The one window image a state read may return and how its pixels map back
+//! to the screen.
 
 /// Why a requested image is missing from a reply that still carries its tree.
-/// Every way the image can fail has its own word, so a custody or audit
-/// failure is never reported as a capture or scaling failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageUnavailable {
     /// Screen Recording is not usable by this process right now.
@@ -17,14 +14,6 @@ pub enum ImageUnavailable {
     CaptureExcluded,
     /// The window server refused or failed the capture.
     CaptureFailed,
-    /// Custody refused to prepare for the capture before it was taken.
-    CaptureNotAdmitted,
-    /// Custody refused to retain the captured image.
-    CaptureNotRetained,
-    /// Capture custody is unusable in this module process.
-    CustodyUnavailable,
-    /// The journal could not reserve, commit or finalize the capture's record.
-    AuditUnavailable,
     /// The capture had no area, so there is no size to scale it to.
     ImageNotScalable,
     /// Chromium may have stopped painting while the window was covered.
@@ -35,6 +24,8 @@ pub enum ImageUnavailable {
     FrontingBoundExceeded,
     /// The observed fronting bracket could not complete.
     FrontingUnavailable,
+    /// The foreground window had administrator rights, so the picture could not front the app.
+    AdministratorWindow,
     /// The previous frontmost application could not be restored.
     RestoreFailed,
     #[cfg(target_os = "linux")]
@@ -48,32 +39,6 @@ pub enum ImageUnavailable {
 }
 
 impl ImageUnavailable {
-    pub const ALL: [Self; 15 + 4 * cfg!(target_os = "linux") as usize] = [
-        Self::ScreenRecordingNotLive,
-        Self::NoWindowCaptured,
-        Self::CaptureUnavailable,
-        Self::CaptureExcluded,
-        Self::CaptureFailed,
-        Self::CaptureNotAdmitted,
-        Self::CaptureNotRetained,
-        Self::CustodyUnavailable,
-        Self::AuditUnavailable,
-        Self::ImageNotScalable,
-        Self::WindowCoveredMayBeStale,
-        Self::ImageNeedsTakeover,
-        Self::FrontingBoundExceeded,
-        Self::FrontingUnavailable,
-        Self::RestoreFailed,
-        #[cfg(target_os = "linux")]
-        Self::PictureUnattributable,
-        #[cfg(target_os = "linux")]
-        Self::RouteNotReviewed,
-        #[cfg(target_os = "linux")]
-        Self::BackendUnavailable,
-        #[cfg(target_os = "linux")]
-        Self::WindowNotMapped,
-    ];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ScreenRecordingNotLive => "screen_recording_not_live",
@@ -81,15 +46,14 @@ impl ImageUnavailable {
             Self::CaptureUnavailable => "capture_unavailable",
             Self::CaptureExcluded => "capture_excluded",
             Self::CaptureFailed => "capture_failed",
-            Self::CaptureNotAdmitted => "capture_not_admitted",
-            Self::CaptureNotRetained => "capture_not_retained",
-            Self::CustodyUnavailable => "custody_unavailable",
-            Self::AuditUnavailable => "audit_unavailable",
             Self::ImageNotScalable => "image_not_scalable",
             Self::WindowCoveredMayBeStale => "window_covered_may_be_stale",
             Self::ImageNeedsTakeover => "image_needs_takeover",
             Self::FrontingBoundExceeded => "fronting_bound_exceeded",
             Self::FrontingUnavailable => "fronting_unavailable",
+            Self::AdministratorWindow => {
+                crate::dispatch::NotFrontedReason::AdministratorWindowInFront.as_str()
+            }
             Self::RestoreFailed => "restore_failed",
             #[cfg(target_os = "linux")]
             Self::PictureUnattributable => "picture_unattributable",
@@ -289,114 +253,39 @@ pub struct ReleasedImage {
     pub mapping: ImageMapping,
 }
 
-/// Why custody would not retain an image. Kept apart from a custody fault,
-/// which says the module itself cannot hold images at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetainFailure {
-    NotRetained,
-    CustodyUnavailable,
-}
-
-/// A custody or journal step refused; which step says why the image is
-/// missing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CustodyStepFailed;
-
-/// The custody and journal steps an image passes through, in order.
-///
-/// A trait so every failure between capture and release can be driven by a
-/// test: the real implementation is the computer audit, whose custody and
-/// journal failures are hard to produce on demand.
-pub trait ImageCustody {
-    type Reservation;
-    type Admission;
-
-    /// Reserve the journal record the capture will be accounted to.
-    fn reserve(&mut self) -> Result<Self::Reservation, CustodyStepFailed>;
-    /// Ask custody to accept a capture for that record.
-    fn prepare(
-        &mut self,
-        reservation: &Self::Reservation,
-    ) -> Result<Self::Admission, CustodyStepFailed>;
-    /// Persist the dispatch marker before the capture can front or read pixels.
-    /// A failed submission accounts for its own reservation.
-    fn commit_capture(&mut self, reservation: &Self::Reservation) -> Result<(), CustodyStepFailed>;
-    /// Hand the image to custody and confirm custody holds it.
-    fn retain(
-        &mut self,
-        admission: Self::Admission,
-        capture: &WindowImageCapture,
-        width_px: u32,
-        height_px: u32,
-    ) -> Result<(), RetainFailure>;
-    /// Finalize the committed record.
-    fn finalize(&mut self, reservation: Self::Reservation) -> Result<(), CustodyStepFailed>;
-    /// Close the record as rejected, naming why.
-    fn reject(&mut self, reservation: Self::Reservation, reason: ImageUnavailable);
-}
-
-/// Take one window image through custody, and release it only after custody
-/// retains it and its journal record is final.
-///
-/// The capture runs after custody has agreed to accept it and the journal has
-/// recorded dispatch, so recovery cannot mistake an interrupted capture for
-/// one that never started.
-/// Every failure closes the record and returns the reason, with no bytes.
-pub fn release_through_custody<C: ImageCustody>(
-    custody: &mut C,
-    capture: impl FnOnce() -> Result<WindowImageCapture, ImageUnavailable>,
+/// Turn a single, process-verified window capture into a reply image.
+/// Both the reply and the image-to-desktop map use the dimensions in the JPEG frame.
+pub fn release_window_image(
+    captured: WindowImageCapture,
+    target_pid: u32,
+    max_bytes: usize,
 ) -> Result<ReleasedImage, ImageUnavailable> {
-    let reservation = custody
-        .reserve()
-        .map_err(|CustodyStepFailed| ImageUnavailable::AuditUnavailable)?;
-    let admission = match custody.prepare(&reservation) {
-        Ok(admission) => admission,
-        Err(CustodyStepFailed) => {
-            custody.reject(reservation, ImageUnavailable::CaptureNotAdmitted);
-            return Err(ImageUnavailable::CaptureNotAdmitted);
-        }
-    };
-    custody
-        .commit_capture(&reservation)
-        .map_err(|CustodyStepFailed| ImageUnavailable::AuditUnavailable)?;
-    let captured = match capture() {
-        Ok(captured) => captured,
-        Err(reason) => {
-            custody.reject(reservation, reason);
-            return Err(reason);
-        }
-    };
+    if target_pid == 0
+        || captured.owning_pid != target_pid
+        || captured.window_id.is_empty()
+        || captured.jpeg.len() > max_bytes
+    {
+        return Err(ImageUnavailable::CaptureFailed);
+    }
     if captured.captured_px.0 == 0 || captured.captured_px.1 == 0 {
-        custody.reject(reservation, ImageUnavailable::ImageNotScalable);
         return Err(ImageUnavailable::ImageNotScalable);
     }
-    let Some((width_px, height_px)) = jpeg_dimensions(&captured.jpeg) else {
-        custody.reject(reservation, ImageUnavailable::CaptureFailed);
-        return Err(ImageUnavailable::CaptureFailed);
-    };
-    let Some(mut mapping) = ImageMapping::for_window(
+    let dimensions = jpeg_dimensions(&captured.jpeg).ok_or(ImageUnavailable::CaptureFailed)?;
+    if cerebellum_core::vision::fit_within_vision_limits(dimensions.0, dimensions.1)
+        != Some(dimensions)
+    {
+        return Err(ImageUnavailable::ImageNotScalable);
+    }
+    let mut mapping = ImageMapping::for_window(
         captured.window_origin,
         captured.window_points,
         captured.captured_px,
-        (width_px, height_px),
-    ) else {
-        custody.reject(reservation, ImageUnavailable::ImageNotScalable);
-        return Err(ImageUnavailable::ImageNotScalable);
-    };
+        dimensions,
+    )
+    .ok_or(ImageUnavailable::ImageNotScalable)?;
     if captured.exact_axes {
-        mapping.desktop_per_image_y = Some(captured.window_points.1 / f64::from(height_px));
+        mapping.desktop_per_image_y = Some(captured.window_points.1 / f64::from(dimensions.1));
     }
-    if let Err(failure) = custody.retain(admission, &captured, width_px, height_px) {
-        let reason = match failure {
-            RetainFailure::NotRetained => ImageUnavailable::CaptureNotRetained,
-            RetainFailure::CustodyUnavailable => ImageUnavailable::CustodyUnavailable,
-        };
-        custody.reject(reservation, reason);
-        return Err(reason);
-    }
-    custody
-        .finalize(reservation)
-        .map_err(|CustodyStepFailed| ImageUnavailable::AuditUnavailable)?;
     Ok(ReleasedImage {
         window_id: captured.window_id,
         window_frame: [
@@ -406,16 +295,54 @@ pub fn release_through_custody<C: ImageCustody>(
             captured.window_points.1,
         ],
         jpeg: captured.jpeg,
-        width_px,
-        height_px,
+        width_px: dimensions.0,
+        height_px: dimensions.1,
         mapping,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ImageFronting;
+    use super::{release_window_image, ImageFronting, ImageUnavailable, WindowImageCapture};
     use crate::dispatch::{BracketReport, RestoreStatus};
+
+    fn capture(width: u16, height: u16) -> WindowImageCapture {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 7, 8];
+        jpeg.extend(height.to_be_bytes());
+        jpeg.extend(width.to_be_bytes());
+        WindowImageCapture {
+            window_id: "8".into(),
+            owning_pid: 42,
+            window_origin: (4.0, 8.0),
+            window_points: (100.0, 60.0),
+            captured_px: (200, 120),
+            exact_axes: true,
+            jpeg,
+        }
+    }
+
+    #[test]
+    fn releases_only_bounded_pixels_from_the_target_window() {
+        let pixels = capture(50, 20);
+        let len = pixels.jpeg.len();
+        let image = release_window_image(pixels.clone(), 42, len).unwrap();
+        assert_eq!((image.width_px, image.height_px), (50, 20));
+        assert_eq!(image.mapping.pixel_to_desktop(50.0, 20.0), (104.0, 68.0));
+        assert_eq!(
+            release_window_image(pixels.clone(), 43, len),
+            Err(ImageUnavailable::CaptureFailed)
+        );
+        assert_eq!(
+            release_window_image(pixels, 42, len - 1),
+            Err(ImageUnavailable::CaptureFailed)
+        );
+        for pixels in [capture(1600, 20), capture(20, 1600), capture(0, 20)] {
+            assert_eq!(
+                release_window_image(pixels, 42, len),
+                Err(ImageUnavailable::ImageNotScalable)
+            );
+        }
+    }
 
     fn report(restore: RestoreStatus) -> BracketReport {
         BracketReport {

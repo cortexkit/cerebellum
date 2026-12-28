@@ -211,7 +211,14 @@ async fn an_unsettled_send_is_reported_uncertain_but_never_confirms_the_revoke()
         let reply = receive(&mut outgoing).await.1;
         assert_eq!(reply["result"]["status"], "uncertain");
         assert_eq!(reply["effect_status"], "effect_indeterminate");
-        assert_audit(&f, "uncertain", None).await;
+        // Both pauses are after the handoff is registered. There is a begin
+        // for the handoff, but no end until the adapter returns.
+        let log = f.planes.activity_lines_for_test();
+        assert!(log.contains(r#""do":"begin""#), "{log}");
+        assert!(
+            audit(&f).await.is_empty(),
+            "the issued Send hasn't returned"
+        );
 
         release.send(()).unwrap();
         revoke_allow_from_feed(&f, &allow).await;
@@ -700,7 +707,8 @@ async fn settings_call(f: &Fixture, channel: u16, method: &str, params: Value) -
     )
     .await;
     assert_eq!(kind, FrameType::Response);
-    reply
+    // The recorded samples check the causes.
+    crate::test_support::cause_samples::without_causes(reply)
 }
 
 /// The `ability_access.list` rows and the Mail Drafts `ability_access.get`
@@ -865,8 +873,8 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
             evidence(&fake, true, after_issue);
             let rows = audit(&f).await;
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["command"], action);
-            assert_eq!(rows[0]["outcome"], outcome);
+            assert_eq!(rows[0]["what"], action);
+            assert_eq!(rows[0]["how"], outcome);
             no_card_or_read(&f);
         }
     }
@@ -1008,7 +1016,7 @@ async fn a_withdrawal_during_the_save_before_sending_is_confirmed_at_once_and_pr
         .await
         .unwrap();
         assert_audit(&f, outcome, None).await;
-        assert_eq!(audit(&f).await[0]["residual_message"], true);
+        assert!(audit(&f).await[0].get("residual_message").is_none());
         evidence(&fake, false, false);
         writes(&fake, 0);
     }

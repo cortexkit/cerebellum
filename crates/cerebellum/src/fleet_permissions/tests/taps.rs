@@ -249,7 +249,14 @@ async fn the_permissions_page_shows_what_waits_for_the_person_and_can_remove_it(
             "module": "cerebellum",
             "subject_label": "example.com and its subdomains: Browse",
             "scope": "site",
-            "scope_label": "example.com and its subdomains in the Fonso browser. Only over HTTPS on the standard port (443).",
+            "scope_label": "example.com and its subdomains, in the Fonso's own browser. Only over HTTPS on the standard port (443).",
+            "words": {
+                "subject_label":{"code":"website_permission","values":{"access":"browse","reach":"with_subdomains","site":"example.com"}},
+                "scope_label":{"join":"sentences","of":[
+                    {"code":"site_with_subdomains_in_browser","values":{"browser":"own","site":"example.com"}},
+                    {"code":"only_over_https"},
+                ]},
+            },
             "granted_at_ms": NOW - 999,
             "fleet": {
                 "grant_id": id(1),

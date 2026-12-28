@@ -314,14 +314,13 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn native_events_read_rechecks_its_original_grant_after_reserving() {
+async fn native_events_read_rechecks_its_original_grant_before_reading() {
     let mut fixture = Fixture::new(None);
     fixture.head();
     fixture.seed(AGENT);
     let management = Arc::get_mut(&mut fixture.planes.management).unwrap();
     let store = management.ability_grants.as_ref().unwrap().clone();
-    management.abilities.after_reserve = Some(Arc::new(move |count| {
-        assert_eq!(count, 1, "the store-read journal must already be reserved");
+    management.abilities.before_read = Some(Arc::new(move || {
         let mut row = store.snapshot(AGENT, CALENDAR).unwrap().row.unwrap();
         store.revoke(AGENT, CALENDAR).unwrap();
         row.picks
@@ -551,13 +550,13 @@ async fn unknown_lists_installed_builtins_and_never_audits_untrusted_names() {
         reply["detail"]["operations"],
         json!(["calendars.list", "events.list", "events.get"])
     );
-    let export = fixture.planes.browser.journal_export_for_test().await;
+    let export = fixture.planes.activity_lines_for_test();
     assert!(
         !export.contains("marker"),
         "unknown names or actions are not audited"
     );
     assert!(export.contains("ability_unknown_action"));
-    assert!(export.contains("package_digest"));
+    assert!(export.contains(CALENDAR));
     assert!(fixture.source.steps.lock().unwrap().is_empty());
 }
 
@@ -591,9 +590,7 @@ async fn input_failures_do_not_open_a_desk_session_or_read_a_source() {
     assert!(fixture.source.steps.lock().unwrap().is_empty());
     assert!(!fixture
         .planes
-        .browser
-        .journal_export_for_test()
-        .await
+        .activity_lines_for_test()
         .contains("private-marker"));
 }
 
@@ -830,4 +827,30 @@ async fn keyed_replay_cannot_cross_alfonso_scopes_or_a_revoke() {
         "a regrant cannot reopen an older pick set"
     );
     assert_eq!(fixture.source.scopes.lock().unwrap().len(), 1);
+}
+#[cfg(mail_reviewed)]
+fn activity_endings(export: &str, actions: &[&str]) -> Vec<Value> {
+    let mut effects = std::collections::BTreeMap::new();
+    export
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter_map(|mut row| {
+            match row["do"].as_str() {
+                Some("begin") => {
+                    effects.insert(row["id"].as_str().unwrap().to_owned(), row["what"].clone());
+                    return None;
+                }
+                Some("end") => {
+                    row["what"] = effects
+                        .remove(row["id"].as_str().unwrap())
+                        .expect("end matches a begin");
+                }
+                Some("note") => {}
+                _ => return None,
+            }
+            actions
+                .contains(&row["what"].as_str().unwrap())
+                .then_some(row)
+        })
+        .collect()
 }

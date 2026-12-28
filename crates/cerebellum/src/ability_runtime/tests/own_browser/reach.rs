@@ -266,9 +266,13 @@ async fn install_check_package_reads_title_in_its_own_browser() {
     let frame = outgoing.try_recv().unwrap();
     assert_eq!(frame.header.ty, FrameType::Response);
     let result: Value = serde_json::from_slice(&frame.body).unwrap();
+    // `state_text` starts with `"<title>" · <url> · snapshot <id>`; the quotes keep page text
+    // from passing for our own words. Version 1.1.0 of the test ability returns everything
+    // before the url as the title, so its answer holds the quotes and escapes, too.
+    let quoted = json!(TITLE).to_string();
     assert_eq!(
         result,
-        json!({"ability": ABILITY, "version":"1.1.0", "action":"page.title", "result":{"title":TITLE}})
+        json!({"ability": ABILITY, "version":"1.1.0", "action":"page.title", "result":{"title":quoted}})
     );
     assert_eq!(host_calls, 1);
     assert!(!acted);
@@ -476,6 +480,7 @@ async fn retain_target(blocks: &Blocks, site: &SiteFixture, origin: &str) -> Val
         backend_identity: Some(BackendNodeIdentity::new("target", "child", 42).unwrap()),
         raw_role: None,
         raw_name: None,
+        shown: None,
         classification: Ok(Box::new(
             classify_non_type(&NonTypeClassificationInput::new(
                 1,

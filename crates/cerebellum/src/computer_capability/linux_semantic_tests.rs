@@ -135,7 +135,6 @@ fn rig_with(
     let session = Arc::new(session);
     let driver_session = session.clone();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        computer_audit(JournalPersistence::Isolated).unwrap(),
         ResultSchemaEnforcement::Withhold,
         move || driver_session.driver(),
     )
@@ -1760,7 +1759,10 @@ async fn native_gtk_semantic_actions() {
             "{unregistered}"
         ),
         SessionKind::Wayland => {
-            assert_eq!(unregistered["outcome"], "not_running", "{unregistered}")
+            assert_eq!(
+                unregistered["outcome"], "no_running_app_named",
+                "{unregistered}"
+            )
         }
     }
 

@@ -14,6 +14,8 @@ mod program;
 pub use detach_admission::ReleaseAdmission;
 pub use program::program_from_readings;
 
+pub type DetachEffect<'a> = dyn FnMut() -> Result<(), ProcessControlError> + 'a;
+
 pub struct Released {
     child: DesktopChild,
     pid: u32,
@@ -33,7 +35,9 @@ pub fn release(
     check_session: impl Fn() -> Result<(), &'static str>,
     check_cancelled: impl Fn() -> Result<(), &'static str>,
     place_scope: impl FnOnce(ProcessGeneration) -> Result<(), &'static str>,
-    begin_release: ReleaseAdmission<impl FnOnce() -> bool>,
+    begin_release: ReleaseAdmission<
+        impl FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>,
+    >,
 ) -> Result<Released, &'static str> {
     snapshot
         .recheck(identity)
@@ -78,12 +82,16 @@ trait Detach {
     fn release_at_detach(
         self,
         reaper: Self::Reaper,
-        enter: ReleaseAdmission<impl FnOnce() -> bool>,
+        enter: ReleaseAdmission<
+            impl FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>,
+        >,
     ) -> Result<Option<Self::Released>, ProcessControlError>;
 }
 
 mod detach_admission {
-    use super::{DesktopBarredChild, DesktopChild, DesktopReaper, Detach, ProcessControlError};
+    use super::{
+        DesktopBarredChild, DesktopChild, DesktopReaper, Detach, DetachEffect, ProcessControlError,
+    };
 
     /// Admission travels with the barred child until the native detach.
     /// The launch wrapper cannot enter admission before that boundary.
@@ -97,7 +105,7 @@ mod detach_admission {
     /// ```
     pub struct ReleaseAdmission<F>(F);
 
-    impl<F: FnOnce() -> bool> ReleaseAdmission<F> {
+    impl<F: FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>> ReleaseAdmission<F> {
         pub fn new(enter: F) -> Self {
             Self(enter)
         }
@@ -110,7 +118,9 @@ mod detach_admission {
         fn release_at_detach(
             self,
             reaper: DesktopReaper,
-            enter: ReleaseAdmission<impl FnOnce() -> bool>,
+            enter: ReleaseAdmission<
+                impl FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>,
+            >,
         ) -> Result<Option<DesktopChild>, ProcessControlError> {
             DesktopBarredChild::release_at_detach(self, reaper, enter.0)
         }
@@ -127,10 +137,18 @@ mod detach_admission {
         fn release_at_detach(
             self,
             (): (),
-            enter: ReleaseAdmission<impl FnOnce() -> bool>,
+            enter: ReleaseAdmission<
+                impl FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>,
+            >,
         ) -> Result<Option<Self::Released>, ProcessControlError> {
             self.0.set(true);
-            Ok((enter.0)().then_some("native release issued"))
+            let mut issued = false;
+            let released = (enter.0)(&mut || {
+                issued = true;
+                Ok(())
+            })?;
+            assert_eq!(released, issued);
+            Ok(released.then_some("native release issued"))
         }
     }
 }
@@ -138,7 +156,9 @@ mod detach_admission {
 fn release_at_boundary<T: Detach>(
     child: T,
     reaper: T::Reaper,
-    enter: ReleaseAdmission<impl FnOnce() -> bool>,
+    enter: ReleaseAdmission<
+        impl FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>,
+    >,
 ) -> Result<T::Released, &'static str> {
     child
         .release_at_detach(reaper, enter)
@@ -166,12 +186,12 @@ mod tests {
     #[test]
     fn linux_open_app_admits_only_after_the_detach_generation_check() {
         let checked = Cell::new(false);
-        let admission = ReleaseAdmission::new(|| {
+        let admission = ReleaseAdmission::new(|detach| {
             assert!(
                 checked.get(),
                 "admission preceded the final generation read"
             );
-            true
+            detach().map(|()| true)
         });
         let result = release_at_boundary(StoppedChild(&checked), (), admission);
         assert_eq!(result, Ok("native release issued"));
@@ -185,7 +205,7 @@ mod tests {
             let resume = Barrier::new(2);
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| {
-                    let admission = ReleaseAdmission::new(|| {
+                    let admission = ReleaseAdmission::new(|detach| {
                         if stop_first {
                             arrived.wait();
                             resume.wait();
@@ -195,7 +215,11 @@ mod tests {
                             arrived.wait();
                             resume.wait();
                         }
-                        admitted
+                        if admitted {
+                            detach().map(|()| true)
+                        } else {
+                            Ok(false)
+                        }
                     });
                     release_at_boundary(StoppedChild(&Cell::new(false)), (), admission)
                 });

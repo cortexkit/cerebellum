@@ -243,7 +243,7 @@ impl Harness for Subject {
             );
             // Keep the advertised action set but prevent access to a native desktop.
             planes.computer =
-                Err(cerebellum::computer_capability::ComputerPlaneUnavailable::CaptureCustody);
+                Err(cerebellum::computer_capability::ComputerPlaneUnavailable::NoLinuxReviews);
         }
         planes.calls = Arc::new(CallRecords::open(
             Box::new(FilesystemCallRecordStorage::new(

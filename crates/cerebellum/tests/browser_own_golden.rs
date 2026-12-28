@@ -179,10 +179,7 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
                     ["https://example.com"],
                 ),
             ]))
-            .with_in_memory_journal(cerebellum::journal::JournalConfig {
-                journal_retention_bytes: 1_000_000,
-                journal_max_entry_bytes: 64_000,
-            }),
+            .with_activity(cerebellum_core::activity::ActivityLog::in_memory()),
         );
         planes
             .browser
@@ -359,7 +356,12 @@ async fn own_replies_are_byte_identical_to_the_pre_user_build() {
     let cases = [
         (json!({"action":"status"}), false),
         (json!({"action":"snapshot"}), true),
-        (json!({"action":"navigate"}), false),
+        // Only the address is missing. Today a call that lacks several is told all of them.
+        (
+            json!({"action":"navigate","intent":"read",
+                "severity":{"tier":1,"credential":false,"financial":false}}),
+            false,
+        ),
         (json!({"action":"snapshot","unexpected":true}), false),
         (json!({"action":"close"}), false),
     ];

@@ -1,4 +1,4 @@
-Synthetic Kestrel Feed · example.com/home · snapshot 0123456789abcdef0123456789abcdef · zoom e45
+"Synthetic Kestrel Feed" · example.com/home · snapshot 0123456789abcdef0123456789abcdef · zoom e45
 e45 article Pebble Post Verified account @pebble_post 19 minutes ago A seed swap with @moss_example 3 Likes. 59 views
   e46 generic
     e47 link Pebble Post Verified account, Value: example.com/pebble_post

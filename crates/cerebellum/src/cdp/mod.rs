@@ -209,6 +209,11 @@ pub struct CdpResponse {
     pub abandoned: bool,
 }
 
+pub(crate) fn session_not_found(error: &Map<String, Value>) -> bool {
+    error.get("code").and_then(Value::as_i64) == Some(-32001)
+        && error.get("message").and_then(Value::as_str) == Some("Session with given id not found.")
+}
+
 /// Conservative capacity accounting for retained JSON, including map nodes.
 /// It measures metadata ownership, not renderer memory or transient decoding.
 pub(crate) fn retained_json_bytes(value: &Value) -> usize {
@@ -611,9 +616,7 @@ impl CdpTransport {
             ),
         };
         let session_id = parse_optional_string(object.get("sessionId"))?;
-        if &session_id != expected_session {
-            return Err(CdpError::SessionMismatch);
-        }
+        let omitted_session = !object.contains_key("sessionId");
         let result = match object.remove("result") {
             Some(Value::Object(map)) => Some(map),
             Some(_) => return Err(CdpError::ProtocolFailure("cdp result is not an object")),
@@ -629,6 +632,18 @@ impl CdpTransport {
                 "cdp response must contain exactly one of result or error",
             ));
         }
+        // Chrome answers a command for a session that is gone without naming the
+        // session. The command's id says which one was meant.
+        let session_id = if session_id.is_none() && error.as_ref().is_some_and(session_not_found) {
+            if !omitted_session {
+                return Err(CdpError::SessionMismatch);
+            }
+            Some(expected_session.clone().ok_or(CdpError::SessionMismatch)?)
+        } else if &session_id == expected_session {
+            session_id
+        } else {
+            return Err(CdpError::SessionMismatch);
+        };
         self.pending.remove(&id);
         self.completed.insert(id, Completion::Received);
         Ok(CdpResponse {
@@ -1020,6 +1035,45 @@ mod tests {
             transport.take_response(br#"{"id":1,"sessionId":"other","result":{}}"#),
             Err(CdpError::SessionMismatch)
         );
+    }
+
+    #[test]
+    fn root_session_not_found_only_accepts_the_exact_correlated_rejection() {
+        use serde_json::json;
+        let message = "Session with given id not found.";
+        for (session, response_session, code, text, valid) in [
+            (Some("page"), None, -32001, message, true),
+            (Some("page"), None, -32000, message, false),
+            (Some("page"), None, -32001, "Other error", false),
+            (Some("page"), Some(json!("other")), -32001, message, false),
+            (Some("page"), Some(Value::Null), -32001, message, false),
+            (None, None, -32001, message, false),
+            (None, Some(Value::Null), -32001, message, false),
+        ] {
+            let mut transport = CdpTransport::new();
+            let command = transport
+                .issue_command(
+                    "Page.getNavigationHistory",
+                    None,
+                    session.map(str::to_owned),
+                    Instant::now(),
+                )
+                .unwrap();
+            let mut reply = json!({"id":command.id,"error":{"code":code,"message":text}});
+            if let Some(response_session) = response_session {
+                reply["sessionId"] = response_session;
+            }
+            let result = transport.take_response_value(reply);
+            if valid {
+                let refusal = result.unwrap();
+                assert_eq!(refusal.session_id.as_deref(), session);
+                assert!(refusal.error.as_ref().is_some_and(session_not_found));
+                assert!(!transport.is_closed());
+            } else {
+                assert_eq!(result, Err(CdpError::SessionMismatch));
+                assert!(transport.is_closed());
+            }
+        }
     }
 
     #[test]

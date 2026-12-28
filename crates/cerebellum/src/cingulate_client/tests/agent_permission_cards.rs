@@ -49,9 +49,9 @@ fn exported() -> Vec<(String, FixtureCard)> {
                 Urgency::Normal,
             ),
         ] {
-            let body = crate::management::browser_grant_question(
+            let body = crate::management::website_offer::requested_question(
                 &origins,
-                &[],
+                &Default::default(),
                 Severity::new(3, false, false),
                 urgency,
                 &choices,
@@ -62,7 +62,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
             ));
         }
         for (tier, name) in [(1, "user-browser-ordinary"), (3, "user-browser-public")] {
-            let body = crate::user_browser::site_question_with_choices(
+            let body = crate::user_browser::website_offer::requested_site_question(
                 &origins[0],
                 tier,
                 &Default::default(),
@@ -74,7 +74,6 @@ fn exported() -> Vec<(String, FixtureCard)> {
                     true,
                     false,
                 ),
-                false,
             );
             result.push((
                 format!("{prefix}-{name}.json"),
@@ -93,6 +92,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
                         no_expiry: false,
                         secret_use_approval: false,
                         card_picks: false,
+                        card_pick_layers: false,
                         card_presence: false,
                         transient_preview_once: false,
                         option_presence: false,
@@ -101,6 +101,9 @@ fn exported() -> Vec<(String, FixtureCard)> {
                         card_check_setting: false,
                         permissions_sign: false,
                         option_grant: false,
+                        own_cards: false,
+                        history_removals: None,
+                        card_words: false,
                     },
                 );
                 result.push((
@@ -164,8 +167,9 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
                         option["detail"],
                         match id {
                             "computer_always" => "Covers every app except terminals, including taking over your mouse and keyboard.",
-                            "computer_30m" => "Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.",
-                            _ => "Covers every public site. Sign-in and payment pages still ask.",
+                            "computer_30m" => "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
+                            "allow_all_sites_30m" => "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+                            _ => "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
                         }
                     );
                 }
@@ -478,25 +482,6 @@ fn user_browser_each_site_cards_never_offer_all_sites_or_danger() {
                 vec![BrowserGrantChoice::SiteThirtyMinutes]
             }
         );
-        let broad = crate::management::offered_browser_grant_choices(
-            &origins,
-            &Default::default(),
-            Severity::new(3, false, false),
-            true,
-        );
-        let body = crate::user_browser::site_question_with_choices(
-            &origins[0],
-            3,
-            &Default::default(),
-            &broad,
-            false,
-        );
-        assert!(body["params"]["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|option| option["group"].is_null()
-                && !option["id"].as_str().unwrap().contains("all_sites")));
     }
     for (name, card) in exported()
         .into_iter()

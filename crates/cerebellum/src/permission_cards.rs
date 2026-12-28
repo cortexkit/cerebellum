@@ -425,6 +425,23 @@ pub(crate) mod website_subject {
         }
     }
 
+    /// The websites and the conversation that a card for the agents' own browser is
+    /// about. `None` for any other subject.
+    pub(crate) fn website_parts(subject: &str) -> Option<(Vec<String>, String)> {
+        let (origins, tail) = subject_tail(subject).ok()?;
+        let base = &subject[..subject.len() - tail.len()];
+        match serde_json::from_str::<Vec<Value>>(base).ok()?.as_slice() {
+            [family, Value::String(conversation), _] if family == "website" => {
+                Some((origins, conversation.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn without_device_check(subject: &str) -> &str {
+        subject.strip_suffix(DEVICE_CHECK).unwrap_or(subject)
+    }
+
     fn check_scopes(
         scopes: &[String],
         grant_ids: &[String],

@@ -461,6 +461,27 @@ fn an_unidentified_profile_root_is_present_and_absent() {
 }
 
 #[test]
+fn problem_reports_do_not_disclose_the_activity_folder_or_sites() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.module()).unwrap();
+    let quick = format!("{:?}", fixture.findings(Mode::Quick));
+    let full = format!("{:?}", fixture.findings(Mode::Full));
+    let name = "activity/activity.jsonl";
+    let site = "marked-private-site.example";
+    fixture.write(
+        name,
+        format!(r#"{{"do":"begin","where":"https://{site}"}}"#),
+    );
+    let has_private = |s: &str| s.contains("activity") || s.contains(site);
+    assert!(has_private(&format!("{name} contains {site}")));
+    for (mode, baseline) in [(Mode::Quick, quick), (Mode::Full, full)] {
+        let report = format!("{:?}", fixture.findings(mode));
+        assert_eq!(report, baseline);
+        assert!(!has_private(&report));
+    }
+}
+
+#[test]
 fn every_small_authority_store_reports_decode_failure_and_valid_bytes_do_not() {
     let fixture = Fixture::new();
     let registry = fixture.mint_registry();
@@ -521,8 +542,6 @@ fn every_small_authority_store_reports_decode_failure_and_valid_bytes_do_not() {
 fn large_journals_are_full_only_and_use_the_same_finding() {
     let fixture = Fixture::new();
     for (code, relative) in [
-        ("browser_journal", "journal/browser.json"),
-        ("computer_journal", "journal/computer.json"),
         ("launch_journal", "journal/browser-launch.json"),
         ("call_records", "journal/call_records.jsonl"),
     ] {
@@ -532,6 +551,23 @@ fn large_journals_are_full_only_and_use_the_same_finding() {
         assert_eq!(evidence(&found, "store"), &EvidenceValue::Code(code.into()));
         fixture.remove(relative);
         fixture.absent(STORE_UNREADABLE, Mode::Full);
+    }
+}
+
+#[test]
+fn doctor_findings_do_not_name_the_activity_log_or_its_contents() {
+    let fixture = Fixture::new();
+    const SITE: &str = "private-site-marker.invalid";
+    fixture.write(
+        "activity/activity.jsonl",
+        format!(r#"{{"do":"note","what":"browser.read_page","where":"https://{SITE}"}}"#),
+    );
+    fixture.write("activity/activity.1.jsonl", format!("torn line for {SITE}"));
+
+    for mode in [Mode::Quick, Mode::Full] {
+        let report = format!("{:?}", fixture.findings(mode));
+        assert!(!report.contains("activity"), "{report}");
+        assert!(!report.contains(SITE), "{report}");
     }
 }
 
@@ -729,6 +765,7 @@ fn a_confirmed_profile_fix_is_refused_and_leaves_the_registry_unchanged() {
         PROFILE_UNIDENTIFIED,
         Severity::Warning,
         reported.summary(),
+        Code::FonsoBrowserMoved,
         reported.evidence().to_vec(),
         Fix::risky(
             &id,
@@ -770,4 +807,34 @@ fn a_symlinked_data_tree_is_never_read_outside_the_runner_home() {
     let before = fs::read(&floor).unwrap();
     fixture.absent(FORMAT_NEWER, Mode::Quick);
     assert_eq!(fs::read(&floor).unwrap(), before);
+}
+
+/// An app shows the cause in the person's language where others read the summary. So it has to
+/// be the same trouble.
+#[test]
+fn every_finding_names_its_cause() {
+    let named: Vec<_> = WORDING
+        .iter()
+        .map(|wording| {
+            let finding = diagnosed(wording.id, Severity::Warning, Vec::new());
+            let [cause] = finding.causes() else {
+                panic!("{} has one cause", wording.id)
+            };
+            crate::causes::check(cause).unwrap();
+            (wording.id, cause.code.clone())
+        })
+        .collect();
+    let expected = [
+        (FORMAT_NEWER, "data_newer"),
+        (GRANTS_PENDING, "permission_change_interrupted"),
+        (PROFILE_UNIDENTIFIED, "fonso_browser_moved"),
+        (STORE_UNREADABLE, "data_unreadable"),
+        (CALENDAR_HELPER_MISSING, "calendar_reader_missing"),
+        (MAIL_HELPER_MISSING, "mail_reader_missing"),
+        (PERMISSIONS_OPEN, "data_folder_open"),
+        (PERMISSIONS_UNTRUSTED, "permission_folder_unsafe"),
+        (PERMISSIONS_WERE_OPEN, "permissions_were_open"),
+        (MAIL_TEXT_LEFT, "mail_text_may_be_left"),
+    ];
+    assert_eq!(named, expected.map(|(id, code)| (id, code.to_owned())));
 }

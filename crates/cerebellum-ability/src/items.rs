@@ -223,8 +223,8 @@ impl Item {
             }
             Self::Reminder(v) => validate_id("list", &v.list)?,
             Self::Contact(v) => {
-                if v.groups.len() > crate::scope::MAX_BOUND_IDS {
-                    return Err(ValidationError::new("groups", "more groups than bound ids"));
+                if v.groups.len() > crate::caps::CONTACT_GROUPS {
+                    return Err(ValidationError::new("groups", "too many groups"));
                 }
                 for group in &v.groups {
                     validate_id("groups", group)?;

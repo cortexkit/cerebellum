@@ -330,7 +330,7 @@ fn late_reply_fixture_with_unwind(
         let (shared, recorder) = inputs.lock().unwrap().take().unwrap();
         Box::pin(async move {
             let terminal = TerminalArbiter::current().unwrap();
-            terminal.set_late_fronting_recorder(Arc::new(move |_| recorder.notify_one()));
+            terminal.observe_late_watch(Box::new(move |_| recorder.notify_one()));
             let (cell, gate, _) = bounded_cell(
                 &terminal,
                 &shared,
@@ -612,7 +612,7 @@ async fn a_panicking_worker_destructor_does_not_skip_the_late_restore() {
         let _keep_alive = &bomb;
         let terminal = TerminalArbiter::current().unwrap();
         let recorded = Arc::clone(&worker_recorder);
-        terminal.set_late_fronting_recorder(Arc::new(move |_| recorded.notify_one()));
+        terminal.observe_late_watch(Box::new(move |_| recorded.notify_one()));
         let cell = expired_cell(&terminal, &worker_screen, &Arc::new(AtomicUsize::new(0)));
         assert!(matches!(
             cell.decide().restore,
@@ -818,19 +818,10 @@ async fn abort_before_restore_handoff(terminal: Arc<TerminalArbiter>) {
     tokio::time::resume();
 }
 
-fn forgo_recorder(terminal: &TerminalArbiter) -> mpsc::UnboundedReceiver<Value> {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    terminal.set_late_fronting_recorder(Arc::new(move |outcome| {
-        sender.send(outcome).unwrap();
-    }));
-    receiver
-}
-
-async fn assert_forgone_without_writing(
+fn assert_forgone_without_writing(
     cell: &RestoreCell,
     shared: &SharedScreen,
     releases: &AtomicUsize,
-    mut outcomes: mpsc::UnboundedReceiver<Value>,
 ) {
     assert_eq!(
         releases.load(SeqCst),
@@ -838,12 +829,6 @@ async fn assert_forgone_without_writing(
         "the abandoned watch kept the fronting lock"
     );
     assert!(!cell.late_watch_pending());
-    let outcome = tokio::time::timeout(crate::test_support::HANG_GUARD, outcomes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(outcome["restore"], "failed");
-    assert_eq!(outcome["target_pid"], TARGET);
     assert!(shared.lock().unwrap().requests.is_empty());
 }
 
@@ -870,9 +855,8 @@ async fn arbiter_abort_forgoes_a_pending_restore_without_waiting_for_the_last_ce
         RestoreStatus::Failed { .. }
     ));
     assert!(cell.late_watch_pending());
-    let outcomes = forgo_recorder(&terminal);
     abort_before_restore_handoff(terminal).await;
-    assert_forgone_without_writing(&cell, &shared, &releases, outcomes).await;
+    assert_forgone_without_writing(&cell, &shared, &releases);
 }
 
 #[tokio::test]
@@ -882,11 +866,10 @@ async fn arbiter_abort_keeps_the_deciding_owners_lock_then_forgoes_its_late_rest
     let terminal = Arc::new(TerminalArbiter::new(request()));
     let cell = expired_cell(&terminal, &shared, &releases);
     let (_claim, confirmed, host) = cell.take_host_to_decide().ok().unwrap();
-    let mut outcomes = forgo_recorder(&terminal);
     abort_before_restore_handoff(terminal).await;
     assert_eq!(releases.load(SeqCst), 0);
     assert!(cell.decided().is_none());
-    assert!(outcomes.try_recv().is_err());
+    assert!(shared.lock().unwrap().requests.is_empty());
 
     cell.finish_decision(
         crate::computer::dispatch::RestoreOutcome {
@@ -901,7 +884,7 @@ async fn arbiter_abort_keeps_the_deciding_owners_lock_then_forgoes_its_late_rest
         0,
         host,
     );
-    assert_forgone_without_writing(&cell, &shared, &releases, outcomes).await;
+    assert_forgone_without_writing(&cell, &shared, &releases);
 }
 
 #[tokio::test]
@@ -915,7 +898,7 @@ async fn binding_the_previous_app_stops_a_watch_holding_the_lease_or_about_to_wr
             cell.decide().restore,
             RestoreStatus::Failed { .. }
         ));
-        let mut outcomes = forgo_recorder(&terminal);
+        let finished = terminal.observe_late_watch_for_test();
         let (entered, watching) = tokio::sync::oneshot::channel();
         let (resume, permit_check) = std::sync::mpsc::channel();
         if at_write {
@@ -957,7 +940,7 @@ async fn binding_the_previous_app_stops_a_watch_holding_the_lease_or_about_to_wr
             "binding finished before the watch released its lease"
         );
         assert_eq!(releases.load(SeqCst), 1);
-        tokio::time::timeout(crate::test_support::HANG_GUARD, outcomes.recv())
+        tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
             .await
             .unwrap()
             .unwrap();
@@ -968,8 +951,8 @@ async fn binding_the_previous_app_stops_a_watch_holding_the_lease_or_about_to_wr
     }
 }
 
-#[tokio::test]
-async fn a_duplicate_late_watch_registration_forgoes_the_new_restore() {
+#[test]
+fn a_duplicate_late_watch_registration_forgoes_the_new_restore() {
     let shared = screen(true);
     let releases = Arc::new(AtomicUsize::new(0));
     let terminal = TerminalArbiter::new(request());
@@ -979,9 +962,8 @@ async fn a_duplicate_late_watch_registration_forgoes_the_new_restore() {
         cell.decide().restore,
         RestoreStatus::Failed { .. }
     ));
-    let outcomes = forgo_recorder(&terminal);
     terminal.start_late_fronting(Some(&cell));
-    assert_forgone_without_writing(&cell, &shared, &releases, outcomes).await;
+    assert_forgone_without_writing(&cell, &shared, &releases);
     assert!(!held.stopped());
 }
 
@@ -999,7 +981,7 @@ async fn a_worker_that_sends_no_reply_still_hands_an_expired_restore_to_the_watc
     let recorder = Arc::clone(&recorder_called);
     let worker = async move {
         let terminal = TerminalArbiter::current().unwrap();
-        terminal.set_late_fronting_recorder(Arc::new(move |_| recorder.notify_one()));
+        terminal.observe_late_watch(Box::new(move |_| recorder.notify_one()));
         let (cell, gate, _) = bounded_cell(
             &terminal,
             &worker_screen,

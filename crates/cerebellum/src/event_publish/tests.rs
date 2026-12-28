@@ -411,17 +411,16 @@ fn failed_open_health_at(gauges: &Gauges, now: Instant) -> (HealthStatus, Option
     read_bus_health(|report| gauges.annotate_health_at(report, now, 0))
 }
 
-fn read_bus_health(
-    annotate: impl FnOnce(&mut ModuleControlResponse),
-) -> (HealthStatus, Option<String>) {
-    let mut report = ModuleControlResponse::HealthCheck {
+fn read_bus_health(annotate: impl FnOnce(&mut Report)) -> (HealthStatus, Option<String>) {
+    let mut report: Report = ModuleControlResponse::HealthCheck {
         status: HealthStatus::Ok,
         detail: None,
         metrics: None,
         summary: None,
-    };
+    }
+    .into();
     annotate(&mut report);
-    let ModuleControlResponse::HealthCheck { status, detail, .. } = report else {
+    let ModuleControlResponse::HealthCheck { status, detail, .. } = report.response else {
         unreachable!("annotating health must preserve the response variant");
     };
     (status, detail)

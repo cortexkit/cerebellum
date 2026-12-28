@@ -5,19 +5,24 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_causes::Cause;
 use cortexkit_fleet_guard::cingulate_grant::DenyHolder;
 use serde_json::{json, Value};
+use subc_protocol::ErrorBody;
 
 use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow};
-use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
-use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
+use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
+use crate::causes::{before_any_change, beside, in_detail, Code};
+use crate::consent_card::words::{Name, Phrase, Said};
 use crate::email_rules::shared::{self, Listed, SharedAllow, SharedDeny};
 use crate::email_rules::{self, RecipientScope};
-use crate::fleet_permissions::{Problem, BROWSER, BROWSER_NAME};
-use crate::management::website_offer::{access_name, exact_site_label};
+use crate::fleet_permissions::{sentence_of, Problem, BROWSER, BROWSER_NAME};
 use crate::management::StoredApp;
-use crate::website_access::WebsiteAccessOffer;
+use crate::tool_provider::send_error;
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
+
+mod labels;
+use labels::{list_reply, note_paused, website_labels, with_labels};
 
 pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
@@ -25,14 +30,6 @@ pub(crate) const REVOKE: &str = "permissions.revoke";
 /// Hands the signed record behind a listed row to Approvals, so that the person's
 /// device can sign the same permission anew.
 pub(crate) const RECORD: &str = "permissions.record";
-
-/// Why a listed row doesn't count now: a removal or a "Don't allow" may still be on
-/// its way here, so it waits until all of them were delivered. Approvals shows the
-/// text as it is.
-const CATCHING_UP: (&str, &str) = (
-    "catching_up",
-    "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
-);
 
 /// What `permissions.revoke` answers.
 ///
@@ -173,16 +170,12 @@ pub(crate) async fn handle(
                 "subject_names": subject_names(&container),
             })),
             Ok(None) => {
-                return crate::send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
+                let error = ErrorBody::new(
                     "not_found",
                     "No permission with this id counts on several computers. Read the list of permissions again.",
-                )
-                .await
+                );
+                let error = in_detail(error, Code::PermissionGone.cause());
+                return send_error(error, (ver, channel, epoch, corr), writer).await;
             }
             Err(problem) => Err(StoreError::Shared(problem)),
         }
@@ -223,9 +216,10 @@ pub(crate) async fn handle(
                 }
             })
             .or_else(|error| match error {
-                StoreError::HandoffOutstanding => {
-                    Ok(crate::mail_handoffs::unconfirmed_rule_removal())
-                }
+                StoreError::HandoffOutstanding => Ok(beside(
+                    crate::mail_handoffs::unconfirmed_rule_removal(),
+                    Code::MailMayStillFinish.cause(),
+                )),
                 other => Err(other),
             })
     };
@@ -234,16 +228,15 @@ pub(crate) async fn handle(
         // An unreadable inventory is not an empty inventory, and a failed
         // durable revoke must never be acknowledged as having removed access.
         Err(error) => {
-            crate::send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                error.code(),
-                &error.message(planes.management.agent_grants()),
-            )
-            .await
+            let store = planes.management.agent_grants();
+            let body = ErrorBody::new(error.code(), error.message(store));
+            // To read a list or a record again changes nothing, whatever happened.
+            let body = match method {
+                REVOKE => in_detail(body, error.cause_of_removal(store)),
+                RECORD => in_detail(body, error.trouble(store).cause()),
+                _ => body,
+            };
+            send_error(body, (ver, channel, epoch, corr), writer).await
         }
     }
 }
@@ -267,6 +260,52 @@ impl StoreError {
         match self {
             Self::Shared(problem @ Problem::LiftRequired) => problem.code(),
             _ => "permissions_unavailable",
+        }
+    }
+
+    /// What is wrong. Where health says the same, it's the same code.
+    fn trouble(&self, store: &crate::agent_grants::AgentGrants) -> Code {
+        use crate::agent_grants::AgentGrantStoreError as Error;
+        match self {
+            Self::Agent(_) if store.change_interrupted() => Code::PermissionChangeInterrupted,
+            Self::Agent(
+                Error::Unreadable { .. }
+                | Error::Corrupt { .. }
+                | Error::UnknownVersion { .. }
+                | Error::Legacy { .. },
+            ) => Code::PermissionsUnreadable,
+            Self::Agent(Error::WriteFailed { .. }) => Code::PermissionNotRemoved,
+            Self::Agent(Error::NoMachineIdentity) => Code::ComputerIdMissing,
+            Self::Agent(Error::RemovalsUnread) => Code::RemovalsStillChecked,
+            Self::EmailRules => Code::EmailPermissionsUnavailable,
+            Self::HandoffOutstanding => Code::MailMayStillFinish,
+            Self::Shared(problem) => match problem {
+                Problem::ConnectedDevicesSilent => Code::ConnectedDevicesSilent,
+                Problem::CatchingUp => Code::SharedPermissionsPaused,
+                Problem::LiftRequired => Code::DenyNeedsYourDevice,
+                Problem::Refused(_) => Code::SharedPermissionUnusable,
+                Problem::SendOutstanding => Code::MailMayStillFinish,
+                Problem::Unusable(_)
+                | Problem::NotOpened
+                | Problem::NotSaved
+                | Problem::NotRemoved(_)
+                | Problem::StillCounts => sentence_of(problem).code(),
+            },
+        }
+    }
+
+    /// Why the permission wasn't removed. Some of these are found before anything is tried.
+    /// A failed write or a part of a removal says nothing about what has changed.
+    fn cause_of_removal(&self, store: &crate::agent_grants::AgentGrants) -> Cause {
+        let cause = self.trouble(store).cause();
+        match self {
+            Self::Shared(
+                Problem::Unusable(_)
+                | Problem::NotOpened
+                | Problem::ConnectedDevicesSilent
+                | Problem::LiftRequired,
+            ) => before_any_change(cause),
+            _ => cause,
         }
     }
 
@@ -354,14 +393,12 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     }
     #[cfg(takeover_timed_approval_reviewed)]
     grants.extend(timed_takeover_rows(planes, agent));
-    grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    let mut listed = json!({"grants": grants});
-    if store.fleet.list_is_incomplete() || !all_shown {
-        // Something is missing here: rows that can't be read or may not have come yet,
-        // or one that can't be shown: a "Don't allow", or a permission that waits.
-        listed["incomplete"] = json!(true);
-    }
-    Ok(listed)
+    // The list can omit unreadable, undelivered or unshowable rows, such as a
+    // "Don't allow" or a waiting permission that Approvals can't get signed.
+    Ok(list_reply(
+        grants,
+        store.fleet.list_is_incomplete() || !all_shown,
+    ))
 }
 
 /// Whether Approvals can have the person sign what a row needs: that a "Don't allow"
@@ -371,15 +408,6 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
 async fn can_offer_a_signature(planes: &Planes) -> bool {
     let features = planes.consent.peer_features().await;
     features.is_some_and(|features| features.permissions_sign)
-}
-
-/// Say that this permission allows nothing until every removal was delivered. It isn't
-/// `waiting`: Approvals would leave such a row out, and the person couldn't remove it.
-fn note_paused(row: &mut Value, paused: bool) {
-    if paused {
-        let (reason, text) = CATCHING_UP;
-        row["problem"] = json!({"reason": reason, "text": text});
-    }
 }
 
 /// Say that this permission allows nothing now, and because of which "Don't allow".
@@ -420,41 +448,57 @@ pub(crate) fn mail_account_name(address: &str) -> String {
     format!("Apple Mail ({address})")
 }
 
-/// "Always allow emails to …" for all computers. It has no `email_scope`: that
+/// "Send, and always allow … to email …" for all computers. It has no `email_scope`: that
 /// names Mail's own number of the account, which is different on every computer. So
 /// the sentence says from where and to whom.
 fn describe_shared_allow(allow: &SharedAllow) -> Value {
-    let to = match &allow.recipients {
-        RecipientScope::Exact { value } => value.clone(),
-        RecipientScope::Domain { value } => format!("anyone at {value}"),
-        RecipientScope::Anyone {} => "anyone".into(),
+    let from = Name::new(allow.sender.clone());
+    let scope = match &allow.recipients {
+        RecipientScope::Exact { value } => Phrase::SendEmailFromTo {
+            from,
+            to: Name::new(value),
+        },
+        RecipientScope::Domain { value } => Phrase::SendEmailFromToDomain {
+            from,
+            domain: Name::new(value),
+        },
+        RecipientScope::Anyone {} => Phrase::SendEmailFromToAnyone { from },
     };
-    json!({
+    let row = json!({
         "id": allow.id,
         "agent_id": allow.agent_id,
         "holder": {"kind": "agent", "agent_id": allow.agent_id},
         "module": "cerebellum",
-        "subject_label": mail_account_name(&allow.sender),
         "scope": "email_send",
-        "scope_label": format!("Send email from {} to {to}", allow.sender),
         "granted_at_ms": allow.granted_at_ms,
         "fleet": fleet_of(&allow.record),
-    })
+    });
+    with_labels(
+        row,
+        Said::as_written(mail_account_name(&allow.sender)),
+        scope.into(),
+    )
 }
 
 /// `None` when it can't be read when it was said.
 fn describe_shared_deny(deny: &SharedDeny) -> Option<Value> {
-    let to = deny
-        .recipients()
-        .map_or_else(String::new, |to| format!(" to {to}"));
+    // The signed record gives these labels one canonical spelling.
+    let scope = match deny.recipients() {
+        None => Phrase::BlockEmailAnywhere,
+        Some("anyone") => Phrase::BlockEmailAnywhereToAnyone,
+        Some(to) => match to.strip_prefix("anyone at ") {
+            Some(domain) => Phrase::BlockEmailAnywhereToDomain {
+                domain: Name::new(domain),
+            },
+            None => Phrase::BlockEmailAnywhereTo { to: Name::new(to) },
+        },
+    };
     let mut described = json!({
         "id": deny.id,
         "effect": "deny",
         "holder": deny.holder(),
         "module": "cerebellum",
-        "subject_label": "Block email",
         "scope": "email_send",
-        "scope_label": format!("Block email{to} with Apple Mail, from any account"),
         "granted_at_ms": deny.denied_at_ms?,
         // `deny_id` stands in the place of a permission's id, so that nobody can
         // name it in an ordinary removal.
@@ -468,7 +512,11 @@ fn describe_shared_deny(deny: &SharedDeny) -> Option<Value> {
     if let DenyHolder::Agent { agent_id } = deny.holder() {
         described["agent_id"] = json!(agent_id);
     }
-    Some(described)
+    Some(with_labels(
+        described,
+        Phrase::BlockEmail.into(),
+        scope.into(),
+    ))
 }
 
 /// A permission that counts on several computers. It reads like the same
@@ -523,10 +571,16 @@ fn stored_app(row: &AgentGrant) -> Option<StoredApp> {
 }
 
 /// The subject and scope labels of an email rule row.
-fn email_rule_labels(effect: email_rules::Effect) -> (&'static str, &'static str) {
+fn email_rule_labels(effect: email_rules::Effect) -> (Said, Said) {
     match effect {
-        email_rules::Effect::Allow => ("Send email", "Send email from this account"),
-        email_rules::Effect::Block => ("Block email", "Block email from this account"),
+        email_rules::Effect::Allow => (
+            Phrase::SendEmail.into(),
+            Phrase::SendEmailFromThisAccount.into(),
+        ),
+        email_rules::Effect::Block => (
+            Phrase::BlockEmail.into(),
+            Phrase::BlockEmailFromThisAccount.into(),
+        ),
     }
 }
 
@@ -537,9 +591,7 @@ fn describe_email_rule(row: &email_rules::Rule) -> Value {
         "agent_id": row.agent_id,
         "holder": {"kind": "agent", "agent_id": row.agent_id},
         "module": "cerebellum",
-        "subject_label": subject_label,
         "scope": "email_send",
-        "scope_label": scope_label,
         "granted_at_ms": row.created_at,
         "email_scope": {
             "method": row.method,
@@ -554,7 +606,7 @@ fn describe_email_rule(row: &email_rules::Rule) -> Value {
     if row.effect == email_rules::Effect::Block {
         described["effect"] = json!("deny");
     }
-    described
+    with_labels(described, subject_label, scope_label)
 }
 
 /// Revoke one listed row. `check` says whether the person passed the device
@@ -668,17 +720,43 @@ fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
         .into_iter()
         .map(|row| {
             let app = management.application_name(&row.target);
-            json!({
-                "id": row.id, "agent_id": row.holder.agent_id(),
-                "holder": describe_holder(&row.holder),
-                "module":"cerebellum", "subject_label": format!("Takeover in {app}"),
-                "scope": "app",
-                "scope_label": format!("using your mouse in the app {}", row.target.bundle_identity),
-                "granted_at_ms": row.granted_at_ms, "expires_at_ms": row.expires_at_ms,
-                "group": "danger"
-            })
+            describe_timed_takeover(
+                &row.id,
+                &row.holder,
+                &app,
+                &row.target.bundle_identity,
+                row.granted_at_ms,
+                row.expires_at_ms,
+            )
         })
         .collect()
+}
+
+#[cfg(any(test, takeover_timed_approval_reviewed))]
+fn describe_timed_takeover(
+    id: &str,
+    holder: &GrantHolder,
+    app: &str,
+    identity: &str,
+    granted_at_ms: u64,
+    expires_at_ms: u64,
+) -> Value {
+    let row = json!({
+        "id": id, "agent_id": holder.agent_id(), "holder": describe_holder(holder),
+        "module":"cerebellum", "scope": "app", "group": "danger",
+        "granted_at_ms": granted_at_ms, "expires_at_ms": expires_at_ms,
+    });
+    with_labels(
+        row,
+        Phrase::MouseControlInApp {
+            app: Name::of_app(app),
+        }
+        .into(),
+        Phrase::MouseByIdentifier {
+            app: Name::new(identity),
+        }
+        .into(),
+    )
 }
 
 #[cfg(takeover_timed_approval_reviewed)]
@@ -755,11 +833,6 @@ fn describe_holder(holder: &GrantHolder) -> Value {
 
 fn describe(row: &AgentGrant, app_names: &BTreeMap<StoredApp, String>) -> Value {
     let holder = describe_holder(&row.holder);
-    let browser = if row.browser_target == Some(BrowserTarget::UserBrowser) {
-        "the person's Chrome"
-    } else {
-        "the Fonso browser"
-    };
     let (scope, subject, label) = match &row.subject {
         GrantSubject::App(bundle) => {
             // The running name is easier to recognise, but the application
@@ -767,41 +840,23 @@ fn describe(row: &AgentGrant, app_names: &BTreeMap<StoredApp, String>) -> Value 
             let name = stored_app(row).and_then(|app| app_names.get(&app));
             (
                 "app",
-                name.unwrap_or(bundle).clone(),
-                format!("the app {bundle}"),
+                Said::as_written(name.unwrap_or(bundle).clone()),
+                Phrase::AppByIdentifier {
+                    app: Name::new(bundle),
+                }
+                .into(),
             )
         }
         GrantSubject::WholeComputer => (
             "whole_computer",
-            "Whole computer".into(),
-            "the whole computer, including your mouse and keyboard".into(),
+            Phrase::WholeComputer.into(),
+            Phrase::WholeComputerWithMouse.into(),
         ),
-        GrantSubject::Origin(origin) => {
-            let site = exact_site_label(origin);
-            browser_labels(
-                row,
-                "site",
-                site,
-                format!("the exact site {site} in {browser}"),
-            )
+        GrantSubject::Origin(_) | GrantSubject::Domain(_) | GrantSubject::AllSites => {
+            website_labels(row)
         }
-        GrantSubject::Domain(domain) => {
-            let sites = format!("{domain} and its subdomains");
-            browser_labels(row, "site", &sites, format!("{sites} in {browser}"))
-        }
-        GrantSubject::AllSites => browser_labels(
-            row,
-            "all_sites",
-            "Eligible public sites",
-            format!("eligible public sites in {browser}"),
-        ),
     };
-    let subject = if row.browser_target == Some(BrowserTarget::UserBrowser) {
-        format!("{subject} in {browser}")
-    } else {
-        subject
-    };
-    let mut described = json!({"id":row.id,"agent_id":row.holder.agent_id(),"holder":holder,"module":"cerebellum","subject_label":subject,"scope":scope,"scope_label":label,"granted_at_ms":row.granted_at_ms});
+    let mut described = json!({"id":row.id,"agent_id":row.holder.agent_id(),"holder":holder,"module":"cerebellum","scope":scope,"granted_at_ms":row.granted_at_ms});
     if let Some(expires) = row.expires_at_ms {
         described["expires_at_ms"] = json!(expires);
     }
@@ -816,62 +871,7 @@ fn describe(row: &AgentGrant, app_names: &BTreeMap<StoredApp, String>) -> Value 
     ) {
         described["group"] = json!("danger");
     }
-    described
-}
-
-fn browser_access(row: &AgentGrant) -> &'static str {
-    // Older rows may allow only some of the actions and forms in a modern
-    // approval. Use its name only when the stored ceiling and forms match.
-    match (row.max_level, row.hazards.is_empty()) {
-        (COMPOSE, true) => access_name(WebsiteAccessOffer::Browse),
-        (MUTATE_REVERSIBLE, true) => access_name(WebsiteAccessOffer::Edit),
-        (MUTATE_DURABLE, false)
-            if !matches!(row.subject, GrantSubject::AllSites)
-                && WebsiteAccessOffer::Full
-                    .hazards()
-                    .iter()
-                    .all(|hazard| row.hazards.contains(hazard)) =>
-        {
-            access_name(WebsiteAccessOffer::Full)
-        }
-        (OBSERVE, true) => "Read only",
-        (OBSERVE, false) => "Read",
-        (COMPOSE, false) => "Read and use ordinary links and buttons",
-        (MUTATE_REVERSIBLE, false) => "Read, type and change form fields",
-        // The store rejects ceilings above the lasting-changes level.
-        _ => "Read, fill in forms and make lasting changes",
-    }
-}
-
-fn browser_labels(
-    row: &AgentGrant,
-    scope: &'static str,
-    sites: &str,
-    mut label: String,
-) -> (&'static str, String, String) {
-    let hazards: Vec<_> = HazardClass::ALL
-        .iter()
-        .filter(|hazard| row.hazards.contains(hazard))
-        .map(|hazard| match hazard {
-            HazardClass::CredentialFormSubmit => "sign-in forms",
-            HazardClass::FinancialFormSubmit => "payment forms",
-            HazardClass::UnverifiedFormContents => "unchecked forms",
-        })
-        .collect();
-    if !hazards.is_empty() {
-        label.push_str("; form consent includes ");
-        label.push_str(&hazards.join(", "));
-    }
-    if matches!(row.subject, GrantSubject::Domain(_)) {
-        label.push_str(". Only over HTTPS on the standard port (443).");
-    }
-    if row.expires_at_ms.is_some() {
-        if !label.ends_with('.') {
-            label.push('.');
-        }
-        label.push_str(" Ends early if Browser and Computer Use restarts.");
-    }
-    (scope, format!("{sites}: {}", browser_access(row)), label)
+    with_labels(described, subject, label)
 }
 
 #[cfg(test)]

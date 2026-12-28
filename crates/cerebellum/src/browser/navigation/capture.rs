@@ -193,6 +193,7 @@ mod tests {
             backend_identity: Some(BackendNodeIdentity::new("target-own", "frame-own", 2).unwrap()),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let mut driver =
@@ -233,6 +234,7 @@ mod tests {
             backend_identity: Some(BackendNodeIdentity::new("target-own", "frame-own", 2).unwrap()),
             raw_role: None,
             raw_name: None,
+            shown: None,
             classification: Err(ClassificationUnavailable::NotCaptured),
         };
         let mut driver = attached_driver([]);

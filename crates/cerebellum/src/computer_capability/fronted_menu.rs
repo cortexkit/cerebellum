@@ -195,7 +195,11 @@ impl RunMenus {
 
     /// Press what [`Self::next`] found. The menu counts as open from before the
     /// press, since an answer that fails or never comes doesn't say it isn't.
-    pub(super) fn open(&mut self, opener: &ElementHandle) -> Result<(), ElementActionError> {
+    pub(super) fn open(
+        &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
+        opener: &ElementHandle,
+    ) -> Result<(), ElementActionError> {
         if let Some(command) = &self.command {
             self.opened.get_or_insert_with(|| OpenedMenu {
                 title: command.place.title.clone(),

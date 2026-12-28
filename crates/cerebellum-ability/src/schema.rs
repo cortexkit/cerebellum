@@ -180,7 +180,7 @@ pub fn item_schema(kind: ItemKind) -> Value {
             }
             "start_date" | "end_date" => date(),
             "kind" => enumeration(&["group", "account"]),
-            "groups" => array(id(), MAX_BOUND_IDS),
+            "groups" => array(id(), caps::CONTACT_GROUPS),
             "emails" | "phones" => array(labeled(), caps::LABELED_ENTRIES),
             "participants" => array(text(caps::ENTRY_BYTES), caps::ADDRESS_ENTRIES),
             "sender" => nullable(text(caps::ENTRY_BYTES)),

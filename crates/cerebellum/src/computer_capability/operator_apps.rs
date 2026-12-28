@@ -89,7 +89,6 @@ use cerebellum_computer::app_state::session::ElementResolution;
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::platform::PlatformDriver;
 use cerebellum_core::clock::MonotonicClock;
-use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
 
 use super::{Servable, ServeContext, Served};
 use crate::agent_grants::GrantHolder;
@@ -745,11 +744,6 @@ fn name_checked_app(reply: &mut Value, source: &str, name: &str) {
     }
 }
 
-/// Whether `reply` is the operator-app refusal.
-pub(crate) fn is_refusal(reply: &Value) -> bool {
-    reply["outcome"] == "authorization_denied" && reply["reason"] == OPERATOR_APP_BLOCKED
-}
-
 /// Why a running process's program name could not be established. A path
 /// is only kept if it is known to belong to the process that was checked.
 #[derive(Default)]
@@ -1217,12 +1211,9 @@ fn entry_process(app: &RunningApp) -> ProcessGrant {
     }
 }
 
-impl<B, R, T, S, D> super::ComputerPlane<B, R, T, S, D>
+impl<B, D> super::ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     pub(super) fn operator_lookup(
@@ -1300,7 +1291,7 @@ where
                 .map(str::to_owned)
         };
         let mut named: Vec<String> = Vec::new();
-        let mut processes: Vec<(String, ProcessGrant)> = Vec::new();
+        let mut processes: Vec<ProcessGrant> = Vec::new();
         let mut frontmost = false;
         match capability.0 {
             Served::ListApps => return None,
@@ -1329,14 +1320,11 @@ where
                         ..
                     } = sessions.resolve(conversation, &id)
                     {
-                        processes.push((
-                            id,
-                            ProcessGrant {
-                                pid,
-                                bundle_identity,
-                                process_generation_evidence: process_generation,
-                            },
-                        ));
+                        processes.push(ProcessGrant {
+                            pid,
+                            bundle_identity,
+                            process_generation_evidence: process_generation,
+                        });
                     }
                 }
             }
@@ -1347,14 +1335,11 @@ where
                 named.extend(text("target"));
                 if let Some(id) = text("image_id") {
                     if let Some(image) = sessions.resolve_image(conversation, &id) {
-                        processes.push((
-                            id,
-                            ProcessGrant {
-                                pid: image.pid,
-                                bundle_identity: image.bundle_identity,
-                                process_generation_evidence: image.process_generation,
-                            },
-                        ));
+                        processes.push(ProcessGrant {
+                            pid: image.pid,
+                            bundle_identity: image.bundle_identity,
+                            process_generation_evidence: image.process_generation,
+                        });
                     }
                 }
                 frontmost = !matches!(capability.0, Served::PressPoint);
@@ -1375,18 +1360,18 @@ where
             "the image's app"
         };
         let lookup = self.operator_lookup(context.management, &context.consent.caller);
-        let (claimed, reply) = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             if let Some(refused) = named.iter().find_map(|target| {
                 let mut reply = lookup.named_refusal(target, pointer)?;
                 name_checked_app(&mut reply, "the named app", target);
-                Some((target.clone(), reply))
+                Some(reply)
             }) {
                 return Some(refused);
             }
-            if let Some(refused) = processes.iter().find_map(|(id, grant)| {
+            if let Some(refused) = processes.iter().find_map(|grant| {
                 let mut reply = lookup.process_refusal(grant, Vec::new(), pointer)?;
                 name_checked_app(&mut reply, process_source, &grant.bundle_identity);
-                Some((id.clone(), reply))
+                Some(reply)
             }) {
                 return Some(refused);
             }
@@ -1397,26 +1382,9 @@ where
                         .or_else(|| lookup.frontmost_refusal())
                 })
                 .flatten()
-                .map(|reply| ("frontmost application".to_string(), reply))
         })
         .await
-        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
-        self.operator_app_refused(context.grantee, &claimed).await;
-        Some(reply)
-    }
-
-    /// Record an operator-app refusal in the refusal ring under `caller`,
-    /// addressed as the request named it, and return the refusal.
-    pub(super) async fn operator_app_refused(&self, caller: &str, claimed: &str) -> Value {
-        let _ = self.refusal_ring.lock().await.record_refusal(
-            caller,
-            claimed,
-            super::ComputerRefusalReason {
-                chord: String::new(),
-                reason: OPERATOR_APP_BLOCKED.to_string(),
-            },
-        );
-        refusal()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
     }
 }
 
@@ -1736,11 +1704,5 @@ mod tests {
         assert!(titled(Some("com.example.Editor"), None).blocked());
         assert!(titled(None, Some("Editor")).blocked());
         assert!(titled(Some("com.example.Editor"), Some("alfonso-desktop")).blocked());
-    }
-
-    #[test]
-    fn the_refusal_is_recognised_as_itself() {
-        assert!(is_refusal(&refusal()));
-        assert!(!is_refusal(&json!({"outcome": "authorization_denied"})));
     }
 }

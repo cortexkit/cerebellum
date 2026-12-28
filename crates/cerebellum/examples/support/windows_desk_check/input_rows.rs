@@ -20,7 +20,8 @@ use crate::input_rules::{
 use cerebellum_computer::dispatch::OBSERVED_DISPATCH_IDLE_MS;
 use cerebellum_windows::{
     async_key_down, cursor_position, gui_thread_windows, input_tick, last_input_tick, post_input,
-    window_state_facts, HotKey, InputHooks, RawInputEvent, RawInputPost, RegisteredHotKey,
+    retain_process_handle_for_image, window_state_facts, HotKey, InputHooks, RawInputEvent,
+    RawInputPost, RegisteredHotKey, RetainedProcessHandle,
 };
 use std::{
     process::Command,
@@ -184,6 +185,26 @@ pub(super) async fn idle() -> Option<u64> {
     }
 }
 
+async fn wait_for_foreground(
+    accepts: impl Fn(u32, &RetainedProcessHandle) -> bool,
+) -> Option<(u32, RetainedProcessHandle)> {
+    let until = Instant::now() + PERSON_BOUND;
+    while Instant::now() < until {
+        if let Some((hwnd, pid)) = Foreground::observe().window_and_process() {
+            if let Ok(process) = retain_process_handle_for_image(pid) {
+                if accepts(hwnd, &process)
+                    && process.wait_for_exit_signal(0).ok() == Some(false)
+                    && Foreground::observe().matches(hwnd, pid)
+                {
+                    return Some((hwnd, process));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
 /// Everything known about one call.
 struct Call {
     reply: Value,
@@ -340,6 +361,12 @@ impl Desk<'_> {
         self.typed("I.type.front", SENTENCE, false).await?;
         self.first_behind().await?;
         self.typed("I.type.behind", SENTENCE, true).await?;
+        Box::pin(self.administrator_windows()).await?;
+        if !matches!(foreground_window_number(), Some(hwnd) if hwnd == self.window.0 || hwnd == self.covering)
+            && !front::get_front(self.run, &mut self.child, self.window.0, self.sibling).await?
+        {
+            return Err("click the typing fixture to return the check to its own windows".into());
+        }
         let long = rules::long_text();
         self.typed("I.type.long", &long, true).await?;
         self.tab("I.type.tab", false).await?;
@@ -492,6 +519,98 @@ impl Desk<'_> {
                 text.chars().count(),
                 call.describe()
             ),
+        )
+    }
+
+    fn skip_administrator(&mut self, id: &str, why: &str) -> Result<()> {
+        self.owed.write(id)?;
+        self.run.line(format_args!(
+            "{id} SKIP commit={COMMIT} app={FIXTURE} {why}"
+        ))?;
+        Ok(())
+    }
+
+    async fn administrator_windows(&mut self) -> Result<()> {
+        const FRONT: &str = "I.type.admin_front";
+        const BEHIND: &str = "I.type.admin_behind";
+        self.window.reset(&self.child, false)?;
+        self.place_and_read(true).await?;
+        self.run
+            .line(format_args!("PERSON waiting-for-admin-window"))?;
+        let Some((admin_window, administrator)) = wait_for_foreground(|hwnd, process| {
+            process.pid() != self.child.pid()
+                && process.pid() != self.cover.pid()
+                && process.pid() != std::process::id()
+                && hwnd != self.window.0
+                && process
+                    .token_facts()
+                    .is_some_and(|token| token.integrity_rid >= 0x3000)
+        })
+        .await
+        else {
+            self.skip_administrator(
+                FRONT,
+                "No high-integrity window came to the front within 60 seconds.",
+            )?;
+            return self.skip_administrator(
+                BEHIND,
+                "No administrator process was observed to leave open behind the typing fixture.",
+            );
+        };
+
+        let args = json!({"target": self.target, "text": SENTENCE});
+        let call = self.call("computer.type", args.clone(), true).await?;
+        let mut problems = Problems::new();
+        if !self.window.text(&self.child)?.is_empty() {
+            problems.push("unexpected_text");
+        }
+        if call.reply["reason"] != "administrator_window_in_front" {
+            problems.push("wrong_reason");
+        }
+        if call.front != [Some(admin_window); 2]
+            || call.times.times != 0
+            || !Foreground::observe().matches(admin_window, administrator.pid())
+        {
+            problems.push("foreground_changed");
+        }
+        self.row(FRONT, &problems, call.describe())?;
+
+        self.window.reset(&self.child, false)?;
+        self.run
+            .line(format_args!("PERSON waiting-for-admin-window-minimized"))?;
+        let administrator_running = || administrator.wait_for_exit_signal(0).ok() == Some(false);
+        let Some((ordinary_window, ordinary)) = wait_for_foreground(|_, process| {
+            administrator_running()
+                && process.pid() != self.child.pid()
+                && process
+                    .token_facts()
+                    .is_some_and(|token| !token.elevated && token.integrity_rid <= 0x2000)
+        })
+        .await
+        else {
+            return self.skip_administrator(BEHIND, "No ordinary window came to the front within 60 seconds while the administrator process was still running.");
+        };
+        let Some(image) = ordinary.image_path().ok().and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        }) else {
+            return self.skip_administrator(
+                BEHIND,
+                "The ordinary foreground window's process image could not be read.",
+            );
+        };
+        let call = self.call("computer.type", args, true).await?;
+        let mut problems = Problems::new();
+        if self.window.text(&self.child)? != SENTENCE {
+            problems.push("sentence_missing");
+        }
+        if call.front[0] != Some(ordinary_window) || !administrator_running() {
+            problems.push("foreground_or_administrator_changed");
+        }
+        self.row(
+            BEHIND,
+            &problems,
+            format!("foreground_image={image:?} {}", call.describe()),
         )
     }
 

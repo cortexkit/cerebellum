@@ -155,5 +155,6 @@ pub(crate) fn saved_user_browser_offer(
         decline_id,
         next_steps,
         everyday: None,
+        words: None,
     })
 }

@@ -158,15 +158,11 @@ impl Replies {
     }
 
     async fn journal(&self) -> Vec<Value> {
-        let export = self.f.planes.browser.journal_export_for_test().await;
+        let export = self.f.planes.activity_lines_for_test();
         for private in ["example.net", "example.com", "rivate", "Wera", "account"] {
             assert!(!export.contains(private), "{private} is in the journal");
         }
-        export
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].take())
-            .filter(|detail| detail["operation"] == "messages.reply")
-            .collect()
+        activity_endings(&export, &["messages.reply"])
     }
 
     fn sent(&self) -> usize {
@@ -285,8 +281,8 @@ async fn a_reply_reads_asks_reads_again_and_is_built_checked_and_sent_once() {
     assert_eq!(
         card["options"],
         json!([
-            {"id": "approve", "label": "Reply", "effect": "grant", "once": true},
-            {"id": "deny", "label": "Don't reply", "effect": "decline"},
+            {"id": "approve", "label": "Send the reply", "effect": "grant", "once": true},
+            {"id": "deny", "label": "Don't send the reply", "effect": "decline"},
         ])
     );
     assert_eq!(card["default"], "deny");
@@ -327,10 +323,14 @@ async fn a_reply_reads_asks_reads_again_and_is_built_checked_and_sent_once() {
     let journal = rig.journal().await;
     assert_eq!(journal.len(), 1, "{journal:?}");
     let entry = &journal[0];
-    assert_eq!(entry["outcome"], "sent");
-    assert_eq!(entry["command"], "reply");
-    assert_eq!(entry["review_id"], card["requester_ref"]);
-    assert_eq!(entry["host_calls"], 1);
+    assert_eq!(entry["how"], "sent");
+    assert_eq!(entry["what"], "messages.reply");
+    assert_eq!(entry["do"], "end");
+    assert!(!rig
+        .f
+        .planes
+        .activity_lines_for_test()
+        .contains(card["requester_ref"].as_str().unwrap()));
     assert_eq!(entry.get("card_notes"), None);
 }
 
@@ -349,8 +349,8 @@ async fn the_card_of_a_reply_never_offers_to_save_a_rule() {
     assert_eq!(
         shown.card["options"],
         json!([
-            {"id": "approve", "label": "Reply", "effect": "grant", "once": true},
-            {"id": "deny", "label": "Don't reply", "effect": "decline"},
+            {"id": "approve", "label": "Send the reply", "effect": "grant", "once": true},
+            {"id": "deny", "label": "Don't send the reply", "effect": "decline"},
         ])
     );
     let answered = json!({
@@ -419,7 +419,7 @@ async fn the_card_says_what_the_person_should_know_about_the_email() {
             assert_eq!(shown.card["facts"], json!(facts), "{code}");
             // It only informs the person, who still decides.
             assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
-            assert_eq!(rig.journal().await[0]["card_notes"], json!([code]));
+            assert!(rig.journal().await[0].get("card_notes").is_none());
         }
     }
 }
@@ -495,9 +495,8 @@ async fn every_note_that_applies_is_one_note_fact_in_order() {
             }
             assert_eq!(shown.card["facts"], json!(facts), "{codes:?}");
             assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
-            assert_eq!(
-                rig.journal().await[0]["card_notes"],
-                json!(codes),
+            assert!(
+                rig.journal().await[0].get("card_notes").is_none(),
                 "{codes:?}"
             );
         }
@@ -522,10 +521,7 @@ async fn an_answered_email_at_an_unknown_provider_shows_both_answered_and_not_pr
         json!([{"label": "Note", "value": VALUE}])
     );
     assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
-    assert_eq!(
-        rig.journal().await[0]["card_notes"],
-        json!(["answered", "not_proven"])
-    );
+    assert!(rig.journal().await[0].get("card_notes").is_none());
 
     // Or Mail doesn't mark it, and only Alfonso's own record of the first
     // answer knows. A second answer is still told both.
@@ -550,7 +546,7 @@ async fn an_answered_email_at_an_unknown_provider_shows_both_answered_and_not_pr
     assert_eq!(second.answer("approve").await["result"]["status"], "sent");
     let journal = rig.journal().await;
     assert_eq!(journal.len(), 2);
-    assert_eq!(journal[1]["card_notes"], json!(["answered", "not_proven"]));
+    assert!(journal[1].get("card_notes").is_none());
 }
 
 #[tokio::test]

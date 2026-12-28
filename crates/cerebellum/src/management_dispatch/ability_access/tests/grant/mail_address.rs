@@ -45,6 +45,7 @@ fn item(mut params: Value) -> Value {
 fn section(options: Value) -> Value {
     json!({
         "key": "address", "label": "Email address", "item_noun": "email address",
+        "item_kind": "email_address",
         "options": options, "min": 1, "max": 1,
         "input": {"kind": "email", "max_bytes": 100,
             "hint": "The Fonso gets mail to this address when it arrives in Mail."}
@@ -304,7 +305,7 @@ async fn saves_as_typed_and_publishes_changes_and_removal() {
         [json!({"agent_id":AGENT,"ability":MAIL_ADDRESS,"state":"none"})]
     );
     assert_eq!(f.source_calls.load(Ordering::Relaxed), 0);
-    let journal = f.planes.browser.journal_export_for_test().await;
+    let journal = f.planes.activity_lines_for_test();
     assert!(!journal.contains("example.com") && !journal.contains("Example.com"));
     assert!(!journal.contains("Lin"));
 }

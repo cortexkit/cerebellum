@@ -71,14 +71,9 @@ jobs:
   test:
     name: Test (ubuntu)
     runs-on: ubuntu-24.04
-    # A healthy run takes about 27 minutes. A new runner image needs a cold
-    # APT cache fill; leave room for that without using Actions' 6-hour default.
-    timeout-minutes: 90
-    env:
-      IDENTITY_APT_PACKAGES: rpm btrfs-progs squashfs-tools
-      SEMANTIC_APT_PACKAGES: at-spi2-core dbus-daemon gsettings-desktop-schemas libglib2.0-bin libgtk-3-dev libgtk-4-dev openbox weston x11-utils xauth xdotool xvfb
-      PICTURE_APT_PACKAGES: xvfb xauth libjpeg-dev
-      KEYBOARD_APT_PACKAGES: xvfb xauth dbus-daemon python3
+    # A healthy run takes about 40 minutes. The two jobs below take the rest of the
+    # Linux tests: all in one job took over 90 minutes.
+    timeout-minutes: 70
     defaults:
       run:
         working-directory: cerebellum
@@ -106,12 +101,52 @@ jobs:
           # The Windows release smoke's repeat rule, checked with stand-ins, and
           # the launcher's refusal of a run that exits 0 without finishing.
           bash scripts/test-release-msys-env.sh --self-test
+          # The plan of the gate that contributors run, which this workflow doesn't use.
+          bash scripts/lib/fast-gate.test.sh
 
       # CI and local contributors use the same verification script so their
       # definitions cannot drift apart. The gate also runs cerebellum's
       # test-support library tests, reusing this job's workspace build tree.
       - name: Rust test gate
         run: ./scripts/rust-test-gate.sh
+
+      # `!cancelled()` runs this even when the gate failed. Without it GitHub
+      # skips every later step on a failure, so a formatting slip in phase 1
+      # would suppress the conformance answer entirely and the job would show a
+      # single red mark indistinguishable from "style problem, module fine".
+      #
+      # The setup steps above stay unguarded on purpose: a failed checkout or
+      # toolchain install makes this step impossible rather than skipped by
+      # policy, and running it anyway would report a conformance failure whose
+      # real cause is a missing dependency.
+      #
+      # This is the observer-gated conformance binary, which the gate's own
+      # final phase also runs. It is repeated here because it is the suite that
+      # exercises the live subc daemon end to end, and a green gate with a red
+      # conformance run is the single most informative failure this repo can
+      # produce.
+      - name: Conformance (live subc daemon)
+        if: ${{ !cancelled() }}
+        run: cargo test -p cerebellum --features test-observer --test conformance
+
+  # Code that a build has only with its review key. Each key compiles the big crate anew.
+  test-review-keys:
+    name: Test (ubuntu, review keys)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    defaults:
+      run:
+        working-directory: cerebellum
+    steps:
+      - name: Checkout cerebellum
+        uses: actions/checkout@v5
+        with:
+          path: cerebellum
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.100.0'
+          components: clippy, rustfmt
 
       - name: Timed takeover approval tests (review key bound)
         env:
@@ -179,24 +214,31 @@ jobs:
           )
           rm -rf -- "$clean"
 
-      # `!cancelled()` runs this even when the gate failed. Without it GitHub
-      # skips every later step on a failure, so a formatting slip in phase 1
-      # would suppress the conformance answer entirely and the job would show a
-      # single red mark indistinguishable from "style problem, module fine".
-      #
-      # The setup steps above stay unguarded on purpose: a failed checkout or
-      # toolchain install makes this step impossible rather than skipped by
-      # policy, and running it anyway would report a conformance failure whose
-      # real cause is a missing dependency.
-      #
-      # This is the observer-gated conformance binary, which the gate's own
-      # final phase also runs. It is repeated here because it is the suite that
-      # exercises the live subc daemon end to end, and a green gate with a red
-      # conformance run is the single most informative failure this repo can
-      # produce.
-      - name: Conformance (live subc daemon)
-        if: ${{ !cancelled() }}
-        run: cargo test -p cerebellum --features test-observer --test conformance
+  # One process for each test, and the tests that need a desktop or a package manager of
+  # their own. They share one unkeyed build.
+  test-linux-native:
+    name: Test (ubuntu, native desktop)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    # A new runner image needs a cold APT cache fill; leave room for that.
+    env:
+      IDENTITY_APT_PACKAGES: rpm btrfs-progs squashfs-tools
+      SEMANTIC_APT_PACKAGES: at-spi2-core dbus-daemon gsettings-desktop-schemas libglib2.0-bin libgtk-3-dev libgtk-4-dev openbox weston x11-utils xauth xdotool xvfb
+      PICTURE_APT_PACKAGES: xvfb xauth libjpeg-dev
+      KEYBOARD_APT_PACKAGES: xvfb xauth dbus-daemon python3
+    defaults:
+      run:
+        working-directory: cerebellum
+    steps:
+      - name: Checkout cerebellum
+        uses: actions/checkout@v5
+        with:
+          path: cerebellum
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.100.0'
+          components: clippy, rustfmt
 
       # Running the gate verbatim keeps CI and the desk from drifting, but it
       # also means both share one execution shape and therefore one blind spot:
@@ -625,8 +667,12 @@ jobs:
             login_capture::tests::real_browser_tests::linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_page_cannot_send_input_to_an_embedded_page
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_input_that_missed_the_page_is_noticed
+            browser::navigation::input_focus_tests::real_chrome::linux_browser_real_press_guard_stops_a_row_inserted_after_the_last_look
+            browser::navigation::input_focus_tests::real_chrome::linux_browser_real_press_guard_lets_ordinary_controls_be_pressed
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_ordinary_fields_take_text_and_keys
+            browser::navigation::input_focus_tests::real_chrome::linux_browser_real_click_binds_the_words_that_were_read
             browser::navigation::handoff::real_chrome_test::real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes
+            browser::navigation::handoff::real_chrome_test::real_chrome_closed_window_keeps_the_lasting_cookies_for_the_next_navigate
           )
           failed=0
           for test_case in "${cases[@]}"; do
@@ -723,6 +769,11 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ClockStepProbe
+      - name: Windows Chrome clock slew probe
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && runner.os == 'Windows' && !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ClockSlewProbe
 
   debian-automatic-browser:
     name: Native Automatic launch (Debian Chromium)

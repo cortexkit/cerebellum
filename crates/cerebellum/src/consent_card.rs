@@ -3,6 +3,9 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
+pub(crate) mod words;
+pub(crate) use words::{Fonso, Name, Phrase, Said};
+
 /// How long a login consent card (`browser.capture_login`,
 /// `browser.import_login`) stays open on the person's phone.
 ///
@@ -28,18 +31,18 @@ enum Effect {
 #[derive(Serialize)]
 pub(crate) struct ConsentOption {
     id: String,
-    label: String,
+    label: Said,
     effect: Effect,
     /// A sentence shown under the label explaining what choosing it allows.
     /// The code asking for consent records the grant's ceiling and duration by
     /// option id; display text does not decide what is authorized.
     #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
+    detail: Option<Said>,
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<&'static str>,
     /// The label for an app that can't have `grant` signed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    local_label: Option<String>,
+    local_label: Option<Said>,
     /// A permission that the person's device signs when they take this choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     grant: Option<Value>,
@@ -48,12 +51,12 @@ pub(crate) struct ConsentOption {
 #[derive(Serialize)]
 pub(crate) struct DeclineOption {
     id: String,
-    label: String,
+    label: Said,
     effect: Effect,
 }
 
 impl ConsentOption {
-    pub fn grant(id: impl Into<String>, label: impl Into<String>) -> Self {
+    pub fn grant(id: impl Into<String>, label: impl Into<Said>) -> Self {
         Self {
             id: id.into(),
             label: label.into(),
@@ -65,12 +68,12 @@ impl ConsentOption {
         }
     }
     /// Offer the choice as a signed permission. Approvals takes the two only together.
-    pub fn signed(mut self, grant: Value, local_label: impl Into<String>) -> Self {
+    pub fn signed(mut self, grant: Value, local_label: impl Into<Said>) -> Self {
         self.grant = Some(grant);
         self.local_label = Some(local_label.into());
         self
     }
-    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+    pub fn with_detail(mut self, detail: impl Into<Said>) -> Self {
         self.detail = Some(detail.into());
         self
     }
@@ -78,7 +81,7 @@ impl ConsentOption {
         self.group = Some("danger");
         self
     }
-    pub fn decline(id: impl Into<String>, label: impl Into<String>) -> DeclineOption {
+    pub fn decline(id: impl Into<String>, label: impl Into<Said>) -> DeclineOption {
         DeclineOption {
             id: id.into(),
             label: label.into(),
@@ -98,16 +101,16 @@ pub(crate) enum TargetKind {
 #[derive(Serialize)]
 pub(crate) struct Target {
     pub kind: TargetKind,
-    pub label: String,
+    pub label: Said,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Fact {
-    pub label: String,
-    pub value: String,
+    pub label: Said,
+    pub value: Said,
 }
 impl Fact {
-    pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn new(label: impl Into<Said>, value: impl Into<Said>) -> Self {
         Self {
             label: label.into(),
             value: value.into(),
@@ -165,8 +168,8 @@ pub(crate) enum LateExecution {
 }
 
 pub(crate) struct ConsentCard {
-    pub title: String,
-    pub prompt: String,
+    pub title: Said,
+    pub prompt: Said,
     pub target: Target,
     pub facts: Vec<Fact>,
     pub grants: Vec<ConsentOption>,
@@ -185,7 +188,12 @@ impl ConsentCard {
     ///
     /// The card is returned as `{"params": ...}`; `cingulate_client::card`
     /// turns those params into the `consent.request` sent to Cingulate.
+    ///
+    /// If every text has its facts, they stand beside `params` as `words`. They
+    /// only go into the request for a Cingulate that takes them, because an
+    /// older one refuses a card with a member that it doesn't know.
     pub fn render(self) -> Value {
+        let words = words::of_card(&self);
         let default = &self.decline.id;
         let options: Vec<_> = self
             .grants
@@ -201,9 +209,39 @@ impl ConsentCard {
             "expires_in_ms": self.expires_in.as_millis() as u64,
             "material_damage": self.material_damage, "late_execution": self.late_execution
         });
-        json!({ "params": params })
+        let mut body = json!({ "params": params });
+        if let Some(words) = words {
+            body["words"] = words;
+        }
+        body
     }
 }
+
+/// Add a fact to a rendered card. If the fact has only its English, or the card would
+/// get too large, the whole card loses its facts for apps.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn add_fact(body: &mut Value, fact: &Fact) {
+    body["params"]["facts"]
+        .as_array_mut()
+        .expect("a rendered card has facts")
+        .push(json!(fact));
+    let Some(mut words) = body.as_object_mut().and_then(|body| body.remove("words")) else {
+        return;
+    };
+    let Some(added) = words::of_fact(fact) else {
+        return;
+    };
+    if words.get("facts").is_none() {
+        words["facts"] = json!([]);
+    }
+    words["facts"].as_array_mut().expect("a list").push(added);
+    if let Some(words) = words::fitting(words) {
+        body["words"] = words;
+    }
+}
+
+#[cfg(test)]
+mod samples;
 
 #[cfg(test)]
 pub(crate) fn assert_contract(body: &Value, ids: &[&str], decline: &str) {
@@ -528,15 +566,15 @@ mod tests {
     use super::*;
     fn card(grants: Vec<ConsentOption>) -> ConsentCard {
         ConsentCard {
-            title: "Consent".into(),
-            prompt: "Allow access?".into(),
+            title: Said::as_written("Consent"),
+            prompt: Said::as_written("Allow access?"),
             target: Target {
                 kind: TargetKind::Machine,
-                label: "machine".into(),
+                label: Said::as_written("machine"),
             },
             facts: vec![],
             grants,
-            decline: ConsentOption::decline("deny", "Don't allow"),
+            decline: ConsentOption::decline("deny", Phrase::DontAllow),
             expires_in: Duration::from_secs(300),
             material_damage: true,
             late_execution: LateExecution::NotifyOnly,
@@ -547,8 +585,8 @@ mod tests {
     #[test]
     fn decline_is_last_and_is_the_default() {
         let body = card(vec![
-            ConsentOption::grant("first", "First"),
-            ConsentOption::grant("second", "Second"),
+            ConsentOption::grant("first", Said::as_written("First")),
+            ConsentOption::grant("second", Said::as_written("Second")),
         ])
         .render();
         assert_contract(&body, &["first", "second", "deny"], "deny");
@@ -560,22 +598,22 @@ mod tests {
     }
     #[test]
     fn default_is_the_decline_not_a_grant() {
-        let body = card(vec![ConsentOption::grant("allow", "Allow")]).render();
+        let body = card(vec![ConsentOption::grant("allow", Phrase::Allow)]).render();
         assert_contract(&body, &["allow", "deny"], "deny");
     }
 
     #[test]
     fn late_execution_renders_the_builders_explicit_choice() {
-        let mut execute = card(vec![ConsentOption::grant("allow", "Allow")]);
+        let mut execute = card(vec![ConsentOption::grant("allow", Phrase::Allow)]);
         execute.late_execution = LateExecution::Execute;
         assert_eq!(execute.render()["params"]["late_execution"], "execute");
-        let notify = card(vec![ConsentOption::grant("allow", "Allow")]);
+        let notify = card(vec![ConsentOption::grant("allow", Phrase::Allow)]);
         assert_eq!(notify.render()["params"]["late_execution"], "notify_only");
     }
 
     #[test]
     fn call_key_and_next_step_are_optional_strings_in_the_closed_card_schema() {
-        let body = card(vec![ConsentOption::grant("allow", "Allow")]).render();
+        let body = card(vec![ConsentOption::grant("allow", Phrase::Allow)]).render();
         let mut params = body["params"].clone();
         params["options"][0]["next_step"] =
             json!("Call browser_use with action present for https://example.test.");
@@ -603,7 +641,7 @@ mod tests {
 
     #[test]
     fn single_use_is_an_optional_boolean_only_for_consent_requests() {
-        let body = card(vec![ConsentOption::grant("allow", "Allow")]).render();
+        let body = card(vec![ConsentOption::grant("allow", Phrase::Allow)]).render();
         let mut params = body["params"].clone();
         assert_eq!(core_verdict(&params), Ok(()));
         params["single_use"] = json!(true);
@@ -778,6 +816,7 @@ mod every_card_kind {
     use crate::authorization::{HazardClass, Severity};
     use crate::cingulate_client::card::{fixtures::FixtureCard, CardDetails, CardKind};
     use crate::computer_grants::{AppIdentity, GrantNeed};
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     /// The key of the agent's tool call that raised a generic card. Generic
@@ -865,7 +904,7 @@ mod every_card_kind {
     fn assert_browser_site_access_card(kind: CardKind, urgency: Urgency, wire: &str, golden: &str) {
         use crate::management::BrowserGrantChoice;
         let origins = vec!["https://example.com".to_string()];
-        let hazards = vec![HazardClass::CredentialFormSubmit.as_str().to_string()];
+        let hazards = BTreeSet::from([HazardClass::CredentialFormSubmit]);
         for choices in [
             &[BrowserGrantChoice::SiteThirtyMinutes][..],
             &[
@@ -873,7 +912,7 @@ mod every_card_kind {
                 BrowserGrantChoice::OriginAlways,
             ][..],
         ] {
-            let body = crate::management::browser_grant_question(
+            let body = crate::management::website_offer::requested_question(
                 &origins,
                 &hazards,
                 Severity::new(4, true, false),
@@ -885,7 +924,11 @@ mod every_card_kind {
                 golden,
                 &params,
                 wire,
-                json!({"origins": origins, "tier": 4, "hazards": hazards}),
+                json!({
+                    "origins": origins,
+                    "tier": 4,
+                    "hazards": HazardClass::ALL.map(HazardClass::as_str),
+                }),
             );
             if choices.len() == 2 {
                 assert_golden(golden, &params);
@@ -927,9 +970,9 @@ mod every_card_kind {
                 severity,
                 true,
             );
-            let body = crate::management::browser_grant_question(
+            let body = crate::management::website_offer::requested_question(
                 &origins,
-                &[],
+                &Default::default(),
                 severity,
                 urgency,
                 &choices,
@@ -962,7 +1005,6 @@ mod every_card_kind {
     #[tokio::test]
     async fn browser_site_access_card_vectors_are_pinned() {
         use crate::management::{offered_browser_grant_choices, BrowserGrantChoice};
-        use std::collections::BTreeSet;
         const DIR: &str = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/browser-site-access-card-v1"
@@ -1055,13 +1097,9 @@ mod every_card_kind {
                 )
             };
             assert_eq!(all(&choices), expected_ids, "{name}: offered options");
-            let hazards_wire: Vec<String> = hazards
-                .iter()
-                .map(|hazard| hazard.as_str().to_string())
-                .collect();
-            let body = crate::management::browser_grant_question(
+            let body = crate::management::website_offer::requested_question(
                 origins,
-                &hazards_wire,
+                hazards,
                 severity,
                 Urgency::High,
                 &choices,
@@ -1188,6 +1226,7 @@ mod every_card_kind {
                         no_expiry: false,
                         secret_use_approval: true,
                         card_picks: false,
+                        card_pick_layers: false,
                         card_presence: false,
                         transient_preview_once: false,
                         option_presence: false,
@@ -1196,6 +1235,9 @@ mod every_card_kind {
                         card_check_setting: false,
                         permissions_sign: false,
                         option_grant: false,
+                        own_cards: false,
+                        history_removals: None,
+                        card_words: false,
                     });
             let params = &negotiated.params;
             assert_eq!(params["expires_in_ms"], 1_800_000, "{kind}: expires_in_ms");
@@ -1403,11 +1445,15 @@ mod every_card_kind {
 
     #[tokio::test]
     async fn user_browser_site_card_decodes_in_core() {
-        let body = crate::user_browser::site_question(
+        use crate::management::BrowserGrantChoice;
+        let body = crate::user_browser::website_offer::requested_site_question(
             "https://example.net",
             3,
-            &std::collections::BTreeSet::from([HazardClass::CredentialFormSubmit]),
-            true,
+            &BTreeSet::from([HazardClass::CredentialFormSubmit]),
+            &[
+                BrowserGrantChoice::SiteThirtyMinutes,
+                BrowserGrantChoice::OriginAlways,
+            ],
         );
         let params = as_sent(
             CardKind::UserBrowserSite,

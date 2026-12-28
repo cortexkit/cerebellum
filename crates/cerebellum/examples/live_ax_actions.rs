@@ -67,13 +67,12 @@ mod macos_probe {
     use cerebellum::cingulate_client::desk::ConsentDesk;
     use cerebellum::cingulate_client::live_call::{LiveCall, NotLive};
     use cerebellum::computer_capability::{
-        computer_audit, servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
+        servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
     use cerebellum::computer_grants::{
         AlwaysOpenRoute, ConsentContext, GrantCaller, QuestionCarrier,
     };
     use cerebellum::management::{ManagementPlane, PlatformResolver};
-    use cerebellum::JournalPersistence;
     use cerebellum_computer::platform::native::NativeCaptureBackend;
     use cerebellum_computer::platform::{
         MacOs26PlatformDriver, PlatformDriver, SyntheticAction, SyntheticDispatchRequest,
@@ -317,17 +316,9 @@ mod macos_probe {
             println!("FAILED: none of {candidates:?} is running as exactly one process");
             return 1;
         };
-        let audit = match computer_audit(JournalPersistence::Isolated) {
-            Ok(audit) => audit,
-            Err(error) => {
-                println!("FAILED: no isolated journal: {error}");
-                return 1;
-            }
-        };
         let bracket_revision = options.bracket.then(|| "live-probe-unreviewed".to_string());
         let driver_revision = bracket_revision.clone();
-        let plane = ComputerPlane::<NativeCaptureBackend, _, _, _, _>::with_synthetic_driver_and_result_schema_enforcement(
-            audit,
+        let plane = ComputerPlane::<NativeCaptureBackend, _>::with_synthetic_driver_and_result_schema_enforcement(
             ResultSchemaEnforcement::Withhold,
             move || {
                 MacOs26PlatformDriver::default()
@@ -513,6 +504,12 @@ mod macos_probe {
         let started = Instant::now();
         for character in text.chars() {
             let _ = driver.dispatch_per_pid(
+                cerebellum_computer::dispatch::may_act(
+                    &cerebellum_computer::dispatch::OpenGate,
+                    || true,
+                    &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+                )
+                .unwrap(),
                 SyntheticDispatchRequest {
                     target: target.clone(),
                     action: SyntheticAction::type_text(character.to_string()),

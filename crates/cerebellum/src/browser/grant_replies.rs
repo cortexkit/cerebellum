@@ -31,6 +31,15 @@ pub(super) fn error_reply(error: BrowserError, context: Value) -> Value {
     if let Some(detail) = error.detail() {
         object.insert("detail".into(), detail);
     }
+    if matches!(
+        error,
+        BrowserError::ClickUnconfirmed | BrowserError::TargetChanged { focused: true, .. }
+    ) {
+        object.insert("effect_status".into(), json!("effect_indeterminate"));
+    }
+    if matches!(error, BrowserError::TargetChanged { focused: false, .. }) {
+        object.insert("effect_status".into(), json!("not_dispatched"));
+    }
     if let BrowserError::SessionStateUnavailable = error {
         object.insert(
             "stage".into(),

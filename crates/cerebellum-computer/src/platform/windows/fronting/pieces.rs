@@ -2,7 +2,7 @@
 
 use super::{desktop_safe, foreground_safe, now_ms, Binding, NativeObserver};
 use crate::app_state::source::ElementHandle;
-use crate::dispatch::{CutoffGate, UnitPosted};
+use crate::dispatch::{CutoffGate, ObservedUnit, UnitPosted};
 use crate::platform::blocked_chord::{
     blocked_chord, windows_app_chord_supported, windows_chord_leaves_app, BlockedChordPlatform,
 };
@@ -28,6 +28,7 @@ use cerebellum_windows::{
     layout_key, post_input, raw_input_key_down, raw_input_unlock_without_press,
     thread_keyboard_layout, window_owner, HotKey, RawInputPost,
 };
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 // Provisional until posting and caret reads are measured inside the bracket.
@@ -45,6 +46,11 @@ const RELEASE_WAIT: Duration = Duration::from_millis(50);
 /// has to go back.
 const PART_WAIT: Duration = Duration::from_millis(200);
 const HIDDEN_PART_WAIT: Duration = Duration::from_millis(40);
+/// A batch already seen by the hook can take longer to reach the field. For a
+/// front that needs restoring, this shifts both the restore reserve and its
+/// deadline by the same amount: confirmation still ends before the reserve.
+const PIECE_CONFIRMATION_EXTRA: Duration = Duration::from_millis(1_500);
+const CALL_CONFIRMATION_EXTRA: Duration = Duration::from_secs(10);
 /// The virtual key that Windows reports for typed Unicode text.
 const VK_PACKET: u8 = 0xE7;
 
@@ -94,10 +100,23 @@ pub(super) struct Sequence {
     focus: InputFocus,
     confirmed_caret: Option<usize>,
     newline_width: Option<usize>,
+    confirmation_extra_left: Duration,
     pub(super) confirmed: usize,
     pub(super) unverified: usize,
     pub(super) uncertain: Option<usize>,
     pub(super) batched: bool,
+}
+
+/// The time in front was over before the first key of a piece. Nothing was sent.
+const TOO_LATE: &str = "front_time_over";
+
+/// Whether this is a piece that came too late to send anything.
+pub(super) fn came_too_late(failure: &SequencePostFailure) -> bool {
+    failure.posts_returned == 0
+        && matches!(
+            &failure.refusal,
+            ProcessEventRefusal::WindowServerUnreadable { reason } if reason == TOO_LATE
+        )
 }
 
 pub(super) fn failure(reason: &'static str) -> SequencePostFailure {
@@ -507,7 +526,20 @@ fn enters_text(piece: &Piece) -> bool {
 }
 
 fn read_focus(target: &Binding, need: FocusNeed, end: Instant) -> Result<InputFocus, &'static str> {
+    read_focus_while(target, need, end, None)
+}
+
+fn read_focus_while(
+    target: &Binding,
+    need: FocusNeed,
+    end: Instant,
+    stop: Option<&dyn Fn() -> bool>,
+) -> Result<InputFocus, &'static str> {
     let _began = Instant::now();
+    let recheck = stop.map(|_| {
+        let target = target.clone();
+        Box::new(move || recipient(&target, end).is_ok()) as Box<dyn FnOnce() -> bool + Send>
+    });
     let focus = input_focus(
         target.pid(),
         target.target_start,
@@ -516,8 +548,10 @@ fn read_focus(target: &Binding, need: FocusNeed, end: Instant) -> Result<InputFo
         FocusRead {
             caret_limit: need.caret.then_some(WINDOWS_CARET_READ_MAX_UTF16),
             enters_text: need.enters_text,
+            recheck,
         },
         end,
+        stop,
     );
     cerebellum_windows::desk_note!(
         "input_focus.read",
@@ -530,6 +564,7 @@ fn read_focus(target: &Binding, need: FocusNeed, end: Instant) -> Result<InputFo
     focus.map_err(|error| match error {
         ReadError::Unsupported => "secure_field_focused",
         ReadError::Bound => "caret_too_long",
+        ReadError::NotInspectable if stop.is_some() => "foreground_changed",
         _ => "focus_unreadable",
     })
 }
@@ -580,6 +615,7 @@ impl Plan {
             focus,
             confirmed_caret: None,
             newline_width: None,
+            confirmation_extra_left: CALL_CONFIRMATION_EXTRA,
             confirmed: 0,
             unverified: 0,
             uncertain: None,
@@ -681,16 +717,14 @@ impl Input {
         Ok(())
     }
 
-    pub(super) fn post(
+    pub(super) fn post<T>(
         &mut self,
         index: usize,
         target: &Binding,
         observer: &NativeObserver,
-        deadline_ms: u64,
-        cutoff: Option<&CutoffGate>,
-        cancelled: &dyn Fn() -> bool,
+        observed: ObservedUnit<'_, T>,
     ) -> Result<UnitPosted, SequencePostFailure> {
-        let bound = PostBound::new(deadline_ms, cutoff, cancelled);
+        let bound = PostBound::new(observed.deadline_ms, observed.cutoff, observed.cancelled);
         let app = InFront {
             target,
             observer,
@@ -714,6 +748,7 @@ impl Input {
                     observer,
                     bound,
                 },
+                observed.confirmation_wait_ms,
             )
     }
 }
@@ -827,11 +862,16 @@ impl Sequence {
         &self,
         desk: &impl PieceDesk,
         caret: bool,
+        confirm_until: Option<Instant>,
     ) -> Result<InputFocus, &'static str> {
-        let focus = desk.read_focus(FocusNeed {
+        let need = FocusNeed {
             caret,
             ..focus_need(self.text.is_some(), &self.pieces)
-        })?;
+        };
+        let focus = match confirm_until {
+            Some(end) => desk.read_confirmation(need, end),
+            None => desk.read_focus(need),
+        }?;
         if !self.focus.element.same_element(focus.element.as_ref()) {
             return Err("focus_changed");
         }
@@ -894,6 +934,21 @@ trait PieceDesk: LayoutKeys {
     fn recipient(&self) -> Result<(), &'static str>;
     /// The focused element, with its caret when `text` is to follow.
     fn read_focus(&self, need: FocusNeed) -> Result<InputFocus, &'static str>;
+    fn read_confirmation(&self, need: FocusNeed, end: Instant) -> Result<InputFocus, &'static str>;
+    fn window_changed(&self) -> bool;
+    fn now(&self) -> Instant;
+    fn pause(&self);
+    fn post_end(&self) -> Instant;
+    fn begin_confirmation(&self, extra: Duration) -> bool;
+    fn confirmation_refusal(&self) -> Option<&'static str> {
+        if self.person() || self.touched() {
+            Some("person_active")
+        } else if self.route_changed() || self.window_changed() || self.cancelled() || self.lost() {
+            Some("piece_uncertain")
+        } else {
+            None
+        }
+    }
     /// The keyboard of the thread that has the focus now.
     fn keyboard(&self) -> Keyboard;
     fn person(&self) -> bool;
@@ -902,7 +957,9 @@ trait PieceDesk: LayoutKeys {
     fn lost(&self) -> bool;
     fn cancelled(&self) -> bool;
     /// The time for posting is over.
-    fn late(&self) -> bool;
+    fn late(&self) -> bool {
+        self.now() >= self.post_end()
+    }
     /// Whether something that takes `step` would still be done in time.
     fn has_time_for(&self, step: Duration) -> bool;
     /// Commit the front to a press. False once the front has to end.
@@ -951,6 +1008,31 @@ impl PieceDesk for NativeDesk<'_> {
     fn read_focus(&self, need: FocusNeed) -> Result<InputFocus, &'static str> {
         read_focus(self.target, need, self.bound.end)
     }
+    fn read_confirmation(&self, need: FocusNeed, end: Instant) -> Result<InputFocus, &'static str> {
+        read_focus_while(
+            self.target,
+            need,
+            end,
+            Some(&|| self.confirmation_refusal().is_some()),
+        )
+    }
+    fn window_changed(&self) -> bool {
+        super::foreground_window_number() != Some(self.target.number)
+    }
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fn post_end(&self) -> Instant {
+        self.bound.end
+    }
+    fn begin_confirmation(&self, extra: Duration) -> bool {
+        self.bound
+            .cutoff
+            .is_none_or(|gate| gate.begin_windows_confirmation(extra))
+    }
     fn keyboard(&self) -> Keyboard {
         let (_, thread) = self.target.proof.content_window_and_thread();
         // The focused window can belong to another thread than the one around it.
@@ -983,11 +1065,8 @@ impl PieceDesk for NativeDesk<'_> {
     fn cancelled(&self) -> bool {
         (self.bound.cancelled)()
     }
-    fn late(&self) -> bool {
-        Instant::now() >= self.bound.end
-    }
     fn has_time_for(&self, step: Duration) -> bool {
-        Instant::now() + step < self.bound.end
+        self.now() + step < self.post_end()
     }
     fn begin_post(&self) -> bool {
         self.bound.cutoff.is_none_or(|gate| gate.begin_post(true))
@@ -1024,16 +1103,66 @@ impl PieceDesk for NativeDesk<'_> {
     }
 }
 
+struct Confirmation {
+    post_end: Instant,
+    until: Instant,
+    extended: bool,
+    extra_used: Duration,
+    late_wait: Duration,
+}
+
+impl Confirmation {
+    fn new(desk: &impl PieceDesk, extra_left: Duration) -> Self {
+        let post_end = desk.post_end();
+        Self {
+            post_end,
+            until: post_end + extra_left.min(PIECE_CONFIRMATION_EXTRA),
+            extended: false,
+            extra_used: Duration::ZERO,
+            late_wait: Duration::ZERO,
+        }
+    }
+
+    fn read_until(&mut self, desk: &impl PieceDesk) -> Option<Instant> {
+        let now = desk.now();
+        if now < self.post_end {
+            return Some(self.post_end);
+        }
+        if now >= self.until {
+            return None;
+        }
+        if !self.extended {
+            self.extended = desk.begin_confirmation(self.until.duration_since(self.post_end));
+        }
+        self.extended.then_some(self.until)
+    }
+
+    fn finished_waiting(&mut self, began: Instant, now: Instant) {
+        let until = now.min(self.until);
+        if self.extended {
+            self.extra_used = until.saturating_duration_since(self.post_end);
+            // Count only time after the posting cutoff against the call's
+            // extra time, but none of this wait predicts the next post cost.
+            self.late_wait = until.saturating_duration_since(began);
+        }
+    }
+}
+
 impl Sequence {
     fn deliver(
         &mut self,
         index: usize,
         desk: &impl PieceDesk,
+        confirmation_wait_ms: &Cell<u64>,
     ) -> Result<UnitPosted, SequencePostFailure> {
         let start = self.last_look(index, desk).inspect_err(|_| {
             desk.stop_tracking_route();
         })?;
-        self.send(index, start, desk)
+        let mut confirmation = Confirmation::new(desk, self.confirmation_extra_left);
+        let result = self.send(index, start, desk, &mut confirmation);
+        self.confirmation_extra_left -= confirmation.extra_used;
+        confirmation_wait_ms.set(confirmation.late_wait.as_millis() as u64);
+        result
     }
 
     /// Everything that has to hold for this piece, ending right before it is
@@ -1053,7 +1182,7 @@ impl Sequence {
     ) -> Result<Option<usize>, SequencePostFailure> {
         let text = self.text.is_some();
         desk.recipient().map_err(failure)?;
-        self.read_same_focus(desk, false).map_err(failure)?;
+        self.read_same_focus(desk, false, None).map_err(failure)?;
         if desk.person() {
             return Err(failure("person_active"));
         }
@@ -1064,7 +1193,7 @@ impl Sequence {
             return Err(failure("observer_lost"));
         }
         desk.track_route();
-        let focus = self.read_same_focus(desk, text).map_err(failure)?;
+        let focus = self.read_same_focus(desk, text, None).map_err(failure)?;
         let start = if text {
             if index > 0 && focus.caret != self.confirmed_caret.map(|start| (start, 0)) {
                 return Err(failure("caret_changed"));
@@ -1084,11 +1213,14 @@ impl Sequence {
         if desk.person() || desk.touched() {
             return Err(failure("person_active"));
         }
-        if desk.cancelled() || desk.late() || !desk.begin_post() {
+        if desk.cancelled() {
             return Err(SequencePostFailure {
                 refusal: ProcessEventRefusal::Cancelled,
                 ..failure("cancelled")
             });
+        }
+        if desk.late() || !desk.begin_post() {
+            return Err(failure(TOO_LATE));
         }
         if desk.route_changed() {
             return Err(failure("focus_changed"));
@@ -1139,11 +1271,12 @@ impl Sequence {
         index: usize,
         start: Option<usize>,
         desk: &impl PieceDesk,
+        confirmation: &mut Confirmation,
     ) -> Result<UnitPosted, SequencePostFailure> {
         let _sending = Instant::now();
         let mut posts_returned = 0;
         let mut held_state = HeldStateDisposition::NoneHeld;
-        let result = self.send_steps(index, start, desk, |batch| {
+        let result = self.send_steps(index, start, desk, confirmation, |batch| {
             posts_returned += batch.payload as u64;
             held_state = batch.held_state;
         });
@@ -1179,6 +1312,7 @@ impl Sequence {
         index: usize,
         start: Option<usize>,
         desk: &impl PieceDesk,
+        confirmation: &mut Confirmation,
         mut sent: impl FnMut(&SentBatch),
     ) -> Result<(), &'static str> {
         let Piece { steps, newline } = self.pieces[index].clone();
@@ -1191,7 +1325,7 @@ impl Sequence {
         let mut longest = Duration::ZERO;
         let mut batched = false;
         for (number, step) in steps.iter().enumerate() {
-            let began = Instant::now();
+            let began = desk.now();
             if number != 0 {
                 let goes_on = !desk.cancelled() && desk.has_time_for(longest) && desk.begin_post();
                 if !goes_on {
@@ -1219,26 +1353,30 @@ impl Sequence {
             } else if !batch.complete
                 || batch.held_state == HeldStateDisposition::Unknown
                 || desk.route_changed()
-                || desk.recipient().is_err()
             {
                 return Err("piece_uncertain");
             }
             let Some(start) = start else {
+                // Without a caret, only the last batch waits for a field
+                // read. Still recheck the recipient before another batch.
+                if number + 1 < steps.len() && desk.recipient().is_err() {
+                    return Err("piece_uncertain");
+                }
                 continue;
             };
             length.body += step.units;
             length.newline = newline && number + 1 == steps.len();
             if step.unfinished {
-                if !self.part_shown(desk, start + length.body, part_wait)? {
+                if !self.part_shown(desk, confirmation, start + length.body, part_wait)? {
                     part_wait = HIDDEN_PART_WAIT;
                 }
             } else {
-                caret = Some(self.wait_for_caret(desk, start, length)?);
+                caret = Some(self.wait_for_caret(desk, confirmation, start, length)?);
             }
-            longest = longest.max(began.elapsed());
+            longest = longest.max(desk.now().saturating_duration_since(began));
         }
         if start.is_none() {
-            self.watch_field(desk, false, |_| Some(()))?;
+            self.watch_field(desk, confirmation, false, |_| Some(()))?;
         } else {
             self.confirmed_caret = caret;
         }
@@ -1257,15 +1395,16 @@ impl Sequence {
     fn part_shown(
         &self,
         desk: &impl PieceDesk,
+        confirmation: &mut Confirmation,
         caret: usize,
         patience: Duration,
     ) -> Result<bool, &'static str> {
-        let end = Instant::now() + patience;
-        self.watch_field(desk, true, |found| {
+        let end = desk.now() + patience;
+        self.watch_field(desk, confirmation, true, |found| {
             if found == Some((caret, 0)) {
                 Some(true)
             } else {
-                (Instant::now() >= end).then_some(false)
+                (desk.now() >= end).then_some(false)
             }
         })
     }
@@ -1275,36 +1414,47 @@ impl Sequence {
     fn watch_field<T>(
         &self,
         desk: &impl PieceDesk,
+        confirmation: &mut Confirmation,
+        caret: bool,
+        arrived: impl FnMut(Option<(usize, usize)>) -> Option<T>,
+    ) -> Result<T, &'static str> {
+        let began = desk.now();
+        let result = self.poll_field(desk, confirmation, caret, arrived);
+        confirmation.finished_waiting(began, desk.now());
+        result
+    }
+
+    fn poll_field<T>(
+        &self,
+        desk: &impl PieceDesk,
+        confirmation: &mut Confirmation,
         caret: bool,
         mut arrived: impl FnMut(Option<(usize, usize)>) -> Option<T>,
     ) -> Result<T, &'static str> {
+        let check = || desk.confirmation_refusal().map_or(Ok(()), Err);
         loop {
-            if desk.person() {
-                return Err("person_active");
+            check()?;
+            let until = confirmation.read_until(desk).ok_or("piece_uncertain")?;
+            let read = self.read_same_focus(desk, caret, Some(until));
+            // Input or cancellation during a read wins over its result.
+            check()?;
+            if desk.now() >= until {
+                continue;
             }
-            if desk.route_changed() || desk.cancelled() || desk.late() {
-                return Err("piece_uncertain");
-            }
-            let focused = match self.read_same_focus(desk, caret) {
+            let focused = match read {
                 Ok(focused) => focused,
                 // A web page changes while it takes the text, and a reading can
                 // fail for that. Nothing more is sent before one succeeds.
                 Err("focus_unreadable") => {
-                    std::thread::sleep(Duration::from_millis(1));
+                    desk.pause();
                     continue;
                 }
                 Err(_) => return Err("piece_uncertain"),
             };
-            if desk.route_changed() || desk.recipient().is_err() || desk.late() {
-                return Err("piece_uncertain");
-            }
-            if desk.person() {
-                return Err("person_active");
-            }
             if let Some(arrived) = arrived(focused.caret) {
                 return Ok(arrived);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            desk.pause();
         }
     }
 
@@ -1313,11 +1463,12 @@ impl Sequence {
     fn wait_for_caret(
         &mut self,
         desk: &impl PieceDesk,
+        confirmation: &mut Confirmation,
         start: usize,
         length: TextLength,
     ) -> Result<usize, &'static str> {
         let known = self.newline_width;
-        let (cursor, width) = self.watch_field(desk, true, |caret| {
+        let (cursor, width) = self.watch_field(desk, confirmation, true, |caret| {
             let (cursor, 0) = caret? else {
                 return None;
             };

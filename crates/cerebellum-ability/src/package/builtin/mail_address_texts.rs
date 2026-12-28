@@ -29,8 +29,8 @@ pub const TIMEOUT: &str = "Mail didn't answer in time: try again, and if that fa
 /// The card for one reply. The complete reply stands on it as its preview.
 pub const REPLY_TITLE: &str = "Reply to this email?";
 pub const REPLY_PROMPT: &str = "Send this reply with Apple Mail?";
-pub const REPLY_SEND: &str = "Reply";
-pub const REPLY_DECLINE: &str = "Don't reply";
+pub const REPLY_SEND: &str = "Send the reply";
+pub const REPLY_DECLINE: &str = "Don't send the reply";
 /// Facts on that card, each a label and a value. All the notes that apply share
 /// one fact with this label, their sentences joined by one space.
 pub const REPLY_NOTE: &str = "Note";

@@ -1,17 +1,26 @@
 import { Refusal } from "./errors.mjs";
 import { cssInputPoint } from "./input-frame.mjs";
+import { PRESS_GUARD } from "./runtime-functions.mjs";
 
 // This declaration is internal, never caller supplied. Use an isolated world so
 // page scripts cannot replace computed-style getters used for frame dimensions.
 const DIMENSIONS = "function(){const s=getComputedStyle(this);let w=parseFloat(s.width),h=parseFloat(s.height);if(s.boxSizing==='border-box'){w-=parseFloat(s.borderLeftWidth)+parseFloat(s.borderRightWidth)+parseFloat(s.paddingLeft)+parseFloat(s.paddingRight);h-=parseFloat(s.borderTopWidth)+parseFloat(s.borderBottomWidth)+parseFloat(s.paddingTop)+parseFloat(s.paddingBottom);}return {width:w,height:h};}";
 // DOM.getNodeForLocation takes integer document coordinates. An isolated DOM
 // hit takes the same fractional viewport coordinates as the mouse command.
-const ELEMENT_AT = `function(x, y) {
+export const ELEMENT_AT = `function(x, y) {
   let node = document.elementFromPoint(x, y);
   for (let depth = 0; node?.shadowRoot && depth < 64; depth++) {
-    const inner = node.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === node) break;
-    node = inner;
+    const root = node.shadowRoot;
+    const inner = root.elementFromPoint(x, y);
+    if (inner && inner !== node) {
+      node = inner;
+      continue;
+    }
+    // For text that a component shows, both name the component. A press goes to
+    // the slot that shows it, which often stands in a button of the component.
+    if (root.elementsFromPoint(x, y)[0] === node) break;
+    const text = [...node.childNodes].find(child => child.nodeType === 3 && child.assignedSlot);
+    return text?.assignedSlot ?? node;
   }
   return node;
 }`;
@@ -147,6 +156,18 @@ export class FrameGeometry {
           arguments: [{ value: localPoint.x }, { value: localPoint.y }, ...ancestors.map(objectId => ({ objectId }))],
         });
         if (check.exceptionDetails || check.result?.value !== true) throw new Refusal("element_intercepted");
+        const approved = expected.approvedBackendNodeId;
+        if (approved !== undefined) {
+          const anchor = approved === expected.backendNodeId ? objectId
+            : ancestors[expected.rowAncestors.indexOf(approved)] ?? await this.object(frame, contextId, approved);
+          const params = { objectId: anchor, functionDeclaration: PRESS_GUARD, returnByValue: true };
+          const guarded = await this.send(frame, "Runtime.callFunctionOn", {
+            ...params,
+            arguments: [{ value: "arm" }, { value: localPoint.x }, { value: localPoint.y }, anchor === objectId ? { value: null } : { objectId }, { objectId }],
+          });
+          if (guarded.exceptionDetails || guarded.result?.value !== true) throw new Refusal("element_intercepted");
+          return { ...params, arguments: [{ value: "read" }] };
+        }
         return;
       }
       const result = await this.send(frame, "Runtime.evaluate", { contextId, expression: `(${ELEMENT_AT})(${localPoint.x},${localPoint.y})` });

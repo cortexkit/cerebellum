@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     ability::{host_builtin, host_builtin_reviewed, MAIL_DRAFTS},
-    test_support::mail_address_samples::sample,
+    test_support::{cause_samples, mail_address_samples::sample},
 };
 
 /// The one Fonso the fixture knows by name.
@@ -34,8 +34,21 @@ async fn exchange(f: &Fixture, request: &str, reply: &str, body: Value) -> Value
         (FrameType::Response, 19, 7)
     );
     assert!(outgoing.try_recv().is_err(), "one terminal reply");
-    sample(&format!("{reply}.reply"), &answer.body);
-    super::body(&answer)
+    let mut answer_body = serde_json::from_slice(&answer.body).unwrap();
+    if matches!(
+        reply,
+        "address-invalid" | "address-taken" | "address-taken.items"
+    ) {
+        let name = format!("ability_access.grant.{}", reply.replace('-', "_"));
+        cause_samples::sample(&name, answer.header.ty, &answer_body);
+        // This set is from before the causes. They are the only thing that came since.
+        answer_body = cause_samples::without_causes(answer_body);
+    }
+    sample(
+        &format!("{reply}.reply"),
+        answer_body.to_string().as_bytes(),
+    );
+    answer_body
 }
 
 fn save(f: &Fixture, agent: &str, address: &str) {

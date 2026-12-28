@@ -2,6 +2,8 @@ mod hang_guard;
 pub use hang_guard::HANG_GUARD;
 
 #[cfg(test)]
+pub(crate) mod cause_samples;
+#[cfg(test)]
 pub(crate) mod mail_address_samples;
 pub(crate) mod mail_vectors;
 

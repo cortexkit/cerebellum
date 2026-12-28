@@ -1514,7 +1514,7 @@ mod waiting_site_card {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Case {
         /// A first read, on a card offering Full site access on the site and
-        /// Edit on eligible public sites.
+        /// Edit on all public websites.
         Mixed,
         /// A Fonso with read access requests Edit before changing a field.
         /// Its settings offer Full site access for that site.
@@ -1580,7 +1580,7 @@ mod waiting_site_card {
             "example.com",
             "Full",
             "Edit",
-            "eligible public",
+            "all public websites",
             "hazard",
             "severity",
             "tier",
@@ -1657,7 +1657,7 @@ mod waiting_site_card {
         assert_eq!(
             card["prompt"],
             match case {
-                Case::Mixed => "Your Chrome: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?",
+                Case::Mixed => "Your Chrome: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?",
                 Case::Partial => "Your Chrome: switch to Full site access, including sign-in and payment forms?",
             },
             "{case:?}"
@@ -1669,7 +1669,10 @@ mod waiting_site_card {
         );
         let options = card["options"].as_array().unwrap();
         let site = options.iter().find(|o| o["id"] == "allow_30m").unwrap();
-        assert_eq!(site["label"], "Allow on example.com for up to 30 minutes");
+        assert_eq!(
+            site["label"],
+            "Allow on example.com for up to 30 minutes, without subdomains"
+        );
         assert_eq!(site["detail"], "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.");
         assert_eq!(
             options.iter().any(|o| o["id"] == "allow_all_sites_30m"),

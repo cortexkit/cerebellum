@@ -55,6 +55,10 @@ async fn provider_list_and_revoke_report_the_pending_recovery_remedy() {
         let (ty, reply) = call(&planes, aggregator(), method, params).await;
         assert_eq!(ty, FrameType::Error, "{reply}");
         assert_eq!(reply["code"], "permissions_unavailable", "{reply}");
+        if method == REVOKE {
+            let name = "permissions.revoke.change_interrupted";
+            crate::test_support::cause_samples::sample(name, ty, &reply);
+        }
         assert!(
             reply["message"]
                 .as_str()

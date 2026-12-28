@@ -1,4 +1,8 @@
-//! Apply late consent answers only while serving an admitted session call.
+//! Apply the answers to approval cards that come after the call that asked.
+//!
+//! [`own_cards`] reads the answers to all of this module's cards as soon as they
+//! are there, if Approvals offers that. With an older Approvals each session's
+//! calls read the answers to that session's own cards, as below.
 //!
 //! Each flow owns its pending records and elects the caller that stores the
 //! effect. The drain shares that election through a per-kind adapter, rather
@@ -9,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{
-    AbilityAnswers, Apply, ApplyFailed, ConsentDesk, DrainReport, Enclosures, Ending, RaisedCard,
-    RegistryStore,
+    AbilityAnswers, Apply, ApplyFailed, ConsentDesk, DeskSession, DrainReport, Enclosures, Ending,
+    RaisedCard, RegistryStore,
 };
 use crate::cingulate_client::live_call::{LiveCall, NotLive, SessionKey};
 use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
@@ -18,6 +22,9 @@ use crate::cingulate_client::wire::Record;
 use crate::fleet_permissions::Enclosed;
 use crate::journal::call_records::CallRecords;
 use crate::{AcceptedBindFacts, BoundRoute, Frame, Planes};
+
+pub(crate) mod arrivals;
+pub(crate) mod own_cards;
 
 /// An elected settlement, whose completion cannot be announced until the desk
 /// has finished recording any single-use approval and its applied mark.
@@ -36,6 +43,13 @@ pub struct AppliedSettlement {
 /// `ApplyFailed` in that case, so the drain cannot ack before the holder's write.
 pub trait ConsentEffects: Send + Sync {
     fn has_pending(&self, card: &RaisedCard) -> bool;
+
+    /// Put the record of a card together again from what was saved with it, after a
+    /// restart for example. Returns whether there is one now. Without one no answer to
+    /// the card can count, and the card is taken back.
+    fn restore(&self, _card: &RaisedCard) -> bool {
+        false
+    }
     #[cfg(windows)]
     fn check_remote_pending(&self, _card: &RaisedCard) -> bool {
         false
@@ -106,6 +120,8 @@ impl ConsentEffects for SingleUseEffects {
 /// consent creation so an answer cannot overtake a held call's custody write.
 pub struct ConsentDrain {
     effects: Mutex<HashMap<CardKind, Arc<dyn ConsentEffects>>>,
+    own: own_cards::Reader,
+    pub(crate) history: crate::removal_reports::Reports,
 }
 
 impl Default for ConsentDrain {
@@ -116,11 +132,20 @@ impl Default for ConsentDrain {
                 (CardKind::LoginImport, Arc::clone(&login)),
                 (CardKind::LoginCapture, login),
             ])),
+            own: own_cards::Reader::default(),
+            history: Default::default(),
         }
     }
 }
 
 impl ConsentDrain {
+    pub(crate) fn production() -> Self {
+        Self {
+            history: crate::removal_reports::Reports::production(),
+            ..Self::default()
+        }
+    }
+
     /// Register the flow's adapter before it can raise cards of this kind.
     /// Unregistered kinds are left unapplied and unacknowledged, so a flow wired
     /// later can still receive their answers.
@@ -139,7 +164,7 @@ impl ConsentDrain {
         &self,
         desk: &ConsentDesk,
         live: &LiveCall,
-        calls: Option<&crate::journal::call_records::CallRecords>,
+        calls: Option<&CallRecords>,
     ) -> Result<DrainReport, Ending> {
         self.run_with_ability(desk, live, calls, None).await
     }
@@ -148,11 +173,19 @@ impl ConsentDrain {
         &self,
         desk: &ConsentDesk,
         live: &LiveCall,
-        calls: Option<&crate::journal::call_records::CallRecords>,
+        calls: Option<&CallRecords>,
         ability: Option<&dyn AbilityAnswers>,
     ) -> Result<DrainReport, Ending> {
+        self.history.look();
+        if desk.reads_own_cards() && has_work(desk, live, calls, ability.is_some()) {
+            // Approvals can have gone back a version. Then this session reads for
+            // itself, below.
+            if let Some(report) = Box::pin(self.run_own(desk, Some(live), calls, ability)).await? {
+                return Ok(report);
+            }
+        }
         let lock = desk.settlement_lock(live.session());
-        let _pass = lock.lock().await;
+        let pass = lock.lock().await;
         // An empty in-memory list does not mean there are no answers if the
         // file couldn't be read on startup.
         desk.require_registry()
@@ -161,17 +194,23 @@ impl ConsentDrain {
         if ability.is_none() {
             cards.retain(|card| card.kind != CardKind::AbilityTurnOn);
         }
-        let owed = cards.is_empty()
-            && (desk.owes_ack_for(live, ability.is_some())
-                || calls.is_some_and(|calls| calls.has_pending_consents()));
-        if cards.is_empty() && !desk.has_pending_reports() && !owed {
+        if !has_work(desk, live, calls, ability.is_some()) {
             return Ok(DrainReport::default());
         }
+        let owed = owes_look(desk, live, calls, ability.is_some());
         let effects = self.effects.lock().unwrap().clone();
         let mut session = desk
             .session(live)
             .await
             .map_err(|error| Ending::of_refusal(&error))?;
+        if desk.reads_own_cards() {
+            // The route just said that the module may read for all sessions. From
+            // here on only that reader does.
+            drop(session);
+            drop(pass);
+            let report = Box::pin(self.run_own(desk, Some(live), calls, ability)).await?;
+            return Ok(report.unwrap_or_default());
+        }
         if cards.is_empty() && !owed {
             return Ok(DrainReport::default());
         }
@@ -179,84 +218,18 @@ impl ConsentDrain {
         // here, or were already settled.
         let mut answerable = Vec::new();
         let mut failed_withdrawals = Vec::new();
-        // No call records are in scope here, so a card forgotten in this pass
-        // settles the calls suspended on it explicitly.
-        let settle_forgotten = |id: &str| {
-            use crate::journal::call_records::ConsentEnding;
-            if let Some(calls) = calls.filter(|_| desk.raised(id).is_none()) {
-                let _ = calls.finish_consent(id, ConsentEnding::Withdrawn, crate::wall_clock_ms());
-            }
-        };
         for card in &cards {
-            let Some(adapter) = effects.get(&card.kind) else {
-                // Absence of an adapter is not proof of a lost pending record.
-                continue;
-            };
-            #[cfg(windows)]
-            if adapter.check_remote_pending(card) {
-                use crate::cingulate_client::wire::CardState;
-                // Only an admitted route can check a saved card with Cingulate.
-                // An answered grant still needs settlement from the feed.
-                match session.get(&card.elicitation_id).await {
-                    Ok(record)
-                        if record.elicitation_id == card.elicitation_id
-                            && record.state == CardState::Expired =>
-                    {
-                        adapter.discard_pending(card)
-                    }
-                    Ok(record)
-                        if record.elicitation_id == card.elicitation_id
-                            && record.state == CardState::Withdrawn =>
-                    {
-                        adapter.discard_pending(card);
-                        desk.forget(std::slice::from_ref(&card.elicitation_id));
-                    }
-                    Err(Ending::NoAnswer) => {
-                        adapter.discard_pending(card);
-                        desk.forget(std::slice::from_ref(&card.elicitation_id));
-                    }
-                    _ => {}
-                }
-                settle_forgotten(&card.elicitation_id);
-                answerable.push(card.clone());
-                continue;
-            }
-            #[cfg(target_os = "linux")]
-            let accessibility_offer =
-                crate::computer_grants::linux_accessibility::pending_offer(card);
-            #[cfg(not(target_os = "linux"))]
-            let accessibility_offer = false;
-            if card.kind.single_use()
-                || card.lifecycle.deferred_use
-                || adapter.has_pending(card)
-                || accessibility_offer
+            if sweep_card(
+                &effects,
+                &mut session,
+                desk,
+                calls,
+                card,
+                &mut failed_withdrawals,
+            )
+            .await?
             {
                 answerable.push(card.clone());
-                continue;
-            }
-            let record = match session.get(&card.elicitation_id).await {
-                Ok(record) => record,
-                // Cingulate drops a settled card a day after its answer. No
-                // answer to it can be read any more, and keeping it here would
-                // end this pass before the feed at every later call, so that
-                // no other late answer of the conversation would ever count.
-                Err(Ending::NoAnswer) => {
-                    desk.forget(std::slice::from_ref(&card.elicitation_id));
-                    settle_forgotten(&card.elicitation_id);
-                    continue;
-                }
-                Err(ending) => return Err(ending),
-            };
-            if !record.is_settled() {
-                // If withdrawal races an answer, keep the settled card for the
-                // answer feed to acknowledge without minting a permission.
-                // withdraw forgets cards refused as NotOwner or NotFound.
-                if session.withdraw(&card.elicitation_id).await.is_err()
-                    && desk.raised(&card.elicitation_id).is_some()
-                {
-                    failed_withdrawals.push(card.elicitation_id.clone());
-                }
-                settle_forgotten(&card.elicitation_id);
             }
         }
         if let Some(calls) = calls {
@@ -264,6 +237,143 @@ impl ConsentDrain {
             // this pass and one still open is announced when it is answered.
             session.detach_ended_programs(&answerable, calls).await;
         }
+        Pass {
+            effects: &effects,
+            desk,
+            calls,
+        }
+        .read(&mut session, ability, failed_withdrawals)
+        .await
+    }
+}
+
+/// Whether Approvals owes this session something although none of its cards is
+/// open: an acknowledgement, or an answer for a program that is still held.
+fn owes_look(
+    desk: &ConsentDesk,
+    live: &LiveCall,
+    calls: Option<&CallRecords>,
+    ability: bool,
+) -> bool {
+    desk.owes_ack_for(live, ability) || calls.is_some_and(CallRecords::has_pending_consents)
+}
+
+/// Whether a call of this session has a reason to open a route.
+fn has_work(
+    desk: &ConsentDesk,
+    live: &LiveCall,
+    calls: Option<&CallRecords>,
+    ability: bool,
+) -> bool {
+    desk.unapplied_for(live)
+        .iter()
+        .any(|card| ability || card.kind != CardKind::AbilityTurnOn)
+        || desk.has_pending_reports()
+        || owes_look(desk, live, calls, ability)
+}
+
+/// Whether the answer to this card can still have an effect. A card that lost what
+/// it was about is taken back, so that nobody answers it for nothing.
+async fn sweep_card(
+    effects: &HashMap<CardKind, Arc<dyn ConsentEffects>>,
+    session: &mut DeskSession<'_>,
+    desk: &ConsentDesk,
+    calls: Option<&CallRecords>,
+    card: &RaisedCard,
+    failed_withdrawals: &mut Vec<String>,
+) -> Result<bool, Ending> {
+    // A card forgotten here settles the calls suspended on it explicitly, because
+    // the desk knows of no call records.
+    let settle_forgotten = |id: &str| {
+        use crate::journal::call_records::ConsentEnding;
+        if let Some(calls) = calls.filter(|_| desk.raised(id).is_none()) {
+            let _ = calls.finish_consent(id, ConsentEnding::Withdrawn, crate::wall_clock_ms());
+        }
+    };
+    let Some(adapter) = effects.get(&card.kind) else {
+        // Absence of an adapter is not proof of a lost pending record.
+        return Ok(false);
+    };
+    #[cfg(windows)]
+    if adapter.check_remote_pending(card) {
+        use crate::cingulate_client::wire::CardState;
+        // Only an admitted route can check a saved card with Cingulate.
+        // An answered grant still needs settlement from the feed.
+        match session.get(&card.elicitation_id).await {
+            Ok(record)
+                if record.elicitation_id == card.elicitation_id
+                    && record.state == CardState::Expired =>
+            {
+                adapter.discard_pending(card)
+            }
+            Ok(record)
+                if record.elicitation_id == card.elicitation_id
+                    && record.state == CardState::Withdrawn =>
+            {
+                adapter.discard_pending(card);
+                desk.forget(std::slice::from_ref(&card.elicitation_id));
+            }
+            Err(Ending::NoAnswer) => {
+                adapter.discard_pending(card);
+                desk.forget(std::slice::from_ref(&card.elicitation_id));
+            }
+            _ => {}
+        }
+        settle_forgotten(&card.elicitation_id);
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    let accessibility_offer = crate::computer_grants::linux_accessibility::pending_offer(card);
+    #[cfg(not(target_os = "linux"))]
+    let accessibility_offer = false;
+    if card.kind.single_use()
+        || card.lifecycle.deferred_use
+        || accessibility_offer
+        || adapter.has_pending(card)
+        || (desk.reads_own_cards() && adapter.restore(card))
+    {
+        return Ok(true);
+    }
+    let record = match session.get(&card.elicitation_id).await {
+        Ok(record) => record,
+        // Cingulate drops a settled card a day after its answer. No
+        // answer to it can be read any more, and keeping it here would
+        // end this pass before the feed at every later call, so that
+        // no other late answer of the conversation would ever count.
+        Err(Ending::NoAnswer) => {
+            desk.forget(std::slice::from_ref(&card.elicitation_id));
+            settle_forgotten(&card.elicitation_id);
+            return Ok(false);
+        }
+        Err(ending) => return Err(ending),
+    };
+    if !record.is_settled() {
+        // If withdrawal races an answer, keep the settled card for the
+        // answer feed to acknowledge without minting a permission.
+        // withdraw forgets cards refused as NotOwner or NotFound.
+        if session.withdraw(&card.elicitation_id).await.is_err()
+            && desk.raised(&card.elicitation_id).is_some()
+        {
+            failed_withdrawals.push(card.elicitation_id.clone());
+        }
+        settle_forgotten(&card.elicitation_id);
+    }
+    Ok(false)
+}
+
+impl Pass<'_> {
+    /// Apply the answers that this route may read, and acknowledge them.
+    async fn read(
+        &self,
+        session: &mut DeskSession<'_>,
+        ability: Option<&dyn AbilityAnswers>,
+        failed_withdrawals: Vec<String>,
+    ) -> Result<DrainReport, Ending> {
+        let Self {
+            effects,
+            desk,
+            calls,
+        } = *self;
         let mut completions = Vec::new();
         let result = session
             .drain_answers_with_ability(
@@ -271,7 +381,10 @@ impl ConsentDrain {
                     let adapter = effects.get(&card.kind).ok_or_else(|| {
                         ApplyFailed("the card's flow has not registered a consent adapter".into())
                     })?;
-                    if !card.kind.single_use() && !adapter.has_pending(card) {
+                    if !card.kind.single_use()
+                        && !adapter.has_pending(card)
+                        && !(desk.reads_own_cards() && adapter.restore(card))
+                    {
                         // A signed permission needs nothing from before a restart.
                         crate::browser_consent::note_enclosed(desk, record);
                         return Ok(match record.enclosed {
@@ -306,11 +419,7 @@ impl ConsentDrain {
                     Ok(())
                 },
                 ability,
-                Some(&Pass {
-                    effects: &effects,
-                    desk,
-                    calls,
-                }),
+                Some(self),
             )
             .await;
         // A caller that lost the settlement election may now use the stored
@@ -351,6 +460,8 @@ pub(crate) async fn detach_ended_programs(planes: &Planes, live: &LiveCall) {
 
 pub(crate) fn forget_session(planes: &Planes, session: &SessionKey) {
     let _ = planes.consent.forget_session(session);
+    // Some of its cards have to be taken back.
+    planes.consent_drain.look();
     #[cfg(windows)]
     planes
         .management
@@ -362,6 +473,7 @@ pub(crate) fn forget_sessions_before(planes: &Planes, stamp: &subc_protocol::sco
     let _ = planes
         .consent
         .forget_sessions_before(&owner, &stamp.scope_ref, stamp.scope_epoch);
+    planes.consent_drain.look();
     #[cfg(windows)]
     planes.management.end_windows_rebind_sessions(|session| {
         session.precedes(&owner, &stamp.scope_ref, stamp.scope_epoch)

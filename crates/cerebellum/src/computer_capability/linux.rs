@@ -10,7 +10,7 @@ use std::time::Duration;
 use cerebellum_ability::label::{app_name_or_identity, clean_app_identifier, clean_app_name};
 use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::source::{AppStateSource, ElementActionError, ElementHandle};
-use cerebellum_computer::audit::ComputerCapability;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::capture::*;
 use cerebellum_computer::platform::linux::input::{self, bracket, keyboard, Seat, WindowRecord};
 use cerebellum_computer::platform::linux::{self as semantic, picture, pointer, Source};
@@ -31,16 +31,18 @@ use tokio::time::{timeout_at, Instant};
 
 use super::open_app::OpenRequest;
 use super::{
-    computer_audit, permissions, ComputerPlane, ComputerPlaneUnavailable, ResultSchemaEnforcement,
+    permissions, ComputerPlane, ComputerPlaneUnavailable, ResultSchemaEnforcement,
     RunningComputerPlane,
 };
-use super::{JournalStorage, MonotonicClock, Redactor, ServeContext, SeverityTaxonomy};
+use super::{MonotonicClock, ServeContext};
 use super::{APP_UPDATED, APP_UPDATED_REMEDY};
 use crate::computer_grants::{
     AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantAdmission, GrantNeed,
 };
 use crate::management::{AppRefusal, ManagementPlane};
-use crate::{CancelHandle, ComputerReleaseInputs, JournalPersistence};
+#[cfg(test)]
+use crate::JournalPersistence;
+use crate::{CancelHandle, ComputerReleaseInputs};
 
 #[cfg(not(feature = "desk-probe"))]
 macro_rules! desk_step {
@@ -97,7 +99,7 @@ pub(crate) fn compiled_reviews() -> LinuxReleaseInputs {
 pub(crate) fn plane(
     inputs: &ComputerReleaseInputs,
     admitted: Arc<BTreeSet<String>>,
-    journal: JournalPersistence,
+    activity: cerebellum_core::activity::ActivityLog,
 ) -> Result<Arc<RunningComputerPlane>, ComputerPlaneUnavailable> {
     let reviews = &inputs.linux;
     if !LinuxReleaseInputs::GATES
@@ -129,13 +131,12 @@ pub(crate) fn plane(
     .iter()
     .all(|gate| reviews.bound(gate));
     let session = Arc::new(session);
-    let audit = computer_audit(journal)?;
     let driver_session = Arc::clone(&session);
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-        audit,
         ResultSchemaEnforcement::Withhold,
         move || driver_session.driver(),
     )
+    .with_activity(activity)
     .with_app_state_source(Arc::new(Source(session.clone())))
     .with_fronting_bracket_admitted(app_use_fronting)
     .with_app_use_fronting_admitted(app_use_fronting)
@@ -146,6 +147,11 @@ pub(crate) fn plane(
         linux_session: Some(session),
         ..plane
     }))
+}
+
+#[cfg(test)]
+pub(crate) fn driver_for_scripted_app_state() -> LinuxDriver {
+    Arc::new(LinuxSession::new(false, Arc::default())).driver()
 }
 
 // Bound both contention for the latch and all endpoint discovery. A call can
@@ -591,6 +597,10 @@ impl LinuxSession {
                     hidden_app_remedy(self.accessibility_switch().await, can_ask, false)
                 {
                     refusal["remedy"] = json!(note);
+                } else if !cerebellum_linux::identity::is_subject(target.trim()) {
+                    // Nothing says that an app of this name exists, so "start
+                    // it" would send the agent the wrong way.
+                    *refusal = super::target_resolution::not_named(target.trim());
                 }
             }
         }
@@ -624,7 +634,13 @@ impl LinuxSession {
                             .as_ref()
                             .is_some_and(|grant| grant.bundle_identity == target)
                     } else {
+                        // "gnome-clocks" is the package of the app that calls itself Clocks.
                         app.name.eq_ignore_ascii_case(&target)
+                            || app.grant.as_ref().is_some_and(|grant| {
+                                cerebellum_linux::identity::is_package_subject(&grant.bundle_identity)
+                                    && grant.bundle_identity.split_once(':').map(|(_, name)| name)
+                                        == Some(target.as_str())
+                            })
                     }
                 })
                 .collect();
@@ -1651,12 +1667,9 @@ impl AppCode for LaunchPackageCode {
     }
 }
 
-impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+impl<B, D> ComputerPlane<B, D>
 where
     B: CaptureBackend + Send + 'static,
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
     pub(super) async fn serve_linux_open_app<C: MonotonicClock>(
@@ -1726,21 +1739,19 @@ where
                 return json!({"outcome":"ambiguous_app", "target":request.target, "remedy":"use a unique desktop file ID"})
             }
             Ok(Err(LaunchRefusal::Identity(IdentityRefusal::OperatorAppBlocked))) => {
-                return self
-                    .operator_app_refused(context.grantee, &request.target)
-                    .await
+                return super::operator_apps::refusal();
             }
             Ok(Err(reason)) => return launch_failure(reason.reason()),
             Err(_) => return launch_failure("backend_unavailable"),
         };
         let name = snapshot.name().to_owned();
         let subject = snapshot.subject().to_owned();
+        let work = super::quarantine::CallWork::current();
+        work.note_app(&subject);
         if super::operator_apps::title_names_operator_app(&name)
             || super::operator_apps::identity_blocked(&subject)
         {
-            return self
-                .operator_app_refused(context.grantee, &request.target)
-                .await;
+            return super::operator_apps::refusal();
         }
         if request.url.is_some() {
             return launch_failure("launch_entry_unsupported");
@@ -1773,27 +1784,21 @@ where
             } else {
                 None
             };
-        let work = super::quarantine::CallWork::current();
         let latch = super::open_app::arm_launch(&work, &context.cancel);
-        let reservation = match super::open_app::reserve_open_app_audit(
-            &self.audit,
-            work.clone(),
-            context.identity,
-            br#"{"outcome":"dispatch_stopped"}"#,
-        )
-        .await
-        {
-            Ok(token) => token,
-            Err(reply) => return reply,
-        };
+        let check = super::open_app::LaunchCheck::capture(work.clone(), &context);
+        if !super::open_app::launch_live(&work, &context.cancel, work.dispatch_deadline()) {
+            return super::open_app::stopped_launch_reply(&context.cancel);
+        }
         let session = session.clone();
         let cancel = context.cancel.clone();
         let launch_work = work.clone();
         let launch_deadline = work.dispatch_deadline();
         let launch_latch = latch.clone();
-        let launch_name = name.clone();
-        let launch_subject = subject.clone();
-        let launch = move |reservation: &mut super::open_app::OpenAppReservation<R, T, S>| {
+        let opening = tokio::task::spawn_blocking(move || {
+            let admit = || {
+                let leave = check.admit(None)?;
+                launch_latch.start().then_some(leave)
+            };
             let run = || {
                 if !super::open_app::launch_live(&launch_work, &cancel, launch_deadline) {
                     launch_latch.stop();
@@ -1801,7 +1806,8 @@ where
                 }
                 #[cfg(test)]
                 if let Some(spawns) = &session.launch_spawns_for_test {
-                    spawns.fetch_add(1, AtomicOrdering::Relaxed);
+                    let leave = admit().ok_or("cancelled")?;
+                    check.effect(leave, || spawns.fetch_add(1, AtomicOrdering::Relaxed));
                     return Err("backend_unavailable");
                 }
                 let runtime = tokio::runtime::Handle::current();
@@ -1826,54 +1832,27 @@ where
                             }
                         })
                     },
-                    launch::ReleaseAdmission::new(|| {
-                        super::open_app::start_launch(
-                            &launch_latch,
-                            &launch_work,
-                            &cancel,
-                            launch_deadline,
-                        )
+                    launch::ReleaseAdmission::new(|detach| {
+                        let Some(leave) = admit() else {
+                            return Ok(false);
+                        };
+                        check.effect(leave, detach).map(|()| true)
                     }),
                 )
             };
             let opened = run();
             launch_latch.complete();
-            let mut summary = match &opened {
-                // This worker has released the child, but only the settle task
-                // can tell whether it remained running. Keep that distinction
-                // if the runtime drops the result before settlement.
-                Ok(_) => json!({"outcome":"dispatch_outcome_unknown","detail":{"dispatched":true}}),
-                Err(reason) => json!({"outcome":launch_failure(reason)["outcome"]}),
-            };
-            summary["app"] = json!({"name":launch_name,"bundle_identity":launch_subject});
-            reservation.known_outcome(&summary);
             opened
-        };
-        let opening = match reservation.submit(latch, &work, &context.cancel, launch) {
-            Ok(opening) => opening,
-            Err(reservation) => return reservation.stop(work, &context.cancel).await,
-        };
-        // The native worker hands its reservation to the settle task, which
-        // continues to observe the child if the route stops waiting for it.
+        });
+        // Continue observing the released child if the route stops waiting.
         let mut reply = tokio::spawn(async move {
             let _work = work;
-            let (reservation, mut reply) = match opening.await {
-                Ok((reservation, Ok(child))) => {
-                    (Some(reservation), launch_settle_reply(child.settle().await))
-                }
-                Ok((reservation, Err(reason))) => (Some(reservation), launch_failure(reason)),
-                Err(_) => (None, launch_failure("backend_unavailable")),
-            };
-            let summary =
-                json!({"app":{"name":name,"bundle_identity":subject},"outcome":reply["outcome"]});
-            if let Some(reservation) = reservation {
-                reservation
-                    .finish(launch_deadline, summary, &mut reply, false)
-                    .await;
-            } else {
-                super::open_app::apply_open_app_audit(&summary, &mut reply, false, false);
+            match opening.await {
+                Ok(Ok(child)) => launch_settle_reply(child.settle().await),
+                Ok(Err(reason)) => launch_failure(reason),
+                Err(_) if latch.started() => launch_settle_reply(launch::Settle::Unknown),
+                Err(_) => launch_failure("backend_unavailable"),
             }
-            reply
         })
         .await
         .unwrap_or_else(|_| launch_failure("backend_unavailable"));
@@ -1989,42 +1968,30 @@ pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn poll_wait<R, T, S>(
+pub(super) async fn poll_wait(
     session: Arc<LinuxSession>,
-    audit: super::SharedAudit<R, T, S>,
     work: super::quarantine::CallWork,
-    identity: cerebellum_core::journal::JournalIdentity,
     grant: ProcessGrant,
     predicate: cerebellum_computer::dispatch::post_condition::PostCondition,
     timeout_ms: u64,
     cancel: CancelHandle,
     admission: GrantAdmission,
-) -> Value
-where
-    R: cerebellum_core::journal::Redactor + Send + 'static,
-    T: cerebellum_core::journal::SeverityTaxonomy + Send + 'static,
-    S: cerebellum_core::journal::JournalStorage + Send + 'static,
-{
+) -> Value {
     use cerebellum_computer::dispatch::{wait_until_predicate, PlatformPredicatePoller};
-    let mut token = super::audit_thread::token(audit, work.gate(), work.dispatch_deadline());
     match tokio::task::spawn_blocking(move || {
         let _ax = work.bound_ax();
-        let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
-        let lock_work = work.clone();
-        token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
-            let mut poller = PlatformPredicatePoller::new(
-                session.driver(),
-                grant.clone(),
-                Box::new(move || lock_work.screen_locked()),
-            );
-            wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
-                cancel.is_cancelled()
-            })
+        let mut poller = PlatformPredicatePoller::new(
+            session.driver(),
+            grant,
+            Box::new(move || work.screen_locked()),
+        );
+        wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
+            cancel.is_cancelled()
         })
     })
     .await
     {
-        Ok(Ok(result)) => {
+        Ok(result) => {
             let terminal_reason = match &result.evidence {
                 cerebellum_computer::dispatch::WaitEvidence::Indeterminate { reason, .. }
                     if matches!(
@@ -2934,14 +2901,16 @@ impl PlatformDriver for LinuxDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
-        self.dispatch_per_pid_paced(request, Duration::ZERO, cancelled)
+        self.dispatch_per_pid_paced(leave, request, Duration::ZERO, cancelled)
     }
 
     fn dispatch_per_pid_paced(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         interval: Duration,
         cancelled: &dyn Fn() -> bool,
@@ -2956,6 +2925,7 @@ impl PlatformDriver for LinuxDriver {
 
     fn dispatch_fronted(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: FrontedDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<cerebellum_computer::dispatch::BracketReport, DriverError> {
@@ -3008,6 +2978,7 @@ impl PlatformDriver for LinuxDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         let (resolved, handle) = self
@@ -3097,6 +3068,7 @@ impl PlatformDriver for LinuxDriver {
 
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -3577,10 +3549,8 @@ mod tests {
             JournalPersistence::Isolated,
         );
         planes.computer_admitted = Arc::clone(&session.admitted);
-        let audit = computer_audit(JournalPersistence::Isolated).unwrap();
         let session = Arc::new(session);
         let refusing_plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
-            audit,
             ResultSchemaEnforcement::Withhold,
             {
                 let session = session.clone();
@@ -4298,7 +4268,7 @@ mod tests {
         planes.computer = plane(
             &inputs,
             Arc::clone(&planes.computer_admitted),
-            JournalPersistence::Isolated,
+            planes.activity.clone(),
         );
         assert!(matches!(
             planes.computer,
@@ -4336,7 +4306,7 @@ mod tests {
             planes.computer = plane(
                 &inputs,
                 Arc::clone(&planes.computer_admitted),
-                JournalPersistence::Isolated,
+                planes.activity.clone(),
             );
             assert!(
                 planes.computer.is_ok(),

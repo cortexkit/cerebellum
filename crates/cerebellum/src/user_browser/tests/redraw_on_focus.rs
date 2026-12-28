@@ -19,6 +19,9 @@ pub(super) struct Script {
     drop_hold_after: Option<usize>,
     /// Replace the rows just before these plans, counted from the preparation.
     redraw_at: Vec<usize>,
+    /// Simulate a redraw after the last hit but before the guard sees the press.
+    stop_presses: usize,
+    redraw_on_dom_focus: bool,
     /// How often the page has replaced its rows.
     redraws: u64,
     released: usize,
@@ -113,6 +116,18 @@ pub(super) fn before(
                 state.redraw.emulated = false;
                 return Some(Err("element_intercepted".into()));
             }
+            if params["clickTarget"]["approvedBackendNodeId"].is_u64()
+                && state.redraw.stop_presses > 0
+            {
+                state.redraw.stop_presses -= 1;
+                redraw(state);
+                state.commands.push(plan.clone());
+                state
+                    .refusals
+                    .insert("target_moved", json!({"reason":"target_moved"}));
+                after(state, plan);
+                return Some(Err("target_moved".into()));
+            }
             if params["backendNodeId"]
                 .as_u64()
                 .is_some_and(|backend| !has_node(state, backend))
@@ -142,6 +157,16 @@ fn focus(state: &mut DoubleState, commands: &[Value]) {
 
 /// After a plan ran.
 pub(super) fn after(state: &mut DoubleState, plan: &Value) {
+    if state.redraw.redraw_on_dom_focus
+        && plan["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|command| command["method"] == "DOM.focus")
+    {
+        state.redraw.redraw_on_dom_focus = false;
+        redraw(state);
+    }
     if plan["action"] != "cdp" {
         return;
     }
@@ -307,6 +332,61 @@ impl Devices {
 }
 
 #[tokio::test]
+async fn reused_user_browser_entry_is_refused_without_dispatching_input() {
+    let device = Devices::open(|generation| {
+        let label = if generation == 0 {
+            "Acme 12"
+        } else {
+            "Beta 24"
+        };
+        table(0, &[row(label, "Stop"), row("Cypress 3", "Stop")], None)
+    })
+    .await;
+    // Giving the debugger focus reuses the same row for a different entry.
+    let reply = device.stop().await;
+    assert_eq!(reply["outcome"], "refused", "{reply}");
+    assert_eq!(reply["reason"], "target_changed", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(
+        remedy.contains("Acme 12") && remedy.contains("Beta 24"),
+        "{remedy}"
+    );
+    assert!(device.pressed().is_empty());
+    assert!(device.state().inputs.is_empty());
+}
+
+#[tokio::test]
+async fn reused_user_browser_entry_after_focus_does_not_clear_or_type() {
+    let page = Devices::open(|generation| {
+        let label = if generation < 2 { "Acme 12" } else { "Beta 24" };
+        table(0, &[note(label), note("Cypress 3")], None)
+    })
+    .await;
+    page.state().redraw.redraw_on_dom_focus = true;
+    let (reply, _) = page
+        .fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"type","tab":page.tab,
+        "ref":reference(&page.snapshot, "Note"),"text":"desk","clear_first":true}),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(
+        remedy.contains("Acme 12") && remedy.contains("Beta 24") && remedy.contains("Don't repeat"),
+        "{reply}"
+    );
+    let state = page.state();
+    assert_eq!(state.inputs, ["DOM.focus"]);
+    assert!(state.typed_value.is_empty());
+}
+
+#[tokio::test]
 async fn a_row_replaced_when_the_page_gets_focus_is_clicked_in_its_new_place() {
     let page = Devices::open(|count| table(count, &devices(), None)).await;
     let reply = page.stop().await;
@@ -338,6 +418,56 @@ async fn a_row_replaced_when_the_page_gets_focus_is_clicked_in_its_new_place() {
         .unwrap();
     assert!(click_regressions::focus_only(first), "{first}");
     assert!(first["navigation_guard"]["settle"]["ms"].as_u64().unwrap() <= 2000);
+}
+
+#[tokio::test]
+async fn press_guard_retries_a_redrawn_row_once() {
+    let page = Devices::open(|count| table(u64::from(count > 1), &devices(), None)).await;
+    page.state().redraw.stop_presses = 1;
+    let reply = page.stop().await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(page.pressed(), [1004, 2004]);
+    assert_eq!(
+        page.state().inputs.len(),
+        2,
+        "only the second pair reached a control"
+    );
+}
+
+#[tokio::test]
+async fn press_guard_refuses_without_effect_after_two_stopped_attempts() {
+    let page = Devices::open(|count| table(u64::from(count > 1), &devices(), None)).await;
+    page.state().redraw.stop_presses = 2;
+    let reply = page.stop().await;
+    assert_eq!(reply["outcome"], "refused", "{reply}");
+    assert_eq!(reply["reason"], "target_moved", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        crate::tool_result::refusal_text::TARGET_MOVED
+    );
+    assert_eq!(page.pressed(), [1004, 2004]);
+    assert!(page.state().inputs.is_empty());
+}
+
+#[tokio::test]
+async fn press_guard_is_omitted_for_older_extension_contracts() {
+    let page = Devices::open(|_| table(0, &devices(), None)).await;
+    for revision in 42..=44 {
+        page.state().extension_revision = Some(Some(revision));
+        let reply = page.stop().await;
+        assert_eq!(reply["outcome"], "ok", "{revision}: {reply}");
+    }
+    assert_eq!(page.pressed(), [1004, 1004, 1004]);
+    assert!(page
+        .state()
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .all(|step| step["params"]["clickTarget"]
+            .get("approvedBackendNodeId")
+            .is_none()));
 }
 
 #[tokio::test]

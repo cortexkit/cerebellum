@@ -23,7 +23,7 @@ pub(crate) fn email(key: &str) -> Resource {
     }
 }
 
-/// "Always allow emails to …" from this address.
+/// "Send, and always allow this Fonso to email …" from this address.
 pub(crate) fn sending(agent: &str, sender: &str, to: &str) -> RowInput {
     RowInput {
         holder: Holder::Agent {

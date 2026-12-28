@@ -11,8 +11,6 @@ use journal::call_records::{
 use login_capture::test_support::{fixture, BlockingGate, Fixture};
 use std::sync::atomic::Ordering;
 
-const CREDENTIAL: &str = "cookie:ollama.com:work";
-
 fn cancel_frame(corr: u64) -> Frame {
     Frame::build_with_version(
         subc_protocol::PROTOCOL_VERSION,
@@ -26,31 +24,24 @@ fn cancel_frame(corr: u64) -> Frame {
     .unwrap()
 }
 
-/// The outcome of this credential's capture audit row, once it is written.
-/// The row is written when the capture has ended, however it ended.
-async fn capture_audit_outcome(planes: &Planes) -> String {
+/// Wait for the capture's cancellation to appear in the activity stream.
+pub(super) async fn wait_for_cancelled_capture(planes: &Planes) {
     tokio::time::timeout(HANG_GUARD, async {
         loop {
-            let export = planes.browser.journal_export_for_test().await;
-            let outcome = export.lines().find_map(|line| {
-                let entry: journal::JournalEntry = serde_json::from_str(line).ok()?;
-                match entry.payload {
-                    Some(journal::JournalPayload::LoginCapture(payload))
-                        if payload.credential_id == CREDENTIAL =>
-                    {
-                        Some(payload.outcome)
-                    }
-                    _ => None,
-                }
-            });
-            if let Some(outcome) = outcome {
-                return outcome;
+            let log = planes.activity_lines_for_test();
+            if log.contains("\"how\":\"cancelled\"") {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("the capture ends and records itself")
+    .unwrap_or_else(|_| {
+        panic!(
+            "no end of the capture in:\n{}",
+            planes.activity_lines_for_test()
+        )
+    })
 }
 
 async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
@@ -118,7 +109,7 @@ async fn a_cancel_during_the_browser_launch_ends_the_capture_before_presenting()
     assert_eq!(reply, json!({"context":null,"outcome":"cancelled"}));
 
     gate.open();
-    assert_eq!(capture_audit_outcome(&planes).await, "cancelled");
+    wait_for_cancelled_capture(&planes).await;
     let events = fixture.events.snapshot();
     assert!(
         !events
@@ -157,7 +148,7 @@ async fn a_capture_of_a_deleted_fonso_ends_without_storing_a_login() {
     crate::deleted_fonso::remove_for_test(&planes, &agent).await;
     gate.open();
 
-    assert_eq!(capture_audit_outcome(&planes).await, "cancelled");
+    wait_for_cancelled_capture(&planes).await;
     assert_nothing_stored_and_profile_gone(&fixture);
 }
 
@@ -234,7 +225,7 @@ async fn a_cancel_while_the_hold_is_saved_settles_it_interrupted_and_stores_noth
     let reply: Value = serde_json::from_slice(&next_frame(&mut rx).await.body).unwrap();
     assert_eq!(reply, json!({"context":null,"outcome":"cancelled"}));
 
-    assert_eq!(capture_audit_outcome(&planes).await, "cancelled");
+    wait_for_cancelled_capture(&planes).await;
     let late = capture_stored_late(&planes, 362).await;
     assert_eq!(late["result"]["outcome"], "handoff_interrupted", "{late}");
     let events = fixture.events.snapshot();

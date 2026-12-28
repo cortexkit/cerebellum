@@ -1,26 +1,15 @@
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cerebellum::computer_grants::{
     AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantCaller, QuestionCarrier,
 };
 use cerebellum::management::{ManagementPlane, TargetResolver};
-use cerebellum_computer::audit::ComputerAudit;
 use cerebellum_computer::capture::{
     BackendError, CaptureArtifact, CaptureBackend, EnumeratedWindow, WindowFrame,
 };
-use cerebellum_computer::capture_custody::{
-    CaptureCustody, CaptureGrant, CaptureScope, CustodyBounds, InMemoryCustodyStorage,
-    InMemoryGrantAuthority,
-};
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use cerebellum_core::identity::SessionKind;
-use cerebellum_core::journal::{
-    DurableState, EffectClass, InMemoryJournalStorage, IoDiagnostic, IsolationClass, JournalConfig,
-    JournalIdentity, JournalStorage, ObservabilityClass, Redactor, SeverityInputs, SeverityRecord,
-    StorageError, ValidatedSeverityTaxonomy,
-};
+use cerebellum_core::journal::JournalIdentity;
 use serde_json::{json, Value};
 
 pub const GRANTEE: &str = "pj-example";
@@ -47,65 +36,6 @@ pub fn live_permissions() -> cerebellum_computer::platform::PermissionLivenessRe
     )
 }
 
-#[derive(Clone)]
-pub struct TestRedactor;
-
-impl Redactor for TestRedactor {
-    fn available(&self) -> bool {
-        true
-    }
-
-    fn redact(
-        &self,
-        input: &str,
-        _max_bytes: usize,
-    ) -> Result<String, cerebellum_core::journal::RedactionUnavailable> {
-        Ok(input.replace("secret", "[REDACTED]"))
-    }
-}
-
-fn taxonomy() -> ValidatedSeverityTaxonomy {
-    let effects = [
-        EffectClass::Read,
-        EffectClass::Mutate,
-        EffectClass::Authorize,
-    ];
-    let isolations = [
-        IsolationClass::ResourceScoped,
-        IsolationClass::OwnerScoped,
-        IsolationClass::Uncontained,
-    ];
-    let observations = [
-        ObservabilityClass::HumanObserved,
-        ObservabilityClass::HumanUnobserved,
-    ];
-    ValidatedSeverityTaxonomy::new(
-        "computer-test-v1",
-        effects.into_iter().flat_map(move |effect| {
-            let isolations = isolations;
-            let observations = observations;
-            isolations.into_iter().flat_map(move |isolation| {
-                let observations = observations;
-                observations.into_iter().map(move |observation| {
-                    (
-                        SeverityInputs {
-                            effect_class: effect,
-                            isolation_class: isolation,
-                            observability_class: observation,
-                        },
-                        SeverityRecord {
-                            tier: if effect == EffectClass::Read { 1 } else { 2 },
-                            credential: false,
-                            financial: effect == EffectClass::Authorize,
-                        },
-                    )
-                })
-            })
-        }),
-    )
-    .unwrap()
-}
-
 pub fn identity() -> JournalIdentity {
     JournalIdentity {
         // These fixtures call the computer plane directly, not through a tool
@@ -122,100 +52,12 @@ pub fn identity() -> JournalIdentity {
     }
 }
 
-fn bounds() -> CustodyBounds {
-    CustodyBounds {
-        maximum_verification_duration_ms: 100,
-        maximum_pin_lifetime_ms: 50,
-        maximum_concurrently_pinned_artifacts: 4,
-        maximum_total_pinned_artifact_bytes: 10_000,
-        maximum_custody_attachment_bytes: 2_000,
-    }
-}
-
-fn custody() -> CaptureCustody {
-    let mut authority = InMemoryGrantAuthority::default();
-    authority.insert(CaptureGrant::new(
-        "grant-1",
-        CaptureScope::PerWindow,
-        0,
-        1_000,
-    ));
-    CaptureCustody::new(bounds(), authority, InMemoryCustodyStorage::new()).unwrap()
-}
-
-pub fn audit() -> ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, InMemoryJournalStorage> {
-    audit_with_storage(InMemoryJournalStorage::new())
-}
-
-/// The same audit, over storage the caller keeps a handle to.
-///
-/// Exposed so a test can read the journal BACK -- cloning
-/// `InMemoryJournalStorage` shares its state -- which is the only way to assert
-/// what a record does NOT contain.
-pub fn audit_with_storage<S: JournalStorage>(
-    storage: S,
-) -> ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, S> {
-    ComputerAudit::new(
-        TestRedactor,
-        taxonomy(),
-        JournalConfig {
-            journal_retention_bytes: 20_000,
-            journal_max_entry_bytes: 4_000,
-        },
-        storage,
-        custody(),
-    )
-    .unwrap()
-}
-
-// Shared by every test binary that includes this module; any one binary uses
-// only part of it, so the parts are allowed to be unused per binary.
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct FailAfterInitialization {
-    saves: Arc<AtomicUsize>,
-}
-
-#[allow(dead_code)]
-impl FailAfterInitialization {
-    pub fn new() -> Self {
-        Self {
-            saves: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub fn failing_audit(
-) -> ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, FailAfterInitialization> {
-    audit_with_storage(FailAfterInitialization::new())
-}
-
-impl JournalStorage for FailAfterInitialization {
-    fn load(&self) -> Result<DurableState, StorageError> {
-        Ok(DurableState::default())
-    }
-
-    fn save(&self, _state: &DurableState) -> Result<(), StorageError> {
-        if self.saves.fetch_add(1, Ordering::SeqCst) == 0 {
-            Ok(())
-        } else {
-            Err(StorageError::TemporaryWrite {
-                path: PathBuf::from("/unwritable/journal.tmp"),
-                source: IoDiagnostic {
-                    kind: std::io::ErrorKind::PermissionDenied,
-                    message: "permission denied".to_string(),
-                },
-            })
-        }
-    }
-
-    fn raise_format(
-        &self,
-        _format: cerebellum_core::format_floor::DurableFormat,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
+pub fn activity_rows(log: &cerebellum_core::activity::ActivityLog) -> Vec<Value> {
+    assert!(log.flush(std::time::Duration::from_secs(1)));
+    log.lines()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("activity line is JSON"))
+        .collect()
 }
 
 /// The Team ID the fixture application is signed by.

@@ -148,81 +148,6 @@ async fn a_peer_without_option_groups_keeps_only_the_legacy_site_choices() {
     }
 }
 
-#[test]
-fn site_card_uses_plain_capability_and_hazard_words() {
-    const REVERSIBLE: &str = "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards";
-    let hazards = BTreeSet::from(HazardClass::ALL);
-    for (tier, expected) in [
-        (authorization::COMPOSE, REVERSIBLE),
-        (authorization::MUTATE_REVERSIBLE, REVERSIBLE),
-        (authorization::MUTATE_DURABLE, "It can open and read pages there and click ordinary buttons and links. It can also submit forms that make lasting changes, such as posting, saving or sending something"),
-    ] {
-        let card = site_question("https://example.com", tier, &hazards, true);
-        let facts = card["params"]["facts"].as_array().unwrap();
-        assert_eq!(facts[0], json!({"label":"Browser", "value":"Your own Chrome, signed in as you"}));
-        assert_eq!(facts[1], json!({"label":"Site", "value":"https://example.com"}));
-        assert_eq!(facts[2], json!({"label":"Can", "value":expected}));
-        assert_eq!(facts[3], json!({"label":"Includes", "value":"submitting sign-in forms; submitting payment forms; submitting forms it can't fully check"}));
-        assert_eq!(facts.len(), 4);
-        assert!(facts.iter().all(|fact| {
-            let value = fact["value"].as_str().unwrap();
-            !value.contains("other sites") && !value.contains("those sites")
-        }));
-    }
-    let card = site_question(
-        "https://example.com",
-        authorization::COMPOSE,
-        &BTreeSet::new(),
-        true,
-    );
-    assert_eq!(card["params"]["facts"].as_array().unwrap().len(), 3);
-}
-
-#[test]
-fn unknown_site_hazard_never_displays_the_token() {
-    assert_eq!(
-        site_hazard_words("unknown_hazard"),
-        "other sensitive actions"
-    );
-}
-
-#[test]
-fn site_grant_option_details_name_every_disclosed_form_risk() {
-    use HazardClass::*;
-
-    for (hazards, detail) in [
-        (&[][..], "Up to filling in forms and other changes that can be undone."),
-        (&[CredentialFormSubmit][..], "Up to filling in and submitting forms, including sign-in forms."),
-        (&[FinancialFormSubmit][..], "Up to filling in and submitting forms, including payment forms."),
-        (&[CredentialFormSubmit, FinancialFormSubmit][..], "Up to filling in and submitting forms, including sign-in and payment forms."),
-        (&[UnverifiedFormContents][..], "Up to filling in forms, including forms it can't fully check."),
-        (&[CredentialFormSubmit, UnverifiedFormContents][..], "Up to filling in and submitting forms, including sign-in forms and forms it can't fully check."),
-        (&[FinancialFormSubmit, UnverifiedFormContents][..], "Up to filling in and submitting forms, including payment forms and forms it can't fully check."),
-        (&HazardClass::ALL[..], "Up to filling in and submitting forms, including sign-in and payment forms and forms it can't fully check."),
-    ] {
-        let card = site_question("https://example.com", 3, &hazards.iter().copied().collect(), true);
-        let options = card["params"]["options"].as_array().unwrap();
-        let grants: Vec<_> = options.iter().filter(|choice| choice["effect"] == "grant").collect();
-        assert_eq!(grants.len(), 2);
-        for grant in grants {
-            assert_eq!(grant["detail"], detail, "{hazards:?}");
-        }
-    }
-}
-
-#[test]
-fn a_lasting_changes_card_keeps_saying_lasting_changes_when_it_names_a_form_risk() {
-    let hazards = [HazardClass::FinancialFormSubmit].into_iter().collect();
-    let card = site_question("https://example.com", 4, &hazards, true);
-    let options = card["params"]["options"].as_array().unwrap();
-    for grant in options.iter().filter(|choice| choice["effect"] == "grant") {
-        assert_eq!(
-            grant["detail"],
-            "Up to making lasting changes, including payment forms."
-        );
-    }
-}
-
 #[tokio::test]
 async fn default_isolated_planes_record_user_browser_answers_in_unified_store() {
     let fixture = Fixture::with_stores(None, None, false);
@@ -260,11 +185,11 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
     assert_eq!(row.max_level, 2);
     assert_eq!(
         cards[0]["options"][0]["label"],
-        "Allow on http://127.0.0.1:53967 for up to 30 minutes"
+        "Allow on http://127.0.0.1:53967 for up to 30 minutes, without subdomains"
     );
     assert_eq!(
         cards[0]["options"][1]["label"],
-        "Always allow on http://127.0.0.1:53967"
+        "Always allow on http://127.0.0.1:53967, without subdomains"
     );
     // An HTTP site keeps its scheme and is never described as HTTPS on 443.
     assert_eq!(
@@ -918,7 +843,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     assert_eq!(first.max_level, 2);
     assert_eq!(
         cards[0]["options"][0]["label"],
-        "Allow on example.com:8443 for up to 30 minutes"
+        "Allow on example.com:8443 for up to 30 minutes, without subdomains"
     );
     let (reply, cards) = fixture
         .call(
@@ -931,7 +856,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     assert_eq!(cards.len(), 1);
     assert_eq!(
         cards[0]["options"][1]["label"],
-        "Always allow on example.com:8443"
+        "Always allow on example.com:8443, without subdomains"
     );
     // An exact site on an unusual port gets no note about port 443.
     assert_eq!(
@@ -1422,6 +1347,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         no_expiry: true,
         secret_use_approval: true,
         card_picks: false,
+        card_pick_layers: false,
         card_presence: false,
         transient_preview_once: false,
         option_presence: false,
@@ -1430,6 +1356,9 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         card_check_setting: false,
         permissions_sign: false,
         option_grant: false,
+        own_cards: false,
+        history_removals: None,
+        card_words: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")
@@ -1835,7 +1764,7 @@ async fn by_level_browse_covers_ordinary_clicks_and_edit_covers_typing() {
         assert_eq!(cards[0]["scope"]["severity_tier"], 2);
         assert_eq!(
             cards[0]["options"][0]["label"],
-            "Allow on example.com for up to 30 minutes"
+            "Allow on example.com for up to 30 minutes, without subdomains"
         );
         assert_eq!(
             cards[0]["options"][0]["detail"],

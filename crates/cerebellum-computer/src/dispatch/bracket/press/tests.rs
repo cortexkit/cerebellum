@@ -192,7 +192,20 @@ impl FrontingBracketHost for PressDesk {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        })
+    }
+    fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
         self.log.push(if pid == TARGET {
             "front"
         } else {
@@ -316,8 +329,11 @@ impl FrontingPressHost for PressDesk {
         }
         Ok(())
     }
-    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool {
-        self.attempt.begin_front_attempt(front_instant_ms)
+    fn front_press_target(&mut self, pid: u32, at: u64) -> Result<bool, FrontingStop> {
+        if !self.attempt.begin_front_attempt(at) {
+            return Err(FrontingStop::CleanupTookObligation);
+        }
+        Ok(self.front_target(pid, &|| false))
     }
     fn front_attempt_returned(&mut self) {
         self.attempt.front_attempt_returned();
@@ -560,10 +576,10 @@ fn a_cancel_after_fronting_presses_nothing_and_still_restores() {
     assert_eq!(desk.finishes, [RestoreStatus::Restored]);
 }
 
-/// Input during the enabled poll stops the run with no press intent, and
+/// Input while waiting for the element to become enabled prevents a press, and
 /// the restore decision still runs and discloses the input.
 #[test]
-fn input_during_the_poll_journals_no_press_and_still_runs_the_restore_decision() {
+fn input_during_the_poll_prevents_a_press_and_still_runs_the_restore_decision() {
     let mut desk = PressDesk::new(vec![StepScript {
         enabled_on_poll: Some(3),
         ..StepScript::disabled_in_background()

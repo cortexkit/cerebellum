@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum-windows"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -127,4 +127,4 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-cortexkit-lease = "=0.1.14"
+cortexkit-lease = "=0.1.16"

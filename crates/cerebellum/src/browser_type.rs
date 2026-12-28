@@ -298,6 +298,7 @@ impl fmt::Debug for ClassificationFingerprint {
 /// frame and page documents, but never the text to be typed.
 #[derive(Clone)]
 pub struct TypeDispatch {
+    pub shown: Option<crate::browser::navigation::shown::Shown>,
     pub identity: crate::snapshot_store::BackendNodeIdentity,
     pub classification: crate::classification::NonTypeClassificationRecord,
     pub frame: Option<crate::snapshot_store::FrameDocument>,
@@ -347,6 +348,10 @@ pub enum BrowserTypeResult {
     StaleSnapshot {
         reason: StaleReason,
     },
+    TargetChanged {
+        remedy: String,
+        focused: bool,
+    },
     AuthorizationDenied,
     NotReady {
         reason_code: String,
@@ -372,6 +377,10 @@ impl BrowserTypeResult {
                     StaleReason::ResolvedNodeChanged => "resolved_node_changed",
                 }}
             }),
+            Self::TargetChanged { remedy, focused } => json!({
+                "outcome": if *focused { "dispatch_outcome_unknown" } else { "target_changed" },
+                "remedy": remedy,
+            }),
             Self::AuthorizationDenied => json!({
                 "outcome": "authorization_denied",
                 "detail": { "reason": "no_grant" }
@@ -392,37 +401,6 @@ impl BrowserTypeResult {
             }),
         }
     }
-}
-
-/// A journal terminal transition emitted by the executor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JournalEvent {
-    Reserved,
-    FinalizeRejected(BrowserTypeResult),
-    CommitDispatched,
-    FinalizeDispatched(BrowserTypeResult),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JournalError {
-    pub reason: String,
-}
-
-impl JournalError {
-    pub fn new(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-        }
-    }
-}
-
-/// The journal interface consumed by `browser.type`. It intentionally contains
-/// no sequence or token construction; those remain values owned by the journal.
-pub trait BrowserTypeJournal {
-    fn reserve(&mut self) -> Result<(), JournalError>;
-    fn finalize_rejected(&mut self, result: &BrowserTypeResult) -> Result<(), JournalError>;
-    fn commit_dispatched(&mut self) -> Result<(), JournalError>;
-    fn finalize_dispatched(&mut self, result: &BrowserTypeResult) -> Result<(), JournalError>;
 }
 
 /// Authorization is called exactly once, after the initial classification and
@@ -458,9 +436,22 @@ impl BrowserTypeAuthorizer for RecordingAuthorizer {
 /// The narrow browser seam required by the ordered type path.
 pub trait BrowserTypeDriver {
     fn observe_type_target(&mut self) -> Result<TypeTarget, TypeDriverError>;
-    fn focus_type_target(&mut self, node_identity: &str) -> Result<(), TypeDriverError>;
-    fn select_type_target_contents(&mut self, node_identity: &str) -> Result<(), TypeDriverError>;
-    fn insert_type_text(&mut self, node_identity: &str, text: &str) -> Result<(), TypeDriverError>;
+    fn focus_type_target(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        node_identity: &str,
+    ) -> Result<(), TypeDriverError>;
+    fn select_type_target_contents(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        node_identity: &str,
+    ) -> Result<(), TypeDriverError>;
+    fn insert_type_text(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        node_identity: &str,
+        text: &str,
+    ) -> Result<(), TypeDriverError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,22 +467,22 @@ impl TypeDriverError {
     }
 }
 
-/// Execute browser.type in the fixed order: reserve, initial verification,
-/// authorization, commit, focus, optional selection, final verification, input,
-/// and dispatched finalization.
+/// Verify the same target before focus and again before inserting text.
 pub struct BrowserTypeExecutor;
 
 impl BrowserTypeExecutor {
-    pub fn execute<D, J, A>(
+    pub fn execute<D, A>(
         driver: &mut D,
-        journal: &mut J,
+        mut admit: impl FnMut() -> Result<
+            cerebellum_computer::dispatch::MayAct,
+            cerebellum_computer::dispatch::MayNotAct,
+        >,
         authorizer: &mut A,
         snapshot: &TypeTarget,
         request: &BrowserTypeRequest,
     ) -> BrowserTypeResult
     where
         D: BrowserTypeDriver,
-        J: BrowserTypeJournal,
         A: BrowserTypeAuthorizer,
     {
         if request.ref_name.is_empty() || request.snapshot_id.is_empty() {
@@ -512,63 +503,45 @@ impl BrowserTypeExecutor {
             };
         }
 
-        if journal.reserve().is_err() {
-            return BrowserTypeResult::InternalError {
-                reason_code: "journal_reservation_failed".to_string(),
-            };
-        }
-
         let initial = match driver.observe_type_target() {
             Ok(target) => target,
-            Err(error) => return finalize_rejected(journal, observation_failure(&error)),
+            Err(error) => return observation_failure(&error),
         };
         if let Err(reason) = verify_type_target(snapshot, &initial) {
-            return finalize_rejected(journal, BrowserTypeResult::StaleSnapshot { reason });
+            return BrowserTypeResult::StaleSnapshot { reason };
         }
         if !browser_type_dispatch_eligible(&initial) || !browser_type_geometry_eligible(&initial) {
-            return finalize_rejected(
-                journal,
-                BrowserTypeResult::InvalidRequest {
-                    field: "ref".to_string(),
-                    reason_code: "target_not_interactive".to_string(),
-                },
-            );
+            return BrowserTypeResult::InvalidRequest {
+                field: "ref".to_string(),
+                reason_code: "target_not_interactive".to_string(),
+            };
         }
 
         let initial_classification = initial.classification();
         if initial_classification.credential || initial_classification.financial {
-            return finalize_rejected(
-                journal,
-                BrowserTypeResult::InvalidRequest {
-                    field: "text".to_string(),
-                    reason_code: "credential_input_unsupported".to_string(),
-                },
-            );
+            return BrowserTypeResult::InvalidRequest {
+                field: "text".to_string(),
+                reason_code: "credential_input_unsupported".to_string(),
+            };
         }
         if !authorizer.authorize(&initial_classification) {
-            return finalize_rejected(journal, BrowserTypeResult::AuthorizationDenied);
+            return BrowserTypeResult::AuthorizationDenied;
         }
-        if journal.commit_dispatched().is_err() {
-            return finalize_rejected(
-                journal,
-                BrowserTypeResult::InternalError {
-                    reason_code: "internal_failure".to_string(),
-                },
-            );
-        }
-
-        if let Err(error) = driver.focus_type_target(&initial.node_identity) {
-            return finalize_dispatched(journal, driver_failure(&error, "type_focus_not_ready"));
+        let Ok(admission) = admit() else {
+            return dispatch_refused();
+        };
+        if let Err(error) = driver.focus_type_target(admission, &initial.node_identity) {
+            return driver_failure(&error, "type_focus_not_ready");
         }
         if let Err(error) = if request.replace {
-            driver.select_type_target_contents(&initial.node_identity)
+            let Ok(admission) = admit() else {
+                return dispatch_refused();
+            };
+            driver.select_type_target_contents(admission, &initial.node_identity)
         } else {
             Ok(())
         } {
-            return finalize_dispatched(
-                journal,
-                driver_failure(&error, "type_selection_not_ready"),
-            );
+            return driver_failure(&error, "type_selection_not_ready");
         }
 
         // This is intentionally a verification, not a new classification for
@@ -576,26 +549,28 @@ impl BrowserTypeExecutor {
         // record is stale and is never adopted.
         let final_observation = match driver.observe_type_target() {
             Ok(target) => target,
-            Err(error) => return finalize_dispatched(journal, observation_failure(&error)),
+            Err(error) => return observation_failure(&error),
         };
         if let Err(reason) = verify_type_target(snapshot, &final_observation) {
-            return finalize_dispatched(journal, BrowserTypeResult::StaleSnapshot { reason });
+            return BrowserTypeResult::StaleSnapshot { reason };
         }
         if !browser_type_revalidation_eligible(&final_observation)
             || !browser_type_geometry_eligible(&final_observation)
         {
-            return finalize_dispatched(
-                journal,
-                BrowserTypeResult::StaleSnapshot {
-                    reason: StaleReason::ResolvedNodeChanged,
-                },
-            );
+            return BrowserTypeResult::StaleSnapshot {
+                reason: StaleReason::ResolvedNodeChanged,
+            };
         }
 
-        if let Err(error) = driver.insert_type_text(&initial.node_identity, &request.text) {
-            return finalize_dispatched(journal, driver_failure(&error, "type_insert_not_ready"));
+        let Ok(admission) = admit() else {
+            return dispatch_refused();
+        };
+        if let Err(error) =
+            driver.insert_type_text(admission, &initial.node_identity, &request.text)
+        {
+            return driver_failure(&error, "type_insert_not_ready");
         }
-        finalize_dispatched(journal, BrowserTypeResult::Ok)
+        BrowserTypeResult::Ok
     }
 }
 
@@ -667,29 +642,10 @@ pub fn browser_type_revalidation_eligible(target: &TypeTarget) -> bool {
     browser_type_eligibility(target)
 }
 
-fn finalize_rejected<J: BrowserTypeJournal>(
-    journal: &mut J,
-    result: BrowserTypeResult,
-) -> BrowserTypeResult {
-    if journal.finalize_rejected(&result).is_err() {
-        BrowserTypeResult::InternalError {
-            reason_code: "journal_reservation_failed".to_string(),
-        }
-    } else {
-        result
-    }
-}
-
-fn finalize_dispatched<J: BrowserTypeJournal>(
-    journal: &mut J,
-    result: BrowserTypeResult,
-) -> BrowserTypeResult {
-    if journal.finalize_dispatched(&result).is_err() {
-        BrowserTypeResult::InternalError {
-            reason_code: "internal_failure".to_string(),
-        }
-    } else {
-        result
+fn dispatch_refused() -> BrowserTypeResult {
+    BrowserTypeResult::NotReady {
+        reason_code: "type_deadline_expired".into(),
+        command_sent: Some(false),
     }
 }
 
@@ -897,7 +853,11 @@ impl BrowserTypeDriver for DeterministicTypeFixture {
         Ok(self.target.clone())
     }
 
-    fn focus_type_target(&mut self, _node_identity: &str) -> Result<(), TypeDriverError> {
+    fn focus_type_target(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        _node_identity: &str,
+    ) -> Result<(), TypeDriverError> {
         if let Some(mutation) = self.focus_mutation.take() {
             mutation.apply(&mut self.target);
         }
@@ -905,7 +865,11 @@ impl BrowserTypeDriver for DeterministicTypeFixture {
         Ok(())
     }
 
-    fn select_type_target_contents(&mut self, _node_identity: &str) -> Result<(), TypeDriverError> {
+    fn select_type_target_contents(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        _node_identity: &str,
+    ) -> Result<(), TypeDriverError> {
         if let Some(mutation) = self.replacement_selection_mutation.take() {
             mutation.apply(&mut self.target);
         }
@@ -914,7 +878,12 @@ impl BrowserTypeDriver for DeterministicTypeFixture {
         Ok(())
     }
 
-    fn insert_type_text(&mut self, node_identity: &str, text: &str) -> Result<(), TypeDriverError> {
+    fn insert_type_text(
+        &mut self,
+        _admission: cerebellum_computer::dispatch::MayAct,
+        node_identity: &str,
+        text: &str,
+    ) -> Result<(), TypeDriverError> {
         self.events.push(FixtureEvent::TextInserted {
             node_identity: node_identity.to_string(),
             text: text.to_string(),
@@ -922,52 +891,6 @@ impl BrowserTypeDriver for DeterministicTypeFixture {
         Ok(())
     }
 }
-
-#[derive(Debug, Default)]
-pub struct RecordingJournal {
-    pub events: Vec<JournalEvent>,
-    pub fail_reserve: bool,
-    pub fail_finalize_rejected: bool,
-    pub fail_commit: bool,
-    pub fail_finalize_dispatched: bool,
-}
-
-impl BrowserTypeJournal for RecordingJournal {
-    fn reserve(&mut self) -> Result<(), JournalError> {
-        if self.fail_reserve {
-            return Err(JournalError::new("reserve"));
-        }
-        self.events.push(JournalEvent::Reserved);
-        Ok(())
-    }
-
-    fn finalize_rejected(&mut self, result: &BrowserTypeResult) -> Result<(), JournalError> {
-        if self.fail_finalize_rejected {
-            return Err(JournalError::new("finalize_rejected"));
-        }
-        self.events
-            .push(JournalEvent::FinalizeRejected(result.clone()));
-        Ok(())
-    }
-
-    fn commit_dispatched(&mut self) -> Result<(), JournalError> {
-        if self.fail_commit {
-            return Err(JournalError::new("commit_dispatched"));
-        }
-        self.events.push(JournalEvent::CommitDispatched);
-        Ok(())
-    }
-
-    fn finalize_dispatched(&mut self, result: &BrowserTypeResult) -> Result<(), JournalError> {
-        if self.fail_finalize_dispatched {
-            return Err(JournalError::new("finalize_dispatched"));
-        }
-        self.events
-            .push(JournalEvent::FinalizeDispatched(result.clone()));
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,56 +943,46 @@ mod tests {
         }
     }
 
+    fn permit(
+    ) -> Result<cerebellum_computer::dispatch::MayAct, cerebellum_computer::dispatch::MayNotAct>
+    {
+        cerebellum_computer::dispatch::may_act(
+            &cerebellum_computer::dispatch::OpenGate,
+            || true,
+            &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+        )
+    }
+
     fn execute(
         fixture: &mut DeterministicTypeFixture,
-        journal: &mut RecordingJournal,
         authorizer: &mut RecordingAuthorizer,
         snapshot: &TypeTarget,
         request: &BrowserTypeRequest,
     ) -> BrowserTypeResult {
-        BrowserTypeExecutor::execute(fixture, journal, authorizer, snapshot, request)
+        BrowserTypeExecutor::execute(fixture, permit, authorizer, snapshot, request)
     }
 
     #[test]
     fn success_focus_then_replace_then_final_verify_then_insert() {
         let snapshot = target();
         let mut fixture = DeterministicTypeFixture::new(snapshot.clone());
-        let mut journal = RecordingJournal::default();
         let mut authorizer = RecordingAuthorizer::allowing();
         assert_eq!(
-            execute(
-                &mut fixture,
-                &mut journal,
-                &mut authorizer,
-                &snapshot,
-                &request(true)
-            ),
+            execute(&mut fixture, &mut authorizer, &snapshot, &request(true)),
             BrowserTypeResult::Ok
         );
         assert_eq!(authorizer.calls, 1);
         assert!(fixture.inserted());
-        assert_eq!(journal.events.len(), 3);
-        assert!(matches!(
-            journal.events[2],
-            JournalEvent::FinalizeDispatched(BrowserTypeResult::Ok)
-        ));
     }
 
     #[test]
-    fn epoch_changed_before_focus_is_rejected_before_commit() {
+    fn epoch_changed_before_focus_sends_no_input() {
         let snapshot = target();
         let mut current = snapshot.clone();
         current.document_epoch = 5;
         let mut fixture = DeterministicTypeFixture::new(current);
-        let mut journal = RecordingJournal::default();
         let mut authorizer = RecordingAuthorizer::allowing();
-        let result = execute(
-            &mut fixture,
-            &mut journal,
-            &mut authorizer,
-            &snapshot,
-            &request(false),
-        );
+        let result = execute(&mut fixture, &mut authorizer, &snapshot, &request(false));
         assert_eq!(
             result,
             BrowserTypeResult::StaleSnapshot {
@@ -1078,26 +991,15 @@ mod tests {
         );
         assert!(!fixture.inserted());
         assert_eq!(authorizer.calls, 0);
-        assert!(matches!(
-            journal.events[1],
-            JournalEvent::FinalizeRejected(_)
-        ));
     }
 
     #[test]
-    fn epoch_changed_after_focus_finalizes_dispatched_without_input() {
+    fn epoch_changed_after_focus_sends_no_input() {
         let snapshot = target();
         let mut fixture = DeterministicTypeFixture::new(snapshot.clone())
             .with_focus_mutation(FixtureMutation::Epoch(5));
-        let mut journal = RecordingJournal::default();
         let mut authorizer = RecordingAuthorizer::allowing();
-        let result = execute(
-            &mut fixture,
-            &mut journal,
-            &mut authorizer,
-            &snapshot,
-            &request(false),
-        );
+        let result = execute(&mut fixture, &mut authorizer, &snapshot, &request(false));
         assert_eq!(
             result,
             BrowserTypeResult::StaleSnapshot {
@@ -1106,10 +1008,6 @@ mod tests {
         );
         assert!(!fixture.inserted());
         assert_eq!(authorizer.calls, 1);
-        assert!(matches!(
-            journal.events[2],
-            JournalEvent::FinalizeDispatched(BrowserTypeResult::StaleSnapshot { .. })
-        ));
     }
 
     #[test]
@@ -1137,15 +1035,8 @@ mod tests {
             let snapshot = target();
             let mut fixture =
                 DeterministicTypeFixture::new(snapshot.clone()).with_focus_mutation(mutation);
-            let mut journal = RecordingJournal::default();
             let mut authorizer = RecordingAuthorizer::allowing();
-            let result = execute(
-                &mut fixture,
-                &mut journal,
-                &mut authorizer,
-                &snapshot,
-                &request(false),
-            );
+            let result = execute(&mut fixture, &mut authorizer, &snapshot, &request(false));
             assert_eq!(
                 result,
                 BrowserTypeResult::StaleSnapshot {
@@ -1154,12 +1045,6 @@ mod tests {
             );
             assert!(!fixture.inserted());
             assert_eq!(authorizer.calls, 1);
-            assert!(matches!(
-                journal.events.last(),
-                Some(JournalEvent::FinalizeDispatched(
-                    BrowserTypeResult::StaleSnapshot { .. }
-                ))
-            ));
         }
     }
 
@@ -1175,15 +1060,8 @@ mod tests {
         }]);
         let mut fixture = DeterministicTypeFixture::new(snapshot.clone())
             .with_replacement_selection_mutation(mutation);
-        let mut journal = RecordingJournal::default();
         let mut authorizer = RecordingAuthorizer::allowing();
-        let result = execute(
-            &mut fixture,
-            &mut journal,
-            &mut authorizer,
-            &snapshot,
-            &request(true),
-        );
+        let result = execute(&mut fixture, &mut authorizer, &snapshot, &request(true));
         assert_eq!(
             result,
             BrowserTypeResult::StaleSnapshot {
@@ -1268,16 +1146,9 @@ mod tests {
 
         for (label, snapshot) in cases {
             let mut fixture = DeterministicTypeFixture::new(snapshot.clone());
-            let mut journal = RecordingJournal::default();
             let mut authorizer = RecordingAuthorizer::allowing();
 
-            let result = execute(
-                &mut fixture,
-                &mut journal,
-                &mut authorizer,
-                &snapshot,
-                &request(true),
-            );
+            let result = execute(&mut fixture, &mut authorizer, &snapshot, &request(true));
 
             assert_eq!(
                 result,
@@ -1303,16 +1174,9 @@ mod tests {
     fn an_ordinary_text_control_with_the_same_request_is_not_refused() {
         let snapshot = target();
         let mut fixture = DeterministicTypeFixture::new(snapshot.clone());
-        let mut journal = RecordingJournal::default();
         let mut authorizer = RecordingAuthorizer::allowing();
 
-        let result = execute(
-            &mut fixture,
-            &mut journal,
-            &mut authorizer,
-            &snapshot,
-            &request(true),
-        );
+        let result = execute(&mut fixture, &mut authorizer, &snapshot, &request(true));
 
         assert_eq!(result, BrowserTypeResult::Ok);
         assert_eq!(authorizer.calls, 1);
@@ -1339,6 +1203,7 @@ mod tests {
                 backend_identity: Some(identity),
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Ok(Box::new(record)),
                 frame_document: Some(FrameDocument {
                     network: Default::default(),
@@ -1354,11 +1219,10 @@ mod tests {
             let mut target = target();
             target.apply_snapshot_ref(&reference).unwrap();
             let mut fixture = DeterministicTypeFixture::new(target.clone());
-            let mut journal = RecordingJournal::default();
             let mut authorizer = RecordingAuthorizer::allowing();
             let result = BrowserTypeExecutor::execute(
                 &mut fixture,
-                &mut journal,
+                permit,
                 &mut authorizer,
                 &target,
                 &request(false),

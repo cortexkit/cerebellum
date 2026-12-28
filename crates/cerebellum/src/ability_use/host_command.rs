@@ -1,14 +1,15 @@
-//! Owns the guarded worker and audit lifetime for a host application command.
+//! Owns the guarded worker and activity log lifetime for a host application command.
 
 use std::{future::Future, sync::Arc};
 
 use cerebellum_ability::{app_command::CommandArgs, package::CheckedCommand};
+use cerebellum_core::activity::Code;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::{ability_grants::InvocationGuard, call_context, CancelHandle, TerminalArbiter};
 
-use super::{audit_identity, refusal, Audit, Call, Failure};
+use super::{refusal, Audit, Call, Failure};
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 #[cfg_attr(
@@ -31,6 +32,8 @@ pub(crate) struct Context {
     pub(crate) request: (u16, u32, u64),
     pub(crate) terminal: Arc<TerminalArbiter>,
     pub(crate) guard: Arc<InvocationGuard>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    activity: Arc<cerebellum_core::activity::CallLog>,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     bind: mail::Bind,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -129,20 +132,6 @@ impl Outcome {
         }
     }
 
-    fn residual_message(&self) -> bool {
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        match self {
-            Self::MailRefused(refusal) => return refusal.residual_message(),
-            Self::Copied { outcome, .. }
-            | Self::TextMayRemain { outcome, .. }
-            | Self::AfterRestart(outcome) => {
-                return outcome.residual_message();
-            }
-            _ => {}
-        }
-        false
-    }
-
     /// The reply, and whether it is a refusal.
     fn body(self) -> (Value, bool) {
         let code = self.code();
@@ -190,11 +179,8 @@ impl Outcome {
         }
     }
 
-    fn reply(self, recorded: bool) -> Result<Value, Failure> {
-        let (mut reply, refused) = self.body();
-        if !recorded {
-            reply["recorded"] = json!(false);
-        }
+    fn reply(self) -> Result<Value, Failure> {
+        let (reply, refused) = self.body();
         if refused {
             Err(Failure::Reply(reply))
         } else {
@@ -272,7 +258,6 @@ pub(super) async fn reply(
         .ok_or_else(|| refused("internal_error"))?;
     #[cfg(any(mail_command_worker, test))]
     {
-        audit.asked_mail = true;
         let request = mail::ReplyRequest {
             worker: Arc::clone(worker),
             replies: Arc::clone(&call.planes.management.email_rules.replies),
@@ -335,11 +320,10 @@ where
     #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
     let _ = sends;
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    let card = send.as_ref().map(|send| send.card.clone());
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     let temporary = Arc::new(mail::Temporary::new(Arc::clone(
         &call.planes.management.email_rules.leftovers,
     )));
+    let activity = Arc::new(audit.call_log(call));
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
         deadline: call.deadline,
@@ -348,6 +332,8 @@ where
         request: (h.channel, h.epoch, h.corr),
         terminal: Arc::clone(&call.gate),
         guard: Arc::clone(guard),
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        activity: Arc::clone(&activity),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         bind: mail::Bind::new(call),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -369,48 +355,28 @@ where
         #[cfg(all(test, mail_reviewed))]
         test_checks: Default::default(),
     };
-    let browser = Arc::clone(&call.planes.browser);
-    let identity = audit_identity(call.facts);
-    let started = call.started;
     let guard = Arc::clone(guard);
     // Nothing awaitable separates the ownership transfer from spawning. Dropping
-    // the join handle then leaves the worker responsible for ending and auditing.
-    let handler_audit = Audit {
-        command: audit.command,
-        worker_owns: true,
-        grant: audit.grant.clone(),
-        ..Audit::default()
-    };
-    let worker_audit = std::mem::replace(audit, handler_audit);
+    // the join handle then leaves the worker responsible for ending the call.
+    audit.worker_owns = true;
+    let copy_hold = audit._copy_hold.take();
     let reply = runtime
         .spawn(async move {
+            let _copy_hold = copy_hold;
             let outcome = run(context).await;
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             let outcome = temporary.end(outcome);
             guard.end(outcome.code());
-            let worker_audit = Audit {
-                residual_message: outcome.residual_message(),
-                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                review_id: card.as_ref().and_then(|card| card.review_id.get().cloned()),
-                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                card_notes: card.as_ref().and_then(|card| card.notes.get().cloned()),
-                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                card_rule: card.and_then(|card| card.rule.get().cloned()),
-                ..worker_audit
-            };
-            let recorded = worker_audit
-                .record(&browser, identity, outcome.code(), started)
-                .await
-                .is_ok();
-            outcome.reply(recorded)
+            activity.finish(Code::new(outcome.code()), &[]);
+            outcome.reply()
         })
         .await;
     #[allow(unused_mut, reason = "only a build with the Mail worker changes it")]
     let mut reply = match reply {
         Ok(reply) => reply,
         // A failed worker cannot say a write never happened after it marked
-        // the witness. Report the unknown effect even without its audit row.
-        Err(_) if call.gate.witness.committed() => Outcome::Uncertain.reply(false),
+        // the witness. Report the unknown effect.
+        Err(_) if call.gate.witness.committed() => Outcome::Uncertain.reply(),
         Err(_) => Err(refusal("internal_error")),
     };
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]

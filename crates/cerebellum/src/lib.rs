@@ -102,6 +102,8 @@ mod call_queue;
 mod call_record_supervisor;
 mod cancel_handle;
 pub mod capability;
+mod causes;
+pub use causes::printed_list as printed_causes;
 pub mod cdp;
 pub mod cingulate_client;
 pub mod classification;
@@ -113,6 +115,7 @@ mod consent_card;
 pub mod consent_drain;
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub mod doctor;
+mod removal_reports;
 // The doctor library is a plain Windows dependency so that the review key, an
 // environment variable read by build.rs, can switch the Windows doctor on
 // without a Cargo feature. Builds without the key compile no doctor code.
@@ -149,10 +152,9 @@ mod image_handles;
 #[cfg(test)]
 mod isolated_grants_tests;
 pub mod journal;
-pub mod journal_admin;
-pub mod journal_pin;
 mod launch_nonce;
 pub mod launch_recovery;
+mod legacy_activity_files;
 pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
@@ -204,6 +206,7 @@ mod registration;
 mod release_inputs;
 mod request_cancellations;
 pub use release_inputs::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
+mod restored;
 #[cfg(test)]
 mod result_negotiation_tests;
 #[cfg(test)]
@@ -280,21 +283,15 @@ pub use browser_config::{BrowserConfig, BrowserConfigError};
 pub use browser_type::{
     browser_type_dispatch_eligible, browser_type_eligibility, browser_type_geometry_eligible,
     browser_type_revalidation_eligible, BrowserTypeAuthorizer, BrowserTypeDriver,
-    BrowserTypeExecutor, BrowserTypeJournal, BrowserTypeRequest, BrowserTypeResult,
-    ClassificationFingerprint, ClassificationRecord, DeterministicTypeFixture,
-    EligibilityPredicates, EvidenceEligibilityInput, FixtureMutation, FormDescendantClassification,
-    JournalError, JournalEvent, RecordingAuthorizer, RecordingJournal, StaleReason,
-    TypeDriverError, TypeGeometry, TypeTarget, BROWSER_EVIDENCE_ELIGIBILITY_SHA256,
+    BrowserTypeExecutor, BrowserTypeRequest, BrowserTypeResult, ClassificationFingerprint,
+    ClassificationRecord, DeterministicTypeFixture, EligibilityPredicates,
+    EvidenceEligibilityInput, FixtureMutation, FormDescendantClassification, RecordingAuthorizer,
+    StaleReason, TypeDriverError, TypeGeometry, TypeTarget, BROWSER_EVIDENCE_ELIGIBILITY_SHA256,
 };
 pub use cancel_handle::{CancelHandle, CancelSignal};
 pub use capability::{handle_browser_status, handle_browser_status_for_identity};
 pub use cerebellum_core::config::{parse_config, Config, ConfigError, HealthConfig};
 pub use cerebellum_core::health::HealthState;
-pub use journal::core_adapter::{
-    map_late_event_cause, map_recovery_action, map_recovery_classification,
-    open_browser_core_journal, BrowserCoreJournal, BrowserJournalCodec,
-    UnreachableBrowserLateEventCause,
-};
 // The observer lives behind a feature (not `cfg(test)`) because it now resides
 // in the cerebellum-core dependency: a `test` build of this crate does not
 // enable code in that dependency, so only the forwarded feature gates the seam.
@@ -856,7 +853,7 @@ fn computer_tool(id: &str) -> Option<subc_protocol::manifest::Tool> {
     // The vocabulary no longer carries an action kind per row; the capability
     // states its own, once. An observing capability changes nothing and so
     // is pure; everything else may have effects nothing can fence.
-    let observes = computer::audit::ComputerCapability::parse(id)?.action_kind()
+    let observes = computer::capability::ComputerCapability::parse(id)?.action_kind()
         == computer::platform::ActionKind::Observe;
     let execution_mode = if observes {
         subc_protocol::manifest::ExecutionMode::Pure
@@ -1266,7 +1263,7 @@ pub fn capability_withheld(name: &str, browser_configured: bool) -> Option<Capab
         // A current vocabulary row this build does not serve is withheld on
         // purpose; a retired computer capability, like any invented name, is
         // not something this module has at all.
-        if computer::audit::ComputerCapability::parse(name).is_some() {
+        if computer::capability::ComputerCapability::parse(name).is_some() {
             return Some(CapabilityWithheld::NotAdmitted);
         }
         return Some(CapabilityWithheld::Unknown);
@@ -1835,6 +1832,7 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
     for session in sessions {
         let _ = planes.consent.forget_session(&session);
     }
+    planes.consent_drain.look();
     let _ = planes
         .calls
         .end_consent_conversation(conversation_key, wall_clock_ms());
@@ -2015,17 +2013,13 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     cerebellum_macos::apple_mail::open_events_for_module();
     record_private_state_tightening();
     record_engram_catalog_write();
+    take_over_restored_data();
+    legacy_activity_files::retire(&data_home);
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
     let ending = module_runtime::run(config, |_| {}, true, registration).await;
-    #[cfg(unix)]
-    if matches!(ending, ModuleEnding::Terminated) {
-        let _ = tokio::task::spawn_blocking(|| {
-            cerebellum_computer::audit::process_audit_shutdown().drain(Duration::from_millis(250));
-        })
-        .await;
-    }
+    let _ = tokio::task::spawn_blocking(open_app_history::drain_accepted_jobs).await;
     #[cfg(target_os = "macos")]
     drop(cursor_executable);
     conclude(ending)
@@ -2115,6 +2109,7 @@ struct ShutdownTeardownState {
     sessions: browser_session::BrowserSessions,
     browser: Option<BrowserConfig>,
     agent_grants: Arc<agent_grants::AgentGrants>,
+    activity: cerebellum_core::activity::ActivityLog,
     // Its in-use marker is removed last, once nothing more can be delivered.
     private_content: Arc<private_content::PrivateContent>,
     idle_enforcer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -2148,6 +2143,7 @@ impl ShutdownTeardown {
             sessions: planes.sessions.clone(),
             browser,
             agent_grants: Arc::clone(planes.management.agent_grants()),
+            activity: planes.activity.clone(),
             private_content: Arc::clone(&planes.private_content),
             idle_enforcer: std::sync::Mutex::new(idle_enforcer),
             started: std::sync::atomic::AtomicBool::new(false),
@@ -2203,6 +2199,11 @@ impl ShutdownTeardown {
                 let grants = Arc::clone(&finished.0.agent_grants);
                 let _ =
                     tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
+                let activity = finished.0.activity.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    activity.flush(std::time::Duration::from_secs(1))
+                })
+                .await;
                 finished
                     .0
                     .private_content
@@ -3119,6 +3120,9 @@ pub struct Planes {
     #[cfg(all(test, target_os = "macos"))]
     computer_for_test: Option<Arc<computer_capability::ScriptedComputerPlane>>,
     pub health: Arc<HealthState>,
+    /// What the Fonsos did, to find faults. No action waits for it or is refused
+    /// because of it.
+    pub(crate) activity: cerebellum_core::activity::ActivityLog,
     private_content: Arc<private_content::PrivateContent>,
     /// Screenshot bytes a codemode program may hand to the model-call broker by handle.
     image_handles: Arc<image_handles::ImageHandles>,
@@ -3194,22 +3198,6 @@ pub struct Planes {
     pub scopes: Arc<scope_watch::ScopeRevocation>,
 }
 
-/// Retention for the browser DRIVE journal: navigate, snapshot, click,
-/// screenshot and their refusals.
-///
-/// Separate from the launch journal's 64 MiB because the entries are a
-/// different size and the traffic a different shape. A drive record measured
-/// ~730 bytes against a launch record's 8.7-11 KB, and a navigate with an
-/// embedded read writes two of them -- so 8 MiB buys roughly 11,000 records,
-/// about 5,500 navigate-and-read pairs.
-///
-/// Quote measured field numbers when re-sizing rather than fixture numbers. The
-/// launch journal records that sizing against its fixture would have overstated
-/// capacity by 44%, in the direction that runs out sooner than the comment
-/// promises.
-const BROWSER_DRIVE_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
-const BROWSER_DRIVE_JOURNAL_MAX_ENTRY_BYTES: u64 = 64 * 1024;
-
 /// Where a plane's audit journal is written.
 ///
 /// Stated at every construction site rather than defaulted. Wiring the journal
@@ -3260,7 +3248,7 @@ pub enum PlaneJournalStorage {
 impl cerebellum_core::journal::JournalStorage for PlaneJournalStorage {
     fn load(
         &self,
-    ) -> Result<cerebellum_core::journal::store::DurableState, cerebellum_core::journal::StorageError>
+    ) -> Result<cerebellum_core::journal::DurableState, cerebellum_core::journal::StorageError>
     {
         match self {
             Self::Filesystem(storage) => storage.load(),
@@ -3270,7 +3258,7 @@ impl cerebellum_core::journal::JournalStorage for PlaneJournalStorage {
 
     fn save(
         &self,
-        state: &cerebellum_core::journal::store::DurableState,
+        state: &cerebellum_core::journal::DurableState,
     ) -> Result<(), cerebellum_core::journal::StorageError> {
         match self {
             Self::Filesystem(storage) => storage.save(state),
@@ -4519,6 +4507,18 @@ fn record_engram_catalog_write() {
     }
 }
 
+/// After a restore from a backup: see [`restored`]. The service puts back only what may
+/// come back on this computer, and every store is checked when it's opened.
+///
+/// Called only from the production entry point, like the writer above.
+fn take_over_restored_data() {
+    if let Some(home) = cerebellum_core::platform_dirs::data_home() {
+        let root = cerebellum_core::format_floor::module_directory(&home);
+        // After a failure the service's note stays, and the next start tries again.
+        let _ = restored::take_over(&root, wall_clock_ms());
+    }
+}
+
 pub async fn handle_control_request_for_test(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4758,9 +4758,8 @@ pub async fn handle_tool_request_for_test_with_existing_planes(
 }
 
 /// The planes the tool-request test helpers drive: `Planes::new`'s short test
-/// browser config, journaling in memory. A durable plane would write the
-/// computer audit and launch journal into the operator's data home, which is
-/// backed up and holds real browser profiles.
+/// browser config, with in-memory stores. A durable plane would write the
+/// launch journal into the operator's data home, where real browser profiles live.
 fn isolated_test_planes(health_state: &Arc<HealthState>) -> Planes {
     let planes = Planes::with_browser_config_journaling(
         Arc::clone(health_state),
@@ -4920,7 +4919,7 @@ mod sigterm_listener_tests;
 mod computer_consent_wire_tests;
 
 /// A relayed `computer_use` call, driven through the production frame loop and
-/// the tool handler, writes the caller behind it on its computer journal row.
+/// the tool handler, names the caller behind it in the activity log.
 #[cfg(all(test, target_os = "macos"))]
 #[path = "lib_tests/relayed_computer_call_tests.rs"]
 mod relayed_computer_call_tests;

@@ -1,4 +1,4 @@
-Synthetic Kestrel Feed · example.com/home · snapshot 0123456789abcdef0123456789abcdef
+"Synthetic Kestrel Feed" · example.com/home · snapshot 0123456789abcdef0123456789abcdef
 e24 main · 63 lines, 3.3 KB
   e27 tablist
     e28 tab (selected) For you

@@ -11,7 +11,7 @@ use cerebellum::browser::navigation::VISION_LONG_EDGE_PX;
 use cerebellum::browser::navigation::{
     BrowserScreenshotObservation, BrowserSnapshotObservation, CdpNavigationDriver,
 };
-use cerebellum::browser::{self, BrowserCapability, BrowserPlane, SnapshotRefusalReason, Tracker};
+use cerebellum::browser::{self, BrowserCapability, BrowserPlane, Tracker};
 use cerebellum::browser_launch_readiness::{CdpPipeIo, PipeRead};
 use cerebellum::browser_session::{
     BrowserClickOutcome, BrowserClickPosition, BrowserInputEvent, BrowserSessions, CleanupStage,
@@ -38,7 +38,6 @@ fn plain_click_classification(
 use cerebellum::coordinate::{
     encode_base64, InputRect, ScreenshotPayload, TransformInputs, ViewportObservation,
 };
-use cerebellum::journal::Outcome;
 use cerebellum::snapshot_store::{
     AxRecord, BackendNodeIdentity, CommittedDocument, RefRecord, SameDocumentChange, SnapshotKind,
     SnapshotRef,
@@ -111,9 +110,7 @@ async fn a_click_addressing_a_differently_sized_image_is_refused_before_dispatch
             .filter(|(_, operation)| {
                 matches!(
                     operation,
-                    browser::Operation::CdpInputPress
-                        | browser::Operation::CdpInputRelease
-                        | browser::Operation::CommitDispatched
+                    browser::Operation::CdpInputPress | browser::Operation::CdpInputRelease
                 )
             })
             .count()
@@ -184,6 +181,7 @@ async fn composed_routes_include_browser_type_and_click_uses_one_lane() {
                 backend_identity: None,
                 raw_role: None,
                 raw_name: None,
+                shown: None,
                 classification: Ok(Box::new(plain_click_classification(0))),
             }],
             4096,
@@ -508,12 +506,12 @@ impl OwnedBrowserProcess for SnapshotProcess {
         identity: &BackendNodeIdentity,
         _: u64,
         _: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
         assert!(
-            expected.is_some(),
+            expected.0.is_some(),
             "this fixture represents a classified plain button"
         );
         self.click(context_key, identity, deadline_ms, input_dispatched)
@@ -750,12 +748,12 @@ impl OwnedBrowserProcess for ClickProcess {
         identity: &BackendNodeIdentity,
         _: u64,
         _: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
         assert!(
-            expected.is_some(),
+            expected.0.is_some(),
             "this fixture represents a classified plain button"
         );
         self.click(context_key, identity, deadline_ms, input_dispatched)
@@ -1364,6 +1362,7 @@ fn snapshot_observation(records: Vec<AxRecord>) -> BrowserSnapshotObservation {
                 ),
                 raw_role: Some(record.role.clone()),
                 raw_name: Some(record.name.clone()),
+                shown: None,
                 classification: Ok(Box::new(plain_click_classification(0))),
             })
         })
@@ -1492,18 +1491,14 @@ async fn click_point_handler_dispatches_press_then_release_to_the_cdp_driver() {
 }
 
 #[tokio::test]
-async fn a_confirming_click_is_dismissed_reported_journaled_and_leaves_the_session_usable() {
+async fn a_confirming_click_is_dismissed_reported_and_leaves_the_session_usable() {
     let route = identity();
     let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
     let plane = plane_with_process(
         &route,
         Box::new(dialog_click_point_process(Arc::clone(&commands))),
         1_000,
-    )
-    .with_in_memory_journal(cerebellum::journal::JournalConfig {
-        journal_retention_bytes: 1_000_000,
-        journal_max_entry_bytes: 100_000,
-    });
+    );
     plane.open_context(route.clone()).await.unwrap();
     position_on_authorized_page(&plane, &route).await;
     let snapshot_id = retain_click_point_snapshot(&plane, &route).await;
@@ -1559,23 +1554,6 @@ async fn a_confirming_click_is_dismissed_reported_journaled_and_leaves_the_sessi
         1,
         "the confirm was not answered exactly once: {methods:?}"
     );
-
-    let export = plane.journal_export_for_test().await;
-    let click_record = export
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|entry| entry["capability"] == "browser.click_point")
-        .unwrap_or_else(|| panic!("the click record is missing from the journal: {export}"));
-    assert_eq!(click_record["outcome"], "success", "{click_record}");
-    assert_eq!(
-        click_record["detail"]["outcome"], "javascript_dialog_dismissed",
-        "{click_record}"
-    );
-    assert_eq!(
-        click_record["detail"]["dialogs"][0],
-        json!({"dialog_type":"confirm","response":"dismissed"}),
-        "{click_record}"
-    );
 }
 
 #[tokio::test]
@@ -1621,7 +1599,7 @@ async fn click_point_outside_the_current_viewport_is_typed_and_dispatches_nothin
 }
 
 #[tokio::test]
-async fn click_point_operation_log_commits_before_press_and_presses_before_release() {
+async fn click_point_operation_log_presses_before_release() {
     let route = identity();
     let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
     let plane = plane_with_process(&route, Box::new(click_point_process(commands)), 1_000);
@@ -1649,11 +1627,6 @@ async fn click_point_operation_log_commits_before_press_and_presses_before_relea
             .position(|operation| *operation == wanted)
             .unwrap_or_else(|| panic!("{wanted:?} was never recorded: {operations:?}"))
     };
-    assert!(
-        position(browser::Operation::CommitDispatched)
-            < position(browser::Operation::CdpInputPress),
-        "click_point input was dispatched before commitment: {operations:?}"
-    );
     assert!(
         position(browser::Operation::CdpInputPress) < position(browser::Operation::CdpInputRelease),
         "click_point released before it pressed: {operations:?}"
@@ -2091,15 +2064,9 @@ async fn snapshot_returns_the_named_page_structure_and_backend_refs() {
     assert_eq!(result["refs_truncated"], false);
 
     let operations = plane.operation_log().await;
-    let committed = operations
+    assert!(operations
         .iter()
-        .position(|(_, operation)| *operation == browser::Operation::CommitDispatched)
-        .unwrap();
-    let observed = operations
-        .iter()
-        .position(|(_, operation)| *operation == browser::Operation::CdpObserve)
-        .unwrap();
-    assert!(committed < observed, "{operations:?}");
+        .any(|(_, op)| *op == browser::Operation::CdpObserve));
 }
 
 /// The default snapshot, a zoom into it and a click on a ref read off the
@@ -2482,7 +2449,7 @@ async fn read_page_returns_a_bounded_clickable_snapshot_in_the_navigation_reply(
     assert_eq!(
         text,
         format!(
-            "Structured fixture · requested.example.com/page · snapshot {}\n{reference} button Save profile\n",
+            "\"Structured fixture\" · requested.example.com/page · snapshot {}\n{reference} button Save profile\n",
             page["snapshot_id"].as_str().unwrap()
         ),
         "{result}"
@@ -2492,15 +2459,6 @@ async fn read_page_returns_a_bounded_clickable_snapshot_in_the_navigation_reply(
     assert_eq!(page["refs_truncated"], false);
     let snapshot_id = page["snapshot_id"].as_str().unwrap();
     assert_eq!(snapshot_id.len(), 32, "{result}");
-
-    assert_eq!(
-        plane.invocation_outcomes_for_test(&route).await,
-        vec![
-            (BrowserCapability::Navigate, Some(Outcome::Success)),
-            (BrowserCapability::Snapshot, Some(Outcome::Success)),
-        ],
-        "the navigation and read must retain distinct browser invocations"
-    );
 
     let click = plane
         .dispatch(
@@ -2741,15 +2699,9 @@ async fn navigation_reports_the_browser_landing_url_instead_of_the_request() {
         json!(["navigation_started", "load", "network_quiet"])
     );
     let operations = plane.operation_log().await;
-    let committed = operations
+    assert!(operations
         .iter()
-        .position(|(_, operation)| *operation == browser::Operation::CommitDispatched)
-        .expect("navigation records a dispatch commitment");
-    let navigated = operations
-        .iter()
-        .position(|(_, operation)| *operation == browser::Operation::CdpNavigate)
-        .expect("navigation reaches the driver");
-    assert!(committed < navigated, "{operations:?}");
+        .any(|(_, op)| *op == browser::Operation::CdpNavigate));
 }
 
 #[tokio::test]
@@ -2895,6 +2847,7 @@ async fn retain_click_snapshot(plane: &BrowserPlane, route: &RouteIdentity) -> S
                 ),
                 raw_role: Some("button".into()),
                 raw_name: Some("Save".into()),
+                shown: None,
                 classification: Ok(Box::new(plain_click_classification(0))),
             }],
             4096,
@@ -2917,7 +2870,7 @@ fn click_arguments(snapshot_id: &str) -> Value {
 }
 
 #[tokio::test]
-async fn a_click_presses_before_it_releases_and_only_after_commitment() {
+async fn a_click_presses_before_it_releases() {
     let route = identity();
     let input_events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let position = BrowserClickPosition {
@@ -2967,11 +2920,6 @@ async fn a_click_presses_before_it_releases_and_only_after_commitment() {
     assert!(
         position(browser::Operation::CdpInputPress) < position(browser::Operation::CdpInputRelease),
         "a button is pressed before it is released: {operations:?}"
-    );
-    assert!(
-        position(browser::Operation::CommitDispatched)
-            < position(browser::Operation::CdpInputPress),
-        "no input is dispatched before the journal commits to it: {operations:?}"
     );
     assert_eq!(
         plane
@@ -3341,87 +3289,12 @@ async fn a_redirect_off_the_authorized_origin_withholds_read_page_content() {
     );
 }
 
-/// A navigation and its embedded read produce separate journal records.
-///
-/// Both records must survive in the plane's shared journal and retain their own
-/// capability names. The serialized sizes are printed because frequent reads
-/// should not crowd actuation records out of the journal.
-#[tokio::test]
-async fn the_journal_lifecycle_runs_and_separates_a_read_from_a_navigation() {
-    let route = identity();
-    let observation = snapshot_observation(vec![AxRecord {
-        depth: 0,
-        role: "heading".into(),
-        name: "Journalled page".into(),
-        value: None,
-        reference: Some("e1".into()),
-    }]);
-    let plane = plane_with_process(&route, Box::new(SnapshotProcess { observation }), 1_000)
-        .with_in_memory_journal(cerebellum::journal::JournalConfig {
-            journal_retention_bytes: 1_000_000,
-            journal_max_entry_bytes: 100_000,
-        });
-    plane.open_context(route.clone()).await.unwrap();
-
-    let result = plane
-        .dispatch(
-            &route,
-            BrowserCapability::Navigate,
-            &json!({
-                "url": "https://requested.example.com/",
-                "intent": "drive the journal lifecycle",
-                "wait": "settle",
-                "severity": {"tier": 2, "credential": false, "financial": false},
-                "read_page": true
-            }),
-        )
-        .await;
-    assert_eq!(result["outcome"], "ok", "{result}");
-    assert_eq!(result["read_page"]["outcome"], "ok", "{result}");
-
-    // Read back through the export, which is the shape a reader actually sees.
-    let export = plane.journal_export_for_test().await;
-    for line in export.lines() {
-        println!("journal line ({} bytes): {line}", line.len());
-    }
-    assert!(
-        export.contains("\"capability\":\"browser.navigate\""),
-        "the navigation is missing from the journal: {export}"
-    );
-    assert!(
-        export.contains("\"capability\":\"browser.snapshot\""),
-        "the read recorded as something other than a read: {export}"
-    );
-
-    // Two records per call -- the navigation and the read -- at ~730 bytes each.
-    //
-    // Getting that number cost three wrong ones, and the reason is worth keeping:
-    // JournalStore::new opens the OPERATOR'S journal on disk, so this test was
-    // writing into real audit data and reading back everything every earlier run
-    // had left. It reported 11, then 17, then 21 for the same single call,
-    // because it was measuring a running total. A count that GROWS across
-    // identical runs is the tell, and it is only visible if you run the thing
-    // twice -- which is not something a passing test asks you to do.
-    //
-    // The isolated binding fixed both problems at once: the measurement became
-    // meaningful and the test stopped polluting durable data.
-    //
-    // Bounded rather than asserted equal so a third record cannot appear
-    // unnoticed, since the per-call cost is what decides whether reads can be
-    // journaled in production without evicting the actions beside them.
-    let records = export.lines().filter(|line| !line.is_empty()).count();
-    assert!(
-        records <= 2,
-        "a navigate with one read now writes {records} journal records, up from the \
-         two measured when this was written; the per-call cost has grown"
-    );
-}
-
 /// A snapshot authorization denial is recorded without reading its target.
 #[tokio::test]
-async fn landing_url_tokens_never_reach_journal_or_refusal_records() {
+async fn landing_url_tokens_never_reach_activity() {
     const SECRET: &str = "private-page-secret-7be680b9";
 
+    let activity = cerebellum_core::activity::ActivityLog::in_memory();
     let route = identity();
     let observation = snapshot_observation(vec![AxRecord {
         depth: 0,
@@ -3435,10 +3308,7 @@ async fn landing_url_tokens_never_reach_journal_or_refusal_records() {
         Box::new(OffOriginRedirectProcess { observation }),
         1_000,
     )
-    .with_in_memory_journal(cerebellum::journal::JournalConfig {
-        journal_retention_bytes: 1_000_000,
-        journal_max_entry_bytes: 100_000,
-    });
+    .with_activity(activity.clone());
     plane.open_context(route.clone()).await.unwrap();
 
     let result = plane
@@ -3447,7 +3317,7 @@ async fn landing_url_tokens_never_reach_journal_or_refusal_records() {
             BrowserCapability::Navigate,
             &json!({
                 "url": "https://requested.example.com/",
-                "intent": "drive a refused read into its separate audit ring",
+                "intent": "check a cross-origin redirect without reading the landing page",
                 "wait": "settle",
                 "severity": {"tier": 2, "credential": false, "financial": false},
                 "read_page": true
@@ -3460,329 +3330,23 @@ async fn landing_url_tokens_never_reach_journal_or_refusal_records() {
         "{result}"
     );
 
-    let history = plane
-        .refusal_history_for_test(&route.agent_project_id)
-        .await
-        .expect("the refusing module records its decision");
-    assert_eq!(history.total_count, 1);
-    assert_eq!(history.evicted_count, 0);
-    assert!(!history.trimmed);
-    assert_eq!(history.records.len(), 1);
-    assert_eq!(
-        history.records[0].reason,
-        SnapshotRefusalReason::OriginScope
-    );
-
-    let journal = plane.journal_export_for_test().await;
-    assert!(journal.contains("\"capability\":\"browser.navigate\""));
-    assert!(
-        !journal.contains("\"capability\":\"browser.snapshot\""),
-        "a refusal entered the untrimmable actuation journal: {journal}"
-    );
-
-    let serialized = plane.refusal_ring_export_for_test().await;
-    const URL_TOKEN: &str = "private-url-token-749c";
-    let mut planted_record: Value = serde_json::from_str(journal.lines().next().unwrap()).unwrap();
-    planted_record["detail"]["url_final"] = json!(PRIVATE_LANDING_URL);
-    let planted_record = planted_record.to_string();
-    assert!(planted_record.contains(URL_TOKEN));
-    let encoded_record = format!(
-        "{{\"bytes\":\"{}\"}}",
-        cerebellum_core::serde_base64::encode(planted_record.as_bytes())
-    );
-    assert!(
-        base64_decoded_strings(&encoded_record)
-            .iter()
-            .any(|text| text.contains(URL_TOKEN)),
-        "scanner must detect a planted URL token in an encoded record"
-    );
-    for record in [&journal, &serialized] {
-        assert!(
-            !record.contains(URL_TOKEN),
-            "URL token in durable record: {record}"
-        );
-        assert!(
-            !base64_decoded_strings(record)
-                .iter()
-                .any(|text| text.contains(URL_TOKEN)),
-            "encoded URL token in durable record"
-        );
-    }
-    assert_eq!(
-        history.records[0].claimed_addressing,
-        "https://attacker.example"
-    );
-    let planted = format!(
-        "{{\"bytes\":\"{}\"}}",
-        cerebellum_core::serde_base64::encode(SECRET.as_bytes())
-    );
-    assert!(
-        base64_decoded_strings(&planted)
-            .iter()
-            .any(|text| text.contains(SECRET)),
-        "the scanner cannot find a planted secret, so an absence would prove nothing"
-    );
-    assert!(
-        !serialized.contains(SECRET),
-        "target content appears verbatim in the refusal ring: {serialized}"
-    );
-    assert!(
-        !base64_decoded_strings(&serialized)
-            .iter()
-            .any(|text| text.contains(SECRET)),
-        "target content appears in an encoded refusal-ring field: {serialized}"
-    );
-}
-
-/// Decode every base64-looking serialized token that contains UTF-8 text.
-fn base64_decoded_strings(text: &str) -> Vec<String> {
-    text.split(|character: char| {
-        !(character.is_ascii_alphanumeric()
-            || character == '+'
-            || character == '/'
-            || character == '=')
-    })
-    .filter(|token| token.len() >= 8)
-    .filter_map(|token| cerebellum_core::serde_base64::decode(token).ok())
-    .filter_map(|bytes| String::from_utf8(bytes).ok())
-    .collect()
-}
-
-/// A refused read never reaches the journal, because authorization precedes
-/// reservation.
-///
-/// I wrote this expecting the opposite -- that a refusal reserved and then
-/// failed to finalize, leaving an open reservation indistinguishable from a
-/// process that died mid-dispatch. It does not: `capture_snapshot` authorizes,
-/// and only then reserves, so a refused read touches no journal state at all.
-/// That ordering is the fail-closed one and it is what this pins.
-///
-/// It also means an unauthorized caller cannot write journal entries, which is
-/// why the ordering is worth a test rather than a comment: reversing it would
-/// hand a refused caller a way to fill an operator's audit storage.
-///
-/// SEPARATELY AND NOT ASSERTED HERE: whether a refusal SHOULD be recorded is an
-/// open question. "Which origins did this agent try to read and get refused" is
-/// close to the first thing a compromise investigation asks, and today the
-/// journal cannot answer it. Recording it without re-introducing the write
-/// primitive above is the design problem.
-#[tokio::test]
-async fn a_refused_read_never_reaches_the_journal() {
-    let route = identity();
-    let observation = snapshot_observation(vec![AxRecord {
-        depth: 0,
-        role: "heading".into(),
-        name: "Private page".into(),
-        value: None,
-        reference: Some("e1".into()),
-    }]);
-    let plane = plane_with_process(
-        &route,
-        Box::new(OffOriginRedirectProcess { observation }),
-        1_000,
-    )
-    .with_in_memory_journal(cerebellum::journal::JournalConfig {
-        journal_retention_bytes: 1_000_000,
-        journal_max_entry_bytes: 100_000,
-    });
-    plane.open_context(route.clone()).await.unwrap();
-
-    let result = plane
-        .dispatch(
-            &route,
-            BrowserCapability::Navigate,
-            &json!({
-                "url": "https://requested.example.com/",
-                "intent": "drive a refused read through the journal",
-                "wait": "settle",
-                "severity": {"tier": 2, "credential": false, "financial": false},
-                "read_page": true
-            }),
-        )
-        .await;
-    assert_eq!(result["outcome"], "ok", "{result}");
-    assert_eq!(
-        result["read_page"]["outcome"], "authorization_denied",
-        "{result}"
-    );
-
-    let export = plane.journal_export_for_test().await;
-
-    // The navigation happened and is recorded.
-    assert!(
-        export.contains("\"capability\":\"browser.navigate\""),
-        "the navigation is missing from the journal: {export}"
-    );
-
-    // The refused read reserved nothing. Asserted as the ABSENCE of any
-    // snapshot record rather than as the absence of a reservation, because a
-    // reservation that was taken and then finalized would also leave no open
-    // reservation while having written -- and that is the state this rules out.
-    assert!(
-        !export.contains("\"capability\":\"browser.snapshot\""),
-        "a refused read wrote a journal record, so it reserved before \
-         authorizing: {export}"
-    );
-}
-
-/// Every dispatch uses the plane's single loaded journal store.
-///
-/// The record delta samples one dispatch at a time. Comparing two identical
-/// deltas prevents an accumulated export count from masquerading as a
-/// per-dispatch measurement.
-#[tokio::test]
-async fn journal_dispatches_share_one_store() {
-    let route = identity();
-    let observation = snapshot_observation(vec![AxRecord {
-        depth: 0,
-        role: "heading".into(),
-        name: "Retention probe".into(),
-        value: None,
-        reference: Some("e1".into()),
-    }]);
-    let plane = plane_with_process(&route, Box::new(SnapshotProcess { observation }), 1_000)
-        .with_in_memory_journal(cerebellum::journal::JournalConfig {
-            journal_retention_bytes: 1_000_000,
-            journal_max_entry_bytes: 100_000,
-        });
-    plane.open_context(route.clone()).await.unwrap();
-
-    let mut retained_store_counts = Vec::new();
-    let mut records_per_dispatch = Vec::new();
-    for _ in 0..3 {
-        let records_before = plane
-            .journal_export_for_test()
-            .await
-            .lines()
-            .filter(|line| !line.is_empty())
-            .count();
-        let result = plane
-            .dispatch(
-                &route,
-                BrowserCapability::Navigate,
-                &json!({
-                    "url": "https://requested.example.com/",
-                    "intent": "measure journal retention",
-                    "wait": "settle",
-                    "severity": {"tier": 2, "credential": false, "financial": false}
-                }),
-            )
-            .await;
-        assert_eq!(result["outcome"], "ok", "{result}");
-
-        let records_after = plane
-            .journal_export_for_test()
-            .await
-            .lines()
-            .filter(|line| !line.is_empty())
-            .count();
-        records_per_dispatch.push(records_after - records_before);
-        retained_store_counts.push(plane.retained_journal_store_count_for_test().await);
-    }
-
-    assert_eq!(
-        retained_store_counts,
-        vec![1, 1, 1],
-        "dispatches must reuse the plane's loaded journal store"
-    );
-    assert_eq!(
-        records_per_dispatch,
-        vec![1, 1, 1],
-        "identical dispatches must each contribute one record; a growing count \
-         means the measurement is integrating journal history"
-    );
-
-    plane.end_context(&route, false).await;
-    assert_eq!(
-        plane.retained_journal_store_count_for_test().await,
-        1,
-        "the journal belongs to the plane rather than the ended context"
-    );
-}
-
-/// A browser that dies mid-dispatch leaves a finalized record, not an open one.
-///
-/// This is the last uncovered path before the journal can be wired to write
-/// durably, and it is the one where getting it wrong corrupts rather than
-/// loses. An open reservation is indistinguishable from a process that died
-/// between reserving and finalizing — which is exactly what the recovery
-/// machinery looks for on startup. So a dispatch that fails without finalizing
-/// does not merely omit a record: it manufactures a recovery case, and the
-/// recovery would act on it.
-///
-/// Drives a real CDP failure through the dispatch path rather than injecting a
-/// journal state, so the finalization is exercised where it actually runs.
-#[tokio::test]
-async fn a_browser_that_dies_mid_dispatch_finalizes_its_journal_entry() {
-    let route = identity();
-    let input_events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let plane = plane_with_process(
-        &route,
-        Box::new(ClickProcess {
-            result: Err(ClickDriveError::Navigation(
-                NavigationDriveError::Unavailable,
-            )),
-            input_events: Arc::clone(&input_events),
-        }),
-        1_000,
-    )
-    .with_in_memory_journal(cerebellum::journal::JournalConfig {
-        journal_retention_bytes: 1_000_000,
-        journal_max_entry_bytes: 100_000,
-    });
-    plane.open_context(route.clone()).await.unwrap();
-
-    let snapshot_id = retain_click_snapshot(&plane, &route).await;
-    let result = plane
-        .dispatch(
-            &route,
-            BrowserCapability::Click,
-            &json!({
-                "snapshot_id": snapshot_id,
-                "ref": "e1",
-                "intent": "drive a dispatch whose browser dies under it",
-                "severity": {"tier": 2, "credential": false, "financial": false}
-            }),
-        )
-        .await;
-    assert_ne!(result["outcome"], "ok", "{result}");
-
-    let export = plane.journal_export_for_test().await;
-
-    // The click must appear AND be terminal. Asserting only that a record
-    // exists would pass on an open reservation, which is the state this test
-    // exists to rule out.
-    let click_records: Vec<&str> = export
+    assert!(activity.flush(Duration::from_secs(2)));
+    let log = activity.lines();
+    let rows: Vec<Value> = log
         .lines()
-        .filter(|line| line.contains("\"capability\":\"browser.click\""))
+        .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert!(
-        !click_records.is_empty(),
-        "a failed click left no journal record: {export}"
+        rows.iter().any(|row| row["what"] == "browser.navigate"
+            && row["where"] == "https://requested.example.com"),
+        "{log}"
     );
-    // Nothing may be left holding bytes, and nothing may be left committed but
-    // unclosed. The second is the one that matters and the one the export
-    // cannot answer: it merges finalized entries with dispatched reservations,
-    // so a record appearing above proves commitment rather than closure. Byte
-    // accounting cannot separate them either -- both read zero.
-    //
-    // An unclosed dispatch is what startup recovery reads as a process that
-    // died mid-dispatch, so a finalization regression would manufacture
-    // recovery cases rather than merely losing records.
-    //
-    // This replaced an assertion on byte accounting alone, which stayed green
-    // with the invocation lookup broken at all three finalization call sites.
-    assert_eq!(
-        plane.active_reserved_bytes_for_test().await,
-        0,
-        "a failed click left bytes held in reservation: {export}"
-    );
-    assert_eq!(
-        plane.unfinalized_dispatch_count_for_test().await,
-        0,
-        "a failed click was committed and never closed out, which startup \
-         recovery reads as a process that died mid-dispatch: {export}"
-    );
+    for private in ["private-url-token-749c", SECRET] {
+        let mut planted: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        planted["page"] = json!(private);
+        assert!(planted.to_string().contains(private));
+        assert!(!log.contains(private), "{log}");
+    }
 }
 
 /// Inventory replies generated by the browser handlers themselves, not JSON

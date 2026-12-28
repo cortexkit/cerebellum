@@ -262,9 +262,14 @@ pub struct LoginImportPlan {
     settings: ImportSettings,
     presence: Vec<BrowserPresence>,
     observer: Arc<dyn ProfileWriteObserver>,
+    effect: Option<crate::browser::activity::EffectContext>,
 }
 
 impl LoginImportPlan {
+    pub(crate) fn with_effect(mut self, effect: crate::browser::activity::EffectContext) -> Self {
+        self.effect = Some(effect);
+        self
+    }
     pub fn presence(&self) -> &[BrowserPresence] {
         &self.presence
     }
@@ -377,6 +382,7 @@ impl LoginImportPlan {
                         0,
                         Some("close every browser session using this durable profile, then retry"),
                     ),
+                    Err(TransferError::Cancelled) => self.cancelled(),
                     Err(TransferError::TimedOut) => {
                         let mut result = self.result("transfer_failed", Some(browser_id.to_string()), 0, Some("cookie transfer timed out; retry once the local SQLite service responds"));
                         result.reason = Some("transfer_timed_out");
@@ -469,13 +475,16 @@ impl LoginImportPlan {
             &self.domains,
             self.observer.as_ref(),
             deadline,
+            self.effect.as_ref(),
         )
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::TimedOut {
-                TransferError::TimedOut
-            } else {
-                TransferError::Failed
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => TransferError::TimedOut,
+            io::ErrorKind::PermissionDenied
+                if error.get_ref().is_some_and(|e| e.is::<EffectStopped>()) =>
+            {
+                TransferError::Cancelled
             }
+            _ => TransferError::Failed,
         });
         let released = locks.release_exact(&claim);
         if !matches!(released, Ok(ProfileCustodyRelease::Released)) {
@@ -508,51 +517,55 @@ const IMPORT_DECLINE: &str = "deny";
 /// hand; `presence` says which browsers hold a login and why the others can't
 /// give one.
 pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPresence]) -> Value {
-    use crate::consent_card::*;
+    use crate::consent_card::{words::BrowserLogin, *};
     let mut grants: Vec<_> = presence
         .iter()
         .filter(|b| b.transfer == "available")
         .map(|b| {
             ConsentOption::grant(
                 format!("transfer:{}", b.browser),
-                format!("Copy my login from {}", b.name),
-            )
-        })
-        .collect();
-    grants.push(ConsentOption::grant("hand_off", "I'll sign in myself"));
-    let mut facts: Vec<_> = presence
-        .iter()
-        .map(|b| {
-            Fact::new(
-                &b.name,
-                match b.reason {
-                    Some("different_keychain_item") => "can't be copied (different keychain)",
-                    Some("session_only") if b.session_rows > 0 => "only a temporary login is saved",
-                    Some("session_only") => "nothing saved",
-                    Some("os_protected") => "The operating system protects this browser's data",
-                    Some("unreadable") => "can't read saved logins",
-                    Some("safari_transfer_unsupported") => "can't be copied from Safari",
-                    _ if b.transfer == "available" => "login available",
-                    _ => "can't be copied",
+                Phrase::CopyLoginFrom {
+                    browser: Name::new(&b.name),
                 },
             )
         })
         .collect();
-    facts.push(Fact::new(
-        "Privacy",
-        "No cookie value is read by any Fonso or worker",
-    ));
-    facts.push(Fact::new("From", "A browser on this computer."));
+    grants.push(ConsentOption::grant("hand_off", Phrase::ISignInMyself));
+    let mut facts: Vec<_> = presence
+        .iter()
+        .map(|b| {
+            Fact::new(
+                Said::as_written(&b.name),
+                Phrase::BrowserState {
+                    state: match b.reason {
+                        Some("different_keychain_item") => BrowserLogin::OtherKeychain,
+                        Some("session_only") if b.session_rows > 0 => BrowserLogin::Temporary,
+                        Some("session_only") => BrowserLogin::NothingSaved,
+                        Some("os_protected") => BrowserLogin::ProtectedBySystem,
+                        Some("unreadable") => BrowserLogin::Unreadable,
+                        Some("safari_transfer_unsupported") => BrowserLogin::Safari,
+                        _ if b.transfer == "available" => BrowserLogin::Available,
+                        _ => BrowserLogin::NotCopyable,
+                    },
+                },
+            )
+        })
+        .collect();
+    facts.push(Fact::new(Phrase::Privacy, Phrase::NoCookieIsRead));
+    facts.push(Fact::new(Phrase::From, Phrase::ABrowserOnThisComputer));
     ConsentCard {
-        title: "Copy a login".into(),
-        prompt: format!("Copy your {host} login into the Fonso browser?"),
+        title: Phrase::CopyALogin.into(),
+        prompt: Phrase::AskToCopyLogin {
+            site: Name::new(host),
+        }
+        .into(),
         target: Target {
             kind: TargetKind::Site,
-            label: host.to_string(),
+            label: Said::as_written(host),
         },
         facts,
         grants,
-        decline: ConsentOption::decline(IMPORT_DECLINE, "Don't allow"),
+        decline: ConsentOption::decline(IMPORT_DECLINE, Phrase::DontAllow),
         expires_in: crate::consent_card::LOGIN_CARD_LIFETIME,
         material_damage: true,
         late_execution: LateExecution::Execute,
@@ -569,6 +582,7 @@ pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPrese
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TransferError {
+    Cancelled,
     ProfileBusy,
     ResourceBusy(cortexkit_resource_busy::ResourceBusy),
     TimedOut,
@@ -611,6 +625,7 @@ pub fn prepare_import(
     let domains = domain_candidates(&host);
     let presence = discover_presence(&settings, launch_executable, &domains);
     PreparedImport::Ready(LoginImportPlan {
+        effect: None,
         origin: origin.to_string(),
         host,
         domains,
@@ -757,6 +772,7 @@ fn transfer_store(
     domains: &[String],
     observer: &dyn ProfileWriteObserver,
     deadline: Instant,
+    effect: Option<&crate::browser::activity::EffectContext>,
 ) -> io::Result<u64> {
     let temporary = PrivateTempDir::new("transfer")?;
     let pruned = temporary.path().join("Cookies");
@@ -791,7 +807,7 @@ fn transfer_store(
             let _ = fs::remove_file(&staging);
             return Err(error);
         }
-        match fs::rename(&staging, target_store) {
+        match write_profile(effect, || fs::rename(&staging, target_store)) {
             Ok(()) => return Ok(rows),
             Err(error) => {
                 let _ = fs::remove_file(&staging);
@@ -820,8 +836,44 @@ fn transfer_store(
          COMMIT; DETACH DATABASE imported;",
         sql_literal(&attached_uri)
     );
-    sqlite_write_until(sqlite_program, target_store, &sql, deadline)?;
+    write_profile(effect, || {
+        sqlite_write_until(sqlite_program, target_store, &sql, deadline)
+    })?;
     Ok(rows)
+}
+
+#[derive(Debug)]
+struct EffectStopped;
+
+impl std::fmt::Display for EffectStopped {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("the login import stopped before writing the browser profile")
+    }
+}
+
+impl std::error::Error for EffectStopped {}
+
+fn write_profile<T>(
+    context: Option<&crate::browser::activity::EffectContext>,
+    write: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    match context {
+        Some(context) => {
+            let admission = context
+                .admit()
+                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, EffectStopped))?;
+            context.perform(admission, write)
+        }
+        None => {
+            let admission = cerebellum_computer::dispatch::may_act(
+                &cerebellum_computer::dispatch::OpenGate,
+                || true,
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .expect("a standalone import has no call to stop");
+            crate::browser::activity::perform(admission, write)
+        }
+    }
 }
 
 fn cookie_columns(
@@ -2668,7 +2720,7 @@ mod tests {
             assert_eq!(facts[5]["value"], "can't be copied from Safari");
             assert_eq!(
                 facts[6]["value"],
-                "No cookie value is read by any Fonso or worker"
+                "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves."
             );
             crate::consent_card::assert_contract(
                 &card,

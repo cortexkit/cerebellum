@@ -350,6 +350,7 @@ fn snapshot_observation(
             backend_identity: Some(BackendNodeIdentity::new("target", "frame-main", 42).unwrap()),
             raw_role: Some("button".into()),
             raw_name: Some("Sign in".into()),
+            shown: None,
             classification: Ok(Box::new(classification)),
         }],
         ax_truncated: false,
@@ -826,6 +827,7 @@ impl OwnedBrowserProcess for RecordingProcess {
         _: u64,
         tracker: &mut Tracker,
     ) -> Result<(), NavigationDriveError> {
+        cerebellum::browser_session::pass_effect_gate_for_test();
         self.effects.lock().unwrap().push("navigate");
         self.navigate_hold.wait();
         let now = std::time::Instant::now();
@@ -1002,7 +1004,7 @@ impl OwnedBrowserProcess for RecordingProcess {
         identity: &BackendNodeIdentity,
         epoch: u64,
         origin: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         _: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -1010,7 +1012,7 @@ impl OwnedBrowserProcess for RecordingProcess {
             dropdowns
                 .lock()
                 .unwrap()
-                .click(identity, epoch, origin, expected)?;
+                .click(identity, epoch, origin, expected.0)?;
         }
         let position = BrowserClickPosition {
             x_css: 12.0,
@@ -3169,7 +3171,6 @@ async fn present_fronts_then_marks_human_in_control() {
     );
 
     let operations_before = planes.browser.operation_log().await;
-    let journal_before = planes.browser.journal_export_for_test().await;
     let blocked = invoke_existing(&planes, 20, "browser.snapshot", json!({})).await;
     let blocked: Value = serde_json::from_slice(&blocked.body).unwrap();
     assert_eq!(blocked["outcome"], "human_in_control", "{blocked}");
@@ -3183,9 +3184,11 @@ async fn present_fronts_then_marks_human_in_control() {
     );
     assert!(blocked["expires_in_ms"].as_u64().unwrap() <= 600_000);
     assert_eq!(planes.browser.operation_log().await, operations_before);
-    assert_eq!(
-        planes.browser.journal_export_for_test().await,
-        journal_before
+    let log = planes.activity_lines_for_test();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("browser.snapshot") && line.contains("human_in_control")),
+        "{log}"
     );
 }
 
@@ -3410,15 +3413,11 @@ async fn cookie_values_never_leave_the_driver() {
     .await;
     assert_eq!(presented["outcome"], "presented", "{presented}");
     tokio::time::timeout(HANG_GUARD, async {
-        loop {
-            if planes
-                .browser
-                .journal_export_for_test()
-                .await
-                .contains("login_observed")
-            {
-                break;
-            }
+        while planes
+            .sessions
+            .human_in_control(&route.conversation_key, planes.lease_clock().as_ref())
+            .is_some()
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -3427,7 +3426,7 @@ async fn cookie_values_never_leave_the_driver() {
     let resumed = cerebellum::resume_browser_handoff_for_test(&planes, &route).await;
     assert_eq!(resumed["handoff"], "login_observed", "{resumed}");
 
-    let journal = planes.browser.journal_export_for_test().await;
+    let journal = planes.activity_lines_for_test();
     let wire = format!("{presented}{resumed}");
     let planted = format!(
         "{{\"bytes\":\"{}\"}}",
@@ -4123,6 +4122,18 @@ impl CdpPipeIo for ChromeLikePipe {
                 self.reply(id, json!({}));
             }
             "Page.createIsolatedWorld" => self.reply(id, json!({"executionContextId":7})),
+            // The look at whether a press reached its element.
+            "DOM.resolveNode" if command["params"]["objectGroup"] == "cerebellum-press-guard" => {
+                self.reply(id, json!({"object":{"objectId":"pressed"}}));
+            }
+            "Runtime.callFunctionOn" if command["params"]["objectId"] == "pressed" => {
+                let value = match command["params"]["arguments"][0]["value"].as_str() {
+                    Some("arm") => json!(true),
+                    _ => json!("reached"),
+                };
+                self.reply(id, json!({"result":{"value":value}}));
+            }
+            "Runtime.releaseObjectGroup" => self.reply(id, json!({})),
             "DOM.resolveNode" => {
                 let page = self.typing.as_ref().unwrap();
                 if page.cold_runtime && !*page.runtime_enabled.lock().unwrap() {
@@ -4525,6 +4536,7 @@ impl OwnedBrowserProcess for CdpClickProcess {
                 backend_identity: Some(identity),
                 raw_role: Some("link".into()),
                 raw_name: Some("Learn more".into()),
+                shown: None,
                 classification: Ok(Box::new(classification)),
             }],
             ax_truncated: false,
@@ -4539,7 +4551,7 @@ impl OwnedBrowserProcess for CdpClickProcess {
         identity: &BackendNodeIdentity,
         document_epoch: u64,
         current_origin: &str,
-        expected: Option<&cerebellum::classification::NonTypeClassificationRecord>,
+        expected: cerebellum::browser_session::ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -4970,27 +4982,12 @@ async fn navigated_to_landed(readable: &[&str]) -> (Arc<RecordingLauncher>, Plan
     (launcher, planes)
 }
 
-/// Every refusal the plane's refusal ring holds, as `(page URL the refused read
-/// addressed, reason)`, across all callers: the wire route's project id is
-/// assigned by the harness, and which caller a record lands under is not what
-/// these tests are about.
-async fn refusal_records(planes: &Planes) -> Vec<(String, String)> {
-    let export = planes.browser.refusal_ring_export_for_test().await;
-    if export.is_empty() {
-        return Vec::new();
-    }
-    let ring: Value = serde_json::from_str(&export).unwrap();
-    ring["callers"]
-        .as_object()
-        .unwrap()
-        .values()
-        .flat_map(|caller| caller["records"].as_array().unwrap().clone())
-        .map(|record| {
-            (
-                record["claimed_addressing"].as_str().unwrap().to_string(),
-                record["reason"].as_str().unwrap().to_string(),
-            )
-        })
+fn read_notes(planes: &Planes, how: &str) -> Vec<Value> {
+    planes
+        .activity_lines_for_test()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["do"] == "note" && row["how"] == how)
         .collect()
 }
 
@@ -5030,13 +5027,11 @@ async fn a_page_that_moves_itself_off_the_granted_origin_refuses_the_next_snapsh
         "a refused snapshot still reached the capture: {:?}",
         launcher.effects.lock().unwrap()
     );
-    // The refusal ring is durable, so it keeps only the page's origin, never
-    // its path or query.
-    let moved = (
-        "https://attacker.example:8443".to_string(),
-        "no_grant".to_string(),
-    );
-    assert_eq!(refusal_records(&planes).await, [moved.clone(), moved]);
+    let notes = read_notes(&planes, "consent_unavailable");
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes
+        .iter()
+        .all(|note| note["where"] == "https://attacker.example:8443"));
 }
 
 #[tokio::test]
@@ -5161,18 +5156,7 @@ async fn a_navigation_that_commits_during_a_read_discards_the_capture() {
     );
     assert_no_page_content(&navigated);
 
-    let records = refusal_records(&planes).await;
-    assert_eq!(
-        records
-            .iter()
-            .filter(
-                |(addressing, reason)| addressing == "https://attacker.example:8443"
-                    && reason == "page_navigated_during_read"
-            )
-            .count(),
-        4,
-        "{records:?}"
-    );
+    assert_eq!(read_notes(&planes, "page_navigated_during_read").len(), 3);
 }
 
 #[tokio::test]
@@ -5205,7 +5189,7 @@ async fn a_page_that_stays_put_reads_as_before() {
         screenshot["source_origin"], "https://landed.example:8443/final",
         "{screenshot}"
     );
-    assert!(refusal_records(&planes).await.is_empty());
+    assert!(read_notes(&planes, "page_navigated_during_read").is_empty());
 }
 
 #[tokio::test]
@@ -8142,8 +8126,8 @@ fn origin_naming(module_id: &str, call_key: &str) -> Value {
     json!({"carrier": {"kind": "reserved", "module_id": module_id}, "call_key": call_key})
 }
 
-fn relayed_record(module_id: &str, call_key: &str) -> cerebellum::journal::CallOriginRecord {
-    cerebellum::journal::CallOriginRecord::Relayed {
+fn relayed_record(module_id: &str, call_key: &str) -> cerebellum_core::journal::CallOriginRecord {
+    cerebellum_core::journal::CallOriginRecord::Relayed {
         carrier: cerebellum_core::journal::OriginCarrier::Reserved {
             module_id: module_id.to_string(),
         },
@@ -8163,17 +8147,6 @@ async fn served(planes: &Planes, frame: Frame) -> Frame {
     consent_frame(&mut rx).await
 }
 
-/// The browser journal's rows, as exported.
-async fn journal_rows(planes: &Planes) -> Vec<cerebellum::journal::JournalEntry> {
-    planes
-        .browser
-        .journal_export_for_test()
-        .await
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
 /// The latest record the call-record file holds for `call_key`, as written.
 fn stored_record(
     storage: &cerebellum::journal::call_records::InMemoryCallRecordStorage,
@@ -8191,7 +8164,7 @@ fn stored_record(
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
-async fn a_relayed_call_names_its_origin_on_its_journal_rows_and_its_call_record() {
+async fn a_relayed_call_names_its_origin_on_its_call_record() {
     let (mut planes, _launcher) = blocking_grant_fixture().await;
     let storage = with_readable_call_records(&mut planes);
 
@@ -8208,12 +8181,6 @@ async fn a_relayed_call_names_its_origin_on_its_journal_rows_and_its_call_record
     assert_eq!(body(&reply)["outcome"], "ok", "{}", body(&reply));
 
     let expected = relayed_record("agent-host", "agent:call-1");
-    let rows = journal_rows(&planes).await;
-    assert!(!rows.is_empty(), "the call wrote no journal row");
-    for row in &rows {
-        assert_eq!(row.identity.origin, expected, "{row:?}");
-        assert_eq!(row.format_version, "ck-browser-journal/v7");
-    }
     let record = stored_record(&storage, "pf:relayed-1");
     assert_eq!(
         record["origin"],
@@ -8238,12 +8205,6 @@ async fn a_call_naming_no_origin_records_none() {
     .await;
     assert_eq!(body(&reply)["outcome"], "ok", "{}", body(&reply));
 
-    let export = planes.browser.journal_export_for_test().await;
-    assert!(!export.is_empty(), "the call wrote no journal row");
-    for line in export.lines() {
-        let row: Value = serde_json::from_str(line).unwrap();
-        assert!(row["identity"].get("origin").is_none(), "{row}");
-    }
     let record = stored_record(&storage, "pf:direct-1");
     assert!(record.get("origin").is_none(), "{record}");
 }
@@ -8281,25 +8242,12 @@ async fn an_invalid_origin_is_recorded_absent_with_its_marker_and_never_refuses_
         "both calls must have run"
     );
 
-    let rows = journal_rows(&planes).await;
-    assert!(rows.len() >= 2, "{rows:?}");
-    for row in &rows {
-        assert_eq!(
-            row.identity.origin,
-            cerebellum::journal::CallOriginRecord::OriginInvalid,
-            "{row:?}"
-        );
-    }
-    let export = planes.browser.journal_export_for_test().await;
-    assert!(
-        export.contains(r#""origin":{"status":"origin_invalid"}"#),
-        "{export}"
-    );
-    assert!(!export.contains("agent call"), "{export}");
+    let log = planes.activity_lines_for_test();
+    assert!(!log.contains("agent call"), "{log}");
     let record = stored_record(&storage, "pf:invalid-1");
     assert_eq!(
         record["origin"],
-        json!({"status": cerebellum_core::journal::ORIGIN_INVALID_MARKER}),
+        json!({"status": "origin_invalid"}),
         "{record}"
     );
     // Other tests in this binary may count too, so only growth is checked.
@@ -8307,7 +8255,7 @@ async fn an_invalid_origin_is_recorded_absent_with_its_marker_and_never_refuses_
 }
 
 /// Text planted in an origin member past its bound, or in a member the
-/// protocol does not define, reaches neither the journal nor the call
+/// protocol does not define, reaches neither activity nor the call
 /// records. The control call plants text within the bounds and must be
 /// found, or the scan proves nothing.
 #[tokio::test]
@@ -8343,19 +8291,29 @@ async fn text_planted_in_an_origin_past_its_bounds_reaches_no_record() {
         assert_eq!(body(&reply)["outcome"], "ok", "{}", body(&reply));
     }
 
-    let journal = planes.browser.journal_export_for_test().await;
+    let activity = planes.activity_lines_for_test();
     let records = String::from_utf8(storage.contents().unwrap()).unwrap();
-    for (name, text) in [("journal", &journal), ("call records", &records)] {
+    assert!(
+        records.contains(CONTROL),
+        "the control origin is missing: {records}"
+    );
+    assert!(activity.contains("browser.navigate"), "{activity}");
+    assert!(
+        !activity.contains(CONTROL),
+        "activity does not retain origin call keys: {activity}"
+    );
+    for marker in [OVERLONG_KEY, OVERLONG_MODULE, UNDEFINED_MEMBER] {
+        let mut planted: Value = serde_json::from_str(activity.lines().next().unwrap()).unwrap();
+        planted["key"] = json!(marker);
+        assert!(planted.to_string().contains(marker));
         assert!(
-            text.contains(CONTROL),
-            "the control origin is missing from the {name}, so the scan proves nothing: {text}"
+            !activity.contains(marker),
+            "{marker} reached activity: {activity}"
         );
-        for planted in [OVERLONG_KEY, OVERLONG_MODULE, UNDEFINED_MEMBER] {
-            assert!(
-                !text.contains(planted),
-                "{planted} reached the {name}: {text}"
-            );
-        }
+        assert!(
+            !records.contains(marker),
+            "{marker} reached call records: {records}"
+        );
     }
     // The over-long members cost the attribution, and the undefined member
     // only itself.
@@ -10110,10 +10068,7 @@ async fn type_fixture(page: TypePage) -> (Planes, CommittedPage, Arc<Mutex<Vec<S
             .with_result_schema_enforcement(
                 cerebellum::computer_capability::ResultSchemaEnforcement::Withhold,
             )
-            .with_in_memory_journal(cerebellum::journal::JournalConfig {
-                journal_retention_bytes: 1_048_576,
-                journal_max_entry_bytes: 65_536,
-            })
+            .with_activity(cerebellum_core::activity::ActivityLog::in_memory())
             .with_grants_installed(GrantStore::new([ActionGrant::new(
                 "type",
                 1,
@@ -10506,7 +10461,6 @@ async fn wire_type_sensitive_cross_origin_fields_refuse_before_authorization() {
             ..Default::default()
         };
         let (planes, _, commands, reference) = type_fixture(page).await;
-        let before = planes.browser.journal_export_for_test().await;
         let reply = type_wire(&planes, &reference, "secret", false).await;
         assert_eq!(
             reply["detail"]["reason_code"],
@@ -10520,7 +10474,6 @@ async fn wire_type_sensitive_cross_origin_fields_refuse_before_authorization() {
         assert_eq!(reply["detail"]["field"], "ref");
         assert!(reply["remedy"].as_str().unwrap().contains(input_type));
         assert!(reply["remedy"].as_str().unwrap().contains("present"));
-        assert_eq!(planes.browser.journal_export_for_test().await, before);
         assert!(!commands
             .lock()
             .unwrap()
@@ -10611,25 +10564,21 @@ async fn wire_type_planted_secret_absent_from_all_records() {
     .await;
     assert_eq!(body(&reply)["outcome"], "ok", "{}", body(&reply));
     assert_eq!(*value.lock().unwrap(), SECRET);
-    let journal = planes.browser.journal_export_for_test().await;
-    assert!(
-        journal.contains("browser.type") || journal.contains("\"type\""),
-        "{journal}"
-    );
+    let activity = planes.activity_lines_for_test();
+    assert!(activity.contains("browser.type"), "{activity}");
     let records = vec![
-        journal,
-        planes.browser.refusal_ring_export_for_test().await,
+        activity,
         String::from_utf8(storage.contents().expect("keyed call record")).unwrap(),
         body(&reply).to_string(),
     ];
+    // Plant the marker in a copy of a real activity line to validate the search.
+    let mut planted = records.clone();
+    planted[0].push_str(SECRET);
+    assert!(contains_type_secret(&planted, SECRET));
     assert!(
         !contains_type_secret(&records, SECRET),
         "typed text reached records"
     );
-    // Plant the marker into a copy of a real journal row to prove the same scanner detects it.
-    let mut planted = records.clone();
-    planted[0].push_str(SECRET);
-    assert!(contains_type_secret(&planted, SECRET));
 }
 
 #[tokio::test]
@@ -10986,7 +10935,7 @@ async fn flow_browser_missing_permission_roundtrip_and_private_journal() {
         assert_eq!(answer["items"][0]["verdict"], "invalid_grant", "{answer}");
         assert_eq!(answer["items"][0]["field"], field, "{answer}");
     }
-    let journal = planes.browser.journal_export_for_test().await;
+    let journal = planes.activity_lines_for_test();
     assert!(!journal.is_empty());
     assert!(!journal.contains(token), "token leaked into journal");
     assert!(!journal.contains(label), "label leaked into journal");

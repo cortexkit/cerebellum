@@ -26,8 +26,19 @@ impl VaultRoute for Entorhinal {
 #[tokio::test]
 async fn title_and_summary_use_fleet_identity_or_the_same_fallback() {
     let response = br#"{"result":{"token":"fleet","agents":[{"agentId":"a","displayName":"Ada"},{"agentId":"b","displayName":"Lin"}]}}"#;
+    let title = |name: Option<&str>| {
+        let ability = Ability {
+            id: "@cortexkit/ability-calendar".into(),
+            title: "Calendar".into(),
+        };
+        let fonso = name.map(|name| Fonso {
+            id: "b".into(),
+            name: name.into(),
+        });
+        super::title(ability, fonso).english()
+    };
     let name = read_name(&Entorhinal(Some(response)), "b").await;
-    assert_eq!(title("Calendar", name.as_deref()), "Let Lin use Calendar?");
+    assert_eq!(title(name.as_deref()), "Let Lin use Calendar?");
     assert_eq!(
         summary("Calendar", name.as_deref()),
         "Turn on Calendar for Lin"
@@ -39,7 +50,7 @@ async fn title_and_summary_use_fleet_identity_or_the_same_fallback() {
         (Some(b"invalid".as_slice()), "b"),
     ] {
         let name = read_name(&Entorhinal(reply), agent).await;
-        assert_eq!(title("Calendar", name.as_deref()), "Allow Calendar?");
+        assert_eq!(title(name.as_deref()), "Allow Calendar?");
         assert_eq!(
             summary("Calendar", name.as_deref()),
             "Turn on Calendar for this Fonso"
@@ -68,6 +79,10 @@ async fn a_name_loses_characters_the_operator_confirmation_refuses() {
 
 #[test]
 fn publisher_and_authority_lines_have_exact_wording() {
+    let prompt = |publisher, version, acts| {
+        let lines = super::prompt(publisher, version, acts);
+        lines.iter().map(Phrase::english).collect::<Vec<_>>()
+    };
     assert_eq!(
         prompt("@cortexkit", "1.2.3", false),
         ["@cortexkit · version 1.2.3", "It can read."]
@@ -80,7 +95,8 @@ fn publisher_and_authority_lines_have_exact_wording() {
             "It can read, and press, fill and type."
         ]
     );
-    assert_eq!((ALLOW, DECLINE), ("Allow", "Decline"));
+    assert_eq!(Phrase::Allow.english(), "Allow");
+    assert_eq!(Phrase::Decline.english(), "Decline");
     assert_eq!(BUSY_REMEDY, "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.");
 }
 

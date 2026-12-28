@@ -1,11 +1,11 @@
 //! What the extension counted as the person's input in a tab, as a closed code,
-//! and where it goes: into the reply's `detail` and into the journal.
+//! and where it goes: into the reply's `detail` and the activity log.
 
 use serde_json::{json, Value};
 
 use super::read_again;
-use crate::journal::UserBrowserEnding;
 use crate::tool_result::refusal_text;
+use cerebellum_core::activity::{Code, Detail};
 
 /// The trusted page events the extension's observer (`extension/sentinel.js`)
 /// counts as a person's input. A cause code names one of these.
@@ -64,18 +64,20 @@ pub(super) fn note(reply: &mut Value, refused: &Value) {
     }
 }
 
-/// How a call ended, for the journal. Reason and cause go in only as codes from
-/// our own lists, so no text of a page or of Chrome can.
-pub(super) fn ending(reply: &Value) -> UserBrowserEnding<'_> {
-    let outcome = reply["outcome"].as_str().unwrap_or("refused");
+/// Keep only listed refusal reasons and trusted input event codes in the log.
+pub(super) fn ending_details(reply: &Value) -> impl Iterator<Item = Detail> {
     let detail = &reply["detail"];
-    UserBrowserEnding {
-        outcome,
-        reason: reply["reason"]
-            .as_str()
-            .filter(|reason| refusal_text::for_code(reason).is_some()),
-        cause: detail["cause"]
-            .as_str()
-            .filter(|_| detail["check"] == "interaction_epoch"),
-    }
+    let reason = reply["reason"]
+        .as_str()
+        .filter(|reason| refusal_text::for_code(reason).is_some())
+        .map(|code| Detail::Reason(Code::new(code)));
+    let cause = detail["cause"]
+        .as_str()
+        .filter(|_| detail["check"] == "interaction_epoch")
+        .and_then(|code| match code {
+            "unknown" | "unrecognized" => Some(code.to_owned()),
+            _ => recognized_cause(Some(code.to_owned())),
+        })
+        .map(|code| Detail::Cause(Code::new(&code)));
+    [reason, cause].into_iter().flatten()
 }

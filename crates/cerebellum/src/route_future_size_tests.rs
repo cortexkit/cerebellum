@@ -193,9 +193,12 @@ async fn linux_serve_and_dispatch_future_sizes() {
     let planes = planes();
     let mut inputs = ComputerReleaseInputs::default();
     inputs.linux.semantic = Some("fixture-review".into());
-    let computer =
-        computer_capability::linux::plane(&inputs, Arc::default(), JournalPersistence::Isolated)
-            .unwrap();
+    let computer = computer_capability::linux::plane(
+        &inputs,
+        Arc::default(),
+        cerebellum_core::activity::ActivityLog::off(),
+    )
+    .unwrap();
     let call = CallObservation::new();
     let (writer, _reader) = mpsc::channel(4);
     let context = computer_capability::ServeContext {

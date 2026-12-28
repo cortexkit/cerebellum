@@ -1,6 +1,6 @@
 use super::*;
 use crate::dispatch::{BracketOutcome, CutoffGate, HeartbeatMarker, OBSERVED_DISPATCH_IDLE_MS};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const ORIGINAL: u32 = 1;
@@ -11,6 +11,7 @@ struct Screen {
     front: Option<u32>,
     desktop_safe: bool,
     original_safe: bool,
+    original_elevated: bool,
     original_present: bool,
     deny_front: bool,
     accept_without_move: bool,
@@ -28,6 +29,7 @@ impl Default for Screen {
             front: Some(ORIGINAL),
             desktop_safe: true,
             original_safe: true,
+            original_elevated: false,
             original_present: true,
             deny_front: false,
             accept_without_move: false,
@@ -83,6 +85,16 @@ impl Desktop for Desk {
     fn safe_integrity(&self, window: &u32) -> bool {
         *window != ORIGINAL || self.screen.lock().unwrap().original_safe
     }
+    fn previous_integrity_stop(&self, window: &u32) -> Option<BracketStop> {
+        let integrity = if *window == ORIGINAL && self.screen.lock().unwrap().original_elevated {
+            TokenIntegrity::Elevated
+        } else if self.safe_integrity(window) {
+            TokenIntegrity::Safe
+        } else {
+            TokenIntegrity::Unreadable
+        };
+        integrity_refusal(integrity).map(PreflightRefusal::bracket_stop)
+    }
     fn shortcut_leaves_app(&self) -> bool {
         self.screen.lock().unwrap().shortcut_taken
     }
@@ -105,9 +117,12 @@ impl Desktop for Desk {
 }
 
 #[derive(Default)]
-struct Echo(AtomicUsize);
+struct Echo(AtomicUsize, Arc<AtomicBool>);
 
 impl Observer for Echo {
+    fn may_front(&self) -> bool {
+        !self.1.load(Ordering::Relaxed)
+    }
     fn idle(&self) -> IdleReading {
         IdleReading::Milliseconds(OBSERVED_DISPATCH_IDLE_MS + 1)
     }
@@ -142,6 +157,8 @@ struct Hooks {
     restore: Option<(u32, u32, Box<dyn FrontingRestoreHost>)>,
     finished: Option<BracketReport>,
     denied: bool,
+    /// Set when the permission to bring the app forward is asked for.
+    asked: Arc<AtomicBool>,
 }
 
 impl FrontedDispatchHooks for Hooks {
@@ -167,8 +184,21 @@ impl FrontedDispatchHooks for Hooks {
     fn restore_reserve_ms(&self) -> Option<u64> {
         Some(50)
     }
-    fn begin_front_attempt(&mut self, _: u64) -> bool {
-        true
+    fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
+        self.asked.store(true, Ordering::Relaxed);
+        crate::dispatch::may_act(
+            &crate::dispatch::OpenGate,
+            || true,
+            &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+        )
+        .ok()
+    }
+    fn begin_front_attempt(
+        &mut self,
+        _: u64,
+        leave: crate::dispatch::MayAct,
+    ) -> Option<crate::dispatch::MayAct> {
+        (true).then_some(leave)
     }
     fn front_attempt_returned(&mut self) {}
     fn front_attempt_denied(&mut self) {
@@ -312,6 +342,46 @@ fn windows_each_piece_fronts_only_after_the_previous_piece_restored() {
     );
     assert_eq!(report.units_posted, 3);
     assert_eq!(report.stop, None);
+}
+
+/// The look at the person's input before the permission is too old after it.
+#[test]
+fn windows_a_person_who_types_during_the_permission_keeps_their_window() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let desk = Arc::new(Desk {
+            screen: Mutex::new(Screen::default()),
+            start: crate::fronting_clock::now(),
+        });
+        let typing = Arc::new(AtomicBool::new(false));
+        let mut hooks = Hooks {
+            asked: Arc::clone(&typing),
+            ..Hooks::default()
+        };
+        let report = run(
+            Arc::clone(&desk),
+            || Ok(TARGET),
+            Some(Arc::new(Echo(AtomicUsize::new(0), Arc::clone(&typing)))),
+            BracketPlan {
+                target_pid: desk.pid(&TARGET),
+                units: 1,
+                maximum_interval_ms: 300,
+                maximum_seize_detection_latency_ms: 50,
+            },
+            &mut hooks,
+            &|| false,
+            Work::Dispatch(&mut |_, _| panic!("nothing is sent")),
+        )
+        .unwrap();
+        assert!(
+            typing.load(Ordering::Relaxed),
+            "the permission was asked for"
+        );
+        assert_eq!(report.units_posted, 0);
+        assert!(report.stop.is_some());
+        let screen = desk.screen.lock().unwrap();
+        assert_eq!(screen.front, Some(ORIGINAL));
+        assert!(!screen.writes.contains(&TARGET), "{:?}", screen.writes);
+    });
 }
 
 /// Every reason for which the focus found in front stops the input.
@@ -771,6 +841,77 @@ fn windows_persons_keys_pass_after_typing_that_ended_well_or_badly() {
 }
 
 #[test]
+fn windows_piece_that_came_forward_too_late_gets_another_front() {
+    let late = || BracketReport {
+        chunks: 1,
+        restore: RestoreStatus::Restored,
+        ..refusal(BracketStop::BoundExceeded)
+    };
+    let refused_in_front = || BracketReport {
+        stop: Some(BracketStop::PostFailed(super::super::pieces::failure(
+            "front_time_over",
+        ))),
+        ..late()
+    };
+    let typed = || BracketReport {
+        units_posted: 1,
+        posts_returned: 2,
+        stop: None,
+        ..late()
+    };
+    // The outcome of each front, and which piece came forward each time.
+    let run = |fronts: Vec<BracketReport>| {
+        let mut fronts = fronts.into_iter();
+        let mut order = Vec::new();
+        let report = run_pieces(
+            || 2,
+            &mut Hooks::default(),
+            || None,
+            |index, hooks| {
+                order.push(index);
+                let report = fronts.next().expect("no further front");
+                report_finished(hooks, &report, false);
+                Ok(report)
+            },
+        )
+        .unwrap();
+        (report, order)
+    };
+
+    let (report, order) = run(vec![typed(), late(), refused_in_front(), typed()]);
+    assert_eq!((report.stop, report.units_posted), (None, 2));
+    assert_eq!(order, [0, 1, 1, 1]);
+
+    let (report, order) = run(vec![
+        typed(),
+        late(),
+        late(),
+        refused_in_front(),
+        refused_in_front(),
+    ]);
+    assert_eq!(report.stop, Some(BracketStop::BoundExceeded));
+    assert_eq!((report.posts_returned, order), (2, vec![0, 1, 1, 1, 1]));
+
+    // Something was sent, or the person's window isn't back: no second try.
+    for ended in [
+        BracketReport {
+            posts_returned: 1,
+            ..late()
+        },
+        BracketReport {
+            restore: RestoreStatus::Failed {
+                left_in_front: None,
+            },
+            ..late()
+        },
+    ] {
+        let (report, order) = run(vec![ended]);
+        assert_eq!(report.stop, Some(BracketStop::BoundExceeded));
+        assert_eq!(order, [0]);
+    }
+}
+
+#[test]
 fn windows_persons_keys_pass_after_a_piece_that_could_not_be_run() {
     crate::fronting_clock::FakeClock::frozen().run(|| {
         let observer = observer_on_idle_desk();
@@ -1037,6 +1178,40 @@ fn native_preflight_distinguishes_refusals_and_blocks_posting() {
 }
 
 #[test]
+fn only_known_elevation_gets_the_administrator_window_stop() {
+    for (token, stop) in [
+        (
+            Some(TokenFacts {
+                elevated: false,
+                integrity_rid: 0x3000,
+            }),
+            BracketStop::AdministratorWindow,
+        ),
+        (None, BracketStop::ObserverUnavailable),
+    ] {
+        let native = foreground_preflight::<false, _>(
+            || true,
+            || Some(()),
+            |()| token_integrity(token),
+            |()| true,
+        );
+        assert_eq!(native.unwrap_err().bracket_stop(), stop);
+
+        let screen = Screen {
+            original_elevated: token.is_some(),
+            original_safe: false,
+            ..Screen::default()
+        };
+        let echo = Arc::new(Echo::default());
+        let (report, desk) = picture(screen, Some(echo.clone()), |_| panic!("unsafe foreground"));
+        assert_eq!(report.stop, Some(stop));
+        assert_eq!(report.posts_returned, 0);
+        assert_eq!(echo.0.load(Ordering::Relaxed), 0);
+        assert!(desk.screen.lock().unwrap().writes.is_empty());
+    }
+}
+
+#[test]
 fn non_default_desktop_or_unreadable_foreground_integrity_sends_no_probes() {
     for screen in [
         Screen {
@@ -1233,6 +1408,12 @@ fn native_read_and_dispatch_require_the_observer_and_consume_hooks_once() {
     assert!(driver.accept_fronted_dispatch_hooks(Box::new(Hooks::default())));
     let report = driver
         .dispatch_fronted(
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || true,
+                &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+            )
+            .unwrap(),
             FrontedDispatchRequest {
                 synthetic: SyntheticDispatchRequest {
                     target,

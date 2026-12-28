@@ -140,6 +140,8 @@ fn plan(action: &SyntheticAction, down_recovery_measured: bool) -> Result<Vec<St
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
     Route,
+    /// The checks before a post used up the action's time, as on a busy computer.
+    Late,
     /// The wheel would turn in a part of the window that another program draws.
     ForeignRecipient,
     Observer,
@@ -149,12 +151,23 @@ enum Stop {
 }
 
 impl Stop {
+    /// A check that ends without an answer because its time is over says nothing about
+    /// the window.
+    fn unless_late(self, late: bool) -> Self {
+        if self == Self::Route && late {
+            Self::Late
+        } else {
+            self
+        }
+    }
+
     fn refusal(self) -> ProcessEventRefusal {
         if self == Self::Cancelled {
             return ProcessEventRefusal::Cancelled;
         }
         ProcessEventRefusal::PostCallFailed(PostCallFailure::new(match self {
             Self::Route => "pointer recipient or sensitivity changed",
+            Self::Late => "checking where the pointer would land took too long",
             Self::ForeignRecipient => WHEEL_RECIPIENT_FOREIGN,
             Self::Observer => "observer_lost",
             Self::Person => "state_changed_by_person",
@@ -488,7 +501,9 @@ impl Transport for Native<'_> {
                 self.stopped()?;
             }
             let _preparing = Instant::now();
-            let prepared = self.prepare(step, held, release);
+            let prepared = self
+                .prepare(step, held, release)
+                .map_err(|stop| stop.unless_late(Instant::now() >= self.deadline));
             cerebellum_windows::desk_note!(
                 "pointer.prepare",
                 "took={:?} left={:?} refused={:?}",
@@ -683,8 +698,14 @@ pub(in crate::platform::windows) fn dispatch_takeover(
         ))?;
     let foreground = foreground_window_number()
         .and_then(|hwnd| Binding::read(hwnd, None, proof_end))
-        .filter(Binding::safe_integrity)
         .ok_or(DriverError::Unsupported("Windows foreground unavailable"))?;
+    match foreground.preflight_integrity() {
+        super::TokenIntegrity::Elevated => return Err(DriverError::AdministratorWindow),
+        super::TokenIntegrity::Unreadable => {
+            return Err(DriverError::Unsupported("Windows foreground unavailable"));
+        }
+        super::TokenIntegrity::Safe => {}
+    }
     let deadline = Instant::now() + MAX_SEQUENCE;
     let floor = || {
         !cancelled()

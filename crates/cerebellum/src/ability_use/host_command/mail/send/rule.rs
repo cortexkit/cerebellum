@@ -36,6 +36,7 @@ use tokio::{
 
 use crate::{
     agent_grants::shared_rows::row_id,
+    consent_card::{words::Where, Fonso, Said},
     email_rules::{
         from_card::NotSaved,
         matching::{Evaluation, Path, SendScope},
@@ -80,7 +81,8 @@ impl Services {
         if !sender.can_have_rule {
             return None;
         }
-        let label = card::always_label(recipient)?;
+        let fonso = self.fonso(cutoff).await;
+        let label = card::always_label(fonso.as_ref(), recipient, Where::Unsaid)?;
         let store = &self.management.email_rules;
         let rules = store.lock_commit_rules(cutoff).await.ok()?;
         let current_self = timeout_at(cutoff, self.computer()).await.ok()?;
@@ -102,7 +104,7 @@ impl Services {
             return Some(Offer { always, cutoff });
         }
         // The card then says where each answer counts, or doesn't have it.
-        let here = card::always_here_label(recipient)?;
+        let here = card::always_label(fonso.as_ref(), recipient, Where::ThisComputer)?;
         let everywhere = if can_be_signed {
             let everywhere = self.for_every_computer(sender, recipient, &here);
             timeout_at(cutoff, everywhere).await.ok()?
@@ -114,19 +116,26 @@ impl Services {
         Some(Offer { always, cutoff })
     }
 
+    /// The asking Fonso by its name, if the name can be read in time.
+    async fn fonso(&self, cutoff: Instant) -> Option<Fonso> {
+        let names = self.management.ability_fleet_identity()?;
+        let name = timeout_at(cutoff, names.name(&self.agent)).await.ok()??;
+        Fonso::named(&self.agent, &name)
+    }
+
     /// The answer as a permission for all of the person's computers, if it can be one now.
     async fn for_every_computer(
         &self,
         sender: &Sender,
         recipient: &str,
-        local_label: &str,
+        local_label: &Said,
     ) -> Option<card::Everywhere> {
         let grants = self.management.agent_grants();
         let choice = MailChoice::new(&self.agent, &sender.address, recipient)?;
         let computers = grants.computers_to_offer().await?;
         Some(card::Everywhere {
             grant: grants.offer_emails(&choice, &computers).await?,
-            local_label: local_label.to_owned(),
+            local_label: local_label.clone(),
             choice,
             grants: Arc::clone(grants),
         })
@@ -376,12 +385,7 @@ async fn save(
             return Err(why_not(why, refused));
         }
     };
-    let source = if rule.created {
-        "card_answer"
-    } else {
-        "already_saved"
-    };
-    note_saved(context, services, &rule.id, source);
+    rule_save.saved();
     if rule.counts {
         rely_on(evaluation, vec![rule.id]);
     }
@@ -395,11 +399,6 @@ fn why_not(why: NotSaved, refused: Option<Refusal>) -> Refusal {
         NotSaved::Stopped => refused.unwrap_or_else(|| Refusal::new("withdrawn")),
         NotSaved::Failed | NotSaved::Unconfirmed => Refusal::new("rule_not_saved"),
     }
-}
-
-fn note_saved(context: &Context, services: &Services, id: &str, source: &'static str) {
-    context.terminal.rule_save.saved();
-    let _ = services.card.rule.set((id.to_owned(), source));
 }
 
 /// From here on the email needs one of these permissions. The card's answer counts only while
@@ -474,8 +473,8 @@ async fn take_in(
     let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
     match Box::pin(taken).await {
         EnclosedMail::InForce(ids) => {
-            if let Some(first) = ids.first() {
-                note_saved(context, services, first, "card_answer");
+            if !ids.is_empty() {
+                rule_save.saved();
             }
             rely_on(evaluation, ids);
         }

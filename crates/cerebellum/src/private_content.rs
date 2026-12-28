@@ -26,7 +26,9 @@ mod agent_marks;
 mod delivery;
 mod format;
 mod recorder;
+mod restored;
 use format::SessionKey;
+pub(crate) use restored::take_over as take_over_restored;
 #[cfg(test)]
 mod format_tests;
 
@@ -705,7 +707,11 @@ impl PrivateContent {
             ..Self::in_memory()
         };
         let marker = path.with_file_name(MARKER_NAME);
-        let inherited = read_marker(&marker, now);
+        let mut inherited = read_marker(&marker, now);
+        let data = path.parent().and_then(Path::parent);
+        if data.is_some_and(crate::restored::waits) {
+            inherited = inherited.max(now + RETENTION_MS);
+        }
         // Carry an inherited window in this process's own marker, so a crash
         // inside it still fails closed for at least as long.
         let marker_written =
@@ -1234,8 +1240,8 @@ fn carries_content(reply: &Value) -> bool {
 /// - `screen_locked`: `mod.rs` `screen_locked_reply` and, for a call the lock
 ///   stopped part-way, `screen_lock.rs`; fixed text, at most with the names of
 ///   the keys the caller asked for.
-/// - `audit_unavailable` {remedy}: `mod.rs` `read_audit_unavailable_reply` and
-///   the list_apps refusal, `open_app.rs` after a launch; fixed text.
+/// - `audit_unavailable` {remedy}: when a caller retries a request under the
+///   same identifier, it can receive this saved refusal. Its remedy is fixed text.
 /// - `permission_missing`: `permissions.rs` `refusal`; the permission and its
 ///   state are fixed vocabulary, the remedy names a System Settings pane.
 /// - `blocking_capacity_exhausted`: `quarantine.rs` `capacity_exhausted_reply`;

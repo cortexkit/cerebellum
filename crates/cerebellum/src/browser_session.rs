@@ -1,6 +1,5 @@
 //! Route-owned browser session lifecycle, leases, and the common teardown ladder.
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -17,7 +16,11 @@ use serde_json::{json, Value};
 
 use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition};
 
+mod drive_context;
 mod handoff;
+#[doc(hidden)]
+pub use drive_context::pass_effect_gate_for_test;
+pub(crate) use drive_context::{drive_context, DriveContext, DriveScope};
 pub(crate) use handoff::{handoff_close_deadline, handoff_present_deadline};
 
 pub const BROWSER_LAUNCH: &str = "browser.launch";
@@ -166,22 +169,7 @@ impl BrowserLease {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandoffOutcome {
-    LoginObserved,
-    Expired,
-    ClosedByCaller,
-}
-
-impl HandoffOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::LoginObserved => "login_observed",
-            Self::Expired => "expired",
-            Self::ClosedByCaller => "closed_by_caller",
-        }
-    }
-}
+pub use handoff::HandoffOutcome;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Handoff {
@@ -226,6 +214,7 @@ pub struct PresentedHandoff {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresentRefusal {
     NoSession,
+    WindowClosed,
     OriginMismatch {
         current_origin: String,
     },
@@ -242,7 +231,6 @@ pub struct HandoffClose {
     pub origin: String,
     pub outcome: HandoffOutcome,
     pub cookie_names_added: usize,
-    pub should_journal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,6 +429,7 @@ impl ProcessControlFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavigationDriveError {
     Unavailable,
+    WindowClosed,
     /// The session's own state could not be read because a thread panicked
     /// while holding one of its locks.
     StateUnavailable,
@@ -454,6 +443,13 @@ pub enum NavigationDriveError {
     NodeUnavailable {
         method: String,
     },
+    /// The renderer stopped the press before the hit control received it.
+    TargetMoved,
+    /// Chrome acknowledged input, but the guarded frame did not see it.
+    ClickUnconfirmed,
+    /// The window was closed after the navigation was sent, so the site may have got
+    /// the request.
+    ClosedDuringNavigation,
     /// A command exhausted its budget, independently of protocol integrity.
     CommandDeadline {
         method: String,
@@ -573,14 +569,8 @@ pub struct ViewportRefusal {
     pub viewport: InputRect,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum ClickDriveError {
-    NoPosition,
-    Intercepted(serde_json::Value),
-    ClassificationChanged,
-    OutsideViewportAfterScroll(ViewportRefusal),
-    Navigation(NavigationDriveError),
-}
+mod click_error;
+pub use click_error::{ClickDriveError, ClickExpectation};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClickPointDriveError {
@@ -949,7 +939,7 @@ pub trait OwnedBrowserProcess: Send {
         _identity: &BackendNodeIdentity,
         _document_epoch: u64,
         _current_origin: &str,
-        _expected: Option<&crate::classification::NonTypeClassificationRecord>,
+        _expected: ClickExpectation<'_>,
         _deadline_ms: u64,
         _input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -1239,50 +1229,6 @@ impl DriverWatch {
                 && press.method == method
                 && press.control == control)
         });
-    }
-}
-
-/// The context of one CDP driver call. `terminal` is the terminal decision of
-/// the call it serves, if any; every mutating command must pass that
-/// decision's dispatch gate. `watch` is the session's `DriverWatch`.
-#[derive(Clone)]
-pub(crate) struct DriveContext {
-    pub(crate) terminal: Option<Arc<crate::TerminalArbiter>>,
-    pub(crate) watch: Arc<DriverWatch>,
-}
-
-thread_local! {
-    static DRIVE_CONTEXT: RefCell<Option<DriveContext>> = const { RefCell::new(None) };
-}
-
-/// The context of the driver call running on this thread, if any. The CDP
-/// driver reads it here because the process adapters between the session and
-/// the driver carry only each capability's own arguments.
-pub(crate) fn drive_context() -> Option<DriveContext> {
-    DRIVE_CONTEXT.with(|context| context.borrow().clone())
-}
-
-/// Installs a drive context for one driver call and restores the previous
-/// one when dropped.
-pub(crate) struct DriveScope(Option<DriveContext>);
-
-impl DriveScope {
-    pub(crate) fn enter(
-        terminal: Option<Arc<crate::TerminalArbiter>>,
-        watch: &Arc<DriverWatch>,
-    ) -> Self {
-        let context = DriveContext {
-            terminal,
-            watch: Arc::clone(watch),
-        };
-        Self(DRIVE_CONTEXT.with(|slot| slot.borrow_mut().replace(context)))
-    }
-}
-
-impl Drop for DriveScope {
-    fn drop(&mut self) {
-        let previous = self.0.take();
-        DRIVE_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -1905,10 +1851,10 @@ impl SessionCell {
     /// for cookie names, committed URL and credential-field classification.
     fn handoff_job<T: Send + 'static>(
         &self,
-        terminal: Option<Arc<crate::TerminalArbiter>>,
+        context: DriveContext,
         call: impl FnOnce(&mut dyn OwnedBrowserProcess) -> T + Send + 'static,
     ) -> Result<T, NavigationDriveError> {
-        let _scope = DriveScope::enter(terminal, &self.watch);
+        let _scope = DriveScope::install(context);
         #[cfg(any(unix, windows))]
         if let Some(worker) = self.worker.get() {
             return worker.invoke(false, move |process| {
@@ -2093,7 +2039,7 @@ pub struct OperationGuard {
     /// The terminal decision of the call that admitted this operation, when
     /// it was admitted inside one. Its dispatch gate guards every mutating
     /// CDP command the operation sends.
-    terminal: Option<Arc<crate::TerminalArbiter>>,
+    drive_context: DriveContext,
     operation_id: u64,
     finished: bool,
 }
@@ -2124,7 +2070,7 @@ impl OperationGuard {
             }
             drop(meta);
             let mut handle = worker.clone();
-            let _context = DriveScope::enter(self.terminal.clone(), &self.cell.watch);
+            let _context = DriveScope::install(self.drive_context.clone());
             return call(&mut handle);
         }
         let mut driver = self
@@ -2143,7 +2089,7 @@ impl OperationGuard {
         let process = driver
             .as_mut()
             .ok_or_else(|| refused(NavigationDriveError::Unavailable))?;
-        let _context = DriveScope::enter(self.terminal.clone(), &self.cell.watch);
+        let _context = DriveScope::install(self.drive_context.clone());
         call(process.as_mut())
     }
 
@@ -2303,7 +2249,7 @@ impl OperationGuard {
         identity: &BackendNodeIdentity,
         document_epoch: u64,
         current_origin: &str,
-        expected: Option<&crate::classification::NonTypeClassificationRecord>,
+        expected: ClickExpectation<'_>,
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -2519,7 +2465,7 @@ impl BrowserSessions {
             sessions: self.clone(),
             cell: Arc::clone(cell),
             handoff_reservation,
-            terminal,
+            drive_context: DriveContext::capture(terminal, &cell.watch),
             operation_id,
             finished: false,
         }
@@ -3872,12 +3818,11 @@ pub fn handoff_login_observed(
         && main_frame_origin(main_frame_url) == handoff_origin
 }
 
-fn handoff_close(closed: &ClosedHandoff, should_journal: bool) -> HandoffClose {
+fn handoff_close(closed: &ClosedHandoff) -> HandoffClose {
     HandoffClose {
         origin: closed.handoff.origin.clone(),
         outcome: closed.outcome,
         cookie_names_added: closed.handoff.cookie_names_added,
-        should_journal,
     }
 }
 
@@ -3900,12 +3845,18 @@ fn navigation_drive_error_text(error: NavigationDriveError) -> String {
         NavigationDriveError::CommandFailed { error_text }
         | NavigationDriveError::NavigationFailed { error_text } => error_text,
         NavigationDriveError::Unavailable => "browser driver unavailable".to_string(),
+        NavigationDriveError::WindowClosed => "browser window closed".to_string(),
         NavigationDriveError::StateUnavailable => "browser session state unavailable".to_string(),
         NavigationDriveError::ConnectorFailure => "browser connector failure".to_string(),
         NavigationDriveError::CdpFailure => "browser CDP failure".to_string(),
         NavigationDriveError::CdpStepFailure { method } => format!("browser CDP failure: {method}"),
         NavigationDriveError::NodeUnavailable { method } => {
             format!("browser node unavailable: {method}")
+        }
+        NavigationDriveError::TargetMoved => "browser click target moved".to_string(),
+        NavigationDriveError::ClickUnconfirmed => "browser click unconfirmed".to_string(),
+        NavigationDriveError::ClosedDuringNavigation => {
+            "browser window closed after the navigation was sent".to_string()
         }
         NavigationDriveError::CommandDeadline {
             method,
@@ -5500,6 +5451,7 @@ mod tests {
     #[derive(Clone)]
     struct HandoffFacts {
         cookie_names: Arc<Mutex<BTreeSet<String>>>,
+        window_closed: Arc<AtomicBool>,
         main_frame_url: Arc<Mutex<String>>,
         credential_field: Arc<Mutex<bool>>,
         observations: Arc<Mutex<Vec<&'static str>>>,
@@ -5548,6 +5500,9 @@ mod tests {
             _: u64,
         ) -> Result<BTreeSet<String>, NavigationDriveError> {
             self.0.observations.lock().unwrap().push("cookies");
+            if self.0.window_closed.load(Ordering::Acquire) {
+                return Err(NavigationDriveError::WindowClosed);
+            }
             Ok(self.0.cookie_names.lock().unwrap().clone())
         }
 
@@ -5585,6 +5540,7 @@ mod tests {
     fn handoff_session(sessions: &BrowserSessions, clock: &FakeClock) -> HandoffFacts {
         let facts = HandoffFacts {
             cookie_names: Arc::new(Mutex::new(BTreeSet::from(["before".to_string()]))),
+            window_closed: Arc::default(),
             main_frame_url: Arc::new(Mutex::new("https://login.example/account".to_string())),
             credential_field: Arc::new(Mutex::new(true)),
             observations: Arc::new(Mutex::new(Vec::new())),

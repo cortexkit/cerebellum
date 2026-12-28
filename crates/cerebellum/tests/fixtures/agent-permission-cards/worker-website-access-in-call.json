@@ -3,20 +3,8 @@
   "expires_in_ms": 1800000,
   "facts": [
     {
-      "label": "Can",
-      "value": "It can open and read pages there and click ordinary buttons and links"
-    },
-    {
-      "label": "Can",
-      "value": "It can also follow links that lead to other sites and submit other forms, which can make lasting changes such as posting, saving or sending something"
-    },
-    {
-      "label": "Can",
-      "value": "It can also submit sign-in forms"
-    },
-    {
-      "label": "Can't",
-      "value": "It can't submit payment forms or forms whose purpose it couldn't check"
+      "label": "Full site access on the sites named on this card",
+      "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
     }
   ],
   "kind": "consent",
@@ -25,10 +13,10 @@
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Up to making lasting changes.",
+      "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on example.com for 30 minutes"
+      "label": "Allow on example.com for up to 30 minutes, without subdomains"
     },
     {
       "effect": "decline",
@@ -36,11 +24,13 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Allow use of example.com in the Fonso browser?",
+  "prompt": "Fonso's own browser: allow Full site access, including sign-in and payment forms?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "hazards": [
-      "credential_form_submit"
+      "credential_form_submit",
+      "financial_form_submit",
+      "unverified_form_contents"
     ],
     "origins": [
       "https://example.com"

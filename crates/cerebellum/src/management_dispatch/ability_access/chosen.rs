@@ -1,14 +1,14 @@
 //! What was picked for an ability, in the line that the person confirms on their
 //! device. "Turn on Calendar for Lin" alone doesn't say which calendars.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ability_grants::card_picks::{OfferedPicks, Target};
 
 /// The picks from one personal store.
 pub(super) struct Chosen {
     /// One of them, such as "calendar".
-    noun: &'static str,
+    noun: String,
     /// As the settings page shows them.
     labels: Vec<String>,
 }
@@ -18,6 +18,57 @@ pub(super) struct Chosen {
 pub(super) fn of(offer: &OfferedPicks, selections: &BTreeMap<String, Vec<String>>) -> Vec<Chosen> {
     let mut chosen = Vec::new();
     for section in offer.choice_sections() {
+        if section.key == "mailbox"
+            && section
+                .options
+                .iter()
+                .any(|option| option.layers.name.is_some())
+        {
+            let picked: BTreeSet<_> = selections
+                .get(section.key)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let mut accounts = Vec::new();
+            let mut boxes = Vec::new();
+            for option in &section.options {
+                if !picked.contains(option.id.as_str())
+                    || offer
+                        .covered_by(section.key, &option.id)
+                        .is_some_and(|parent| picked.contains(parent))
+                {
+                    continue;
+                }
+                if let Some(summary) = offer.account_summary(section.key, option) {
+                    accounts.push(summary);
+                } else if option.layers.stays_out
+                    && option
+                        .layers
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| picked.contains(parent.as_str()))
+                {
+                    let name = option.layers.name.as_ref().unwrap_or(&option.label);
+                    boxes.push(name.english().to_owned());
+                } else {
+                    boxes.push(option.label.english().to_owned());
+                }
+            }
+            if !accounts.is_empty() {
+                chosen.push(Chosen {
+                    noun: "mail account".into(),
+                    labels: accounts,
+                });
+            }
+            if !boxes.is_empty() {
+                chosen.push(Chosen {
+                    noun: section.item_noun().to_owned(),
+                    labels: boxes,
+                });
+            }
+            continue;
+        }
         let picked = selections.get(section.key).into_iter().flatten();
         let labels: Vec<_> = picked
             .filter(|id| {
@@ -25,11 +76,11 @@ pub(super) fn of(offer: &OfferedPicks, selections: &BTreeMap<String, Vec<String>
                     if token.info().scope_check.covering_id() != Some(id.as_str()))
             })
             .filter_map(|id| section.options.iter().find(|option| option.id == *id))
-            .map(|option| option.label.clone())
+            .map(|option| option.label.english().to_owned())
             .collect();
         if !labels.is_empty() {
             chosen.push(Chosen {
-                noun: section.item_noun(),
+                noun: section.item_noun().to_owned(),
                 labels,
             });
         }
@@ -70,15 +121,18 @@ pub(super) fn line(
 
 /// "3 calendars".
 fn count(chosen: &Chosen) -> String {
-    let (count, noun) = (chosen.labels.len(), chosen.noun);
+    number(&chosen.noun, chosen.labels.len())
+}
+
+pub(super) fn number(noun: &str, count: usize) -> String {
     match count {
         1 => format!("1 {noun}"),
-        _ if noun.ends_with('x') => format!("{count} {noun}es"),
+        _ if noun.ends_with(['x', 's']) => format!("{count} {noun}es"),
         _ => format!("{count} {noun}s"),
     }
 }
 
-fn listed(mut items: Vec<String>) -> String {
+pub(super) fn listed(mut items: Vec<String>) -> String {
     match items.pop() {
         Some(last) if !items.is_empty() => format!("{} and {last}", items.join(", ")),
         last => last.unwrap_or_default(),
@@ -91,9 +145,9 @@ mod tests {
 
     const LIMIT: usize = 200;
 
-    fn picked(noun: &'static str, labels: &[&str]) -> Chosen {
+    fn picked(noun: &str, labels: &[&str]) -> Chosen {
         Chosen {
-            noun,
+            noun: noun.into(),
             labels: labels.iter().map(|label| (*label).to_owned()).collect(),
         }
     }

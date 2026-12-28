@@ -993,8 +993,7 @@ async fn a_restore_note_holds_mail_rules_from_before_any_shared_history() {
     std::fs::write(desk.rules_file(), backup).unwrap();
     std::fs::remove_file(desk.mark()).unwrap();
     std::fs::remove_file(desk.file()).unwrap();
-    let note = desk.module.join("restored.json");
-    std::fs::write(&note, b"{}").unwrap();
+    let note = desk.restored();
     desk.devices.go_silent();
     desk.restart();
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
@@ -1020,8 +1019,7 @@ async fn a_restore_note_survives_a_stop_after_the_pause_is_saved() {
     local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
     let before = std::fs::read(desk.file()).unwrap();
-    let note = desk.module.join("restored.json");
-    std::fs::write(&note, b"{}").unwrap();
+    let note = desk.restored();
 
     desk.reopen(|file| Box::new(super::durable::block(file)));
     assert!(note.exists());
@@ -1067,8 +1065,7 @@ async fn a_restore_note_waits_for_explicit_no_group_then_local_mail_rules_count(
             desk.devices.say(no_group);
             desk.hear().await;
         }
-        let note = desk.module.join("restored.json");
-        std::fs::write(&note, b"{}").unwrap();
+        let note = desk.restored();
         desk.devices.go_silent();
         desk.restart();
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
@@ -1139,7 +1136,7 @@ async fn an_email_that_the_person_approves_on_its_card_goes_during_the_pause() {
         };
         local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
         if restored_without_group {
-            std::fs::write(desk.module.join("restored.json"), b"{}").unwrap();
+            desk.restored();
         } else {
             std::fs::remove_file(desk.mark()).unwrap();
         }
@@ -1239,7 +1236,7 @@ async fn health_says_everything_the_most_serious_first() {
         "update Browser and Computer Use",
         "its date lies ahead",
         "has no effect on this computer",
-        "delivered every removal",
+        "once Connected Devices has delivered",
     ];
     assert_eq!(health.len(), parts.len(), "{health:?}");
     for (text, part) in health.iter().zip(parts) {

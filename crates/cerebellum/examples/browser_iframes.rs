@@ -395,7 +395,10 @@ print('cross-origin and opaque-frame pixels:', counts)
                     reference.backend_identity.as_ref().unwrap(),
                     1,
                     &frame.origin,
-                    reference.classification.as_deref().ok(),
+                    (
+                        reference.classification.as_deref().ok(),
+                        reference.shown.as_ref(),
+                    ),
                     DEADLINE,
                     &mut |_| {},
                 )
@@ -514,7 +517,7 @@ print('cross-origin and opaque-frame pixels:', counts)
         println!("cross-site card field and submit retain financial classification: PASS");
         use cerebellum::browser_type::{
             BrowserTypeExecutor, BrowserTypeRequest, BrowserTypeResult, DeterministicTypeFixture,
-            RecordingAuthorizer, RecordingJournal, TypeGeometry, TypeTarget,
+            RecordingAuthorizer, TypeGeometry, TypeTarget,
         };
         let mut target = TypeTarget {
             node_identity: String::new(),
@@ -534,11 +537,10 @@ print('cross-origin and opaque-frame pixels:', counts)
             .apply_snapshot_ref(payment)
             .map_err(|e| e.to_string())?;
         let mut typing = DeterministicTypeFixture::new(target.clone());
-        let mut journal = RecordingJournal::default();
         let mut authorizer = RecordingAuthorizer::allowing();
         let result = BrowserTypeExecutor::execute(
             &mut typing,
-            &mut journal,
+            || panic!("a credit card field must not reach dispatch"),
             &mut authorizer,
             &target,
             &BrowserTypeRequest::new("e1", "0123456789abcdef0123456789abcdef", "4111111111111111"),

@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum-ability"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -16,4 +16,5 @@ sha2 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
 mailparse = { version = "=0.16.1", default-features = false }
+unicode-normalization = { version = "=0.1.25", default-features = false, features = ["std"] }
 encoding_rs = { version = "=0.8.35", default-features = false, features = ["alloc"] }

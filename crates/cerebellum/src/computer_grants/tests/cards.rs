@@ -42,7 +42,7 @@ impl crate::management::TargetResolver for AppProcessFixture {
 /// The publisher and the app that a card names, in this order.
 pub(super) fn publisher_and_app(params: &Value) -> [String; 2] {
     let facts = params["facts"].as_array().unwrap();
-    let at = usize::from(facts[0]["label"] == "Application changed");
+    let at = usize::from(facts[0]["label"] == "This app has changed");
     [("Publisher", at), ("App", at + 1)].map(|(label, at)| {
         assert_eq!(facts[at]["label"], label, "{params}");
         facts[at]["value"].as_str().unwrap().to_owned()
@@ -359,6 +359,7 @@ fn card_answer_write_failure_uses_pending_recovery_remedy_only_while_fenced() {
             },
             offered: vec![ALLOW_ALWAYS],
             identity: Some(SignedByFixtureTeam.identity().unwrap()),
+            restored: false,
         };
         if fenced {
             fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
@@ -1128,7 +1129,7 @@ async fn writable_app_approval_only_covers_the_exact_running_process() {
     assert_eq!(request["options"][0]["label"], "Allow until the app closes");
     assert_eq!(
         request["options"][0]["detail"],
-        "Other programs can change this app's files"
+        "Other programs can change this app's files."
     );
     assert!(service.answer(
         card.header.corr,
@@ -1214,7 +1215,10 @@ fn a_shared_runtime_card_says_that_different_apps_can_run_in_it() {
     let card = question_body(&need, &choices, false, None);
     let option = &card["params"]["options"][0];
     assert_eq!(option["label"], "Allow until the app closes");
-    assert_eq!(option["detail"], "Different apps can run in this program");
+    assert_eq!(
+        option["detail"],
+        "Different apps can run in this program. Your yes covers all of them."
+    );
 }
 
 pub(crate) const PROCESS_BUNDLE: &str = "com.example.Editor";
@@ -1495,6 +1499,7 @@ async fn writable_app_refuses_standing_whole_computer_and_forged_computer_always
         },
         offered: vec![COMPUTER_ALWAYS],
         identity: Some(SignedByFixtureTeam.identity().unwrap()),
+        restored: false,
     };
     let answer = CardEnding::Granted {
         choice_id: COMPUTER_ALWAYS.into(),
@@ -1683,6 +1688,7 @@ fn app_and_takeover_card_answers_replace_in_place_and_worker_always_is_refused()
         },
         offered: vec![ALLOW_30M, ALLOW_ALWAYS, COMPUTER_30M, COMPUTER_ALWAYS],
         identity: Some(SignedByFixtureTeam.identity().unwrap()),
+        restored: false,
     };
     for (temporary, permanent, subject) in [
         (
@@ -1856,6 +1862,7 @@ fn a_stripped_computer_danger_answer_never_mints_a_row() {
         },
         offered: vec![ALLOW_ONCE, COMPUTER_30M, COMPUTER_ALWAYS, DENY],
         identity: None,
+        restored: false,
     };
     assert!(matches!(
         grants.apply_answer(
@@ -2008,7 +2015,7 @@ fn an_app_name_with_a_colon_stays_readable_on_its_card() {
     let texts = texts_on_card(app_name_or_identity("Alien: Isolation", ""));
     for expected in [
         "Allow access to Alien Isolation?",
-        "Use Alien Isolation for 30 minutes",
+        "Allow Alien Isolation for 30 minutes",
         "Always allow Alien Isolation",
     ] {
         assert!(texts.iter().any(|text| text == expected), "{texts:?}");

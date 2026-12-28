@@ -55,6 +55,10 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
             "id":row.rule_id,"agent_id":"agent-alf","holder":{"kind":"agent","agent_id":"agent-alf"},
             "module":"cerebellum","subject_label":"Send email","scope":"email_send",
             "scope_label":"Send email from this account","granted_at_ms":row.created_at,
+            "words":{
+                "subject_label":{"code":"send_email"},
+                "scope_label":{"code":"send_email_from_this_account"},
+            },
             "email_scope":{
                 "method":"apple_mail","computer":self_id,
                 "account":{"mail_account_id":"mail-1","address":"Personal@example.test"},
@@ -86,6 +90,10 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
         let (ty, reply) = call(&planes, aggregator(), method, params).await;
         assert_eq!(ty, FrameType::Error);
         assert_eq!(reply["code"], "permissions_unavailable");
+        if method == REVOKE {
+            let name = "permissions.revoke.email_rules_unavailable";
+            crate::test_support::cause_samples::sample(name, ty, &reply);
+        }
         assert!(reply.get("grants").is_none());
     }
 }
@@ -143,6 +151,10 @@ async fn block_rules_are_listed_as_standing_denials_and_allow_rules_carry_no_eff
             "holder":{"kind":"agent","agent_id":"agent-alf"},
             "module":"cerebellum","subject_label":"Block email","scope":"email_send",
             "scope_label":"Block email from this account","granted_at_ms":block.created_at,
+            "words":{
+                "subject_label":{"code":"block_email"},
+                "scope_label":{"code":"block_email_from_this_account"},
+            },
             "email_scope":{
                 "method":"apple_mail","computer":"a".repeat(32),
                 "account":{"mail_account_id":"mail-1","address":"Personal@example.test"},
@@ -226,6 +238,7 @@ async fn direct_block_revoke_keeps_the_rule_when_approvals_does_not_promise_the_
             no_expiry: true,
             secret_use_approval: true,
             card_picks: true,
+            card_pick_layers: false,
             card_presence: true,
             transient_preview_once: true,
             option_presence: false,
@@ -234,6 +247,9 @@ async fn direct_block_revoke_keeps_the_rule_when_approvals_does_not_promise_the_
             card_check_setting: false,
             permissions_sign: false,
             option_grant: false,
+            own_cards: false,
+            history_removals: None,
+            card_words: false,
         },
     )))
     .await;

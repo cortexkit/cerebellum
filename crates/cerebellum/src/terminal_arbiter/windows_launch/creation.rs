@@ -338,19 +338,32 @@ impl ResumeAuthority {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resume(
         &self,
         native: impl FnOnce() -> Result<(), WindowsResumeFailure>,
+    ) -> Result<Result<(), WindowsResumeFailure>, CreateError> {
+        self.resume_with(|| Some(()), |()| native())
+    }
+
+    pub(crate) fn resume_with<Leave>(
+        &self,
+        authorize: impl FnOnce() -> Option<Leave>,
+        native: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
     ) -> Result<Result<(), WindowsResumeFailure>, CreateError> {
         let proof = self.attempt.check_authority(self.deadline)?;
         let mut last_check = Ok(());
         // Runs after the terminal mutex, the last step that can wait. The
         // grant stores stay locked only until the latch has started.
-        let admit = || match self.attempt.final_admission(Some(&proof), self.deadline) {
-            Ok((held, _)) => Some(held),
-            Err(error) => {
-                last_check = Err(error);
-                None
+        let admit = || {
+            // Do not call the general dispatch gate under the final grant locks.
+            let leave = authorize()?;
+            match self.attempt.final_admission(Some(&proof), self.deadline) {
+                Ok((held, _)) => Some((held, leave)),
+                Err(error) => {
+                    last_check = Err(error);
+                    None
+                }
             }
         };
         let result = resume_admitted(

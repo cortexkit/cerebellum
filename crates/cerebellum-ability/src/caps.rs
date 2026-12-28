@@ -7,6 +7,9 @@ pub const BODY_BYTES: usize = 256 * 1024;
 pub const ENTRY_BYTES: usize = 256;
 pub const LABELED_ENTRIES: usize = 64;
 pub const ADDRESS_ENTRIES: usize = 256;
+/// The groups one contact can name. A person can pick more groups than this for a
+/// Fonso, but with more ids in one contact the item could outgrow `ITEM_BYTES`.
+pub const CONTACT_GROUPS: usize = 64;
 pub const ITEM_BYTES: usize = 1024 * 1024;
 
 /// This is serde_json's escaping for a string in an ordinary JSON value.
@@ -349,7 +352,7 @@ mod tests {
             )
             .unwrap();
         }
-        // Memberships cannot grow beyond the bound set; they are not a free-text list.
+        // Group ids are not free text that could be cut, so their number is limited.
         let mut too_many_groups = Item::Contact(Contact {
             id: "id".into(),
             groups: vec!["group".into(); 65],

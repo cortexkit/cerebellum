@@ -306,7 +306,7 @@ async fn add_and_revoke_before_answer_withdraws_even_when_the_rule_set_is_unchan
 }
 
 #[tokio::test]
-async fn cancelled_unanswered_filing_releases_review_and_guard_before_withdrawal_and_audit() {
+async fn cancelled_unanswered_filing_releases_review_and_guard_while_withdrawing() {
     let fake = Fake::default();
     let mut f = rig_for(&fake, true);
     let guard = Arc::new(std::sync::OnceLock::new());
@@ -324,21 +324,6 @@ async fn cancelled_unanswered_filing_releases_review_and_guard_before_withdrawal
     let card = filed(&f);
     assert_eq!(fake.steps(), [Accounts]);
     assert_eq!(f.planes.management.email_rules.open_review_count().await, 1);
-    let browser = Arc::clone(&f.planes.browser);
-    let runtime = tokio::runtime::Handle::current();
-    let (held, holding) = oneshot::channel();
-    let (release_audit, audit_pause) = std::sync::mpsc::channel();
-    let journal = tokio::task::spawn_blocking(move || {
-        runtime
-            .block_on(browser.with_ability_journal(|store| {
-                assert!(store.is_some(), "the test needs the isolated audit journal");
-                held.send(()).unwrap();
-                audit_pause.recv_timeout(HANG_GUARD).unwrap();
-                Ok(())
-            }))
-            .unwrap();
-    });
-    entered(holding).await;
     cancel(&f, &writer).await;
     assert_eq!(receive(&mut outgoing).await.1["outcome"], "cancelled");
     file_reply.send(json!({"elicitation_id":"el_1"})).unwrap();
@@ -353,8 +338,6 @@ async fn cancelled_unanswered_filing_releases_review_and_guard_before_withdrawal
     .unwrap();
     assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
     assert_eq!(guard.get().unwrap().ending_for_test(), Some("cancelled"));
-    release_audit.send(()).unwrap();
-    journal.await.unwrap();
     tokio::time::timeout(HANG_GUARD, async {
         while audit(&f).await.is_empty() {
             tokio::task::yield_now().await;

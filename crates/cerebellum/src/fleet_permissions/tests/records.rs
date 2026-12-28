@@ -417,13 +417,17 @@ fn todays_card_shows_the_words_of_the_newest_definitions() {
             .rev()
             .find(|definition| definition.id == level)
             .unwrap();
-        let (_, facts) =
-            crate::management::website_offer::website_access_copy("Browser", offer, None, false);
+        let (_, facts) = crate::management::website_offer::website_access_copy(
+            crate::consent_card::words::WhichBrowser::Own,
+            offer,
+            None,
+            false,
+        );
         let shown = serde_json::to_value(&facts[0]).unwrap();
         assert_eq!(
             shown,
             json!({
-                "label": format!("{} on the listed sites", definition.name),
+                "label": format!("{} on the sites named on this card", definition.name),
                 "value": definition.text,
             })
         );

@@ -63,6 +63,7 @@ pub(super) fn target(
 pub(crate) enum SelectionResult {
     Confirmed(String, i64),
     Unconfirmed,
+    LabelChanged(String),
 }
 
 pub(crate) fn selection_result(result: &Value) -> Option<SelectionResult> {
@@ -70,6 +71,11 @@ pub(crate) fn selection_result(result: &Value) -> Option<SelectionResult> {
         return None;
     }
     let value = result.pointer("/result/value")?;
+    if value["optionLabelChanged"] == true {
+        return Some(SelectionResult::LabelChanged(
+            value["optionLabel"].as_str()?.to_owned(),
+        ));
+    }
     if !value["selectionConfirmed"].as_bool()? {
         return Some(SelectionResult::Unconfirmed);
     }
@@ -89,7 +95,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         context_key: &str,
         identity: &BackendNodeIdentity,
         attachment: &AttachedTarget,
-        expected: (u64, &str, &NonTypeClassificationRecord),
+        expected: (
+            u64,
+            &str,
+            &NonTypeClassificationRecord,
+            Option<&shown::Shown>,
+        ),
         deadline: Instant,
         deadline_ms: u64,
         clock: &mut C,
@@ -168,13 +179,40 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 serde_json::json!({"reason_code":"target_not_interactive","problem":"option or select is disabled, sensitive, or unavailable"}),
             ));
         }
+        let current = shown::Index::new(&nodes)
+            .shown(identity.backend_node_id)
+            .ok_or(ClickDriveError::ClassificationChanged)?;
+        if let Some(expected) = expected.3 {
+            expected
+                .compare(&current)
+                .map_err(|change| ClickDriveError::words_changed(change, false))?;
+        }
+        let label = current
+            .option_label
+            .ok_or(ClickDriveError::ClassificationChanged)?;
         let mut dialogs = Vec::new();
-        let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"arguments":[{"objectId":select}],"functionDeclaration":crate::user_browser::functions::CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, None, &mut dialogs, (context_key, &mut tracker), clock)
-            .map_err(ClickDriveError::Navigation)?;
+        let mut sent = false;
+        let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"arguments":[{"objectId":select},{"value":label}],"functionDeclaration":crate::user_browser::functions::LABELLED_CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, Some(&mut || sent = true), &mut dialogs, (context_key, &mut tracker), clock)
+            .map_err(|error| ClickDriveError::Navigation(if error == NavigationDriveError::WindowClosed && sent {
+                NavigationDriveError::ClickUnconfirmed
+            } else {
+                error
+            }))?;
         let selection = response.result
             .and_then(|result| selection_result(&Value::Object(result)))
             .ok_or_else(|| ClickDriveError::Intercepted(serde_json::json!({"reason_code":"target_not_interactive","problem":"option or select is disabled or unavailable; selection could not be verified"})))?;
+        if let SelectionResult::LabelChanged(now) = selection {
+            return Err(ClickDriveError::words_changed(
+                shown::Changed::option(&label, &now),
+                false,
+            ));
+        }
         let navigation = self.observe_click_navigation(context_key, tracker, deadline_ms, clock);
+        if matches!(navigation, Err(NavigationDriveError::WindowClosed)) {
+            return Err(ClickDriveError::Navigation(
+                NavigationDriveError::ClickUnconfirmed,
+            ));
+        }
         // Even when a handler undoes the choice, it may have also changed the
         // document. Observe navigation without discarding the dispatch result.
         let (selection, navigation) = match selection {
@@ -183,6 +221,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 Some(navigation.map_err(ClickDriveError::Navigation)?),
             ),
             SelectionResult::Unconfirmed => (None, navigation.ok()),
+            SelectionResult::LabelChanged(_) => {
+                unreachable!("changed labels were refused before selection")
+            }
         };
         Ok(BrowserClickOutcome::NativeOption {
             selection,
@@ -252,7 +293,7 @@ mod tests {
             &identity,
             1000,
             &mut |_| {},
-            Some((1, "https://example.test", Some(&expected))),
+            Some((1, "https://example.test", Some(&expected), None)),
             &mut super::super::tests::FakeClock::new(),
         );
         (result, driver.pipe.writes)
@@ -345,11 +386,11 @@ mod tests {
         );
         assert_eq!(
             writes.last().unwrap()["params"]["functionDeclaration"],
-            crate::user_browser::functions::CHOOSE_OPTION
+            crate::user_browser::functions::LABELLED_CHOOSE_OPTION
         );
         assert_eq!(
             writes.last().unwrap()["params"]["arguments"],
-            json!([{"objectId":"select-object"}])
+            json!([{"objectId":"select-object"},{"value":""}])
         );
     }
 
@@ -396,7 +437,8 @@ mod tests {
 
     #[test]
     fn native_option_runtime_is_a_mutation_at_the_terminal_dispatch_gate() {
-        let params = json!({"functionDeclaration":crate::user_browser::functions::CHOOSE_OPTION});
+        let params =
+            json!({"functionDeclaration":crate::user_browser::functions::LABELLED_CHOOSE_OPTION});
         assert_eq!(
             command_effect(
                 "Runtime.callFunctionOn",

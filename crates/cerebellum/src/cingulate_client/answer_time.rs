@@ -241,6 +241,35 @@ fn run_began(wall_ms: u64, uptime_ms: u64) -> i128 {
     i128::from(wall_ms) - i128::from(uptime_ms)
 }
 
+/// Whether the computer wasn't started again between these two readings. Then the
+/// elapsed clock says how much time lies between them.
+pub(crate) fn in_the_same_run(earlier: Moment, now: Moment) -> bool {
+    earlier
+        .uptime_ms
+        .zip(now.uptime_ms)
+        .is_some_and(|(then, uptime)| {
+            let began = run_began(earlier.wall_ms, then);
+            then <= uptime && (began - run_began(now.wall_ms, uptime)).abs() <= SAME_RUN_MS
+        })
+}
+
+/// Whether the answer that is being applied at `now` was given in the present run of
+/// the computer, as far as both of its readings say so.
+pub(crate) fn answered_in_this_run(now: Moment) -> bool {
+    APPLYING
+        .with(Cell::get)
+        .is_none_or(|answer| match answer.time {
+            AnswerTime::Answered(wall_ms) => in_the_same_run(
+                Moment {
+                    uptime_ms: answer.uptime_ms,
+                    wall_ms,
+                },
+                now,
+            ),
+            AnswerTime::RaisedNoEarlierThan(_) | AnswerTime::Unknown => false,
+        })
+}
+
 /// Whether the answer being applied at `now` was given after a permission was
 /// `removed`. An answer that can't be shown to be later counts as an earlier
 /// one. Without an answer's time in effect the answer is being applied as it is

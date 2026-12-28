@@ -1,4 +1,5 @@
 use super::*;
+use crate::ability_grants::card_text::FleetIdentity;
 
 /// The card without the offer, byte for byte, apart from the id and lifetime
 /// that every card gets anew.
@@ -38,14 +39,17 @@ pub(super) fn preview(to: &str) -> String {
 async fn the_offer_adds_exactly_the_recorded_choice() {
     let f = rig_with(&Fake::sole_owner());
     let asked = ask(&f, TO_ZOE).await;
-    let recorded = vector(OPTION_PRESENCE, "local-desktop.json")["file"]["params"].clone();
+    let mut recorded = vector(OPTION_PRESENCE, "local-desktop.json")["file"]["params"].clone();
+    // Approvals' recording keeps the label it received when it was made.
+    recorded["options"][1]["label"] =
+        json!("Send, and always allow this Fonso to email zoe@example.com");
     assert_eq!(
         asked.card["options"].to_string(),
         recorded["options"].to_string()
     );
     assert_eq!(
         asked.card["options"][1],
-        json!({"id": ALWAYS, "label": "Always allow emails to zoe@example.com",
+        json!({"id": ALWAYS, "label": "Send, and always allow this Fonso to email zoe@example.com",
             "effect": "grant", "require_presence": true})
     );
     let mut without = asked.card.clone();
@@ -54,6 +58,38 @@ async fn the_offer_adds_exactly_the_recorded_choice() {
     // The address is in the label and the preview, and nowhere else.
     without["transient_preview"]["text"] = json!("");
     assert!(!without.to_string().contains("example.com"));
+}
+
+/// The person reads who may send from then on, in the English and in what an app makes
+/// its own sentence from. A long name and a long address together must not cost the choice.
+#[tokio::test]
+async fn the_choice_names_the_fonso_if_there_is_room() {
+    let long = "N".repeat(100);
+    let far = format!("zoe@{}.example.com", "d".repeat(60));
+    for (name, to, said) in [
+        ("Cedar", "zoe@example.com", "Cedar"),
+        (long.as_str(), "zoe@example.com", long.as_str()),
+        (long.as_str(), far.as_str(), "this Fonso"),
+    ] {
+        let f = rig_with(&Fake::sole_owner());
+        f.service.report_features(Some(CingulateFeatures {
+            card_words: true,
+            transient_preview_once: true,
+            option_presence: true,
+            ..Default::default()
+        }));
+        f.planes
+            .management
+            .set_ability_fleet_identity(FleetIdentity::naming(AGENT, name));
+        let input = json!({"from": "From@example.net", "to": [to],
+            "subject": "private-message-marker", "body": "private-body-marker"});
+        let card = ask(&f, &input.to_string()).await.card;
+        let label = format!("Send, and always allow {said} to email {to}");
+        assert_eq!(card["options"][1]["label"], label);
+        let facts = card["words"].to_string();
+        assert_eq!(facts.contains(AGENT), name == said, "{card}");
+        assert_eq!(facts.contains(name), name == said, "{card}");
+    }
 }
 
 type Setup = fn(&mut Fixture, &Disk, Vec<u8>);
@@ -133,8 +169,8 @@ async fn the_sender_and_recipients_decide_whether_the_offer_is_there() {
         let local = "a".repeat(length - domain.len() - 1);
         format!("{local}@{domain}")
     };
-    // "Always allow emails to " leaves 177 of the 200 characters.
-    let (fits, too_long) = (long(177), long(178));
+    // "Send, and always allow this Fonso to email " leaves 157 of the 200 characters.
+    let (fits, too_long) = (long(157), long(158));
     for (fake, to, offered) in [
         (Fake::sole_owner(), vec!["zoe@example.com"], true),
         (Fake::sole_owner(), vec![&fits], true),
@@ -154,7 +190,10 @@ async fn the_sender_and_recipients_decide_whether_the_offer_is_there() {
         let to = to.join(", ");
         if offered {
             let label = asked.card["options"][1]["label"].as_str().unwrap();
-            assert_eq!(label, format!("Always allow emails to {to}"));
+            assert_eq!(
+                label,
+                format!("Send, and always allow this Fonso to email {to}")
+            );
             assert!(label.len() <= 200);
         } else {
             assert_eq!(fixed(&asked.card), two_buttons(&preview(&to)));

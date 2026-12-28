@@ -22,7 +22,7 @@ async fn management(planes: &Planes, facts: &AcceptedBindFacts, inputs: Value) -
 async fn retired_ability_methods_are_unknown_before_field_validation_on_core_and_basal_routes() {
     let source = Arc::new(FakeStatus::default());
     let planes = fixture(source.clone(), Platform::MacOs);
-    let journal = planes.browser.journal_export_for_test().await;
+    let journal = planes.activity_lines_for_test();
     for (method, params) in [
         ("ability.describe", json!({})),
         (
@@ -55,7 +55,7 @@ async fn retired_ability_methods_are_unknown_before_field_validation_on_core_and
         }
     }
     assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(planes.browser.journal_export_for_test().await, journal);
+    assert_eq!(planes.activity_lines_for_test(), journal);
 }
 
 #[tokio::test]

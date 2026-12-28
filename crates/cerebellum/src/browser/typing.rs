@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_session::NavigationDriveError;
 use crate::browser_type::{BrowserTypeResult, TypeDispatch};
 
 pub(super) fn type_not_ready_remedy(reason_code: &str, command_sent: Option<bool>) -> String {
@@ -28,7 +29,10 @@ pub(super) fn check_type_document(
     expected: Option<&CommittedDocument>,
     live: Result<CommittedDocument, crate::browser_session::NavigationDriveError>,
 ) -> Result<(), BrowserError> {
-    let live = live.map_err(|_| BrowserError::TypeNotReady("type_document_not_ready", None))?;
+    let live = live.map_err(|error| match error {
+        NavigationDriveError::WindowClosed => BrowserError::WindowClosed,
+        _ => BrowserError::TypeNotReady("type_document_not_ready", None),
+    })?;
     check_snapshot_document(expected, Ok(live))
 }
 
@@ -144,6 +148,7 @@ impl BrowserPlane {
                 }
                 Ok((
                     TypeDispatch {
+                        shown: record.shown.clone(),
                         identity: record
                             .backend_identity
                             .clone()
@@ -210,21 +215,20 @@ impl BrowserPlane {
                         .is_public(&origin_from_url(&origin)),
                 )
                 .map_err(map_authorization_error)?;
-            self.remember_authorization(identity, &decision).await;
+            activity::at(&origin);
             grants.commit(&decision).map_err(|_| {
                 map_authorization_error(crate::authorization::AuthorizationError::NoGrant)
             })?;
         }
         let mut operation = self
-            .reserve(identity, BrowserCapability::Type)
-            .await?
+            .admit_operation(identity, BrowserCapability::Type)?
             .ok_or(BrowserError::NoSession)?;
         let deadline_ms = self
             .session_gate
             .as_ref()
             .map(|(_, _, deadline)| *deadline)
             .ok_or(BrowserError::NoSession)?;
-        // Check the live document before the durable dispatch commit as well as inside the driver.
+        // Check the live document before preparing input, and again inside the driver.
         let route_key = identity.conversation_key.clone();
         let document = dispatch.document.clone();
         let (returned, live) = tokio::task::spawn_blocking(move || {
@@ -233,14 +237,13 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         operation = returned;
         if let Err(error) = check_type_document(document.as_ref(), live) {
             operation.finish();
             return Err(error);
         }
-        self.commit(identity, BrowserCapability::Type).await?;
         self.note_page_input(
             identity,
             document.as_ref(),
@@ -283,30 +286,18 @@ impl BrowserPlane {
         })
         .await
         .map_err(|_| BrowserError::Internal {
-            reason_code: JournalReasonCode::InternalFailure,
+            reason_code: FailureCode::InternalFailure,
         })?;
         operation.finish();
-        let result =
-            result?.map_err(|_| BrowserError::TypeNotReady("type_attachment_not_ready", None))?;
-        let response = result.to_value();
+        let result = result?.map_err(|error| match error {
+            NavigationDriveError::WindowClosed | NavigationDriveError::ClickUnconfirmed => {
+                super::map_navigation_drive_error(error)
+            }
+            _ => BrowserError::TypeNotReady("type_attachment_not_ready", None),
+        })?;
         if let BrowserTypeResult::Ok = result {
-            let response = json!({"outcome":"ok","characters_dispatched":characters});
-            self.finalize(
-                identity,
-                BrowserCapability::Type,
-                Outcome::Success,
-                response.clone(),
-            )
-            .await?;
-            return Ok(response);
+            return Ok(json!({"outcome":"ok","characters_dispatched":characters}));
         }
-        let outcome = if matches!(result, BrowserTypeResult::NotReady { .. }) {
-            Outcome::Denied
-        } else {
-            Outcome::StaleSnapshot
-        };
-        self.finalize(identity, BrowserCapability::Type, outcome, response)
-            .await?;
         Err(match result {
             BrowserTypeResult::InvalidRequest { field, reason_code } => {
                 BrowserError::InvalidRequest {
@@ -321,6 +312,9 @@ impl BrowserPlane {
             BrowserTypeResult::StaleSnapshot { .. } => BrowserError::StaleSnapshot {
                 reason_code: "document_or_target_changed",
             },
+            BrowserTypeResult::TargetChanged { remedy, focused } => {
+                BrowserError::TargetChanged { remedy, focused }
+            }
             BrowserTypeResult::NotReady {
                 reason_code,
                 command_sent,
@@ -345,7 +339,7 @@ impl BrowserPlane {
                 map_authorization_error(crate::authorization::AuthorizationError::NoGrant)
             }
             _ => BrowserError::Internal {
-                reason_code: JournalReasonCode::InternalFailure,
+                reason_code: FailureCode::InternalFailure,
             },
         })
     }

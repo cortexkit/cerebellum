@@ -1,8 +1,9 @@
 # Mail (namespace `mail`)
 
 Reads the person's mailboxes and mail. It can't send, move or change
-anything. You only see the mailboxes the person picked when they turned Mail
-on for you; mail in other mailboxes never appears.
+anything. The person may allow individual mailboxes or whole Apple Mail
+accounts, including mailboxes added later. Junk, Spam and Trash are usually
+not readable unless the person explicitly picks those mailboxes.
 
 Call it from a codemode program. `tools.mail.<operation>` sends `ability_use`
 with ability `@cortexkit/ability-mail` and the action in brackets, and returns
@@ -69,7 +70,7 @@ A failed call throws; `e.code` says why.
   they didn't pick. Use ids from `mailboxes.list`.
 - `ability_item_not_found`: the message doesn't exist or is outside the
   person's picks.
-- `ability_scope_stale`: a picked mailbox was deleted. Ask the person to
+- `ability_scope_stale`: a picked mailbox or account is gone. Ask the person to
   update their picks.
 - `ability_input_invalid` or `ability_args_invalid`: fix the input.
 - `ability_source_failed`, `ability_source_timeout`: the mail app could not

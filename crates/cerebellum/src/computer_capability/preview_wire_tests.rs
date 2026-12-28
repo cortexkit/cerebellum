@@ -18,7 +18,6 @@ use cerebellum_computer::cursor::{
 };
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -31,12 +30,7 @@ mod support {
     ));
 }
 
-type Plane = ComputerPlane<
-    InMemoryCaptureBackend,
-    support::TestRedactor,
-    ValidatedSeverityTaxonomy,
-    InMemoryJournalStorage,
->;
+type Plane = ComputerPlane<InMemoryCaptureBackend>;
 
 /// The application's two windows, by their accessibility tokens and their
 /// window-server numbers. `FRONT` is the one the person last used; `BEHIND`
@@ -235,15 +229,13 @@ async fn rig_with_app_use_admission(
 ) -> Rig {
     let desk = two_window_desk();
     let captures = Arc::new(CountingCapture::default());
-    let mut plane = ComputerPlane::with_result_schema_enforcement(
-        support::audit(),
-        ResultSchemaEnforcement::Withhold,
-    )
-    .with_permission_liveness(support::live_permissions())
-    .with_app_state_source(desk.source())
-    .with_app_use(super::app_use::LiveAppUse::approved_for_test(mode))
-    .with_app_use_fronting_admitted(app_use_fronting_admitted)
-    .with_preview(fixture_preview(captures.clone(), capture_admitted));
+    let mut plane =
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
+            .with_permission_liveness(support::live_permissions())
+            .with_app_state_source(desk.source())
+            .with_app_use(super::app_use::LiveAppUse::approved_for_test(mode))
+            .with_app_use_fronting_admitted(app_use_fronting_admitted)
+            .with_preview(fixture_preview(captures.clone(), capture_admitted));
     let mut receiver = None;
     if cursor_on {
         let (cursor, lines) = Coordinator::channel();

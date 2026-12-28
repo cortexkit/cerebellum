@@ -4,44 +4,27 @@
 use super::agent_enforcement::lasting_choice;
 use super::{BrowserGrantChoice, ManagementPlane, PendingBrowserGrant, PreparedConsent, Question};
 use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder, RefusedAddress};
-use crate::authorization::{Severity, OBSERVE};
+use crate::authorization::{HazardClass, Severity, OBSERVE};
 use crate::browser_consent::WebsiteTiming;
 use crate::browser_standing_grants::origin_is_public;
+use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 use crate::cingulate_client::desk::{DeskSession, Ending};
 use crate::cingulate_client::features::CingulateFeatures;
+use crate::consent_card::words::{
+    MoreAccess, Names, PublicAccess, SiteAccess, Where, WhichBrowser,
+};
 use crate::consent_card::{
-    ConsentCard, ConsentOption, Fact, LateExecution, Target, TargetKind, Urgency,
+    ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Target, TargetKind, Urgency,
     MAX_OPTION_LABEL_CHARS,
 };
 use crate::permission_cards::website_subject::{encode, with_local_page, WebsiteGrantTerms};
 use crate::settings::ApprovalSettings;
-use crate::website_access::{all_public_offer, WebsiteAccessDemand, WebsiteAccessOffer};
+use crate::website_access::{
+    all_public_offer, WebsiteAccessDemand, WebsiteAccessMode, WebsiteAccessOffer,
+};
 use serde_json::{json, Value};
-
-/// What a public-sites choice still leaves to a separate card. Public choices
-/// never grant Full site access.
-const PUBLIC_LIMITS: &str = "The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.";
-
-/// Browse and Edit limit what the agent does, not what a site does when the
-/// agent clicks or types, so every card offering either level says so.
-const SITE_RESPONSE_WARNING: &str = "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.";
-
-/// A yes for a site also lets the Fonso see what the site embeds from the person's own
-/// network. The site's name doesn't tell the person that, so the card does.
-const LOCAL_PAGE_LABEL: &str = "Your own network";
-const LOCAL_PAGE_FACT: &str = "This page also shows content from your own network. If you allow it, the Fonso sees that, too.";
-
-/// A timed approval is held in memory, so a service restart ends it before
-/// its 30 minutes are up.
-const TIMED_NOTE: &str = "Ends early if Browser and Computer Use restarts.";
-
-/// A domain-wide Always answer matches only HTTPS pages on the default port.
-const DOMAIN_PORT_NOTE: &str = "Only over HTTPS on the standard port (443).";
-
-/// The same rule when an Always choice also names exact sites, which keep
-/// their own scheme and port.
-const MIXED_DOMAIN_PORT_NOTE: &str =
-    "Entries that include subdomains: only over HTTPS on the standard port (443).";
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 /// How many entries of an Always choice cover a whole domain and its
 /// subdomains. It decides whether, and for which entries, the choice says the
@@ -72,10 +55,6 @@ impl Subdomains {
         }
     }
 }
-
-/// What the button of a lasting choice says when it counts on this computer only,
-/// although the person has others.
-pub(crate) const HERE: &str = " on this computer";
 
 /// On which computers the lasting choices of a card count.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,9 +163,16 @@ impl ManagementPlane {
         let render = |pending: &PendingBrowserGrant, ids: &[String], offers: Offers| {
             let public = all_public_offer(terms.severity, &terms.hazards, ids)
                 .map_err(|_| Ending::DeliveryFailed)?;
-            Ok(render_question(
-                pending, site, public, urgency, escalation, offers,
-            ))
+            let asked = Asked {
+                origins: &pending.authorized_origins,
+                choices: &pending.choices,
+                embedded_local_page: pending.embedded_local_page,
+                site,
+                public,
+                urgency,
+                escalation,
+            };
+            Ok(render_question(asked, offers))
         };
         let candidate = render(pending, &ids, Offers::new())?;
         let card = timing
@@ -369,27 +355,50 @@ pub(crate) fn exact_site_label(origin: &str) -> &str {
     origin.strip_prefix("https://").unwrap_or(origin)
 }
 
-pub(crate) fn always_site_label(origin: &str) -> String {
-    crate::browser_standing_grants::domain_scope(origin).map_or_else(
-        || exact_site_label(origin).into(),
-        |domain| format!("{domain} and its subdomains"),
-    )
+/// The sites that a choice covers, as its button names them.
+#[derive(Default)]
+pub(crate) struct Scopes {
+    /// Sites that include their subdomains.
+    domains: Vec<String>,
+    /// Sites that only count exactly.
+    sites: Vec<String>,
 }
 
-pub(crate) fn access_name(offer: WebsiteAccessOffer) -> &'static str {
-    match offer {
-        WebsiteAccessOffer::Browse => "Browse",
-        WebsiteAccessOffer::Edit => "Edit",
-        WebsiteAccessOffer::Full => "Full site access",
+impl Scopes {
+    /// Exactly these sites.
+    pub(crate) fn exact(origins: &[String]) -> Self {
+        Self {
+            domains: Vec::new(),
+            sites: origins
+                .iter()
+                .map(|one| exact_site_label(one).into())
+                .collect(),
+        }
+    }
+
+    /// What a lasting yes for these sites covers. It includes the subdomains of a public
+    /// site. This is only for the words: the filed scope has the sites in their own order.
+    pub(crate) fn always(origins: &[String]) -> Self {
+        let mut scopes = Self::default();
+        for origin in origins {
+            let (list, name) = match crate::browser_standing_grants::domain_scope(origin) {
+                Some(domain) => (&mut scopes.domains, domain.to_string()),
+                None => (&mut scopes.sites, exact_site_label(origin).to_string()),
+            };
+            if !list.contains(&name) {
+                list.push(name);
+            }
+        }
+        scopes
     }
 }
 
-fn access_detail(offer: WebsiteAccessOffer) -> &'static str {
-    match offer {
-        WebsiteAccessOffer::Browse => "Read pages and click ordinary links and buttons.",
-        WebsiteAccessOffer::Edit => "Browse, type and change form fields.",
-        WebsiteAccessOffer::Full => {
-            "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
+impl From<WebsiteAccessOffer> for SiteAccess {
+    fn from(offer: WebsiteAccessOffer) -> Self {
+        match offer {
+            WebsiteAccessOffer::Browse => Self::Browse,
+            WebsiteAccessOffer::Edit => Self::Edit,
+            WebsiteAccessOffer::Full => Self::Full,
         }
     }
 }
@@ -402,45 +411,53 @@ fn access_detail(offer: WebsiteAccessOffer) -> &'static str {
 /// offers Browse or Edit anywhere, including on eligible public sites, also
 /// warns that those limits bind the agent and not the site.
 pub(crate) fn website_access_copy(
-    browser: &str,
+    browser: WhichBrowser,
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,
     escalation: bool,
-) -> (String, Vec<Fact>) {
-    let site_name = access_name(site);
-    let mut prompt = format!(
-        "{browser}: {}",
-        match (site, escalation) {
-            (WebsiteAccessOffer::Edit, true) => "increase access to Edit",
-            (WebsiteAccessOffer::Full, true) => "switch to Full site access",
-            (WebsiteAccessOffer::Browse, _) => "allow Browse access",
-            (WebsiteAccessOffer::Edit, false) => "allow Edit access",
-            (WebsiteAccessOffer::Full, false) => "allow Full site access",
-        }
-    );
-    if public.is_some() {
-        prompt.push_str(" on the listed sites");
-    }
-    if site == WebsiteAccessOffer::Full {
-        prompt.push_str(", including sign-in and payment forms");
-    }
+) -> (Phrase, Vec<Fact>) {
+    let access = SiteAccess::from(site);
+    let public_access = match public {
+        None => PublicAccess::None,
+        Some(WebsiteAccessOffer::Browse) => PublicAccess::Browse,
+        // Public choices never grant Full site access.
+        Some(WebsiteAccessOffer::Edit | WebsiteAccessOffer::Full) => PublicAccess::Edit,
+    };
+    let more = match (site, escalation) {
+        (WebsiteAccessOffer::Edit, true) => Some(MoreAccess::Edit),
+        (WebsiteAccessOffer::Full, true) => Some(MoreAccess::Full),
+        _ => None,
+    };
+    let question = match more {
+        Some(access) => Phrase::AskForMoreWebsiteAccess {
+            browser,
+            access,
+            public: public_access,
+        },
+        None => Phrase::AskForWebsiteAccess {
+            browser,
+            access,
+            public: public_access,
+        },
+    };
     let mut facts = vec![Fact::new(
-        format!("{site_name} on the listed sites"),
-        access_detail(site),
+        Phrase::AccessOnListedSites { access },
+        Phrase::WhatAccessCovers { access },
     )];
     if let Some(public) = public {
-        let name = access_name(public);
-        prompt.push_str(&format!(", or {name} on eligible public sites"));
+        let access = SiteAccess::from(public);
         facts.push(Fact::new(
-            format!("{name} on eligible public sites"),
-            format!("{} {PUBLIC_LIMITS}", access_detail(public)),
+            Phrase::AccessOnPublicSites { access },
+            Said::sentences([
+                Phrase::WhatAccessCovers { access }.into(),
+                Phrase::PublicSitesAskAgain.into(),
+            ]),
         ));
     }
-    prompt.push('?');
     if site != WebsiteAccessOffer::Full || public.is_some() {
-        facts.push(Fact::new("Warning", SITE_RESPONSE_WARNING));
+        facts.push(Fact::new(Phrase::Warning, Phrase::SiteCanSaveByItself));
     }
-    (prompt, facts)
+    (question, facts)
 }
 
 /// One granting choice of a website card. `scopes` names the sites the
@@ -449,71 +466,88 @@ pub(crate) fn website_access_copy(
 /// `counts` matters only for a lasting choice.
 pub(crate) fn website_option(
     choice: BrowserGrantChoice,
-    scopes: &str,
+    scopes: Scopes,
     subdomains: Subdomains,
     offer: WebsiteAccessOffer,
     counts: Counts,
 ) -> ConsentOption {
-    let mut label = match choice {
-        BrowserGrantChoice::SiteThirtyMinutes => {
-            format!("Allow on {scopes} for up to 30 minutes")
+    let time = Duration::from_millis(THIRTY_MINUTES_MS);
+    let domains = Names::any(scopes.domains);
+    let sites = Names::any(scopes.sites);
+    let label = |place| -> Said {
+        match (choice, &sites) {
+            (BrowserGrantChoice::SiteThirtyMinutes, Some(sites)) => {
+                let sites = sites.clone();
+                Phrase::AllowOnSitesForAWhile { sites, time }.into()
+            }
+            (BrowserGrantChoice::SiteThirtyMinutes, None) => {
+                Phrase::AllowOnListedSitesForAWhile { time }.into()
+            }
+            (BrowserGrantChoice::OriginAlways, _) => Phrase::AlwaysAllowOnSites {
+                sites: sites.clone(),
+                domains: domains.clone(),
+                r#where: place,
+            }
+            .into(),
+            (BrowserGrantChoice::AllSitesThirtyMinutes, _) => {
+                Phrase::AllowOnPublicSitesForAWhile { time }.into()
+            }
+            (BrowserGrantChoice::AllSitesAlways, _) => {
+                Phrase::AlwaysAllowOnPublicSites { r#where: place }.into()
+            }
         }
-        BrowserGrantChoice::OriginAlways => format!("Always allow on {scopes}"),
-        BrowserGrantChoice::AllSitesThirtyMinutes => {
-            "Allow on eligible public sites for up to 30 minutes".into()
-        }
-        BrowserGrantChoice::AllSitesAlways => "Always allow on eligible public sites".into(),
     };
-    let mut detail = format!("{}: {}", access_name(offer), access_detail(offer));
+    let listed = |place| -> Said {
+        if choice == BrowserGrantChoice::SiteThirtyMinutes {
+            Phrase::AllowOnListedSitesForAWhile { time }.into()
+        } else {
+            Phrase::AlwaysAllowOnListedSites { r#where: place }.into()
+        }
+    };
+    let access = SiteAccess::from(offer);
+    let mut covers = vec![Phrase::NamedAccessCovers { access }];
     if choice.all_sites() {
-        detail.push(' ');
-        detail.push_str(PUBLIC_LIMITS);
+        covers.push(Phrase::PublicSitesAskAgain);
     }
     match choice {
+        // A timed approval is held in memory, so a service restart ends it before
+        // its 30 minutes are up.
         BrowserGrantChoice::SiteThirtyMinutes | BrowserGrantChoice::AllSitesThirtyMinutes => {
-            detail.push(' ');
-            detail.push_str(TIMED_NOTE);
+            covers.push(Phrase::EndsEarlyAfterARestart);
         }
+        // A domain-wide answer matches only HTTPS pages on the default port. Exact sites
+        // keep their own scheme and port.
         BrowserGrantChoice::OriginAlways => match subdomains {
             Subdomains::None => {}
-            Subdomains::All => {
-                detail.push(' ');
-                detail.push_str(DOMAIN_PORT_NOTE);
-            }
-            Subdomains::Some => {
-                detail.push(' ');
-                detail.push_str(MIXED_DOMAIN_PORT_NOTE);
-            }
+            Subdomains::All => covers.push(Phrase::OnlyOverHttps),
+            Subdomains::Some => covers.push(Phrase::SubdomainsOnlyOverHttps),
         },
         BrowserGrantChoice::AllSitesAlways => {}
     }
+    let mut detail = vec![Said::sentences(covers.into_iter().map(Said::from))];
     // The details below stand under both labels of a signed choice, so both leave the
     // sites out if the longer one has no room for them.
-    let room = match counts {
-        Counts::Unsaid => MAX_OPTION_LABEL_CHARS,
-        Counts::ThisComputer | Counts::AllComputers(_) => MAX_OPTION_LABEL_CHARS - HERE.len(),
+    let longest = match counts {
+        Counts::Unsaid => label(Where::Unsaid),
+        Counts::ThisComputer | Counts::AllComputers(_) => label(Where::ThisComputer),
     };
-    if !choice.all_sites() && label.chars().count() > room {
+    let fits = longest.english().chars().count() <= MAX_OPTION_LABEL_CHARS;
+    let says = |place| if fits { label(place) } else { listed(place) };
+    let id = choice.option_id();
+    let option = match counts {
+        Counts::Unsaid => ConsentOption::grant(id, says(Where::Unsaid)),
+        Counts::ThisComputer => ConsentOption::grant(id, says(Where::ThisComputer)),
+        Counts::AllComputers(grant) => {
+            ConsentOption::grant(id, says(Where::Unsaid)).signed(grant, says(Where::ThisComputer))
+        }
+    };
+    if !fits {
         // Keep the entire list on this choice. The card's target names exact
         // sites, whereas Always can cover their domains and subdomains.
-        label = if choice == BrowserGrantChoice::SiteThirtyMinutes {
-            "Allow for up to 30 minutes on the sites listed below"
-        } else {
-            "Always allow on the sites listed below"
-        }
-        .into();
-        detail.push_str("\nSites: ");
-        detail.push_str(scopes);
+        detail.extend(domains.map(|domains| Phrase::DomainsAre { domains }.into()));
+        detail.extend(sites.map(|sites| Phrase::SitesAre { sites }.into()));
     }
-    let here = format!("{label}{HERE}");
-    let option = match counts {
-        Counts::Unsaid => ConsentOption::grant(choice.option_id(), label),
-        Counts::ThisComputer => ConsentOption::grant(choice.option_id(), here),
-        Counts::AllComputers(grant) => {
-            ConsentOption::grant(choice.option_id(), label).signed(grant, here)
-        }
-    };
-    let option = option.with_detail(detail);
+    let option = option.with_detail(Said::lines(detail));
     if choice.all_sites() {
         option.danger()
     } else {
@@ -521,75 +555,145 @@ pub(crate) fn website_option(
     }
 }
 
-fn render_question(
-    pending: &PendingBrowserGrant,
+/// The public sites that a card with these choices offers beside its own sites.
+#[cfg(test)]
+pub(crate) fn public_of(
+    site: WebsiteAccessOffer,
+    choices: &[BrowserGrantChoice],
+) -> Option<WebsiteAccessOffer> {
+    let ids: Vec<_> = choices.iter().map(|choice| choice.option_id()).collect();
+    let hazards = site.hazards().iter().copied().collect();
+    all_public_offer(site.severity(), &hazards, &ids).unwrap()
+}
+
+/// The card that production files for these sites and choices, for tests of cards.
+#[cfg(test)]
+pub(crate) fn sample_question(
+    origins: &[&str],
+    site: WebsiteAccessOffer,
+    choices: &[BrowserGrantChoice],
+    escalation: bool,
+    reach: &Reach,
+    embedded_local_page: bool,
+) -> Value {
+    let origins: Vec<_> = origins.iter().map(|&origin| origin.to_owned()).collect();
+    let lasting = choices.iter().copied().filter(|one| one.lasting());
+    let offers = match reach {
+        Reach::Unsaid => Offers::new(),
+        Reach::ThisComputer => lasting.map(|one| (one, Counts::ThisComputer)).collect(),
+        Reach::AllComputers(computers) => lasting
+            .map(|one| (one, Counts::AllComputers(json!({"computers": computers}))))
+            .collect(),
+    };
+    let asked = Asked {
+        origins: &origins,
+        choices,
+        embedded_local_page,
+        site,
+        public: public_of(site, choices),
+        urgency: Urgency::High,
+        escalation,
+    };
+    render_question(asked, offers)
+}
+
+/// What a website card asks.
+struct Asked<'a> {
+    origins: &'a [String],
+    choices: &'a [BrowserGrantChoice],
+    embedded_local_page: bool,
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,
     urgency: Urgency,
     escalation: bool,
-    mut offers: Offers,
+}
+
+/// The card for exactly what a call needs. [`ManagementPlane::freeze_browser_offer`]
+/// replaces it before anything is filed, because what is offered also depends on the
+/// person's settings and on what Approvals can show.
+pub(crate) fn requested_question(
+    origins: &[String],
+    hazards: &BTreeSet<HazardClass>,
+    severity: Severity,
+    urgency: Urgency,
+    choices: &[BrowserGrantChoice],
 ) -> Value {
-    let exact = pending
-        .authorized_origins
-        .iter()
-        .map(|origin| exact_site_label(origin))
-        .collect::<Vec<_>>();
-    let mut standing = Vec::new();
-    for origin in &pending.authorized_origins {
-        let scope = always_site_label(origin);
-        if !standing.contains(&scope) {
-            standing.push(scope);
-        }
+    let site = WebsiteAccessDemand::new(severity, hazards)
+        .map_or(WebsiteAccessOffer::Full, |demand| {
+            demand.offer(WebsiteAccessMode::ByLevel)
+        });
+    let ids: Vec<_> = choices.iter().map(|choice| choice.option_id()).collect();
+    let terms = site.hazards().iter().copied().collect();
+    // Without a choice there are no terms. Such a card is refused before it's filed.
+    let public = all_public_offer(site.severity(), &terms, &ids).unwrap_or(None);
+    let asked = Asked {
+        origins,
+        choices,
+        embedded_local_page: false,
+        site,
+        public,
+        urgency,
+        escalation: false,
+    };
+    render_question(asked, Offers::new())
+}
+
+fn render_question(asked: Asked<'_>, mut offers: Offers) -> Value {
+    let Asked {
+        origins,
+        choices,
+        site,
+        public,
+        ..
+    } = asked;
+    let subdomains = Subdomains::of(origins);
+    let (prompt, mut facts) =
+        website_access_copy(WhichBrowser::Own, site, public, asked.escalation);
+    if asked.embedded_local_page {
+        // A yes for a site also lets the Fonso see what the site embeds from the person's
+        // own network. The site's name doesn't tell the person that.
+        let fact = Fact::new(Phrase::YourOwnNetwork, Phrase::ShowsYourOwnNetwork);
+        facts.insert(0, fact);
     }
-    let domain_scopes = super::join_words(
-        &standing.iter().map(String::as_str).collect::<Vec<_>>(),
-        "and",
-    );
-    let exact_scopes = super::join_words(&exact, "and");
-    let subdomains = Subdomains::of(&pending.authorized_origins);
-    let (prompt, mut facts) = website_access_copy("Fonso's own browser", site, public, escalation);
-    if pending.embedded_local_page {
-        facts.insert(0, Fact::new(LOCAL_PAGE_LABEL, LOCAL_PAGE_FACT));
-    }
+    let named = Scopes::exact(origins).sites;
     ConsentCard {
-        title: "Allow browser access".into(),
-        prompt,
+        title: Phrase::AllowBrowserAccess.into(),
+        prompt: prompt.into(),
         target: Target {
             kind: TargetKind::Site,
-            label: exact_scopes.clone(),
+            label: match &named[..] {
+                [only] => Said::as_written(only),
+                _ => Names::any(named).map_or_else(
+                    || Said::as_written(""),
+                    |sites| Phrase::TheseSites { sites }.into(),
+                ),
+            },
         },
         facts,
-        grants: pending
-            .choices
+        grants: choices
             .iter()
             .map(|&choice| {
                 let offer = offers.iter().position(|(offered, _)| *offered == choice);
                 let counts = offer.map_or(Counts::Unsaid, |at| offers.swap_remove(at).1);
-                if choice.all_sites() {
-                    website_option(
-                        choice,
-                        "",
-                        Subdomains::None,
+                let (scopes, offer) = match choice {
+                    BrowserGrantChoice::SiteThirtyMinutes => (Scopes::exact(origins), site),
+                    BrowserGrantChoice::OriginAlways => (Scopes::always(origins), site),
+                    BrowserGrantChoice::AllSitesThirtyMinutes
+                    | BrowserGrantChoice::AllSitesAlways => (
+                        Scopes::default(),
                         public.expect("public terms for an offered public choice"),
-                        counts,
-                    )
-                } else {
-                    let scopes = if choice == BrowserGrantChoice::SiteThirtyMinutes {
-                        &exact_scopes
-                    } else {
-                        &domain_scopes
-                    };
-                    website_option(choice, scopes, subdomains, site, counts)
-                }
+                    ),
+                };
+                website_option(choice, scopes, subdomains, offer, counts)
             })
             .collect(),
-        decline: ConsentOption::decline(super::BROWSER_GRANT_DECLINE, "Don't allow"),
+        decline: ConsentOption::decline(super::BROWSER_GRANT_DECLINE, Phrase::DontAllow),
         expires_in: super::PHONE_CONSENT_DEADLINE,
         material_damage: true,
         late_execution: LateExecution::Execute,
-        urgency,
+        urgency: asked.urgency,
         scope: super::browser_grant_scope(
-            &pending.authorized_origins,
+            origins,
             &site
                 .hazards()
                 .iter()

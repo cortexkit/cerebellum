@@ -92,7 +92,13 @@ async fn capture(
     Exchange {
         request: with_newline(&request),
         confirm,
-        reply: with_newline(&reply.body),
+        // This set is from before the causes, which have samples of their own.
+        reply: with_newline(
+            &serde_json::to_vec(&without_causes(
+                serde_json::from_slice(&reply.body).unwrap(),
+            ))
+            .unwrap(),
+        ),
     }
 }
 

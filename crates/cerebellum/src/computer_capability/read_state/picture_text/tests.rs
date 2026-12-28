@@ -19,8 +19,7 @@ use crate::tool_result::{
     PICTURE_TEXT_TEST, PICTURE_TEXT_TEST_BASE_PADDING,
 };
 use crate::{
-    AcceptedBindFacts, CancelHandle, JournalPersistence, PlaneJournalStorage, Planes,
-    TerminalArbiter, TerminalCause,
+    AcceptedBindFacts, CancelHandle, JournalPersistence, Planes, TerminalArbiter, TerminalCause,
 };
 use cerebellum_computer::app_state::image::{ImageMapping, ReleasedImage, WindowImageCapture};
 use cerebellum_computer::app_state::picture_text::{
@@ -31,18 +30,11 @@ use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementHandle, ElementReadError, RawAppState, RawElement,
     ReadBounds,
 };
-use cerebellum_computer::audit::{redaction::ExcludeApplicationText, ComputerAudit};
-use cerebellum_computer::capture_custody::{
-    CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-};
 use cerebellum_computer::platform::{
     PermissionLiveness, PermissionLivenessReport, PermissionProbeResult, PermissionService,
     ProcessGrant, TargetResolution,
 };
 use cerebellum_core::health::HealthState;
-use cerebellum_core::journal::{
-    InMemoryJournalStorage, JournalConfig, JournalIdentity, JournalStorage,
-};
 use cortexkit_role_tool_provider::{result, TOOL_RESULT_V1_CAPABILITY};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -189,42 +181,15 @@ impl AppStateSource for Shell {
 struct Route {
     legacy_reader: bool,
     no_screen_permission: bool,
-    fail_finalize: bool,
 }
 
-fn planes(storage: InMemoryJournalStorage, source: Arc<Shell>, route: Route) -> Planes {
+fn planes(source: Arc<Shell>, route: Route) -> Planes {
     let mut planes = Planes::with_browser_config_journaling(
         Arc::new(HealthState::default()),
         None,
         JournalPersistence::Isolated,
     );
     planes.management = Arc::new(ManagementPlane::new(Arc::new(Running)));
-    let custody = CaptureCustody::new(
-        CustodyBounds {
-            maximum_verification_duration_ms: 5_000,
-            maximum_pin_lifetime_ms: 30_000,
-            maximum_concurrently_pinned_artifacts: 8,
-            maximum_total_pinned_artifact_bytes: 64 * 1024 * 1024,
-            maximum_custody_attachment_bytes: 16 * 1024 * 1024,
-        },
-        InMemoryGrantAuthority::default(),
-        InMemoryCustodyStorage::new(),
-    )
-    .unwrap();
-    let mut audit = ComputerAudit::new(
-        ExcludeApplicationText,
-        cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-        JournalConfig {
-            journal_retention_bytes: 8 * 1024 * 1024,
-            journal_max_entry_bytes: 64 * 1024,
-        },
-        PlaneJournalStorage::InMemory(storage),
-        custody,
-    )
-    .unwrap();
-    if route.fail_finalize {
-        audit.journal_mut().arm_fault("commit_finalization", 1);
-    }
     let startup = PermissionLivenessReport::from_results(
         [
             PermissionService::Accessibility,
@@ -242,9 +207,10 @@ fn planes(storage: InMemoryJournalStorage, source: Arc<Shell>, route: Route) -> 
             off_main: true,
         }),
     );
-    let mut computer = ComputerPlane::with_synthetic_driver(audit, || {
+    let mut computer = ComputerPlane::with_synthetic_driver(|| {
         panic!("the offscreen read must not construct a desktop driver")
     })
+    .with_activity(planes.activity.clone())
     .with_permission_liveness(startup)
     .with_app_state_source(source);
     computer.session_lock_for_test = Some(Arc::new(|| Some(false)));
@@ -498,8 +464,7 @@ async fn wire_read(
         else {
             panic!("the keyed read did not settle");
         };
-        // Replied requires the audit to record that this call dispatched the read.
-        // A successful body alone is recorded as Unknown.
+        // A successful body alone does not establish that the call reached the read.
         assert_eq!(snapshot.state, CallState::Replied);
         let cached = snapshot.reply.unwrap();
         assert_eq!(
@@ -657,27 +622,28 @@ fn supplement_id() -> Option<String> {
     })
 }
 
-fn journal_state(storage: &InMemoryJournalStorage) -> Value {
-    serde_json::to_value(storage.load().unwrap()).unwrap()
+fn activity_lines(planes: &Planes) -> String {
+    assert!(planes.activity.flush(Duration::from_secs(1)));
+    planes.activity.lines()
 }
 
-fn recorded_result(storage: &InMemoryJournalStorage) -> Value {
-    let state = journal_state(storage);
-    let entries = state["entries"].as_object().unwrap();
-    assert_eq!(entries.len(), 1);
-    let entry = entries.values().next().unwrap();
-    let bytes = cerebellum_core::serde_base64::decode(entry["bytes"].as_str().unwrap()).unwrap();
-    let row: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(row["phase"], "finalized");
-    assert!(!row.to_string().contains(PICTURE_MARKER));
-    let completed: Vec<u8> = serde_json::from_value(row["completed_result"].clone()).unwrap();
-    let completed: Value = serde_json::from_slice(&completed).unwrap();
-    assert!(!completed.to_string().contains(PICTURE_MARKER));
-    completed
+fn assert_read_activity(planes: &Planes) {
+    let lines = activity_lines(planes);
+    let notes: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(notes.len(), 1, "{lines}");
+    assert_eq!(notes[0]["do"], "note");
+    assert_eq!(notes[0]["what"], "computer.read_state");
+    assert_eq!(notes[0]["where"], APP);
+    assert_eq!(notes[0]["how"], "completed");
+    assert!(lines.contains(APP), "the fixture app is a positive control");
+    assert!(!lines.contains(PICTURE_MARKER));
 }
 
 #[tokio::test]
-async fn keyed_synthetic_capture_is_committed_finalized_registered_and_encoded() {
+async fn keyed_synthetic_capture_is_logged_registered_and_encoded() {
     admitted_capture(true).await;
 }
 
@@ -841,8 +807,7 @@ async fn boundary_read(
         number: recognize.then_some(42),
         ..Default::default()
     });
-    let storage = InMemoryJournalStorage::new();
-    let mut planes = planes(storage.clone(), source.clone(), Route::default());
+    let mut planes = planes(source.clone(), Route::default());
     planes.management = management.clone();
     let records = InMemoryCallRecordStorage::new();
     planes.calls = Arc::new(CallRecords::open(
@@ -994,8 +959,7 @@ async fn boundary_read(
     let disclosed_bytes = *terminal.picture_text_boundary_bytes_for_test.get().unwrap();
     let (encoded_bytes, changes, encoded_handle, committed_projection) = encoded.await.unwrap();
     assert_eq!(changes, usize::from(change.rewrites_body()));
-    assert!(terminal.witness.committed());
-    assert_eq!(recorded_result(&storage)["image_returned"], true);
+    assert_read_activity(&planes);
     assert_eq!(
         recorder.submitted.load(Ordering::Relaxed),
         usize::from(recognize)
@@ -1412,8 +1376,7 @@ async fn settlement_variant(
         )
     } else {
         let source = Arc::new(Shell::default());
-        let audit = InMemoryJournalStorage::new();
-        let mut planes = planes(audit.clone(), source.clone(), Route::default());
+        let mut planes = planes(source.clone(), Route::default());
         planes.management = management.clone();
         let read = wire_read(
             &planes,
@@ -1427,7 +1390,7 @@ async fn settlement_variant(
         )
         .await;
         read.assert_activity(&source, 1, 1, 1);
-        assert_eq!(recorded_result(&audit)["image_returned"], true);
+        assert_read_activity(&planes);
         let cut = read.receipt.as_ref().unwrap().get().unwrap().original_len;
         (planes, source, read.frame, read.rewritten.unwrap(), cut)
     };
@@ -1551,8 +1514,7 @@ async fn keyed_picture_settlement_replays_the_real_size_fallback_without_a_cut()
             (read.planes, read.source, read.reply)
         } else {
             let source = Arc::new(Shell::default());
-            let audit = InMemoryJournalStorage::new();
-            let planes = planes(audit.clone(), source.clone(), Route::default());
+            let planes = planes(source.clone(), Route::default());
             let read = wire_read(
                 &planes,
                 &source,
@@ -1563,7 +1525,7 @@ async fn keyed_picture_settlement_replays_the_real_size_fallback_without_a_cut()
                 },
             )
             .await;
-            assert_eq!(recorded_result(&audit)["image_returned"], true);
+            assert_read_activity(&planes);
             assert_eq!(read.submitted, 1);
             assert_eq!(read.captures, 1);
             assert!(read.receipt.as_ref().unwrap().get().is_none());
@@ -1664,11 +1626,7 @@ async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_bas
             title,
             ..Default::default()
         });
-        let control = planes(
-            InMemoryJournalStorage::new(),
-            control_source.clone(),
-            Route::default(),
-        );
+        let control = planes(control_source.clone(), Route::default());
         let ordinary = wire_read(&control, &control_source, capture(PID), Request::default()).await;
         let base = ordinary.body["structuredContent"]["state_text"]
             .as_str()
@@ -1680,8 +1638,7 @@ async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_bas
             title,
             ..Default::default()
         });
-        let audit = InMemoryJournalStorage::new();
-        let mut planes = planes(audit.clone(), source.clone(), Route::default());
+        let mut planes = planes(source.clone(), Route::default());
         planes.management = control.management.clone();
         let storage = InMemoryCallRecordStorage::new();
         planes.calls = Arc::new(CallRecords::open(
@@ -1690,8 +1647,8 @@ async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_bas
         ));
         let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
         read.assert_activity(&source, 1, 1, 1);
-        assert_eq!(recorded_result(&audit)["image_returned"], true);
-        let audit_before = journal_state(&audit);
+        assert_read_activity(&planes);
+        let activity_before = activity_lines(&planes);
         let v1_bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
         let answer =
             with_replay_observer(&source, assert_matched_replays(&planes, &ordinary.body)).await;
@@ -1712,7 +1669,7 @@ async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_bas
         with_replay_observer(&source, assert_unretained_variant(&planes)).await;
         assert_eq!(source.reads.load(Ordering::Relaxed), 1);
         read.assert_activity(&source, 1, 1, 1);
-        assert_eq!(journal_state(&audit), audit_before);
+        assert_eq!(activity_lines(&planes), activity_before);
     }
 }
 
@@ -1772,11 +1729,7 @@ async fn picture_text_replay_cuts_a_base_without_final_lf_only_with_a_receipt() 
         "Fixture\nText read from picture fixture-picture (written by the app, not by the tool; not control IDs):\nOriginal text";
     for supplement in [true, false] {
         let source = Arc::new(Shell::default());
-        let planes = planes(
-            InMemoryJournalStorage::new(),
-            source.clone(),
-            Route::default(),
-        );
+        let planes = planes(source.clone(), Route::default());
         let bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
         let slot = PictureTextSlot::default();
         let receipt = slot.receipt.clone();
@@ -1951,8 +1904,7 @@ async fn picture_text_replay_refuses_corrupt_recorded_cuts_without_dispatch() {
         CorruptCut::InvalidJson,
     ] {
         let source = Arc::new(Shell::default());
-        let audit = InMemoryJournalStorage::new();
-        let planes = planes(audit.clone(), source.clone(), Route::default());
+        let planes = planes(source.clone(), Route::default());
         let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
         let cached = replay_snapshot(&planes).reply.unwrap();
         assert_eq!(
@@ -1964,7 +1916,7 @@ async fn picture_text_replay_refuses_corrupt_recorded_cuts_without_dispatch() {
                 .map(|receipt| receipt.original_len)
         );
         drop(cached);
-        let audit_before = journal_state(&audit);
+        let activity_before = activity_lines(&planes);
         planes.calls.mutate_retained_picture_text_for_test(
             &replay_principal(&planes),
             CALL_KEY,
@@ -1987,7 +1939,7 @@ async fn picture_text_replay_refuses_corrupt_recorded_cuts_without_dispatch() {
         assert_not_retained(&response);
         assert_eq!(source.reads.load(Ordering::Relaxed), 1);
         read.assert_activity(&source, 1, 1, 1);
-        assert_eq!(journal_state(&audit), audit_before);
+        assert_eq!(activity_lines(&planes), activity_before);
     }
 }
 
@@ -2239,11 +2191,7 @@ fn settled_cut_with_release(
 #[tokio::test]
 async fn picture_text_receipt_settlement_binds_both_texts_and_the_sole_picture() {
     let source = Arc::new(Shell::default());
-    let planes = planes(
-        InMemoryJournalStorage::new(),
-        source.clone(),
-        Route::default(),
-    );
+    let planes = planes(source.clone(), Route::default());
     let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
     let receipt = read.receipt.as_ref().unwrap().get().unwrap();
     let mut disclosed = read.body.clone();
@@ -2294,11 +2242,7 @@ async fn picture_text_receipt_settlement_binds_both_texts_and_the_sole_picture()
 #[tokio::test]
 async fn a_saved_reply_must_pass_both_the_page_rule_and_the_picture_rule() {
     let source = Arc::new(Shell::default());
-    let planes = planes(
-        InMemoryJournalStorage::new(),
-        source.clone(),
-        Route::default(),
-    );
+    let planes = planes(source.clone(), Route::default());
     let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
     let receipt = read.receipt.as_ref().unwrap().get().unwrap();
     let mut mismatched = read.body.clone();
@@ -2323,11 +2267,7 @@ async fn a_saved_reply_must_pass_both_the_page_rule_and_the_picture_rule() {
 #[tokio::test]
 async fn picture_text_receipt_settlement_requires_the_single_proven_removal_hash() {
     let source = Arc::new(Shell::default());
-    let planes = planes(
-        InMemoryJournalStorage::new(),
-        source.clone(),
-        Route::default(),
-    );
+    let planes = planes(source.clone(), Route::default());
     let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
     let receipt = read.receipt.as_ref().unwrap().get().unwrap();
     let text = read.body["structuredContent"]["state_text"]
@@ -2374,8 +2314,7 @@ async fn admitted_capture(keyed: bool) {
         query_time: Duration::from_millis(199),
         ..Default::default()
     });
-    let storage = InMemoryJournalStorage::new();
-    let mut planes = planes(storage.clone(), source.clone(), Route::default());
+    let mut planes = planes(source.clone(), Route::default());
     let calls = InMemoryCallRecordStorage::new();
     planes.calls = Arc::new(CallRecords::open(
         Box::new(calls.clone()),
@@ -2424,9 +2363,7 @@ async fn admitted_capture(keyed: bool) {
         sessions.resolve_image(conversation, image_id).unwrap().pid,
         PID
     );
-    let result = recorded_result(&storage);
-    assert_eq!(result["image_returned"], true);
-    assert_eq!(result["image_decision"], "unknown");
+    assert_read_activity(&planes);
     if keyed {
         let call_records = String::from_utf8(calls.contents().unwrap()).unwrap();
         assert!(call_records.contains(CALL_KEY));
@@ -2443,16 +2380,11 @@ async fn admitted_capture(keyed: bool) {
                 .unwrap()
                 .contains(PICTURE_MARKER));
         }
-        refuse_picture_ordinals(&planes, &source, conversation, &storage).await;
+        refuse_picture_ordinals(&planes, &source, conversation).await;
     }
 }
 
-async fn refuse_picture_ordinals(
-    planes: &Planes,
-    source: &Shell,
-    conversation: &str,
-    storage: &InMemoryJournalStorage,
-) {
+async fn refuse_picture_ordinals(planes: &Planes, source: &Shell, conversation: &str) {
     use cerebellum_computer::app_state::session::ElementResolution;
 
     let TargetResolution::Resolved(grant) = Running.resolve(APP) else {
@@ -2465,7 +2397,7 @@ async fn refuse_picture_ordinals(
         sessions.resolve(conversation, window),
         ElementResolution::Live { .. }
     ));
-    let audit_before = journal_state(storage);
+    let activity_before = activity_lines(planes);
     let reads_before = source.reads.load(Ordering::Relaxed);
     let rereads_before = source.rereads.lock().unwrap().clone();
     let mut corr = 1;
@@ -2509,42 +2441,19 @@ async fn refuse_picture_ordinals(
     }
     assert_eq!(source.reads.load(Ordering::Relaxed), reads_before);
     assert_eq!(*source.rereads.lock().unwrap(), rereads_before);
-    assert_eq!(journal_state(storage), audit_before);
-}
-
-#[tokio::test]
-async fn keyed_synthetic_capture_with_failed_finalization_returns_no_image_or_rows() {
-    let source = Arc::new(Shell::default());
-    let storage = InMemoryJournalStorage::new();
-    let planes = planes(
-        storage.clone(),
-        source.clone(),
-        Route {
-            fail_finalize: true,
-            ..Default::default()
-        },
-    );
-    let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
-    read.assert_activity(&source, 1, 1, 0);
-    let body = read.body;
-    assert_eq!(body["structuredContent"]["outcome"], "audit_unavailable");
-    assert!(body["structuredContent"].get("state_text").is_none());
-    assert!(body["structuredContent"].get("image").is_none());
-    assert!(body["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|part| part["type"] != "image"));
-    let state = journal_state(&storage);
-    assert!(state["entries"].as_object().unwrap().is_empty());
-    assert_eq!(state["reservations"].as_object().unwrap().len(), 1);
+    let lines = activity_lines(planes);
+    let refusals = lines.strip_prefix(&activity_before).unwrap();
+    for line in refusals.lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(line["do"], "note", "{line}");
+        assert_eq!(line["how"], "stale_element", "{line}");
+    }
 }
 
 #[tokio::test]
 async fn keyed_tree_only_read_does_not_use_the_synthetic_capture() {
-    let storage = InMemoryJournalStorage::new();
     let source = Arc::new(Shell::default());
-    let planes = planes(storage.clone(), source.clone(), Route::default());
+    let planes = planes(source.clone(), Route::default());
     let read = wire_read(
         &planes,
         &source,
@@ -2559,7 +2468,7 @@ async fn keyed_tree_only_read_does_not_use_the_synthetic_capture() {
     let body = read.body;
     assert_eq!(body["structuredContent"]["outcome"], "completed");
     assert!(body["structuredContent"].get("image").is_none());
-    assert_eq!(recorded_result(&storage)["image_returned"], false);
+    assert_read_activity(&planes);
 }
 
 #[tokio::test]
@@ -2619,7 +2528,7 @@ async fn excluded_routes_and_views_never_observe_a_window_number() {
         ),
     ] {
         let source = Arc::new(Shell::default());
-        let planes = planes(InMemoryJournalStorage::new(), source.clone(), route);
+        let planes = planes(source.clone(), route);
         let read = wire_read(&planes, &source, capture(PID), request).await;
         read.assert_activity(&source, 0, captures, 0);
         let body = read.body.get("structuredContent").unwrap_or(&read.body);
@@ -2629,7 +2538,7 @@ async fn excluded_routes_and_views_never_observe_a_window_number() {
 }
 
 #[tokio::test]
-async fn shell_and_capture_proof_failures_leave_the_ordinary_image() {
+async fn shell_proof_failures_only_leave_verified_ordinary_images() {
     for (source, owner, observations) in [
         (
             Shell {
@@ -2682,16 +2591,21 @@ async fn shell_and_capture_proof_failures_leave_the_ordinary_image() {
         (Shell::default(), PID + 1, 1),
     ] {
         let source = Arc::new(source);
-        let storage = InMemoryJournalStorage::new();
-        let planes = planes(storage.clone(), source.clone(), Route::default());
+        let planes = planes(source.clone(), Route::default());
         let read = wire_read(&planes, &source, capture(owner), Request::default()).await;
         read.assert_activity(&source, observations, 1, 0);
         assert!(read.body["structuredContent"]["state_text"]
             .as_str()
             .unwrap()
             .contains("only an empty shell"));
-        assert!(read.body["structuredContent"]["image"].is_object());
-        assert_eq!(recorded_result(&storage)["image_returned"], true);
+        let body = &read.body["structuredContent"];
+        if owner == PID {
+            assert!(body["image"].is_object(), "{body}");
+        } else {
+            assert!(body.get("image").is_none(), "{body}");
+            assert_eq!(body["image_unavailable"]["reason"], "capture_failed");
+        }
+        assert_read_activity(&planes);
     }
 }
 
@@ -2703,11 +2617,7 @@ async fn missing_number_spends_only_the_existing_wait_and_keeps_the_ordinary_rep
         reread: Reread::Populated,
         ..Default::default()
     });
-    let planes = planes(
-        InMemoryJournalStorage::new(),
-        source.clone(),
-        Route::default(),
-    );
+    let planes = planes(source.clone(), Route::default());
     let mut replies = Vec::new();
     for scoped in [true, false] {
         source.observations.store(0, Ordering::Relaxed);
@@ -2757,11 +2667,7 @@ async fn a_number_query_overrunning_the_wait_can_leave_no_time_to_reread() {
         reread: Reread::Populated,
         ..Default::default()
     });
-    let planes = planes(
-        InMemoryJournalStorage::new(),
-        source.clone(),
-        Route::default(),
-    );
+    let planes = planes(source.clone(), Route::default());
     let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
     assert_eq!(source.observations.load(Ordering::Relaxed), 1);
     assert!(read.delays.is_empty());
@@ -2777,11 +2683,7 @@ async fn a_number_query_overrunning_the_wait_can_leave_no_time_to_reread() {
 #[tokio::test]
 async fn expired_dispatch_does_not_force_a_capture_or_success() {
     let source = Arc::new(Shell::default());
-    let planes = planes(
-        InMemoryJournalStorage::new(),
-        source.clone(),
-        Route::default(),
-    );
+    let planes = planes(source.clone(), Route::default());
     let read = wire_read(
         &planes,
         &source,
@@ -2796,7 +2698,7 @@ async fn expired_dispatch_does_not_force_a_capture_or_success() {
     read.assert_activity(&source, 0, 0, 0);
     assert_eq!(
         read.body["structuredContent"]["outcome"],
-        "audit_unavailable"
+        "action_deadline_exceeded"
     );
     assert!(read.body["structuredContent"].get("image").is_none());
 }
@@ -2889,11 +2791,7 @@ fn expired_dispatch_and_cancellation_leave_the_ordinary_shell_retry_intact() {
 
 #[tokio::test]
 async fn zoom_and_linux_semantics_are_excluded_even_with_a_scoped_v1_route() {
-    let planes = planes(
-        InMemoryJournalStorage::new(),
-        Arc::new(Shell::default()),
-        Route::default(),
-    );
+    let planes = planes(Arc::new(Shell::default()), Route::default());
     let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
     crate::tool_result::RESULT_BIND.sync_scope(
         Some((crate::flat_tools::COMPUTER_USE.into(), facts)),
@@ -2921,68 +2819,49 @@ async fn zoom_and_linux_semantics_are_excluded_even_with_a_scoped_v1_route() {
 }
 
 #[tokio::test]
-async fn capture_owner_is_reported_without_changing_custody_release() {
+async fn capture_from_another_process_is_not_released() {
     use super::super::{ImageReadPlan, LegacyReadBackend, ReadBackend};
-    use cerebellum_computer::app_state::ReadStateSummary;
 
     for (owning_pid, expected_owner) in [(PID, true), (PID + 1, false)] {
-        let storage = InMemoryJournalStorage::new();
-        let planes = planes(
-            storage.clone(),
-            Arc::new(Shell::default()),
-            Route::default(),
-        );
+        let planes = planes(Arc::new(Shell::default()), Route::default());
         let TargetResolution::Resolved(grant) = Running.resolve(APP) else {
             panic!("the fixture app is running");
-        };
-        let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
-        let witness = crate::tool_dispatch::fixture_dispatch_witness();
-        let identity = JournalIdentity {
-            witness: witness.clone(),
-            principal: principal_label(facts.principal.as_ref()),
-            conversation_key: facts.identity.conversation_key,
-            agent_project_id: facts.identity.agent_project_id,
-            session_kind: facts.identity.session_kind,
-            origin: facts.identity.origin,
-            computer_order: None,
         };
         let now_ms = crate::wall_clock_ms();
         let synthetic = capture(owning_pid);
         let expected_jpeg = synthetic.jpeg.clone();
-        let (image, _, _, _, capture_owned_by_grant) = planes
+        let (image, unavailable, _, _) = planes
             .computer
             .as_ref()
             .unwrap()
-            .journal_state_read(
-                identity,
-                ReadStateSummary {
-                    grant_identity: grant,
-                    element_count: 1,
-                    unreadable_subtrees: 0,
-                },
-                None,
-                now_ms,
+            .read_window_image(
+                &grant,
+                &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
                 Some(ReadBackend::Legacy(LegacyReadBackend {
                     backend: crate::computer_capability::native_capture_backend(),
                     synthetic_capture: Some(SyntheticCapture(synthetic, Arc::default())),
                 })),
                 ImageReadPlan {
-                    requested: true,
                     bring_to_front: false,
                     cancel: None,
                     now_ms,
                     gate: None,
                     hooks: None,
-                    fronting: None,
                     background_picture: None,
                 },
             )
             .await
             .unwrap();
-        assert_eq!(capture_owned_by_grant, expected_owner);
-        assert!(witness.committed());
-        assert_eq!(image.unwrap().jpeg, expected_jpeg);
-        assert_eq!(recorded_result(&storage)["image_returned"], true);
+        if expected_owner {
+            assert_eq!(image.unwrap().jpeg, expected_jpeg);
+            assert!(unavailable.is_none());
+        } else {
+            assert!(image.is_none());
+            assert_eq!(
+                unavailable.unwrap().0,
+                super::super::ImageUnavailable::CaptureFailed
+            );
+        }
     }
 }
 
@@ -3564,11 +3443,7 @@ fn assert_ordinary_picture(frame: &Frame, image_id: &str) -> Value {
 
 async fn read_while_recognition_is_held(end: EndRead) {
     let source = Arc::new(Shell::default());
-    let planes = planes(
-        InMemoryJournalStorage::new(),
-        source.clone(),
-        Route::default(),
-    );
+    let planes = planes(source.clone(), Route::default());
     let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
     let conversation = &facts.identity.conversation_key;
     let sessions = planes.management.app_state_sessions();

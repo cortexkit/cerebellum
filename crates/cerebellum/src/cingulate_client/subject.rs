@@ -55,6 +55,17 @@ pub fn app_control(conversation_key: &str, bundle_identity: &str) -> String {
     encode(json!(["app", conversation_key, bundle_identity]))
 }
 
+/// The conversation and the app of a subject built by [`app_control`], and whether
+/// its card demands the device check. `None` for any other subject.
+pub(crate) fn app_parts(subject: &str) -> Option<(String, String, bool)> {
+    let (subject, device_check) = match subject.strip_suffix(DEVICE_CHECK) {
+        Some(subject) => (subject, true),
+        None => (subject, false),
+    };
+    let [family, conversation, app] = serde_json::from_str::<[String; 3]>(subject).ok()?;
+    (family == "app").then_some((conversation, app, device_check))
+}
+
 /// `CardKind::Takeover`: the whole computer, in one conversation.
 pub fn takeover(conversation_key: &str) -> String {
     encode(json!(["takeover", conversation_key]))
@@ -167,13 +178,15 @@ pub fn ability_turn_on(agent_id: &str, ability: &str, reach_digest: &str, acts: 
     ]))
 }
 
+const DEVICE_CHECK: &str = ":require_presence=true";
+
 /// A call requiring a device check cannot join a card raised without one.
 /// `required` is what the card itself demands. A card for which Approvals
 /// decides demands nothing: Approvals changes such an open card in place when
 /// the person flips the switch there, so a later call may join it.
 pub(crate) fn with_device_check(mut subject: String, required: bool) -> String {
     if required {
-        subject.push_str(":require_presence=true");
+        subject.push_str(DEVICE_CHECK);
     }
     subject
 }

@@ -16,7 +16,6 @@ pub mod input_route;
 pub mod key_layout;
 pub mod open_menu;
 pub mod process_event;
-pub mod severity;
 pub mod synthetic;
 #[path = "windows/identity/principal.rs"]
 pub mod windows_principal;
@@ -348,11 +347,11 @@ impl LinuxReleaseInputs {
     }
 
     pub fn row_reviewed(
-        capability: crate::audit::ComputerCapability,
+        capability: crate::capability::ComputerCapability,
         bound: impl Fn(&str) -> bool,
         down_gesture_measured: bool,
     ) -> bool {
-        use crate::audit::ComputerCapability::*;
+        use crate::capability::ComputerCapability::*;
         bound(Self::IDENTITY)
             && match capability {
                 ListApps | Wait | ReadState | PressElement | WriteText => bound(Self::SEMANTIC),
@@ -366,7 +365,7 @@ impl LinuxReleaseInputs {
                             || down_gesture_measured)
                         && (capability != TakeoverClick || bound(Self::FRONTING))
                 }
-                PressPoint | Click | Scroll | Move | Drag | Screenshot => false,
+                PressPoint => false,
             }
     }
 }
@@ -442,7 +441,7 @@ pub fn capability_declarations(
     context: &CapabilityAdvertisementContext,
     platform_available: bool,
 ) -> Vec<CapabilityDeclaration> {
-    crate::audit::ComputerCapability::ALL
+    crate::capability::ComputerCapability::ALL
         .into_iter()
         .map(|capability| capability_declaration(capability, context, platform_available))
         .collect()
@@ -456,12 +455,26 @@ pub fn capability_declarations(
 /// reported fact; it decides nothing.
 #[cfg(not(target_os = "linux"))]
 fn capability_declaration(
-    capability: crate::audit::ComputerCapability,
+    capability: crate::capability::ComputerCapability,
     context: &CapabilityAdvertisementContext,
     platform_available: bool,
 ) -> CapabilityDeclaration {
-    use crate::audit::ComputerCapability;
-    let id = capability.capability_id();
+    declare_capability(
+        capability,
+        capability.capability_id(),
+        context,
+        platform_available,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn declare_capability(
+    capability: crate::capability::ComputerCapability,
+    id: &str,
+    context: &CapabilityAdvertisementContext,
+    platform_available: bool,
+) -> CapabilityDeclaration {
+    use crate::capability::ComputerCapability;
     let action_kind = capability.action_kind();
     let retry_class = match capability {
         ComputerCapability::ReadState | ComputerCapability::Wait | ComputerCapability::ListApps => {
@@ -757,11 +770,11 @@ fn capability_declaration(
 
 #[cfg(target_os = "linux")]
 fn capability_declaration(
-    capability: crate::audit::ComputerCapability,
+    capability: crate::capability::ComputerCapability,
     context: &CapabilityAdvertisementContext,
     _platform_available: bool,
 ) -> CapabilityDeclaration {
-    use crate::audit::ComputerCapability::*;
+    use crate::capability::ComputerCapability::*;
     let id = capability.capability_id();
     let inputs = &context.inputs;
     let permissions = vocabulary::required_permission_services(id);
@@ -1487,10 +1500,8 @@ pub struct InputObservationResult {
 
 /// Milliseconds since last input, or a reason the idle table could not be read.
 ///
-/// Integer milliseconds rather than the float CoreGraphics reports, so the
-/// reading and every refusal built from it stay `Eq` and can sit inside audit
-/// records that are compared whole. Sub-millisecond idleness is not a
-/// distinction this gate makes.
+/// This gate uses whole milliseconds. That also keeps the reading and the
+/// refusals built from it comparable with `Eq`.
 ///
 /// Unreadable is a first-class state: collapsing it to zero would look like
 /// "just now" and collapsing it to infinity would look like "idle forever".
@@ -1679,8 +1690,10 @@ pub enum DriverError {
     AccessibilityUnreadable(AccessibilityReadFailure),
     /// Observed dispatch stopped before all of its events could be posted.
     ObservedDispatchAborted(crate::dispatch::AbortDecision),
+    /// The foreground window was found to have administrator rights before posting.
+    AdministratorWindow,
     /// An observed stop whose paired release could not be confirmed. Keep
-    /// both the stop evidence and held-state disposition for audit and cleanup.
+    /// both the stop evidence and held-state disposition for the reply and cleanup.
     ObservedSequenceFailed {
         abort: crate::dispatch::AbortDecision,
         failure: Box<SequencePostFailure>,
@@ -1723,6 +1736,7 @@ impl fmt::Display for DriverError {
             Self::ObservedDispatchAborted(abort) => {
                 write!(f, "observed dispatch aborted: {:?}", abort.reason)
             }
+            Self::AdministratorWindow => f.write_str("administrator window in front"),
             Self::ObservedSequenceFailed { abort, failure } => write!(
                 f,
                 "observed dispatch aborted after {} post call(s): {:?}; held state {:?}",
@@ -1832,25 +1846,16 @@ pub trait PlatformDriver {
     ) -> Result<ElementResolutionResult, DriverError>;
     fn dispatch_semantic(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError>;
-    /// Consume only aggregate transport facts; no key identity enters the journal.
-    fn take_input_route_evidence(&mut self) -> input_route::InputRouteEvidence {
-        input_route::InputRouteEvidence::default()
-    }
-    /// Selected transport for the audit intent, not a claim of delivery.
-    fn per_process_transport(
-        &self,
-        _action: &SyntheticAction,
-    ) -> Option<process_event::PerProcessTransport> {
-        None
-    }
     #[cfg(target_os = "linux")]
     fn uses_x11_seat_keyboard(&self) -> bool {
         false
     }
     fn dispatch_per_pid(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError>;
@@ -1858,14 +1863,16 @@ pub trait PlatformDriver {
     /// per-event text transport retain their existing dispatch behaviour.
     fn dispatch_per_pid_paced(
         &mut self,
+        leave: crate::dispatch::MayAct,
         request: SyntheticDispatchRequest,
         _character_interval: std::time::Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
-        self.dispatch_per_pid(request, cancelled)
+        self.dispatch_per_pid(leave, request, cancelled)
     }
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         request: GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError>;
@@ -1903,6 +1910,7 @@ pub trait PlatformDriver {
     /// [`Self::accept_fronted_dispatch_hooks`], or refuse before any OS call.
     fn dispatch_fronted(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: FrontedDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::dispatch::BracketReport, DriverError> {
@@ -2145,11 +2153,22 @@ pub trait FrontingSession {
     fn now_ms(&mut self) -> u64;
     fn pause_ms(&mut self, milliseconds: u64);
     fn frontmost_pid(&mut self) -> Option<u32>;
-    fn request_front(&mut self, pid: u32) -> bool;
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool;
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
+        permitted().is_some_and(|leave| self.request_front(pid, leave))
+    }
     /// Request a one-way front only while the granted process (PID plus start
     /// time) still holds this PID. A platform that cannot recheck that, right
     /// before the native call that makes the app frontmost, refuses.
-    fn request_granted_front(&mut self, _grant: &ProcessGrant) -> bool {
+    fn request_granted_front(
+        &mut self,
+        _grant: &ProcessGrant,
+        _permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         false
     }
     fn our_pid(&self) -> i64;
@@ -2194,8 +2213,12 @@ impl crate::dispatch::FrontingBracketHost for Box<dyn FrontingSession> {
     fn frontmost_pid(&mut self) -> Option<u32> {
         (**self).frontmost_pid()
     }
-    fn request_front(&mut self, pid: u32) -> bool {
-        (**self).request_front(pid)
+    fn front_target(&mut self, _pid: u32, _stopped: &dyn Fn() -> bool) -> bool {
+        // HookedHost authorizes fronting before calling request_front.
+        false
+    }
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
+        (**self).request_front(pid, leave)
     }
     fn our_pid(&self) -> i64 {
         (**self).our_pid()
@@ -2311,9 +2334,15 @@ pub trait FrontedDispatchHooks: Send {
     fn prepare_second_front(&mut self) -> bool {
         false
     }
-    /// The front request is about to be made at `front_instant_ms` on the
-    /// bracket's clock. `false` when cleanup already stopped the front.
-    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool;
+    /// Ask for one front, after all preparation and before the native write.
+    fn front_permission(&self) -> Option<crate::dispatch::MayAct>;
+    /// Claim the prepared front and pass its permission on to the native host.
+    /// `None` when cleanup already stopped the front.
+    fn begin_front_attempt(
+        &mut self,
+        front_instant_ms: u64,
+        leave: crate::dispatch::MayAct,
+    ) -> Option<crate::dispatch::MayAct>;
     /// Whether cleanup has not stopped the front, asked at the target write.
     fn target_front_permitted(&self) -> bool {
         true
@@ -2390,6 +2419,9 @@ struct HookedHost<'a, H> {
     /// application to put back.
     previous: Option<Option<u32>>,
     registration: Registration,
+    /// The platform refused to front the target before it asked for permission,
+    /// because the person had just touched the desk, for example.
+    platform_refused: bool,
     dispatching: bool,
     decided: Option<HookedRestore>,
     /// The decision of a first front that only measured the restore, once
@@ -2466,7 +2498,11 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
         }
         frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
+        self.inner.request_front(pid, leave)
+    }
+
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
         if pid == self.target {
             // The bound is stamped first, as the bracket stamps the start of
             // the bounded interval just before this request: registration
@@ -2510,13 +2546,6 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
                 self.registration = Registration::Registered { prevented: true };
                 return false;
             }
-            let front_instant_ms = self.inner.now_ms();
-            if !self.hooks.begin_front_attempt(front_instant_ms) {
-                self.registration = Registration::Registered { prevented: true };
-                return false;
-            }
-            self.registration = Registration::Registered { prevented: false };
-            self.dispatching = true;
             // From here a hung target costs at most the time left before the
             // reserve: its accessibility messages, the front write's among
             // them, and every callback wait end by then.
@@ -2525,11 +2554,29 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
             }
             let started = crate::fronting_clock::now();
             let cutoff = std::sync::Arc::clone(&self.cutoff);
-            let hooks = &*self.hooks;
+            let front_instant_ms = self.inner.now_ms();
+            let hooks = &mut *self.hooks;
+            self.registration = Registration::Registered { prevented: true };
+            let registration = &mut self.registration;
+            let dispatching = &mut self.dispatching;
+            let mut asked = false;
             // The write itself starts only before the reserve does.
             let requested = self.inner.request_front_while(pid, &mut || {
-                hooks.target_front_permitted() && !cutoff.closed()
+                asked = true;
+                if *dispatching || stopped() || cutoff.closed() || !hooks.target_front_permitted() {
+                    return None;
+                }
+                let leave = hooks.front_permission()?;
+                if stopped() || cutoff.closed() {
+                    return None;
+                }
+                let leave = hooks.begin_front_attempt(front_instant_ms, leave)?;
+                // An unwinding native request still has a restore owner.
+                *registration = Registration::Registered { prevented: false };
+                *dispatching = true;
+                Some(leave)
             });
+            self.platform_refused = !asked;
             self.cutoff
                 .native_call(started, crate::fronting_clock::now());
             // A platform can complete activation before its request returns.
@@ -2537,7 +2584,7 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
             if requested && self.inner.frontmost_pid() == Some(pid) {
                 self.hooks.front_confirmed();
             }
-            if !requested {
+            if self.dispatching && !requested {
                 if self.inner.front_request_definitively_denied() {
                     self.hooks.front_attempt_denied();
                 }
@@ -2545,6 +2592,10 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
             }
             return requested;
         }
+        false
+    }
+
+    fn return_to_previous(&mut self, _previous: u32) -> bool {
         // The bracket asks for the previous application back: the hooks'
         // decision does that, or decides not to. Nothing was fronted when
         // registration was refused, so there is nothing to ask for.
@@ -2817,6 +2868,7 @@ pub(crate) fn run_hooked_fronted_with_predictor<
         target: plan.target_pid,
         previous: None,
         registration: Registration::NotYet,
+        platform_refused: false,
         dispatching: false,
         decided: None,
         measured: None,
@@ -2862,7 +2914,11 @@ pub(crate) fn run_hooked_fronted_with_predictor<
             outcome.report.restore = hooked
                 .measured
                 .map_or(RestoreStatus::NotNeeded, |measured| measured.restore);
-            outcome.report.stop = Some(BracketStop::Cancelled);
+            outcome.report.stop = Some(if hooked.platform_refused {
+                BracketStop::FrontFailed
+            } else {
+                BracketStop::Cancelled
+            });
             outcome.deferred_restore = None;
         }
         Registration::Registered { prevented: false } => {
@@ -2924,6 +2980,7 @@ impl PlatformDriver for UnsupportedPlatformDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         Err(DriverError::Unsupported("semantic dispatch"))
@@ -2931,6 +2988,7 @@ impl PlatformDriver for UnsupportedPlatformDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -2939,6 +2997,7 @@ impl PlatformDriver for UnsupportedPlatformDriver {
 
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -3030,6 +3089,7 @@ impl PlatformDriver for PlatformNeutralTestDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         panic!("test driver must not execute platform operations")
@@ -3037,6 +3097,7 @@ impl PlatformDriver for PlatformNeutralTestDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -3045,6 +3106,7 @@ impl PlatformDriver for PlatformNeutralTestDriver {
 
     fn dispatch_global(
         &mut self,
+        _leave: crate::dispatch::MayAct,
         _request: GlobalDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -3413,7 +3475,20 @@ mod hooked_fronted_tests {
         fn frontmost_pid(&mut self) -> Option<u32> {
             self.0.lock().unwrap().frontmost
         }
-        fn request_front(&mut self, pid: u32) -> bool {
+        fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+            self.request_front_while(pid, &mut || {
+                crate::dispatch::may_act(
+                    &crate::dispatch::OpenGate,
+                    || !stopped(),
+                    &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+                )
+                .ok()
+            })
+        }
+        fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
+            self.return_to_previous(pid)
+        }
+        fn return_to_previous(&mut self, pid: u32) -> bool {
             let mut screen = self.0.lock().unwrap();
             screen.requests.push(("bracket", pid));
             screen.frontmost = Some(pid);
@@ -3489,9 +3564,21 @@ mod hooked_fronted_tests {
             self.host = Some(host);
             self.register
         }
-        fn begin_front_attempt(&mut self, _front_instant_ms: u64) -> bool {
+        fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || true,
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .ok()
+        }
+        fn begin_front_attempt(
+            &mut self,
+            _front_instant_ms: u64,
+            leave: crate::dispatch::MayAct,
+        ) -> Option<crate::dispatch::MayAct> {
             self.screen.lock().unwrap().hooks.push("begin");
-            self.begin
+            (self.begin).then_some(leave)
         }
         fn front_attempt_returned(&mut self) {
             self.screen.lock().unwrap().hooks.push("returned");

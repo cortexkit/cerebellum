@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::cingulate_client::answer_time::applying_recorded;
+use crate::cingulate_client::answer_time::{applying_recorded, THIRTY_MINUTES_MS};
 use crate::cingulate_client::card::{CardKind, CardRequest, GrantCardRequest};
 use crate::cingulate_client::desk::{
     Apply, ApplyFailed, ConsentDesk, DeskSession, Ending as CardEnding, InCall, LetGo, NoCard,
@@ -54,6 +54,7 @@ use crate::cingulate_client::desk::{
 };
 use crate::cingulate_client::live_call::{LiveCall, NotLive};
 use crate::cingulate_client::wire::{Execution, Record};
+use crate::consent_card::Fonso;
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::health_sentences::Sentence;
 use crate::CancelHandle;
@@ -1415,6 +1416,8 @@ struct OpenQuestion {
     completion: Arc<watch::Sender<bool>>,
     /// Set only for a login card: what its answers mean.
     login: Option<LoginCard>,
+    /// An earlier run of the module raised the card.
+    restored: bool,
 }
 
 /// What settling a login card needs to know about it.
@@ -1817,6 +1820,7 @@ impl ComputerGrants {
             },
             offered: vec![],
             identity: None,
+            restored: false,
         };
         self.write_agent_answer(&open, false).unwrap();
     }
@@ -1957,12 +1961,10 @@ impl ComputerGrants {
             Standing::Unasked
                 if context.approvals.signed_apps && !context.unattended && !context.agent_run =>
             {
-                if let Some(used) = self.grant_signed_app(caller, need) {
-                    crate::grant_enforcement::track(&used);
-                    return Ok(GrantAdmission {
-                        row: Some(used),
-                        ..GrantAdmission::default()
-                    });
+                if let Some(admission) =
+                    Box::pin(self.admit_signed_app(context, need, cancel)).await
+                {
+                    return Ok(admission);
                 }
             }
             Standing::Asking | Standing::Unasked => {}
@@ -2076,7 +2078,7 @@ impl ComputerGrants {
         let mut drain = context.drain.clone();
         let cancelled = async {
             tokio::select! {
-                _ = drain.wait_for(|value| *value) => LetGo::Withdraw,
+                _ = drain.wait_for(|value| *value) => LetGo::Stopping,
                 _ = cancel.cancelled() => if context.route.route_open() && context.route.conversation_open() { LetGo::Detach } else { LetGo::Withdraw },
             }
         };
@@ -2395,6 +2397,7 @@ impl ComputerGrants {
                             settled: settled_tx,
                             completion: Arc::new(completion_tx),
                             login: Some(LoginCard { decline }),
+                            restored: false,
                         },
                     );
                     state
@@ -2550,6 +2553,9 @@ impl ComputerGrants {
         #[cfg(target_os = "linux")] accessibility: &mut Option<linux_accessibility::Attempt>,
     ) -> Ending {
         let park_end = tokio::time::Instant::now() + park;
+        // Longer than the wait itself: the module's reader leaves the answer to this
+        // call until it is settled below.
+        let _waiting = desk.wait_in_place(&waiter.ask_id);
         let raised_at_ms = desk
             .raised(&waiter.ask_id)
             .and_then(|card| card.lifecycle.raised_at_ms);
@@ -2657,6 +2663,15 @@ impl ComputerGrants {
             .everyday_device_check(device_check_setting)
             .map_err(|ending| card_refusal(&ending))?;
         let subject_key = (subject.clone(), device_check);
+        {
+            // An earlier chat with the same conversation can have an open card. Only
+            // that chat could wait on it.
+            let mut state = lock(&self.state);
+            let open = state.open_by_subject.get(&subject_key);
+            if open.is_some_and(|id| carrier.desk().is_of_another_chat(id, live.session())) {
+                state.open_by_subject.remove(&subject_key);
+            }
+        }
         if let Some((ask_id, id, settled, completion)) =
             join_open(&mut lock(&self.state), &subject_key)
         {
@@ -2688,12 +2703,17 @@ impl ComputerGrants {
         } else {
             offered
         };
+        let fonso = caller
+            .holder
+            .as_ref()
+            .zip(agent_name)
+            .and_then(|(holder, name)| Fonso::named(holder.agent_id(), name));
         let body = question_body_for_scope(
             need,
             &offered,
             signature_changed,
             identity.as_ref(),
-            agent_name,
+            fonso.as_ref(),
             #[cfg(takeover_timed_approval_reviewed)]
             timed_takeover,
         );
@@ -2791,9 +2811,12 @@ impl ComputerGrants {
                 settled: settled_tx,
                 completion: Arc::new(completion_tx),
                 login: None,
+                restored: false,
             },
         );
         state.open_by_subject.insert(subject_key, ask_id.clone());
+        drop(state);
+        self.save_app_write(&desk, &ask_id);
         Ok((
             Waiter {
                 grants: self,
@@ -2834,6 +2857,7 @@ impl ComputerGrants {
                 subject: question.subject.clone(),
                 offered: question.offered.clone(),
                 identity: question.identity.clone(),
+                restored: question.restored,
             };
             state.applying.insert(ask_id.to_string(), question);
             open
@@ -3247,31 +3271,64 @@ pub(crate) fn question_body(
     )
 }
 
+/// The card that production makes for a Fonso with this name, for tests of cards.
+#[cfg(test)]
+pub(crate) fn sample_question(
+    need: &GrantNeed,
+    offered: &[&'static str],
+    signature_changed: bool,
+    fonso: Option<&str>,
+) -> Value {
+    let fonso = fonso.and_then(|name| Fonso::named("agent-cedar", name));
+    question_body_for_scope(
+        need,
+        offered,
+        signature_changed,
+        None,
+        fonso.as_ref(),
+        #[cfg(takeover_timed_approval_reviewed)]
+        None,
+    )
+}
+
+/// The same for the mouse in one app for 30 minutes.
+#[cfg(all(test, takeover_timed_approval_reviewed))]
+pub(crate) fn sample_timed_question(app: &str, bundle: &str, offered: &[&'static str]) -> Value {
+    let question = timed_takeover::Question::sample(app, bundle);
+    let need = GrantNeed::Takeover;
+    question_body_for_scope(&need, offered, false, None, None, Some(&question))
+}
+
+/// The time of every choice on these cards that isn't for good or for one call.
+const THIRTY_MINUTES: Duration = Duration::from_millis(THIRTY_MINUTES_MS);
+
 fn question_body_for_scope(
     need: &GrantNeed,
     offered: &[&'static str],
     signature_changed: bool,
     identity: Option<&AppIdentity>,
-    agent_name: Option<&str>,
+    fonso: Option<&Fonso>,
     #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
 ) -> Value {
     use crate::consent_card::*;
     let (title, prompt, target, deadline) = match need {
         GrantNeed::App { display_name, .. } => (
-            "Allow app control".to_string(),
-            format!("Allow access to {display_name}?"),
+            Phrase::AllowAppControl,
+            Phrase::AskForApp {
+                app: Name::of_app(display_name),
+            },
             Target {
                 kind: TargetKind::App,
-                label: display_name.clone(),
+                label: Said::app(display_name),
             },
             APP_QUESTION_DEADLINE,
         ),
         GrantNeed::Takeover => (
-            "Allow mouse and keyboard control".to_string(),
-            "Allow control of your mouse and keyboard?".to_string(),
+            Phrase::AllowMouseAndKeyboard,
+            Phrase::AskForMouseAndKeyboard,
             Target {
                 kind: TargetKind::Machine,
-                label: "your mouse and keyboard".into(),
+                label: Phrase::YourMouseAndKeyboard.into(),
             },
             TAKEOVER_QUESTION_DEADLINE,
         ),
@@ -3285,12 +3342,15 @@ fn question_body_for_scope(
     let grants = cards::render_options(
         need,
         offered,
-        agent_name,
+        fonso,
         #[cfg(takeover_timed_approval_reviewed)]
         timed_takeover.map(timed_takeover::Question::app),
     );
     let mut facts = if signature_changed {
-        vec![Fact::new("Application changed", "This application's code signature has changed since it was approved, so it may not be the application you approved")]
+        vec![Fact::new(
+            Phrase::ApplicationChanged,
+            Phrase::SignatureHasChanged,
+        )]
     } else {
         vec![]
     };
@@ -3301,15 +3361,14 @@ fn question_body_for_scope(
             ..
         } => {
             facts.extend(code.provenance().facts(bundle_identity));
-            facts.push(Fact::new("Covers", "Reading and acting inside this app."));
+            facts.push(Fact::new(Phrase::Covers, Phrase::ReadingAndActingInApp));
             if need.is_terminal() {
-                facts.push(Fact::new("Commands", terminal_apps::warning(agent_name)));
+                facts.push(Fact::new(Phrase::Commands, terminal_apps::warning(fonso)));
             }
         }
         GrantNeed::Takeover => {
-            const WHOLE_SCREEN: &str = "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.";
             #[cfg(not(takeover_timed_approval_reviewed))]
-            let covers = WHOLE_SCREEN.to_owned();
+            let covers = Phrase::FrontAndPointerInAnyApp;
             #[cfg(takeover_timed_approval_reviewed)]
             facts.extend(
                 timed_takeover
@@ -3319,18 +3378,18 @@ fn question_body_for_scope(
             #[cfg(takeover_timed_approval_reviewed)]
             let covers = timed_takeover
                 .map(timed_takeover::Question::disclosure)
-                .unwrap_or_else(|| WHOLE_SCREEN.to_owned());
-            facts.push(Fact::new("Covers", covers));
-            facts.push(Fact::new("To stop", "Touch your mouse or keyboard."));
+                .unwrap_or(Phrase::FrontAndPointerInAnyApp);
+            facts.push(Fact::new(Phrase::Covers, covers));
+            facts.push(Fact::new(Phrase::ToStop, Phrase::TouchMouseOrKeyboard));
         }
     }
     ConsentCard {
-        title,
-        prompt,
+        title: title.into(),
+        prompt: prompt.into(),
         target,
         facts,
         grants,
-        decline: ConsentOption::decline(DENY, "Don't allow"),
+        decline: ConsentOption::decline(DENY, Phrase::DontAllow),
         expires_in: deadline,
         material_damage: true,
         late_execution: match need {
@@ -3389,6 +3448,7 @@ struct AnsweredQuestion {
     subject: Subject,
     offered: Vec<&'static str>,
     identity: Option<AppIdentity>,
+    restored: bool,
 }
 
 /// A call parked on a question. Dropping it takes the call off the question.
@@ -3457,16 +3517,16 @@ mod consent_card_tests {
         assert_eq!(body["params"]["urgency"], "high");
         assert_eq!(body["params"]["scope"], json!({"takeover": "machine"}));
         assert_eq!(
-            body.to_string(),
+            body["params"].to_string(),
             concat!(
-                r#"{"params":{"default":"deny","expires_in_ms":300000,"facts":["#,
+                r#"{"default":"deny","expires_in_ms":300000,"facts":["#,
                 r#"{"label":"Covers","value":"Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."},"#,
-                r#"{"label":"To stop","value":"Touch your mouse or keyboard."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
-                r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
-                r#"{"detail":"Covers every app, including taking over your mouse and keyboard. In a terminal, a Fonso can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
-                r#"{"detail":"Covers every app except terminals, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
+                r#"{"label":"To stop","value":"Move your mouse or press a key."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
+                r#"{"effect":"grant","id":"allow_once","label":"Allow your mouse and keyboard once, only for this one action"},"#,
+                r#"{"detail":"Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Allow the whole computer for 30 minutes"},"#,
+                r#"{"detail":"Covers every app except terminals, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer, except terminals"},"#,
                 r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Allow control of your mouse and keyboard?","scope":{"takeover":"machine"},"#,
-                r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,
+                r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}"#,
             ),
         );
     }
@@ -3478,6 +3538,10 @@ impl ConsentEffects for ComputerGrants {
         state.creating.contains(&card.subject)
             || state.questions.contains_key(&card.elicitation_id)
             || state.applying.contains_key(&card.elicitation_id)
+    }
+
+    fn restore(&self, card: &RaisedCard) -> bool {
+        self.restore_question(card)
     }
 
     fn apply(
@@ -3665,7 +3729,9 @@ pub(crate) mod tests;
 mod agent_enforcement;
 mod cards;
 pub(crate) mod once;
+mod saved_cards;
 pub use cards::AppProvenance;
+pub(crate) use saved_cards::app_writes;
 #[cfg(any(windows, test))]
 pub(crate) mod process_approval;
 #[cfg(any(windows, test))]

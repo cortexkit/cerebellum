@@ -1,18 +1,13 @@
 //! Exercise reply builders through the same withholding boundary used by serving.
 
 use super::*;
-use cerebellum_computer::audit::redaction::ExcludeApplicationText;
 use cerebellum_computer::capture::InMemoryCaptureBackend;
-use cerebellum_computer::capture_custody::{
-    CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
-};
 use cerebellum_computer::dispatch::IdleGateRefusal;
 use cerebellum_computer::platform::{
     AccessibilityKeyForm, IdleUnreadable, ProcessEventRefusal, SemanticActionIntent,
     SemanticActionPlatform, SessionProvenanceRefusal, TargetDisposition, TargetResolution,
     UnreadableReason,
 };
-use cerebellum_core::journal::{InMemoryJournalStorage, JournalConfig};
 use std::collections::BTreeSet;
 
 // These literals are independent of both the artifact and the reply builders.
@@ -53,7 +48,6 @@ const COMMON_OUTCOMES: &[&str] = &[
     "observation_primitive_unavailable",
     "background_unsupported_target",
     "platform_error",
-    "audit_unavailable",
     "consent_pending",
     "consent_denied",
     "consent_granted_not_executed",
@@ -98,6 +92,29 @@ const NO_EFFECT: &str = "Sent, but no change was seen. Read the state before you
 const UNCONFIRMED: &str =
     "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.";
 const MAYBE_SENT: &str = "Maybe sent: the app didn't answer. Read the state before you try again; trying again may do it twice.";
+
+#[test]
+fn administrator_foreground_type_reply_says_nothing_was_sent() {
+    let refusal = DispatchError::AdministratorWindow;
+    let mut reply = keystrokes::dispatch_refusal_reply(&refusal, None);
+    if keystrokes::post_call_made(&refusal, None) == Some(false) {
+        reply = keystrokes::refused_before_posting(reply);
+    }
+    fronting::Fronting::stopped(
+        cerebellum_core::config::AppUse::Background,
+        fronting::Purpose::NeedsFront,
+        cerebellum_computer::dispatch::FrontingStop::AdministratorWindow,
+    )
+    .apply(&mut reply);
+    let reply = synthetic_wire_envelope(reply);
+    assert_eq!(reply["outcome"], "observer_unavailable");
+    assert_eq!(reply["reason"], "administrator_window_in_front");
+    assert_eq!(reply["effect_status"], "not_dispatched");
+    assert_eq!(reply["posts_returned"], 0);
+    assert_eq!(reply["fronting"]["not_fronted_reason"], reply["reason"]);
+    assert_eq!(reply["remedy"], "A window with administrator rights is in front, for example Task Manager. Windows hides what the person types there, so nothing was sent and no app was brought forward. Ask the person to minimize it or click another window, then try again.");
+    validate_capability_result("computer.type", &reply).unwrap();
+}
 
 fn assert_only_result_line_changed(
     capability: ComputerCapability,
@@ -300,6 +317,7 @@ fn dispatch_refusals() -> Vec<DispatchError> {
         EnvelopeUnrecognized,
         UnsupportedMode,
         ObserverUnavailable,
+        AdministratorWindow,
         SeizeLatencyBoundExceeded,
         IdleGateRefused(IdleGateRefusal::Unreadable(
             IdleUnreadable::TableUnavailable,
@@ -325,7 +343,6 @@ fn dispatch_refusals() -> Vec<DispatchError> {
         EffectObservationUnavailable,
         BackgroundUnsupportedTarget,
         Platform,
-        DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
     ]
 }
 
@@ -465,31 +482,8 @@ fn replies(capability: ComputerCapability) -> Vec<Value> {
 }
 
 fn check_outcomes(capability: ComputerCapability, additional: &[&str]) {
-    let custody = CaptureCustody::new(
-        CustodyBounds {
-            maximum_verification_duration_ms: 100,
-            maximum_pin_lifetime_ms: 100,
-            maximum_concurrently_pinned_artifacts: 2,
-            maximum_total_pinned_artifact_bytes: 1000,
-            maximum_custody_attachment_bytes: 1000,
-        },
-        InMemoryGrantAuthority::default(),
-        InMemoryCustodyStorage::new(),
-    )
-    .unwrap();
-    let audit = ComputerAudit::new(
-        ExcludeApplicationText,
-        cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-        JournalConfig {
-            journal_retention_bytes: 20000,
-            journal_max_entry_bytes: 4000,
-        },
-        InMemoryJournalStorage::default(),
-        custody,
-    )
-    .unwrap();
-    let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
-        ComputerPlane::with_result_schema_enforcement(audit, ResultSchemaEnforcement::Withhold);
+    let plane: ComputerPlane<InMemoryCaptureBackend> =
+        ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
     let synthetic = matches!(
         capability,
         ComputerCapability::Type | ComputerCapability::Keys
@@ -585,7 +579,10 @@ fn check_outcomes(capability: ComputerCapability, additional: &[&str]) {
         .map(|word| word.as_str().unwrap())
         .collect();
     if synthetic {
-        assert_eq!(declared, expected);
+        // The published schema still accepts this refusal, but dispatch no
+        // longer produces it. Keep every other outcome checked in both directions.
+        let declared_outcomes = expected.into_iter().chain(["audit_unavailable"]).collect();
+        assert_eq!(declared, declared_outcomes);
     } else {
         assert!(
             expected.is_subset(&declared),

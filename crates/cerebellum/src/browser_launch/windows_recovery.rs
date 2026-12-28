@@ -87,7 +87,7 @@ pub(crate) fn open_windows_startup_with_control<S: JournalStorage, C>(
             .core
             .recover_record_preserving_cancelled_evidence(attempt.sequence)
             .ok_or(Failure::JournalTerminalization)?;
-        if recovered.recovery_action == cerebellum_core::journal::RecoveryAction::Cancelled {
+        if recovered == cerebellum_core::journal::RecoveryAction::Cancelled {
             let stage = match attempt.cut {
                 Cut::IntentOnly => super::diagnostics::Stage::RECOVERY_BEFORE_GENERATION,
                 Cut::Barred(_) | Cut::Inconsistent => {

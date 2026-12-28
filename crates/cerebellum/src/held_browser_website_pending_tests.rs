@@ -77,7 +77,7 @@ fn assert_no_offer(said: &str) {
         "asked.example.net",
         "Full",
         "Edit",
-        "eligible public",
+        "all public websites",
         "hazard",
         "severity",
         "tier",
@@ -283,12 +283,12 @@ async fn a_waiting_website_card_tells_the_agent_only_the_request_and_the_next_st
         let site = options.iter().find(|o| o["id"] == "allow_30m").unwrap();
         assert_eq!(
             site["label"],
-            "Allow on asked.example.net for up to 30 minutes"
+            "Allow on asked.example.net for up to 30 minutes, without subdomains"
         );
         assert_eq!(site["detail"], "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.");
         assert_eq!(
             card["prompt"],
-            "Fonso's own browser: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?",
+            "Fonso's own browser: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?",
             "{surface:?}"
         );
         // Nothing is granted while the card waits: only the earlier grant.

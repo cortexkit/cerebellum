@@ -25,8 +25,8 @@ use cerebellum_macos::ability_store::{
 use serde_json::{json, Map, Value};
 
 use super::{
-    check_bound, highest_version, load_mail_body, manifest, messages_rule, readable_chat,
-    sql_error, BodyMiss, FdaStore, ReadableChat, Result, FAILED, NOT_FOUND,
+    bounded_id, highest_version, load_mail_body, mail_scope, manifest, messages_rule,
+    readable_chat, sql_error, BodyMiss, FdaStore, ReadableChat, Result, FAILED, NOT_FOUND,
 };
 
 /// Counts a mailbox's message rows in the Envelope Index, deleted rows included.
@@ -136,21 +136,21 @@ fn run(
 }
 
 fn mailbox_count(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
-    check_bound(reader, scope)?;
-    let mailbox = scope.ids().first().ok_or(FAILED)?;
-    let mut count = None;
-    reader
-        .query(
-            "SELECT count(*) FROM main.messages m JOIN main.mailboxes b ON b.ROWID = m.mailbox
-         WHERE b.url = ?1 COLLATE BINARY",
-            [mailbox],
-            |row| {
-                count = Some(row.get::<_, u64>(0)?);
-                Ok(())
-            },
-        )
-        .map_err(sql_error)?;
-    Ok(json!({"count": count.ok_or(FAILED)?}))
+    let mut count = 0;
+    for mailbox in mail_scope::readable_mailboxes(reader, scope)? {
+        reader
+            .query(
+                "SELECT count(*) FROM main.messages m JOIN main.mailboxes b ON b.ROWID = m.mailbox
+             WHERE b.url = ?1 COLLATE BINARY",
+                [mailbox],
+                |row| {
+                    count += row.get::<_, u64>(0)?;
+                    Ok(())
+                },
+            )
+            .map_err(sql_error)?;
+    }
+    Ok(json!({"count": count}))
 }
 
 /// The reader's own body read, followed by probes that only report whether
@@ -162,8 +162,17 @@ fn mail_body_steps(
     scope: &BoundScope,
     rowid: i64,
 ) -> Result<(Map<String, Value>, Option<manifest::EmlxLocation>)> {
-    check_bound(reader, scope)?;
-    let mailbox = scope.ids().first().ok_or(FAILED)?;
+    let readable = mail_scope::readable_mailboxes(reader, scope)?;
+    let mut mailbox = None;
+    reader
+        .query(manifest::MAILBOX_OF_MESSAGE, [rowid], |row| {
+            mailbox = Some(bounded_id(row, 0)?);
+            Ok(())
+        })
+        .map_err(sql_error)?;
+    let mailbox = &mailbox
+        .filter(|id| readable.contains(id))
+        .ok_or(NOT_FOUND)?;
     let mut rows = 0;
     reader
         .query(manifest::MAIL_BY_ID_IN_MAILBOX, (mailbox, rowid), |_| {

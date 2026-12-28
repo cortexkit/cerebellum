@@ -252,9 +252,13 @@ pub(crate) const CHAT_PARTICIPANTS: &str = concat!(
     WHERE h.id IS NOT NULL AND h.id <> ''
     GROUP BY h.id COLLATE BINARY LIMIT ?1"
 );
-pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes";
-pub(crate) const MAILBOX_BY_URL: &str =
-    "SELECT url FROM main.mailboxes WHERE url = ?1 COLLATE BINARY";
+pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes LIMIT ?1";
+pub(crate) const MAILBOX_BY_URL_BATCH: &str =
+    "SELECT url FROM main.mailboxes WHERE url COLLATE BINARY IN
+     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)";
+pub(crate) const MAILBOX_OF_MESSAGE: &str =
+    "SELECT b.url FROM main.messages m JOIN main.mailboxes b ON b.ROWID = m.mailbox
+     WHERE m.ROWID = ?1 AND (m.deleted IS NULL OR m.deleted = 0)";
 
 /// The largest `attributedBody` a Messages page reads. The reader's SQLite
 /// length limit is 256 KiB per value and per sort record; this leaves room in

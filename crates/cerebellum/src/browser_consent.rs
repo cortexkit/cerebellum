@@ -39,6 +39,15 @@ struct CardState {
     open: BTreeMap<String, Arc<Completion>>,
 }
 
+impl BrowserCards {
+    /// A card's question ended with its chat. What was saved with the card brings it
+    /// back if its answer still counts.
+    pub(crate) fn forget(&self, ids: &[String]) {
+        let mut state = self.state.lock().unwrap();
+        state.open.retain(|id, _| !ids.contains(id));
+    }
+}
+
 pub(crate) struct Completion {
     done: Arc<watch::Sender<bool>>,
     result: Mutex<Option<(Ending, BrowserGrantSettlement)>>,
@@ -248,6 +257,7 @@ pub(crate) async fn raise(
     let open = if matches!(request, Request::Website(_)) {
         desk.unapplied(live.session()).into_iter().find(|card| {
             !card.lifecycle.ended
+                && !desk.is_lost_to_a_call(card)
                 && !card.lifecycle.answer_lost
                 && card.subject == subject
                 && card.grant_ids == grant_ids
@@ -340,6 +350,9 @@ pub(crate) async fn raise(
         if let Err(ending) = management.register_agent_website(question, current, observation) {
             let _ = session.withdraw(&ask_id).await;
             return Err(ending);
+        }
+        if let Some(write) = management.write_of_agent_website(&ask_id) {
+            desk.save_write(&ask_id, write);
         }
     } else {
         #[cfg(windows)]
@@ -651,6 +664,19 @@ impl ConsentEffects for BrowserEffects {
             let state = management.browser_consent.state.lock().unwrap();
             state.creating.contains(&card.subject) || state.open.contains_key(&card.elicitation_id)
         })
+    }
+    fn restore(&self, card: &RaisedCard) -> bool {
+        let Some(management) = self.0.upgrade() else {
+            return false;
+        };
+        let restored = agent_website_kind(card.kind) && management.restore_agent_website(card);
+        if restored {
+            let mut state = management.browser_consent.state.lock().unwrap();
+            state
+                .open
+                .insert(card.elicitation_id.clone(), Completion::new());
+        }
+        restored
     }
     fn take_in<'a>(
         &'a self,

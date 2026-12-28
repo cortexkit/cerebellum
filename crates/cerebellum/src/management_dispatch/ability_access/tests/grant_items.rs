@@ -1,8 +1,9 @@
 //! `ability_access.grant` with `params.items`: several abilities turned on
 //! under one operator confirmation.
 
-use super::grant::{allow, check_reply, confirmation, confirmed_lines, grant_lines, recv};
+use super::grant::{allow, check_reply, confirmation, confirmed_lines, grant_lines, whole_reply};
 use super::*;
+use crate::test_support::cause_samples;
 use std::sync::atomic::AtomicBool;
 
 pub(super) const CALENDAR: &str = "@cortexkit/ability-calendar";
@@ -83,21 +84,11 @@ async fn start(f: &Fixture, writer: &mpsc::Sender<Frame>, corr: u64, params: &Va
         .unwrap();
 }
 
+/// The reply without its causes, which the recorded samples check.
 async fn reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
-    let reply = recv(outgoing).await;
-    assert_eq!(
-        (
-            reply.header.ty,
-            reply.header.channel,
-            reply.header.epoch,
-            reply.header.corr
-        ),
-        (FrameType::Response, 19, 1, corr),
-        "{}",
-        String::from_utf8_lossy(&reply.body)
-    );
+    let reply = whole_reply(outgoing, corr).await;
     assert!(outgoing.try_recv().is_err(), "unexpected extra frame");
-    serde_json::from_slice(&reply.body).unwrap()
+    without_causes(reply)
 }
 
 /// One item as the single form would send it, picking the offered option at
@@ -148,13 +139,11 @@ fn granted(ability: &str) -> Value {
 /// The operator.confirm outcomes recorded in the ability journal.
 async fn confirmations(f: &Fixture) -> Vec<Value> {
     f.planes
-        .browser
-        .journal_export_for_test()
-        .await
+        .activity_lines_for_test()
         .lines()
         .filter_map(|line| {
             let row: Value = serde_json::from_str(line).unwrap();
-            (row["detail"]["event"] == "operator.confirm").then(|| row["detail"]["outcome"].clone())
+            (row["what"] == "operator.confirm").then(|| row["how"].clone())
         })
         .collect()
 }
@@ -428,10 +417,11 @@ async fn a_failed_save_keeps_the_earlier_grants_and_publishes_nothing() {
     start(&f, &writer, 7, &params).await;
     let check = confirmation(&mut outgoing, SUMMARY).await;
     allow(&f, check);
-    assert_eq!(
-        reply(&mut outgoing, 7).await,
-        refusal("ability_grants_unavailable")
-    );
+    let refused = whole_reply(&mut outgoing, 7).await;
+    let name = "ability_access.grant.items.not_saved";
+    cause_samples::sample(name, FrameType::Response, &refused);
+    let refused = without_causes(refused);
+    assert_eq!(refused, refusal("ability_grants_unavailable"));
     assert_eq!(f.store().save_count(), saves + 1);
     assert_eq!(fs::read(&path).unwrap(), before);
     let kept = f.store().snapshot(AGENT, CALENDAR).unwrap().row.unwrap();

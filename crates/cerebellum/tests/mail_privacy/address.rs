@@ -1,4 +1,4 @@
-//! What a run of Mail to one address leaves in the journal, the call records
+//! What a run of Mail to one address leaves in the activity log, the call records
 //! and the diagnostics: how each call ended, never what was read or typed.
 
 use super::*;
@@ -194,10 +194,10 @@ pub(super) async fn scan(log: &Log) {
     tracing::debug!("{LATE_CONTROL}");
     let logs = log.0.lock().unwrap().clone();
     assert!(String::from_utf8_lossy(&logs).contains(LATE_CONTROL));
-    let journal = f.planes.browser.journal_export_for_test().await;
+    let journal = f.planes.activity_lines_for_test();
     let calls = f.call_file.contents().unwrap();
     let replies = std::fs::read(folder.join("journal").join("mail-replies.json")).unwrap();
-    check_journal(&journal);
+    check_activity(&journal);
     let records = String::from_utf8(calls.clone()).unwrap();
     for identity in [
         READ_KEY,
@@ -235,49 +235,61 @@ pub(super) async fn scan(log: &Log) {
     }
 }
 
-/// Each line about the ability says how one call ended and nothing else.
-fn check_journal(journal: &str) {
-    const SAID: [&str; 13] = [
-        "ability",
-        // Which notes the card for a reply had, in their order.
-        "card_notes",
-        "command",
-        "count",
-        "duration_ms",
-        "event",
-        "host_calls",
-        "more",
-        "operation",
-        "outcome",
-        // Which build of the ability ran, the same for every Fonso.
-        "package_digest",
-        // The card's random name.
-        "review_id",
-        "version",
+/// A read or refusal has one note; a send has a begin with a matching end.
+fn check_activity(journal: &str) {
+    const NOTE: &[&str] = &[
+        "t", "do", "agent", "session", "by", "flow", "what", "where", "how", "with",
     ];
+    const BEGIN: &[&str] = &[
+        "t", "id", "do", "agent", "session", "by", "flow", "what", "where",
+    ];
+    const END: &[&str] = &["t", "id", "do", "how", "ms"];
     let mut ended = Vec::new();
+    let mut sends = std::collections::BTreeSet::new();
     for line in journal.lines() {
-        let detail = serde_json::from_str::<Value>(line).unwrap()["detail"].take();
-        if detail["ability"] != MAIL_ADDRESS {
-            continue;
-        }
-        let members = detail.as_object().unwrap().keys();
-        let other: Vec<_> = members
-            .filter(|key| !SAID.contains(&key.as_str()))
-            .collect();
-        assert!(other.is_empty(), "{other:?} in {detail}");
-        assert!(detail["duration_ms"].is_u64(), "{detail}");
-        if let Some(notes) = detail.get("card_notes") {
-            let list = notes.as_array().expect("card_notes is a list");
-            assert!(!list.is_empty(), "{detail}");
-            assert!(list.iter().all(|code| code.is_string()), "{detail}");
-        }
-        let operation = detail["operation"].as_str().unwrap_or("check");
-        let count = match detail["count"].as_u64() {
-            Some(count) => format!(" {count}"),
-            None => String::new(),
+        let row: Value = serde_json::from_str(line).unwrap();
+        let check_keys = |allowed: &[&str]| {
+            assert!(
+                row.as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| allowed.contains(&key.as_str())),
+                "{row}"
+            );
         };
-        ended.push(format!("{operation}: {}{count}", text(&detail["outcome"])));
+        match row["do"].as_str() {
+            Some("begin") if row["where"] == MAIL_ADDRESS => {
+                check_keys(BEGIN);
+                assert_eq!(row["what"], "messages.reply");
+                assert!(sends.insert(text(&row["id"])));
+            }
+            Some("end") if sends.remove(&text(&row["id"])) => {
+                check_keys(END);
+                ended.push(format!("messages.reply: {}", text(&row["how"])));
+            }
+            Some("note")
+                if row["where"] == MAIL_ADDRESS
+                    && (row["what"] == "mail_address_new"
+                        || text(&row["what"]).starts_with("messages.")) =>
+            {
+                check_keys(NOTE);
+                let operation = text(&row["what"]);
+                let operation = if operation == "mail_address_new" {
+                    "check"
+                } else {
+                    &operation
+                };
+                let count = row["with"]["items"]
+                    .as_u64()
+                    .map_or_else(String::new, |count| format!(" {count}"));
+                if let Some(with) = row.get("with") {
+                    assert_eq!(with.as_object().unwrap().len(), 1);
+                    assert!(with["items"].is_u64());
+                }
+                ended.push(format!("{operation}: {}{count}", text(&row["how"])));
+            }
+            _ => {}
+        }
     }
     assert_eq!(
         ended,
@@ -285,8 +297,8 @@ fn check_journal(journal: &str) {
             "check: ok 0",
             "check: ok 2",
             "check: ability_args_invalid",
-            "messages.list: ok",
-            "messages.get: ok",
+            "messages.list: ok 1",
+            "messages.get: ok 1",
             "messages.reply: sent",
             "messages.reply: declined",
             "messages.get: mail_not_found",

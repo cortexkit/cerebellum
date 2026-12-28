@@ -372,10 +372,10 @@ pub struct AcceptedBindFacts {
     /// **carrier** is the module that opened the route; it must be `reserved:basal`.
     pub flow_id: Option<String>,
     /// The Connected Devices peer behind this route, classified once at bind by
-    /// [`PairedBind::classify`]. Only the kind is kept, never the device's
-    /// fingerprint. `None` on every route Callosum did not open for a paired
+    /// [`PairedBind::classify`]. `None` on every route Callosum did not open for a paired
     /// device, including any route whose harness merely resembles one.
     pub paired_device: Option<PairedDevice>,
+    pub history_device: Option<HistoryDevice>,
     /// Callosum opened this route for itself, to deliver signed permission
     /// records. Set only from [`PairedBind::RecordCarrier`].
     pub record_carrier: bool,
@@ -396,6 +396,30 @@ pub enum PairedDevice {
     App,
 }
 
+/// Names the device in Approvals' history; no decision may depend on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HistoryDevice([u8; 32]);
+
+impl HistoryDevice {
+    fn parse(id: &str) -> Option<Self> {
+        let bytes: [u8; 32] = id.as_bytes().try_into().ok()?;
+        bytes
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            .then_some(Self(bytes))
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("validated hexadecimal digits")
+    }
+}
+
+impl std::fmt::Debug for HistoryDevice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HistoryDevice(..)")
+    }
+}
+
 /// The harness and session of the route on which Callosum delivers signed
 /// permission records to a module.
 pub const RECORD_CARRIER_HARNESS: &str = "callosum-fleet";
@@ -407,7 +431,7 @@ pub enum PairedBind {
     /// Not opened by Callosum, so no paired device; the harness is ignored.
     NotPaired,
     /// Opened by Callosum for this kind of paired device.
-    Device(PairedDevice),
+    Device(PairedDevice, HistoryDevice),
     /// Opened by Callosum for itself, to deliver signed permission records.
     /// It stands for no device and may call only the operations for that.
     RecordCarrier,
@@ -452,22 +476,26 @@ impl PairedBind {
         if scope.is_some() || peer.operator_app.is_some() {
             return Self::Refused;
         }
-        fn fingerprint(id: &str) -> bool {
-            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        }
         let harness = identity.harness.as_str();
         let peer_build = peer.peer_build.as_deref();
-        if harness.strip_prefix("fed-phone:").is_some_and(fingerprint) {
+        if let Some(device) = harness
+            .strip_prefix("fed-phone:")
+            .and_then(HistoryDevice::parse)
+        {
             Self::Device(
                 if peer_build == Some(subc_protocol::BUILD_CLASS_PRODUCTION) {
                     PairedDevice::ProductionPhone
                 } else {
                     PairedDevice::UnprovenPhone
                 },
+                device,
             )
-        } else if harness.strip_prefix("fed-app:").is_some_and(fingerprint) && peer_build.is_none()
+        } else if let Some(device) = harness
+            .strip_prefix("fed-app:")
+            .filter(|_| peer_build.is_none())
+            .and_then(HistoryDevice::parse)
         {
-            Self::Device(PairedDevice::App)
+            Self::Device(PairedDevice::App, device)
         } else if harness == RECORD_CARRIER_HARNESS
             && identity.session == RECORD_CARRIER_SESSION
             && peer_build.is_none()
@@ -503,7 +531,14 @@ impl PairedBind {
     /// The classified device, if the bind names one.
     pub fn device(self) -> Option<PairedDevice> {
         match self {
-            Self::Device(device) => Some(device),
+            Self::Device(device, _) => Some(device),
+            Self::NotPaired | Self::RecordCarrier | Self::Refused => None,
+        }
+    }
+
+    pub fn history_device(self) -> Option<HistoryDevice> {
+        match self {
+            Self::Device(_, device) => Some(device),
             Self::NotPaired | Self::RecordCarrier | Self::Refused => None,
         }
     }
@@ -546,6 +581,7 @@ impl AcceptedBindFacts {
             codemode_head: None,
             flow_id: None,
             paired_device: None,
+            history_device: None,
             record_carrier: false,
         }
     }
@@ -791,6 +827,7 @@ impl AcceptedBindFacts {
             scope: None,
             flow_id: None,
             paired_device: None,
+            history_device: None,
             record_carrier: false,
         }
     }
@@ -2413,12 +2450,25 @@ mod tests {
                 None,
             )
         };
-        let device = PairedBind::Device;
+        let device = |kind, harness: &str| {
+            PairedBind::Device(
+                kind,
+                HistoryDevice::parse(harness.split_once(':').unwrap().1).unwrap(),
+            )
+        };
         for (harness, peer, expected) in [
-            (PHONE, &production, device(PairedDevice::ProductionPhone)),
-            (PHONE, &bare, device(PairedDevice::UnprovenPhone)),
-            (PHONE, &development, device(PairedDevice::UnprovenPhone)),
-            (APP, &bare, device(PairedDevice::App)),
+            (
+                PHONE,
+                &production,
+                device(PairedDevice::ProductionPhone, PHONE),
+            ),
+            (PHONE, &bare, device(PairedDevice::UnprovenPhone, PHONE)),
+            (
+                PHONE,
+                &development,
+                device(PairedDevice::UnprovenPhone, PHONE),
+            ),
+            (APP, &bare, device(PairedDevice::App, APP)),
             (APP, &production, PairedBind::Refused),
             (APP, &development, PairedBind::Refused),
             (

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# The release build refuses every CEREBELLUM_ variable that it doesn't read. These two are
+# often set where all tests of the repository run: they are for tests that need a screen.
+unset CEREBELLUM_DESK_TESTS CEREBELLUM_DESK_TEST_SKIP_OK
 
 here=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d)
@@ -163,6 +166,50 @@ PY
   fi
 done
 echo 'ok: release trailer verifier rejects missing, nested, duplicate, or extra members'
+
+# A release has the list of causes beside the module page, with the bytes of the
+# repository, which a test of the program compares with `ck-cerebellum --causes`.
+release="$scratch/release"
+list="$here/../../docs/module/causes-cerebellum.json"
+mkdir "$release"
+source "$here/clean-env.sh"
+readers=$(release_build --readers-bound)
+for platform in $(jq -r '.include[].platform' <<< "$matrix"); do
+  names=(ck-cerebellum)
+  if [[ $platform == darwin-* ]]; then names+=(ck-cerebellum-native-host ck-cerebellum-extension); fi
+  if [[ $platform == darwin-* && $readers == yes ]]; then names+=(ck-cerebellum-pim ck-cerebellum-fda); fi
+  for name in "${names[@]}"; do
+    printf '%s\n' "$name" > "$release/$name-$platform.zip"
+    (cd "$release" && shasum -a 256 "$name-$platform.zip" > "$name-$platform.zip.sha256")
+  done
+done
+cp "$scratch/release-manifest.json" "$release/"
+bash "$here/verify-assets.sh" --module-page "$release" "$here/../../docs/module/cerebellum.md"
+inventory() {
+  bash "$here/verify-assets.sh" "$release" "$scratch/release-manifest.json" > "$scratch/stdout" 2> "$scratch/stderr"
+}
+refuses_inventory() {
+  if inventory || [[ $(<"$scratch/stderr") != *"$1"* ]]; then
+    printf 'Expected refusal containing %q, got:\n%s\n' "$1" "$(<"$scratch/stderr")" >&2
+    exit 1
+  fi
+}
+refuses_inventory 'causes-cerebellum.json and their sidecars'
+bash "$here/verify-assets.sh" --causes-list "$release" "$list"
+cmp "$list" "$release/causes-cerebellum.json"
+inventory || { cat "$scratch/stderr" >&2; exit 1; }
+grep -qx 'Verified: causes-cerebellum.json' "$scratch/stdout"
+printf '\n' >> "$release/causes-cerebellum.json"
+refuses_inventory 'Missing or incorrect checksum: causes-cerebellum.json.sha256'
+for wrong in '' '{}' '{"schema":"cortexkit.causes/v1","owner":"cerebellum","causes":[]}' \
+  '{"schema":"cortexkit.causes/v1","owner":"plexus","causes":[{}]}'; do
+  printf '%s' "$wrong" > "$scratch/list.json"
+  if bash "$here/verify-assets.sh" --causes-list "$release" "$scratch/list.json" 2> "$scratch/stderr"; then
+    printf 'Expected refusal of this list of causes: %s\n' "$wrong" >&2
+    exit 1
+  fi
+done
+echo 'ok: a release has the list of causes with its checksum'
 
 # The steps of release.yml that draft and publish run here with a `gh` that only
 # answers from files and records what it was asked to do.

@@ -403,7 +403,7 @@ fn login_notice(object: &Map<String, Value>) -> Option<String> {
     Some(match object.get("outcome")?.as_str()? {
         "login_observed" => format!("Sign-in on {origin} was observed. Continue with snapshot."),
         "expired" | "handoff_expired" => format!("The sign-in window on {origin} expired before a login was seen. Call present again if still needed."),
-        "handoff_interrupted" => format!("The sign-in handoff on {origin} was interrupted by a restart. Call present again."),
+        "handoff_interrupted" => format!("The sign-in handoff on {origin} ended early: its window was closed, or Browser and Computer Use restarted. Navigate to the page to see whether the person is signed in. If not, call present again."),
         "captured" => format!("Sign-in on {origin} was captured in the vault. Continue with the authenticated request."),
         "session_invalid" => format!("The captured sign-in on {origin} could not be verified. Call capture_login again."),
         "closed_by_caller" => format!("The sign-in handoff on {origin} was closed by the caller."),
@@ -2598,6 +2598,13 @@ mod tests {
         const REMEDY: &str = "The page kept changing while its picture was taken, so there is no picture. Wait a moment and take the screenshot again, or take a snapshot to read the page.";
         let refused = decoded(json!({"outcome": "not_settled", "remedy": REMEDY}));
         assert_eq!(texts(&refused), [format!("Not settled.\n{REMEDY}")]);
+    }
+
+    #[test]
+    fn interrupted_handoff_notice_covers_window_close_and_restart() {
+        let result =
+            project(json!({"outcome":"handoff_interrupted","origin":"https://example.test"}));
+        assert!(result.content.iter().any(|part| matches!(part, ContentPart::Text { text } if text.lines().any(|line| line == "The sign-in handoff on https://example.test ended early: its window was closed, or Browser and Computer Use restarted. Navigate to the page to see whether the person is signed in. If not, call present again."))));
     }
 
     /// Every reply `browser.fill_login` gives, and the refusals and reads of a

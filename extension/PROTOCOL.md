@@ -168,7 +168,8 @@ says how the person gets the new version. A higher one refuses as
 `extension_newer`; only revision 40 and earlier, which know no other side's
 revision, can still send that, or a broken extension. Guarded plans
 require revision 38 at Attach, before Dispatch; `release_tab` requires revision
-36, and `focus_hold` and `release_focus` require revision 39. Raise both
+36, and `focus_hold` and `release_focus` require revision 39. The optional
+`clickTarget.approvedBackendNodeId` field requires revision 45. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes, or a fix must reach the person's
 Chrome ("Changing the contract" below); a test compares them. `scripts/extension-revision-check.sh` fails when
@@ -196,7 +197,8 @@ its own.**
   the revision each operation needs and refuses the operation from an older one.
 - **A revision never switches a check off,** on either side. In cerebellum a
   revision that is too low gets the operation refused. (Below revision 39 a click
-  makes the same checks with one attachment per plan, because holds don't exist.)
+  makes the same checks with one attachment per plan, because holds don't exist.
+  Below revision 45 a click uses the verified hit test without the press guard.)
   In the extension a check may depend on the contract only if the older contract
   has no field for it; then it uses the strictest reading of the plan it got.
 - **The installed revision:** from contract 41, `status` also carries
@@ -443,6 +445,18 @@ and the exact recipient using fixed debugger and isolated-world operations.
 No caller text is evaluated. The last comparison and press are separate Chrome
 commands; a renderer mutation between them can still change the recipient.
 
+Starting with revision 45, `clickTarget.approvedBackendNodeId` binds the press
+to the approved control as well as the verified hit. When they differ, the
+verified hit is the alternate recipient. The press must be followed by its
+matching release in the same frame and plan. The extension arms a fixed
+isolated-world function at the last hit's frame-local point, then reads it after
+the release. It compares the nearest control in the actual event path with the
+nearest control at the verified hit, so a newly inserted button cannot receive
+input intended for its container. A stopped press refuses as `target_moved` with
+`input_dispatched:false`. If the guard saw no event, the release result includes
+`press_guard:"unseen"`; the service reports an unknown outcome and does not retry.
+If the page is gone, there is no readback and the normal navigation checks apply.
+
 Results are exactly `{result:<CDP result>}` or
 `{error:{code:<int>, message:<string>}}`, in command order. Stop the plan at the
 first CDP error; later commands are absent. The error is Chrome's own CDP code
@@ -510,13 +524,24 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope. Under negotiated
-contract 43 and later, it takes exactly `params:{backendNodeId:<positive integer>,
+contracts 43 and 44, it takes exactly `params:{backendNodeId:<positive integer>,
 selectBackendNodeId:<positive integer>}` and resolves both nodes in the same
 isolated world. It checks that the person's interaction with the tab has not
 changed since the input baseline, then runs `CHOOSE_OPTION`, which verifies that
 the option still belongs to that select before writing and returns the CDP
 function result. Older contracts take only `backendNodeId` and use the option's
 current select. The caller cannot supply a world, object ID or function.
+
+Contract 45 adds a required string `optionLabel` to those two backend node IDs.
+The label comes from the last DOM read. `LABELLED_CHOOSE_OPTION` compares that
+string (including numbers) with the option's current label in the isolated
+world just before selection. HTML whitespace is collapsed. For example,
+`params:{backendNodeId:31,selectBackendNodeId:30,optionLabel:"Size 42"}` refuses a
+label that now says `Size 43`. The CDP result has
+`value:{optionLabelChanged:true,optionLabel:"Size 43"}`; the new label is capped
+for display, neither selection nor events occur, and that step does not count
+as dispatched input. Contracts before 45 keep their prior parameters and
+result shapes.
 
 `Extension.hasFocus` requires the same verified frame scope and backend node
 parameter. It checks the input baseline and frame identity before sampling, then
@@ -771,6 +796,7 @@ conservatively modifying steps and require a fresh input baseline.
 | APPEND_CARET | `ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7` |
 | HAS_FOCUS | `2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe` |
 | CHOOSE_OPTION | `3279e7cf210068d4788752c43e025784258a6347a98fa59697e5ec4d6957be0f` |
+| LABELLED_CHOOSE_OPTION | `f6f2cf6bc6491595472d1fedbeb0ddff9773aa3eac50bbd671d59d6f418341de` |
 
 <!-- runtime-function-sha256 -->
 ```json
@@ -844,14 +870,22 @@ look like the person's. Time doesn't tell the events apart; the stamp does.
 For each mouse or key command, the worker overwrites the CDP `timestamp` with
 a backdated stamp, in Unix seconds. The candidate backdate is the smaller of
 30 seconds and the last accepted sample's document age minus 200 ms. The worker
-may move the candidate forward to keep stamps for the same frame at least 5 ms
-apart, but never sends with a backdate under one second. A frame younger than
-1.2 seconds waits and is sampled again within the action deadline; if there is
-not enough time it refuses as `observer_unavailable` before sending that command.
+may move the candidate forward to keep the match windows of recent stamps
+disjoint: twice the window plus 1 ms (5 ms normally, 65 ms on Windows). The
+sentinel checks the gap again for consecutive marks in its frame. The worker
+never sends with a backdate under one second and allows a further 32 ms on
+Windows in case the renderer's wall clock lags behind. A young frame or a
+rapid batch of input may need to wait for the backdate to reach that floor. The
+worker waits and checks again that no new interaction changed the page's epoch.
+If the action deadline leaves too little time, it refuses as
+`observer_unavailable` before sending that command.
 The acknowledgement must confirm the document and an age no smaller than the
 sampled age. When the mark arrives, the sentinel converts the stamp to the
 document's timeline by subtracting the live offset `Date.now() -
-performance.now()`, and requires a nonzero `timeStamp` within 2 ms. Chrome 152
+performance.now()`, and requires a nonzero `timeStamp` within 2 ms, or 32 ms on
+Windows from extension revision 44. The worker asks Chrome for its platform
+once and sends the window with the mark. The sentinel uses 2 ms unless the mark
+specifies a finite number from 2 through 32 ms. Chrome 152
 and later convert the CDP stamp at dispatch with the browser's live wall and
 monotonic clocks, so the agent's event lands at the stamp minus that live
 offset. Chrome 151 and earlier used an offset fixed once per browser process;
@@ -876,8 +910,9 @@ document is created: after a sleep, a wall clock step or hours of clock
 slewing, every stamped event in an older document missed. Revision 32
 subtracted the floored `Date.now() - performance.now()`, up to 1 ms off.
 Windows Chrome re-reads the system clock in each process only every 60
-seconds, so after a wall clock step the agent's events can miss for up to a
-minute.
+seconds. During a clock slew these reads can disagree even when the worker just
+marked the event, so Windows needs the wider match window. A clock step bigger
+than that can still make the agent's events miss for up to a minute.
 
 A `timeStamp` of zero is never a match: Chrome clamps events before the
 document's time origin to zero, which is not
@@ -991,8 +1026,9 @@ code: `no_mark` (no mark was open), `undeclared` (no open expectation of its
 kind), `fields` (code, key, button or point differed), `stamp` (outside the
 stamp window), `derived` (the anchor, target or derived-event rule failed) or
 `no_anchor` (the anchor was already cleared). While a mark with a stamp is
-open, a missed event also carries `offsetTenthsMs`, its `timeStamp` minus the
-stamp in tenths of a millisecond, clamped to one minute. Outside the probe,
+open, misses and events credited by their stamp carry `offsetTenthsMs`, their
+`timeStamp` minus the stamp in tenths of a millisecond, clamped to one minute.
+Outside the probe,
 history never times the person's events against the agent's marks. The worker
 writes the miss fields only to the probe build's `input_unattributed`
 diagnostic, for an event counted during a plan, and never to a reply. The worker credits only a

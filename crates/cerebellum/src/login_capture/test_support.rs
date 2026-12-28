@@ -510,6 +510,8 @@ pub(crate) struct BrowserScript {
     pub(crate) opening_credential_unreadable: bool,
     /// Report the process gone at this poll (1-based).
     pub(crate) exits_at_poll: Option<usize>,
+    /// The person closes the window at this poll (1-based). Chrome goes on.
+    pub(crate) closes_window_at_poll: Option<usize>,
     /// Answer every other liveness check with a failed reading instead of
     /// "running".
     pub(crate) liveness_unreadable: bool,
@@ -547,6 +549,7 @@ impl Default for BrowserScript {
             login_poll: 2,
             opening_credential_unreadable: false,
             exits_at_poll: None,
+            closes_window_at_poll: None,
             liveness_unreadable: false,
             cookies: vec![
                 ("session".to_string(), PLANTED_VALUE.to_string()),
@@ -917,6 +920,13 @@ impl CaptureBrowser for FakeBrowser {
             ScriptedVerification::DriveFails => Err(CaptureDriveError::StepFailed),
             ScriptedVerification::Fails(error) => Err(error.into()),
         }
+    }
+
+    fn has_open_tab(&mut self, _deadline_ms: u64) -> Result<bool, CaptureDriveError> {
+        Ok(self
+            .script
+            .closes_window_at_poll
+            .is_none_or(|poll| self.polls < poll))
     }
 
     fn liveness(&mut self) -> BrowserProcessLiveness {

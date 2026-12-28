@@ -124,9 +124,9 @@ async fn check_early(case: Early) {
         .await
         .unwrap()
         .expect("startup completes");
-        let mut report = HealthState::new().report();
+        let mut report = Report::of(&HealthState::new());
         control.annotate_health(&mut report);
-        assert!(!serde_json::to_string(&report)
+        assert!(!serde_json::to_string(&report.response)
             .unwrap()
             .contains("settings_view_missing"));
         assert_eq!(planes.launch_service.is_some(), automatic && supported);

@@ -6,7 +6,11 @@ use std::{
     time::Instant,
 };
 
-use cerebellum_ability::label::{clean_mail_label, ANOTHER_MAIL_ACCOUNT};
+use cerebellum_ability::{
+    label::{clean_mail_label, ANOTHER_MAIL_ACCOUNT},
+    mailboxes::account_id,
+    page::ScopeChoice,
+};
 use cerebellum_macos::ability_store::{
     SqlitePreflight, SqliteReader, SqliteResult, SqliteRow, StoreDirectory,
 };
@@ -44,6 +48,37 @@ pub(super) struct MailboxLabels {
     pub id: String,
     pub title: String,
     pub account: DisplayAccount,
+}
+
+pub(super) fn choices(
+    home: &StoreDirectory,
+    ids: Vec<String>,
+    deadline: Instant,
+) -> Result<Vec<ScopeChoice>> {
+    let rows = labels(home, ids, deadline)?;
+    let mut accounts = BTreeMap::new();
+    let mut choices = Vec::with_capacity(rows.len());
+    for row in rows {
+        let detail = row.account.disambiguating_address().map(str::to_owned);
+        if let Some(id) = account_id(&row.id) {
+            accounts.entry(id.clone()).or_insert_with(|| ScopeChoice {
+                id,
+                label: row.account.name.clone(),
+                account: None,
+                kind: None,
+                detail: row.account.address.clone(),
+            });
+        }
+        choices.push(ScopeChoice {
+            id: row.id,
+            label: row.title,
+            account: Some(row.account.name),
+            kind: None,
+            detail,
+        });
+    }
+    choices.extend(accounts.into_values());
+    Ok(choices)
 }
 
 pub(super) fn labels(

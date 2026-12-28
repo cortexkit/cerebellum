@@ -256,13 +256,7 @@ fn a_cancel_between_the_fronts_stops_the_call() {
             assert_stopped_between("at the host", &report, &desk);
             assert_eq!(report.stop, Some(BracketStop::Cancelled));
         } else {
-            // The bracket asks at the start of the first chunk, then while
-            // the target comes forward, then at the start of the second.
-            let asked = Cell::new(0);
-            let started_again = || {
-                asked.set(asked.get() + 1);
-                asked.get() > 1 + usize::try_from(FRONT_MS.div_ceil(FRONTING_POLL_MS)).unwrap() + 1
-            };
+            desk.after_restore = Some(Box::new(move || signal.set(true)));
             desk.between_fronts = Some(Box::new(move |_| {
                 seen.set(true);
                 true
@@ -271,7 +265,7 @@ fn a_cancel_between_the_fronts_stops_the_call() {
                 predictor: None,
                 bound: GESTURE_BOUND,
                 admission: admitted(),
-                cancelled: &started_again,
+                cancelled: &poll,
             }
             .run(&mut desk);
             assert_stopped_between("at the chunk", &report, &desk);

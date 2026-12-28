@@ -391,6 +391,7 @@ mod tests {
                     heartbeat: HeartbeatObservation::Missed,
                     cancelled: &|| false,
                     deadline_ms: 1000,
+                    confirmation_wait_ms: &std::cell::Cell::new(0),
                     cutoff: None,
                 },
             );

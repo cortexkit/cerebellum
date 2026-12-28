@@ -34,6 +34,7 @@ fn app_use_hooks_under(
         mode: crate::terminal_arbiter::FrontingMode::Background,
         purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
         restore_fallback: true,
+        front_effects: None,
     });
     (hooks, releases)
 }
@@ -559,7 +560,9 @@ fn definitive_native_denial_completes_the_obligation_without_a_late_watch() {
         Box::new(FakeRestore(screen.clone())),
         &gate
     ));
-    assert!(boxed.begin_front_attempt(0));
+    assert!(boxed
+        .begin_front_attempt(0, boxed.front_permission().unwrap())
+        .is_some());
     boxed.front_attempt_denied();
     boxed.front_attempt_returned();
     assert_eq!(boxed.decide_restore().restore, RestoreStatus::NotNeeded);
@@ -584,7 +587,9 @@ fn accepted_but_unconfirmed_native_request_keeps_pending_activation_cleanup() {
             Box::new(FakeRestore(screen.clone())),
             &gate
         ));
-        assert!(boxed.begin_front_attempt(0));
+        assert!(boxed
+            .begin_front_attempt(0, boxed.front_permission().unwrap())
+            .is_some());
         boxed.front_attempt_returned();
         assert!(advance(Duration::from_millis(BOUND_MS + 1)));
         assert!(matches!(

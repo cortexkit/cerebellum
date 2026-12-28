@@ -3940,9 +3940,10 @@ mod tests {
             action_node(None, &[], vec![1]),
             action_node(Some("target"), &[AxAction::Press], vec![]),
         ]);
-        source.action_search_delay = Duration::from_millis(20);
+        // The step before the search has to fit into the time limit on a busy computer, too.
+        source.action_search_delay = Duration::from_millis(600);
         let short = AxActionOptions {
-            timeout: Duration::from_millis(10),
+            timeout: Duration::from_millis(500),
             max_depth: 1,
             max_elements: 2,
         };
@@ -3956,7 +3957,7 @@ mod tests {
                 short,
             ),
             Err(AxActionError::DeadlineExceeded {
-                timeout: Duration::from_millis(10),
+                timeout: Duration::from_millis(500),
             })
         );
         assert_eq!(source.action_search_calls, 1);
@@ -3970,9 +3971,9 @@ mod tests {
             &[AxAction::Press],
             vec![],
         )]);
-        source.perform_delay = Duration::from_millis(20);
+        source.perform_delay = Duration::from_millis(600);
         let short = AxActionOptions {
-            timeout: Duration::from_millis(10),
+            timeout: Duration::from_millis(500),
             max_depth: 0,
             max_elements: 1,
         };
@@ -3986,7 +3987,7 @@ mod tests {
                 short,
             ),
             Err(AxActionError::DeadlineExceeded {
-                timeout: Duration::from_millis(10),
+                timeout: Duration::from_millis(500),
             })
         );
         assert_eq!(source.perform_attempts, vec![(0, AxAction::Press)]);

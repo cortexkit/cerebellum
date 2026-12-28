@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::agent_grants::AppApproval;
-use crate::health_sentences::Sentence;
+use crate::health_sentences::{Report, Sentence};
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
 pub(crate) mod shared_bus;
@@ -74,7 +74,7 @@ pub(super) struct ConnectionControl<'a> {
 }
 
 impl ConnectionControl<'_> {
-    fn annotate_health(self, report: &mut ModuleControlResponse) {
+    fn annotate_health(self, report: &mut Report) {
         if !self.missing_features.is_empty() {
             let sentence = Some(Sentence::CortexKitTooOld);
             control::degrade_health(report, self.missing_features, sentence);
@@ -212,6 +212,24 @@ pub(super) async fn run(
             .as_ref()
             .map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));
         #[cfg(not(test))]
+        let _answers = real_module.then(|| {
+            use crate::consent_drain::{arrivals, own_cards};
+            let catalog = config.connection_file_path.clone();
+            [
+                arrivals::Task::spawn(own_cards::keep_reading(planes.clone())),
+                arrivals::Task::spawn(arrivals::catalog_changes(catalog, planes.clone())),
+            ]
+        });
+        #[cfg(not(test))]
+        let _settled_cards = bus.as_ref().map(|bus| {
+            use crate::consent_drain::arrivals::{card_settled::settled_cards, Task};
+            Task::spawn(settled_cards(
+                bus.clone(),
+                config.module_id.clone(),
+                planes.clone(),
+            ))
+        });
+        #[cfg(not(test))]
         let connection_control = ConnectionControl {
             shared_bus: bus.as_deref(),
             ..connection_control
@@ -221,7 +239,7 @@ pub(super) async fn run(
             let mut draining = planes.drain_signal.subscribe();
             tokio::spawn(async move {
                 if draining.wait_for(|draining| *draining).await.is_ok() {
-                    cerebellum_computer::audit::process_audit_shutdown().stop_waiting();
+                    crate::open_app_history::stop_accepting_jobs();
                 }
             });
         }
@@ -255,7 +273,7 @@ pub(super) async fn run(
     let ending = ModuleEnding::Disconnected(serving.await);
 
     if real_module {
-        cerebellum_computer::audit::process_audit_shutdown().stop_waiting();
+        crate::open_app_history::stop_accepting_jobs();
     }
 
     // A blocking startup worker cannot be cancelled mid-recovery. Join it if
@@ -363,14 +381,14 @@ where
             incoming = incoming.read() => {
                 let Some(frame) = incoming.map_err(ModuleError::Message)? else { return Ok(None) };
                 if control::is_health_request(&frame) {
-                    let mut report = health.report();
+                    let mut report = Report::of(&health);
                     if session.is_none() {
                         // The first moments of a start. Nobody notices them.
                         control::degrade_health(&mut report, "startup_in_progress", None);
                     }
                     event_publish::gauges().annotate_health(&mut report);
                     connection_control.annotate_health(&mut report);
-                    control::send_control_response(&frame, writer, report).await?;
+                    control::send_control_response(&frame, writer, report.into_answer()).await?;
                     continue;
                 }
                 if session.is_some_and(|session| session.take(&frame)) { continue; }
@@ -450,9 +468,9 @@ pub(super) async fn offer_control(
         return Ok(true);
     }
     if control::is_health_request(frame) {
-        let mut report = control::health_report(&planes.health, &planes.routes, Some(planes));
+        let mut report = control::collected_health(&planes.health, &planes.routes, Some(planes));
         connection_control.annotate_health(&mut report);
-        control::send_control_response(frame, writer, report).await?;
+        control::send_control_response(frame, writer, report.into_answer()).await?;
         return Ok(true);
     }
     if let Some(session) = session.filter(|session| session.is_review(frame)) {
@@ -472,14 +490,13 @@ fn settings_unreadable(planes: &Planes) {
 }
 
 fn apply_live(planes: &Planes, settings: LiveSettings) {
-    planes
-        .management
-        .agent_grants()
-        .apply_app_approval(if settings.approvals.signed_apps {
-            AppApproval::SignedApps
-        } else {
-            AppApproval::EachApp
-        });
+    planes.management.agent_grants().apply_app_approval(
+        match (settings.approvals.signed_apps, settings.approved) {
+            (true, true) => AppApproval::SignedApps,
+            (true, false) => AppApproval::UnconfirmedSignedApps,
+            (false, _) => AppApproval::EachApp,
+        },
+    );
     #[cfg(takeover_timed_approval_reviewed)]
     planes
         .management

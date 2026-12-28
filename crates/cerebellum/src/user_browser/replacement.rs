@@ -18,11 +18,9 @@
 use super::*;
 use crate::browser::keys::Key;
 use crate::browser::navigation::new_tab_link_from_capture;
+use crate::browser::navigation::shown::{ENTRY_ROLES, ENTRY_TAGS};
 use sha2::{Digest, Sha256};
 
-/// Elements that stand for one entry of a list.
-const ENTRY_TAGS: [&str; 3] = ["tr", "li", "article"];
-const ENTRY_ROLES: [&str; 5] = ["row", "listitem", "treeitem", "option", "article"];
 /// The part of a page that a control belongs to.
 const MAIN_TAGS: [&str; 3] = ["dialog", "main", "body"];
 const MAIN_ROLES: [&str; 3] = ["dialog", "alertdialog", "main"];
@@ -220,7 +218,7 @@ impl<'a> Tree<'a> {
     }
 
     fn is_entry(&self, id: u64) -> bool {
-        self.is_one_of(id, &ENTRY_TAGS, &ENTRY_ROLES)
+        self.is_one_of(id, ENTRY_TAGS, ENTRY_ROLES)
     }
 
     /// The way from this node up to its document.
@@ -591,7 +589,11 @@ fn may_be_replaced(reply: &Value) -> bool {
         && matches!(
             reply["reason"].as_str(),
             Some(
-                "cdp_error" | "classification_unavailable" | "element_intercepted" | "no_geometry"
+                "cdp_error"
+                    | "classification_unavailable"
+                    | "element_intercepted"
+                    | "no_geometry"
+                    | "target_moved"
             )
         )
         && !reply["detail"]["method"]
@@ -669,7 +671,7 @@ impl SecondTry<'_, '_> {
             input::give_focus(self.context, self.tab, self.snapshot, frame, policy, true).await?;
         }
         let what = match search(self.context, self.tab, self.snapshot, &self.original).await? {
-            Search::Same if lost => return Ok(None),
+            Search::Same if lost || reply["reason"] == "target_moved" => return Ok(None),
             Search::Same => return Err(reply),
             Search::New(found) => return Ok(Some(found)),
             Search::Gone => "gone",
@@ -677,7 +679,11 @@ impl SecondTry<'_, '_> {
             Search::Different => "different",
             Search::OtherEffect => "other_effect",
         };
-        Err(explain(self.context, &self.original, reply, what))
+        if reply["reason"] == "target_moved" {
+            Err(reply)
+        } else {
+            Err(explain(self.context, &self.original, reply, what))
+        }
     }
 
     pub(super) fn explain_if_missing(&self, reply: Value) -> Value {

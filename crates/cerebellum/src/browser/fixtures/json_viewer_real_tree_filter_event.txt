@@ -1,4 +1,4 @@
-Workers Observability · dash.cloudflare.com/acct/workers/observability · snapshot 0123456789abcdef0123456789abcdef
+"Workers Observability" · dash.cloudflare.com/acct/workers/observability · snapshot 0123456789abcdef0123456789abcdef
 e1 page (focused) Workers Observability
   e3 heading Events
   e9 text " event ": "boat_start_timeout" ,

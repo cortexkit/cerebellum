@@ -1,4 +1,4 @@
-use super::super::app_use_approval::{Approval, SUMMARY};
+use super::super::{app_use::SUMMARY, app_use_approval::Approval};
 use super::*;
 use cerebellum_core::config::AppUse;
 use serde_json::json;
@@ -379,7 +379,7 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
         .await
         .expect("both control requests must be pending before either reply");
         let original = OperatorConfirmRequest::new(
-            "Let agents bring apps to the front and type into them",
+            "Let Fonsos bring apps to the front and type into them",
             7,
             9,
         );
@@ -424,7 +424,10 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
     assert_eq!(app, AppUse::Foreground);
     assert_eq!(
         grant,
-        Check::Refused(json!({"outcome": "operator_confirmation_declined"}))
+        Check::Refused(json!({
+            "outcome": "operator_confirmation_declined",
+            "causes": [{"code": "check_declined", "group": "permission"}],
+        }))
     );
 }
 

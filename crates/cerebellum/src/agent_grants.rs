@@ -16,7 +16,7 @@ mod legacy;
 mod older_answers;
 mod publication;
 mod removals;
-pub(crate) use removals::{REMOVALS_FILE, REMOVALS_FORMAT};
+pub(crate) use removals::{take_over_restored, REMOVALS_FILE, REMOVALS_FORMAT};
 mod row_identity;
 pub(crate) mod shared_rows;
 mod storage;
@@ -188,7 +188,7 @@ impl AgentGrant {
 
     /// Whether the row counts only for a page that came from a public address.
     ///
-    /// "Eligible public sites" names no site, so its name alone proves nothing.
+    /// "All public websites" names no site, so its name alone proves nothing.
     /// A shared permission does name one, but the person answered on another
     /// computer: a name that is public there can lead to a machine in the home
     /// or company network here.
