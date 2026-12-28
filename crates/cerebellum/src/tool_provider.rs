@@ -962,7 +962,9 @@ mod tests {
                 assert!(!entry.guide.contains("call again with the same arguments"));
                 assert!(codemode.text.contains("person_not_answered"));
                 assert!(codemode.text.contains(r#"e.code === "not_started""#));
-                assert!(codemode.text.contains(r#"e.detail?.consent === "approved""#));
+                assert!(codemode
+                    .text
+                    .contains(r#"e.detail?.consent === "approved""#));
             }
             for ((part, hash), name) in parts
                 .into_iter()
