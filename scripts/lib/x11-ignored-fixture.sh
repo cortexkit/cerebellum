@@ -25,6 +25,7 @@ fi
 
 # These tests connect through a proven socket without an auth cookie. Xvfb
 # chooses unused local sockets atomically; it never listens on the network.
+source "$(dirname "${BASH_SOURCE[0]}")/fail-closed-exit.sh"
 work=$(mktemp -d /tmp/ck-x11-ignored.XXXXXXXX)
 pids=()
 cleanup() {
@@ -34,7 +35,7 @@ cleanup() {
     fi
     rm -rf -- "$work"
 }
-trap cleanup EXIT
+trap 'fail_closed_exit cleanup' EXIT
 trap 'exit 1' HUP INT TERM
 unset XAUTHORITY
 start_display() {
@@ -57,7 +58,8 @@ export DISPLAY=$display
 if [[ $kind == two-displays ]]; then
     start_display "$work/second"
     CK_X11_PROOF_FIRST=$DISPLAY CK_X11_PROOF_SECOND=$display "${test_args[@]}"
-    exit
+    finished=1
+    exit 0
 fi
 
 openbox --sm-disable --startup "touch -- $work/wm-ready" >"$work/wm.log" 2>&1 &
@@ -80,3 +82,4 @@ printf 'ready 0x%x\nend\n' "$target" >"$work/ready"
 touch "$work/next"
 CK_REPLAY_READY=$work/ready CK_REPLAY_NEXT=$work/next "${test_args[@]}"
 [[ $(<"$work/next") == next ]] || { printf 'Replay trial was not acknowledged\n' >&2; exit 1; }
+finished=1
