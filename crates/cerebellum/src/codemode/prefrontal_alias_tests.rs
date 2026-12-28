@@ -75,7 +75,7 @@ fn rename_run_cancellation_follows_scope_alias_but_not_another_ref_or_epoch() {
         let calls = super::RunCalls::default();
         let cancel = crate::CancelHandle::pending();
         let _registration = calls
-            .register(&facts, "call", Some(cancel.clone()))
+            .register(&facts, "call", Some(cancel.clone().into()))
             .unwrap();
         let mut scope = crate::journal::call_records::ScopeIdentity {
             owner: format!("reserved:{after}"),
@@ -97,6 +97,7 @@ fn rename_run_cancellation_follows_scope_alias_but_not_another_ref_or_epoch() {
         calls
             .cancellation("reserved:basal", "call", Some(&scope))
             .expect("the renamed scope can cancel its held call")
+            .handle
             .cancel();
         assert!(cancel.is_cancelled());
     }

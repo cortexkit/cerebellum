@@ -188,7 +188,7 @@ impl Blocks {
             .scope(
                 Arc::new(self.planes.health.enter_request()),
                 crate::grant_enforcement::scope(
-                    cancel.handle.clone(),
+                    cancel.handle().clone(),
                     browser_block_for_test(call, &self.guard, &args, &self.browser.0),
                 ),
             )
@@ -246,7 +246,7 @@ async fn install_check_package_reads_title_in_its_own_browser() {
                     crate::call_context::ROUTE_GUARD.scope(
                         Arc::new(planes.health.enter_request()),
                         crate::grant_enforcement::scope(
-                            cancel.handle.clone(),
+                            cancel.handle().clone(),
                             crate::ability_use::handle(
                                 &request(),
                                 &writer,

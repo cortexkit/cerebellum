@@ -337,7 +337,7 @@ mod tests {
     fn prepared() -> (Arc<TerminalArbiter>, CancelHandle, LaunchPermit) {
         let terminal = open_app_terminal();
         let cancel = CancelHandle::pending();
-        *cancel.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
+        cancel.bind_call(terminal.clone());
         let permit = terminal.prepare_windows_launch();
         assert!(terminal.gate.begin_mutation());
         terminal.witness.mark_committed();

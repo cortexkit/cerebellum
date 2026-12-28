@@ -3330,15 +3330,15 @@ async fn handle_frame(
                 planes.cancellations.namespace(),
                 address,
             );
-            match (frame.header.channel, planes.cancellations.get(address)) {
+            match (frame.header.channel, planes.cancellations.get_call(address)) {
                 (0, _) => {}
-                (_, Some(handle)) => {
-                    handle.cancel();
+                (_, Some(call)) => {
+                    call.handle.cancel();
                     // A stopped turn cancels its computer call; that call's
                     // badge must not linger as if the agent were still working.
                     // Calls that drew no badge leave every badge alone.
                     if let (Some(agent), Some(cursor)) =
-                        (handle.cursor_agent(), planes_cursor(planes))
+                        (call.cursor_agent(), planes_cursor(planes))
                     {
                         cursor.end(&agent);
                     }
@@ -3421,7 +3421,7 @@ async fn handle_frame(
             let writer = writer.clone();
             let planes = planes.clone();
             let terminal = Arc::new(TerminalArbiter::new(frame.clone()).with_delivery(delivery));
-            *cancellation.handle.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
+            cancellation.bind_call(&terminal);
             let (proxy, outgoing) = mpsc::channel(16);
             terminal.bind_stored_proxy(&proxy);
             let worker_planes = planes.clone();

@@ -693,7 +693,7 @@ impl Fixture {
         let terminal = Arc::new(crate::TerminalArbiter::new(frame.clone()));
         self.state.lock().unwrap().terminal = Some(Arc::clone(&terminal));
         let registration = self.planes.cancellations.register((1, 1, corr));
-        *registration.handle.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
+        registration.bind_call(&terminal);
         let (writer, replies) = mpsc::channel(16);
         let (proxy, outgoing) = mpsc::channel(16);
         let planes = self.planes.clone();

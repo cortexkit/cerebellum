@@ -34,7 +34,7 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
     let deadline = Instant::now() + Duration::from_secs(30);
     let cancellation = planes.cancellations.register(request);
     let task_terminal = Arc::clone(&terminal);
-    let cancel = cancellation.handle.clone();
+    let cancel = cancellation.handle().clone();
     let worker_planes = planes.clone();
     let desk = approved_app_cards(&[
         ("Resume", "Resuming Editor"),

@@ -314,7 +314,7 @@ async fn assert_withdrawal(stop: Frame, terminal_outcome: Option<&str>, audit_re
     let f = Fixture::new();
     let terminal = Arc::new(TerminalArbiter::new(f.request.clone()));
     let cancellation = f.planes.cancellations.register((7, 9, 42));
-    *cancellation.handle.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
+    cancellation.bind_call(&terminal);
     let guard = Arc::new(f.planes.health.enter_request());
     let (writer, mut incoming) = mpsc::channel(8);
     let (proxy, outgoing) = mpsc::channel(8);

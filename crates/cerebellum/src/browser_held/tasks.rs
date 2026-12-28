@@ -195,7 +195,7 @@ impl Tasks {
         let global = Arc::clone(&self.global);
         let run = planes
             .run_calls
-            .register(&resume.facts, &key.1, Some(cancel.clone()));
+            .register(&resume.facts, &key.1, Some(cancel.clone().into()));
         let fallback = reply_to(
             resume.frame.clone(),
             &json!({"outcome":"not_started","reason":"cancelled"}),

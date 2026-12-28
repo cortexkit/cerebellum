@@ -278,7 +278,7 @@ cerebellum_tests = {
 }
 # These common helpers also exercise cerebellum's dispatch and lifecycle suites.
 core_lifecycle = {"runtime/clock.rs", "runtime/error.rs", "runtime/result_schema.rs"}
-core_dispatch = core_lifecycle | {"blocking_permits.rs", "call_context.rs", "call_queue.rs"}
+core_dispatch = core_lifecycle | {"blocking_permits.rs", "call.rs", "call_context.rs", "call_queue.rs"}
 core_sources = {
     path.removeprefix("crates/cerebellum-core/src/")
     for path in files if path.startswith("crates/cerebellum-core/src/")

@@ -76,19 +76,12 @@ impl Route {
         // The current-thread clock cannot advance inside authenticated
         // agent-data preflight. The worker has been spawned but not polled.
         assert_eq!(Instant::now(), arrived);
-        let handle = self
+        let terminal = self
             .planes
             .cancellations
-            .get((CHANNEL, EPOCH, corr))
-            .unwrap();
-        let terminal = handle
-            .0
-            .terminal
-            .lock()
+            .get_call((CHANNEL, EPOCH, corr))
             .unwrap()
-            .as_ref()
-            .unwrap()
-            .upgrade()
+            .terminal_for_test()
             .unwrap();
         Running {
             terminal,

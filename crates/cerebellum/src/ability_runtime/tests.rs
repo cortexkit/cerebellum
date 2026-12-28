@@ -160,7 +160,7 @@ async fn only_a_fonso_acts_in_its_own_chat() {
 
     let planes = planes();
     let cancel = planes.cancellations.register(REQUEST);
-    crate::grant_enforcement::scope(cancel.handle.clone(), async {
+    crate::grant_enforcement::scope(cancel.handle().clone(), async {
         assert!(in_own_chat(&own));
         crate::grant_enforcement::track_invocation(&guard());
         assert!(!in_own_chat(&own) && !may_press(&own), "an ability's call");

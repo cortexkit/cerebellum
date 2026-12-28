@@ -14,7 +14,9 @@ mod final_admission;
 
 fn cancel_for(terminal: Option<&Arc<TerminalArbiter>>) -> CancelHandle {
     let cancel = CancelHandle::pending();
-    *cancel.0.terminal.lock().unwrap() = terminal.map(Arc::downgrade);
+    if let Some(terminal) = terminal {
+        cancel.bind_call(terminal.clone());
+    }
     cancel
 }
 

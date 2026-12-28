@@ -28,6 +28,7 @@
 
 pub mod activity;
 pub mod blocking_permits;
+pub mod call;
 pub mod call_context;
 pub mod call_queue;
 pub mod clock;

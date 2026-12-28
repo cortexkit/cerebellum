@@ -4,6 +4,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cerebellum_core::call::Call;
+pub use cerebellum_core::call::{CallStep, HeldState, MutationDenied, ReleaseJob, TerminalCause};
+use cerebellum_core::dispatch_witness::DispatchWitness;
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
 use tokio::sync::mpsc;
@@ -42,14 +45,6 @@ pub struct DispatchGate(
 const MUTATION_BEGUN: u8 = 1;
 const DISPATCH_STOPPED: u8 = 2;
 const BLOCK_MUTATION_BEGUN: u8 = 4;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MutationDenied {
-    OrdinaryGrant,
-    Invocation,
-    Desk,
-    Stopped,
-}
 
 /// A checked attempt belongs to one arbiter and may take the mark only once.
 /// The caller can discard it if a blocking check outlasts its cleanup cutoff.
@@ -166,67 +161,6 @@ impl DispatchGate {
             != 0
     }
 }
-
-#[derive(Clone, Copy)]
-pub enum CallStep {
-    Admission,
-    Queue,
-    Consent,
-    Preflight,
-    Dispatch,
-    Release,
-}
-
-impl CallStep {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Admission => "admission",
-            Self::Queue => "queue",
-            Self::Consent => "consent",
-            Self::Preflight => "preflight",
-            Self::Dispatch => "dispatch",
-            Self::Release => "release",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum TerminalCause {
-    Deadline,
-    Cancelled,
-    RouteClosed,
-    Draining,
-}
-
-impl TerminalCause {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Deadline => "action_deadline_exceeded",
-            Self::Cancelled => "cancelled",
-            Self::RouteClosed => "route_closed",
-            Self::Draining => "module_draining",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum HeldState {
-    NoneHeld,
-    Released,
-    Unknown,
-}
-
-impl HeldState {
-    fn name(self) -> &'static str {
-        match self {
-            Self::NoneHeld => "none_held",
-            Self::Released => "released",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-pub(crate) type ReleaseJob = std::pin::Pin<Box<dyn std::future::Future<Output = HeldState> + Send>>;
 
 #[derive(Default)]
 enum OwnBrowserStartup {
@@ -358,6 +292,36 @@ pub struct TerminalArbiter {
 
 tokio::task_local! {
     pub static CALL_TERMINAL: Arc<TerminalArbiter>;
+}
+
+impl Call for TerminalArbiter {
+    fn begin_mutation(&self) -> Result<(), MutationDenied> {
+        self.gate.begin_mutation_checked()
+    }
+
+    fn stopped(&self) -> bool {
+        self.gate.stopped()
+    }
+
+    fn stop(&self, cause: TerminalCause) -> bool {
+        TerminalArbiter::stop(self, cause)
+    }
+
+    fn set_step(&self, step: CallStep) {
+        TerminalArbiter::set_step(self, step);
+    }
+
+    fn set_release(&self, release: ReleaseJob) {
+        self.set_release_with(|| release);
+    }
+
+    fn publish_or_close(&self, close: Box<dyn FnOnce() + Send>) -> bool {
+        TerminalArbiter::publish_or_close(self, close)
+    }
+
+    fn witness(&self) -> &DispatchWitness {
+        &self.witness
+    }
 }
 
 impl TerminalArbiter {
@@ -567,9 +531,13 @@ impl TerminalArbiter {
         &self,
         release: impl std::future::Future<Output = HeldState> + Send + 'static,
     ) {
+        self.set_release_with(|| Box::pin(release));
+    }
+
+    fn set_release_with(&self, release: impl FnOnce() -> ReleaseJob) {
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_none() {
-            state.release = Some(Box::pin(release));
+            state.release = Some(release());
         }
     }
 
@@ -1073,12 +1041,12 @@ pub(crate) async fn run_arbitrated_route(
         }
         tokio::select! {
             biased;
-            _ = cancellation.handle.cancelled(), if terminal.packaged_invocation() => {
+            _ = cancellation.handle().cancelled(), if terminal.packaged_invocation() => {
                 terminal.stop(cancel_cause());
             },
             out = outgoing.recv() => if let Some(out) = out {
                 if terminal_frame(&out, request) {
-                    if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
+                    if terminal.packaged_invocation() && cancellation.handle().is_cancelled() {
                         terminal.stop(cancel_cause());
                     }
                     terminal.accept_route_reply(out);
@@ -1092,7 +1060,7 @@ pub(crate) async fn run_arbitrated_route(
             result = &mut job => {
                 finished = true;
                 let _ = result;
-                if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
+                if terminal.packaged_invocation() && cancellation.handle().is_cancelled() {
                     terminal.stop(cancel_cause());
                 }
                 while let Ok(out) = outgoing.try_recv() {
@@ -1113,7 +1081,7 @@ pub(crate) async fn run_arbitrated_route(
                 }
                 terminal.stop(TerminalCause::Deadline);
             },
-            _ = cancellation.handle.cancelled() => {
+            _ = cancellation.handle().cancelled() => {
                 terminal.stop(cancel_cause());
             },
             _ = async { while !*drain.borrow_and_update() { if drain.changed().await.is_err() { break; } } } => {

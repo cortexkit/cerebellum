@@ -3460,7 +3460,9 @@ async fn read_while_recognition_is_held(end: EndRead) {
     let terminal =
         (!matches!(end, EndRead::Expire)).then(|| Arc::new(TerminalArbiter::new(read_request(1))));
     let weak = terminal.as_ref().map(Arc::downgrade);
-    *registration.handle.0.terminal.lock().unwrap() = weak.clone();
+    if let Some(terminal) = &terminal {
+        registration.bind_call(terminal);
+    }
     let (passes, entry, release) = Passes::held();
     let passes = Arc::new(passes);
     // Keep virtual time stationary during the ordinary read's off-runtime work.
@@ -3522,14 +3524,14 @@ async fn read_while_recognition_is_held(end: EndRead) {
 
         let expired_reply = match end {
             EndRead::Cancel => {
-                registration.handle.cancel();
+                registration.handle().cancel();
                 assert!(terminal.as_ref().unwrap().answered_by_cancel());
                 assert!(returns_now(async { let _ = caller.as_mut().await; }));
                 None
             }
             EndRead::TerminalStop => {
                 assert!(terminal.as_ref().unwrap().stop(TerminalCause::Draining));
-                assert!(!registration.handle.is_cancelled());
+                assert!(!registration.handle().is_cancelled());
                 assert!(returns_now(async { let _ = caller.as_mut().await; }));
                 None
             }

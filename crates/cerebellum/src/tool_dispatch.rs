@@ -554,7 +554,7 @@ async fn dispatch_keyed_tool_request(
                 planes.run_calls.register(
                     &facts,
                     &key,
-                    planes.cancellations.get((channel, epoch, corr)),
+                    planes.cancellations.get_call((channel, epoch, corr)),
                 )
             })
             .flatten();
@@ -594,7 +594,7 @@ async fn dispatch_keyed_tool_request(
     let _run_call = planes.run_calls.register(
         &facts,
         &call_key,
-        planes.cancellations.get((channel, epoch, corr)),
+        planes.cancellations.get_call((channel, epoch, corr)),
     );
     let original_action = replay_action(name, object.get("arguments"));
     let collect_release = matches!(
@@ -1578,15 +1578,13 @@ async fn handle_tool_withdraw(
                     Box::pin(consent_drain::detach_ended_programs(planes, &live)).await;
                 }
             }
-            if let Some(cancel) =
-                planes
-                    .run_calls
-                    .cancellation(&carrier, &call_key, stamped.as_ref())
+            if let Some(call) = planes
+                .run_calls
+                .cancellation(&carrier, &call_key, stamped.as_ref())
             {
-                planes.browser_resumes.cancel_handle(&cancel);
-                cancel.cancel();
-                if let (Some(agent), Some(cursor)) = (cancel.cursor_agent(), planes_cursor(planes))
-                {
+                planes.browser_resumes.cancel_handle(&call.handle);
+                call.handle.cancel();
+                if let (Some(agent), Some(cursor)) = (call.cursor_agent(), planes_cursor(planes)) {
                     cursor.end(&agent);
                 }
             }

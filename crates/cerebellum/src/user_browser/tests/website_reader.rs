@@ -1148,7 +1148,7 @@ fn start_site_holder(
     let planes = fixture.planes.clone();
     let request = (1, 1, corr);
     let registration = planes.cancellations.register(request);
-    let cancel = registration.handle.clone();
+    let cancel = registration.handle().clone();
     // The browser queue keeps the conversation's lane occupied until the
     // tool returns. Call serve_inner directly so both calls reach site
     // authorization with the same live route and session at the same time.
@@ -1213,14 +1213,14 @@ fn start_classification_holder(
             facts: &facts,
             route,
             inbound: route,
-            cancel: registration.handle.clone(),
+            cancel: registration.handle().clone(),
             connection: planes.user_browser.connected_epoch().unwrap(),
             action: "type",
             key: None,
         };
         // The browser queue serializes input calls. Exercise the consent seam
         // directly so both calls can hold the card before either sees its answer.
-        crate::grant_enforcement::scope(registration.handle.clone(), async {
+        crate::grant_enforcement::scope(registration.handle().clone(), async {
             let read = context
                 .authorize_site(
                     ORIGIN,

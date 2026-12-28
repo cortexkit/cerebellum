@@ -1,8 +1,39 @@
-use super::{CancelHandle, TerminalCause};
-use std::sync::Arc;
+use super::{CancelHandle, TerminalArbiter, TerminalCause};
+use std::sync::{Arc, OnceLock, Weak};
 
 type RequestKey = (u16, u32, u64);
-type RequestCancelMap = std::collections::BTreeMap<RequestKey, CancelHandle>;
+type RequestCancelMap = std::collections::BTreeMap<RequestKey, CallCancellation>;
+
+#[derive(Clone)]
+pub(crate) struct CallCancellation {
+    pub(crate) handle: CancelHandle,
+    terminal: Arc<OnceLock<Weak<TerminalArbiter>>>,
+}
+
+impl From<CancelHandle> for CallCancellation {
+    fn from(handle: CancelHandle) -> Self {
+        Self {
+            handle,
+            terminal: Arc::new(OnceLock::new()),
+        }
+    }
+}
+
+impl CallCancellation {
+    #[cfg(test)]
+    pub(crate) fn terminal_for_test(&self) -> Option<Arc<TerminalArbiter>> {
+        self.terminal.get().and_then(Weak::upgrade)
+    }
+
+    /// The agent whose cursor badge this request drew, if it was a computer
+    /// call that drew one.
+    pub(crate) fn cursor_agent(&self) -> Option<String> {
+        self.terminal
+            .get()
+            .and_then(Weak::upgrade)
+            .and_then(|terminal| terminal.cursor_agent())
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct RequestCancellations(
@@ -14,7 +45,18 @@ pub(super) struct RequestCancellations(
 pub(super) struct RequestCancellationGuard {
     pub(super) registry: RequestCancellations,
     key: (u16, u32, u64),
-    pub(super) handle: CancelHandle,
+    cancel: CallCancellation,
+}
+
+impl RequestCancellationGuard {
+    pub(super) fn handle(&self) -> &CancelHandle {
+        &self.cancel.handle
+    }
+
+    pub(super) fn bind_call(&self, terminal: &Arc<TerminalArbiter>) {
+        self.cancel.terminal.set(Arc::downgrade(terminal)).unwrap();
+        self.handle().bind_call(terminal.clone());
+    }
 }
 
 impl RequestCancellations {
@@ -22,12 +64,12 @@ impl RequestCancellations {
         Arc::as_ptr(&self.0) as usize
     }
     pub(super) fn register(&self, key: (u16, u32, u64)) -> RequestCancellationGuard {
-        let handle = CancelHandle::pending();
-        self.0.lock().unwrap().insert(key, handle.clone());
+        let cancel = CallCancellation::from(CancelHandle::pending());
+        self.0.lock().unwrap().insert(key, cancel.clone());
         RequestCancellationGuard {
             registry: self.clone(),
             key,
-            handle,
+            cancel,
         }
     }
     #[cfg(any(test, target_os = "macos"))]
@@ -35,6 +77,13 @@ impl RequestCancellations {
         self.0.lock().unwrap().len()
     }
     pub(super) fn get(&self, key: (u16, u32, u64)) -> Option<CancelHandle> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|call| call.handle.clone())
+    }
+    pub(super) fn get_call(&self, key: RequestKey) -> Option<CallCancellation> {
         self.0.lock().unwrap().get(&key).cloned()
     }
     pub(super) fn cancel_route(&self, channel: u16, epoch: u32) {
@@ -43,18 +92,18 @@ impl RequestCancellations {
             channel,
             epoch,
         );
-        for ((c, e, _), handle) in self.0.lock().unwrap().iter() {
+        for ((c, e, _), call) in self.0.lock().unwrap().iter() {
             if (*c, *e) == (channel, epoch) {
-                handle.stop_terminal(TerminalCause::RouteClosed);
-                handle.cancel();
+                call.handle.stop_terminal(TerminalCause::RouteClosed);
+                call.handle.cancel();
             }
         }
     }
 
     pub(super) fn stop_all(&self, cause: TerminalCause) {
         crate::computer_capability::restore::cancel_late_fronting_all(self.namespace());
-        for handle in self.0.lock().unwrap().values() {
-            handle.stop_terminal(cause);
+        for call in self.0.lock().unwrap().values() {
+            call.handle.stop_terminal(cause);
         }
     }
 }
@@ -65,7 +114,7 @@ impl Drop for RequestCancellationGuard {
         // A reused correlation must not be removed by the older task's drop.
         if registry
             .get(&self.key)
-            .is_some_and(|handle| Arc::ptr_eq(&handle.0, &self.handle.0))
+            .is_some_and(|call| Arc::ptr_eq(&call.handle.0, &self.handle().0))
         {
             registry.remove(&self.key);
         }
