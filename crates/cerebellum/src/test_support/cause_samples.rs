@@ -23,6 +23,8 @@ fn with_current_message(name: &str, before: &str) -> String {
         return before.to_owned();
     }
     let mut error: ErrorBody = serde_json::from_str(before).unwrap();
+    // A changed decoder must not silently drop fields from the comparison.
+    assert_eq!(serde_json::to_string(&error).unwrap(), before, "{name}");
     error.message = CATCHING_UP_MESSAGE.to_owned();
     serde_json::to_string(&error).unwrap()
 }
