@@ -188,7 +188,7 @@ browser_sources = (
 dispatch_sources = (
     "lib.rs", "planes.rs", "runtime/*", "wire.rs", "tool_provider.rs", "tool_result*", "flat_tools.rs",
     "manifest.rs", "authorization.rs", "agent_grants*", "grant_enforcement.rs",
-    "permission*", "call_*", "blocking_permits.rs",
+    "permission*", "call_*",
     "budgets.rs", "consent*", "cingulate_client/*", "terminal_arbiter.rs",
     "ability/budgets.rs", "user_browser/budgets.rs",
     "browser/budgets.rs", "computer_capability/budgets.rs",
@@ -276,6 +276,25 @@ cerebellum = next((package for package in packages if package["name"] == "cerebe
 cerebellum_tests = {
     target["name"] for target in cerebellum["targets"] if "test" in target["kind"]
 }
+# These common helpers also exercise cerebellum's dispatch and lifecycle suites.
+core_lifecycle = {"runtime/clock.rs", "runtime/error.rs", "runtime/result_schema.rs"}
+core_dispatch = core_lifecycle | {"blocking_permits.rs", "call_context.rs", "call_queue.rs"}
+core_sources = {
+    path.removeprefix("crates/cerebellum-core/src/")
+    for path in files if path.startswith("crates/cerebellum-core/src/")
+}
+if core_sources & (core_dispatch | {"thread_entry.rs"}):
+    if cerebellum_tests:
+        selected_packages.add("cerebellum")
+        selected_suites.add(("cerebellum", "conformance"))
+if core_sources & core_dispatch:
+    selected_suites.update(("cerebellum", suite) for suite in (
+        "browser_own_golden", "browser_session_wire", "flow_live",
+    ) if suite in cerebellum_tests)
+if core_sources & core_lifecycle:
+    selected_suites.update(("cerebellum", suite) for suite in (
+        "scope_revocation_live", "shutdown_endings",
+    ) if suite in cerebellum_tests)
 all_cerebellum_suites = workspace_wide or "crates/cerebellum/Cargo.toml" in files
 for suite, patterns in standalone_sources.items():
     if suite in cerebellum_tests and (all_cerebellum_suites or any(

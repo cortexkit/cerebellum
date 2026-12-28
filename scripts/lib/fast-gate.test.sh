@@ -206,6 +206,11 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum-ability/src/helper_server/unix.rs ability_helper_signing || return 1
   expect_source_suites crates/cerebellum-ability/src/ical.rs || return 1
   expect_source_suites crates/cerebellum-core/src/private_fs.rs || return 1
+  expect_source_suites crates/cerebellum-core/src/call_queue.rs \
+    browser_own_golden browser_session_wire conformance flow_live it || return 1
+  expect_source_suites crates/cerebellum-core/src/runtime/clock.rs \
+    browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum-core/src/thread_entry.rs conformance it || return 1
   expect_source_suites scripts/fast-gate.sh || return 1
   expect_source_suites crates/cerebellum/tests/browser_session_wire.rs browser_session_wire it
 }

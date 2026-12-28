@@ -50,7 +50,6 @@ mod action_result_line;
 mod agent_data;
 pub mod agent_grants;
 pub mod authorization;
-mod blocking_permits;
 pub mod browser;
 mod browser_choice;
 pub mod browser_config;
@@ -104,10 +103,8 @@ pub mod browser_signed_in;
 pub mod browser_standing_grants;
 pub mod browser_type;
 pub mod budgets;
-mod call_context;
 #[cfg(test)]
 mod call_mode_tests;
-mod call_queue;
 mod call_record_supervisor;
 mod cancel_handle;
 pub mod capability;
@@ -230,7 +227,6 @@ mod test_browser;
 #[cfg(any(test, app_commands_test_support))]
 #[doc(hidden)]
 pub mod test_support;
-mod thread_entry;
 mod tool_display;
 mod tool_provider;
 mod tool_result;
@@ -304,6 +300,7 @@ pub use cancel_handle::{CancelHandle, CancelSignal};
 pub use capability::{handle_browser_status, handle_browser_status_for_identity};
 pub use cerebellum_core::config::{parse_config, Config, ConfigError, HealthConfig};
 pub use cerebellum_core::health::HealthState;
+use cerebellum_core::{blocking_permits, call_context, call_queue, thread_entry};
 // The observer lives behind a feature (not `cfg(test)`) because it now resides
 // in the cerebellum-core dependency: a `test` build of this crate does not
 // enable code in that dependency, so only the forwarded feature gates the seam.

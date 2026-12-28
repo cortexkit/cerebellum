@@ -15,19 +15,19 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The blocking-worker pool of one plane.
-pub(crate) struct PermitPool {
+pub struct PermitPool {
     permits: Arc<Semaphore>,
 }
 
 impl PermitPool {
-    pub(crate) fn new(size: usize) -> Self {
+    pub fn new(size: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(size)),
         }
     }
 
     /// One work permit and one release permit, taken together or not at all.
-    pub(crate) fn try_call(&self) -> Option<CallPermits> {
+    pub fn try_call(&self) -> Option<CallPermits> {
         let mut both = Arc::clone(&self.permits).try_acquire_many_owned(2).ok()?;
         let release = both.split(1)?;
         Some(CallPermits {
@@ -38,7 +38,7 @@ impl PermitPool {
 
     /// One work permit for a single blocking query outside a call's pair,
     /// such as a computer target-resolution query.
-    pub(crate) fn try_resolution(&self) -> Option<Arc<OwnedSemaphorePermit>> {
+    pub fn try_resolution(&self) -> Option<Arc<OwnedSemaphorePermit>> {
         Arc::clone(&self.permits)
             .try_acquire_owned()
             .ok()
@@ -47,7 +47,7 @@ impl PermitPool {
 
     /// Waits for one work permit. The pool's semaphore is never closed, so
     /// this only waits; the caller bounds the wait with its own deadline.
-    pub(crate) async fn acquire(&self) -> Arc<OwnedSemaphorePermit> {
+    pub async fn acquire(&self) -> Arc<OwnedSemaphorePermit> {
         Arc::new(
             Arc::clone(&self.permits)
                 .acquire_owned()
@@ -56,8 +56,8 @@ impl PermitPool {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn available(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn available(&self) -> usize {
         self.permits.available_permits()
     }
 }
@@ -66,20 +66,20 @@ impl PermitPool {
 /// jobs, which run one after another, and is returned only when the last job
 /// holding it really ends. The release permit moves into the held-input
 /// release job, if the call registers one.
-pub(crate) struct CallPermits {
+pub struct CallPermits {
     _work: Arc<OwnedSemaphorePermit>,
     release: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 impl CallPermits {
-    pub(crate) fn take_release(&self) -> Option<OwnedSemaphorePermit> {
+    pub fn take_release(&self) -> Option<OwnedSemaphorePermit> {
         self.release.lock().unwrap().take()
     }
 }
 
 /// Let other async tasks run while this caller completes a synchronous store
 /// operation. Current-thread and non-async callers run the operation inline.
-pub(crate) fn block_in_place_if_supported<T>(work: impl FnOnce() -> T) -> T {
+pub fn block_in_place_if_supported<T>(work: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
         _ => work(),

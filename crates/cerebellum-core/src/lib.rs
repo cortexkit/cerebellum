@@ -27,6 +27,9 @@
 #![forbid(unsafe_code)]
 
 pub mod activity;
+pub mod blocking_permits;
+pub mod call_context;
+pub mod call_queue;
 pub mod clock;
 pub mod config;
 pub mod consent;
@@ -40,5 +43,7 @@ pub mod journal;
 pub mod platform_dirs;
 pub mod principal;
 pub mod private_fs;
+pub mod runtime;
 pub mod serde_base64;
+pub mod thread_entry;
 pub mod vision;

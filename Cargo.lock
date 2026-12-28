@@ -497,8 +497,10 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-jsonc",
+ "subc-os",
  "subc-protocol",
  "subc-uptime",
+ "tokio",
 ]
 
 [[package]]

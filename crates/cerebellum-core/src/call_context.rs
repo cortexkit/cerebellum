@@ -15,15 +15,15 @@ tokio::task_local! {
     /// The in-flight guard of the inbound call this task serves. Absent on
     /// tasks that serve no inbound call, such as a pending reply written
     /// after its call returned.
-    pub(crate) static ROUTE_GUARD: Arc<cerebellum_core::dispatch::InFlightGuard>;
+    pub static ROUTE_GUARD: Arc<crate::dispatch::InFlightGuard>;
     /// The validated key identifying the tool call that initiated this request.
-    pub(crate) static CALL_KEY: String;
+    pub static CALL_KEY: String;
     /// Admission lookups spend the same action budget as dispatch, rather than
     /// acquiring a fresh timeout near the end of a call.
-    pub(crate) static CALL_DEADLINE: tokio::time::Instant;
+    pub static CALL_DEADLINE: tokio::time::Instant;
 }
 
 /// The key of the tool call this task serves, when it serves one.
-pub(crate) fn current_call_key() -> Option<String> {
+pub fn current_call_key() -> Option<String> {
     CALL_KEY.try_with(Clone::clone).ok()
 }

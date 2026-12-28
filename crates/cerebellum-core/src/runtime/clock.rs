@@ -7,7 +7,7 @@ tokio::task_local! {
     static PARKED: Arc<Mutex<Duration>>;
 }
 
-pub(crate) fn scope_park_clock<T>(
+pub fn scope_park_clock<T>(
     parked: Arc<Mutex<Duration>>,
     future: impl std::future::Future<Output = T>,
 ) -> impl std::future::Future<Output = T> {
@@ -16,7 +16,7 @@ pub(crate) fn scope_park_clock<T>(
 
 /// Adds the time a call spends waiting on a person to its work deadline.
 /// Taken on the async side where a consent wait begins; dropped when it ends.
-pub(crate) struct ParkClock {
+pub struct ParkClock {
     parked: Arc<Mutex<Duration>>,
     since: Instant,
 }
@@ -29,7 +29,7 @@ impl Drop for ParkClock {
 
 /// Start counting a consent wait against the current call, if it has a work
 /// context.
-pub(crate) fn park_clock() -> Option<ParkClock> {
+pub fn park_clock() -> Option<ParkClock> {
     PARKED
         .try_with(|parked| ParkClock {
             parked: Arc::clone(parked),
@@ -44,18 +44,18 @@ pub fn wall_clock_ms_for_test() -> u64 {
     wall_clock_ms()
 }
 
-pub(crate) fn wall_clock_ms() -> u64 {
+pub fn wall_clock_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
 }
 
-pub(crate) mod nonzero {
+pub mod nonzero {
     //! Wall-clock readings that reserve zero for missing observations.
 
     /// Wall-clock Unix milliseconds, never 0 so that 0 can mean "never".
-    pub(crate) fn wall_clock_ms() -> u64 {
+    pub fn wall_clock_ms() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
