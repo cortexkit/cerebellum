@@ -98,6 +98,27 @@ public static class CaptureLoginHttpsFixture
   });
 </script>";
 
+    // A new document is not a cache hit. Chrome may restore the user name in it;
+    // report that navigation separately and never clear a restored password.
+    private static readonly string KeptPage = FormlessPage + @"
+<script>
+  if (performance.getEntriesByType('navigation')[0].type === 'back_forward') {
+    let passwordRestored = false;
+    const checkReload = () => {
+      passwordRestored ||= pass.value.length !== 0;
+      user.value = '';
+    };
+    checkReload();
+    document.addEventListener('DOMContentLoaded', checkReload);
+    addEventListener('pageshow', () => {
+      checkReload();
+      const why = performance.getEntriesByType('navigation')[0].notRestoredReasons;
+      report.textContent = passwordRestored ? 'Fixture password restored' :
+        'Fixture page loaded anew: ' + JSON.stringify(why && why.reasons);
+    });
+  }
+</script>";
+
     // The answer goes into a frame, so the form stays on the page and a second press
     // would arrive as well.
     private const string SignInPage = @"<!doctype html>
@@ -245,7 +266,7 @@ public static class CaptureLoginHttpsFixture
                         else if (request.StartsWith("GET /fill-kept ", StringComparison.Ordinal))
                         {
                             // Chrome may keep only a page that allows storing.
-                            body = FormlessPage;
+                            body = KeptPage;
                             cache = "no-cache";
                         }
                         else if (request.StartsWith("GET /fill-restored", StringComparison.Ordinal))
