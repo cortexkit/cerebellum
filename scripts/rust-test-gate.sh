@@ -288,6 +288,8 @@ start_parallel_phase "Windows test list names existing tests" \
   bash -c 'python3 scripts/lib/windows-cases-scan.test.py && python3 scripts/lib/windows-cases-scan.py .'
 start_parallel_phase "false tests stop scripts under macOS's bash 3.2 too" \
   bash -c 'python3 scripts/lib/bare-test-scan.test.py && python3 scripts/lib/bare-test-scan.py .'
+start_parallel_phase "nounset scripts fail closed on EXIT" \
+  bash -c 'bash scripts/lib/fail-closed-exit.test.sh && python3 scripts/lib/fail-closed-exit-scan.py .'
 wait_parallel_phases
 
 # Mach-O linking and ad-hoc signing require macOS. Keep this phase separate
