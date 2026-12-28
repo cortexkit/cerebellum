@@ -138,12 +138,6 @@ pub struct Replies {
     address: String,
     /// Where the note of the answered emails lies.
     notes: PathBuf,
-    /// What the restarts of Mail would write into the module's journal.
-    #[cfg_attr(
-        test,
-        allow(dead_code, reason = "only the attended program restarts Mail")
-    )]
-    restarts: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Replies {
@@ -200,7 +194,6 @@ impl Replies {
             worker: mail.worker(),
             address: mail.address().to_owned(),
             notes,
-            restarts: Arc::default(),
         })
     }
 
@@ -345,9 +338,7 @@ fn session() -> AcceptedBindFacts {
 mod in_mail {
     use super::super::message::{BeforeSend, Logged, Seen};
     use super::*;
-    use crate::ability_use::host_command::mail::{
-        native::Native, native_restart::NativeMail, removal, send,
-    };
+    use crate::ability_use::host_command::mail::{connect_restarts, native::Native, removal, send};
 
     /// What the reply did in Mail.
     pub struct InMail {
@@ -389,10 +380,7 @@ mod in_mail {
         pub fn may_restart_mail(&self, nobody_there: Duration) {
             let restarts = &self.planes.management.abilities.email_rules.restarts;
             restarts.shorten_for_attended_check(nobody_there);
-            let rows = Arc::clone(&self.restarts);
-            let journal = Arc::new(move |row| locked(&rows).push(row));
-            restarts.connect(Arc::new(NativeMail::default()), journal);
-            restarts.resume();
+            connect_restarts(restarts, &self.planes.activity);
         }
 
         /// Why Mail wouldn't be restarted at this moment.
@@ -401,8 +389,25 @@ mod in_mail {
             restarts.possible().err().map(|unmet| format!("{unmet:?}"))
         }
 
-        pub fn restarts(&self) -> Vec<Value> {
-            locked(&self.restarts).clone()
+        pub fn restarts(&self) -> Result<Vec<Value>, String> {
+            let mut rows = Vec::new();
+            for line in self.planes.activity_lines_for_test().lines() {
+                let row: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
+                if row["what"] == "mail_restart" {
+                    rows.push(row);
+                }
+            }
+            Ok(rows)
+        }
+
+        /// The activity log doesn't keep restart durations. Compare the saved
+        /// request time with the new Mail process's start time instead.
+        pub fn away_ms(&self, started_us: u64) -> Result<Option<u64>, String> {
+            let restarts = &self.planes.management.abilities.email_rules.restarts;
+            Ok(restarts
+                .requested_ms_for_probe()
+                .map_err(|error| error.to_string())?
+                .and_then(|asked| (started_us / 1_000).checked_sub(asked)))
         }
 
         /// Remove what the replies left in Mail's list of signatures. The module

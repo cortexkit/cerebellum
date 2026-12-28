@@ -98,19 +98,23 @@ public static class CaptureLoginHttpsFixture
   });
 </script>";
 
-    // Chrome can also load this page anew when the tab goes back to it. It puts back the
-    // user name then, which is no copy of the filled page. So the page empties its fields
-    // and says why Chrome kept no copy.
+    // A new document is not a cache hit. Chrome may restore the user name in it;
+    // report that navigation separately and never clear a restored password.
     private static readonly string KeptPage = FormlessPage + @"
 <script>
   if (performance.getEntriesByType('navigation')[0].type === 'back_forward') {
-    const empty = () => { user.value = ''; pass.value = ''; };
-    empty();
-    document.addEventListener('DOMContentLoaded', empty);
+    let passwordRestored = false;
+    const checkReload = () => {
+      passwordRestored ||= pass.value.length !== 0;
+      user.value = '';
+    };
+    checkReload();
+    document.addEventListener('DOMContentLoaded', checkReload);
     addEventListener('pageshow', () => {
-      empty();
+      checkReload();
       const why = performance.getEntriesByType('navigation')[0].notRestoredReasons;
-      report.textContent = 'Fixture page loaded anew: ' + JSON.stringify(why && why.reasons);
+      report.textContent = passwordRestored ? 'Fixture password restored' :
+        'Fixture page loaded anew: ' + JSON.stringify(why && why.reasons);
     });
   }
 </script>";

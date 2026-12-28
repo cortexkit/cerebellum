@@ -125,8 +125,14 @@ impl Probe {
             sleep(ONLY_ONE);
         }
         // The row is written after the call has its answer.
-        seen.rows = replies.restarts();
-        self.line(format!("  rows for the journal: {:?}", seen.rows))?;
+        seen.rows = replies.restarts().map_err(Stop::Failed)?;
+        if self.process != before.0 {
+            seen.away_ms = replies
+                .away_ms(self.process.started())
+                .map_err(Stop::Failed)?;
+        }
+        self.line(format!("  restart time in ms: {:?}", seen.away_ms))?;
+        self.line(format!("  rows in the activity log: {:?}", seen.rows))?;
         seen.sent = Some((before.2, arrived()?));
         seen.contents = before.1.zip(self.contents());
         seen.in_front = in_front.zip(cerebellum_macos::frontmost_process_id());
