@@ -45,4 +45,6 @@ cortexkit-lease = "=0.1.16"
 subc-os = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
+# The private-file tests create a junction. They also run without the desktop crate.
+cerebellum-windows = { path = "../cerebellum-windows", features = ["spawn-test-fixtures"] }
 cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }
