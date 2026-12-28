@@ -15,10 +15,8 @@ x11-test-support = []
 name = "cerebellum_linux"
 path = "src/lib.rs"
 
-[dependencies]
-libc = "0.2"
-
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 sha2 = { workspace = true }
 md-5 = "=0.10.6"
 jpeg-encoder = "=0.6.1"
@@ -30,6 +28,10 @@ tokio = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { version = "=6.3.0", default-features = false, features = ["service", "tokio"] }
+
+# The procfs parser tests also check native error codes on other systems.
+[target.'cfg(not(target_os = "linux"))'.dev-dependencies]
+libc = "0.2"
 
 [[example]]
 name = "eds_desk_probe"
