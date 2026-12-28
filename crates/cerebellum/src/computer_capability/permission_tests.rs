@@ -61,9 +61,13 @@ fn context(state: PermissionLiveness) -> CapabilityAdvertisementContext {
             #[cfg(windows)]
             windows_app_state_review_revision: pin.clone(),
             #[cfg(windows)]
+            windows_element_addressed_review_revision: pin.clone(),
+            #[cfg(windows)]
             windows_fronting_review_revision: pin.clone(),
             #[cfg(windows)]
             windows_input_bracket_review_revision: pin.clone(),
+            #[cfg(windows)]
+            windows_takeover_review_revision: pin.clone(),
             release_signing_topology_revision: pin,
             vocabulary_digests: VocabularyDigestInputs {
                 manifest_digest: digest.clone(),
@@ -490,7 +494,10 @@ mod wire {
             "type",
             "keys",
             "press_element",
+            "press_point",
+            "write_text",
             "takeover_move",
+            #[cfg(target_os = "macos")]
             "takeover_drag",
             "takeover_scroll",
         ] {
@@ -501,6 +508,20 @@ mod wire {
                 PermissionLiveness::Unavailable,
             )
             .await;
+        }
+        // Windows withholds button-down gestures before the permission check,
+        // even in a build that offers pointer movement and scrolling.
+        #[cfg(windows)]
+        for action in ["computer.takeover_click", "computer.takeover_drag"] {
+            let context = context(PermissionLiveness::Unavailable);
+            assert_eq!(
+                crate::windows_desktop::blocked(&context, action),
+                Some(crate::windows_desktop::BUTTON_RECOVERY_UNMEASURED)
+            );
+            assert!(!crate::computer_release_evidence(&context)
+                .gate_admitted_capabilities
+                .iter()
+                .any(|id| id == action));
         }
     }
 
