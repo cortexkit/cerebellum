@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Keep the five call task-locals writable only through the call-scope owner."""
+
+import importlib.util
+from pathlib import Path
+import sys
+
+# Share the Rust lexer, but scan all source rather than its test-only regions.
+sys.dont_write_bytecode = True
+LEXER_PATH = Path(__file__).with_name("durable-journal-scan.py")
+SPEC = importlib.util.spec_from_file_location("durable_journal_scan", LEXER_PATH)
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError(f"could not load shared Rust source scanner at {LEXER_PATH}")
+RUST = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(RUST)
+
+OWNER = Path("crates/cerebellum/src/terminal_arbiter.rs")
+SLOT_PATHS = (
+    "CALL_TERMINAL",
+    "CURRENT_CALL",
+    "crate::computer_capability::call::DESKTOP_CALL",
+    "crate::user_browser::call::CHROME_CALL",
+    "crate::ability::call::ABILITY_CALL",
+)
+SLOTS = tuple(path.rsplit("::", 1)[-1] for path in SLOT_PATHS)
+INSTALLERS = {"scope_call": "scope", "scope_call_sync": "sync_scope"}
+OPENERS = {"(", "[", "{"}
+
+
+def words_of(tokens):
+    # A literal is neither punctuation nor an identifier, even if its text is.
+    return [text if kind != "lit" else "<literal>" for kind, text, _ in tokens]
+
+
+# Only this list of slots may reach the recursive installer. Pin the recursion
+# too, so checking the list cannot pass if the macro stops nesting all of it.
+OWNER_MACRO = words_of(RUST.tokenize("""
+macro_rules! call_scope {
+    ($method:ident, $terminal:ident, $work:expr) => {
+        call_scope!(@nest $method, $terminal, $work;
+            """ + ", ".join(SLOT_PATHS) + """)
+    };
+    (@nest $method:ident, $terminal:ident, $work:expr; $last:path) => {
+        $last.$method($terminal, $work)
+    };
+    (@nest scope, $terminal:ident, $work:expr; $first:path, $($rest:path),+) => {
+        $first.scope($terminal.clone(), call_scope!(@nest scope, $terminal, $work; $($rest),+))
+    };
+    (@nest sync_scope, $terminal:ident, $work:expr; $first:path, $($rest:path),+) => {
+        $first.sync_scope($terminal.clone(), || call_scope!(@nest sync_scope, $terminal, $work; $($rest),+))
+    };
+}
+"""))
+
+
+def level_indices(tokens, words, start, end):
+    """Visit one delimiter level, including the opening token of each group."""
+    while start < end:
+        yield start
+        if words[start] in OPENERS:
+            start = RUST._matching(tokens, start)
+        start += 1
+
+
+def owner_uses(tokens, words, report):
+    """Return the allowed slot and macro tokens in the sole owner file."""
+    allowed = set()
+    top = list(level_indices(tokens, words, 0, len(words)))
+    macros = [i for i in top if words[i:i + 3] == ["macro_rules", "!", "call_scope"]]
+    if len(macros) != 1:
+        report(macros[0] if macros else 0, "expected one call_scope! definition")
+    else:
+        start = macros[0]
+        end = start + len(OWNER_MACRO)
+        if words[start:end] == OWNER_MACRO:
+            allowed.update(range(start, end))
+        else:
+            report(start, "call_scope! must nest exactly these slots in order for scope "
+                   f"and sync_scope: {', '.join(SLOTS)}")
+
+    for name, method in INSTALLERS.items():
+        functions = [i for i in top if words[i:i + 2] == ["fn", name]]
+        if len(functions) != 1:
+            report(functions[0] if functions else 0, f"expected one {name} function")
+            continue
+        start = functions[0]
+        body = next((i for i in top if i > start and words[i] in ("{", ";")), None)
+        if body is None or words[body] != "{":
+            report(start, f"missing body of {name}")
+            continue
+        end = RUST._matching(tokens, body)
+        calls = [i for i in range(body + 1, end) if words[i] == "call_scope"]
+        if (len(calls) != 1 or words[calls[0] - 1] == ":"
+                or not any(words[calls[0] + 1:calls[0] + 5] == ["!", opener, method, ","]
+                           for opener in OPENERS)):
+            report(start, f"expected one call_scope!({method}, ...) in {name}")
+        else:
+            allowed.add(calls[0])
+    return allowed
+
+
+def imported_slots(tokens, words, start):
+    # A use tree has only identifiers and these separators. Stop at other
+    # punctuation so an impl Trait `use<...>` is not mistaken for an import.
+    end = start + 1
+    while end < len(words) and (
+            tokens[end][0] == "ident" or words[end] in {":", ",", "{", "}", "*"}):
+        end += 1
+    if words[end:end + 1] == [";"]:
+        for i in range(start + 1, end):
+            if words[i] in SLOTS and words[i - 1] != "as" and words[i + 1] in {",", "}", ";"}:
+                yield i
+
+
+def declared_slots(tokens, words, start):
+    if words[start:start + 5] != ["tokio", ":", ":", "task_local", "!"]:
+        return
+    # Accept ::tokio and tokio, but not another module's path to tokio.
+    if start >= 3 and words[start - 2:start] == [":", ":"] and tokens[start - 3][0] == "ident":
+        return
+    opener = start + 5
+    if opener >= len(words) or words[opener] not in OPENERS:
+        return
+    end = RUST._matching(tokens, opener)
+    for i in level_indices(tokens, words, opener + 1, end):
+        if (words[i] == "static" and i + 2 < end
+                and words[i + 1] in SLOTS and words[i + 2] == ":"):
+            yield i + 1
+
+
+def scan(root):
+    paths = sorted(root.glob("crates/*/src/**/*.rs"))
+    if not paths:
+        print("crates:1: no Rust source found under crates/*/src", file=sys.stderr)
+        return 1
+    declarations = {name: [] for name in SLOTS}
+    errors = []
+    for path in paths:
+        relative = path.relative_to(root)
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            errors.append(f"{relative}:1: could not read Rust source: {error}")
+            continue
+        if relative != OWNER and not any(name in source for name in (*SLOTS, "call_scope")):
+            continue
+        tokens = RUST.tokenize(source)
+        words = words_of(tokens)
+
+        def report(index, message):
+            line = tokens[index][2] if tokens else 1
+            errors.append(f"{relative}:{line}: {message}")
+
+        allowed = owner_uses(tokens, words, report) if relative == OWNER else set()
+        for i, word in enumerate(words):
+            if word == "use":
+                allowed.update(imported_slots(tokens, words, i))
+            elif word == "tokio":
+                for slot in declared_slots(tokens, words, i):
+                    declarations[words[slot]].append(f"{relative}:{tokens[slot][2]}")
+                    allowed.add(slot)
+
+        for i, word in enumerate(words):
+            if i in allowed:
+                continue
+            if word == "call_scope":
+                report(i, "call_scope! is private to the two call-scope installers")
+            elif word in SLOTS and words[i + 1:i + 4] not in (
+                    [".", "with", "("], [".", "try_with", "("]):
+                report(i, f"unexpected use of {word}; outside call_scope! only its "
+                       "declaration, unaliased imports and .with()/.try_with() reads are allowed")
+
+    if not (root / OWNER).is_file():
+        errors.append(f"{OWNER}:1: missing call-scope owner")
+    for name, locations in declarations.items():
+        if not locations:
+            errors.append(f"{OWNER}:1: missing tokio::task_local! declaration for {name}")
+        for location in locations[1:]:
+            errors.append(f"{location}: duplicate tokio::task_local! declaration for {name} "
+                          f"(first at {locations[0]})")
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        return 1
+    print(f"Call-scope scan passed: {len(SLOTS)} slots, 2 installers, {len(paths)} Rust source files")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(f"usage: {Path(sys.argv[0]).name} ROOT")
+    sys.exit(scan(Path(sys.argv[1])))

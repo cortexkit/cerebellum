@@ -269,6 +269,8 @@ start_parallel_phase "no test requests macOS permissions" check_tests_do_not_req
 start_parallel_phase "only allowlisted .cortexkit paths are tracked" \
   bash -c 'scripts/check-cortexkit-layout.test.sh >/dev/null && scripts/check-cortexkit-layout.sh'
 start_parallel_phase "test and script ck-* executions use ckdev names" check_test_binaries_use_ckdev_names
+start_parallel_phase "only call-scope owners install call slots" \
+  bash -c 'python3 scripts/lib/call-scope-scan.test.py && python3 scripts/lib/call-scope-scan.py .'
 start_parallel_phase "scripts/module-wiring-gate.sh" ./scripts/module-wiring-gate.sh
 start_parallel_phase "scripts/watch-ci.test.sh" scripts/watch-ci.test.sh
 start_parallel_phase "scripts/install-extension.test.sh" scripts/install-extension.test.sh

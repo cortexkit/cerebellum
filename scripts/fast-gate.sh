@@ -312,7 +312,7 @@ start_static_phase "extension changes raise its revision" \
   bash -c 'scripts/extension-revision-check.test.sh && scripts/extension-revision-check.sh'
 start_static_phase "ability reader rehearsal checks" bash scripts/desk-build-abilities.sh --self-test
 start_static_phase "module wiring: scripts/module-wiring-gate.sh" ./scripts/module-wiring-gate.sh
-# The full gate's test-code source scans take seconds and catch defects no
+# The full gate's source scans take seconds and catch defects no
 # compiler or test sees (a ck-* spawn from a test went unnoticed for days
 # because only the full gate ran this). Each scan first proves it detects its
 # planted offenders, then scans the tree.
@@ -322,6 +322,8 @@ start_static_phase "no test requests macOS permissions" \
   bash -c 'scripts/lib/mac-permission-request-scan.test.sh >/dev/null && python3 scripts/lib/mac-permission-request-scan.py .'
 start_static_phase "test and script ck-* executions use ckdev names" \
   bash -c 'scripts/lib/ckdev-naming-scan.test.sh >/dev/null && python3 scripts/lib/ckdev-naming-scan.py .'
+start_static_phase "only call-scope owners install call slots" \
+  bash -c 'python3 scripts/lib/call-scope-scan.test.py && python3 scripts/lib/call-scope-scan.py .'
 start_static_phase "only allowlisted .cortexkit paths are tracked" \
   bash -c 'scripts/check-cortexkit-layout.test.sh >/dev/null && scripts/check-cortexkit-layout.sh'
 start_static_phase "release manifest format ceilings" bash scripts/release/verify-assets.test.sh

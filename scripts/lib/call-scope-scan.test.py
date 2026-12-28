@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Exercise the call-scope scanner's CLI with isolated Rust source trees."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCANNER = Path(__file__).with_name("call-scope-scan.py")
+OWNER = "crates/cerebellum/src/terminal_arbiter.rs"
+READER = "crates/another-crate/src/platform/nested/reader.rs"
+ABILITY = "crates/cerebellum/src/ability/call.rs"
+
+OWNER_SOURCE = """\
+use cerebellum_core::call::CURRENT_CALL;
+use std::sync::Arc;
+
+pub struct TerminalArbiter;
+tokio :: task_local ! { pub static CALL_TERMINAL: Arc<TerminalArbiter>; }
+
+macro_rules! call_scope {
+    ($method:ident, $terminal:ident, $work:expr) => {
+        call_scope!(@nest $method, $terminal, $work;
+            CALL_TERMINAL, /* keep the list together /* even here */ */ CURRENT_CALL,
+            crate::computer_capability::call::DESKTOP_CALL,
+            crate::user_browser::call::CHROME_CALL,
+            crate :: ability :: call :: ABILITY_CALL)
+    };
+    (@nest $method:ident, $terminal:ident, $work:expr; $last:path) => {
+        $last.$method($terminal, $work)
+    };
+    (@nest scope, $terminal:ident, $work:expr; $first:path, $($rest:path),+) => {
+        $first.scope($terminal.clone(), call_scope!(@nest scope, $terminal, $work; $($rest),+))
+    };
+    (@nest sync_scope, $terminal:ident, $work:expr; $first:path, $($rest:path),+) => {
+        $first.sync_scope($terminal.clone(), || call_scope!(@nest sync_scope, $terminal, $work; $($rest),+))
+    };
+}
+
+pub(crate) fn scope_call<T>(terminal: Arc<TerminalArbiter>, future: impl std::future::Future<Output = T>)
+    -> impl std::future::Future<Output = T> {
+    Box::pin(call_scope! (scope, terminal, future))
+}
+pub(crate) fn scope_call_sync<T>(terminal: Arc<TerminalArbiter>, work: impl FnOnce() -> T) -> T {
+    call_scope! /* install from the synchronous entry point */ (sync_scope, terminal, work)
+}
+"""
+
+
+class CallScopeScanTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        fixture = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+
+    def write(self, path, source):
+        path = self.root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+
+    def complete_tree(self):
+        self.write(OWNER, OWNER_SOURCE)
+        for path, name in (
+            ("crates/cerebellum-core/src/call.rs", "CURRENT_CALL"),
+            ("crates/cerebellum/src/computer_capability/call.rs", "DESKTOP_CALL"),
+            ("crates/cerebellum/src/user_browser/call.rs", "CHROME_CALL"),
+            (ABILITY, "ABILITY_CALL"),
+        ):
+            self.write(path, f"::tokio::task_local! {{ pub(crate) static {name}: usize; }}\n")
+
+    def scan(self):
+        return subprocess.run([sys.executable, str(SCANNER), str(self.root)],
+                              capture_output=True, text=True, timeout=30)
+
+    def assert_rejected(self, message):
+        result = self.scan()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(message, result.stderr)
+
+    def test_owner_and_unaliased_reads_pass(self):
+        self.complete_tree()
+        self.write(READER, '''\
+#[cfg(target_os = "windows")]
+mod windows {
+    use cerebellum_core::{call::{CURRENT_CALL,}};
+    fn current() { let _ = CURRENT_CALL /* read */ . try_with(|value| *value); }
+    const DOC: &str = r#" CURRENT_CALL.scope(); call_scope!() "#;
+    /* DESKTOP_CALL.sync_scope(); /* nested comment */ */
+}
+#[cfg(test)]
+mod tests {
+    fn check() { cerebellum_core::call::r#CURRENT_CALL.with(|_| ()); }
+}
+''')
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("5 slots, 2 installers, 6 Rust source files", result.stdout)
+
+    def test_empty_tree_fails(self):
+        self.assert_rejected("crates:1: no Rust source found")
+
+    def test_omitted_slot_declaration_fails(self):
+        self.complete_tree()
+        (self.root / ABILITY).unlink()
+        self.assert_rejected(f"{OWNER}:1: missing tokio::task_local! declaration for ABILITY_CALL")
+
+    def test_duplicate_slot_declaration_fails(self):
+        self.complete_tree()
+        self.write(READER, "tokio::task_local! { static CURRENT_CALL: usize; }\n")
+        self.assert_rejected("duplicate tokio::task_local! declaration for CURRENT_CALL")
+
+    def test_omitted_macro_slot_fails(self):
+        self.complete_tree()
+        self.write(OWNER, OWNER_SOURCE.replace(",\n            crate :: ability :: call :: ABILITY_CALL", ""))
+        self.assert_rejected("call_scope! must nest exactly these slots in order")
+
+    def test_aliased_import_fails(self):
+        self.complete_tree()
+        self.write(READER, "\nuse cerebellum_core::call::{CURRENT_CALL /* alias */ as Call};\n")
+        self.assert_rejected(f"{READER}:2: unexpected use of CURRENT_CALL")
+
+    def test_direct_rescope_in_owner_fails(self):
+        self.complete_tree()
+        extra = "fn bypass(value: Arc<TerminalArbiter>) { CALL_TERMINAL.sync_scope(value, || ()); }\n"
+        self.write(OWNER, OWNER_SOURCE + extra)
+        line = len(OWNER_SOURCE.splitlines()) + 1
+        self.assert_rejected(f"{OWNER}:{line}: unexpected use of CALL_TERMINAL")
+
+    def test_unexpected_macro_call_in_owner_fails(self):
+        self.complete_tree()
+        self.write(OWNER, OWNER_SOURCE + "fn bypass() { call_scope!(sync_scope, terminal, work); }\n")
+        self.assert_rejected("call_scope! is private to the two call-scope installers")
+
+    def test_single_pair_must_use_the_corresponding_methods(self):
+        self.complete_tree()
+        self.write(OWNER, OWNER_SOURCE.replace("(sync_scope, terminal, work)", "(scope, terminal, work)"))
+        self.assert_rejected("expected one call_scope!(sync_scope, ...) in scope_call_sync")
+
+    def test_slot_cannot_escape_through_other_expressions(self):
+        self.complete_tree()
+        for statement in (
+            "let alias = &cerebellum_core::call::CURRENT_CALL;",
+            "cerebellum_core::call::CURRENT_CALL = value;",
+            "install(cerebellum_core::call::CURRENT_CALL, value);",
+            "install!(cerebellum_core::call::CURRENT_CALL, value);",
+            "cerebellum_core::call::CURRENT_CALL\n    .scope(value, future);",
+            "tokio::task::LocalKey::sync_scope(&cerebellum_core::call::r#CURRENT_CALL, value, work);",
+        ):
+            with self.subTest(statement=statement):
+                self.write(READER, f"#[cfg(test)]\nfn bypass() {{\n    {statement}\n}}\n")
+                self.assert_rejected(f"{READER}:3: unexpected use of CURRENT_CALL")
+
+
+if __name__ == "__main__":
+    unittest.main()
