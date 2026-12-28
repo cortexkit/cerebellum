@@ -98,7 +98,7 @@ fn schema_declaration() -> Value {
     fn bounded_approval(
         title: &str,
         description: &str,
-        order: Value,
+        choices: [Value; 2],
         default: Value,
         safety: Value,
     ) -> Value {
@@ -106,9 +106,11 @@ fn schema_declaration() -> Value {
             field("string", title, description, default, ApplyKind::Live),
             "simple",
         );
-        directed(&mut value, order.clone());
+        // The approval card shows the title. Compare the stored values so that
+        // changing a title cannot change which choice is more restrictive.
+        directed(&mut value, json!(choices.each_ref().map(|c| &c["const"])));
         value["x-ck-safety"] = safety;
-        value["enum"] = order;
+        value["oneOf"] = json!(choices);
         value
     }
     // Limits a setting to the systems where it does anything; apps hide it elsewhere.
@@ -136,7 +138,11 @@ fn schema_declaration() -> Value {
         json!("background"),
         Live,
     );
-    app_use["enum"] = json!(AppUse::ALLOWED);
+    app_use["oneOf"] = json!([
+        {"const": AppUse::Background.as_str(), "title": "Keep apps in the background"},
+        {"const": AppUse::Foreground.as_str(), "title": "Let Fonsos bring apps to the front"}
+    ]);
+    // The display order here is the reverse of the protection order.
     directed(&mut app_use, json!(["foreground", "background"]));
     let each_app = ("each_app", "Each new app asks you");
     let computer_use = json!({
@@ -146,7 +152,10 @@ fn schema_declaration() -> Value {
         "app_approval": bounded_approval(
             "App approval",
             "Choose whether each app asks or signed apps are allowed without asking. Terminal apps always ask.",
-            json!(["signed_apps", "each_app"]),
+            [
+                json!({"const": "signed_apps", "title": "Let Fonsos use signed apps without asking"}),
+                json!({"const": "each_app", "title": "Ask for each app"}),
+            ],
             json!("each_app"),
             safety_presets([("signed_apps", "Signed apps don't ask"), each_app, each_app, each_app]),
         ),
@@ -161,7 +170,10 @@ fn schema_declaration() -> Value {
         properties["takeover_approval"] = bounded_approval(
             "Takeover approval",
             "Choose whether using your mouse in an app asks for every action or every 30 minutes.",
-            json!(["timed", "each_action"]),
+            [
+                json!({"const": "timed", "title": "Allow up to 30 minutes in one app"}),
+                json!({"const": "each_action", "title": "Ask for each action"}),
+            ],
             json!("timed"),
             safety_presets([
                 timed,
@@ -248,6 +260,10 @@ fn schema_declaration() -> Value {
     directed(&mut browser_mode, json!(["automatic", "off"]));
     let each_site = ("each_site", "Each new website asks you");
     let each_chrome_site = ("each_site", "Each new website in your Chrome asks you");
+    let website_choices = [
+        json!({"const": "all_sites", "title": "Offer one approval for all public websites"}),
+        json!({"const": "each_site", "title": "Ask for each website"}),
+    ];
     // The person now decides this once, in the settings of Approvals. The
     // value still counts with an Approvals that has no such setting. It stays
     // out of the safety levels, which can't write a hidden setting.
@@ -270,27 +286,24 @@ fn schema_declaration() -> Value {
         "by_level",
         "Approve Browse, Edit or Full site access as needed",
     );
-    let mut website_access = bounded_approval(
+    let website_access = bounded_approval(
         "Website access per approval",
         "Choose how much access to offer when a Fonso asks to use a website.",
-        json!([full_site.0, by_level.0]),
+        [
+            json!({
+                "const": full_site.0,
+                "title": "Full site access",
+                "description": "One approval covers lasting changes and submitting forms, including sign-in and payment forms."
+            }),
+            json!({
+                "const": by_level.0,
+                "title": "Ask by level",
+                "description": "Ask for Browse, Edit or Full site access as needed."
+            }),
+        ],
         json!(full_site.0),
         safety_presets([full_site, full_site, by_level, by_level]),
     );
-    // Titled constants replace the enum without changing the saved values or their order.
-    website_access.as_object_mut().unwrap().remove("enum");
-    website_access["oneOf"] = json!([
-        {
-            "const": full_site.0,
-            "title": "Full site access",
-            "description": "One approval covers lasting changes and submitting forms, including sign-in and payment forms."
-        },
-        {
-            "const": by_level.0,
-            "title": "Ask by level",
-            "description": "Ask for Browse, Edit or Full site access as needed."
-        }
-    ]);
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Browser and desktop control",
@@ -306,7 +319,7 @@ fn schema_declaration() -> Value {
                 "website_approval": bounded_approval(
                     "Website approval",
                     "Choose whether one approval covers public websites or each website asks separately.",
-                    json!(["all_sites", "each_site"]),
+                    website_choices.clone(),
                     json!("each_site"),
                     safety_presets([
                         ("all_sites", "All public websites up to Edit; Full site access only on named sites"),
@@ -328,7 +341,7 @@ fn schema_declaration() -> Value {
                 "website_approval": bounded_approval(
                     "Website approval in your Chrome tabs",
                     "Choose whether one approval covers public websites in tabs you hand over or each website asks separately.",
-                    json!(["all_sites", "each_site"]),
+                    website_choices,
                     json!("each_site"),
                     safety_presets([
                         ("all_sites", "Your Chrome: all public websites up to Edit; Full only on named sites"),

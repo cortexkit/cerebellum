@@ -131,14 +131,10 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
         assert_eq!(leaf["x-ck-apply"], "live");
         assert_eq!(leaf["default"], default);
         assert_eq!(leaf["x-ck-safety"], presets, "{group}.{name}");
-        if (group, name) == ("approvals", "website_access") {
-            let choices = leaf["oneOf"].as_array().unwrap();
-            let values: Vec<_> = choices.iter().map(|choice| &choice["const"]).collect();
-            assert_eq!(json!(values), order);
-            assert!(leaf.get("enum").is_none());
-        } else if default.is_string() {
-            assert_eq!(leaf["enum"], order);
-        }
+        let choices = leaf["oneOf"].as_array().unwrap();
+        let values: Vec<_> = choices.iter().map(|choice| &choice["const"]).collect();
+        assert_eq!(json!(values), order);
+        assert!(leaf.get("enum").is_none());
 
         for value in order.as_array().unwrap() {
             let text = json!({group: {name: value}}).to_string();
@@ -266,6 +262,66 @@ fn settings_that_let_a_fonso_do_more_say_which_value_protects() {
         assert_eq!(leaf["x-ck-bound"], "raise_only", "{group}.{name}");
         assert_eq!(leaf["x-ck-ordering"], json!(order), "{group}.{name}");
         assert_eq!(leaf["default"], order[1], "{group}.{name}");
+    }
+}
+
+#[test]
+fn settings_review_displays_the_choice_but_only_accepts_the_stored_value() {
+    let properties = &SCHEMA.1.normalized()["properties"];
+    let websites = [
+        ("all_sites", "Offer one approval for all public websites"),
+        ("each_site", "Ask for each website"),
+    ];
+    for (group, name, choices) in [
+        ("browser", "website_approval", websites),
+        ("user_browser", "website_approval", websites),
+        (
+            "computer_use",
+            "app_approval",
+            [
+                ("signed_apps", "Let Fonsos use signed apps without asking"),
+                ("each_app", "Ask for each app"),
+            ],
+        ),
+        #[cfg(takeover_timed_approval_reviewed)]
+        (
+            "computer_use",
+            "takeover_approval",
+            [
+                ("timed", "Allow up to 30 minutes in one app"),
+                ("each_action", "Ask for each action"),
+            ],
+        ),
+        (
+            "computer_use",
+            "app_use",
+            [
+                ("background", "Keep apps in the background"),
+                ("foreground", "Let Fonsos bring apps to the front"),
+            ],
+        ),
+    ] {
+        let leaf = &properties[group]["properties"][name];
+        assert!(leaf.get("enum").is_none(), "{group}.{name}");
+        assert_eq!(
+            leaf["oneOf"],
+            json!(choices.map(|(key, title)| json!({"const": key, "title": title}))),
+            "{group}.{name}"
+        );
+        for (key, title) in choices {
+            let review = |value| review_text(&json!({group: {name: value}}).to_string(), None);
+            assert!(review(key).refusals.is_empty(), "{key}");
+            let rejected = review(title);
+            assert_eq!(rejected.refusals.len(), 1, "{title}");
+            assert_eq!(rejected.refusals[0].code, "value_invalid", "{title}");
+            // app_use goes through the desktop parser before the schema check.
+            let reason = if name == "app_use" {
+                "not_one_of"
+            } else {
+                "settings schema refused this field"
+            };
+            assert_eq!(rejected.refusals[0].reasons, [reason], "{title}");
+        }
     }
 }
 
@@ -449,8 +505,11 @@ fn takeover_setting_only_offers_timed_in_reviewed_builds() {
     #[cfg(takeover_timed_approval_reviewed)]
     {
         assert_eq!(
-            properties["takeover_approval"]["enum"],
-            json!(["timed", "each_action"])
+            properties["takeover_approval"]["oneOf"],
+            json!([
+                {"const":"timed", "title":"Allow up to 30 minutes in one app"},
+                {"const":"each_action", "title":"Ask for each action"}
+            ])
         );
         assert!(config_apply(&view).unwrap().approvals.takeover_timed);
     }
