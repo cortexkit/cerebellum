@@ -177,6 +177,7 @@ pub(crate) struct DoubleState {
     ua_shadow_hit: bool,
     viewport_changed: bool,
     screenshot_images: std::collections::VecDeque<String>,
+    screenshot_samples: std::collections::VecDeque<Value>,
     clipped_click: bool,
     scrolled: bool,
     /// How far down the top document is scrolled, in CSS pixels.
@@ -1230,7 +1231,9 @@ fn execute(
                 image_frames::screenshot_reply(&mut state.screenshot_images, command)
             }
             "Extension.frameRects" => {
-                frame_privacy::picture_rects(command, state.frame_change, results.len())
+                state.screenshot_samples.pop_front().unwrap_or_else(|| {
+                    frame_privacy::picture_rects(command, state.frame_change, results.len())
+                })
             }
             "DOM.resolveNode" => {
                 state.type_resolved_backend = command["params"]["backendNodeId"].as_u64().unwrap();

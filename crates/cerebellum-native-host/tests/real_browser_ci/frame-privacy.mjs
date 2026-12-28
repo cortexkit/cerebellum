@@ -203,13 +203,25 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   await chrome.selectFixture();
   assert.equal((await visibility()).result.value, "visible");
 
-  // Hold a watch across two captures with a delay to force expiry. Use the
-  // selected tab so background screenshot throttling cannot dominate the delay.
-  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, hiddenRect);
+  // Both attempts can take longer than the two seconds we watch the frame's
+  // bounds. Force this on a selected tab so we don't depend on throttling.
+  // Pass the actual retry and both of its samples to the painter.
+  const opened = await screenshotFrameRects(frames, expected);
+  assert.deepEqual(opened.rects, hiddenRect);
   await shot("expiry control whole", 0, 0, 100);
   await sleep(2_100);
   await shot("expiry control region", 45, 45, 50);
-  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, ["full_capture"]);
+  const closed = await screenshotFrameRects(frames, expected);
+  assert.deepEqual(closed.rects, ["full_capture"]);
+  assert.equal(watchCause, "expiry");
+  const expired = await retryExpiredScreenshot(frames, expected, opened, closed, async () => {
+    const image = await shot("expiry control retry", 45, 45, 50);
+    await sleep(2_100);
+    return image;
+  });
+  assert.ok(expired, "a first expiry must cause a fresh capture");
+  assert.deepEqual(expired.before, opened);
+  assert.deepEqual(expired.after, closed);
   assert.equal(watchCause, "expiry");
   await send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: true });
   await send("Emulation.setTouchEmulationEnabled", { enabled: true });
@@ -265,5 +277,5 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   await send("Runtime.evaluate", { expression: "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))", awaitPromise: true });
   await shot("moving iframe", 0, 0, 150);
   assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, ["full_capture"]);
-  await writeFile(fixture, JSON.stringify({ whole, region, webp, panned, pannedViewport, pannedRects: pannedBefore.rects }));
+  await writeFile(fixture, JSON.stringify({ whole, region, expired, webp, panned, pannedViewport, pannedRects: pannedBefore.rects }));
 });

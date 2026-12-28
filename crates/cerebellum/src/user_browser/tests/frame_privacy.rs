@@ -829,6 +829,36 @@ async fn unapproved_frame_pixels_are_blank_in_the_viewport_and_region() {
     assert_eq!(masked["outcome"], "ok", "{masked}");
     assert_eq!(pixel(&masked, 40, 35), [0, 0, 0]);
     assert_eq!(pixel(&masked, 10, 10), [0, 0, 0]);
+
+    // Replay the real retry through the tool, not just the rectangle decoder.
+    // Both the private green child and the public red background must go.
+    if let Some(inputs) = inputs {
+        let expired = &inputs["expired"];
+        let raw = json!({"image":{"data_b64":expired["image"]}});
+        assert_eq!(pixel(&raw, 5, 5), [0, 255, 0]);
+        assert_eq!(pixel(&raw, 35, 35), [255, 0, 0]);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.frame_change = FrameChange::Stable;
+            state.screenshot_samples = [expired["before"].clone(), expired["after"].clone()].into();
+            state.screenshot_images = [expired["image"].as_str().unwrap().into()].into();
+        }
+        let (reply, _) = fixture
+            .call(
+                1,
+                json!({"browser":"user", "action":"screenshot", "tab":tab,
+                    "snapshot_id":masked["snapshot_id"], "region":{"x":45,"y":45,"width":50,"height":50}}),
+                "deny",
+            )
+            .await;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        let state = fixture.state.lock().unwrap();
+        assert!(state.screenshot_samples.is_empty() && state.screenshot_images.is_empty());
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(reply["image"]["data_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(jpeg_rows(bytes), vec![vec![[0, 0, 0]; 50]; 50]);
+    }
 }
 
 #[tokio::test]
