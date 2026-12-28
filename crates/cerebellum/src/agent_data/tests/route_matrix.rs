@@ -272,6 +272,26 @@ fn image(path: &Path) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn registered_cancel_stops_the_same_terminal_before_the_worker_polls() {
+    let home = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let mut route = Route::new(durable_planes(&home, &door)).await;
+    let running = route.start(1, Op::Abort, params()).await;
+    let handle = route.planes.cancellations.get((CHANNEL, EPOCH, 1)).unwrap();
+    assert!(!running.terminal.gate.stopped());
+    handle.cancel();
+    // The worker hasn't had a chance to see the cancellation flag. The handle
+    // itself must have stopped the same terminal that Route::start found.
+    assert!(running.terminal.gate.stopped());
+    assert_eq!(
+        route.body(1, FrameType::Response).await,
+        Stop::Cancel.reply()
+    );
+    assert!(!path(&route).exists());
+    route.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn stops_that_win_before_the_final_authorization_never_replace_the_checkpoint() {
     for stop in STOPS {
         let home = Scratch::new();

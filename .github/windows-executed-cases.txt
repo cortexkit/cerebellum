@@ -15,6 +15,7 @@ launch-slots registration::tests::writer_capacity_failure_retires_both_inactive_
 launch-slots registration::tests::writer_handoff_activates_only_the_create_and_waiter_loss_retires_settlement
 launch-slots registration::tests::handles_on_a_wrong_frame_type_close_the_registration_without_adoption
 launch-slots registration::tests::a_daemon_request_sharing_an_active_create_number_reaches_dispatch
+launch-guard app_state::launch_latch::tests::only_a_completed_resume_of_this_latch_supplies_its_result
 launch-guard app_state::daemon_launch::tests::daemon_resume_settles_once_even_if_the_gate_unwinds_before_recording_success
 launch-guard app_state::daemon_launch::tests::daemon_resume_cleans_up_only_when_the_thread_is_known_not_to_run
 launch-guard app_state::daemon_launch::tests::dropping_before_binding_only_closes_the_pair
@@ -29,6 +30,8 @@ launch-guard app_state::daemon_launch::tests::unproven_exit_reaps_only_the_retai
 launch-guard app_state::daemon_launch::tests::persistent_clone_failure_keeps_the_stripped_owner_on_timeout_or_wait_error
 launch-wire computer_capability::open_app_tests::daemon_calls::daemon_worker_reply_and_card_use_the_same_launch_evidence
 launch-wire computer_capability::open_app_tests::daemon_calls::denied_and_incomplete_daemon_launches_do_not_start_the_fake_target
+launch-wire computer_capability::app_launch::tests::windows_launch_cannot_record_a_resume_from_another_latch
+launch-wire computer_capability::app_launch::tests::windows_launch_cancel_before_resume_is_definite_even_after_audit_commit
 # In windows.yml, unbound disables the agent browser; bound enables it.
 # Neither enables handoff of the person's own Chrome tabs. The handoff step tests that separately.
 # The reviewed Windows builds and macOS both check the six launch-attempt lifecycle cases.

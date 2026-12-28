@@ -103,31 +103,9 @@ fn resume_admitted<G, Leave>(
     native: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
 ) -> Option<Result<(), WindowsResumeFailure>> {
     if let Some((terminal, permit)) = terminal {
-        return terminal.resume_at_boundary(
-            *permit,
-            Box::new(|latch| resume_latched(latch, admit, native)),
-        );
+        return terminal.resume_at_boundary(*permit, Box::new(|latch| latch.resume(admit, native)));
     }
-    resume_latched(latch, admit, native)
-}
-
-/// `admit` is the final authority check. It locks the grants until the
-/// latch starts, then hands the permission to the native call.
-pub(crate) fn resume_latched<G, Leave>(
-    latch: &LaunchLatch,
-    admit: impl FnOnce() -> Option<(G, Leave)>,
-    native: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
-) -> Option<Result<(), WindowsResumeFailure>> {
-    // A suspended child cannot run. ResumeThread is the launch boundary;
-    // a stop that loses admission must not wait for that native call.
-    let (held, leave) = admit()?;
-    if !latch.start() {
-        return None;
-    }
-    drop(held);
-    let result = native(leave);
-    latch.complete();
-    Some(result)
+    latch.resume(admit, native)?.for_latch(latch)
 }
 
 #[cfg(test)]
@@ -237,6 +215,32 @@ mod tests {
     }
 
     #[test]
+    fn windows_launch_cannot_record_a_resume_from_another_latch() {
+        static OTHER: std::sync::LazyLock<LaunchLatch> =
+            std::sync::LazyLock::new(LaunchLatch::default);
+        let (terminal, _cancel, permit) = prepared();
+        let answer = terminal.resume_at_boundary(
+            permit,
+            Box::new(|unused| {
+                assert!(!unused.started());
+                OTHER.resume(|| Some(((), ())), |()| Ok(()))
+            }),
+        );
+        assert!(OTHER.started());
+        assert_eq!(answer, None);
+        {
+            let state = terminal.state.lock().unwrap();
+            assert!(!state.open_app_launch.as_ref().unwrap().started());
+            assert!(state.windows_launch == WindowsLaunch::Preparing);
+        }
+        assert_eq!(
+            terminal.resume_windows_launch(permit, || Ok(())),
+            Some(Ok(()))
+        );
+        assert!(terminal.state.lock().unwrap().windows_launch == WindowsLaunch::Resumed);
+    }
+
+    #[test]
     fn windows_launch_cancel_before_resume_is_definite_even_after_audit_commit() {
         let (terminal, cancel, permit) = prepared();
         let at_boundary = std::sync::Barrier::new(2);
@@ -246,8 +250,7 @@ mod tests {
                 terminal.resume_at_boundary(
                     permit,
                     Box::new(|latch| {
-                        resume_latched(
-                            latch,
+                        latch.resume(
                             || {
                                 at_boundary.wait();
                                 resume.wait();

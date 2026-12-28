@@ -15,10 +15,9 @@ tokio::task_local! {
 
 #[cfg(any(windows, test))]
 pub(crate) type ResumeAttempt<'a> = Box<
-    dyn FnOnce(
-            &LaunchLatch,
-        )
-            -> Option<Result<(), cerebellum_computer::app_state::source::WindowsResumeFailure>>
+    dyn for<'l> FnOnce(
+            &'l LaunchLatch,
+        ) -> Option<cerebellum_computer::app_state::ResumeCompletion<'l>>
         + 'a,
 >;
 

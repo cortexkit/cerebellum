@@ -1,8 +1,6 @@
 //! Terminal state for Windows application launch and cleanup.
 
 use super::{rebuild_body, TerminalArbiter, TerminalCause, TerminalState};
-#[cfg(test)]
-use crate::computer_capability::app_launch::resume_latched;
 use crate::computer_capability::app_launch::{
     image_refusal_reply, mark_exit_unconfirmed, CreationCleanup, LaunchPermit, WindowsLaunch,
 };
@@ -153,7 +151,7 @@ impl TerminalArbiter {
     ) -> Option<Result<(), WindowsResumeFailure>> {
         self.resume_at_boundary(
             permit,
-            Box::new(|latch| resume_latched(latch, || Some(((), ())), |()| resume())),
+            Box::new(|latch| latch.resume(|| Some(((), ())), |()| resume())),
         )
     }
 
@@ -174,7 +172,7 @@ impl TerminalArbiter {
             }
             state.open_app_launch.clone()?
         };
-        let result = resume(&launch)?;
+        let result = resume(&launch)?.for_latch(&launch)?;
         let mut state = self.state.lock().unwrap();
         if state.launch_generation == permit.0 {
             state.windows_launch = match result {

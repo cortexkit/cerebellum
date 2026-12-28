@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use super::source::WindowsResumeFailure;
+
 const STOPPED: u8 = 1;
 const LAUNCHING: u8 = 2;
 const LAUNCHED: u8 = 4;
@@ -12,7 +14,40 @@ const LAUNCH_ADMITTED: u8 = LAUNCHING | LAUNCHED;
 #[derive(Debug, Default)]
 pub struct LaunchLatch(AtomicU8);
 
+/// A native resume result is evidence only for the latch that admitted it.
+/// Borrowing that latch also keeps its address from being reused.
+pub struct ResumeCompletion<'a> {
+    latch: &'a LaunchLatch,
+    result: Result<(), WindowsResumeFailure>,
+}
+
+impl ResumeCompletion<'_> {
+    pub fn for_latch(self, latch: &LaunchLatch) -> Option<Result<(), WindowsResumeFailure>> {
+        std::ptr::eq(self.latch, latch).then_some(self.result)
+    }
+}
+
 impl LaunchLatch {
+    /// The grant locks cover the race with a stop, but must be released before
+    /// the native call. Only this path can return a completed resume.
+    pub fn resume<G, Leave>(
+        &self,
+        admit: impl FnOnce() -> Option<(G, Leave)>,
+        native: impl FnOnce(Leave) -> Result<(), WindowsResumeFailure>,
+    ) -> Option<ResumeCompletion<'_>> {
+        let (held, leave) = admit()?;
+        if !self.start() {
+            return None;
+        }
+        drop(held);
+        let result = native(leave);
+        self.complete();
+        Some(ResumeCompletion {
+            latch: self,
+            result,
+        })
+    }
+
     pub fn start(&self) -> bool {
         self.0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
@@ -70,6 +105,36 @@ impl LaunchLatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_completed_resume_of_this_latch_supplies_its_result() {
+        let stopped = LaunchLatch::default();
+        stopped.stop();
+        assert!(stopped
+            .resume(|| Some(((), ())), |()| panic!("stop won"))
+            .is_none());
+
+        let latch = LaunchLatch::default();
+        let held = std::sync::Mutex::new(());
+        let receipt = latch
+            .resume(
+                || Some((held.lock().unwrap(), ())),
+                |()| {
+                    assert!(latch.started());
+                    assert!(held.try_lock().is_ok());
+                    Err(WindowsResumeFailure::NotResumed)
+                },
+            )
+            .unwrap();
+        assert_eq!(latch.0.load(Ordering::Acquire), LAUNCHED);
+        assert_eq!(
+            receipt.for_latch(&latch),
+            Some(Err(WindowsResumeFailure::NotResumed))
+        );
+        assert!(latch
+            .resume(|| Some(((), ())), |()| panic!("twice"))
+            .is_none());
+    }
 
     #[test]
     fn daemon_creation_orders_against_stop_without_admitting_resume() {
