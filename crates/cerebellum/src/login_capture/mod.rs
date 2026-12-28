@@ -475,38 +475,7 @@ impl Drop for CookieHeader {
 // Seams
 // ---------------------------------------------------------------------------
 
-/// Why a backup-exclusion tool call did not produce an answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolError {
-    /// The tool ran past [`TOOL_DEADLINE`] and was killed.
-    TimedOut,
-    /// The tool could not be started, exited unsuccessfully, or printed
-    /// something this module does not recognise.
-    Failed,
-    /// This platform has no such tool.
-    Unsupported,
-}
-
-impl ToolError {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::TimedOut => "timed_out",
-            Self::Failed => "failed",
-            Self::Unsupported => "unsupported",
-        }
-    }
-}
-
-/// Keeping the capture directory, where the throwaway profile and its session
-/// live while the person signs in, out of Time Machine.
-pub trait BackupExclusion: Send + Sync {
-    /// The tool named in a refusal.
-    fn tool_name(&self) -> &'static str;
-    /// Mark the path excluded (sticky; no root needed).
-    fn add_exclusion(&self, path: &Path) -> Result<(), ToolError>;
-    /// Whether the path currently reads as excluded.
-    fn is_excluded(&self, path: &Path) -> Result<bool, ToolError>;
-}
+pub use cerebellum_core::backup_exclusion::{BackupExclusion, ToolError};
 
 /// One entry found in the capture directory.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -6,6 +6,19 @@ use crate::browser_choice::{
 };
 use cerebellum_core::activity::ActivityLog;
 
+pub(crate) fn assemble_fleet(
+    data_home: Option<&std::path::Path>,
+    machine: Option<String>,
+    mac_exclusion: impl FnOnce() -> Box<dyn cerebellum_core::backup_exclusion::BackupExclusion>,
+) -> crate::fleet_permissions::Fleet {
+    crate::fleet_permissions::Fleet::production(
+        data_home,
+        machine,
+        cfg!(target_os = "macos").then(mac_exclusion),
+        crate::restored::waits,
+    )
+}
+
 #[cfg(test)]
 pub(super) type RouteTestHandler =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
@@ -513,7 +526,11 @@ impl Planes {
             // person's own files. A test keeps none. What they say about Apple Mail
             // goes to the store that `management` gets below.
             let machine = agent_grants.machine_uuid().map(str::to_owned);
-            let fleet = crate::fleet_permissions::Fleet::production(machine);
+            let fleet = assemble_fleet(
+                cerebellum_core::platform_dirs::data_home().as_deref(),
+                machine,
+                || Box::<crate::login_capture::Tmutil>::default(),
+            );
             agent_grants = agent_grants.with_fleet(fleet, rules);
             agent_grants.revoke_drain = crate::grant_revokes::FirstDrain::production();
             agent_grants.note_durable_store_health();

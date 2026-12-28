@@ -1,10 +1,12 @@
 //! Call-time transcript metadata. No argument or reply object is retained here.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future as StdFuture;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use cerebellum_core::person_wait::{self, PersonWaitCounter};
 use cortexkit_role_tool_display::{DisplayKind, DisplayWrite, FieldKind, RecordSchema};
 use serde_json::{json, Map, Value};
 use subc_protocol::{Frame, FrameType, Principal};
@@ -138,7 +140,7 @@ struct Tracked {
 pub(crate) struct Timing {
     arrived: tokio::time::Instant,
     started: Mutex<Option<tokio::time::Instant>>,
-    waits: Mutex<(Duration, Option<tokio::time::Instant>)>,
+    waits: Arc<PersonWaitCounter>,
     queued: Mutex<(Duration, Option<tokio::time::Instant>)>,
     targets: Mutex<Map<String, Value>>,
     records: Weak<Records>,
@@ -165,8 +167,7 @@ impl State {
 impl Timing {
     fn durations(&self) -> (Duration, Duration, Duration) {
         let start = self.started.lock().unwrap().unwrap_or(self.arrived);
-        let waits = self.waits.lock().unwrap();
-        let held = waits.0 + waits.1.map_or(Duration::ZERO, |start| start.elapsed());
+        let held = self.waits.elapsed();
         let queued = self.queued.lock().unwrap();
         let queued = queued.0 + queued.1.map_or(Duration::ZERO, |start| start.elapsed());
         (
@@ -177,27 +178,14 @@ impl Timing {
     }
 }
 
-tokio::task_local! { pub(crate) static ACTIVE: Option<Arc<Timing>>; }
+tokio::task_local! { static ACTIVE: Option<Arc<Timing>>; }
 
-pub(crate) struct PersonWait(Option<Arc<Timing>>);
-impl PersonWait {
-    pub(crate) fn start() -> Self {
-        let timing = ACTIVE.try_with(Clone::clone).ok().flatten();
-        if let Some(timing) = &timing {
-            timing.waits.lock().unwrap().1 = Some(tokio::time::Instant::now());
-        }
-        Self(timing)
-    }
-}
-impl Drop for PersonWait {
-    fn drop(&mut self) {
-        if let Some(timing) = &self.0 {
-            let mut waits = timing.waits.lock().unwrap();
-            if let Some(start) = waits.1.take() {
-                waits.0 += start.elapsed();
-            }
-        }
-    }
+pub(crate) fn scope<F: StdFuture>(
+    timing: Option<Arc<Timing>>,
+    future: F,
+) -> impl StdFuture<Output = F::Output> {
+    let counter = timing.as_ref().map(|timing| Arc::clone(&timing.waits));
+    ACTIVE.scope(timing, person_wait::scope(counter, future))
 }
 
 fn ms(duration: Duration) -> i64 {
@@ -536,7 +524,7 @@ impl Records {
         let timing = Arc::new(Timing {
             arrived: tokio::time::Instant::now(),
             started: Mutex::new(None),
-            waits: Mutex::new((Duration::ZERO, None)),
+            waits: Arc::new(PersonWaitCounter::default()),
             queued: Mutex::new((Duration::ZERO, None)),
             targets: Mutex::new(Map::new()),
             records: Arc::downgrade(self),

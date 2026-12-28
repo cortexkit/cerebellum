@@ -109,6 +109,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use cerebellum_core::backup_exclusion::BackupExclusion;
 use cortexkit_fleet_guard::cortexkit_fleet_records::result::State as AnswerState;
 use cortexkit_fleet_guard::{
     Answer, CarrierBook, Env, Guard, InEffect, Mark, Refusal, State, Step, Tap,
@@ -347,30 +348,33 @@ pub(crate) fn restore_noted(module: &Path) -> bool {
 impl Fleet {
     /// The person's own file and mark. `machine` is the id of this computer's hardware that
     /// the other permission stores use.
-    pub(crate) fn production(machine: Option<String>) -> Self {
-        let Some(data_home) = cerebellum_core::platform_dirs::data_home() else {
+    pub(crate) fn production(
+        data_home: Option<&Path>,
+        machine: Option<String>,
+        exclusion: Option<Box<dyn BackupExclusion>>,
+        restore_waits: fn(&Path) -> bool,
+    ) -> Self {
+        let Some(data_home) = data_home else {
             return Self::default();
         };
-        let exclusion = cfg!(target_os = "macos").then(|| {
-            Box::<crate::login_capture::Tmutil>::default()
-                as Box<dyn crate::login_capture::BackupExclusion>
-        });
         Self::open(
-            &cerebellum_core::format_floor::module_directory(&data_home),
+            &cerebellum_core::format_floor::module_directory(data_home),
             exclusion,
             machine,
+            restore_waits,
         )
     }
 
     pub(crate) fn open(
         module: &Path,
-        exclusion: Option<Box<dyn crate::login_capture::BackupExclusion>>,
+        exclusion: Option<Box<dyn BackupExclusion>>,
         machine: Option<String>,
+        restore_waits: fn(&Path) -> bool,
     ) -> Self {
         let place = Place::new(module, exclusion, machine);
         let mark = place.load_mark();
         // If the service's own note is still there, the start couldn't take it over.
-        let restore_note = (restore_noted(module) || crate::restored::waits(module))
+        let restore_note = (restore_noted(module) || restore_waits(module))
             .then(|| module.join("journal").join(RESTORED));
         let mut records = Records {
             something_was_shared: mark.is_some(),

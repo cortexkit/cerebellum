@@ -1,4 +1,60 @@
 use super::*;
+use cerebellum_core::peer_route::{BoxFuture, ReachError, Route};
+
+#[tokio::test(start_paused = true)]
+async fn computer_reader_opens_on_read_for_at_most_two_seconds() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct Callosum(Arc<AtomicUsize>);
+    impl Opener for Callosum {
+        fn open(&self) -> BoxFuture<'_, Result<Box<dyn Route>, ReachError>> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(std::future::pending()),
+                1 => Box::pin(async { Err(ReachError::Unreachable) }),
+                _ => Box::pin(async { Ok(Box::new(Computer) as Box<dyn Route>) }),
+            }
+        }
+    }
+
+    struct Computer;
+    impl Route for Computer {
+        fn call<'a>(&'a mut self, request: &'a [u8]) -> BoxFuture<'a, Result<Vec<u8>, ReachError>> {
+            assert_eq!(request, REQUEST);
+            Box::pin(async {
+                Ok(br#"{"self":{"machine_id":"11111111111111111111111111111111"}}"#.to_vec())
+            })
+        }
+    }
+
+    let opened = Arc::new(AtomicUsize::new(0));
+    let reader = ComputerReader::new(Box::new(Callosum(Arc::clone(&opened))));
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    let start = tokio::time::Instant::now();
+    assert!(reader.read().await.is_err());
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    let start = tokio::time::Instant::now();
+    assert!(reader.read().await.is_err());
+    assert_eq!(opened.load(Ordering::SeqCst), 2);
+    assert!(start.elapsed().is_zero());
+    assert_eq!(
+        serde_json::to_value(reader.read().await.unwrap()).unwrap(),
+        "11111111111111111111111111111111"
+    );
+    assert_eq!(opened.load(Ordering::SeqCst), 3);
+}
+
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+#[tokio::test]
+async fn attended_computer_reader_returns_its_id_without_an_opener() {
+    let id =
+        ComputerId::from_connected_devices_self("11111111111111111111111111111111".into()).unwrap();
+    let reader = ComputerReader(Reader::Attended(id.clone()));
+    assert_eq!(reader.read().await.unwrap(), id);
+}
 
 #[test]
 fn computers_read_binds_only_the_local_machine_id() {

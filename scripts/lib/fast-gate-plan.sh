@@ -301,12 +301,28 @@ if core_sources & core_lifecycle:
         "scope_revocation_live", "shutdown_endings",
     ) if suite in cerebellum_tests)
 all_cerebellum_suites = workspace_wide or "crates/cerebellum/Cargo.toml" in files
+module_prefix = "crates/cerebellum/src/"
+module_sources = {path.removeprefix(module_prefix) for path in files if path.startswith(module_prefix)}
+# A change at an extracted path must still exercise the suites of its former
+# module sources. Keep each origin here so their ordinary rules stay in force.
+core_source_origins = {
+    "artifact_bytes.rs": ("custody.rs",),
+    "backup_exclusion.rs": ("login_capture/mod.rs",),
+    "consent_ending.rs": ("journal/call_records/late.rs",),
+    "file_replace.rs": ("private_content.rs", "private_content/format_tests.rs"),
+    "peer_route.rs": ("registration.rs", "login_capture/vault.rs", "cingulate_client/route.rs"),
+    "person_wait.rs": ("tool_display.rs",),
+    "wall_time.rs": ("browser_session.rs",),
+}
+if core_sources & core_source_origins.keys() and cerebellum_tests:
+    selected_packages.add("cerebellum")
+    for path in core_sources & core_source_origins.keys():
+        module_sources.update(core_source_origins[path])
+if "cingulate_daemon.rs" in module_sources:
+    module_sources.add("cingulate_client/route.rs")
 for suite, patterns in standalone_sources.items():
     if suite in cerebellum_tests and (all_cerebellum_suites or any(
-        path.startswith("crates/cerebellum/src/")
-        and any(fnmatchcase(path.removeprefix("crates/cerebellum/src/"), pattern)
-                for pattern in patterns)
-        for path in files
+        fnmatchcase(path, pattern) for path in module_sources for pattern in patterns
     )):
         selected_suites.add(("cerebellum", suite))
 

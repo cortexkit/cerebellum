@@ -1,6 +1,6 @@
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
-use crate::login_capture::vault::{ClaustrumVault, CookieVault};
+use cerebellum_core::peer_route::Opener;
 
 use super::ComputerId;
 
@@ -10,20 +10,22 @@ const READ_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub(crate) struct ComputerUnavailable;
 
-pub(crate) struct ComputerReader {
-    daemon: ClaustrumVault,
+pub(crate) struct ComputerReader(Reader);
+
+enum Reader {
+    Live(Box<dyn Opener>),
     /// The attended programs run without a daemon that could name the computer.
-    #[cfg(all(feature = "desk-probe", target_os = "macos"))]
-    made_up: Option<ComputerId>,
+    #[cfg(all(
+        feature = "desk-probe",
+        target_os = "macos",
+        any(test, mail_address_reviewed)
+    ))]
+    Attended(ComputerId),
 }
 
 impl ComputerReader {
-    pub(crate) fn supervised(connection_file: PathBuf, module_id: String) -> Self {
-        Self {
-            daemon: ClaustrumVault::management(connection_file, module_id, "callosum"),
-            #[cfg(all(feature = "desk-probe", target_os = "macos"))]
-            made_up: None,
-        }
+    pub(crate) fn new(opener: Box<dyn Opener>) -> Self {
+        Self(Reader::Live(opener))
     }
 
     /// Always names this computer, without asking a daemon.
@@ -34,21 +36,27 @@ impl ComputerReader {
         not(test)
     ))]
     pub(crate) fn made_up(id: ComputerId) -> Self {
-        Self {
-            made_up: Some(id),
-            ..Self::supervised(PathBuf::new(), String::new())
-        }
+        Self(Reader::Attended(id))
     }
 
     async fn read(&self) -> Result<ComputerId, ComputerUnavailable> {
-        #[cfg(all(feature = "desk-probe", target_os = "macos"))]
-        if let Some(id) = &self.made_up {
-            return Ok(id.clone());
-        }
+        #[allow(
+            clippy::infallible_destructuring_match,
+            reason = "The attended variant is available only in Mac desk-probe builds"
+        )]
+        let opener = match &self.0 {
+            Reader::Live(opener) => opener,
+            #[cfg(all(
+                feature = "desk-probe",
+                target_os = "macos",
+                any(test, mail_address_reviewed)
+            ))]
+            Reader::Attended(id) => return Ok(id.clone()),
+        };
         // A refusal (including no recorded identity or no caller admission)
         // is not an identity. Never fall back to a fingerprint or peer id.
         tokio::time::timeout(READ_LIMIT, async {
-            let mut route = self.daemon.open().await.map_err(|_| ComputerUnavailable)?;
+            let mut route = opener.open().await.map_err(|_| ComputerUnavailable)?;
             let reply = route.call(REQUEST).await.map_err(|_| ComputerUnavailable)?;
             decode(&reply)
         })

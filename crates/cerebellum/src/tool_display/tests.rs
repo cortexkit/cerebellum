@@ -1,5 +1,6 @@
 use super::*;
 use crate::*;
+use cerebellum_core::person_wait::PersonWait;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
@@ -635,26 +636,64 @@ async fn durations_exclude_queue_and_person_waits() {
     let facts = install(&planes);
     let timing = planes.routes.display.arm(&frame(request()), &facts);
     tokio::time::advance(Duration::from_millis(50)).await;
-    ACTIVE
-        .scope(timing, async {
-            started();
-            {
-                let _queued = QueueWait::start();
-                tokio::time::advance(Duration::from_millis(30)).await;
-            }
-            tokio::time::advance(Duration::from_millis(20)).await;
-            {
-                let _wait = PersonWait::start();
-                tokio::time::advance(Duration::from_millis(100)).await;
-            }
-            deliver(&planes, json!({"outcome":"consent_pending"})).await;
-        })
-        .await;
+    scope(timing, async {
+        started();
+        {
+            let _queued = QueueWait::start();
+            tokio::time::advance(Duration::from_millis(30)).await;
+        }
+        tokio::time::advance(Duration::from_millis(20)).await;
+        {
+            let _wait = PersonWait::start();
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        deliver(&planes, json!({"outcome":"consent_pending"})).await;
+    })
+    .await;
     tokio::task::yield_now().await;
     let writes = planes.routes.display.recorded();
     assert_eq!(writes[0].body["durationMs"], 20);
     assert_eq!(writes[0].body["heldMs"], 100);
     assert_eq!(writes[0].body["queuedMs"], 80);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nested_timing_restores_the_outer_wait_counter_and_no_timing_records_nothing() {
+    let outer_planes = planes();
+    let outer_facts = install(&outer_planes);
+    let outer = outer_planes
+        .routes
+        .display
+        .arm(&frame(request()), &outer_facts)
+        .unwrap();
+    let inner_planes = planes();
+    let inner_facts = install(&inner_planes);
+    let inner = inner_planes
+        .routes
+        .display
+        .arm(&frame(request()), &inner_facts)
+        .unwrap();
+    let wait = |millis| async move {
+        let _person = PersonWait::start();
+        tokio::time::advance(Duration::from_millis(millis)).await;
+    };
+
+    wait(11).await;
+    scope(Some(Arc::clone(&outer)), async {
+        scope(Some(Arc::clone(&inner)), wait(7)).await;
+        scope(None, async {
+            wait(13).await;
+            assert!(handoff_settle().is_none());
+        })
+        .await;
+        wait(3).await;
+        assert_eq!(outer.durations().2, Duration::from_millis(3));
+        assert_eq!(inner.durations().2, Duration::from_millis(7));
+    })
+    .await;
+    wait(17).await;
+    assert_eq!(outer.durations().2, Duration::from_millis(3));
+    assert_eq!(inner.durations().2, Duration::from_millis(7));
 }
 
 #[tokio::test]
@@ -1394,9 +1433,7 @@ async fn legacy_login_handoff_has_one_completion_without_changing_durable_state(
     let planes = planes();
     let facts = install(&planes);
     let timing = planes.routes.display.arm(&frame(request()), &facts);
-    let settle = ACTIVE
-        .scope(timing, async { handoff_settle().unwrap() })
-        .await;
+    let settle = scope(timing, async { handoff_settle().unwrap() }).await;
     deliver(&planes, json!({"outcome":"presented"})).await;
     assert!(settle(journal::call_records::HandoffEnding::LoginObserved));
     assert!(settle(journal::call_records::HandoffEnding::ClosedByCaller));
@@ -1469,7 +1506,7 @@ async fn computer_record_uses_resolved_app_id_and_never_the_human_target_or_text
     let planes = planes();
     let facts = install(&planes);
     let timing = planes.routes.display.arm(&frame(request), &facts);
-    ACTIVE.scope(timing, async {
+    scope(timing, async {
         app("com.example.Editor");
         deliver(&planes, json!({"outcome":"completed","label":SECRET,"value":SECRET,"state_text":SECRET,"posts_returned":2})).await;
     }).await;
@@ -1726,15 +1763,14 @@ async fn finder_target_records_its_resolved_bundle_id_not_its_display_name() {
     request["arguments"] = json!({"action":"read_state","target":"Finder"});
     let target = request["arguments"]["target"].as_str().unwrap().to_owned();
     let timing = planes.routes.display.arm(&frame(request), &facts);
-    ACTIVE
-        .scope(timing, async {
-            assert_eq!(
-                computer.resolve_target_name(&target).await.unwrap(),
-                "com.apple.finder"
-            );
-            deliver(&planes, json!({"outcome":"completed"})).await;
-        })
-        .await;
+    scope(timing, async {
+        assert_eq!(
+            computer.resolve_target_name(&target).await.unwrap(),
+            "com.apple.finder"
+        );
+        deliver(&planes, json!({"outcome":"completed"})).await;
+    })
+    .await;
     let writes = planes.routes.display.recorded();
     assert_eq!(writes[0].body["app"], "com.apple.finder");
     assert!(!serde_json::to_string(&writes[0].body)
@@ -1790,9 +1826,7 @@ async fn handoff_completions_report_the_true_ending_through_durable_and_legacy_p
                         )
                         .unwrap();
                 }
-                let settle = ACTIVE
-                    .scope(timing, async { handoff_settle().unwrap() })
-                    .await;
+                let settle = scope(timing, async { handoff_settle().unwrap() }).await;
                 let finish = || {
                     if durable {
                         planes

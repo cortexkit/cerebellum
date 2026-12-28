@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,7 +43,6 @@ pub(crate) const FILE_NAME: &str = "private-content-marks.json";
 /// by a clean shutdown that persisted every mark it made.
 const MARKER_NAME: &str = "private-content-running.json";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,244 +256,11 @@ pub(crate) fn validate_snapshot(bytes: &[u8]) -> io::Result<()> {
     decode(bytes).map(drop)
 }
 
-#[derive(Debug)]
-pub(crate) enum ReplaceError {
-    /// The target was not replaced.
-    BeforeRename(io::Error),
-    /// The target may have been replaced, but the result is not confirmed
-    /// durable. Recover the surviving image before publishing it.
-    AfterRename(io::Error),
-}
-
-/// Write an owner-only file atomically, without distinguishing the phase of
-/// a failure. A failed directory sync still returns its original I/O error.
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace_atomically(path, bytes, sync_directory).map_err(|error| match error {
-        ReplaceError::BeforeRename(error) | ReplaceError::AfterRename(error) => error,
-    })
-}
-
-/// Write and sync an owner-only temporary file, then rename it over the
-/// target. The caller supplies its directory sync so it can also use the
-/// same sync to recover durability after a rename.
-pub(crate) fn replace_atomically(
-    path: &Path,
-    bytes: &[u8],
-    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<(), ReplaceError> {
-    let directory = path
-        .parent()
-        .expect("directory of an atomically written file");
-    rename_into_place(path, directory, bytes)?;
-    sync_parent(directory).map_err(ReplaceError::AfterRename)
-}
-
-fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
-    cerebellum_core::private_fs::create_dir_all_durable(directory)
-        .map_err(ReplaceError::BeforeRename)?;
-    let (temporary, mut file) = loop {
-        let temporary = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        match cerebellum_core::private_fs::create_new_file(&temporary) {
-            Ok(file) => break (temporary, file),
-            // A crash can strand a temporary file. Leave it alone, including
-            // when the OS has reused the old process ID.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(ReplaceError::BeforeRename(error)),
-        }
-    };
-    #[cfg(test)]
-    let fault = replacement_faults::take(path);
-    #[cfg(test)]
-    let bytes = if fault == Some(replacement_faults::Fault::Write) {
-        &bytes[..bytes.len().min(1)]
-    } else {
-        bytes
-    };
-    // On Windows File::sync_all calls FlushFileBuffers for this open temp.
-    let prepared = file.write_all(bytes).and_then(|()| {
-        #[cfg(test)]
-        if let Some(fault @ replacement_faults::Fault::Write) = fault {
-            return Err(replacement_faults::failure(&temporary, fault));
-        }
-        file.sync_all()
-    });
-    drop(file);
-    let result = prepared.map_err(ReplaceError::BeforeRename).and_then(|()| {
-        #[cfg(test)]
-        if let Some(fault @ replacement_faults::Fault::Rename) = fault {
-            return Err(ReplaceError::BeforeRename(replacement_faults::failure(
-                &temporary, fault,
-            )));
-        }
-        #[cfg(test)]
-        let path = format_tests::rename_target(&temporary, path);
-        rename_prepared(&temporary, path)
-    });
-    if matches!(result, Err(ReplaceError::BeforeRename(_))) {
-        let _ = fs::remove_file(temporary);
-    }
-    result
-}
-
 #[cfg(test)]
-pub(crate) mod replacement_faults {
-    use std::{
-        cell::RefCell,
-        fmt, fs, io,
-        path::{Path, PathBuf},
-    };
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) enum Fault {
-        Write,
-        Rename,
-    }
-
-    #[derive(Debug)]
-    pub(crate) struct StagedFailure {
-        pub(crate) fault: Fault,
-        pub(crate) temporary: PathBuf,
-        pub(crate) bytes: Vec<u8>,
-    }
-
-    impl fmt::Display for StagedFailure {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "injected atomic replacement {:?} failure", self.fault)
-        }
-    }
-
-    impl std::error::Error for StagedFailure {}
-
-    thread_local! {
-        static FAULT: RefCell<Option<(PathBuf, Fault)>> = const { RefCell::new(None) };
-    }
-
-    /// Fail one replacement of this target during a synchronous call.
-    pub(crate) fn with_fault<T>(path: &Path, fault: Fault, run: impl FnOnce() -> T) -> T {
-        struct Restore(Option<(PathBuf, Fault)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                FAULT.with(|current| current.replace(self.0.take()));
-            }
-        }
-        let _restore = Restore(FAULT.with(|current| current.replace(Some((path.into(), fault)))));
-        run()
-    }
-
-    pub(super) fn take(path: &Path) -> Option<Fault> {
-        FAULT.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_some_and(|(target, _)| target == path) {
-                slot.take().map(|(_, fault)| fault)
-            } else {
-                None
-            }
-        })
-    }
-
-    pub(super) fn failure(temporary: &Path, fault: Fault) -> io::Error {
-        // Read the actual temp before cleanup, not the bytes the writer meant to stage.
-        match fs::read(temporary) {
-            Ok(bytes) => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                StagedFailure {
-                    fault,
-                    temporary: temporary.into(),
-                    bytes,
-                },
-            ),
-            Err(error) => error,
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn rename_prepared(temporary: &Path, path: &Path) -> Result<(), ReplaceError> {
-    fs::rename(temporary, path).map_err(ReplaceError::BeforeRename)
-}
-
-#[cfg(windows)]
-fn rename_prepared(temporary: &Path, path: &Path) -> Result<(), ReplaceError> {
-    cerebellum_windows::profile_fs::rename_write_through(temporary, path, true)
-        .map_err(|error| windows_rename_failure(temporary, error))
-}
-
-#[cfg(windows)]
-fn windows_rename_failure(temporary: &Path, error: io::Error) -> ReplaceError {
-    // A write-through failure alone does not establish that the namespace
-    // is unchanged. Only a source that is still present proves that here.
-    match temporary.try_exists() {
-        Ok(true) => ReplaceError::BeforeRename(error),
-        Ok(false) | Err(_) => ReplaceError::AfterRename(error),
-    }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn windows_move_error_with_a_vanished_temp_has_an_unknown_outcome() {
-    let home = format_tests::Scratch::new();
-    let target = home.marks();
-    let temp = target.with_extension("tmp");
-    fs::write(&temp, b"new image").unwrap();
-    let error = || io::Error::other("injected write-through failure");
-    assert!(matches!(
-        windows_rename_failure(&temp, error()),
-        ReplaceError::BeforeRename(_)
-    ));
-    rename_prepared(&temp, &target).unwrap();
-    assert!(matches!(
-        windows_rename_failure(&temp, error()),
-        ReplaceError::AfterRename(_)
-    ));
-    assert_eq!(fs::read(target).unwrap(), b"new image");
-}
-
-/// Make the entries of `directory` durable. Windows cannot open a directory
-/// for syncing; its replace is the durability boundary, as it is for the
-/// format floor writer, so there only a test fault can make this fail.
-pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    directory_faults::check(directory)?;
-    #[cfg(unix)]
-    File::open(directory)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = directory;
-    Ok(())
-}
-
-/// Deterministic directory sync faults for tests, keyed by directory so tests
-/// running in parallel never see each other's faults.
-#[cfg(test)]
-pub(crate) mod directory_faults {
-    use std::{
-        collections::BTreeMap,
-        io,
-        path::{Path, PathBuf},
-        sync::Mutex,
-    };
-
-    static FAILING: Mutex<BTreeMap<PathBuf, io::ErrorKind>> = Mutex::new(BTreeMap::new());
-
-    /// Every later sync of `directory` fails with `kind` until [`clear`].
-    pub(crate) fn fail(directory: &Path, kind: io::ErrorKind) {
-        FAILING.lock().unwrap().insert(directory.to_owned(), kind);
-    }
-
-    pub(crate) fn clear(directory: &Path) {
-        FAILING.lock().unwrap().remove(directory);
-    }
-
-    pub(super) fn check(directory: &Path) -> io::Result<()> {
-        match FAILING.lock().unwrap().get(directory) {
-            Some(kind) => Err(io::Error::new(*kind, "injected directory fault")),
-            None => Ok(()),
-        }
-    }
-}
+pub(crate) use cerebellum_core::file_replace::{directory_faults, replacement_faults};
+pub(crate) use cerebellum_core::file_replace::{
+    replace_atomically, sync_directory, write_atomically, ReplaceError,
+};
 
 /// The in-use marker. A successor that finds it answers every query as marked
 /// for a while: this process may have delivered content whose marks never

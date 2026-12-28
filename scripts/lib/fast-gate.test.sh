@@ -217,6 +217,31 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum/tests/browser_session_wire.rs browser_session_wire it
 }
 
+extracted_source_plans() {
+  local metadata plan row path
+  metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
+  while read -r path row; do
+    expect_source_suites "$path" $row || return 1
+    plan="$(cd "$repo_root" && plan_for_files "$path" "$metadata")" || return 1
+    grep -Fxq 'P|cerebellum' <<< "$plan" && grep -Fxq 'L|cerebellum' <<< "$plan" || return 1
+    if [[ "$path" = crates/cerebellum-core/* ]]; then
+      grep -Fxq 'P|cerebellum-core' <<< "$plan" && grep -Fxq 'L|cerebellum-core' <<< "$plan" &&
+        grep -Fxq 'T|cerebellum-core|it' <<< "$plan" || return 1
+    fi
+  done <<'EOF'
+crates/cerebellum-core/src/artifact_bytes.rs conformance it
+crates/cerebellum-core/src/backup_exclusion.rs ability_helper_signing browser_own_golden browser_session_wire conformance flow_live it vault_deposit_live
+crates/cerebellum-core/src/consent_ending.rs conformance format_floor it
+crates/cerebellum-core/src/file_replace.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum-core/src/peer_route.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy registration_live scope_revocation_live vault_deposit_live
+crates/cerebellum-core/src/person_wait.rs conformance it registration_live
+crates/cerebellum-core/src/wall_time.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
+crates/cerebellum/src/cingulate_daemon.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
+EOF
+  # A core file without a module origin must not select module tests.
+  expect_source_suites crates/cerebellum-core/src/private_fs.rs
+}
+
 standalone_source_coverage() {
   local metadata plan sources
   metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
@@ -894,6 +919,7 @@ check 'every scripts change selects the fail-closed EXIT source check' shell_exi
 check 'a release-build.sh change selects probe_release_isolation' release_script_include_plan
 check 'Rust includes select their targets and unknown paths select the whole crate' rust_include_plans
 check 'standalone source areas select their binaries without unrelated suites' standalone_source_plans
+check 'each extracted source retains the libraries and suites of its origins' extracted_source_plans
 check 'every standalone cerebellum binary has source coverage or an unconditional phase' standalone_source_coverage
 check 'a stale lock naming a reused live pid is not refused' reused_pid_lock
 check 'a live holder keeps its advisory lock after the helper exits' live_pid_lock

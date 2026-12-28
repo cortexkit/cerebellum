@@ -3,7 +3,7 @@ use crate::login_capture::vault::{BoxFuture, VaultReachError, VaultRoute};
 
 struct Entorhinal(Option<&'static [u8]>);
 
-impl CookieVault for Entorhinal {
+impl Opener for Entorhinal {
     fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
         Box::pin(async { Ok(Box::new(Entorhinal(self.0)) as Box<dyn VaultRoute>) })
     }
@@ -37,7 +37,9 @@ async fn title_and_summary_use_fleet_identity_or_the_same_fallback() {
         });
         super::title(ability, fonso).english()
     };
-    let name = read_name(&Entorhinal(Some(response)), "b").await;
+    let name = FleetIdentity::for_test(Entorhinal(Some(response)))
+        .name("b")
+        .await;
     assert_eq!(title(name.as_deref()), "Let Lin use Calendar?");
     assert_eq!(
         summary("Calendar", name.as_deref()),
@@ -49,13 +51,43 @@ async fn title_and_summary_use_fleet_identity_or_the_same_fallback() {
         (Some(response.as_slice()), "absent"),
         (Some(b"invalid".as_slice()), "b"),
     ] {
-        let name = read_name(&Entorhinal(reply), agent).await;
+        let name = FleetIdentity::for_test(Entorhinal(reply)).name(agent).await;
         assert_eq!(title(name.as_deref()), "Allow Calendar?");
         assert_eq!(
             summary("Calendar", name.as_deref()),
             "Turn on Calendar for this Fonso"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fleet_identity_opens_on_read_for_at_most_one_second() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct Unavailable(Arc<AtomicUsize>);
+    impl Opener for Unavailable {
+        fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(std::future::pending()),
+                _ => Box::pin(async { Err(VaultReachError::Unreachable) }),
+            }
+        }
+    }
+
+    let opened = Arc::new(AtomicUsize::new(0));
+    let identity = FleetIdentity::new(Box::new(Unavailable(Arc::clone(&opened))));
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    let start = tokio::time::Instant::now();
+    assert_eq!(identity.name("a").await, None);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+    let start = tokio::time::Instant::now();
+    assert_eq!(identity.name("a").await, None);
+    assert_eq!(opened.load(Ordering::SeqCst), 2);
+    assert!(start.elapsed().is_zero());
 }
 
 #[tokio::test]

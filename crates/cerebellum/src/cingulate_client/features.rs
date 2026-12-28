@@ -136,7 +136,7 @@ pub(crate) async fn read_module_provides<const N: usize>(
     module_id: &str,
     capabilities: [&str; N],
 ) -> Option<[bool; N]> {
-    let mut stream = super::route::connect_for_catalog(connection_file).await?;
+    let mut stream = crate::cingulate_daemon::connect_for_catalog(connection_file).await?;
     let body = read_entry(&mut stream, module_id).await?;
     let subc_control::ClientControlResponse::CatalogList { modules, .. } =
         serde_json::from_slice(&body).ok()?

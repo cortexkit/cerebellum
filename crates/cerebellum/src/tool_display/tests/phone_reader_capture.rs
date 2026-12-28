@@ -200,13 +200,12 @@ async fn capture_call(
     }
 
     let duration = if scenario == "finished" { 1250 } else { 20 };
-    ACTIVE
-        .scope(Some(timing), async {
-            started();
-            tokio::time::advance(Duration::from_millis(duration)).await;
-            deliver(&planes, reply).await;
-        })
-        .await;
+    scope(Some(timing), async {
+        started();
+        tokio::time::advance(Duration::from_millis(duration)).await;
+        deliver(&planes, reply).await;
+    })
+    .await;
     if scenario == "refused" {
         tokio::time::advance(Duration::from_millis(480)).await;
         planes

@@ -27,6 +27,8 @@
 #![forbid(unsafe_code)]
 
 pub mod activity;
+pub mod artifact_bytes;
+pub mod backup_exclusion;
 pub mod blocking_permits;
 pub mod call;
 pub mod call_context;
@@ -34,13 +36,17 @@ pub mod call_queue;
 pub mod clock;
 pub mod config;
 pub mod consent;
+pub mod consent_ending;
 pub mod dispatch;
 pub mod dispatch_witness;
 pub mod engram_catalog;
+pub mod file_replace;
 pub mod format_floor;
 pub mod health;
 pub mod identity;
 pub mod journal;
+pub mod peer_route;
+pub mod person_wait;
 pub mod platform_dirs;
 pub mod principal;
 pub mod private_fs;
@@ -48,3 +54,4 @@ pub mod runtime;
 pub mod serde_base64;
 pub mod thread_entry;
 pub mod vision;
+pub mod wall_time;

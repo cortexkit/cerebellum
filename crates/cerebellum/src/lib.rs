@@ -112,6 +112,7 @@ mod causes;
 pub use causes::printed_list as printed_causes;
 pub mod cdp;
 pub mod cingulate_client;
+mod cingulate_daemon;
 pub mod classification;
 mod codemode;
 pub mod computer_capability;
@@ -2334,20 +2335,25 @@ fn prepare_module(
             ))),
     );
     planes.management.abilities.set_ability_fleet_identity(
-        ability_grants::card_text::FleetIdentity::supervised(
-            config.connection_file_path.clone(),
-            config.module_id.clone(),
-        ),
-    );
-    let _ =
-        planes
-            .management
-            .abilities
-            .email_computer
-            .set(email_rules::ComputerReader::supervised(
+        ability_grants::card_text::FleetIdentity::new(Box::new(
+            login_capture::vault::ClaustrumVault::management(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
-            ));
+                "entorhinal",
+            ),
+        )),
+    );
+    let _ = planes
+        .management
+        .abilities
+        .email_computer
+        .set(email_rules::ComputerReader::new(Box::new(
+            login_capture::vault::ClaustrumVault::management(
+                config.connection_file_path.clone(),
+                config.module_id.clone(),
+                "callosum",
+            ),
+        )));
     let fleet = &planes.management.agent_grants().fleet;
     fleet.set_carrier(Arc::new(fleet_permissions::ConnectedDevices::supervised(
         config.connection_file_path.clone(),
@@ -3480,7 +3486,7 @@ async fn handle_frame(
                 let result = dispatch.await;
                 result
             };
-            tokio::spawn(tool_display::ACTIVE.scope(
+            tokio::spawn(tool_display::scope(
                 display,
                 run_arbitrated_route(
                     Box::pin(worker),

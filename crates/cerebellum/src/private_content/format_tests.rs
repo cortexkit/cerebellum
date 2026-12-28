@@ -1,29 +1,6 @@
 use super::*;
 use cerebellum_core::format_floor::read_floors;
 
-// Set on the blocking writer thread by the snapshot hook, consumed on that
-// same thread just before replacement. Never intercept a marker or another store.
-type Interrupt = (PathBuf, std::sync::mpsc::Sender<()>);
-thread_local! {
-    static INTERRUPT: std::cell::Cell<Option<Interrupt>> = const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn rename_target<'a>(temporary: &Path, path: &'a Path) -> &'a Path {
-    let Some((expected, reached)) = INTERRUPT.take() else {
-        return path;
-    };
-    assert_eq!(path, expected);
-    let floor = path.with_file_name("format-floor.json");
-    let incoming: Value = serde_json::from_slice(&fs::read(temporary).unwrap()).unwrap();
-    assert_eq!(incoming["version"], 4);
-    assert_eq!(incoming["sessions"][0]["ref"], "new-head");
-    assert_eq!(read_floors(&floor).unwrap()[PRIVATE_CONTENT_FORMAT.name], 4);
-    reached.send(()).unwrap();
-    // Renaming a file onto its directory fails on all three platforms. Leave
-    // the temp file for write_atomically's normal error cleanup.
-    path.parent().unwrap()
-}
-
 const NOW: u64 = 20;
 const V3: &str = r#"{"version":3,"heads":{"legacy":{"desktop_app":{"at_ms":5,"agent_id":"a"}}},"runs":{},"agents":{"a":["signed_in_site"]}}"#;
 pub(super) const EMPTY_V4: &str = r#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#;
@@ -639,7 +616,18 @@ async fn first_exact_save(legacy: bool, interrupt: bool) -> Value {
     if interrupt {
         let target = scratch.marks();
         *store.after_write_snapshot.lock().unwrap() = Some(Arc::new(move || {
-            INTERRUPT.set(Some((target.clone(), reached.clone())));
+            let (expected, reached) = (target.clone(), reached.clone());
+            // The very next prepared rename on this writer must be the marks file.
+            replacement_faults::interrupt_next_prepared_rename(move |temporary, path| {
+                assert_eq!(path, expected);
+                let floor = path.with_file_name("format-floor.json");
+                let incoming: Value =
+                    serde_json::from_slice(&fs::read(temporary).unwrap()).unwrap();
+                assert_eq!(incoming["version"], 4);
+                assert_eq!(incoming["sessions"][0]["ref"], "new-head");
+                assert_eq!(read_floors(&floor).unwrap()[PRIVATE_CONTENT_FORMAT.name], 4);
+                reached.send(()).unwrap();
+            });
         }));
     }
     let stamp = crate::private_content_marks_tests::head_stamp("new-head", "b");

@@ -326,14 +326,7 @@ pub(crate) fn deliver(corr: u64, answer: &ControlAnswer) -> bool {
         .is_some_and(|owner| owner.deliver(corr, answer.clone()))
 }
 
-/// Errors name the failed step, never a bearer value or a daemon reply body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClaimError {
-    MintUnavailable,
-    MintRefused,
-    MintMalformed,
-    PresentFailed,
-}
+pub use cerebellum_core::peer_route::ClaimError;
 
 /// Authenticate an outbound socket only when the process owns a channel.
 pub(crate) async fn bind_consumer<S: AsyncRead + AsyncWrite + Unpin>(

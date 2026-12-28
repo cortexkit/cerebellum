@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     time::Duration,
 };
 
@@ -16,6 +15,8 @@ use cerebellum_ability::{
     Token,
 };
 
+use cerebellum_core::peer_route::Opener;
+
 use super::{LinuxIdentity, MacosIdentity, WindowsIdentity};
 use crate::{
     ability_catalog::wording::{acts_sentence, audit_sentence},
@@ -24,7 +25,6 @@ use crate::{
         words::{Ability, EVERY_MAILBOX},
         Fonso, Name, Phrase, Said,
     },
-    login_capture::vault::{ClaustrumVault, CookieVault},
 };
 
 pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.";
@@ -118,25 +118,17 @@ impl SectionKind {
 }
 
 pub struct FleetIdentity {
-    route: Box<dyn CookieVault>,
+    opener: Box<dyn Opener>,
 }
 
 impl FleetIdentity {
-    pub fn supervised(connection_file: PathBuf, module_id: String) -> Self {
-        Self {
-            route: Box::new(ClaustrumVault::management(
-                connection_file,
-                module_id,
-                "entorhinal",
-            )),
-        }
+    pub(crate) fn new(opener: Box<dyn Opener>) -> Self {
+        Self { opener }
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(route: impl CookieVault + 'static) -> Self {
-        Self {
-            route: Box::new(route),
-        }
+    pub(crate) fn for_test(opener: impl Opener + 'static) -> Self {
+        Self::new(Box::new(opener))
     }
 
     /// Agents and Projects that knows only this Fonso, for the tests of sending email.
@@ -147,7 +139,7 @@ impl FleetIdentity {
         #[derive(Clone)]
         struct Fleet(Vec<u8>);
 
-        impl CookieVault for Fleet {
+        impl Opener for Fleet {
             fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
                 Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn VaultRoute>) })
             }
@@ -168,16 +160,16 @@ impl FleetIdentity {
     }
 
     pub async fn name(&self, agent_id: &str) -> Option<String> {
-        read_name(self.route.as_ref(), agent_id).await
+        read_name(self.opener.as_ref(), agent_id).await
     }
 }
 
-async fn read_name(route: &dyn CookieVault, agent_id: &str) -> Option<String> {
+async fn read_name(opener: &dyn Opener, agent_id: &str) -> Option<String> {
     // Use the same fleet-identity request and decoder as the agent cursor,
     // but do not use a cached name when the read is unavailable.
     tokio::time::timeout(Duration::from_secs(1), async {
         let mut names = Names::default();
-        let mut route = route.open().await.ok()?;
+        let mut route = opener.open().await.ok()?;
         let response = route.call(&names.request()).await.ok()?;
         if !names.apply(&response) {
             return None;

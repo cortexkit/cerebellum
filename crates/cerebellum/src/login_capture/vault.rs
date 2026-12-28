@@ -20,9 +20,7 @@
 //! request in buffers this module wipes, which a general client's internal
 //! frame buffers would not.
 
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -72,38 +70,9 @@ const OPEN_CORRELATION: u64 = 1;
 const BIND_HARNESS: &str = "cerebellum";
 const BIND_SESSION: &str = "browser.capture_login";
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Why the vault could not be reached or asked. Carries daemon codes only,
-/// never anything from a request or reply body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VaultReachError {
-    /// The channel owner could not attest this outbound connection.
-    Claim(crate::registration::ClaimError),
-    /// No connection to the daemon: the connection file, the connect or the
-    /// handshake failed, or the daemon closed the connection before the route
-    /// opened.
-    Unreachable,
-    /// The daemon refused the route.open, with its code when it gave one.
-    RouteRefused { code: Option<String> },
-    /// The request was sent on an open route and no reply came back: the
-    /// connection closed, or the daemon answered with an error frame.
-    CallFailed { code: Option<String> },
-}
-
-/// Where a deposit can be made. The seam the capture flow is tested through;
-/// production is [`ClaustrumVault`].
-pub trait CookieVault: Send + Sync {
-    /// Open one route to the vault.
-    fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>>;
-}
-
-/// One open route to the vault. Dropping it closes the route.
-pub trait VaultRoute: Send {
-    /// Send one request body and return the reply body.
-    fn call<'a>(&'a mut self, request: &'a [u8])
-        -> BoxFuture<'a, Result<Vec<u8>, VaultReachError>>;
-}
+pub use cerebellum_core::peer_route::{
+    BoxFuture, Opener as CookieVault, ReachError as VaultReachError, Route as VaultRoute,
+};
 
 /// How a deposit ended.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2117,7 +2117,7 @@ impl DeskSession<'_> {
         wait: Duration,
         cancelled: impl Future<Output = C>,
     ) -> Woke<C> {
-        let _person_wait = crate::tool_display::PersonWait::start();
+        let _person_wait = cerebellum_core::person_wait::PersonWait::start();
         let Some(live) = self.live.filter(|_| self.own.is_none()) else {
             return Woke::RouteClosed;
         };

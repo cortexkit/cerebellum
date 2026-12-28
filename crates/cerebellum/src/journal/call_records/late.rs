@@ -114,27 +114,7 @@ impl HandoffEnding {
     }
 }
 
-/// The answer to a consent question. A live, re-verifiable browser request may
-/// consume approval; otherwise only the grant survives for a fresh call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConsentEnding {
-    Approved,
-    Denied,
-    Withdrawn,
-    Expired,
-}
-
-impl ConsentEnding {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Approved => "approved",
-            Self::Denied => "denied",
-            Self::Withdrawn => "withdrawn",
-            Self::Expired => "expired",
-        }
-    }
-}
+pub use cerebellum_core::consent_ending::ConsentEnding;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]

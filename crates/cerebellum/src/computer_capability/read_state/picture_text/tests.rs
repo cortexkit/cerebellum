@@ -402,7 +402,7 @@ async fn wire_read(
     };
     let call = crate::call_context::ROUTE_GUARD.scope(
         Arc::new(planes.health.enter_request()),
-        crate::tool_display::ACTIVE.scope(
+        crate::tool_display::scope(
             timing,
             PICTURE_TEXT_TEST.scope(fixture, async {
                 PICTURE_TEXT_TEST_BASE_PADDING

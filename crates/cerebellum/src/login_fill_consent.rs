@@ -541,7 +541,7 @@ async fn wait_for_vault_then_fill(
         // neither as busy work nor toward the time shown for its own work.
         let guard = crate::call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
         let _parked = guard.as_ref().map(|guard| guard.park_on_consent());
-        let _person_wait = crate::tool_display::PersonWait::start();
+        let _person_wait = cerebellum_core::person_wait::PersonWait::start();
         Box::pin(wait_for_vault(
             planes,
             facts,

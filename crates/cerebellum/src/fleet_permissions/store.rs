@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 
 use super::removal::RemovalRecord;
 use crate::agent_grants::{save_private_atomic, save_private_atomic_with};
-use crate::login_capture::BackupExclusion;
+use cerebellum_core::backup_exclusion::BackupExclusion;
 
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("fleet-permissions", 1);
 pub(crate) const FILE: &str = "fleet-permissions.json";

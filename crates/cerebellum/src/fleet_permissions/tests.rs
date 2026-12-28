@@ -414,6 +414,48 @@ impl BackupExclusion for Tool {
     }
 }
 
+#[test]
+fn module_assembly_requires_backup_exclusion_for_the_mark_only_on_macos() {
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    struct Fails;
+    impl BackupExclusion for Fails {
+        fn tool_name(&self) -> &'static str {
+            "fixture"
+        }
+        fn add_exclusion(&self, _: &Path) -> Result<(), ToolError> {
+            ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            Err(ToolError::Failed)
+        }
+        fn is_excluded(&self, _: &Path) -> Result<bool, ToolError> {
+            Err(ToolError::Failed)
+        }
+    }
+
+    let scratch = cortexkit_test_support::ScratchDir::new("fleet-assembly");
+    let fleet = crate::planes::assemble_fleet(Some(scratch.path()), Some("machine".into()), || {
+        Box::new(Fails)
+    });
+    let folder = fleet.mark_folder.as_ref().unwrap();
+    let proof = folder.prove();
+    let records = fleet.records();
+    let place = records.place.as_ref().unwrap();
+    let mark = Mark::parse(&"a".repeat(64)).unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            proof.unwrap_err().to_string(),
+            "the folder would be backed up"
+        );
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
+        assert!(place.save_mark(&mark).is_err());
+        assert_eq!(place.load_mark(), None);
+    } else {
+        proof.unwrap();
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 0);
+        place.save_mark(&mark).unwrap();
+        assert_eq!(place.load_mark(), Some(mark));
+    }
+}
+
 pub(super) struct Desk {
     _scratch: cortexkit_test_support::ScratchDir,
     module: PathBuf,
@@ -638,7 +680,12 @@ fn start(
         FilesystemAgentGrantStorage::new(module.join("journal").join("agent-grants.json"))
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
     let exclusion = Box::new(Tool(time_machine.clone()));
-    let fleet = Fleet::open(module, Some(exclusion), Some(machine.to_owned()));
+    let fleet = Fleet::open(
+        module,
+        Some(exclusion),
+        Some(machine.to_owned()),
+        crate::restored::waits,
+    );
     between(&fleet);
     let grants = AgentGrants::open_filesystem(storage, Some(machine.to_owned()))
         .with_clock(clock.clone())
