@@ -46,6 +46,8 @@ fn registry_errors() -> Vec<RegistryError> {
 #[test]
 fn every_profile_lifecycle_refusal_passes_the_launch_reply_schema() {
     let mut replies = vec![ProductionProfileLifecycleError::DataRoot.into_launch_refusal()];
+    #[cfg(target_os = "macos")]
+    replies.push(ProductionProfileLifecycleError::ProfileBackup.into_launch_refusal());
     for error in registry_errors() {
         replies.push(ProductionProfileLifecycleError::Registry(error).into_launch_refusal());
     }
