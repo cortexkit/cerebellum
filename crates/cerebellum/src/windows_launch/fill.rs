@@ -721,6 +721,12 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
         // The page in between stays readable until Chrome has gone back.
         let (read, anew) = loop {
             let read = call(&mut fixture, &pin, "snapshot", json!({})).await;
+            assert!(
+                !read["state_text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Fixture password restored")),
+                "the reloaded page reported a nonempty password"
+            );
             let anew = read["state_text"].as_str().and_then(|text| {
                 text.lines()
                     .find(|line| line.contains("Fixture page loaded anew"))
