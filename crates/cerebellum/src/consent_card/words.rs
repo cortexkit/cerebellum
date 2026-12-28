@@ -1220,8 +1220,8 @@ phrases! {
         "Windows only: below an answer that counts until the app closes, as the reason why it can't count for longer.":
         "Other programs can change this app's files.",
     PermissionCatchingUp = "permission_catching_up", SENTENCE,
-        "On the Permissions page, below a permission that counts on several computers: it doesn't count yet, because this computer still catches up with the others.":
-        "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
+        "On the Permissions page, below a shared permission that is on hold while this computer checks for changes.":
+        "This permission is on hold while this computer checks for changes.",
     Privacy = "privacy", LABEL,
         "In front of the sentence that no Fonso reads the login that is copied.":
         "Privacy",

@@ -445,7 +445,7 @@
     {
       "code": "shared_permissions_paused",
       "group": "permission",
-      "about": "Permissions shared between the person's computers don't count here until everything that you revoked has arrived, so Fonsos ask again. It ends by itself while this computer is online."
+      "about": "This computer is checking for changes to shared permissions. Until then, Fonsos ask again. If this lasts more than a few minutes, check your connection."
     },
     {
       "code": "shared_permissions_unreadable",
@@ -1642,7 +1642,7 @@
     {
       "code": "permission_catching_up",
       "as": "sentence",
-      "about": "On the Permissions page, below a permission that counts on several computers: it doesn't count yet, because this computer still catches up with the others."
+      "about": "On the Permissions page, below a shared permission that is on hold while this computer checks for changes."
     },
     {
       "code": "privacy",

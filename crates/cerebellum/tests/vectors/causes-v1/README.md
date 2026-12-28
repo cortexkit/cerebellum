@@ -40,8 +40,9 @@ reads (`ability_use`, `browser_use`, `computer_use`) and the cards have none eit
 ## Checking and recording
 
 `crates/cerebellum/tests/fixtures/replies-before-causes.json` has the same replies from
-before the list was added. The tests check that nothing else has changed, that every cause
-stands in the published list, and that the replies are the recorded ones. The two
+before the list was added. The tests check that the replies match except for the causes
+and the revised revocation wording during a pause, that every cause stands in the published
+list, and that the replies are the recorded ones. The two
 variables compile the abilities for Apple Mail in, which a build leaves out without a
 release key. Their values here are only for tests:
 

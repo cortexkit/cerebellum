@@ -298,7 +298,7 @@ impl Problem {
             Self::NotSaved => "The change to the shared permissions couldn't be saved, so nothing was changed. Check that the disk has free space, then try again.",
             Self::NotOpened if cfg!(target_os = "macos") => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Check that the disk has free space. Saving is tried again by itself.",
             Self::NotOpened => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here. Check that the disk has free space. Saving is tried again by itself.",
-            Self::CatchingUp => "This computer is still catching up with your other computers, so it isn't known yet whether this permission is gone. It doesn't count until then. Try again in a minute.",
+            Self::CatchingUp => "This permission is on hold while this computer checks for changes. Revocation isn’t confirmed yet. Try again in a minute.",
             Self::LiftRequired => "This \"Don't allow\" counts on several of your computers. Choose \"Allow again\" for it on the Permissions page and confirm that it's you.",
             Self::StillCounts => "Only a part of this permission could be revoked at once, so it still counts. The rest is revoked by itself in a moment.",
             Self::SendOutstanding => "The permission is revoked. Apple Mail may still finish an email that was already handed to it.",

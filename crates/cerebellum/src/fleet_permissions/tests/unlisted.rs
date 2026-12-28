@@ -353,7 +353,10 @@ async fn during_a_pause_nobody_hears_that_an_unknown_permission_is_gone() {
     let name = "permissions.revoke.catching_up";
     crate::test_support::cause_samples::sample(name, kind, &reply);
     let message = reply["message"].as_str().unwrap();
-    assert!(message.contains("still catching up"), "{message}");
+    assert_eq!(
+        message,
+        crate::test_support::cause_samples::CATCHING_UP_MESSAGE
+    );
     comes_again(&planes, &row_id(1, 0), None).await;
 
     // What has come can be removed, and is known to be gone afterwards.
