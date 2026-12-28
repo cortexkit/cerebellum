@@ -238,7 +238,9 @@ If a computer leaves your group of computers, or joins another one, the permissi
 
 A computer that is off or offline keeps its shared permissions until it's on again and has heard that you revoked them.
 
-On a Mac, Browser and Computer Use excludes the Fonsos' browser profiles from future Time Machine backups. After restoring a Mac, sign in again for your Fonsos. This does not change your personal Chrome profile, older backups or the settings of other backup programs. If the exclusion cannot be confirmed, the Fonso's browser does not start.
+On a Mac, Browser and Computer Use excludes the Fonsos' entire browser folder from future backups to the Time Machine disk. This keeps the profile index and list of signed-in sites together with the profiles they describe. After a restore from such a backup, each Fonso starts with an empty browser. Sign in again where needed. If the exclusion cannot be confirmed, the Fonso's browser does not start and a login cannot be imported.
+
+This does not change your personal Chrome profile, earlier backups or other backup programs. Local snapshots on the Mac may still contain the folder.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 

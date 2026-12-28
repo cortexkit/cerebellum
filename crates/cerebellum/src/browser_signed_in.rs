@@ -175,8 +175,7 @@ fn load(path: &Path) -> Result<State, LoadError> {
     Ok(state)
 }
 
-fn archive_damaged(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+fn archive_damaged(directory: &Path, bytes: &[u8]) -> io::Result<()> {
     loop {
         let archive = directory.join(format!(
             "{FILE_NAME}.corrupt.{}.{}",
@@ -207,6 +206,10 @@ fn archive_damaged(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[derive(Debug)]
 pub struct SignedInDomains {
     path: Option<PathBuf>,
+    // Only the managed browser directory belongs to us. Never change the
+    // backup setting of a caller's arbitrary parent passed to `open`.
+    #[cfg(target_os = "macos")]
+    managed_browser: bool,
     floor: FormatFloor,
     state: Mutex<Result<State, String>>,
     /// Nothing is recorded for these. Asked with the state locked, which the
@@ -219,6 +222,8 @@ impl Default for SignedInDomains {
     fn default() -> Self {
         Self {
             path: None,
+            #[cfg(target_os = "macos")]
+            managed_browser: false,
             floor: FormatFloor::isolated(),
             state: Mutex::new(Ok(State::default())),
             ended: EndedAgents::default(),
@@ -235,6 +240,8 @@ impl SignedInDomains {
         Self {
             floor: FormatFloor::governing(&path),
             path: Some(path),
+            #[cfg(target_os = "macos")]
+            managed_browser: false,
             state: Mutex::new(state),
             ended: EndedAgents::default(),
         }
@@ -271,7 +278,11 @@ impl SignedInDomains {
     }
 
     pub(crate) fn at_browser_root(root: &Path) -> Self {
-        Self::open(root.join(FILE_NAME))
+        Self {
+            #[cfg(target_os = "macos")]
+            managed_browser: true,
+            ..Self::open(root.join(FILE_NAME))
+        }
     }
 
     /// Keep facts from the old browser record before its file is removed. Even
@@ -493,7 +504,10 @@ impl SignedInDomains {
                     Ok(state) => Ok(state),
                     Err(LoadError::Unavailable(reason)) => Err(reason),
                     Err(LoadError::Damaged(bytes, _)) => {
-                        archive_damaged(path, &bytes)
+                        // The damaged copy contains the same private site names
+                        // as its replacement. Check before writing either one.
+                        let directory = self.directory_for_write(path)?;
+                        archive_damaged(directory, &bytes)
                             .map(|()| State {
                                 // Without trusted login facts, no existing profile is known clean.
                                 dirty: true,
@@ -640,16 +654,28 @@ impl SignedInDomains {
         result
     }
 
+    fn directory_for_write<'a>(&self, path: &'a Path) -> Result<&'a Path, String> {
+        let directory = path
+            .parent()
+            .ok_or("signed-in domains path has no parent")?;
+        #[cfg(target_os = "macos")]
+        if self.managed_browser {
+            // The module lock already owns this folder. If it disappeared,
+            // don't recreate it without its index or write the format file.
+            crate::profile::managed::backup::protect_at(directory)
+                .map_err(|_| "browser backup exclusion unavailable".to_owned())?;
+        }
+        Ok(directory)
+    }
+
     fn save(&self, state: &State) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        let directory = self.directory_for_write(path)?;
         self.floor
             .raise(SIGNED_IN_FORMAT)
             .map_err(|e| e.to_string())?;
-        let directory = path
-            .parent()
-            .ok_or("signed-in domains path has no parent")?;
         cerebellum_core::private_fs::create_dir_all(directory).map_err(|e| e.to_string())?;
         let temporary = directory.join(format!(
             ".{FILE_NAME}.{}.{}.tmp",
@@ -760,6 +786,24 @@ mod tests {
         let reopened = SignedInDomains::open(path);
         assert!(reopened.is_signed_in("agent", "default", "https://example.org"));
         assert!(reopened.is_signed_in("another-agent", "default", "https://example.org"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_redirected_browser_folder_gets_neither_an_archive_nor_a_replacement() {
+        let scratch = cortexkit_test_support::ScratchDir::new("signed-in-backup");
+        let other = scratch.join("other");
+        let browser = scratch.join("browser");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join(FILE_NAME), b"corrupt").unwrap();
+        std::os::unix::fs::symlink(&other, &browser).unwrap();
+        let store = SignedInDomains::at_browser_root(&browser);
+        assert_eq!(
+            store.record("agent", "default", "https://example.org"),
+            Err("browser backup exclusion unavailable".into())
+        );
+        assert_eq!(fs::read(other.join(FILE_NAME)).unwrap(), b"corrupt");
+        assert_eq!(fs::read_dir(other).unwrap().count(), 1);
     }
 
     #[test]

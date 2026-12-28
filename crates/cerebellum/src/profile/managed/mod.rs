@@ -1,5 +1,8 @@
 //! Management of browser profiles, profile-root questions, and launch recovery.
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) mod backup;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex};
@@ -215,6 +218,10 @@ impl Profiles {
     ) -> Result<Option<(crate::login_import::DurableProfileLocation, String)>, &'static str> {
         let lifecycle = self.profile_lifecycle_for_lookup()?;
         let registry = lifecycle.registry();
+        // Login import writes to the profile too. A rebind, in contrast, must
+        // remain available to repair a root even if protection failed.
+        #[cfg(target_os = "macos")]
+        backup::protect(registry.root()).map_err(|_| "profile_backup")?;
         let resolution = registry
             .resolve_durable(project_id)
             .map_err(|_| "profile_registry_unavailable")?;

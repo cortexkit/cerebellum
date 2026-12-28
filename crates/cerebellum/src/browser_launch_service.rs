@@ -3,8 +3,6 @@
 mod automatic;
 mod capture;
 mod control_launch;
-#[cfg(any(target_os = "macos", test))]
-mod profile_backup;
 #[cfg(target_os = "linux")]
 mod screen;
 #[cfg(test)]
@@ -1982,7 +1980,14 @@ fn production_registry_config() -> RegistryConfig {
 #[doc(hidden)]
 pub fn production_profile_lifecycle() -> Result<ProfileLifecycle, ProductionProfileLifecycleError> {
     let root = browser_data_root().map_err(|()| ProductionProfileLifecycleError::DataRoot)?;
-    profile_lifecycle_at(root)
+    // Inspection and repair must still be possible if Time Machine refuses
+    // the exclusion. Launch and import each check the root they will use.
+    open_registry(root)
+}
+
+fn open_registry(root: PathBuf) -> Result<ProfileLifecycle, ProductionProfileLifecycleError> {
+    ProfileLifecycle::open_with_config(root, production_registry_config())
+        .map_err(ProductionProfileLifecycleError::Registry)
 }
 
 /// The production registry configuration opened at `root`, which is the data
@@ -1990,14 +1995,34 @@ pub fn production_profile_lifecycle() -> Result<ProfileLifecycle, ProductionProf
 fn profile_lifecycle_at(
     root: PathBuf,
 ) -> Result<ProfileLifecycle, ProductionProfileLifecycleError> {
-    let lifecycle = ProfileLifecycle::open_with_config(root, production_registry_config())
-        .map_err(ProductionProfileLifecycleError::Registry)?;
-    // Startup opens the registry even with the browser off. Check again at
-    // each launch and login import, in case the folder has been replaced.
+    let lifecycle = open_registry(root)?;
     #[cfg(target_os = "macos")]
-    profile_backup::protect(lifecycle.registry().root())
+    crate::profile::managed::backup::protect(lifecycle.registry().root())
         .map_err(|_| ProductionProfileLifecycleError::ProfileBackup)?;
     Ok(lifecycle)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn profile_backup_covers_the_registry_even_before_the_first_profile() {
+    use cerebellum_macos::backup::Directory;
+
+    let scratch = ScratchProfileRoot::create().unwrap();
+    let browser = scratch.path.join("browser");
+    std::fs::create_dir(&browser).unwrap();
+    let excluded = |path: &Path| {
+        Directory::open(path)
+            .unwrap()
+            .excluded_from_backup()
+            .unwrap()
+    };
+    let parent = excluded(&scratch.path);
+    for _ in 0..2 {
+        profile_lifecycle_at(browser.clone()).unwrap();
+        assert!(excluded(&browser));
+        assert_eq!(excluded(&scratch.path), parent);
+    }
+    assert!(!browser.join("profiles").exists());
 }
 
 fn browser_data_root() -> Result<PathBuf, ()> {

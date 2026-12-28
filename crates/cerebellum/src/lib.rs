@@ -2026,6 +2026,13 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     #[cfg(all(target_os = "macos", any(app_commands_reviewed, mail_address_reviewed)))]
     cerebellum_macos::apple_mail::open_events_for_module();
     record_private_state_tightening();
+    // The liveness lock has already created the browser directory. Mark it
+    // even if Chrome isn't configured. A failed check must not stop recovery
+    // or desktop use; browser writes check their own directory again.
+    #[cfg(target_os = "macos")]
+    let _ = profile::managed::backup::protect_at(
+        &cerebellum_core::format_floor::module_directory(&data_home).join("browser"),
+    );
     record_engram_catalog_write();
     take_over_restored_data();
     legacy_activity_files::retire(&data_home);
