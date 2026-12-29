@@ -4,7 +4,7 @@ use super::*;
 use crate::agent_grants::{AgentGrant, AgentGrants, GrantHolder, GrantSubject};
 use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::{self, ComputerPlane};
-use crate::computer_grants::{self, AppCode, SignedByFixtureTeam};
+use crate::computer_grants::{AppCode, SignedByFixtureTeam};
 use crate::test_support::HANG_GUARD;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, RawAppState, ReadBounds, RunningApp,
@@ -124,7 +124,7 @@ impl Script {
             Some(&["elicitation".into()]),
             &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
         ));
-        let planes = computer_grants::tests::CardService::install(planes, CHANNEL, EPOCH);
+        let planes = crate::computer_grants_wire_tests::install_cards(planes, CHANNEL, EPOCH);
         let (writer, outgoing) = mpsc::channel(16);
         Self {
             planes,

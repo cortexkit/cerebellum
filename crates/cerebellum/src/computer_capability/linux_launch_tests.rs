@@ -451,7 +451,7 @@ impl Rig {
             ..plane
         }));
         super::tests::bind_fixture(&planes);
-        let planes = crate::computer_grants::tests::CardService::install(planes, 7, 1);
+        let planes = crate::computer_grants_wire_tests::install_cards(planes, 7, 1);
         Self {
             planes,
             desktop,

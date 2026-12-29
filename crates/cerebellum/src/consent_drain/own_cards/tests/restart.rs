@@ -15,7 +15,7 @@ const WEBSITE_ALWAYS: &str = "allow_origin_always";
 /// doesn't wait for the answer.
 async fn ask_website(planes: &Planes) -> String {
     let facts = planes.routes.get(1, 1).unwrap();
-    app::with_live(async {
+    with_live(async {
         let live = crate::consent_drain::live_call_on(&facts, planes, (1, 1)).unwrap();
         let mut session = planes.consent.session(&live).await.unwrap();
         let management = &planes.management;
@@ -318,7 +318,7 @@ async fn what_the_person_allows_after_the_chat_belongs_to_the_fonso() {
         let planes = computer.start();
         ask_and_leave(&planes).await;
         ask_website(&planes).await;
-        end_chat(&planes, &app::session_key(FONSO)).await;
+        end_chat(&planes, &session_key(FONSO)).await;
         read_all(&planes).await;
         assert_eq!(computer.approvals.open(), ["el_1", "el_2"]);
         let planes = if restarted {
@@ -345,7 +345,7 @@ async fn a_later_chat_gets_a_card_of_its_own() {
     let computer = Computer::new(true);
     let planes = computer.start();
     ask_and_leave(&planes).await;
-    end_chat(&planes, &app::session_key(FONSO)).await;
+    end_chat(&planes, &session_key(FONSO)).await;
     read_all(&planes).await;
     let mut facts = planes.routes.get(1, 1).unwrap();
     facts.scope.as_mut().unwrap().scope_epoch += 1;
@@ -381,7 +381,7 @@ async fn a_worker_s_card_ends_with_its_session() {
     let planes = computer.start();
     ask_and_leave(&planes).await;
     drop(planes);
-    let session = app::session_key(FONSO);
+    let session = session_key(FONSO);
     let mut cards = saved_cards(&computer);
     // A worker's card has no lasting choice.
     let timed = |options: &mut Value, name: &dyn Fn(&Value) -> bool| {

@@ -32,7 +32,7 @@ impl crate::computer_capability::apps::TargetResolver for Running {
 /// Planes with one tool route that declares it can relay a question, and
 /// with `computer.wait` admitted.
 pub(crate) fn planes() -> Planes {
-    computer_grants::tests::CardService::install(planes_without_cards(), CHANNEL, EPOCH)
+    crate::computer_grants_wire_tests::install_cards(planes_without_cards(), CHANNEL, EPOCH)
 }
 
 fn planes_without_cards() -> Planes {
@@ -225,7 +225,7 @@ async fn an_unbind_releases_a_parked_call_and_a_late_allow_grants_nothing() {
     // The caller is gone, so nothing is sent back.
     tokio::time::sleep(Duration::from_millis(50)).await;
     while let Ok(query) = rx.try_recv() {
-        let response = computer_grants::tests::scope_reply(&query)
+        let response = crate::computer_grants_wire_tests::scope_reply(&query)
             .expect("a reply was sent to an unbound route");
         handle_frame(response, &tx, &planes).await.unwrap();
     }

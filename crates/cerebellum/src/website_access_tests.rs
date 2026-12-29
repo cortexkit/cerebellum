@@ -963,7 +963,7 @@ async fn deliver(rig: &Rig, record: Value, restarted: bool) {
         Driver::Agent { .. } => (8, 3),
         Driver::Chrome { .. } => (1, 1),
     };
-    crate::computer_grants::tests::drain_call(rig.planes(), channel, epoch).await;
+    crate::computer_grants_wire_tests::drain_call(rig.planes(), channel, epoch).await;
 }
 
 #[tokio::test]

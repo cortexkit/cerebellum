@@ -1832,8 +1832,9 @@ mod tests {
 
     #[tokio::test]
     async fn process_approval_selected_for_takeover_is_checked_at_dispatch() {
-        use crate::computer_grants::tests::cards::{
-            approve_writable_app, writable_app_planes, writable_code, PROCESS_BUNDLE,
+        use crate::computer_grants::tests::cards::{writable_code, PROCESS_BUNDLE};
+        use crate::computer_grants_wire_tests::process::{
+            approve_writable_app, writable_app_planes,
         };
         use std::sync::atomic::Ordering::Relaxed;
 

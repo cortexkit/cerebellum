@@ -64,7 +64,7 @@ async fn chrome_delayed_answers_use_the_elapsed_time_the_record_carries() {
                 Reply::Result(json!({"records":[record],"cursor":1})),
             )
             .then(wire::CONSENT_ACK, Reply::Result(json!({"ok":true})));
-        crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1).await;
+        crate::computer_grants_wire_tests::drain_call(&fixture.planes, 1, 1).await;
         let case = format!("{choice}, receiving capability={receiving:?}");
         assert_eq!(rows(&store).len(), usize::from(granted), "{case}");
         if !granted {
@@ -445,7 +445,7 @@ async fn a_chrome_acceptance_after_its_feed_page_arrived_is_refused() {
             send_page.send(json!({"records":[],"cursor":2})).unwrap();
         };
         tokio::join!(
-            crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1),
+            crate::computer_grants_wire_tests::drain_call(&fixture.planes, 1, 1),
             second_page
         );
         assert_eq!(rows(&store).len(), usize::from(granted), "{case}");

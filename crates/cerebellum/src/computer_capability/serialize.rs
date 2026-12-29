@@ -1110,7 +1110,7 @@ mod tests {
         );
         bind(&planes, 7, "one");
         bind(&planes, 8, if second_conversation { "two" } else { "one" });
-        planes = crate::computer_grants::tests::CardService::install(planes, 7, 1);
+        planes = crate::computer_grants_wire_tests::install_cards(planes, 7, 1);
         if let Some(SlowDispatch {
             armed,
             entered,
@@ -1273,7 +1273,7 @@ mod tests {
                     .await
                     .expect("wire reply arrived promptly")
                     .unwrap();
-                if let Some(response) = crate::computer_grants::tests::scope_reply(&frame) {
+                if let Some(response) = crate::computer_grants_wire_tests::scope_reply(&frame) {
                     self.send(response).await;
                     continue;
                 }

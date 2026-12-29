@@ -6,7 +6,7 @@ mod deleted_fonso;
 #[cfg(takeover_timed_approval_reviewed)]
 pub(crate) mod timed_takeover;
 
-pub(super) fn grants() -> Arc<ComputerGrants> {
+pub(crate) fn grants() -> Arc<ComputerGrants> {
     Arc::new(ComputerGrants::open(
         Arc::new(InMemoryGrantStorage::new()),
         Some("machine-card".into()),
@@ -15,32 +15,13 @@ pub(super) fn grants() -> Arc<ComputerGrants> {
 
 #[derive(Clone)]
 pub(crate) struct AppProcessFixture {
-    pid: u32,
+    pub(crate) pid: u32,
     pub(crate) generation: Arc<std::sync::atomic::AtomicU32>,
-    writable: bool,
-}
-
-impl crate::computer_capability::apps::TargetResolver for AppProcessFixture {
-    fn resolve(&self, bundle: &str) -> cerebellum_computer::platform::TargetResolution {
-        cerebellum_computer::platform::TargetResolution::Resolved(
-            cerebellum_computer::platform::ProcessGrant {
-                pid: self.pid,
-                bundle_identity: bundle.into(),
-                process_generation_evidence: self
-                    .generation
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .to_string(),
-            },
-        )
-    }
-
-    fn app_code(&self, _: &cerebellum_computer::platform::ProcessGrant) -> Arc<dyn AppCode> {
-        Arc::new(self.clone())
-    }
+    pub(crate) writable: bool,
 }
 
 /// The publisher and the app that a card names, in this order.
-pub(super) fn publisher_and_app(params: &Value) -> [String; 2] {
+pub(crate) fn publisher_and_app(params: &Value) -> [String; 2] {
     let facts = params["facts"].as_array().unwrap();
     let at = usize::from(facts[0]["label"] == "This app has changed");
     [("Publisher", at), ("App", at + 1)].map(|(label, at)| {
@@ -79,7 +60,7 @@ fn approval_fixture_app(ad_hoc: bool) -> GrantNeed {
     }
 }
 
-pub(super) async fn approve_settings_fixture_card(
+pub(crate) async fn approve_settings_fixture_card(
     service: &CardService,
     grants: &Arc<ComputerGrants>,
     need: &GrantNeed,
@@ -194,8 +175,9 @@ async fn safety_level_signed_apps_skip_the_card_but_ad_hoc_apps_still_ask() {
         .all(|option| option["id"] != ALLOW_ALWAYS));
 }
 
-#[tokio::test(start_paused = true)]
-async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting() {
+pub(crate) async fn check_first_revoke_drain_timeout<Stop: FnOnce()>(
+    start_reader: impl FnOnce(Arc<ComputerGrants>) -> Stop,
+) {
     let service = CardService::new();
     let mut consent = context(TestCarrier::new(&service));
     let grants = grants();
@@ -224,12 +206,7 @@ async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting(
     consent.approvals.signed_apps = false;
     approve_settings_fixture_card(&service, &grants, &granted, &consent, ALLOW_ALWAYS).await;
 
-    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::default()));
-    planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
-        Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
-        grants.clone(),
-    ));
-    let bus = crate::module_runtime::revokes::test_feed::offline(&planes);
+    let stop_reader = start_reader(grants.clone());
     let started = tokio::time::Instant::now();
     assert!(grants
         .require(&from_setting, &consent, &cancel)
@@ -281,11 +258,12 @@ async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting(
         !grants.holds(&consent.caller, &granted),
         "later calls still need consent"
     );
-    bus.abort();
+    stop_reader();
 }
 
-#[tokio::test(start_paused = true)]
-async fn whole_computer_takeover_reasks_while_the_revoke_drain_is_pending() {
+pub(crate) async fn check_whole_computer_takeover_revoke_drain<Stop: FnOnce()>(
+    start_reader: impl FnOnce(Arc<ComputerGrants>) -> Stop,
+) {
     use cerebellum_core::consent::TakeoverAction;
 
     let service = CardService::new();
@@ -299,12 +277,7 @@ async fn whole_computer_takeover_reasks_while_the_revoke_drain_is_pending() {
         COMPUTER_30M,
     )
     .await;
-    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::default()));
-    planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
-        Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
-        grants.clone(),
-    ));
-    let reader = crate::module_runtime::revokes::test_feed::offline(&planes);
+    let stop_reader = start_reader(grants.clone());
     let start = tokio::time::Instant::now();
     let cancel = CancelHandle::pending();
     let answer = async {
@@ -323,10 +296,10 @@ async fn whole_computer_takeover_reasks_while_the_revoke_drain_is_pending() {
     assert!(dispatch.admission().waited);
     assert!(dispatch.admission().row.is_none());
     assert!(dispatch.into_token().admits(TakeoverAction::Move));
-    reader.abort();
+    stop_reader();
 }
 
-fn reopen_settings_fixture_grants(root: &std::path::Path) -> Arc<ComputerGrants> {
+pub(crate) fn reopen_settings_fixture_grants(root: &std::path::Path) -> Arc<ComputerGrants> {
     let store = crate::agent_grants::AgentGrants::open_filesystem(
         crate::agent_grants::FilesystemAgentGrantStorage::new(root.join("agent-grants.json")),
         Some("machine-card".into()),
@@ -397,151 +370,6 @@ fn card_answer_write_failure_uses_pending_recovery_remedy_only_while_fenced() {
                 .live_rows(None, grants.agent_grants().now_ms())
                 .unwrap()
                 .is_empty());
-        }
-    }
-}
-
-fn fenced_grant_store_for_reply_tests(root: &std::path::Path) -> crate::agent_grants::AgentGrants {
-    use crate::agent_grants::{
-        AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,
-    };
-
-    let path = root.join(AGENT_GRANT_STORE_FILE);
-    std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
-    let store = AgentGrants::open(
-        Arc::new(
-            FilesystemAgentGrantStorage::new(&path)
-                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
-        ),
-        &LegacyGrantStores::beside(&path),
-        Some("machine-card".into()),
-    );
-    assert!(store.pending_recovery_remedy().is_some());
-    store
-}
-
-#[test]
-fn fenced_reply_strips_each_grant_detail_without_relying_on_remedy_wording() {
-    let scratch = cortexkit_test_support::ScratchDir::new("fenced-reply-finalizer");
-    let store = fenced_grant_store_for_reply_tests(scratch.path());
-    for (field, value) in [
-        ("grant_request", json!({"origins":["https://example.com"]})),
-        ("grant", json!({"id":"example"})),
-        ("grant_label", json!(null)),
-    ] {
-        let mut reply = json!({
-            "outcome":"refused",
-            "detail":{"decision":"declined"},
-            "remedy":"Contact the operator before retrying.",
-        });
-        reply["detail"][field] = value;
-
-        assert!(
-            crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &store),
-            "{field} alone must select the recovery remedy"
-        );
-        assert_eq!(
-            reply,
-            json!({
-                "outcome":"refused",
-                "detail":{"decision":"declined"},
-                "remedy":crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
-            }),
-            "{field} must be stripped without changing other details"
-        );
-    }
-}
-
-#[test]
-fn fenced_reply_without_grant_markers_keeps_its_original_bytes() {
-    let scratch = cortexkit_test_support::ScratchDir::new("fenced-reply-finalizer");
-    let store = fenced_grant_store_for_reply_tests(scratch.path());
-    let mut reply = json!({
-        "outcome":"refused",
-        "reason":"invalid_arguments",
-        "detail":{"field":"limit"},
-        "remedy":"Correct the arguments and ask again.",
-    });
-    let before = serde_json::to_vec(&reply).unwrap();
-
-    assert!(!crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &store));
-    assert_eq!(serde_json::to_vec(&reply).unwrap(), before);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn fenced_app_card_decline_uses_recovery_and_unfenced_reply_is_unchanged() {
-    use crate::agent_grants::{
-        clear_grant_write_faults, fail_grant_write_at, FaultPoint, PENDING_GRANT_RECOVERY_REMEDY,
-    };
-
-    const DECLINED: &str = "The person declined access to this application for this conversation. \
-         Ask them in chat before trying this application again.";
-    for fenced in [false, true] {
-        clear_grant_write_faults();
-        let scratch = cortexkit_test_support::ScratchDir::new("fenced-app-card-decline");
-        let grants = reopen_settings_fixture_grants(scratch.path());
-        let store = Arc::clone(grants.agent_grants());
-        let plane = crate::management::ManagementPlane::with_computer_grants(
-            Arc::new(AppProcessFixture {
-                pid: 42,
-                generation: Arc::new(std::sync::atomic::AtomicU32::new(1)),
-                writable: false,
-            }),
-            grants,
-        );
-        let service = CardService::new();
-        let consent = context(TestCarrier::new(&service));
-        let answer = async {
-            let card = service.card(1, 1).await;
-            if fenced {
-                fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
-                let now = store.now_ms();
-                assert!(store
-                    .upsert(
-                        crate::agent_grants::AgentGrant {
-                            id: String::new(),
-                            holder: GrantHolder::Head {
-                                agent_id: "head".into(),
-                            },
-                            subject: GrantSubject::App("fixture.unrelated".into()),
-                            browser_target: None,
-                            machine_uuid: "machine-card".into(),
-                            granted_at_ms: now,
-                            expires_at_ms: None,
-                            card_ref: Some("unrelated-fence".into()),
-                            max_level: 4,
-                            hazards: Vec::new(),
-                            team_id: None,
-                            designated_requirement: None,
-                        },
-                        now,
-                    )
-                    .is_err());
-                assert!(store.pending_recovery_remedy().is_some());
-            }
-            assert!(service.answer(
-                card.header.corr,
-                ScriptedAnswer::Answered(json!({"decision":DENY}))
-            ));
-        };
-        let cancel = CancelHandle::pending();
-        let (mut reply, ()) = tokio::join!(
-            plane.apps.open_target("fixture.signed", &consent, &cancel),
-            answer,
-        );
-        clear_grant_write_faults();
-        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
-        assert_eq!(reply["outcome"], "consent_denied", "{reply}");
-        if fenced {
-            assert_eq!(reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY, "{reply}");
-        } else {
-            assert_eq!(reply["remedy"], DECLINED, "{reply}");
-            let before = serde_json::to_vec(&reply).unwrap();
-            assert!(
-                !crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &store)
-            );
-            assert_eq!(serde_json::to_vec(&reply).unwrap(), before);
         }
     }
 }
@@ -1005,93 +833,6 @@ impl AppCode for AppProcessFixture {
     }
 }
 
-#[cfg(windows)]
-#[tokio::test]
-async fn windows_exact_process_admission_does_not_depend_on_principal_inventory() {
-    use crate::computer_capability::apps::TargetResolver;
-    use crate::management::ManagementPlane;
-    use cerebellum_computer::platform::{ProcessGrant, TargetResolution, UnreadableReason};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-
-    const TARGET: &str = "com.example.Editor";
-    struct Resolver {
-        fixture: AppProcessFixture,
-        partial: AtomicBool,
-        exact_reads: AtomicU32,
-    }
-    impl TargetResolver for Resolver {
-        fn resolve(&self, target: &str) -> TargetResolution {
-            if self.partial.load(Relaxed) {
-                TargetResolution::Unreadable(UnreadableReason::PartialWindowList {
-                    unreadable_owners: 1,
-                })
-            } else {
-                self.fixture.resolve(target)
-            }
-        }
-
-        fn prove_exact_process(&self, expected: &ProcessGrant) -> Result<(), Value> {
-            assert_eq!(
-                Some(expected.clone()),
-                self.fixture.process_approval().unwrap()
-            );
-            self.exact_reads.fetch_add(1, Relaxed);
-            Ok(())
-        }
-
-        fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn AppCode> {
-            self.fixture.app_code(grant)
-        }
-    }
-
-    let service = CardService::new();
-    let grants = grants();
-    let consent = Arc::new(context(TestCarrier::new(&service)));
-    let resolver = Arc::new(Resolver {
-        fixture: AppProcessFixture {
-            pid: 23,
-            generation: Arc::new(1.into()),
-            writable: true,
-        },
-        partial: AtomicBool::new(false),
-        exact_reads: AtomicU32::new(0),
-    });
-    let management = Arc::new(ManagementPlane::with_computer_grants(
-        resolver.clone(),
-        grants,
-    ));
-    let task = tokio::spawn({
-        let (management, consent) = (management.clone(), consent.clone());
-        async move {
-            management
-                .apps
-                .admit_app(TARGET, &consent, &CancelHandle::pending())
-                .await
-        }
-    });
-    let card = service.card(1, 1).await;
-    resolver.partial.store(true, Relaxed);
-    assert!(service.answer(
-        card.header.corr,
-        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
-    ));
-    let (approved, admission) = task.await.unwrap().expect("exact recheck after consent");
-    assert!(admission.is_process_bound());
-    assert!(admission.commit());
-    let (again, admission) = management
-        .apps
-        .admit_app(TARGET, &consent, &CancelHandle::pending())
-        .await
-        .expect("existing exact process approval");
-    assert_eq!(again, approved);
-    assert!(admission.is_process_bound());
-    assert_eq!(resolver.exact_reads.load(Relaxed), 2);
-    assert_eq!(
-        management.apps.resolve_process(TARGET).unwrap_err()["outcome"],
-        "targets_unreadable"
-    );
-}
-
 #[tokio::test]
 async fn writable_app_approval_only_covers_the_exact_running_process() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1224,130 +965,12 @@ fn a_shared_runtime_card_says_that_different_apps_can_run_in_it() {
 
 pub(crate) const PROCESS_BUNDLE: &str = "com.example.Editor";
 
-pub(crate) fn writable_app_planes(code: &Arc<AppProcessFixture>) -> Planes {
-    let mut planes = crate::tests::management_bound_planes_with_admission_facts(
-        1,
-        1,
-        Some(&json!({"agentProjectId": "test-project", "sessionKind": "primary"})),
-    );
-    planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
-        code.clone(),
-        grants(),
-    ));
-    CardService::install(planes, 1, 1)
-}
-
 pub(crate) fn writable_code() -> Arc<AppProcessFixture> {
     Arc::new(AppProcessFixture {
         pid: 23,
         generation: Arc::new(1.into()),
         writable: true,
     })
-}
-
-pub(crate) async fn approve_writable_app(
-    planes: &Planes,
-    tx: &tokio::sync::mpsc::Sender<Frame>,
-    rx: &mut tokio::sync::mpsc::Receiver<Frame>,
-) {
-    crate::handle_frame(app_request(1), tx, planes)
-        .await
-        .unwrap();
-    let service = planes.consent_test.as_ref().unwrap();
-    let card = service.card(1, 1).await;
-    assert!(service.answer(
-        card.header.corr,
-        ScriptedAnswer::Answered(json!({"decision":"allow_running_app"})),
-    ));
-    let reply = wire_reply(rx).await;
-    assert_eq!(reply["outcome"], "granted", "{reply}");
-}
-
-#[tokio::test]
-async fn process_approval_does_not_cross_scope_ref_or_epoch() {
-    let code = writable_code();
-    let planes = writable_app_planes(&code);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    approve_writable_app(&planes, &tx, &mut rx).await;
-    let facts = planes.routes.get(1, 1).unwrap();
-    let need = GrantNeed::App {
-        bundle_identity: PROCESS_BUNDLE.into(),
-        display_name: "Editor".into(),
-        code,
-    };
-    let holds = |facts| {
-        let consent = crate::consent_context(&planes, facts, &tx, 1, 1);
-        planes
-            .management
-            .apps
-            .computer_grants()
-            .holds(&consent.caller, &need)
-    };
-    assert!(holds(&facts));
-    let mut another_scope = facts.clone();
-    another_scope.scope.as_mut().unwrap().scope_ref = "another-scope".into();
-    assert!(
-        !holds(&another_scope),
-        "same holder and conversation in another scope"
-    );
-    let mut another_epoch = facts.clone();
-    another_epoch.scope.as_mut().unwrap().scope_epoch += 1;
-    assert!(
-        !holds(&another_epoch),
-        "same holder, conversation and scope in a newer epoch"
-    );
-}
-
-#[tokio::test]
-async fn process_approval_keeps_watching_after_the_last_route_closes() {
-    let code = writable_code();
-    let mut planes = writable_app_planes(&code);
-    planes.scopes = Arc::new(crate::scope_watch::ScopeRevocation::with_intervals(
-        Duration::from_millis(5),
-        HANG_GUARD,
-    ));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    approve_writable_app(&planes, &tx, &mut rx).await;
-    assert!(planes.consent.awaiting_execution_sessions().is_empty());
-
-    let facts = planes.routes.get(1, 1).unwrap();
-    let consent = crate::consent_context(&planes, &facts, &tx, 1, 1);
-    let need = GrantNeed::App {
-        bundle_identity: PROCESS_BUNDLE.into(),
-        display_name: "Editor".into(),
-        code,
-    };
-    let grants = planes.management.apps.computer_grants();
-    let terminal = Arc::new(crate::TerminalArbiter::new(app_request(99)));
-    let cancel = CancelHandle::pending();
-    crate::terminal_arbiter::scope_call(terminal.clone(), crate::grant_enforcement::scope(cancel.clone(), async {
-    let admitted = grants.require(&need, &consent, &cancel).await.unwrap();
-    assert!(admitted.commit());
-    assert!(terminal.gate.begin_mutation());
-
-    let flags = Flags::new(false, Priority::Interactive, false);
-    let goodbye = Frame::build_with_version(
-        PROTOCOL_VERSION, FrameType::Goodbye, flags, 1, 1, 0, Vec::new(),
-    ).unwrap();
-    crate::handle_frame(goodbye, &tx, &planes).await.unwrap();
-    assert!(planes.routes.get(1, 1).is_none());
-    for status in ["live", "ended"] {
-        let query = tokio::time::timeout(HANG_GUARD, rx.recv())
-            .await.expect("the scope watcher stayed alive for the process approval").unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&query.body).unwrap()["op"], "scope.describe");
-        assert!(admitted.commit(), "disconnect and an unresolved verdict do not revoke approval");
-        let response = Frame::build_with_version(
-            PROTOCOL_VERSION, FrameType::Response, flags, 0, 0, query.header.corr,
-            serde_json::to_vec(&json!({"op":"scope.describe","status":status,
-                "scope_epoch":facts.scope.as_ref().unwrap().scope_epoch,
-                "daemon_incarnation":"process-approval-test","owner_synced":true,"owner_configured":true})).unwrap(),
-        ).unwrap();
-        crate::handle_frame(response, &tx, &planes).await.unwrap();
-    }
-    until(|| !admitted.commit()).await;
-    assert!(!terminal.gate.begin_mutation(), "scope end stops further effects of the admitted action");
-    assert!(!grants.holds(&consent.caller, &need));
-    })).await;
 }
 
 #[tokio::test]

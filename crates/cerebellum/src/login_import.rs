@@ -1561,7 +1561,7 @@ mod tests {
             events.push("copy");
             Ok(())
         }));
-        planes = crate::computer_grants::tests::CardService::install(planes, 4, 1);
+        planes = crate::computer_grants_wire_tests::install_cards(planes, 4, 1);
         let mut facts = planes.routes.get(4, 1).unwrap();
         facts.identity.witness = crate::fixture_dispatch_witness();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);

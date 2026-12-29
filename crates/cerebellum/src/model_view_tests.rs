@@ -420,7 +420,7 @@ mod computer {
             .into(),
         );
         bind_content_reader(&planes);
-        computer_grants::tests::CardService::install(planes, CHANNEL, EPOCH)
+        crate::computer_grants_wire_tests::install_cards(planes, CHANNEL, EPOCH)
     }
 
     /// Send one `computer_use` call and return its reply, allowing every
@@ -556,7 +556,7 @@ mod computer {
             question.header.corr,
             cingulate_client::ScriptedAnswer::Answered(json!({"decision": "allow_30m"})),
         ));
-        computer_grants::tests::drain_call(&planes, CHANNEL, EPOCH).await;
+        crate::computer_grants_wire_tests::drain_call(&planes, CHANNEL, EPOCH).await;
         tokio::time::timeout(HANG_GUARD, async {
             while !grants.holds(&caller, &need) {
                 tokio::task::yield_now().await;

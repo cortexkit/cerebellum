@@ -1058,9 +1058,10 @@ async fn each_registry_change_is_looked_at_once_more() {
 #[tokio::test]
 async fn a_running_session_loses_its_app_although_nothing_is_saved() {
     use crate::computer_grants::{
-        tests::cards::{approve_writable_app, writable_app_planes, writable_code, PROCESS_BUNDLE},
+        tests::cards::{writable_code, PROCESS_BUNDLE},
         GrantNeed,
     };
+    use crate::computer_grants_wire_tests::process::{approve_writable_app, writable_app_planes};
     const AGENT: &str = "test-project";
     let code = writable_code();
     let planes = writable_app_planes(&code);

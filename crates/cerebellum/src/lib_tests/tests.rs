@@ -567,7 +567,7 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
         ),
     );
 
-    let planes = computer_grants::tests::CardService::install(planes, 4, 1);
+    let planes = crate::computer_grants_wire_tests::install_cards(planes, 4, 1);
     let tool_facts = planes.routes.get(9, 3).unwrap();
     planes.routes.insert(
         9,
@@ -646,7 +646,7 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
             "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()}))
     ));
     assert_eq!(planes.browser.grant_count_for_test().await, 0);
-    computer_grants::tests::drain_call(&planes, 4, 1).await;
+    crate::computer_grants_wire_tests::drain_call(&planes, 4, 1).await;
     assert_eq!(
         planes
             .management
@@ -990,7 +990,7 @@ fn open_grant_planes() -> Planes {
             },
         ),
     );
-    computer_grants::tests::CardService::install(planes, 4, 1)
+    crate::computer_grants_wire_tests::install_cards(planes, 4, 1)
 }
 
 fn open_grant_frame(corr: u64) -> Frame {
@@ -1136,7 +1136,7 @@ async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profi
             "answered_uptime_ms":accepted}],"cursor":1})),
         )
         .then(CONSENT_ACK, Reply::Result(json!({"cursor":1})));
-    computer_grants::tests::drain_call(&planes, 4, 1).await;
+    crate::computer_grants_wire_tests::drain_call(&planes, 4, 1).await;
     let store = planes.management.agent_grants();
     let rows = store.live_rows(None, store.now_ms()).unwrap();
     assert_eq!(rows.len(), 1);
@@ -1243,7 +1243,7 @@ async fn end_question(
     } else if planes.routes.get(4, 1).is_some()
         && !planes.draining.load(std::sync::atomic::Ordering::SeqCst)
     {
-        computer_grants::tests::drain_call(planes, 4, 1).await;
+        crate::computer_grants_wire_tests::drain_call(planes, 4, 1).await;
     }
     let _ = writer;
 }
@@ -2020,7 +2020,7 @@ pub(super) fn capture_planes(fixture: &login_capture::test_support::Fixture) -> 
             },
         ),
     );
-    computer_grants::tests::CardService::install(planes, 4, 1)
+    crate::computer_grants_wire_tests::install_cards(planes, 4, 1)
 }
 
 pub(super) fn capture_request_frame(correlation: u64, params: Value) -> Frame {
@@ -3135,7 +3135,7 @@ async fn a_cancelled_capture_sends_the_turn_stop_bytes_in_every_ordering() {
 /// Apply a late login answer through the session's next call, then check
 /// whether its approval or explicit refusal was remembered.
 async fn await_remembered(planes: &Planes, expected: bool) {
-    computer_grants::tests::drain_call(planes, 4, 1).await;
+    crate::computer_grants_wire_tests::drain_call(planes, 4, 1).await;
     assert_eq!(
         planes.consent.has_single_use_approvals()
             || planes
@@ -3403,7 +3403,7 @@ async fn a_late_capture_approval_survives_a_restart_and_is_applied_once() {
 
     let again = cingulate.planes(&fixture);
     let opens = cingulate.script.opens();
-    computer_grants::tests::drain_call(&again, 4, 1).await;
+    crate::computer_grants_wire_tests::drain_call(&again, 4, 1).await;
     assert_eq!(cingulate.script.opens(), opens, "nothing was left to apply");
     assert!(!again.consent.has_single_use_approvals());
     assert_eq!(fixture.vault.request_params().len(), 1);

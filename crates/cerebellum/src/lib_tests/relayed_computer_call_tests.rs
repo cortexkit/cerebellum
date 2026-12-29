@@ -80,7 +80,7 @@ fn planes_with_source(source: Arc<dyn AppStateSource>) -> Planes {
             },
         ),
     );
-    computer_grants::tests::CardService::install(planes, CHANNEL, EPOCH)
+    crate::computer_grants_wire_tests::install_cards(planes, CHANNEL, EPOCH)
 }
 
 /// Read the fixture application, allow the request when asked, and return its

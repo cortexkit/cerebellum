@@ -102,7 +102,7 @@ fn a_computer_consent_call_fits_half_a_default_thread_stack() {
                     // platform's temporary directory for its card registry.
                     let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                         .join("../../target/computer-consent-stack-tests");
-                    let planes = computer_grants::tests::CardService::install_in(
+                    let planes = crate::computer_grants_wire_tests::install_cards_in(
                         planes_without_cards(),
                         CHANNEL,
                         EPOCH,
@@ -188,7 +188,7 @@ pub(super) async fn withdraw_asked_call_and_apply_late_grant(planes: Planes) {
         question.header.corr,
         cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"})),
     ));
-    computer_grants::tests::drain_call(&planes, CHANNEL, EPOCH).await;
+    crate::computer_grants_wire_tests::drain_call(&planes, CHANNEL, EPOCH).await;
     let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
     let caller = computer_grants::GrantCaller {
         holder: permission_scope::authorizing_holder(&facts),
