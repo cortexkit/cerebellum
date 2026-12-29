@@ -87,6 +87,30 @@ impl Records {
 }
 
 impl Fleet {
+    pub(crate) fn awaiting_first_book(&self) -> bool {
+        let records = self.records();
+        records.book.awaits_first_book() && !records.paused && records.saved.is_some()
+    }
+
+    #[cfg(any(mail_command_worker, test))]
+    pub(crate) async fn wait_for_shared_mail(
+        &self,
+        scope: crate::email_rules::matching::SendScope<'_>,
+    ) {
+        if self.awaiting_first_book() && self.mail().waiting_for_book(scope).await {
+            self.wait_for_first_book().await;
+        }
+    }
+
+    /// Subscribe before inspecting the book. Whether the watch answers or
+    /// times out, only the ordinary permission check can authorize a call.
+    pub(crate) async fn wait_for_first_book(&self) {
+        let next = self.first_book.notified();
+        if self.awaiting_first_book() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), next).await;
+        }
+    }
+
     pub(super) fn key_book_lost(&self) {
         let mut records = self.records();
         Arc::make_mut(&mut records.book).lost();
@@ -153,6 +177,9 @@ impl AgentGrants {
                     mail.pause_shared_rows();
                     self.pause_shared_rows();
                 }
+            }
+            if waiting && !records.book.awaits_first_book() {
+                self.fleet.first_book.notify_waiters();
             }
             if waiting && !records.book.awaits_first_book() {
                 self.fleet.first_book.notify_waiters();

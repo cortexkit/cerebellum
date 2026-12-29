@@ -167,7 +167,13 @@ impl Services {
     ) -> Result<Evaluation, Refusal> {
         let rules = &self.management.abilities.email_rules;
         let scope = self.scope(sender, draft);
-        let drain = &self.management.agent_grants().revoke_drain;
+        let grants = self.management.agent_grants();
+        if K::ALLOWS_COUNT {
+            tokio::time::timeout_at(cutoff, grants.fleet.wait_for_shared_mail(scope))
+                .await
+                .map_err(|_| Refusal::new("expired"))?;
+        }
+        let drain = &grants.revoke_drain;
         rules
             .evaluate_with(scope, || self.computer(), drain, cutoff, K::ALLOWS_COUNT)
             .await
