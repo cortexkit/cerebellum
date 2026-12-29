@@ -606,8 +606,8 @@ impl ComputerGrants {
         &self,
         id: &str,
         now: MonoInstant,
-    ) -> crate::permissions::RevokeOutcome {
-        use crate::permissions::RevokeOutcome;
+    ) -> crate::permission_revoke::RevokeOutcome {
+        use crate::permission_revoke::RevokeOutcome;
         let mut state = lock(&self.state);
         let reading = self.takeover_reading(now);
         state

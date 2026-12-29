@@ -17,7 +17,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || name == cortexkit_role_tool_display::DISPLAY_READ
         || name == image_handles::RESOLVE
         || permissions::is_operation(name)
-        || fleet_permissions::operations::is_operation(name)
+        || crate::fleet_permissions_route::is_operation(name)
         || ability_access::is_operation(name)
         || name == management::DETECT_BROWSER
         || name == permission_status::METHOD
@@ -351,7 +351,7 @@ pub(super) async fn handle_management_request_observed(
         ))
         .await;
     }
-    if fleet_permissions::operations::is_operation(method) {
+    if crate::fleet_permissions_route::is_operation(method) {
         // The carrier's own route was served before it got here.
         return send_route_error(
             writer,

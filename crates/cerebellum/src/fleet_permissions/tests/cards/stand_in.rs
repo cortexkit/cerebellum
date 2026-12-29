@@ -5,9 +5,9 @@ use super::*;
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
 use crate::agent_grants::{BrowserTarget, GrantUse};
 use crate::browser_standing_grants::RevokeTarget;
-use crate::email_rules::DenialCheck;
 use crate::management::retained_browser_ops::revoke_rows;
-use crate::permissions::{self, RevokeOutcome, StoreError};
+use crate::permission_revoke::{RevokeOutcome, StoreError};
+use crate::permissions;
 
 const TIER: u8 = 3;
 
@@ -68,7 +68,7 @@ async fn remove_on_the_page(
     module: &Module,
     row: &str,
 ) -> Result<(RevokeOutcome, bool), StoreError> {
-    permissions::revoke(&module.planes, row, None, DenialCheck::Absent).await
+    permissions::revoke_without_device_check(&module.planes, row, None).await
 }
 
 /// The signed permission comes again, and now a tap would be enough.
@@ -375,6 +375,96 @@ async fn outside_the_group_whatever_of_the_two_is_removed_takes_the_other_along(
         assert!(desk.grants.shared_rows().is_empty());
         module.asks_again(SITE).await;
     }
+}
+
+#[tokio::test]
+async fn direct_removal_retries_when_a_signed_stand_in_replaces_the_row() {
+    let desk = Desk::ready().await;
+    let planes = super::super::mail_page::page(&desk, true);
+    let store = &desk.grants;
+    let stamp = desk.clock_now();
+    let original = AgentGrant {
+        id: String::new(),
+        holder: fonso(),
+        subject: GrantSubject::Origin(SITE.into()),
+        browser_target: Some(BrowserTarget::AgentProfile),
+        machine_uuid: "machine".into(),
+        granted_at_ms: stamp,
+        expires_at_ms: None,
+        card_ref: Some("previous-answer".into()),
+        max_level: Edit.severity().tier,
+        hazards: Vec::new(),
+        team_id: None,
+        designated_requirement: None,
+    };
+    let id = store.upsert(original, stamp).unwrap();
+    let previous = desk.rows_of_this_computer().pop().unwrap();
+    assert_eq!(previous.id, id);
+    assert!(store.stand_ins().is_empty());
+
+    desk.setting.say("tap_and_check");
+    let mut signed = Permission::new(77, vec![site(FONSO, EXAMPLE, "edit")]);
+    signed.issued_at_ms = stamp;
+    let signed = signed.sign_with(&tap_key());
+    let sites = [domain("example.com")];
+    let choice = choice(FONSO, &sites, Edit);
+    let taken = store
+        .take_in_answer(&[enclosed(&signed)], Some(&choice), true)
+        .await;
+    let Enclosed::ThirtyMinutes(permission) = taken else {
+        panic!("expected a stand-in permission: {taken:?}");
+    };
+    let before = store.observe_website_time();
+    desk.pass(2);
+    let settled = store.observe_website_time();
+    let now = desk.clock_now();
+    let deadline = before
+        .deadline(
+            &settled,
+            store.arrival_uptime_ns(),
+            now,
+            store.accepted_uptime_ms(),
+        )
+        .unwrap()
+        .standing_for(Some(&permission));
+    let looked = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let request = super::super::mail_page::ask(&planes, permissions::REVOKE, json!({"id":id}));
+    let revoke = crate::permission_revoke::AFTER_STAND_IN_LOOK.scope(
+        std::cell::Cell::new(Some(crate::permission_revoke::StandInPause {
+            looked: looked.clone(),
+            resume: resume.clone(),
+        })),
+        request,
+    );
+    let write = async {
+        looked.notified().await;
+        let row = AgentGrant {
+            expires_at_ms: Some(deadline.wall_ms()),
+            card_ref: Some(CARD.into()),
+            ..previous.clone()
+        };
+        let admission = BrowserAnswerAdmission::Replace {
+            previous: &previous,
+            previous_answer_not_after_ms: previous.granted_at_ms,
+        };
+        let written = store.while_it_can_count(&permission, || {
+            store.apply_browser_answer(vec![(row, admission)], Some(now), now, Some(&deadline))
+        });
+        assert_eq!(
+            written.unwrap().unwrap(),
+            BrowserAnswerWrite::Applied(vec![id.clone()])
+        );
+        assert_eq!(store.stand_ins()[0].0.id, id);
+        resume.notify_one();
+    };
+    let ((ty, reply), ()) = tokio::time::timeout(HANG_GUARD, async { tokio::join!(revoke, write) })
+        .await
+        .unwrap();
+    assert_eq!(ty, subc_protocol::FrameType::Response);
+    assert_eq!(reply, json!({"outcome":"revoked"}));
+    assert!(store.stand_ins().is_empty());
+    assert!(store.waiting_rows().is_empty());
 }
 
 /// A permission for two sites is two rows, and each can be removed by itself.

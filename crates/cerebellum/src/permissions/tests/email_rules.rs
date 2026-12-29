@@ -1,7 +1,5 @@
 use super::*;
-use crate::email_rules::{
-    Add, ComputerId, DenialCheck, Effect, RecipientScope, ReviewedAccount, Store,
-};
+use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount, Store};
 use cortexkit_test_support::ScratchDir;
 
 #[tokio::test]
@@ -72,17 +70,23 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
         .iter()
         .any(|grant| grant["id"] == "grt_01" && grant.get("email_scope").is_none()));
     assert_eq!(
-        revoke(
-            &planes,
-            &row.rule_id,
-            Some(row.created_at - 1),
-            DenialCheck::Absent
-        )
-        .await
-        .unwrap(),
+        revoke_without_device_check(&planes, &row.rule_id, Some(row.created_at - 1))
+            .await
+            .unwrap(),
         (RevokeOutcome::Revoked, false)
     );
     let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":row.rule_id})).await;
+    assert_eq!(reply, json!({"outcome":"not_found"}));
+
+    let never = "email_rule_00000000000000000000000000000000";
+    assert_eq!(
+        revoke_without_device_check(&planes, never, Some(row.created_at))
+            .await
+            .unwrap(),
+        (RevokeOutcome::NotFound, false)
+    );
+    let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":never})).await;
+    assert_eq!(ty, FrameType::Response);
     assert_eq!(reply, json!({"outcome":"not_found"}));
 
     // A missing initialized store makes both inventory and revoke unavailable.
@@ -176,6 +180,22 @@ async fn block_rules_are_listed_as_standing_denials_and_allow_rules_carry_no_eff
 async fn direct_block_revoke(
     opener: Arc<dyn crate::cingulate_client::route::CingulateOpener>,
 ) -> (Value, String, Vec<crate::email_rules::Rule>) {
+    let (planes, id) = block_rule_with_catalog(opener).await;
+    let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":id})).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    let stored = planes
+        .management
+        .abilities
+        .email_rules
+        .list(None)
+        .await
+        .unwrap();
+    (reply, id, stored)
+}
+
+async fn block_rule_with_catalog(
+    opener: Arc<dyn crate::cingulate_client::route::CingulateOpener>,
+) -> (Planes, String) {
     let (mut planes, grants, _, _) = fixture(corpus_rows());
     let mut management = management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(grants);
     management.abilities.email_rules = Store::default();
@@ -204,16 +224,7 @@ async fn direct_block_revoke(
         .unwrap()
         .pop()
         .unwrap();
-    let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":block.rule_id})).await;
-    assert_eq!(ty, FrameType::Response, "{reply}");
-    let stored = planes
-        .management
-        .abilities
-        .email_rules
-        .list(None)
-        .await
-        .unwrap();
-    (reply, block.rule_id, stored)
+    (planes, block.rule_id)
 }
 
 fn scripted(
@@ -222,6 +233,46 @@ fn scripted(
     let service = crate::cingulate_client::ScriptedCingulate::new();
     service.report_features(features);
     Arc::new(service)
+}
+
+#[tokio::test]
+async fn wrong_principal_and_non_email_revoke_do_not_read_approvals_features() {
+    use crate::cingulate_client::features::CingulateFeatures;
+    use crate::cingulate_client::live_call::LiveCall;
+    use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
+
+    struct NoCatalog;
+    impl CingulateOpener for NoCatalog {
+        fn open<'a>(
+            &'a self,
+            _: &'a LiveCall,
+        ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
+            panic!("a revoke does not open a consent route");
+        }
+
+        fn features(&self) -> BoxFuture<'_, Option<CingulateFeatures>> {
+            panic!("no catalog lookup for this revoke");
+        }
+    }
+
+    let (planes, id) = block_rule_with_catalog(Arc::new(NoCatalog)).await;
+    let (ty, reply) = call(&planes, facts(Principal::Direct), REVOKE, json!({"id":id})).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "permissions_operator_required");
+    assert_eq!(
+        planes
+            .management
+            .abilities
+            .email_rules
+            .list(None)
+            .await
+            .unwrap()[0]
+            .rule_id,
+        id
+    );
+    let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":"grt_02"})).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(reply, json!({"outcome":"revoked"}));
 }
 
 #[tokio::test]

@@ -339,6 +339,12 @@ mod outstanding {
             assert_eq!(confirmation["grant_id"], id);
             assert_eq!(list(&f.planes, &params).await, json!({"grants":[]}));
             assert_eq!(f.revoke_rule(id).await, json!({"outcome":"not_found"}));
+            assert_eq!(
+                revoke_without_device_check(&f.planes, id, Some(rule.created_at))
+                    .await
+                    .unwrap(),
+                (RevokeOutcome::Revoked, false)
+            );
         }
     }
 

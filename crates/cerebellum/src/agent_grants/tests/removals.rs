@@ -583,7 +583,7 @@ fn after_the_removal_of_a_row_that_is_gone_no_older_answer_counts() {
     let gone = store
         .revoke_with_stopping("grt_gone", store_now, Some(asked.wall_ms), |_| {})
         .unwrap();
-    assert_eq!(gone.0, crate::permissions::RevokeOutcome::NotFound);
+    assert_eq!(gone.0, crate::permission_revoke::RevokeOutcome::NotFound);
     drop(store);
     let store = computer.start();
     let site = grant(CHROME, &domain("example.com"), "older");

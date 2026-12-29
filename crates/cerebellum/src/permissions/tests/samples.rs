@@ -8,7 +8,7 @@ use cingulate_grant::{
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::agent_grants::shared_rows::SharedTerms;
+use crate::agent_grants::shared_rows::{self, SharedTerms};
 use crate::authorization::{
     HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE,
 };

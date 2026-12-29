@@ -435,3 +435,83 @@ async fn a_shared_permission_for_emails_is_removed_here_or_on_every_computer() {
     assert_eq!(record["computers"], "fleet");
     assert_eq!(confirmed["fleet_revoke"]["id"], record["id"]);
 }
+
+#[cfg(app_commands_reviewed)]
+#[tokio::test(start_paused = true)]
+async fn replay_distinguishes_a_shared_mail_row_removed_during_send_from_one_never_seen() {
+    use crate::email_rules::matching::{Path, SendScope};
+    use crate::mail_handoffs::Signal;
+    use crate::permission_revoke::{RevokeOutcome, StoreError};
+    use crate::permissions::revoke_without_device_check;
+
+    let desk = Desk::ready().await;
+    desk.deliver(&Permission::new(1, vec![sending(CEDAR, ADA, ACME)]).sign())
+        .await
+        .unwrap();
+    let planes = page(&desk, true);
+    let rules = &planes.management.abilities.email_rules;
+    let drain = &desk.grants.revoke_drain;
+    let computer = ComputerId::from_connected_devices_self(HERE.into()).unwrap();
+    let to = ["reader@acme.com".to_owned()];
+    let scope = || SendScope {
+        agent_id: CEDAR,
+        mail_account_id: "account",
+        sender: ADA,
+        recipients: &to,
+    };
+    let row = row_id(1, 0);
+    let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let evaluation = rules
+        .evaluate(
+            scope(),
+            || std::future::ready(Some(computer.clone())),
+            drain,
+            cutoff,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&evaluation.path, Path::Covered(allows) if allows == std::slice::from_ref(&row))
+    );
+    let handoff = rules
+        .with_commit_rules(cutoff, |locked| {
+            let marked = locked
+                .authorize(scope(), &evaluation, Some(&computer), drain)
+                .unwrap();
+            locked
+                .authorize_issue(scope(), &marked, Some(&computer))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    let send = rules
+        .handoffs
+        .register(CEDAR, Signal::default(), Some(handoff));
+    assert!(matches!(
+        revoke_without_device_check(&planes, &row, None).await,
+        Err(StoreError::HandoffOutstanding)
+    ));
+    drop(send);
+
+    assert_eq!(
+        revoke_without_device_check(&planes, &row, Some(desk.grants.now_ms()))
+            .await
+            .unwrap(),
+        (RevokeOutcome::Revoked, false)
+    );
+    let (ty, reply) = ask(&planes, REVOKE, json!({"id":row})).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(reply, json!({"outcome":"not_found"}));
+    assert!(list(&planes, json!({})).await.is_empty());
+
+    let unknown = row_id(2, 0);
+    assert_eq!(
+        revoke_without_device_check(&planes, &unknown, Some(desk.grants.now_ms()))
+            .await
+            .unwrap(),
+        (RevokeOutcome::NotFound, false)
+    );
+    let (ty, reply) = ask(&planes, REVOKE, json!({"id":unknown})).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    assert_eq!(reply, json!({"outcome":"not_found"}));
+}

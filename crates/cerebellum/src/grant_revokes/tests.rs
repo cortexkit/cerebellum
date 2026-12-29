@@ -186,7 +186,7 @@ fn decodes_contract_revoke_bytes_with_or_without_informational_time() {
         let confirmation = Confirmation {
             revoke_id: revoke.revoke_id,
             grant_id: revoke.grant_id,
-            outcome: permissions::RevokeOutcome::Revoked,
+            outcome: RevokeOutcome::Revoked,
             applied_at_ms: 1_500_200,
             fleet_revoke: None,
     };
@@ -221,7 +221,7 @@ fn a_removal_on_all_computers_confirms_the_record_that_was_made_for_it() {
     let confirmation = Confirmation {
         revoke_id: "rvk_7".into(),
         grant_id: "fleet:1:0".into(),
-        outcome: permissions::RevokeOutcome::Revoked,
+        outcome: RevokeOutcome::Revoked,
         applied_at_ms: 1_500_200,
         fleet_revoke: Some(RemovalRecord {
             id: "1".repeat(32),
@@ -496,7 +496,7 @@ fn check_required_confirmation_has_the_contract_sample_shape() {
     let confirmation = Confirmation {
         revoke_id: "rvk_older".into(),
         grant_id: "plxr_deny".into(),
-        outcome: permissions::RevokeOutcome::CheckRequired,
+        outcome: RevokeOutcome::CheckRequired,
         applied_at_ms: 1_060_000,
         fleet_revoke: None,
     };
@@ -955,12 +955,11 @@ async fn an_unfinished_removal_closes_a_previously_read_queue_to_new_answers() {
 #[tokio::test(start_paused = true)]
 async fn grant_directory_sync_failure_leaves_revoke_unacked_after_reopening_replaced_file() {
     use crate::agent_grants::fail_next_grant_directory_sync;
-    use crate::email_rules::DenialCheck;
 
     let fixture = DiskRevoke::new();
     let original = fixture.open();
     fail_next_grant_directory_sync();
-    let first = permissions::revoke(&original, "grt_02", None, DenialCheck::Absent).await;
+    let first = crate::permissions::revoke_without_device_check(&original, "grt_02", None).await;
     drop(original);
     // Narrowing recovery keeps the withdrawal without confirming the failed
     // save. Reopen the store and redeliver the exact same ID.

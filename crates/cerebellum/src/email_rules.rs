@@ -148,6 +148,10 @@ fn valid_unique_addresses<'a>(
         })
 }
 
+pub(crate) fn mail_account_name(address: &str) -> String {
+    format!("Apple Mail ({address})")
+}
+
 /// Whether the person passed the device check before asking to remove a rule.
 /// Removing a Block rule (a "Don't allow" rule) can widen access, so it needs
 /// the check. Allow rules are removed either way.

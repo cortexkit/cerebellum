@@ -30,7 +30,7 @@ const MODULE: &str = "callosum";
 const NAMED_RESYNC: &str = "fleet-resync-request/v1";
 
 /// For one call, and for opening the watch.
-pub(super) const LIMIT: Duration = Duration::from_millis(crate::budgets::SHARED_CALL_MS);
+pub(super) const LIMIT: Duration = Duration::from_millis(super::budgets::SHARED_CALL_MS);
 
 /// Nobody answered, or the answer was a refusal. Either way it's tried again.
 #[derive(Debug)]

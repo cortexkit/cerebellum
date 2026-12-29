@@ -153,6 +153,8 @@ mod email_rules;
 mod event_publish;
 pub mod flat_tools;
 mod fleet_permissions;
+#[path = "fleet_permissions/route.rs"]
+mod fleet_permissions_route;
 mod grant_enforcement;
 mod grant_revokes;
 mod health_sentences;
@@ -205,6 +207,8 @@ pub use computer_capability::keyboard_layout::{
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use permission_setup::restart::preflight_entry;
+#[path = "permissions/revoke.rs"]
+mod permission_revoke;
 mod permissions;
 mod private_content;
 #[cfg(test)]
@@ -3667,11 +3671,8 @@ async fn handle_route_request(
     }
     // The records of a person's group of computers. Nothing about them depends on
     // a session or a consent answer, and this route may do nothing else.
-    if fleet_permissions::operations::is_carrier(&facts) {
-        return Box::pin(fleet_permissions::operations::handle(
-            &frame, writer, planes,
-        ))
-        .await;
+    if fleet_permissions_route::is_carrier(&facts) {
+        return Box::pin(fleet_permissions_route::handle(&frame, writer, planes)).await;
     }
     if let Some(method) = permissions::refused_method(&frame, &facts) {
         return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",

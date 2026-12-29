@@ -43,6 +43,10 @@ pub use crate::computer_capability::budgets::{
     SYNTHETIC_RELEASE_MS, TYPE_CHARACTER_INTERVAL_MS, TYPE_MAX_CHARACTERS, TYPE_POST_PHASE_MS,
     WAIT_MS,
 };
+pub use crate::fleet_permissions::budgets::{
+    EXCLUSION_COMMAND_MS, RECORD_COMPACT_MS, RECORD_SYNC_MS, RECORD_WRITE_MS, SHARED_CALL_MS,
+    SHARED_COMPUTERS_MS, SHARED_STORE_MS, SHARED_TAP_SETTING_MS, STORE_MS,
+};
 pub use crate::user_browser::budgets::{
     USER_CLICK_PLANS, USER_CLICK_POINT_PLANS, USER_CONSENT_MS, USER_NAVIGATE_PLANS,
     USER_NAVIGATION_READ_MS, USER_PLAN_ALLOWANCE_MS, USER_QUEUE_MS, USER_REPLY_MS,
@@ -59,24 +63,6 @@ pub const CODE_IDENTITY_MS: u64 = 2_000;
 pub const GRANT_LOOKUP_MS: u64 = 1_000;
 pub const PREFLIGHT_MS: u64 = TARGET_CHECK_MS + CODE_IDENTITY_MS + GRANT_LOOKUP_MS;
 
-pub const EXCLUSION_COMMAND_MS: u64 = 10_000;
-
-// One store operation reserves a write, possible compaction, and sync_all.
-pub const RECORD_WRITE_MS: u64 = 2_000;
-pub const RECORD_COMPACT_MS: u64 = 2_000;
-pub const RECORD_SYNC_MS: u64 = 2_000;
-pub const STORE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
-/// One call to Connected Devices about the permissions that computers share.
-pub const SHARED_CALL_MS: u64 = 5_000;
-/// The question to Approvals whether a tap may give such a permission. A delivery waits
-/// for it, and it comes again when there was no answer.
-pub const SHARED_TAP_SETTING_MS: u64 = 1_000;
-/// The question to Connected Devices which computers a new one is for, before a card.
-pub const SHARED_COMPUTERS_MS: u64 = 2_000;
-/// Saving a change to those permissions. The first change after a start also asks
-/// macOS up to three times whether the folder of the mark file stays out of
-/// backups, and later ones do while it doesn't.
-pub const SHARED_STORE_MS: u64 = STORE_MS + 3 * EXCLUSION_COMMAND_MS;
 // Admission includes waiting for a record worker and its begin write under one deadline.
 pub const CALL_RECORD_BEGIN_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 pub const CALL_RECORD_SETTLE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;

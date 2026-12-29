@@ -796,12 +796,19 @@ pub(super) async fn restored() -> Desk {
 
 async fn says_caught_up(desk: &Desk) {
     desk.hear().await;
-    let name = desk.devices.last_question();
-    let reply = desk
-        .grants
-        .shared_caught_up(7, Some(FLEET), name.as_deref())
-        .await;
-    assert_eq!(reply.unwrap(), json!({}));
+    let mut params = json!({"through": 7, "fleet_id": FLEET});
+    if let Some(name) = desk.devices.last_question() {
+        params["request"] = json!(name);
+    }
+    let (ty, reply) = super::operations::call(
+        &super::operations::planes(desk),
+        super::operations::route("callosum"),
+        crate::fleet_permissions::operations::CAUGHT_UP,
+        params,
+    )
+    .await;
+    assert_eq!(ty, subc_protocol::FrameType::Response);
+    assert_eq!(reply["result"], json!({}));
 }
 
 /// Connected Devices doesn't know of the restore before this start has asked: by its

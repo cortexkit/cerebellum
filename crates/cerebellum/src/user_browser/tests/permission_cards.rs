@@ -1171,16 +1171,15 @@ async fn detached_all_sites_answer_cannot_renew_or_restore_a_revoked_row() {
         let requested = store.now_ms() + 1;
         if revoke_first {
             assert_eq!(
-                crate::permissions::revoke(
+                crate::permissions::revoke_without_device_check(
                     &fixture.planes,
                     &before[0].id,
                     Some(requested),
-                    crate::email_rules::DenialCheck::Absent,
                 )
                 .await
                 .unwrap()
                 .0,
-                crate::permissions::RevokeOutcome::Revoked
+                crate::permission_revoke::RevokeOutcome::Revoked
             );
         }
         clock.advance_ms(11);

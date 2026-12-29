@@ -151,7 +151,7 @@ async fn only_connected_devices_itself_may_call_and_it_may_call_nothing_else() {
 
 #[test]
 fn a_bind_for_records_is_admitted_to_the_management_surface_alone() {
-    use super::super::operations::bind_admitted;
+    use crate::fleet_permissions_route::bind_admitted;
     use cerebellum_core::identity::PairedBind;
     let module_id = || "cerebellum".to_owned();
     let management = RouteTarget::ManagementSurface {

@@ -830,7 +830,7 @@ async fn an_older_card_does_not_bring_a_removed_timed_takeover_back() {
         let id = rows()[0].id.clone();
         assert_eq!(
             grants.revoke_timed_takeover(&id, clock.now()),
-            crate::permissions::RevokeOutcome::Revoked
+            crate::permission_revoke::RevokeOutcome::Revoked
         );
         assert!(service.answer(
             older.header.corr,

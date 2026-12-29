@@ -244,8 +244,14 @@ crates/cerebellum/src/computer_grants/approval_settings.rs computer_grant_store_
 crates/cerebellum/src/consent_drain/answers.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/consent_drain/answers/own_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/consent_drain/tests/passes.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
+crates/cerebellum/src/email_rules.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy
+crates/cerebellum/src/fleet_permissions/budgets.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/fleet_permissions/operations.rs conformance it
+crates/cerebellum/src/fleet_permissions/route.rs conformance it
+crates/cerebellum/src/health_sentences.rs conformance it
 crates/cerebellum/src/permission_scope/dispatch.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/permission_scope/key.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
+crates/cerebellum/src/permissions/revoke.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/terminal_arbiter/permission_tests.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it scope_revocation_live shutdown_endings
 EOF
   # A core file without a module origin must not select module tests.

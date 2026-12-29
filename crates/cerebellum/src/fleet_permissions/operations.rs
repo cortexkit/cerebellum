@@ -1,47 +1,15 @@
-//! The three calls that Connected Devices makes to this module.
-//!
-//! Each reply stands in `{"result": ...}`. Connected Devices takes a bare one for a
-//! refusal.
-//!
-//! | Operation | Reply |
-//! | --- | --- |
-//! | `fleet.record_deliver {container_b64url}` | `{}` once the record is saved and in force, and also for one that can never count here. The answer about the record is reported separately. |
-//! | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`: the records as they came, for a hub that lost them. |
-//! | `fleet.records_caught_up {through, fleet_id, request?}` | `{}`. Every removal and every "Don't allow" was delivered, so the pause after a restore ends. The reply is the same when the call comes too early and ends no pause, see [`AgentGrants::shared_caught_up`]. |
-//!
-//! Only `reserved:callosum` may call them, on the route that it opens for itself.
-//! A paired phone or app comes over the same principal and isn't admitted here.
-//!
-//! A call that can work later is refused with an error, and Connected Devices
-//! repeats it:
-//!
-//! | Code | Meaning |
-//! | --- | --- |
-//! | `no_current_fleet` | This computer is in no group of computers, so nothing is shared with it. All three calls are refused with this one on a computer without paired computers. |
-//! | `fleet_mismatch` | The record belongs to another group than this computer's. |
-//! | `record_unsettled` | Another record with this id still waits for its check. |
-//! | `state_full` | There is no room for another record. What counted before still counts. |
-//! | `connected_devices_unavailable` | It isn't known yet which computer this is, because the key book hasn't come yet. |
-//! | `shared_permissions_unreadable` | The file can't be read. Nothing is written over it. |
-//! | `shared_permissions_not_saved` | Saving failed, and nothing was changed. A removal or a "Don't allow" is also tried again here, without another delivery. |
-//!
-//! `cursor_invalid` is final: the caller has to begin again without a cursor.
+//! Operations on the signed permission, removal and denial records.
 
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cerebellum_core::identity::PairedBind;
 use cortexkit_fleet_guard::{Class, PageLimit, Tap};
-use serde_json::{json, Map, Value};
-use subc_protocol::{Frame, Principal, RouteTarget};
-use tokio::sync::mpsc;
+use serde_json::Value;
 use tokio::time::Instant;
 
 use super::{Problem, Records};
 use crate::agent_grants::shared_rows::{RecordOf, ID_PREFIX};
 use crate::agent_grants::AgentGrants;
-use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
-
 pub(crate) const DELIVER: &str = "fleet.record_deliver";
 pub(crate) const HELD: &str = "fleet.records_held";
 pub(crate) const CAUGHT_UP: &str = "fleet.records_caught_up";
@@ -61,16 +29,6 @@ const PAGE: PageLimit = PageLimit {
     containers: 64,
     bytes: 4 * 1024 * 1024,
 };
-
-pub(crate) fn is_operation(method: &str) -> bool {
-    matches!(method, DELIVER | HELD | CAUGHT_UP)
-}
-
-/// Whether a question to Connected Devices can have this name, as its contract limits it.
-fn names_a_question(name: &str) -> bool {
-    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
-    (1..=64).contains(&name.len()) && name.bytes().all(allowed)
-}
 
 /// Whether this record is a permission, by its own word. Nobody has checked it yet.
 pub(super) fn is_permission(record: &Value) -> bool {
@@ -128,102 +86,6 @@ impl Records {
     }
 }
 
-/// A bind classified as the record carrier is admitted to this module's
-/// management surface alone, where [`handle`] serves it. No bind on another
-/// surface is classified as one today. This says so again where the bind is
-/// admitted, so that it doesn't depend on how binds are classified.
-pub(crate) fn bind_admitted(paired: PairedBind, target: &RouteTarget) -> bool {
-    RouteSurface::from_target(target) == RouteSurface::Management
-        && paired == PairedBind::RecordCarrier
-}
-
-/// Whether Callosum opened this route for itself, as was found when it was bound.
-pub(crate) fn is_carrier(facts: &AcceptedBindFacts) -> bool {
-    facts.surface == RouteSurface::Management
-        && facts.record_carrier
-        && facts.paired_device.is_none()
-        && matches!(&facts.principal, Some(Principal::Reserved { module_id })
-            if module_id == cerebellum_core::identity::PAIRED_DEVICE_CARRIER)
-}
-
-/// Serve everything that comes over the carrier's own route. It may call only
-/// these three, and none of them applies a consent answer or touches a session.
-pub(crate) async fn handle(
-    frame: &Frame,
-    writer: &mpsc::Sender<Frame>,
-    planes: &Planes,
-) -> Result<(), ModuleError> {
-    let route = (
-        frame.header.ver,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-    );
-    let request = serde_json::from_slice::<Value>(&frame.body).unwrap_or_default();
-    let method = request["method"].as_str().unwrap_or_default();
-    if !is_operation(method) {
-        return refuse(
-            writer,
-            route,
-            "principal_denied",
-            "Connected Devices may call only fleet.record_deliver, fleet.records_held and fleet.records_caught_up here",
-        )
-        .await;
-    }
-    let empty = Map::new();
-    let params = request["params"].as_object().unwrap_or(&empty);
-    let grants = planes.management.agent_grants();
-    let served = match method {
-        DELIVER => match params.get("container_b64url").and_then(Value::as_str) {
-            Some(container) => grants.deliver_shared(container).await,
-            None => return invalid(writer, route, "container_b64url").await,
-        },
-        HELD => match params.get("cursor") {
-            None => grants.held_shared(None).await,
-            Some(Value::String(cursor)) => grants.held_shared(Some(cursor)).await,
-            Some(_) => return invalid(writer, route, "cursor").await,
-        },
-        _ => {
-            let Some(through) = params.get("through").and_then(Value::as_u64) else {
-                return invalid(writer, route, "through").await;
-            };
-            let fleet_id = params.get("fleet_id").and_then(Value::as_str);
-            let request = match params.get("request") {
-                None => None,
-                Some(Value::String(name)) if names_a_question(name) => Some(name.as_str()),
-                Some(_) => return invalid(writer, route, "request").await,
-            };
-            grants.shared_caught_up(through, fleet_id, request).await
-        }
-    };
-    let (ver, channel, epoch, corr) = route;
-    match served {
-        Ok(reply) => {
-            let reply = json!({"result": reply});
-            crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await
-        }
-        Err(problem) => refuse(writer, route, problem.code(), problem.message()).await,
-    }
-}
-
-async fn refuse(
-    writer: &mpsc::Sender<Frame>,
-    (ver, channel, epoch, corr): (u8, u16, u32, u64),
-    code: &str,
-    message: &str,
-) -> Result<(), ModuleError> {
-    crate::send_route_error(writer, ver, channel, epoch, corr, code, message).await
-}
-
-async fn invalid(
-    writer: &mpsc::Sender<Frame>,
-    route: (u8, u16, u32, u64),
-    field: &str,
-) -> Result<(), ModuleError> {
-    let message = format!("params.{field} is missing or has the wrong type");
-    refuse(writer, route, "invalid_params", &message).await
-}
-
 /// What a container brought that was taken in.
 pub(super) enum Taken {
     /// A permission that counts or still can.
@@ -232,6 +94,12 @@ pub(super) enum Taken {
     Removed,
     /// Something else: a permission that can never count here, or no permission.
     Never,
+}
+
+#[derive(Debug)]
+pub(crate) struct HeldRecords {
+    pub(crate) containers: Vec<Vec<u8>>,
+    pub(crate) next_cursor: Option<String>,
 }
 
 impl AgentGrants {
@@ -274,15 +142,15 @@ impl AgentGrants {
         })
     }
 
-    pub(super) async fn deliver_shared(&self, container: &str) -> Result<Value, Problem> {
+    pub(crate) async fn deliver_shared(&self, container: &str) -> Result<(), Problem> {
         let Ok(container) = URL_SAFE_NO_PAD.decode(container) else {
             // The same text can never be read, so it needn't come again.
-            return Ok(json!({}));
+            return Ok(());
         };
         self.fleet.records().delivery_came();
         match self.take_in_shared(&container, true).await {
-            Ok(_) => Ok(json!({})),
-            Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => Ok(json!({})),
+            Ok(_) => Ok(()),
+            Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => Ok(()),
             // Also when the record overtook the message about a new group: Connected
             // Devices delivers it again.
             Err(problem) => Err(problem),
@@ -353,23 +221,17 @@ impl AgentGrants {
         })
     }
 
-    pub(super) async fn held_shared(&self, cursor: Option<&str>) -> Result<Value, Problem> {
+    pub(crate) async fn held_shared(&self, cursor: Option<&str>) -> Result<HeldRecords, Problem> {
         let step = self.fleet_step(|work| {
             work.in_a_group()?;
             work.guard
                 .records_held(&work.state, cursor, PAGE, &work.env)
         });
         let page = step.await?.reply;
-        let containers: Vec<_> = page
-            .containers
-            .iter()
-            .map(|container| URL_SAFE_NO_PAD.encode(container))
-            .collect();
-        let mut reply = json!({"containers_b64url": containers});
-        if let Some(cursor) = page.next_cursor {
-            reply["next_cursor"] = json!(cursor);
-        }
-        Ok(reply)
+        Ok(HeldRecords {
+            containers: page.containers,
+            next_cursor: page.next_cursor,
+        })
     }
 
     /// Connected Devices says that it has delivered everything.
@@ -382,12 +244,12 @@ impl AgentGrants {
     /// needs the keys, because a removal that waits for its check would otherwise not
     /// count yet when the permissions do. While the pause lasts, the outbox goes on
     /// asking, so a call that came too early comes again.
-    pub(super) async fn shared_caught_up(
+    pub(crate) async fn shared_caught_up(
         &self,
         through: u64,
         fleet_id: Option<&str>,
         request: Option<&str>,
-    ) -> Result<Value, Problem> {
+    ) -> Result<(), Problem> {
         // The email rules first, then the records, as for every step. The computer can
         // leave its group while this waits for them, so what was asked is looked at
         // only afterwards.
@@ -412,6 +274,6 @@ impl AgentGrants {
         })?;
         drop(mail);
         self.fleet.work.notify_one();
-        Ok(json!({}))
+        Ok(())
     }
 }

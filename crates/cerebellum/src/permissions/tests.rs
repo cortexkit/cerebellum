@@ -5,8 +5,9 @@ use crate::agent_grants::{
 };
 use crate::browser_standing_grants::WallClock;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
-use crate::email_rules::DenialCheck;
+use crate::fleet_permissions::Problem;
 use crate::management;
+use crate::permission_revoke::RevokeOutcome;
 use crate::test_support::{cause_samples, HANG_GUARD};
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use std::sync::{
@@ -423,6 +424,15 @@ corpus_test!(
 
 #[tokio::test]
 async fn provider_revoke_stopping() {
+    revoke_stopping(false).await;
+}
+
+#[tokio::test]
+async fn common_revoke_reports_stopping() {
+    revoke_stopping(true).await;
+}
+
+async fn revoke_stopping(common: bool) {
     let (planes, store, _, _) = fixture(corpus_rows());
     let cancel = crate::CancelHandle::pending();
     let used = store
@@ -455,9 +465,17 @@ async fn provider_revoke_stopping() {
     });
     let revoke = async {
         ready.notified().await;
-        let expected = vector("provider-revoke-stopping");
-        let (ty, reply) = call(&planes, aggregator(), REVOKE, expected["request"].clone()).await;
-        assert_vector("provider-revoke-stopping", expected, ty, reply);
+        if common {
+            let result = revoke_without_device_check(&planes, "grt_02", None)
+                .await
+                .unwrap();
+            assert_eq!(result, (RevokeOutcome::Revoked, true));
+        } else {
+            let expected = vector("provider-revoke-stopping");
+            let (ty, reply) =
+                call(&planes, aggregator(), REVOKE, expected["request"].clone()).await;
+            assert_vector("provider-revoke-stopping", expected, ty, reply);
+        }
     };
     tokio::time::timeout(HANG_GUARD, async {
         tokio::join!(work, revoke);
@@ -837,14 +855,14 @@ async fn timestamped_revoke_ignores_request_time_from_another_clock() {
     upgraded.card_ref = Some("upgrade-answer".into());
     assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
     assert_eq!(
-        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+        revoke_without_device_check(&planes, &id, Some(requested))
             .await
             .unwrap(),
         (RevokeOutcome::Revoked, false)
     );
     assert!(store.live_rows(None, NOW).unwrap().is_empty());
     assert_eq!(
-        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+        revoke_without_device_check(&planes, &id, Some(requested))
             .await
             .unwrap(),
         (RevokeOutcome::NotFound, false)
@@ -855,7 +873,7 @@ async fn timestamped_revoke_ignores_request_time_from_another_clock() {
     upgraded.granted_at_ms = requested + 1;
     assert_eq!(store.upsert(upgraded, NOW).unwrap(), id);
     assert_eq!(
-        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+        revoke_without_device_check(&planes, &id, Some(requested))
             .await
             .unwrap(),
         (RevokeOutcome::Revoked, false)

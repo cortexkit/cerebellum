@@ -599,8 +599,7 @@ async fn a_withdrawal_removes_the_text_and_is_answered_before_that() {
                 assert_eq!(reply, json!({"result": {"state": "none"}}));
             }
             "permissions" => {
-                let absent = crate::email_rules::DenialCheck::Absent;
-                crate::permissions::revoke(&f.planes, &rule, None, absent)
+                crate::permissions::revoke_without_device_check(&f.planes, &rule, None)
                     .await
                     .unwrap();
             }

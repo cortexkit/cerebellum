@@ -18,7 +18,8 @@ use crate::{
     fleet_permissions::{sentence_of, EverywhereRequest, Problem, RemovalRecord},
     health_sentences::Sentence,
     mail_handoffs::{Drain, Settlement},
-    permissions, Planes,
+    permission_revoke::{revoke, RevokeOutcome, StoreError},
+    Planes,
 };
 
 mod mark;
@@ -371,7 +372,7 @@ impl Revoke {
 struct Confirmation {
     revoke_id: String,
     grant_id: String,
-    outcome: permissions::RevokeOutcome,
+    outcome: RevokeOutcome,
     applied_at_ms: u64,
     /// The signed removal that goes to the other computers. Approvals looks it up, so
     /// it's only ever one that was really written. Without it, for example because this
@@ -547,7 +548,7 @@ async fn read_one(
         bounded(reader.confirm(&Confirmation {
             revoke_id: done.revoke_id.clone(),
             grant_id: done.row_id,
-            outcome: permissions::RevokeOutcome::Revoked,
+            outcome: RevokeOutcome::Revoked,
             applied_at_ms: store.now_ms(),
             fleet_revoke: Some(done.record),
         }))
@@ -623,10 +624,10 @@ async fn read_one(
                     store.revoke_drain.finished(&event.revoke_id);
                     return bounded(delivery.ack()).await.map_err(Into::into);
                 }
-                Ok((true, record)) => (permissions::RevokeOutcome::Revoked, record),
-                Ok((false, record)) => (permissions::RevokeOutcome::NotFound, record),
+                Ok((true, record)) => (RevokeOutcome::Revoked, record),
+                Ok((false, record)) => (RevokeOutcome::NotFound, record),
                 // Nothing was removed, so there is nothing to say about the others.
-                Err(Problem::LiftRequired) => (permissions::RevokeOutcome::CheckRequired, None),
+                Err(Problem::LiftRequired) => (RevokeOutcome::CheckRequired, None),
                 Err(problem) => {
                     let why = match problem {
                         Problem::SendOutstanding => Why::EmailOutstanding,
@@ -638,8 +639,11 @@ async fn read_one(
             }
         }
         None => {
-            let revoked = permissions::revoke(
-                planes,
+            let revoked = revoke(
+                store,
+                &planes.management.abilities.email_rules,
+                planes.management.apps.computer_grants(),
+                planes.lease_clock.as_ref(),
                 &event.grant_id,
                 Some(event.requested_at_ms),
                 event.check,
@@ -648,15 +652,15 @@ async fn read_one(
                 Ok((outcome, _)) => (outcome, None),
                 // The "Don't allow" stays until a device of the person lifts it. The
                 // request would come again for ever if it weren't answered.
-                Err(permissions::StoreError::Shared(Problem::LiftRequired)) => {
-                    (permissions::RevokeOutcome::CheckRequired, None)
+                Err(StoreError::Shared(Problem::LiftRequired)) => {
+                    (RevokeOutcome::CheckRequired, None)
                 }
-                Err(permissions::StoreError::Shared(problem)) => {
+                Err(StoreError::Shared(problem)) => {
                     let why = Why::Shared(problem);
                     store.revoke_drain.unfinished(&event.revoke_id, why);
                     return Err(ReadError::Application);
                 }
-                Err(permissions::StoreError::HandoffOutstanding) => {
+                Err(StoreError::HandoffOutstanding) => {
                     let why = Why::EmailOutstanding;
                     store.revoke_drain.unfinished(&event.revoke_id, why);
                     return Err(ReadError::Application);
@@ -670,10 +674,7 @@ async fn read_one(
             }
         }
     };
-    if matches!(
-        outcome,
-        permissions::RevokeOutcome::Revoked | permissions::RevokeOutcome::NotFound
-    ) {
+    if matches!(outcome, RevokeOutcome::Revoked | RevokeOutcome::NotFound) {
         store
             .revoke_drain
             .remove_mark(&event.revoke_id)

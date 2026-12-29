@@ -110,7 +110,7 @@ async fn timestamped_revoke_removes_a_timed_takeover_with_a_later_wall_stamp() {
     let id = listed[0]["id"].as_str().unwrap();
     assert_eq!(listed[0]["granted_at_ms"], NOW);
     assert_eq!(
-        revoke(&planes, id, Some(NOW - 1), DenialCheck::Absent)
+        revoke_without_device_check(&planes, id, Some(NOW - 1))
             .await
             .unwrap()
             .0,
@@ -118,7 +118,7 @@ async fn timestamped_revoke_removes_a_timed_takeover_with_a_later_wall_stamp() {
     );
     assert!(timed_takeover_rows(&planes, None).is_empty());
     assert_eq!(
-        revoke(&planes, id, Some(NOW), DenialCheck::Absent)
+        revoke_without_device_check(&planes, id, Some(NOW))
             .await
             .unwrap()
             .0,
@@ -166,7 +166,7 @@ async fn exact_timed_takeover_revoke_leaves_other_ids_alone() {
         );
         if durable {
             assert_eq!(
-                revoke(&planes, &old_id, Some(NOW + 1), DenialCheck::Absent)
+                revoke_without_device_check(&planes, &old_id, Some(NOW + 1))
                     .await
                     .unwrap()
                     .0,
@@ -182,7 +182,7 @@ async fn exact_timed_takeover_revoke_leaves_other_ids_alone() {
         assert_eq!(remaining[0].granted_at_ms, NOW + 2);
         if durable {
             assert_eq!(
-                revoke(&planes, &other_id, Some(NOW + 1), DenialCheck::Absent)
+                revoke_without_device_check(&planes, &other_id, Some(NOW + 1))
                     .await
                     .unwrap()
                     .0,
@@ -357,6 +357,17 @@ async fn withdrawing_timed_takeover_prevents_a_pending_answer_from_restoring_it(
 
 async fn whole_computer_and_timed_takeover(timed_granted_at_ms: u64) -> (Planes, String) {
     let (planes, store, wall, _) = fixture(vec![]);
+    let id =
+        grant_whole_computer_and_timed_takeover(&planes, &store, &wall, timed_granted_at_ms).await;
+    (planes, id)
+}
+
+async fn grant_whole_computer_and_timed_takeover(
+    planes: &Planes,
+    store: &AgentGrants,
+    wall: &Clock,
+    timed_granted_at_ms: u64,
+) -> String {
     let grants = planes.management.apps.computer_grants();
     let service = CardService::new();
     let consent = context(TestCarrier::new(&service));
@@ -389,10 +400,10 @@ async fn whole_computer_and_timed_takeover(timed_granted_at_ms: u64) -> (Planes,
         .unwrap();
     wall.0.store(NOW + 2, Ordering::SeqCst);
     assert_eq!(
-        timed_takeover_rows(&planes, None)[0]["granted_at_ms"],
+        timed_takeover_rows(planes, None)[0]["granted_at_ms"],
         timed_granted_at_ms
     );
-    (planes, id)
+    id
 }
 
 #[tokio::test]
@@ -400,7 +411,7 @@ async fn timestamped_whole_computer_revoke_also_withdraws_timed_rows_at_or_befor
     for granted in [NOW, NOW + 1] {
         let (planes, whole) = whole_computer_and_timed_takeover(granted).await;
         assert_eq!(
-            revoke(&planes, &whole, Some(NOW + 1), DenialCheck::Absent)
+            revoke_without_device_check(&planes, &whole, Some(NOW + 1))
                 .await
                 .unwrap()
                 .0,
@@ -414,7 +425,7 @@ async fn timestamped_whole_computer_revoke_also_withdraws_timed_rows_at_or_befor
 async fn timestamped_whole_computer_revoke_withdraws_timed_rows_with_later_wall_stamps() {
     let (planes, whole) = whole_computer_and_timed_takeover(NOW + 2).await;
     assert_eq!(
-        revoke(&planes, &whole, Some(NOW + 1), DenialCheck::Absent)
+        revoke_without_device_check(&planes, &whole, Some(NOW + 1))
             .await
             .unwrap()
             .0,
@@ -428,5 +439,28 @@ async fn direct_whole_computer_revoke_withdraws_timed_rows_without_a_cutoff() {
     let (planes, whole) = whole_computer_and_timed_takeover(NOW + 2).await;
     let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":whole})).await;
     assert_eq!(reply, json!({"outcome":"revoked"}));
+    assert!(timed_takeover_rows(&planes, None).is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn whole_computer_revoke_withdraws_timed_rows_even_after_a_recovered_write_error() {
+    use crate::agent_grants::{fail_next_grant_directory_sync, FilesystemAgentGrantStorage};
+    let scratch = cortexkit_test_support::ScratchDir::new("timed-revoke-write-failure");
+    let backend = Arc::new(FilesystemAgentGrantStorage::new(
+        scratch.join("grants.json"),
+    ));
+    let (mut planes, _, wall, _) = fixture(vec![]);
+    let store =
+        Arc::new(AgentGrants::open(backend, &Empty, Some(MACHINE.into())).with_clock(wall.clone()));
+    planes.management =
+        Arc::new(management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(store.clone()));
+    let whole = grant_whole_computer_and_timed_takeover(&planes, &store, &wall, NOW).await;
+
+    fail_next_grant_directory_sync();
+    let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":whole})).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "permissions_unavailable");
+    assert!(store.live_rows(None, NOW + 2).unwrap().is_empty());
     assert!(timed_takeover_rows(&planes, None).is_empty());
 }

@@ -328,8 +328,13 @@ permission_source_origins = {
     "consent_drain/answers.rs": ("consent_drain.rs",),
     "consent_drain/answers/own_cards.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
     "consent_drain/tests/passes.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
+    "email_rules.rs": ("permissions.rs",),
+    "fleet_permissions/budgets.rs": ("budgets.rs",),
+    "fleet_permissions/route.rs": ("fleet_permissions/operations.rs",),
+    "health_sentences.rs": ("deleted_fonso.rs",),
     "permission_scope/dispatch.rs": ("permission_scope.rs",),
     "permission_scope/key.rs": ("scope_watch.rs",),
+    "permissions/revoke.rs": ("permissions.rs",),
     "terminal_arbiter/permission_tests.rs": ("computer_grants/tests.rs",),
 }
 for path in module_sources & permission_source_origins.keys():

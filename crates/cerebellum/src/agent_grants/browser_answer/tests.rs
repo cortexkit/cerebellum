@@ -7,7 +7,7 @@ use crate::authorization::{
     HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE,
 };
 use crate::browser_standing_grants::ManualWallClock;
-use crate::permissions::RevokeOutcome;
+use crate::permission_revoke::RevokeOutcome;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 

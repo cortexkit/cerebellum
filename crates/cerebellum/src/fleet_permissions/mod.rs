@@ -73,6 +73,7 @@
 //! released.
 
 mod approvals;
+pub(crate) mod budgets;
 mod carrier;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 mod email_card;

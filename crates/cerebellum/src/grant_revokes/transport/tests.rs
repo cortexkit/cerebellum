@@ -119,7 +119,7 @@ async fn exact_revoke_decodes_and_confirmation_waits_for_the_publish_receipt() {
     let confirmation = Confirmation {
         revoke_id: revoke.revoke_id,
         grant_id: revoke.grant_id,
-        outcome: permissions::RevokeOutcome::Revoked,
+        outcome: RevokeOutcome::Revoked,
         applied_at_ms: 1_500_200,
         fleet_revoke: None,
     };

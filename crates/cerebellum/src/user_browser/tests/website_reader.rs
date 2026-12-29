@@ -262,12 +262,8 @@ async fn a_removal_that_still_waits_beats_an_older_answer_that_a_call_reads_firs
     let card = fixture.planes.consent.raised("el_public").unwrap();
     assert!(!card.applied, "the answer stays for the next call");
 
-    let removed = crate::permissions::revoke(
-        &fixture.planes,
-        &id,
-        Some(asked_ms),
-        crate::email_rules::DenialCheck::Absent,
-    );
+    let removed =
+        crate::permissions::revoke_without_device_check(&fixture.planes, &id, Some(asked_ms));
     removed.await.unwrap();
     store.revoke_drain.queue_was_read();
     drain(&fixture, vec![answered]).await;

@@ -100,7 +100,7 @@ struct State {
 }
 
 /// What health says while [`Ended::has_browser_left`], to operators and to the person.
-pub(crate) const BROWSER_LEFT_MESSAGE: &str = "The browser of a deleted Fonso couldn't be removed yet, so its sign-ins may still be on this computer. Restart the computer to try again.";
+pub(crate) const BROWSER_LEFT_MESSAGE: &str = crate::health_sentences::Sentence::BrowserLeft.text();
 
 impl Ended {
     /// What an earlier start of the module saved in the person's data.

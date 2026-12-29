@@ -503,8 +503,8 @@ impl AgentGrants {
         now_ms: u64,
         requested_at_ms: Option<u64>,
         on_whole_computer_withdrawal: impl FnOnce(&str),
-    ) -> Result<(crate::permissions::RevokeOutcome, bool), AgentGrantStoreError> {
-        use crate::permissions::RevokeOutcome;
+    ) -> Result<(crate::permission_revoke::RevokeOutcome, bool), AgentGrantStoreError> {
+        use crate::permission_revoke::RevokeOutcome;
         // Serialize use registration with durable revocation. Work that has
         // finished while the write was pending is not reported as stopping;
         // a later registration cannot start effects under the removed row.

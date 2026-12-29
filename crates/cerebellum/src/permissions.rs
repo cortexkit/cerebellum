@@ -5,19 +5,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_causes::Cause;
 use cortexkit_fleet_guard::cingulate_grant::DenyHolder;
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
 
-use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow};
+use crate::agent_grants::shared_rows::{RecordOf, SharedRow};
 use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
-use crate::causes::{before_any_change, beside, in_detail, Code};
+use crate::causes::{beside, in_detail, Code};
 use crate::computer_capability::apps::StoredApp;
 use crate::consent_card::words::{Name, Phrase, Said};
 use crate::email_rules::shared::{self, Listed, SharedAllow, SharedDeny};
-use crate::email_rules::{self, RecipientScope};
-use crate::fleet_permissions::{sentence_of, Problem, BROWSER, BROWSER_NAME};
+use crate::email_rules::{self, mail_account_name, RecipientScope};
+use crate::fleet_permissions::{BROWSER, BROWSER_NAME};
+use crate::permission_revoke::{revoke_direct, StoreError};
 use crate::tool_provider::send_error;
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
@@ -30,20 +30,6 @@ pub(crate) const REVOKE: &str = "permissions.revoke";
 /// Hands the signed record behind a listed row to Approvals, so that the person's
 /// device can sign the same permission anew.
 pub(crate) const RECORD: &str = "permissions.record";
-
-/// What `permissions.revoke` answers.
-///
-/// Earlier versions could also answer `kept_regranted`. The word stays reserved for
-/// that meaning, because readers of the reply may still know it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RevokeOutcome {
-    NotFound,
-    Revoked,
-    /// A "Don't allow" rule was kept because the revoke carried no device
-    /// check. The person can remove it again from Permissions.
-    CheckRequired,
-}
 
 pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, LIST | REVOKE | RECORD)
@@ -181,47 +167,29 @@ pub(crate) async fn handle(
         }
     } else {
         let id = value.expect("revoke requires an id");
-        // Only Approvals (reserved:cingulate, checked above) reaches this
-        // route, and the daemon stamps that identity on it: no request field
-        // can claim it. Under `deny-revoke-check/v1` Approvals promises to
-        // send a revoke of a "Don't allow" rule only after the person passed
-        // its device check, so this direct revoke counts as device-checked
-        // only while Approvals advertises that capability. When it doesn't,
-        // or its capabilities can't be read, the revoke keeps a "Don't allow"
-        // rule and replies check_required. Only an email rule depends on the
-        // check, so the catalog is read only for these. The capability is
-        // read when the revoke arrives, not when Approvals sent it: if
-        // Approvals is replaced by a build that advertises it while an older
-        // process's revoke is still in flight, that revoke is trusted as
-        // checked. Both processes are Approvals under the same daemon-stamped
-        // identity, so this narrow window is accepted.
-        let check = if email_rules::is_rule_id(id)
-            && planes
-                .consent
-                .peer_features()
-                .await
-                .is_some_and(|features| features.deny_revoke_check)
-        {
-            email_rules::DenialCheck::Device
-        } else {
-            email_rules::DenialCheck::Absent
-        };
-        revoke(planes, id, None, check)
-            .await
-            .map(|(outcome, stopping)| {
-                if stopping {
-                    json!({"outcome":outcome,"stopping":true})
-                } else {
-                    json!({"outcome":outcome})
-                }
-            })
-            .or_else(|error| match error {
-                StoreError::HandoffOutstanding => Ok(beside(
-                    crate::mail_handoffs::unconfirmed_rule_removal(),
-                    Code::MailMayStillFinish.cause(),
-                )),
-                other => Err(other),
-            })
+        revoke_direct(
+            planes.management.agent_grants(),
+            &planes.management.abilities.email_rules,
+            planes.management.apps.computer_grants(),
+            planes.lease_clock.as_ref(),
+            &planes.consent,
+            id,
+        )
+        .await
+        .map(|(outcome, stopping)| {
+            if stopping {
+                json!({"outcome":outcome,"stopping":true})
+            } else {
+                json!({"outcome":outcome})
+            }
+        })
+        .or_else(|error| match error {
+            StoreError::HandoffOutstanding => Ok(beside(
+                crate::mail_handoffs::unconfirmed_rule_removal(),
+                Code::MailMayStillFinish.cause(),
+            )),
+            other => Err(other),
+        })
     };
     match result {
         Ok(reply) => crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await,
@@ -237,89 +205,6 @@ pub(crate) async fn handle(
                 _ => body,
             };
             send_error(body, (ver, channel, epoch, corr), writer).await
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum StoreError {
-    Agent(crate::agent_grants::AgentGrantStoreError),
-    EmailRules,
-    /// The records behind the permissions that count on several computers.
-    Shared(Problem),
-    /// The rule is gone, but a Send it allowed is still being handed to Apple
-    /// Mail, or that call has just timed out. A durable revoke request must
-    /// stay outstanding.
-    HandoffOutstanding,
-}
-
-impl StoreError {
-    /// A person can do something about a "Don't allow" that needs a signature. In
-    /// every other case the permissions can't be read or changed now.
-    fn code(&self) -> &'static str {
-        match self {
-            Self::Shared(problem @ Problem::LiftRequired) => problem.code(),
-            _ => "permissions_unavailable",
-        }
-    }
-
-    /// What is wrong. Where health says the same, it's the same code.
-    fn trouble(&self, store: &crate::agent_grants::AgentGrants) -> Code {
-        use crate::agent_grants::AgentGrantStoreError as Error;
-        match self {
-            Self::Agent(_) if store.change_interrupted() => Code::PermissionChangeInterrupted,
-            Self::Agent(
-                Error::Unreadable { .. }
-                | Error::Corrupt { .. }
-                | Error::UnknownVersion { .. }
-                | Error::Legacy { .. },
-            ) => Code::PermissionsUnreadable,
-            Self::Agent(Error::WriteFailed { .. }) => Code::PermissionNotRemoved,
-            Self::Agent(Error::NoMachineIdentity) => Code::ComputerIdMissing,
-            Self::Agent(Error::RemovalsUnread) => Code::RemovalsStillChecked,
-            Self::EmailRules => Code::EmailPermissionsUnavailable,
-            Self::HandoffOutstanding => Code::MailMayStillFinish,
-            Self::Shared(problem) => match problem {
-                Problem::ConnectedDevicesSilent => Code::ConnectedDevicesSilent,
-                Problem::CatchingUp => Code::SharedPermissionsPaused,
-                Problem::LiftRequired => Code::DenyNeedsYourDevice,
-                Problem::Refused(_) => Code::SharedPermissionUnusable,
-                Problem::SendOutstanding => Code::MailMayStillFinish,
-                Problem::Unusable(_)
-                | Problem::NotOpened
-                | Problem::NotSaved
-                | Problem::NotRemoved(_)
-                | Problem::StillCounts => sentence_of(problem).code(),
-            },
-        }
-    }
-
-    /// Why the permission wasn't removed. Some of these are found before anything is tried.
-    /// A failed write or a part of a removal says nothing about what has changed.
-    fn cause_of_removal(&self, store: &crate::agent_grants::AgentGrants) -> Cause {
-        let cause = self.trouble(store).cause();
-        match self {
-            Self::Shared(
-                Problem::Unusable(_)
-                | Problem::NotOpened
-                | Problem::ConnectedDevicesSilent
-                | Problem::LiftRequired,
-            ) => before_any_change(cause),
-            _ => cause,
-        }
-    }
-
-    fn message(&self, store: &crate::agent_grants::AgentGrants) -> String {
-        match self {
-            Self::Agent(error) => format!(
-                "the agent grant store is unavailable: {}",
-                store.store_error_detail(error)
-            ),
-            Self::Shared(problem) => problem.message().into(),
-            Self::EmailRules => "the email rule store is unavailable".into(),
-            Self::HandoffOutstanding => {
-                "a withdrawn send is still being handed to Apple Mail".into()
-            }
         }
     }
 }
@@ -449,10 +334,6 @@ fn subject_names(container: &[u8]) -> Value {
         Some((id.to_owned(), json!(name)))
     });
     Value::Object(names.collect())
-}
-
-pub(crate) fn mail_account_name(address: &str) -> String {
-    format!("Apple Mail ({address})")
 }
 
 /// "Send, and always allow … to email …" for all computers. It has no `email_scope`: that
@@ -614,110 +495,6 @@ fn describe_email_rule(row: &email_rules::Rule) -> Value {
         described["effect"] = json!("deny");
     }
     with_labels(described, subject_label, scope_label)
-}
-
-/// Revoke one listed row. `check` says whether the person passed the device
-/// check; only a "Don't allow" rule for emails depends on it. What older answers wrote
-/// about the same after `requested_at_ms` goes as well.
-pub(crate) async fn revoke(
-    planes: &Planes,
-    id: &str,
-    requested_at_ms: Option<u64>,
-    check: email_rules::DenialCheck,
-) -> Result<(RevokeOutcome, bool), StoreError> {
-    if email_rules::is_rule_id(id) {
-        // A rule id is never regranted; even an older request removes that
-        // exact row. A paired device's clock can lag this computer's clock.
-        let removal = planes
-            .management
-            .abilities
-            .email_rules
-            .revoke_checked(id, check)
-            .await
-            .map_err(|error| match error {
-                email_rules::Error::HandoffOutstanding => StoreError::HandoffOutstanding,
-                _ => StoreError::EmailRules,
-            })?;
-        return Ok((rule_outcome(removal, requested_at_ms), false));
-    }
-    let store = planes.management.agent_grants();
-    if id.starts_with(shared_rows::ID_PREFIX) {
-        let unconfirmed = |problem| match problem {
-            Problem::SendOutstanding => StoreError::HandoffOutstanding,
-            problem => StoreError::Shared(problem),
-        };
-        if let Some(at_ms) = requested_at_ms {
-            let older = store.remove_answers_older_than_shared(id, None, at_ms);
-            older.map_err(StoreError::Agent)?;
-        }
-        let removed = store.remove_shared_row(id).await.map_err(unconfirmed)?;
-        if removed.count != 0 {
-            return Ok((RevokeOutcome::Revoked, removed.stopping));
-        }
-        let absent = planes
-            .management
-            .abilities
-            .email_rules
-            .shared_absent(id)
-            .await;
-        let absent = absent.map_err(|_| StoreError::HandoffOutstanding)?;
-        return Ok((rule_outcome(absent, requested_at_ms), false));
-    }
-    let now = store.now_ms();
-    #[cfg(takeover_timed_approval_reviewed)]
-    {
-        use cerebellum_core::clock::MonotonicClock;
-        let grants = planes.management.apps.computer_grants();
-        let timed = grants.revoke_timed_takeover(id, planes.lease_clock.suspend_inclusive_now());
-        if timed != RevokeOutcome::NotFound {
-            return Ok((timed, false));
-        }
-    }
-    loop {
-        if let Some(at_ms) = requested_at_ms {
-            // Finds something only for a row that goes with a signed permission.
-            let older = store.remove_answers_older_than_shared(id, None, at_ms);
-            older.map_err(StoreError::Agent)?;
-        }
-        let with_signed = store.remove_stand_ins(|row| row.id == id).await;
-        let with_signed = with_signed.map_err(StoreError::Shared)?;
-        if with_signed.count != 0 {
-            return Ok((RevokeOutcome::Revoked, with_signed.stopping));
-        }
-        let removed = store
-            .revoke_with_stopping(id, now, requested_at_ms, |_agent| {
-                // Withdrawing whole-computer permission also withdraws all timed
-                // approvals for that agent, even when the durable revoke had to be
-                // recovered and is still reported as failed.
-                #[cfg(takeover_timed_approval_reviewed)]
-                planes
-                    .management
-                    .apps
-                    .computer_grants()
-                    .revoke_timed_takeover_for_agent(_agent);
-            })
-            .map_err(StoreError::Agent)?;
-        // An answer can have written the row as one that goes only together with a signed
-        // permission, just after the first look.
-        let written_since = removed.0 == RevokeOutcome::NotFound
-            && store.stand_ins().iter().any(|(row, _)| row.id == id);
-        if !written_since {
-            return Ok(removed);
-        }
-    }
-}
-
-fn rule_outcome(removal: email_rules::Removal, requested_at_ms: Option<u64>) -> RevokeOutcome {
-    match removal {
-        email_rules::Removal::Removed => RevokeOutcome::Revoked,
-        // Only the revoke feed passes a request time. It delivers a request
-        // again until it is confirmed, so it is told what the request did.
-        email_rules::Removal::RemovedEarlier if requested_at_ms.is_some() => RevokeOutcome::Revoked,
-        email_rules::Removal::RemovedEarlier | email_rules::Removal::NotFound => {
-            RevokeOutcome::NotFound
-        }
-        email_rules::Removal::KeptDenial => RevokeOutcome::CheckRequired,
-    }
 }
 
 #[cfg(takeover_timed_approval_reviewed)]
@@ -893,3 +670,21 @@ fn describe(row: &AgentGrant, app_names: &BTreeMap<StoredApp, String>) -> Value 
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::operator_revoke_response;
+
+#[cfg(test)]
+pub(crate) async fn revoke_without_device_check(
+    planes: &Planes,
+    id: &str,
+    requested_at_ms: Option<u64>,
+) -> Result<(crate::permission_revoke::RevokeOutcome, bool), StoreError> {
+    crate::permission_revoke::revoke(
+        planes.management.agent_grants(),
+        &planes.management.abilities.email_rules,
+        planes.management.apps.computer_grants(),
+        planes.lease_clock.as_ref(),
+        id,
+        requested_at_ms,
+        crate::email_rules::DenialCheck::Absent,
+    )
+    .await
+}

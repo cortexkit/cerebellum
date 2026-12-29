@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 
+use cerebellum_core::health::HealthState;
 use cortexkit_causes::Causes;
 use subc_protocol::session::{HealthAnswer, ModuleControlResponse};
 
@@ -81,7 +82,7 @@ sentences! {
     EmailStillHandedOver => "What you allowed on cards doesn't count yet, because Apple Mail is still busy with an email. If this lasts longer than a few minutes, quit Mail and open it again.",
 
     // 2. What was left behind.
-    BrowserLeft => crate::deleted_fonso::BROWSER_LEFT_MESSAGE,
+    BrowserLeft => "The browser of a deleted Fonso couldn't be removed yet, so its sign-ins may still be on this computer. Restart the computer to try again.",
     MailTextLeftWithoutPermission => "An email's text may be left in Mail, and Alfonso isn't allowed to remove it. Delete \"Alfonso temporary text\" in Mail's settings under Signatures.",
     MailTextLeft => "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail, and Alfonso removes it.",
 
@@ -178,7 +179,7 @@ impl From<ModuleControlResponse> for Report {
 
 impl Report {
     /// The report of the core crate, which has three sentences of its own.
-    pub(crate) fn of(health: &crate::HealthState) -> Self {
+    pub(crate) fn of(health: &HealthState) -> Self {
         let (response, sentences) = health.report_with_sentences();
         let of_text = |text: &&str| Sentence::ALL.iter().find(|other| other.text() == *text);
         let holding = sentences.iter().filter_map(of_text).copied().collect();

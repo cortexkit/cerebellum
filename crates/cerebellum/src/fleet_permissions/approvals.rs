@@ -18,7 +18,7 @@ const REQUEST: &[u8] = br#"{"method":"consent.card_check","params":{}}"#;
 
 /// A delivery waits for the answer. Without one the permission waits, and Connected
 /// Devices delivers it again.
-const LIMIT: Duration = Duration::from_millis(crate::budgets::SHARED_TAP_SETTING_MS);
+const LIMIT: Duration = Duration::from_millis(super::budgets::SHARED_TAP_SETTING_MS);
 
 pub(crate) trait Approvals: Send + Sync {
     /// The reply as it came. `None` when nobody answered or the call was refused, as

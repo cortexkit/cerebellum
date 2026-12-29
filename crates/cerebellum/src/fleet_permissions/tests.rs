@@ -604,7 +604,7 @@ impl Desk {
         self.grants.clear_fleet_outbox(due).await
     }
 
-    pub(super) async fn deliver(&self, container: &[u8]) -> Result<Value, Problem> {
+    pub(super) async fn deliver(&self, container: &[u8]) -> Result<(), Problem> {
         self.hear().await;
         self.grants
             .deliver_shared(&URL_SAFE_NO_PAD.encode(container))

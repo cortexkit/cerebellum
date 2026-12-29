@@ -22,7 +22,7 @@ use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder};
 
 pub(super) const COMPUTERS: &str = "callosum.computers_read";
 /// A card waits for the answer, once.
-const COMPUTERS_LIMIT: Duration = Duration::from_millis(crate::budgets::SHARED_COMPUTERS_MS);
+const COMPUTERS_LIMIT: Duration = Duration::from_millis(super::budgets::SHARED_COMPUTERS_MS);
 
 /// The library refuses a record that replaces more. The others stay beside it.
 const MAX_REPLACED: usize = 16;

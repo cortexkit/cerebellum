@@ -11,9 +11,9 @@ use super::mail::{read_row, recipients_in, resource_for, sender_in, MailRow, SEN
 use super::offer::{chosen, TakenIn};
 use super::rules::agent_of;
 use crate::agent_grants::AgentGrants;
+use crate::email_rules::mail_account_name;
 use crate::email_rules::shared::ACCOUNT_PREFIX;
 use crate::email_rules::RecipientScope;
-use crate::permissions::mail_account_name;
 
 /// The lasting choice of a card about one email: this Fonso, from this address, to this
 /// recipient.
