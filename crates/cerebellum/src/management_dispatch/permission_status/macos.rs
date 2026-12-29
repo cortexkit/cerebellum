@@ -237,6 +237,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_definite_no_is_off_but_a_missing_reading_is_unknown() {
+        for (status, expected) in [
+            (SetupPermissionStatus::NotRequested, "not_requested"),
+            (SetupPermissionStatus::Unknown, "unknown"),
+        ] {
+            let response = collect_status(vec![Row::Accessibility, Row::ScreenRecording], |rows| {
+                read(
+                    rows,
+                    |_| async {
+                        Ok(BTreeMap::from([
+                            (Need::Accessibility, status),
+                            (Need::ScreenRecording, status),
+                        ]))
+                    },
+                    || async { Grants::decode(b"CP1000\n") },
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                response,
+                json!({"result":{"rows":[
+                    {"feature":"computer-use","permission":"accessibility","state":expected},
+                    {"feature":"computer-use","permission":"screen-recording","state":expected}
+                ]}})
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_grant_only_visible_to_the_copy_is_reported_as_pending_restart() {
         let response = collect_status(
             vec![

@@ -18,8 +18,8 @@ const FORMAT: u32 = 1;
 #[derive(Deserialize)]
 struct Document {
     format: u32,
-    // Older writers omit this on every save. After an undo, treat the whole
-    // queue as old rather than guessing which labels might be contact names.
+    // Older writers omit this on every save. After an undo, assume the queue
+    // can contain contact names, even where a name looks like a chat count.
     #[serde(default)]
     chat_counts_only: bool,
     reports: VecDeque<Report>,
