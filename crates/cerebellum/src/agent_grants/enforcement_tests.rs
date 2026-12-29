@@ -421,38 +421,46 @@ fn app_signature_and_target_are_rechecked_on_every_commit() {
     );
 }
 
-#[tokio::test]
-async fn native_mutation_gate_rechecks_same_id_before_async_cancel_can_run() {
-    let (store, _) = store();
-    let mut initial = row(head(), GrantSubject::App("com.example.Editor".into()), None);
-    let id = store.seed_grant(initial.clone(), 100).unwrap();
-    let used = store.authorize(&head(), app()).unwrap();
-    let request = subc_protocol::Frame::build(
-        subc_protocol::FrameType::Request,
-        subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
-        1,
-        1,
-        1,
-        br#"{}"#.to_vec(),
-    )
-    .unwrap();
-    let terminal = Arc::new(crate::TerminalArbiter::new(request));
-    crate::terminal_arbiter::scope_call(
-        terminal.clone(),
-        crate::grant_enforcement::scope(crate::CancelHandle::pending(), async {
-            crate::grant_enforcement::track(&used);
-            assert!(terminal.gate.begin_mutation());
-            initial.designated_requirement = Some("another signer".into());
-            assert_eq!(store.seed_grant(initial, 100).unwrap(), id);
-            assert!(!terminal.gate.begin_mutation());
-            assert!(terminal.gate.stopped());
-        }),
-    )
-    .await;
-    assert!(
-        !store.is_in_use(&id),
-        "completed calls are not reported as running even if their terminal is retained"
-    );
+/// An isolated grant and its original live use. The caller can change only
+/// this fixture's signer, never a permission in a store it supplied.
+pub(crate) struct ChangingSigner {
+    store: Arc<AgentGrants>,
+    used: GrantUse,
+    initial: AgentGrant,
+    id: String,
+}
+
+impl ChangingSigner {
+    pub(crate) fn new() -> Self {
+        let (store, _) = store();
+        let initial = row(head(), GrantSubject::App("com.example.Editor".into()), None);
+        let id = store.seed_grant(initial.clone(), 100).unwrap();
+        let used = store.authorize(&head(), app()).unwrap();
+        Self {
+            store,
+            used,
+            initial,
+            id,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn track(&self) {
+        crate::grant_enforcement::track(&self.used);
+    }
+
+    pub(crate) fn replace(&self) -> String {
+        let mut next = self.initial.clone();
+        next.designated_requirement = Some("another signer".into());
+        self.store.seed_grant(next, 100).unwrap()
+    }
+
+    pub(crate) fn in_use(&self) -> bool {
+        self.store.is_in_use(&self.id)
+    }
 }
 
 #[tokio::test]

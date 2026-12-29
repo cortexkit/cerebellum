@@ -243,6 +243,7 @@ crates/cerebellum/src/ability_catalog/reconcile/mod.rs browser_own_golden browse
 crates/cerebellum/src/ability_catalog/reconcile/resolve.rs conformance it
 crates/cerebellum/src/ability_catalog/reconcile/resolve/packaged.rs conformance it
 crates/cerebellum/src/ability_grants/invocation/commit.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy
+crates/cerebellum/src/ability_grants/tests/invocation.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/ability_access/managed.rs conformance flow_live it mail_privacy scope_revocation_live
 crates/cerebellum/src/agent_grants/agent_names.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
 crates/cerebellum/src/agent_grants/app_use_approval.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live

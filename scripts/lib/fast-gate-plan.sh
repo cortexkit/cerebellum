@@ -359,7 +359,8 @@ permission_source_origins = {
     "permission_scope/correlations.rs": ("scope_watch.rs", "wire.rs"),
     "permissions/revoke.rs": ("permissions.rs",),
     "planes.rs": ("agent_grants.rs",),
-    "terminal_arbiter/permission_tests.rs": ("computer_grants/tests.rs",),
+    "terminal_arbiter/permission_tests.rs": ("computer_grants/tests.rs", "ability_grants/tests/invocation.rs", "agent_grants/enforcement_tests.rs"),
+    "ability_grants/tests/invocation.rs": ("grant_enforcement.rs",),
     "website_grants/mod.rs": ("management.rs", "tool_dispatch.rs"),
     "website_grants/website_offer.rs": ("browser_consent.rs",),
 }

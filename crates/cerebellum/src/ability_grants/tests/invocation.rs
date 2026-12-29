@@ -8,10 +8,7 @@ use std::{
 use tokio::{sync::oneshot, time::Instant};
 
 use super::*;
-use crate::{
-    ability_grants::turn_on::AbilityVersion, grant_enforcement, CancelHandle, Frame, FrameType,
-    TerminalArbiter,
-};
+use crate::{ability_grants::turn_on::AbilityVersion, grant_enforcement, CancelHandle};
 
 fn bind(
     store: &Arc<AbilityGrants>,
@@ -172,38 +169,31 @@ async fn regrant_does_not_restore_an_invocation_and_grant_loss_wins_over_a_late_
     assert_eq!(guard.grant_loss_code(), Some("ability_grant_required"));
 }
 
-#[tokio::test]
-async fn commit_refusal_does_not_cancel_or_stop_the_outer_call() {
-    let store = Arc::new(AbilityGrants::in_memory());
-    save(&store, row());
-    let cancel = CancelHandle::pending();
-    let guard = bind(&store, None, Some(cancel.clone()));
-    let request = Frame::build(
-        FrameType::Request,
-        crate::control_flags(),
-        1,
-        1,
-        1,
-        b"{}".to_vec(),
-    )
-    .unwrap();
-    let terminal = Arc::new(TerminalArbiter::new(request));
-    crate::terminal_arbiter::scope_call(
-        terminal.clone(),
-        grant_enforcement::scope(cancel.clone(), async {
-            grant_enforcement::track_invocation(&guard);
-            assert!(grant_enforcement::commit_current());
-            assert!(terminal.gate.begin_mutation());
-            store.revoke(AGENT, ABILITY).unwrap();
-            // Give the grant watcher a turn; ability-grant loss is not cancellation.
-            tokio::task::yield_now().await;
-            assert!(!grant_enforcement::commit_current());
-            assert!(!terminal.gate.begin_mutation());
-            assert!(!terminal.gate.stopped());
-        }),
-    )
-    .await;
-    assert!(!cancel.is_cancelled());
+/// The real grant and invocation stay in this isolated Calendar fixture.
+pub(crate) struct CalendarCall {
+    store: Arc<AbilityGrants>,
+    guard: Arc<InvocationGuard>,
+}
+
+impl CalendarCall {
+    pub(crate) fn new(cancel: Option<CancelHandle>) -> Self {
+        let store = Arc::new(AbilityGrants::in_memory());
+        save(&store, row());
+        let guard = bind(&store, None, cancel);
+        Self { store, guard }
+    }
+
+    pub(crate) fn track(&self) {
+        grant_enforcement::track_invocation(&self.guard);
+    }
+
+    pub(crate) fn is_invocation(&self, guard: &Arc<InvocationGuard>) -> bool {
+        Arc::ptr_eq(&self.guard, guard)
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.store.revoke(AGENT, ABILITY).unwrap();
+    }
 }
 
 #[test]

@@ -34,6 +34,8 @@ pub(crate) use website_lease::{WebsiteDeadline, WebsiteTime};
 #[cfg(test)]
 mod enforcement_tests;
 #[cfg(test)]
+pub(crate) use enforcement_tests::ChangingSigner;
+#[cfg(test)]
 pub(crate) mod fenced_fixture;
 #[cfg(test)]
 mod tests;

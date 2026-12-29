@@ -410,9 +410,9 @@ mod tests {
 
     #[tokio::test]
     async fn nested_grants_end_only_their_own_list_and_keep_the_launch_invocation() {
-        let guard = crate::ability_runtime::invocation_guard_for_test();
+        let calendar = crate::ability_grants::CalendarCall::new(None);
         let outer = scope(CancelHandle::pending(), async {
-            track_invocation(&guard);
+            calendar.track();
             let outer = current_grants().unwrap();
             let inner = scope(CancelHandle::pending(), async {
                 let inner = current_grants().unwrap();
@@ -420,14 +420,14 @@ mod tests {
                 assert!(outer.active.load(Ordering::Acquire));
                 assert!(inner.active.load(Ordering::Acquire));
                 assert!(current_invocation().is_none());
-                assert!(Arc::ptr_eq(&guard, &inner.launch_invocation().unwrap()));
+                assert!(calendar.is_invocation(&inner.launch_invocation().unwrap()));
                 inner
             })
             .await;
             assert!(!inner.active.load(Ordering::Acquire));
             assert!(outer.active.load(Ordering::Acquire));
             assert!(Arc::ptr_eq(&outer, &current_grants().unwrap()));
-            assert!(Arc::ptr_eq(&guard, &current_invocation().unwrap()));
+            assert!(calendar.is_invocation(&current_invocation().unwrap()));
             outer
         })
         .await;

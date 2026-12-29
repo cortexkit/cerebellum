@@ -66,6 +66,70 @@ async fn every_view_checks_the_same_grants_and_terminal_stop() {
     .await;
 }
 
+#[tokio::test]
+async fn native_mutation_gate_rechecks_same_id_before_async_cancel_can_run() {
+    let editor = crate::agent_grants::ChangingSigner::new();
+    let request = subc_protocol::Frame::build(
+        subc_protocol::FrameType::Request,
+        subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+        1,
+        1,
+        1,
+        br#"{}"#.to_vec(),
+    )
+    .unwrap();
+    let terminal = Arc::new(crate::TerminalArbiter::new(request));
+    crate::terminal_arbiter::scope_call(
+        terminal.clone(),
+        crate::grant_enforcement::scope(crate::CancelHandle::pending(), async {
+            editor.track();
+            assert!(terminal.gate.begin_mutation());
+            assert_eq!(editor.replace(), editor.id());
+            assert!(!terminal.gate.begin_mutation());
+            assert!(terminal.gate.stopped());
+        }),
+    )
+    .await;
+    assert!(
+        !editor.in_use(),
+        "completed calls are not reported as running even if their terminal is retained"
+    );
+}
+
+#[tokio::test]
+async fn commit_refusal_does_not_cancel_or_stop_the_outer_call() {
+    use crate::{grant_enforcement, CancelHandle};
+
+    let cancel = CancelHandle::pending();
+    let calendar = crate::ability_grants::CalendarCall::new(Some(cancel.clone()));
+    let request = Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        1,
+        1,
+        1,
+        b"{}".to_vec(),
+    )
+    .unwrap();
+    let terminal = Arc::new(TerminalArbiter::new(request));
+    crate::terminal_arbiter::scope_call(
+        terminal.clone(),
+        grant_enforcement::scope(cancel.clone(), async {
+            calendar.track();
+            assert!(grant_enforcement::commit_current());
+            assert!(terminal.gate.begin_mutation());
+            calendar.revoke();
+            // Give the grant watcher a turn; ability-grant loss is not cancellation.
+            tokio::task::yield_now().await;
+            assert!(!grant_enforcement::commit_current());
+            assert!(!terminal.gate.begin_mutation());
+            assert!(!terminal.gate.stopped());
+        }),
+    )
+    .await;
+    assert!(!cancel.is_cancelled());
+}
+
 struct Fixture {
     service: Arc<CardService>,
     planes: Planes,

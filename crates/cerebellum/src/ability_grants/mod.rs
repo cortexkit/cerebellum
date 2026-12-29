@@ -15,6 +15,8 @@ pub mod turn_on;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::CalendarCall;
 
 pub(crate) use catalog::{CatalogRowEffect, GrantPair};
 pub use coverage::{AllowedReach, OutOfReach};
