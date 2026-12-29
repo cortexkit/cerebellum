@@ -1,5 +1,4 @@
 use super::*;
-use crate::ability_catalog::lookup::Lookup;
 use crate::ability_grants::{
     card_picks::{self, PickError, Surface},
     turn_on::{CallAnswer, FreshChoices, TurnOnSettlement},
@@ -846,9 +845,9 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     assert!(COMMIT_REFUSED.load(Relaxed) >= refusals + 4);
     let settlement = TurnOnSettlement {
         grants: &install.grants,
-        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
-            Lookup::Available(version.clone())
-        }),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Live(
+            planes.management.abilities.read_offers(),
+        ),
         choices: &MustNotReadPicks,
         publish: &|_| panic!("a committing install cannot save a card grant"),
         catalog: Some(&install),

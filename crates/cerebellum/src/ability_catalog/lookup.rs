@@ -5,8 +5,6 @@ use cerebellum_ability::package::Package;
 
 pub(crate) use super::reconcile::resolve::{ability_name_parts, ResolutionError, ResolvedPackage};
 use super::reconcile::resolve::{offered_builtins, read_installed, ReadOffers};
-#[cfg(test)]
-pub(crate) use super::reconcile::resolve::Lookup;
 
 /// Resolve a package for a module caller without changing the grant store.
 pub(crate) fn find(

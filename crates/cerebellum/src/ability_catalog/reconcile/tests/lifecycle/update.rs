@@ -146,12 +146,13 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
         .iter()
         .any(|section| section["key"] == "sites" && section["options"][0]["label"] == SITE));
 
+    assert!(rig.install.withdrawn(agent, PACKAGE).unwrap());
     let choices = rig.planes.ability_pick_source().for_call(&facts, gate);
     let settlement = TurnOnSettlement {
         grants: &rig.install.grants,
-        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
-            panic!("expected a catalog card")
-        }),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Live(
+            rig.planes.management.abilities.read_offers(),
+        ),
         choices: &choices,
         publish: &|change| rig.install.events.ability_access_changed(change),
         catalog: Some(&rig.install),
@@ -164,5 +165,7 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
         .await_filed(&mut session, &filing, HANG_GUARD, std::future::pending())
         .await;
     assert!(matches!(answer, CallAnswer::Covered { .. }), "{answer:?}");
+    // Only the catalog card can clear this installation's withdrawal marker.
+    assert!(!rig.install.withdrawn(agent, PACKAGE).unwrap());
     request
 }
