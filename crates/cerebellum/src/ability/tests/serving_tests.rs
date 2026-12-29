@@ -871,6 +871,110 @@ async fn queued_read_taken_just_before_limit_reports_source_timeout() {
 }
 
 #[tokio::test]
+async fn fresh_calendar_choices_never_outlive_the_call_that_requested_them() {
+    use crate::ability_grants::turn_on::FreshChoices;
+    use crate::terminal_arbiter::TerminalCause;
+    use crate::test_support::HANG_GUARD;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stop {
+        Before,
+        During,
+        AfterRead,
+        Never,
+    }
+
+    struct Calendar {
+        stop: Stop,
+        gate: Arc<TerminalArbiter>,
+        reads: AtomicUsize,
+        block: Arc<Block>,
+    }
+
+    impl StatusSource for Calendar {
+        fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
+            FakeStatus::default().status(tokens)
+        }
+
+        fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal> {
+            assert_eq!(token, Token::Calendar);
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.stop == Stop::During {
+                self.block.started.notify_one();
+                let done = self.block.done.lock().unwrap();
+                let (done, _) = self
+                    .block
+                    .wake
+                    .wait_timeout_while(done, HANG_GUARD, |done| !*done)
+                    .unwrap();
+                assert!(*done, "the call never released the calendar read");
+            }
+            Ok(vec![ScopeChoice {
+                id: "one".into(),
+                label: "Home".into(),
+                kind: None,
+                account: None,
+                detail: None,
+            }])
+        }
+
+        fn request(&self, request: ReadRequest) -> ReadResult {
+            let result = serving::read_inner(self, request);
+            if self.stop == Stop::AfterRead {
+                // Cancel the enclosing request after the source has returned its choices.
+                assert!(
+                    matches!(&result, Ok(Some(ReadReply::OfferChoices(rows))) if rows.len() == 1)
+                );
+                assert!(self.gate.stop(TerminalCause::Cancelled));
+            }
+            result
+        }
+    }
+
+    for stop in [Stop::Never, Stop::Before, Stop::During, Stop::AfterRead] {
+        let gate = Arc::new(TerminalArbiter::new(request(
+            json!({"method": SCOPE_CHOICES}),
+        )));
+        let source = Arc::new(Calendar {
+            stop,
+            gate: gate.clone(),
+            reads: AtomicUsize::new(0),
+            block: Arc::default(),
+        });
+        let planes = fixture(source.clone(), Platform::MacOs);
+        let route = facts("prefrontal");
+        let choices = planes.ability_pick_source().for_call(&route, gate.clone());
+        if stop == Stop::Before {
+            assert!(gate.stop(TerminalCause::Cancelled));
+        }
+        let release = Release(source.block.clone());
+        let interrupt = async {
+            if stop == Stop::During {
+                source.block.started.notified().await;
+                assert!(gate.stop(TerminalCause::Cancelled));
+            }
+            drop(release);
+        };
+        let (reply, ()) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::join!(choices.list(Token::Calendar), interrupt)
+        })
+        .await
+        .expect("calendar refresh did not settle");
+        assert_eq!(
+            source.reads.load(Ordering::SeqCst),
+            usize::from(stop != Stop::Before)
+        );
+        if stop == Stop::Never {
+            let rows = reply.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, "one");
+        } else {
+            assert!(matches!(reply, Err(PickError::Stopped)));
+        }
+    }
+}
+
+#[tokio::test]
 async fn stopped_status_preflight_never_starts_read_or_choices() {
     use crate::terminal_arbiter::TerminalCause;
 
