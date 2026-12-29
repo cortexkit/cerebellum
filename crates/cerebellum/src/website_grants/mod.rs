@@ -1200,13 +1200,13 @@ mod tests {
     };
     use crate::authorization::ACTUATE;
     use crate::browser_standing_grants::ManualWallClock;
+    use crate::test_support::head_website_facts;
     use cerebellum_core::clock::FakeClock;
     use cerebellum_core::dispatch::DispatchTimingState;
-    use cerebellum_core::identity::AcceptedBindFacts;
     use cerebellum_core::principal::SESSION_CALLER_MODULE_ID;
     use std::time::Duration;
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
-    use subc_protocol::{BindIdentity, Principal, RouteTarget};
+    use subc_protocol::Principal;
 
     fn browser_report_holder() -> GrantHolder {
         GrantHolder::Head {
@@ -1407,20 +1407,6 @@ mod tests {
                 assert!(question.is_none());
             }
         }
-    }
-
-    fn head_website_facts(conversation: &str, agent: &str) -> AcceptedBindFacts {
-        AcceptedBindFacts::from_bind(
-            &BindIdentity::new("test", conversation),
-            Some(Principal::Reserved {
-                module_id: SESSION_CALLER_MODULE_ID.into(),
-            }),
-            Some(&json!({"agentProjectId": agent, "sessionKind": "primary"})),
-            None,
-            &RouteTarget::ManagementSurface {
-                module_id: "cerebellum".into(),
-            },
-        )
     }
 
     fn head_stamp(agent: &str) -> ScopeStamp {
