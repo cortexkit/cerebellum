@@ -19,6 +19,33 @@ pub(crate) fn assemble_fleet(
     )
 }
 
+#[test]
+fn module_assembly_requires_backup_exclusion_for_the_mark_only_on_macos() {
+    use cerebellum_core::backup_exclusion::{BackupExclusion, ToolError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    struct Fails;
+    impl BackupExclusion for Fails {
+        fn tool_name(&self) -> &'static str {
+            "fixture"
+        }
+        fn add_exclusion(&self, _: &Path) -> Result<(), ToolError> {
+            ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            Err(ToolError::Failed)
+        }
+        fn is_excluded(&self, _: &Path) -> Result<bool, ToolError> {
+            Err(ToolError::Failed)
+        }
+    }
+
+    let scratch = cortexkit_test_support::ScratchDir::new("fleet-assembly");
+    let fleet = assemble_fleet(Some(scratch.path()), Some("machine".into()), || {
+        Box::new(Fails)
+    });
+    crate::fleet_permissions::tests::check_assembled_mark(&fleet, &ATTEMPTS);
+}
+
 #[cfg(test)]
 pub(super) type RouteTestHandler =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;

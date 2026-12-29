@@ -15,24 +15,24 @@ use crate::email_rules::matching::{Path as Way, Refusal as SendRefusal, SendScop
 use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount};
 use crate::grant_revokes::FirstDrain;
 
-pub(super) const ADA: &str = "ada@work.example";
-const BOSS: &str = "boss@acme.com";
+pub(crate) const ADA: &str = "ada@work.example";
+pub(crate) const BOSS: &str = "boss@acme.com";
 pub(super) const ACME: &str = "domain:acme.com";
 const MARBLE: &str = "agent-marble";
 
-pub(super) fn here() -> ComputerId {
+pub(crate) fn here() -> ComputerId {
     ComputerId::from_connected_devices_self(HERE.into()).unwrap()
 }
 
-pub(super) fn cutoff() -> Instant {
+pub(crate) fn cutoff() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
 
-fn strings(to: &[&str]) -> Vec<String> {
+pub(crate) fn strings(to: &[&str]) -> Vec<String> {
     to.iter().map(|to| (*to).to_owned()).collect()
 }
 
-pub(super) fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> SendScope<'a> {
+pub(crate) fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> SendScope<'a> {
     SendScope {
         agent_id: agent,
         mail_account_id: "account",
@@ -43,7 +43,7 @@ pub(super) fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> Se
 
 /// What becomes of an email before anything is made in Mail.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Verdict {
+pub(crate) enum Verdict {
     Goes,
     Asks,
     Refused,
@@ -73,12 +73,12 @@ async fn verdict(desk: &Desk, scope: SendScope<'_>, allows_count: bool) -> Verdi
 }
 
 /// A new email from Ada's account.
-pub(super) async fn email_to(desk: &Desk, agent: &str, to: &[&str]) -> Verdict {
+pub(crate) async fn email_to(desk: &Desk, agent: &str, to: &[&str]) -> Verdict {
     verdict(desk, scope(agent, ADA, &strings(to)), true).await
 }
 
 /// A rule that the person saved on this computer alone.
-pub(super) async fn local(desk: &Desk, agent: &str, to: RecipientScope, effect: Effect) -> String {
+pub(crate) async fn local(desk: &Desk, agent: &str, to: RecipientScope, effect: Effect) -> String {
     let accounts = [ReviewedAccount {
         mail_account_id: "account".into(),
         addresses: vec![ADA.into()],
@@ -106,7 +106,7 @@ fn allow(number: u64, to: &str) -> Vec<u8> {
     Permission::new(number, vec![sending(CEDAR, ADA, to)]).sign()
 }
 
-fn no(number: u64, holder: DenyHolder, to: &str) -> No {
+pub(crate) fn no(number: u64, holder: DenyHolder, to: &str) -> No {
     No::new(number, vec![no_email(holder, Some(to))])
 }
 
@@ -980,114 +980,6 @@ async fn after_a_restore_every_email_asks_until_a_forgotten_no_was_delivered_aga
     }
 }
 
-#[tokio::test]
-async fn a_restore_note_holds_mail_rules_from_before_any_shared_history() {
-    let mut desk = Desk::new();
-    local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
-    let backup = std::fs::read(desk.rules_file()).unwrap();
-    desk.caught_up().await;
-    let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();
-    desk.deliver(&boss).await.unwrap();
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
-
-    std::fs::write(desk.rules_file(), backup).unwrap();
-    std::fs::remove_file(desk.mark()).unwrap();
-    std::fs::remove_file(desk.file()).unwrap();
-    let note = desk.restored();
-    desk.devices.go_silent();
-    desk.restart();
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-    assert!(note.exists());
-
-    desk.devices.say(|_| {});
-    desk.hear().await;
-    assert!(!note.exists());
-    assert!(desk.file().exists());
-    desk.restart();
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-    desk.deliver(&boss).await.unwrap();
-    desk.caught_up().await;
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
-    assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
-}
-
-#[tokio::test]
-async fn a_restore_note_survives_a_stop_after_the_pause_is_saved() {
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    let mut desk = Desk::ready().await;
-    local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
-    let before = std::fs::read(desk.file()).unwrap();
-    let note = desk.restored();
-
-    desk.reopen(|file| Box::new(super::durable::block(file)));
-    assert!(note.exists());
-    assert_eq!(std::fs::read(desk.file()).unwrap(), before);
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-
-    let stopped = catch_unwind(AssertUnwindSafe(|| {
-        start(
-            (&desk.module, desk.machine),
-            (&desk.clock, &desk.uptime),
-            &desk.devices,
-            &desk.ended,
-            &desk.time_machine,
-            |fleet| fleet.records().stop_after_save = true,
-        );
-    }));
-    let reason = stopped.unwrap_err();
-    assert_eq!(
-        reason.downcast_ref::<&str>(),
-        Some(&"stopped after saving fleet records")
-    );
-    assert_ne!(std::fs::read(desk.file()).unwrap(), before);
-    assert!(note.exists());
-
-    desk.restart();
-    assert!(!note.exists());
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-    desk.caught_up().await;
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_restore_note_waits_for_explicit_no_group_then_local_mail_rules_count() {
-    for saved in [false, true] {
-        let mut desk = if saved {
-            Desk::ready().await
-        } else {
-            Desk::new()
-        };
-        local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
-        let no_group = |book: &mut Value| book["fleet_id"] = Value::Null;
-        if saved {
-            desk.devices.say(no_group);
-            desk.hear().await;
-        }
-        let note = desk.restored();
-        desk.devices.go_silent();
-        desk.restart();
-        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-        assert!(note.exists());
-
-        desk.hear().await;
-        tokio::time::advance(std::time::Duration::from_secs(3_600)).await;
-        desk.hear().await;
-        assert!(desk
-            .health()
-            .iter()
-            .any(|message| message.starts_with("Connected Devices hasn't answered")));
-        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-
-        desk.devices.say(no_group);
-        desk.hear().await;
-        assert!(!note.exists());
-        assert_eq!(desk.file().exists(), saved);
-        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
-    }
-}
-
 /// Without the mark a lost file looks as if nothing had ever been shared. The version of
 /// the email rules says that there was a "Don't allow".
 #[tokio::test]
@@ -1122,42 +1014,6 @@ async fn a_lost_file_without_a_mark_doesnt_forget_that_the_person_forbade_someth
     desk.caught_up().await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
     assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
-}
-
-/// The person has seen this one email, so a rule that may be out of date has no part
-/// in it.
-#[tokio::test]
-async fn an_email_that_the_person_approves_on_its_card_goes_during_the_pause() {
-    for restored_without_group in [false, true] {
-        let mut desk = if restored_without_group {
-            Desk::new()
-        } else {
-            Desk::ready().await
-        };
-        local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
-        if restored_without_group {
-            desk.restored();
-        } else {
-            std::fs::remove_file(desk.mark()).unwrap();
-        }
-        desk.restart();
-        let to = strings(&[BOSS]);
-        let scope = scope(CEDAR, ADA, &to);
-        let drain = FirstDrain::default();
-        let evaluated = desk
-            .rules
-            .evaluate(scope, || ready(Some(here())), &drain, cutoff());
-        let evaluation = evaluated.await.unwrap();
-        let Way::Review(review) = &evaluation.path else {
-            panic!("the person must be asked");
-        };
-        desk.rules.approve(review, cutoff()).await.unwrap();
-        let rules = desk.rules.lock_commit_rules(cutoff()).await.unwrap();
-        let marked = rules
-            .authorize(scope, &evaluation, Some(&here()), &drain)
-            .unwrap();
-        assert!(rules.authorize_issue(scope, &marked, Some(&here())).is_ok());
-    }
 }
 
 /// Without a group there is nobody who could deliver anything, so nothing waits.

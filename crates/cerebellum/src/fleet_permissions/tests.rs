@@ -4,10 +4,10 @@
 mod addresses;
 mod cards;
 mod choice;
-mod durable;
+pub(crate) mod durable;
 mod email_card;
 mod key_book;
-mod mail;
+pub(crate) mod mail;
 mod mail_page;
 mod operations;
 mod outbox;
@@ -50,7 +50,7 @@ pub(super) const ELSEWHERE: &str = "0000000000000000000000000000000b";
 pub(super) const FLEET: &str = "fleet-one";
 pub(super) const NOW: u64 = 1_800_000_000_000;
 pub(super) const DAY: u64 = 24 * 60 * 60 * 1_000;
-pub(super) const CEDAR: &str = "agent-cedar";
+pub(crate) const CEDAR: &str = "agent-cedar";
 pub(super) const EXAMPLE: &str = "domain:example.com";
 
 pub(crate) fn id(number: u64) -> String {
@@ -223,7 +223,7 @@ pub(super) fn signed_by_this_computer(record: &Value) -> Vec<u8> {
 }
 
 /// Connected Devices, as far as this module calls it.
-pub(super) struct Devices {
+pub(crate) struct Devices {
     /// What it says about the keys and the group, or that nobody is there.
     pub(super) book: tokio::sync::watch::Sender<Option<Value>>,
     /// Whether it takes answers, removals and the question for everything over.
@@ -270,13 +270,13 @@ impl Devices {
         mine.map(|(_, params)| params.clone()).collect()
     }
 
-    pub(super) fn say(&self, change: impl FnOnce(&mut Value)) {
+    pub(crate) fn say(&self, change: impl FnOnce(&mut Value)) {
         let mut book = book();
         change(&mut book);
         self.book.send_replace(Some(book));
     }
 
-    pub(super) fn go_silent(&self) {
+    pub(crate) fn go_silent(&self) {
         self.book.send_replace(None);
     }
 }
@@ -415,27 +415,9 @@ impl BackupExclusion for Tool {
     }
 }
 
-#[test]
-fn module_assembly_requires_backup_exclusion_for_the_mark_only_on_macos() {
-    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
-    struct Fails;
-    impl BackupExclusion for Fails {
-        fn tool_name(&self) -> &'static str {
-            "fixture"
-        }
-        fn add_exclusion(&self, _: &Path) -> Result<(), ToolError> {
-            ATTEMPTS.fetch_add(1, Ordering::SeqCst);
-            Err(ToolError::Failed)
-        }
-        fn is_excluded(&self, _: &Path) -> Result<bool, ToolError> {
-            Err(ToolError::Failed)
-        }
-    }
-
-    let scratch = cortexkit_test_support::ScratchDir::new("fleet-assembly");
-    let fleet = crate::planes::assemble_fleet(Some(scratch.path()), Some("machine".into()), || {
-        Box::new(Fails)
-    });
+/// Exercise the mark of the actual store the service assembled. The private
+/// mark and its folder never leave this fixture.
+pub(crate) fn check_assembled_mark(fleet: &Fleet, attempts: &AtomicUsize) {
     let folder = fleet.mark_folder.as_ref().unwrap();
     let proof = folder.prove();
     let records = fleet.records();
@@ -446,37 +428,38 @@ fn module_assembly_requires_backup_exclusion_for_the_mark_only_on_macos() {
             proof.unwrap_err().to_string(),
             "the folder would be backed up"
         );
-        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(place.save_mark(&mark).is_err());
         assert_eq!(place.load_mark(), None);
     } else {
         proof.unwrap();
-        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
         place.save_mark(&mark).unwrap();
         assert_eq!(place.load_mark(), Some(mark));
     }
 }
 
-pub(super) struct Desk {
+pub(crate) struct Desk {
     _scratch: cortexkit_test_support::ScratchDir,
     module: PathBuf,
+    restore_waits: fn(&Path) -> bool,
     /// The id of its hardware.
     machine: &'static str,
     pub(super) clock: Arc<ManualWallClock>,
     pub(super) uptime: Arc<TestWebsiteClock>,
-    pub(super) devices: Arc<Devices>,
+    pub(crate) devices: Arc<Devices>,
     pub(super) setting: Arc<Setting>,
     pub(super) time_machine: Arc<TimeMachine>,
     pub(super) ended: EndedAgents,
     pub(super) grants: Arc<AgentGrants>,
-    pub(super) rules: Arc<EmailRules>,
+    pub(crate) rules: Arc<EmailRules>,
 }
 
 use crate::deleted_fonso::EndedAgents;
 
 impl Desk {
     /// A computer that is in a group but holds no record yet.
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_time_machine(TimeMachine {
             leaves_out: AtomicBool::new(true),
             asked: AtomicUsize::new(0),
@@ -500,6 +483,7 @@ impl Desk {
             &devices,
             &ended,
             &time_machine,
+            no_restore,
             |_| {},
         );
         let setting = Arc::new(Setting::default());
@@ -509,6 +493,7 @@ impl Desk {
             setting,
             _scratch: scratch,
             module,
+            restore_waits: no_restore,
             machine: "machine",
             clock,
             uptime,
@@ -521,7 +506,7 @@ impl Desk {
     }
 
     /// Also caught up, so that permissions count.
-    pub(super) async fn ready() -> Self {
+    pub(crate) async fn ready() -> Self {
         let desk = Self::new();
         desk.caught_up().await;
         desk.devices.calls.lock().unwrap().clear();
@@ -555,23 +540,33 @@ impl Desk {
         (removed, signed_by_this_computer(unsigned))
     }
 
-    /// `ck restore` has put a backup in place, and the next start has taken its note over.
-    /// Returns our own note, which stays until the pause is saved.
-    pub(super) fn restored(&self) -> std::path::PathBuf {
-        std::fs::write(self.module.join("restored.json"), b"{}").unwrap();
-        crate::restored::take_over(&self.module, 0).unwrap();
-        assert!(!crate::restored::waits(&self.module));
-        self.module.join("journal").join(RESTORED)
+    /// The service writes and takes over the restore note in this folder.
+    /// Each restart uses the service's own check for an outstanding note.
+    pub(crate) fn restoring(&mut self, waits: fn(&Path) -> bool) -> &Path {
+        self.restore_waits = waits;
+        &self.module
+    }
+
+    pub(crate) fn stop_after_save(&self) {
+        start(
+            (&self.module, self.machine),
+            (&self.clock, &self.uptime),
+            &self.devices,
+            &self.ended,
+            &self.time_machine,
+            self.restore_waits,
+            |fleet| fleet.records().stop_after_save = true,
+        );
     }
 
     /// The module ends and starts again on the same files.
-    pub(super) fn restart(&mut self) {
+    pub(crate) fn restart(&mut self) {
         self.reopen(|_| Box::new(|| {}));
     }
 
     /// The same, but `between` happens after the file was read and before the
     /// records are looked at. What it returns runs once the module has started.
-    pub(super) fn reopen(&mut self, between: impl FnOnce(&Path) -> Box<dyn FnOnce()>) {
+    pub(crate) fn reopen(&mut self, between: impl FnOnce(&Path) -> Box<dyn FnOnce()>) {
         let mut after: Box<dyn FnOnce()> = Box::new(|| {});
         (self.grants, self.rules) = start(
             (&self.module, self.machine),
@@ -579,6 +574,7 @@ impl Desk {
             &self.devices,
             &self.ended,
             &self.time_machine,
+            self.restore_waits,
             |_| after = between(&self.file()),
         );
         let approvals = Arc::new(Settings(Arc::clone(&self.setting)));
@@ -589,7 +585,7 @@ impl Desk {
     /// The watch has brought what Connected Devices says now, or has ended. Everything
     /// below that needs the keys begins with this. The tests of the watch itself let it
     /// run instead.
-    pub(super) async fn hear(&self) {
+    pub(crate) async fn hear(&self) {
         let book = self.devices.book.borrow().clone();
         match book {
             Some(book) => {
@@ -605,7 +601,7 @@ impl Desk {
         self.grants.clear_fleet_outbox(due).await
     }
 
-    pub(super) async fn deliver(&self, container: &[u8]) -> Result<(), Problem> {
+    pub(crate) async fn deliver(&self, container: &[u8]) -> Result<(), Problem> {
         self.hear().await;
         self.grants
             .deliver_shared(&URL_SAFE_NO_PAD.encode(container))
@@ -613,7 +609,7 @@ impl Desk {
     }
 
     /// Connected Devices is asked for everything and has delivered it.
-    pub(super) async fn caught_up(&self) {
+    pub(crate) async fn caught_up(&self) {
         self.hear().await;
         self.grants.fleet.ask_for_all().await;
         self.answered(FLEET).await;
@@ -629,7 +625,7 @@ impl Desk {
         caught_up.await.unwrap();
     }
 
-    pub(super) fn file(&self) -> PathBuf {
+    pub(crate) fn file(&self) -> PathBuf {
         self.module.join("journal").join(FILE)
     }
 
@@ -637,11 +633,11 @@ impl Desk {
         self.module.join("journal").join("agent-grants.json")
     }
 
-    pub(super) fn rules_file(&self) -> PathBuf {
+    pub(crate) fn rules_file(&self) -> PathBuf {
         self.module.join("journal").join(crate::email_rules::FILE)
     }
 
-    pub(super) fn mark(&self) -> PathBuf {
+    pub(crate) fn mark(&self) -> PathBuf {
         self.module.join("fleet-guard").join("fleet-guard.mark")
     }
 
@@ -652,7 +648,7 @@ impl Desk {
             .is_some()
     }
 
-    pub(super) fn health(&self) -> Vec<&'static str> {
+    pub(crate) fn health(&self) -> Vec<&'static str> {
         let messages = self.grants.fleet.health_messages();
         messages.map(|(message, _)| message).collect()
     }
@@ -667,12 +663,19 @@ impl Desk {
     }
 }
 
+/// A unit fixture that never performed a restore must not silently skip a note.
+fn no_restore(module: &Path) -> bool {
+    assert!(!module.join("restored.json").try_exists().unwrap());
+    false
+}
+
 fn start(
     (module, machine): (&Path, &str),
     (clock, uptime): (&Arc<ManualWallClock>, &Arc<TestWebsiteClock>),
     devices: &Arc<Devices>,
     ended: &EndedAgents,
     time_machine: &Arc<TimeMachine>,
+    restore_waits: fn(&Path) -> bool,
     between: impl FnOnce(&Fleet),
 ) -> (Arc<AgentGrants>, Arc<EmailRules>) {
     let rules = EmailRules::isolated_disk(module.join("journal").join(crate::email_rules::FILE))
@@ -685,7 +688,7 @@ fn start(
         module,
         Some(exclusion),
         Some(machine.to_owned()),
-        crate::restored::waits,
+        restore_waits,
     );
     between(&fleet);
     let grants = AgentGrants::open_filesystem(storage, Some(machine.to_owned()))

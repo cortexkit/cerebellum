@@ -82,6 +82,9 @@ pub(crate) fn waits(data: &Path) -> bool {
 }
 
 #[cfg(test)]
+mod mail_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cortexkit_test_support::ScratchDir;

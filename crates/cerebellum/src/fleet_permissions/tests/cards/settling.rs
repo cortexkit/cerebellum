@@ -1,7 +1,8 @@
 //! How an answer is settled: by one of several calls, after a removal, and with an older
 //! permission of this computer beside it. And which choice asks for the device check.
 
-use super::stand_in::{fonso, removal_by_row, tapped};
+use super::super::choice::removal_by_row;
+use super::stand_in::{fonso, tapped};
 use super::*;
 use crate::agent_grants::BrowserTarget;
 use crate::website_access::WebsiteAccessOffer;

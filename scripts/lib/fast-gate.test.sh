@@ -273,6 +273,8 @@ crates/cerebellum/src/email_rules/mail_threads.rs conformance it mail_privacy
 crates/cerebellum/src/fleet_permissions/budgets.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/fleet_permissions/operations.rs conformance it
 crates/cerebellum/src/fleet_permissions/route.rs conformance it
+crates/cerebellum/src/fleet_permissions/tests/choice.rs conformance it
+crates/cerebellum/src/restored/mail_tests.rs conformance it
 crates/cerebellum/src/grant_revokes.rs conformance flow_live it
 crates/cerebellum/src/grant_revokes/tests.rs conformance flow_live it
 crates/cerebellum/src/permission_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings

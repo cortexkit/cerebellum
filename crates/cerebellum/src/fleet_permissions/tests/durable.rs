@@ -32,7 +32,7 @@ fn local(agent: &str, subject: GrantSubject) -> AgentGrant {
 }
 
 /// Make every save of the file fail, and return how to undo it.
-pub(super) fn block(path: &Path) -> impl FnOnce() {
+pub(crate) fn block(path: &Path) -> impl FnOnce() {
     let aside = path.with_extension("aside");
     let had = path.exists();
     if had {
