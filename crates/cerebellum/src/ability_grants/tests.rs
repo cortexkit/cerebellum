@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::storage::Fault;
 use super::*;
-use crate::ability_catalog::lookup::{Absent, Lookup};
+use crate::ability_catalog::reconcile::resolve::{Absent, Lookup};
 
 mod app_commands;
 mod coverage;
@@ -893,6 +893,7 @@ fn a_catalog_owner_cannot_be_substituted_after_startup() {
     let home = Home::new();
     let wrong_home = Home::new();
     let wrong = wrong_home.load();
+    let alternate = wrong_home.load_for(Arc::clone(&grants));
     let right = home.load_for(Arc::clone(&grants));
     fn lookup(
         grants: &AbilityGrants,
@@ -925,6 +926,10 @@ fn a_catalog_owner_cannot_be_substituted_after_startup() {
     let wrong_serving = wrong.serving().unwrap();
     assert!(matches!(
         lookup(&grants, Some(&wrong_serving)),
+        Err(StoreError::DataHomeUnavailable)
+    ));
+    assert!(matches!(
+        lookup(&grants, Some(&alternate.serving().unwrap())),
         Err(StoreError::DataHomeUnavailable)
     ));
     assert!(matches!(
