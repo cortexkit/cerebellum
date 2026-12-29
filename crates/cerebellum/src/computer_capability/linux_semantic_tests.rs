@@ -159,7 +159,7 @@ fn rig_with(
     }));
     bind_fixture(&planes);
     (
-        crate::computer_grants::tests::CardService::install(planes, 7, 1),
+        crate::computer_grants_wire_tests::install_cards(planes, 7, 1),
         desktop,
     )
 }

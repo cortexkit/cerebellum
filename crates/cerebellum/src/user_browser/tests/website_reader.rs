@@ -415,7 +415,7 @@ fn open_recovery_store(
 
 pub(super) async fn drain(fixture: &Fixture, records: Vec<Value>) {
     fixture.site.answers.lock().unwrap().extend(records);
-    crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1).await;
+    crate::computer_grants_wire_tests::drain_call(&fixture.planes, 1, 1).await;
 }
 
 fn type_message(tab: &str, snapshot: &Value) -> Value {
@@ -2552,7 +2552,7 @@ async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
             .lock()
             .unwrap()
             .push(answer("el_older", ALWAYS, Some(T)));
-        crate::computer_grants::tests::drain_call(&restarted.planes, 2, 1).await;
+        crate::computer_grants_wire_tests::drain_call(&restarted.planes, 2, 1).await;
         assert_eq!(rows(&store), prior, "{remove}");
         let tab = restarted.claim(2).await;
         restarted
@@ -2679,7 +2679,7 @@ async fn pagination_keeps_order_only_until_the_end_of_the_same_answers_walk() {
             );
         }
         script.then(wire::CONSENT_ACK, Reply::Result(json!({"ok":true})));
-        crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1).await;
+        crate::computer_grants_wire_tests::drain_call(&fixture.planes, 1, 1).await;
         let [row] = rows(&store).try_into().unwrap();
         assert_eq!(row.max_level, if duplicate { 4 } else { 2 });
         assert_eq!(

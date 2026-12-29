@@ -9,7 +9,8 @@ use crate::cingulate_client::desk::{
 };
 use crate::cingulate_client::double::approvals::{Approvals, Caller};
 use crate::cingulate_client::wire::{self, Record};
-use crate::computer_grants::tests as app;
+use crate::computer_grants::tests::{app_request, session_key, with_live};
+use crate::computer_grants_wire_tests as app;
 use crate::consent_drain::arrivals::Task;
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::Frame;
@@ -113,7 +114,7 @@ pub(crate) fn editor() -> GrantSubject {
 /// Ask to use the app, and return where the reply comes.
 pub(crate) async fn ask(planes: &Planes) -> mpsc::Receiver<Frame> {
     let (writer, reply) = mpsc::channel(8);
-    crate::handle_frame(app::app_request(1), &writer, planes)
+    crate::handle_frame(app_request(1), &writer, planes)
         .await
         .unwrap();
     reply
@@ -140,7 +141,7 @@ pub(crate) async fn all_acknowledged(approvals: &Approvals) {
 fn raised(id: &str, kind: CardKind, agent: &str) -> RaisedCard {
     RaisedCard {
         elicitation_id: id.into(),
-        session: app::session_key(agent),
+        session: session_key(agent),
         kind,
         subject: format!("subject of {id}"),
         grant_ids: vec!["allow_always".into(), "allow_once".into()],
@@ -407,7 +408,7 @@ async fn a_card_that_was_taken_back_allows_nothing_after_a_restart_either() {
         let planes = computer.start();
         ask_and_leave(&planes).await;
         computer.approvals.lose_next(wire::CONSENT_WITHDRAW);
-        app::with_live(async {
+        with_live(async {
             let facts = planes.routes.get(1, 1).unwrap();
             let live = crate::consent_drain::live_call_on(&facts, &planes, (1, 1)).unwrap();
             let mut session = planes.consent.session(&live).await.unwrap();

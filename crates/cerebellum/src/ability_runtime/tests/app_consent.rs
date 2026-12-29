@@ -3,7 +3,8 @@ use crate::{
     ability_grants::{AppReach, MacosIdentity},
     ability_runtime::{test_guest::scripted, Failure, Invocation, Progress},
     computer_capability::{self, turn_stop_driver},
-    computer_grants::{tests::drain_call, GrantNeed, SignedByFixtureTeam},
+    computer_grants::{GrantNeed, SignedByFixtureTeam},
+    computer_grants_wire_tests::drain_call,
     journal::call_records::CallRecords,
     TerminalArbiter,
 };

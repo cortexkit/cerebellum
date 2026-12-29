@@ -1,9 +1,14 @@
 //! Holder admission is exercised by the same management dispatch that native
 //! app actions use, with a code-signature fixture and an isolated grant store.
 
-use super::*;
+use super::{app_planes, wire_reply};
 use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
+use crate::computer_grants::tests::app_request;
 use crate::test_support::HANG_GUARD;
+use crate::Planes;
+use serde_json::{json, Value};
+use std::time::Duration;
+use subc_protocol::Principal;
 
 fn seed(planes: &Planes, holder: GrantHolder) -> String {
     let store = planes.management.agent_grants();

@@ -3902,7 +3902,7 @@ async fn the_drain_leaves_a_held_site_card_and_withdraws_an_abandoned_one() {
         .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     {
         let _held = SiteCardHold::enter(&planes.user_browser_cards, &card.elicitation_id);
-        crate::computer_grants::tests::drain_call(&planes, 1, 1).await;
+        crate::computer_grants_wire_tests::drain_call(&planes, 1, 1).await;
     }
     assert_eq!(
         script.methods(),
@@ -3925,7 +3925,7 @@ async fn the_drain_leaves_a_held_site_card_and_withdraws_an_abandoned_one() {
             Reply::Result(json!({"records":[],"cursor":1})),
         )
         .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
-    crate::computer_grants::tests::drain_call(&planes, 1, 1).await;
+    crate::computer_grants_wire_tests::drain_call(&planes, 1, 1).await;
     assert_eq!(
         script.methods()[2..],
         [

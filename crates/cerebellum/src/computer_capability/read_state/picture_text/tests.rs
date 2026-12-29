@@ -240,7 +240,7 @@ fn planes(source: Arc<Shell>, route: Route) -> Planes {
             &RouteTarget::ToolProvider { module_id: "cerebellum".into() },
         ),
     );
-    computer_grants::tests::CardService::install(planes, CHANNEL, EPOCH)
+    crate::computer_grants_wire_tests::install_cards(planes, CHANNEL, EPOCH)
 }
 
 fn capture(owning_pid: u32) -> WindowImageCapture {

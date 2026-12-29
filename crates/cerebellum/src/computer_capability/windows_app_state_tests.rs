@@ -336,7 +336,7 @@ fn rig(
         Some(&json!({"agentProjectId":"test-project","sessionKind":"primary","effectiveCapabilityScope":["*"]})),
         Some(&["elicitation".into()]), &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
     ));
-    crate::computer_grants::tests::CardService::install(planes, 9, 3)
+    crate::computer_grants_wire_tests::install_cards(planes, 9, 3)
 }
 
 fn all_fronting_inputs(context: &mut CapabilityAdvertisementContext) {

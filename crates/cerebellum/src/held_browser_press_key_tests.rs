@@ -262,7 +262,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
         let mut answer = answered_accepted(&planes, id, "allow_30m");
         answer["answered_at_ms"] = json!(answer_at);
         consent.feed(json!([answer]));
-        crate::computer_grants::tests::drain_call(&planes, 8, 3).await;
+        crate::computer_grants_wire_tests::drain_call(&planes, 8, 3).await;
         let rows = store.live_rows(None, store.now_ms()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].max_level, offer.severity().tier);

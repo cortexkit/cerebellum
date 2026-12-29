@@ -155,7 +155,7 @@ async fn draining_refuses_new_requests_and_stops_in_flight() {
 
 #[tokio::test]
 async fn drain_does_not_wait_on_a_person() {
-    let mut planes = computer_grants::tests::CardService::install(
+    let mut planes = crate::computer_grants_wire_tests::install_cards(
         super::tests::management_bound_planes_with_admission_facts(
             1,
             1,

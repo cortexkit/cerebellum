@@ -532,7 +532,7 @@ async fn domain_browse_and_exact_full_coexist_in_either_answer_order_and_across_
             .lock()
             .unwrap()
             .extend(replay.iter().rev().cloned());
-        crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1).await;
+        crate::computer_grants_wire_tests::drain_call(&fixture.planes, 1, 1).await;
         assert_eq!(rows(&store), original);
         let (sibling, cards) = fixture.call(1, ask(SIBLING, 4), "deny").await;
         assert_eq!(sibling["reason"], "consent_declined", "{sibling}");
@@ -544,7 +544,7 @@ async fn domain_browse_and_exact_full_coexist_in_either_answer_order_and_across_
         if !expire_full {
             assert!(store.revoke(&domain.id, store.now_ms()).unwrap());
             fixture.site.answers.lock().unwrap().extend(replay);
-            crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1).await;
+            crate::computer_grants_wire_tests::drain_call(&fixture.planes, 1, 1).await;
             let (still_full, cards) = fixture.call(1, ask(ORIGIN, 4), "deny").await;
             assert_eq!(still_full["outcome"], "ok", "{still_full}");
             assert!(cards.is_empty());
@@ -781,7 +781,7 @@ pub(super) mod effect {
 
     async fn drain(fixture: &Fixture, records: Vec<Value>) {
         fixture.site.answers.lock().unwrap().extend(records);
-        crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1).await;
+        crate::computer_grants_wire_tests::drain_call(&fixture.planes, 1, 1).await;
     }
 
     /// A grant store that advances both clocks by 1 ms during one write.

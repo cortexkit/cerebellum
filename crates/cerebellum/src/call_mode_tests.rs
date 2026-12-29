@@ -383,7 +383,7 @@ async fn a_linked_management_run_detaches_app_consent_without_parking() {
     detach(&consent, "run-app");
     let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
     planes.management = Arc::new(ManagementPlane::new(Arc::new(
-        computer_grants::tests::Running,
+        crate::computer_grants_wire_tests::Running,
     )));
     let planes = planes.with_cingulate(Arc::new(consent.script.clone()), Arc::new(consent.store()));
     bind_head(&planes).await;

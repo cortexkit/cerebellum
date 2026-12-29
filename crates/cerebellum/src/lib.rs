@@ -4653,6 +4653,10 @@ mod sigterm_listener_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod computer_consent_wire_tests;
 
+#[cfg(test)]
+#[path = "computer_consent_wire_tests/grants/mod.rs"]
+mod computer_grants_wire_tests;
+
 /// A relayed `computer_use` call, driven through the production frame loop and
 /// the tool handler, names the caller behind it in the activity log.
 #[cfg(all(test, target_os = "macos"))]

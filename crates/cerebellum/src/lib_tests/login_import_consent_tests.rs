@@ -83,7 +83,7 @@ async fn import(
 /// the import call returned, then check that it was stored for the next
 /// import (as a single-use approval or a remembered refusal).
 async fn await_remembered(planes: &Planes) {
-    computer_grants::tests::drain_call(planes, 1, 1).await;
+    crate::computer_grants_wire_tests::drain_call(planes, 1, 1).await;
     assert!(
         planes.consent.has_single_use_approvals()
             || planes
@@ -239,7 +239,7 @@ async fn a_late_import_approval_survives_a_restart_and_is_applied_once() {
     let restarted = planes(&consent);
     consent.feed(late_answer("el_imp_restart", "hand_off"));
     let before = consent.methods().len();
-    computer_grants::tests::drain_call(&restarted, 1, 1).await;
+    crate::computer_grants_wire_tests::drain_call(&restarted, 1, 1).await;
     assert_eq!(consent.methods()[before..], [CONSENT_ANSWERS, CONSENT_ACK]);
     assert!(consent
         .store()
@@ -263,7 +263,7 @@ async fn a_late_import_approval_survives_a_restart_and_is_applied_once() {
 
     let again = planes(&consent);
     let opens = consent.script.opens();
-    computer_grants::tests::drain_call(&again, 1, 1).await;
+    crate::computer_grants_wire_tests::drain_call(&again, 1, 1).await;
     assert_eq!(consent.script.opens(), opens, "nothing was left to apply");
     assert!(!again.consent.has_single_use_approvals());
 }

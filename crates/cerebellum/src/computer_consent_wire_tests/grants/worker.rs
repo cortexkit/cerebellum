@@ -1,7 +1,15 @@
 //! Worker app permission cards use the production frame handler and grant store.
 
-use super::*;
+use super::{app_planes, wire_reply, Running};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
+use crate::cingulate_client::wire;
+use crate::computer_grants::tests::app_request;
+use crate::computer_grants::{
+    ComputerGrants, GrantCaller, GrantNeed, GrantStorage, InMemoryGrantStorage, SignedByFixtureTeam,
+};
+use crate::Planes;
+use serde_json::json;
+use std::sync::Arc;
 
 fn worker_planes(parent: bool) -> (Planes, Arc<InMemoryGrantStorage>) {
     let mut planes = app_planes();
@@ -53,7 +61,7 @@ pub(super) fn scripted_consent(planes: Planes, choice: &str) -> (Planes, Arc<Scr
             .consent_test
             .as_ref()
             .unwrap()
-            .root
+            .scratch()
             .join("worker.json"),
     ));
     (
