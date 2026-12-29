@@ -24,13 +24,10 @@ use crate::{
         GrantRow, Picks,
     },
     cingulate_client::{
-        desk::ConsentDesk,
-        features::CingulateFeatures,
-        live_call::{CallHold, LiveCall},
-        route::BoxFuture,
-        wire, Reply, ScriptedCingulate,
+        desk::ConsentDesk, features::CingulateFeatures, route::BoxFuture, wire, Reply,
+        ScriptedCingulate,
     },
-    test_support::cause_samples,
+    test_support::{cause_samples, live_call::inbound_call},
     Planes,
 };
 
@@ -265,13 +262,6 @@ async fn using_an_ability_removes_only_the_permissions_of_an_uninstalled_one() {
     }
 }
 
-struct Held;
-impl CallHold for Held {
-    fn held(&self) -> bool {
-        true
-    }
-}
-
 fn live_calendar() -> Vec<ScopeChoice> {
     vec![ScopeChoice {
         id: "live".into(),
@@ -306,8 +296,7 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
             ..Default::default()
         }));
         let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
-        let live =
-            LiveCall::with_hold_for_test(tool_facts(false).scope.as_ref(), Arc::new(Held)).unwrap();
+        let (live, _guard) = inbound_call(tool_facts(false).scope.as_ref());
         let mut session = desk.session(&live).await.unwrap();
         let package = package(world.name);
         let offer = card_picks::build(

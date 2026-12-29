@@ -1,22 +1,12 @@
 use super::*;
-use crate::cingulate_client::{
-    desk::ConsentDesk,
-    features::CingulateFeatures,
-    live_call::{CallHold, LiveCall},
-    ScriptedCingulate,
-};
+use crate::cingulate_client::{desk::ConsentDesk, features::CingulateFeatures, ScriptedCingulate};
+use crate::test_support::live_call::{inbound_call, InboundCallFixture};
 use subc_protocol::{
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},
     Principal,
 };
 
-fn live_call(session: &str) -> LiveCall {
-    struct Held;
-    impl CallHold for Held {
-        fn held(&self) -> bool {
-            true
-        }
-    }
+fn live_call(session: &str) -> InboundCallFixture {
     let stamp = ScopeStamp::new(
         Principal::Reserved {
             module_id: "prefrontal".into(),
@@ -27,7 +17,7 @@ fn live_call(session: &str) -> LiveCall {
     )
     .with_attributes(ScopeAttributes::new().with_agent_id(Some("agent-alf".into())))
     .with_owner_authorized(true);
-    LiveCall::with_hold_for_test(Some(&stamp), Arc::new(Held)).unwrap()
+    inbound_call(Some(&stamp))
 }
 
 fn reach_of(token: Token) -> Reach {
@@ -63,7 +53,7 @@ async fn offer_of(
             ..Default::default()
         }));
         let desk = ConsentDesk::new(Arc::new(peer));
-        let live = live_call("sc_test");
+        let (live, _guard) = live_call("sc_test");
         let session = desk.session(&live).await.unwrap();
         return OfferedPicks::read_attended_miss(
             &session,
@@ -113,7 +103,7 @@ async fn unsupported_turn_on_refuses_before_reading_any_personal_store_or_filing
             ..Default::default()
         }));
         let desk = ConsentDesk::new(Arc::new(peer.clone()));
-        let live = live_call("sc_test");
+        let (live, _guard) = live_call("sc_test");
         let session = desk.session(&live).await.unwrap();
         let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
         let error = OfferedPicks::read_attended_miss(
@@ -170,7 +160,7 @@ async fn ability_turn_on_matches_the_pinned_cingulate_request() {
             wire::CONSENT_REQUEST,
             Reply::Result(json!({"elicitation_id": ask_id})),
         );
-        let live = live_call(if no_expiry { "sc_second" } else { "sc_first" });
+        let (live, _guard) = live_call(if no_expiry { "sc_second" } else { "sc_first" });
         let mut session = desk.session(&live).await.unwrap();
         let offer = OfferedPicks::read_attended_miss(
             &session,

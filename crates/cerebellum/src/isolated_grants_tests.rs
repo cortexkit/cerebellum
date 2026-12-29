@@ -5,20 +5,13 @@ use crate::authorization::{HazardClass, MUTATE_DURABLE};
 use crate::cingulate_client::card::GrantCardRequest;
 use crate::cingulate_client::desk::{ConsentDesk, Ending};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
-use crate::cingulate_client::live_call::{CallHold, LiveCall};
 use crate::cingulate_client::wire::Record;
 use crate::management::ManagementPlane;
+use crate::test_support::live_call::inbound_call;
 use crate::website_grants::{BrowserGrantChoice, BrowserGrantSettlement, WebsiteAnswer};
 use crate::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::json;
-
-struct Held;
-impl CallHold for Held {
-    fn held(&self) -> bool {
-        true
-    }
-}
 
 /// Ask for a 30-minute site grant on `management`, answer it at once, and
 /// settle the answer as the in-call wait does. Returns the card's id.
@@ -42,11 +35,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         Reply::Result(json!({"elicitation_id":question.ask_id})),
     );
     let desk = ConsentDesk::new(Arc::new(service));
-    let live = LiveCall::with_hold_for_test(
-        Some(&crate::computer_grants::tests::stamp("test-agent")),
-        Arc::new(Held),
-    )
-    .unwrap();
+    let (live, _guard) = inbound_call(Some(&crate::computer_grants::tests::stamp("test-agent")));
     let subject = question.pending.subject();
     let card =
         GrantCardRequest::website_access_in_advance(&question.body, question.deadline, None, None)

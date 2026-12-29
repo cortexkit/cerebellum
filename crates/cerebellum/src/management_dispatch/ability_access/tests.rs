@@ -736,17 +736,9 @@ async fn revoke_before_rename_failure_keeps_the_grant_and_its_generation() {
 #[tokio::test]
 async fn choices_match_the_card_and_return_only_surviving_granted_ids() {
     use crate::cingulate_client::{
-        desk::ConsentDesk,
-        features::CingulateFeatures,
-        live_call::{CallHold, LiveCall},
-        ScriptedCingulate,
+        desk::ConsentDesk, features::CingulateFeatures, ScriptedCingulate,
     };
-    struct Held;
-    impl CallHold for Held {
-        fn held(&self) -> bool {
-            true
-        }
-    }
+    use crate::test_support::live_call::inbound_call;
     let fixture = Fixture::new();
     let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
     let version = AbilityVersion::from_package(&package);
@@ -759,7 +751,7 @@ async fn choices_match_the_card_and_return_only_surviving_granted_ids() {
     let stamp = ScopeStamp::new(principal("prefrontal"), "session", 1, ScopeKind::Head)
         .with_owner_authorized(true)
         .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())));
-    let live = LiveCall::with_hold_for_test(Some(&stamp), Arc::new(Held)).unwrap();
+    let (live, _guard) = inbound_call(Some(&stamp));
     let desk = ConsentDesk::new(Arc::new(peer));
     let session = desk.session(&live).await.unwrap();
     let card = OfferedPicks::read_attended_miss(

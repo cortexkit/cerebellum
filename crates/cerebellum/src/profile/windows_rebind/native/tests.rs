@@ -749,9 +749,10 @@ async fn open_rebind(
     plane: &ManagementPlane,
     conversation: &str,
 ) -> (serde_json::Value, Option<crate::management::Question>) {
+    let (live, _guard) = pending::live();
     plane
         .profiles
-        .open_profile_root_rebind(conversation, true, Some(&pending::live()))
+        .open_profile_root_rebind(conversation, true, Some(&live))
         .await
 }
 
@@ -1059,9 +1060,8 @@ async fn assert_newer_io_refusal(second_raised_at_ms: u64, older_settles_first: 
             pending::allow_raised(&fixture.scratch, &plane, &older, 1002),
             Apply::RefusedAtDispatch
         );
-        assert!(plane
-            .profiles
-            .has_windows_rebind_refusals(pending::live().session()));
+        let (live, _guard) = pending::live();
+        assert!(plane.profiles.has_windows_rebind_refusals(live.session()));
     }
     let newer =
         pending::raise_at(&fixture.scratch, &second, "newer-card", second_raised_at_ms).await;
@@ -1119,9 +1119,8 @@ async fn windows_rebind_newer_success_clears_the_older_refusal() {
         Apply::RefusedAtDispatch
     );
     assert_eq!(fixture.bytes(), before);
-    assert!(plane
-        .profiles
-        .has_windows_rebind_refusals(pending::live().session()));
+    let (live, _guard) = pending::live();
+    assert!(plane.profiles.has_windows_rebind_refusals(live.session()));
 
     let newer = pending::raise_at(&fixture.scratch, &second, "newer-card", 1001).await;
     assert_eq!(
@@ -1192,10 +1191,11 @@ async fn windows_rebind_superseded_after_restart_leaves_cache_empty() {
         Apply::RefusedAtDispatch
     );
     assert_eq!(fixture.bytes(), before);
+    let (live, _guard) = pending::live();
     assert!(
         !restarted
             .profiles
-            .has_windows_rebind_refusals(pending::live().session()),
+            .has_windows_rebind_refusals(live.session()),
         "the older approval must not leave a cache entry while the newer card is unanswered"
     );
 
@@ -1234,11 +1234,11 @@ async fn windows_rebind_refusal_requires_the_raised_cards_session_and_agent() {
     let fixture = Fixture::new();
     fixture.copy_root();
     let plane = management(&fixture);
-    let live = pending::live();
+    let (live, _guard) = pending::live();
     seed_deadline_refusal(&fixture, &plane, "conversation", &live, "card").await;
 
-    let next_epoch = pending::live_for(&pending::stamp(2, "test-project"));
-    let other_agent = pending::live_for(&pending::stamp(1, "other-project"));
+    let (next_epoch, _next_epoch_guard) = pending::live_for(&pending::stamp(2, "test-project"));
+    let (other_agent, _other_agent_guard) = pending::live_for(&pending::stamp(1, "other-project"));
     for caller in [Some(&next_epoch), Some(&other_agent), None] {
         let (reply, question) = plane
             .profiles
@@ -1260,8 +1260,8 @@ async fn windows_rebind_refusal_is_cleared_on_conversation_teardown() {
     let mut planes = crate::Planes::new(Arc::new(crate::HealthState::new()));
     planes.management = Arc::new(management(&fixture));
     let plane = &planes.management;
-    let live = pending::live();
-    let other = pending::live_for(&pending::stamp(2, "test-project"));
+    let (live, _guard) = pending::live();
+    let (other, _other_guard) = pending::live_for(&pending::stamp(2, "test-project"));
     seed_deadline_refusal(&fixture, plane, "conversation", &live, "card").await;
     seed_deadline_refusal(&fixture, plane, "other", &other, "other-card").await;
 
@@ -1284,10 +1284,10 @@ async fn windows_rebind_scope_end_preserves_another_scopes_shared_label_refusal(
     fixture.copy_root();
     let mut planes = crate::Planes::new(Arc::new(crate::HealthState::new()));
     planes.management = Arc::new(management(&fixture));
-    let ended = pending::live();
+    let (ended, _ended_guard) = pending::live();
     let mut stamp = pending::stamp(1, "test-project");
     stamp.scope_ref = "other-test-ref".into();
-    let still_live = pending::live_for(&stamp);
+    let (still_live, _still_live_guard) = pending::live_for(&stamp);
     let plane = &planes.management;
     seed_deadline_refusal(&fixture, plane, "conversation", &ended, "ended-card").await;
     seed_deadline_refusal(&fixture, plane, "conversation", &still_live, "live-card").await;
@@ -1314,9 +1314,9 @@ async fn windows_rebind_refusal_is_cleared_on_scope_end_or_epoch_advance() {
     fixture.copy_root();
     let mut planes = crate::Planes::new(Arc::new(crate::HealthState::new()));
     planes.management = Arc::new(management(&fixture));
-    let old = pending::live();
+    let (old, _old_guard) = pending::live();
     let stamp = pending::stamp(2, "test-project");
-    let current = pending::live_for(&stamp);
+    let (current, _current_guard) = pending::live_for(&stamp);
     let plane = &planes.management;
     seed_deadline_refusal(&fixture, plane, "conversation", &old, "old-card").await;
     seed_deadline_refusal(&fixture, plane, "conversation", &current, "card").await;

@@ -528,12 +528,13 @@ pub(crate) mod fixture {
             ApplyFailed, CardLifecycle, ConsentDesk, DrainReport, FileRegistryStore, RegistryStore,
             CINGULATE_RAISED_FILE,
         },
-        live_call::{CallHold, LiveCall},
+        live_call::LiveCall,
         wire::{self, Record},
         Reply, ScriptedCingulate,
     };
     use crate::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
     use crate::management::ManagementPlane;
+    use crate::test_support::live_call::{inbound_call, InboundCallFixture};
     use serde_json::json;
     use std::{fs, path::Path, sync::Arc};
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
@@ -565,17 +566,11 @@ pub(crate) mod fixture {
         .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent_id.into())))
     }
 
-    pub(crate) fn live_for(stamp: &ScopeStamp) -> LiveCall {
-        struct Held;
-        impl CallHold for Held {
-            fn held(&self) -> bool {
-                true
-            }
-        }
-        LiveCall::with_hold_for_test(Some(stamp), Arc::new(Held)).unwrap()
+    pub(crate) fn live_for(stamp: &ScopeStamp) -> InboundCallFixture {
+        inbound_call(Some(stamp))
     }
 
-    pub(crate) fn live() -> LiveCall {
+    pub(crate) fn live() -> InboundCallFixture {
         live_for(&stamp(1, "test-project"))
     }
 
@@ -597,7 +592,8 @@ pub(crate) mod fixture {
         now: u64,
         expires: Option<u64>,
     ) {
-        save_for(directory, question, ask_id, now, expires, &live());
+        let (live, _guard) = live();
+        save_for(directory, question, ask_id, now, expires, &live);
     }
 
     pub(crate) fn save_for(
@@ -674,7 +670,7 @@ pub(crate) mod fixture {
             Reply::Result(json!({"elicitation_id": ask_id})),
         );
         let desk = ConsentDesk::new(Arc::new(peer)).with_clock(Arc::new(move || now));
-        let live = live();
+        let (live, _guard) = live();
         let mut session = desk.session(&live).await.unwrap();
         let request =
             CardRequest::profile_reidentification(&question.body, question.deadline, None, None)
@@ -850,7 +846,8 @@ pub(crate) mod fixture {
         let drain = ConsentDrain::default();
         let plane = Arc::new(plane);
         crate::browser_consent::register_rebind_fixture(&drain, &plane);
-        assert_eq!(drain.run(&desk, &live()).await.unwrap().acked, Some(1));
+        let (live, _guard) = live();
+        assert_eq!(drain.run(&desk, &live).await.unwrap().acked, Some(1));
         assert_eq!(
             peer.methods(),
             [wire::CONSENT_GET, wire::CONSENT_ANSWERS, wire::CONSENT_ACK]
@@ -889,7 +886,8 @@ pub(crate) mod fixture {
         ]}))).then(wire::CONSENT_ACK, Reply::Result(json!({})));
         let desk = ConsentDesk::with_store(Arc::new(peer.clone()), registry);
         let drain = drain_at(directory, plane, now);
-        let result = drain.run(&desk, &live()).await.unwrap();
+        let (live, _guard) = live();
+        let result = drain.run(&desk, &live).await.unwrap();
         (result, peer.calls())
     }
 
@@ -960,7 +958,7 @@ pub(crate) mod fixture {
             .then(wire::CONSENT_ACK, Reply::Result(json!({})));
         let desk = ConsentDesk::with_store(Arc::new(peer.clone()), registry.clone());
         let drain = drain_at(directory, plane, deadline);
-        let live = live();
+        let (live, _guard) = live();
 
         let first = drain.run(&desk, &live).await.unwrap();
         assert_eq!(first.acked, None);

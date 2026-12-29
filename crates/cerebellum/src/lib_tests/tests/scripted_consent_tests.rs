@@ -5,27 +5,19 @@ use crate::cingulate_client::desk::{
     CardLifecycle, ConsentDesk, ExecutionReport, RaisedCard, RegistryStore,
 };
 use crate::cingulate_client::double::vector;
-use crate::cingulate_client::live_call::{CallHold, LiveCall};
 use crate::cingulate_client::wire::{Execution, CONSENT_REQUEST};
+use crate::test_support::live_call::inbound_call;
 use serde_json::json;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
-
-struct Held;
-
-impl CallHold for Held {
-    fn held(&self) -> bool {
-        true
-    }
-}
 
 #[tokio::test]
 async fn reused_process_id_does_not_retry_a_previous_fixtures_report_before_raising() {
     let scratch = ScriptedConsent::new();
     let stale = ScriptedConsent::in_temp_dir(scratch.dir(), &AtomicU64::new(1));
     let stamp = crate::computer_grants::tests::stamp("test-project");
-    let live = LiveCall::with_hold_for_test(Some(&stamp), Arc::new(Held)).unwrap();
+    let (live, _guard) = inbound_call(Some(&stamp));
     let old_card = RaisedCard {
         elicitation_id: "old-card".into(),
         session: live.session().clone(),

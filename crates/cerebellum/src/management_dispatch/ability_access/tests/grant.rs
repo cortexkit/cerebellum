@@ -10,13 +10,10 @@ use crate::ability_grants::{
     turn_on::{CallAnswer, TurnOnSettlement},
 };
 use crate::cingulate_client::{
-    desk::ConsentDesk,
-    features::CingulateFeatures,
-    live_call::{CallHold, LiveCall},
-    wire, Reply, ScriptedCingulate,
+    desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
 };
 use crate::login_capture::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{live_call::inbound_call, HANG_GUARD};
 
 #[tokio::test]
 async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the_marker() {
@@ -781,13 +778,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
         )
         .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())))
         .with_owner_authorized(true);
-        struct Held;
-        impl CallHold for Held {
-            fn held(&self) -> bool {
-                true
-            }
-        }
-        let live = LiveCall::with_hold_for_test(Some(&scope), Arc::new(Held)).unwrap();
+        let (live, _guard) = inbound_call(Some(&scope));
         let mut session = desk.session(&live).await.unwrap();
         let pkg = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
         let version = AbilityVersion::from_package(&pkg);
