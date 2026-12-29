@@ -12,6 +12,7 @@ use crate::ability_catalog::lookup::{Absent, Lookup};
 mod app_commands;
 mod coverage;
 mod invocation;
+pub(crate) use invocation::CalendarCall;
 mod mail_address;
 mod removal;
 mod scope_keys;
