@@ -1122,7 +1122,7 @@ where
             return None;
         }
         let mut reply = screen_locked_reply();
-        crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
+        crate::computer_capability::hidden_apps::decorate_grant(admission, &mut reply);
         Some(reply)
     }
 

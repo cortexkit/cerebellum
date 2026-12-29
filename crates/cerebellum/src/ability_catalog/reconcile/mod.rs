@@ -869,15 +869,16 @@ impl Reconciler {
     }
 }
 
+#[cfg_attr(not(test), derive(Default))]
 struct LoadFixtures {
     #[cfg(test)]
     events: Arc<crate::event_publish::Publisher>,
 }
 
+#[cfg(test)]
 impl Default for LoadFixtures {
     fn default() -> Self {
         Self {
-            #[cfg(test)]
             events: Arc::new(crate::event_publish::Publisher::in_memory(Arc::default())),
         }
     }

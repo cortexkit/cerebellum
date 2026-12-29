@@ -893,7 +893,16 @@ fn a_catalog_owner_cannot_be_substituted_after_startup() {
     let wrong_home = Home::new();
     let wrong = wrong_home.load();
     let right = home.load_for(Arc::clone(&grants));
-    let lookup = |serving: Option<&crate::ability_catalog::reconcile::Serving<'_>>| {
+    fn lookup(
+        grants: &AbilityGrants,
+        serving: Option<&crate::ability_catalog::reconcile::Serving<'_>>,
+    ) -> Result<
+        NamedResolution<
+            crate::ability_catalog::reconcile::resolve::ResolvedPackage,
+            crate::ability_catalog::reconcile::resolve::ResolutionError,
+        >,
+        StoreError,
+    > {
         grants.resolve_named_read(
             AGENT,
             ROOT,
@@ -901,9 +910,9 @@ fn a_catalog_owner_cannot_be_substituted_after_startup() {
             ReadOffers::new(&[], grants.platform()),
             |_| panic!("a lookup without proof must not publish a removal"),
         )
-    };
+    }
     assert!(matches!(
-        lookup(Some(&right.serving().unwrap())),
+        lookup(&grants, Some(&right.serving().unwrap())),
         Err(StoreError::DataHomeUnavailable)
     ));
     grants
@@ -914,11 +923,11 @@ fn a_catalog_owner_cannot_be_substituted_after_startup() {
         .unwrap();
     let wrong_serving = wrong.serving().unwrap();
     assert!(matches!(
-        lookup(Some(&wrong_serving)),
+        lookup(&grants, Some(&wrong_serving)),
         Err(StoreError::DataHomeUnavailable)
     ));
     assert!(matches!(
-        lookup(Some(&right.serving().unwrap())),
+        lookup(&grants, Some(&right.serving().unwrap())),
         Ok(NamedResolution::Missing(MissingAbility::Unknown))
     ));
     drop(right);
