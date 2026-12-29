@@ -204,10 +204,86 @@ jobs:
           unset pem
           printf 'The private key matches the signing key inside this version: %s\n' "$BRIDGE_PEER_KEY_ID"
 
+  # The notices tool has no Intel Mac executable. Run it on Apple silicon for
+  # the Intel target. Only this file crosses jobs; compilation, tests, signing
+  # and verification of the finished Intel programs all run on Intel.
+  intel-notices:
+    needs: [verify, preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      TARGET: x86_64-apple-darwin
+      BRIDGE_REVIEW: ''
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+      artifact: ${{ steps.hash.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.101.0'
+          targets: x86_64-apple-darwin
+      - &shipped
+        name: Select the packages shipped on this target
+        id: shipped
+        shell: bash
+        run: |
+          manifests=(crates/cerebellum/Cargo.toml)
+          host=no
+          readers=no
+          notices_target=$TARGET
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Use the glibc version passed to cargo zigbuild by the release build.
+            notices_target="$TARGET.2.28"
+          fi
+          if [[ "$RUNNER_OS" == macOS || -n "$BRIDGE_REVIEW" ]]; then
+            host=yes
+            manifests+=(crates/cerebellum-native-host/Cargo.toml)
+          fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            source scripts/release/clean-env.sh
+            readers=$(release_build --readers-bound)
+            if [[ "$readers" == yes ]]; then
+              manifests+=(crates/cerebellum-ability-pim/Cargo.toml crates/cerebellum-ability-fda/Cargo.toml)
+            fi
+          fi
+          {
+            printf '%s\n' "host=$host" "readers=$readers" "target=$notices_target" 'manifests<<EOF'
+            printf '%s\n' "${manifests[@]}"
+            printf '%s\n' EOF
+          } >> "$GITHUB_OUTPUT"
+      - name: Generate third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
+        with:
+          manifest-paths: ${{ steps.shipped.outputs.manifests }}
+          target: ${{ steps.shipped.outputs.target }}
+          program-name: Cerebellum
+          output: target/release-notices/THIRD-PARTY-NOTICES.md
+      - name: Record the Intel notices before upload
+        id: hash
+        shell: bash
+        run: |
+          test "$RUNNER_ARCH" = ARM64
+          file=target/release-notices/THIRD-PARTY-NOTICES.md
+          test -s "$file" && test ! -L "$file" || exit 1
+          digest=$(shasum -a 256 < "$file")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "artifact=IntelNotices$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.hash.outputs.artifact }}
+          path: target/release-notices/THIRD-PARTY-NOTICES.md
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     name: Build ${{ matrix.platform }}
-    needs: [verify, preflight, signing-preflight]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.signing-preflight.result == 'success' || needs.signing-preflight.result == 'skipped') }}
+    needs: [verify, preflight, signing-preflight, intel-notices]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.intel-notices.result == 'success' && (needs.signing-preflight.result == 'success' || needs.signing-preflight.result == 'skipped') }}
     runs-on: ${{ matrix.runner }}
     # On macOS the native tests and the release build take 60 to 75 minutes, and
     # longer on a slow runner. On tags, signing and notarization come on top.
@@ -219,6 +295,7 @@ jobs:
     # the jobs of a matrix share their outputs.
     outputs: &build-outputs
       darwin-arm64: ${{ steps.checked.outputs.darwin-arm64 }}
+      darwin-x64: ${{ steps.checked.outputs.darwin-x64 }}
       linux-x64: ${{ steps.checked.outputs.linux-x64 }}
       linux-arm64: ${{ steps.checked.outputs.linux-arm64 }}
       windows-x64: ${{ steps.checked.outputs.windows-x64 }}
@@ -258,6 +335,10 @@ jobs:
             *) echo "::error::$TARGET cannot run natively on $RUNNER_ARCH"; exit 1 ;;
           esac
           test "$(rustc --print host-tuple)" = "$TARGET"
+
+      - name: Check native program comparison on this Mac
+        if: runner.os == 'macOS'
+        run: bash scripts/release/compare-app-program.test.sh
 
       - name: Test workspace on the native target
         if: runner.os != 'macOS'
@@ -412,38 +493,12 @@ jobs:
           install_release_zigbuild "$zig_tools" "$TARGET" --zig-only
           printf '%s\n' "$(dirname "$(command -v zig)")" >> "$GITHUB_PATH"
 
-      - name: Select the packages shipped on this target
-        id: shipped
-        shell: bash
-        run: |
-          manifests=(crates/cerebellum/Cargo.toml)
-          host=no
-          readers=no
-          notices_target=$TARGET
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            # Use the glibc version passed to cargo zigbuild by the release build.
-            notices_target="$TARGET.2.28"
-          fi
-          if [[ "$RUNNER_OS" == macOS || -n "$BRIDGE_REVIEW" ]]; then
-            host=yes
-            manifests+=(crates/cerebellum-native-host/Cargo.toml)
-          fi
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            source scripts/release/clean-env.sh
-            readers=$(release_build --readers-bound)
-            if [[ "$readers" == yes ]]; then
-              manifests+=(crates/cerebellum-ability-pim/Cargo.toml crates/cerebellum-ability-fda/Cargo.toml)
-            fi
-          fi
-          {
-            printf '%s\n' "host=$host" "readers=$readers" "target=$notices_target" 'manifests<<EOF'
-            printf '%s\n' "${manifests[@]}"
-            printf '%s\n' EOF
-          } >> "$GITHUB_OUTPUT"
+      - *shipped
 
       # Use one report for all downloads built on this target, including the
       # extension, which has no Cargo manifest of its own.
       - name: Generate third-party notices
+        if: matrix.platform != 'darwin-x64'
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
         with:
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -451,6 +506,24 @@ jobs:
           linker: ${{ matrix.os == 'linux' && 'zig' || '' }}
           program-name: Cerebellum
           output: target/release-notices/THIRD-PARTY-NOTICES.md
+      - name: Fetch the notices for the Intel build
+        if: matrix.platform == 'darwin-x64'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.intel-notices.outputs.artifact }}
+          path: target/release-notices
+      - name: Match the Intel notices to this commit and target
+        if: matrix.platform == 'darwin-x64'
+        env:
+          EXPECTED: ${{ needs.intel-notices.outputs.sha256 }}
+        shell: bash
+        run: |
+          test "$TARGET" = x86_64-apple-darwin
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          file=target/release-notices/THIRD-PARTY-NOTICES.md
+          test -s "$file" && test ! -L "$file" || exit 1
+          actual=$(shasum -a 256 < "$file")
+          [[ $EXPECTED =~ ^[0-9a-f]{64}$ && ${actual%% *} == "$EXPECTED" ]] || exit 1
 
       - name: Import Developer ID certificate
         if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
@@ -641,7 +714,9 @@ jobs:
             zip -q -X -r "$archive" .
           fi
 
-      - name: Check notices in the module ZIP
+      - &module-notices
+        name: Check notices in the module ZIP
+        if: matrix.platform != 'darwin-x64' || runner.arch == 'ARM64'
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
         with:
           mode: check
@@ -651,8 +726,9 @@ jobs:
           program-name: Cerebellum
           archive: assets/ck-cerebellum-${{ matrix.platform }}.zip
 
-      - name: Check notices in the native-host ZIP
-        if: steps.shipped.outputs.host == 'yes'
+      - &host-notices
+        name: Check notices in the native-host ZIP
+        if: steps.shipped.outputs.host == 'yes' && (matrix.platform != 'darwin-x64' || runner.arch == 'ARM64')
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
         with:
           mode: check
@@ -662,8 +738,9 @@ jobs:
           program-name: Cerebellum
           archive: assets/ck-cerebellum-native-host-${{ matrix.platform }}.zip
 
-      - name: Check notices in the extension ZIP
-        if: steps.shipped.outputs.host == 'yes'
+      - &extension-notices
+        name: Check notices in the extension ZIP
+        if: steps.shipped.outputs.host == 'yes' && (matrix.platform != 'darwin-x64' || runner.arch == 'ARM64')
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
         with:
           mode: check
@@ -673,8 +750,9 @@ jobs:
           program-name: Cerebellum
           archive: assets/ck-cerebellum-extension-${{ matrix.platform }}.zip
 
-      - name: Check notices in the PIM helper ZIP
-        if: steps.shipped.outputs.readers == 'yes'
+      - &pim-notices
+        name: Check notices in the PIM helper ZIP
+        if: steps.shipped.outputs.readers == 'yes' && (matrix.platform != 'darwin-x64' || runner.arch == 'ARM64')
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
         with:
           mode: check
@@ -684,8 +762,9 @@ jobs:
           program-name: Cerebellum
           archive: assets/ck-cerebellum-pim-${{ matrix.platform }}.zip
 
-      - name: Check notices in the FDA helper ZIP
-        if: steps.shipped.outputs.readers == 'yes'
+      - &fda-notices
+        name: Check notices in the FDA helper ZIP
+        if: steps.shipped.outputs.readers == 'yes' && (matrix.platform != 'darwin-x64' || runner.arch == 'ARM64')
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
         with:
           mode: check
@@ -817,6 +896,14 @@ jobs:
               else
                 "${signing[@]}" assert-unsigned "$image"
               fi
+              if [[ "$RUNNER_OS" == macOS ]]; then
+                # Rosetta can start an Intel program on Apple silicon. Starting
+                # it alone does not prove that the archive has the right CPU.
+                case "$PLATFORM:$(lipo -archs "$image")" in
+                  darwin-arm64:arm64|darwin-x64:x86_64) ;;
+                  *) echo "::error::$archive has the wrong architecture"; exit 1 ;;
+                esac
+              fi
               if [[ "$role" == helper ]]; then
                 bash ../scripts/release/check-helper-image.sh "$image" "${binary##*-}"
                 CARGO_BUILD_BUILD_DIR="$RELEASE_TOOLS_TARGET" \
@@ -880,10 +967,54 @@ jobs:
     env: *build-env
     steps: *build-steps
 
+  # Checking a notice regenerates it, so it needs the same Apple silicon
+  # runner as generation. Verify the archive hashes before opening any ZIP.
+  intel-archives:
+    needs: [verify, preflight, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - platform: darwin-x64
+            os: darwin
+            target: x86_64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      BRIDGE_REVIEW: ''
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.101.0'
+          targets: x86_64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' && matrix.platform || format('platform-{0}-{1}', github.run_attempt, matrix.platform) }}
+          path: assets
+      - name: Require the ZIPs checked on Intel
+        env:
+          CHECKED_ZIPS: ${{ toJSON(needs.build.outputs) }}
+        shell: bash
+        run: |
+          test "$RUNNER_ARCH" = ARM64
+          intel=$(jq -ce '{"darwin-x64": .["darwin-x64"]}' <<< "$CHECKED_ZIPS")
+          bash scripts/release/verify-assets.sh --checked-zips assets "$intel"
+      - *shipped
+      - *module-notices
+      - *host-notices
+      - *extension-notices
+      - *pim-notices
+      - *fda-notices
+
   candidate:
     name: Record the complete candidate inventory (never publish)
-    needs: [verify, preflight, build, build-signed]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.build-signed.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.build-signed.result == 'skipped')) }}
+    needs: [verify, preflight, build, build-signed, intel-archives]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.intel-archives.result == 'success' && (needs.build-signed.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.build-signed.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -966,11 +1097,11 @@ jobs:
 
   publish:
     name: Verify draft and publish release
-    needs: [gate, verify, preflight, build]
+    needs: [gate, verify, preflight, build, intel-archives]
     # Without a Linux or Windows bridge key the signing-preflight job above
     # `build` is skipped, and a skipped ancestor skips every job below it unless
     # the job tests its own needs.
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.verify.result == 'success' && needs.preflight.result == 'success' && needs.build.result == 'success' && github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' }}
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.verify.result == 'success' && needs.preflight.result == 'success' && needs.build.result == 'success' && needs.intel-archives.result == 'success' && github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # A person has to approve this job, as in release-publish.yml: a tag alone
@@ -1007,6 +1138,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: assets
+          pattern: '{darwin,linux,windows}-{arm64,x64}'
           merge-multiple: true
 
       - name: Verify packaged assets, then upload as a draft

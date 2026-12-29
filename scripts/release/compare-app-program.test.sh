@@ -89,10 +89,10 @@ if [[ $(uname -s) != Darwin ]]; then
   exit
 fi
 
-# Real programs for Apple silicon, the only macOS programs that are released. The
-# sizes make the new signature need other numbers of pages than the linker's.
+# Sign two native programs on each Mac runner. Vary the signature size so it
+# crosses page boundaries, even when the linker supplied a smaller signature.
 real() {
-  printf 'int main(void) { return %s; }\n' "$1" | cc -arch arm64 -x c - -o "$scratch/$2"
+  printf 'int main(void) { return %s; }\n' "$1" | cc -arch "$(uname -m)" -x c - -o "$scratch/$2"
 }
 real 0 real
 real 1 other
