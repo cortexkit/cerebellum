@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use crate::{ability_catalog::route::CatalogOpener, browser_session::BrowserSessions, Planes};
 use identity::Fate;
 
-pub(crate) use ended::{EndedAgents, FILE as ENDED_FILE, FORMAT as ENDED_FORMAT};
+pub(crate) use ended::{Counts, EndedAgents, FILE as ENDED_FILE, FORMAT as ENDED_FORMAT};
 pub(crate) use identity::RESOLVE;
 
 /// How long to wait before each new attempt while something is left to do. The
@@ -49,18 +49,6 @@ const RETRIES: [Duration; 4] = [
 /// How long the answer that a Fonso is gone may be used for its removal. Later
 /// it is asked for again.
 const ANSWER_LASTS: Duration = Duration::from_secs(10);
-
-/// How many rows of each kind were durably removed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Counts(BTreeMap<&'static str, usize>);
-
-impl Counts {
-    pub(crate) fn add(&mut self, kind: &'static str, count: usize) {
-        if count > 0 {
-            *self.0.entry(kind).or_default() += count;
-        }
-    }
-}
 
 /// What this computer knows about Fonsos that no longer exist.
 #[derive(Default)]
@@ -488,13 +476,13 @@ async fn remove(planes: &Planes, agent: &str) {
         mark(has_browser, |state| &mut state.browsers_left);
         mark(!finished, |state| &mut state.unfinished);
     }
-    if !counts.0.is_empty() {
+    if let Some(total) = counts.total() {
         planes.activity.note_with(
             Who::module(Some(agent)),
             Code::new("fonso_removed"),
             Place::unknown(),
             Code::new(if finished { "completed" } else { "incomplete" }),
-            &[Detail::ItemsRead(counts.0.values().sum())],
+            &[Detail::ItemsRead(total)],
         );
     }
 }

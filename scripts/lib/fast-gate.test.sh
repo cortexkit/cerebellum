@@ -259,6 +259,7 @@ crates/cerebellum/src/consent_card/offer.rs browser_own_golden browser_session_w
 crates/cerebellum/src/consent_drain/answers.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/consent_drain/answers/own_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/consent_drain/tests/passes.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
+crates/cerebellum/src/deleted_fonso/ended.rs conformance it
 crates/cerebellum/src/email_rules.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy
 crates/cerebellum/src/email_rules/mail_threads.rs conformance it mail_privacy
 crates/cerebellum/src/fleet_permissions/budgets.rs browser_own_golden browser_session_wire conformance flow_live it

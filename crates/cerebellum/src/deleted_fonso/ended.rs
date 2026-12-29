@@ -12,7 +12,7 @@
 //! program loses nothing by not knowing it, so it must not block the way back.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -23,6 +23,22 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("ended-fonsos", 1);
 pub(crate) const FILE: &str = "ended-fonsos.json";
+
+/// How many rows of each kind were durably removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counts(BTreeMap<&'static str, usize>);
+
+impl Counts {
+    pub(crate) fn add(&mut self, kind: &'static str, count: usize) {
+        if count > 0 {
+            *self.0.entry(kind).or_default() += count;
+        }
+    }
+
+    pub(crate) fn total(&self) -> Option<usize> {
+        (!self.0.is_empty()).then(|| self.0.values().sum())
+    }
+}
 
 /// The ids of Fonsos that no longer exist. Every store that saves something for
 /// a Fonso holds the same set and asks it under its own lock.

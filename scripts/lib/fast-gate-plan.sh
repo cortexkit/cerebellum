@@ -346,6 +346,7 @@ permission_source_origins = {
     "consent_drain/answers/own_cards.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
     "consent_drain/tests/passes.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
     "consent_card/offer.rs": ("management.rs",),
+    "deleted_fonso/ended.rs": ("deleted_fonso.rs",),
     "email_rules.rs": ("permissions.rs",),
     "email_rules/mail_threads.rs": ("mail_threads.rs",),
     "fleet_permissions/budgets.rs": ("budgets.rs",),
