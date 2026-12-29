@@ -269,7 +269,11 @@ fn assert_name_resolves_to(package: &Principal, need: &GrantNeed) {
     else {
         unreachable!()
     };
-    for target in ["Windows Calculator", "calculator"] {
+    assert!(matches!(
+        resolve_in_inventory("calculator", &inventory),
+        Ok(TargetResolution::NotRunning)
+    ));
+    for target in ["Windows Calculator", "windows calculator", "WhatsApp"] {
         assert!(matches!(
             resolve_in_inventory(target, &inventory),
             Ok(TargetResolution::Resolved(grant)) if grant.bundle_identity == *bundle_identity
