@@ -73,25 +73,24 @@ impl LiveAppUse {
         if settings.approved {
             settings.app_use
         } else {
-            self.approval.resolve(settings.app_use, cancel).await
+            resolve(&self.approval, settings.app_use, cancel).await
         }
     }
 }
 
-impl Approval<AppUse> {
-    pub(super) async fn resolve(&self, mode: AppUse, cancel: &crate::CancelHandle) -> AppUse {
-        if mode == AppUse::Background {
-            return mode;
-        }
-        match self.confirm(mode, SUMMARY, cancel, || {}).await {
-            Ok(()) => AppUse::Foreground,
-            Err(reason) => {
-                crate::tool_result::app_use_note(format!(
-                    "Using background mode: {}.",
-                    reason.line()
-                ));
-                AppUse::Background
-            }
+pub(super) async fn resolve(
+    approval: &Approval<AppUse>,
+    mode: AppUse,
+    cancel: &crate::CancelHandle,
+) -> AppUse {
+    if mode == AppUse::Background {
+        return mode;
+    }
+    match approval.confirm(mode, SUMMARY, cancel, || {}).await {
+        Ok(()) => AppUse::Foreground,
+        Err(reason) => {
+            crate::tool_result::app_use_note(format!("Using background mode: {}.", reason.line()));
+            AppUse::Background
         }
     }
 }

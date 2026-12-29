@@ -920,7 +920,7 @@ async fn grant_wire_request_has_300_seconds_and_never_grants_without_a_check() {
         refusal("ability_changed")
     );
     let remaining = seen.lock().unwrap().unwrap();
-    assert!(remaining >= crate::computer_capability::operator_confirm::CONFIRM_LIMIT);
+    assert!(remaining >= crate::agent_grants::app_use_approval::operator_confirm::CONFIRM_LIMIT);
     assert_eq!(remaining, Duration::from_secs(300));
     assert!(fixture
         .store()

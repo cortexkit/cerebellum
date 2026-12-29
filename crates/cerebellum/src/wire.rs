@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::json;
-use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
+#[cfg(test)]
+use subc_protocol::Priority;
+use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::mpsc;
 
 use crate::{tool_display, tool_provider, ModuleError, Planes, RouteSurface};
@@ -147,10 +149,7 @@ impl fmt::Display for SubcError {
 
 impl std::error::Error for SubcError {}
 
-/// Control-channel flags: not binary, passive priority, not last.
-pub fn control_flags() -> Flags {
-    Flags::new(false, Priority::Passive, false)
-}
+pub use crate::permission_scope::correlations::control_flags;
 
 /// Build a transport Error frame on the given channel/epoch/corr.
 pub fn build_error_frame(

@@ -1024,3 +1024,4 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 pub(crate) mod agent_names;
+pub(crate) mod app_use_approval;

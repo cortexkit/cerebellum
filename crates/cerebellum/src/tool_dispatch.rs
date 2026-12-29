@@ -331,11 +331,12 @@ pub(super) async fn handle_admitted_keyed_tool_request(
     // Result-reader support is a route declaration, never a call argument.
     // Older cores retain their exact legacy body until they declare the reader.
     let result_bind = name.zip(bind).map(|(name, bind)| (name.to_owned(), bind));
-    let operator_call = computer_capability::operator_confirm::Call {
-        wire: Arc::clone(&planes.operator_confirm),
-        writer: writer.clone(),
-        route: (frame.header.channel, frame.header.epoch),
-    };
+    use crate::agent_grants::app_use_approval::operator_confirm;
+    let operator_call = operator_confirm::Call::new(
+        Arc::clone(&planes.operator_confirm),
+        writer.clone(),
+        (frame.header.channel, frame.header.epoch),
+    );
     let request = tool_result::INPUT_POSTED.scope(
         tool_result::InputPosted::default(),
         Box::pin(dispatch_keyed_tool_request(
@@ -390,8 +391,7 @@ pub(super) async fn handle_admitted_keyed_tool_request(
                         std::cell::RefCell::new(None),
                         codemode::with_card_records(
                             Arc::clone(&planes.calls),
-                            computer_capability::operator_confirm::CALL
-                                .scope(operator_call, request),
+                            operator_confirm::scope(operator_call, request),
                         ),
                     ),
                 ),

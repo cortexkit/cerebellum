@@ -63,7 +63,7 @@ pub struct Planes {
     pub(super) image_handles: Arc<image_handles::ImageHandles>,
     pub(super) signed_in: Arc<browser_signed_in::SignedInDomains>,
     pub(super) cancellations: RequestCancellations,
-    pub(super) operator_confirm: Arc<computer_capability::operator_confirm::Wire>,
+    pub(super) operator_confirm: Arc<crate::agent_grants::app_use_approval::operator_confirm::Wire>,
     pub(super) run_calls: codemode::RunCalls,
     pub(super) browser_resumes: Arc<browser_held::Tasks>,
     pub(super) browser_queue: Arc<call_queue::ConversationQueue>,

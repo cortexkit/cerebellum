@@ -116,7 +116,8 @@ pub(crate) mod image_withholding;
 pub mod mac_driver;
 #[cfg(test)]
 mod menu_settle_tests;
-pub(crate) mod operator_confirm;
+#[cfg(test)]
+mod operator_confirm_tests;
 #[cfg(test)]
 mod settle_tests;
 use image_freshness::{ImageFreshnessSource, NativeImageFreshnessSource};
