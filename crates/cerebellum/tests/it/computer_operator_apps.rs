@@ -327,7 +327,6 @@ async fn a_target_named_by_its_display_name_is_refused() {
     for target in [
         "Alfonso",
         "iPhone Mirroring",
-        "iPhone",
         "UserNotificationCenter",
         "NotificationCenter",
     ] {
@@ -338,6 +337,41 @@ async fn a_target_named_by_its_display_name_is_refused() {
             json!({"target": target, "keys": ["s"]}),
         )
         .await;
+    }
+}
+
+#[tokio::test]
+async fn a_short_name_cannot_select_an_operator_app_or_hide_its_identity() {
+    let rig = fixture();
+    let calls = [
+        ("computer.read_state", json!({"target":"iPhone"})),
+        ("computer.keys", json!({"target":"iPhone", "keys":["s"]})),
+    ];
+    // The Windows reader passes the name straight to the fixture's resolver,
+    // which knows only process identities. Other builds consult the name list.
+    let missing = if crate::windows_app_reader_bound() {
+        "not_running"
+    } else {
+        "no_running_app_named"
+    };
+    for (name, arguments) in &calls {
+        let carrier = ScriptedCarrier::answering(&[]);
+        let reply = serve(&rig, name, arguments, relayed(&carrier)).await;
+        assert_eq!(reply["outcome"], missing, "{name}: {reply}");
+        if *name == "computer.keys" {
+            assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+        }
+        assert!(carrier.questions().is_empty());
+        let desk = rig.desk.state();
+        assert_eq!(desk.app_reads, 0);
+        assert!(desk.presses.is_empty() && desk.writes.is_empty() && desk.opens.is_empty());
+    }
+
+    // If the app really uses the shorter name, both calls must still hit the
+    // operator-app block before asking for access or touching a window.
+    rig.desk.state().running = Some(vec![running("iPhone", MIRRORING, MIRRORING_PID)]);
+    for (name, arguments) in calls {
+        assert_refused(&rig, name, arguments).await;
     }
 }
 
