@@ -113,11 +113,12 @@ async fn reloading_and_retrying_legacy_messages_reports_never_sends_unproven_lab
         ("Messages: 1 chat and more", "Messages"),
         ("Messages: 1 chats", "Messages"),
         ("Messages: 0 chats", "Messages"),
-        ("Messages: 1 chat", "Messages: 1 chat"),
-        ("Messages: 3 chats", "Messages: 3 chats"),
-        ("Messages: All chats", "Messages: All chats"),
+        ("Messages: 1 chat", "Messages"),
+        ("Messages: 3 chats", "Messages"),
+        ("Messages: All chats", "Messages"),
         ("Messages", "Messages"),
         ("Calendar: Work", "Calendar: Work"),
+        ("Combined: Work and Synthetic Contact", "Ability"),
     ];
     let legacy: Vec<_> = cases
         .iter()
@@ -127,6 +128,8 @@ async fn reloading_and_retrying_legacy_messages_reports_never_sends_unproven_lab
             report.id = format!("{i:032x}");
             report.rows[0].id = if label.starts_with("Calendar:") {
                 "@cortexkit/ability-calendar".into()
+            } else if label.starts_with("Combined:") {
+                "@example/combined".into()
             } else {
                 "@cortexkit/ability-messages".into()
             };
@@ -176,6 +179,55 @@ async fn reloading_and_retrying_legacy_messages_reports_never_sends_unproven_lab
     assert_eq!(peer.calls(), [&expected[..1], expected.as_slice()].concat());
     assert!(reopened.store.pending(NOW).is_empty());
     assert!(Reports::at(home.path()).store.pending(NOW).is_empty());
+}
+
+#[test]
+fn retries_keep_new_counts_but_never_infer_them_from_an_older_label() {
+    let home = ScratchDir::new("history-report-counts");
+    let (example, _) = from_vector("ability-reduced");
+    let rows = [
+        (MESSAGES_ABILITY, "Messages: 1 chat"),
+        (MESSAGES_ABILITY, "Messages: 3 chats"),
+        (MESSAGES_ABILITY, "Messages: All chats"),
+        ("@example/combined", "Combined: 2 chats and Work"),
+    ];
+    let reports: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(ability, label))| {
+            let mut report = example.clone();
+            report.id = format!("{i:032x}");
+            report.rows[0].id = ability.into();
+            report.rows[0].scope_label = label.into();
+            report
+        })
+        .collect();
+    let expected: Vec<_> = reports.iter().map(Report::params).collect();
+    Reports::at(home.path()).store.append(reports, NOW);
+    let pending = || Reports::at(home.path()).store.pending(NOW);
+    assert_eq!(
+        pending().iter().map(Report::params).collect::<Vec<_>>(),
+        expected
+    );
+
+    // A previous release writes only these two fields. On the next upgrade
+    // even a contact literally named "3 chats" must not be taken for a count.
+    let path = home.join(FILE);
+    let old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(old["format"], 1);
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({"format":1, "reports":old["reports"]})).unwrap(),
+    )
+    .unwrap();
+    let mut redacted = expected;
+    for (i, report) in redacted.iter_mut().enumerate() {
+        report["rows"][0]["scope_label"] = json!(if i < 3 { "Messages" } else { "Ability" });
+    }
+    assert_eq!(
+        pending().iter().map(Report::params).collect::<Vec<_>>(),
+        redacted
+    );
 }
 
 fn refusal_replies() -> Vec<Value> {

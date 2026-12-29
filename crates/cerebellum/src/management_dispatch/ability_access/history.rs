@@ -8,10 +8,10 @@ use cerebellum_core::identity::PairedDevice;
 use crate::{
     ability_grants::{
         card_picks::{OfferedPicks, Target},
-        card_text::SectionKind,
+        card_text::{SectionKind, ALL_CHATS},
         GrantRow, Picks,
     },
-    removal_reports::{By, Place, Pressed, Report, ALL_CHATS_LABEL},
+    removal_reports::{By, Place, Pressed, Report},
     AcceptedBindFacts, Planes,
 };
 
@@ -207,7 +207,7 @@ pub(super) fn reduction(
         }
         if token == Token::Messages {
             removed.chats = if covering.is_some_and(|all| before.iter().any(|id| id == all)) {
-                Some(ALL_CHATS_LABEL.into())
+                Some(ALL_CHATS.into())
             } else {
                 let count = before.iter().filter(|id| !after.contains(id)).count();
                 (count > 0).then(|| super::chosen::number("chat", count))

@@ -15,7 +15,6 @@ use store::Store;
 
 const MESSAGES_ABILITY: &str = "@cortexkit/ability-messages";
 const MESSAGES_TITLE: &str = "Messages";
-pub(crate) const ALL_CHATS_LABEL: &str = "All chats";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,32 +117,24 @@ impl Report {
         params
     }
 
-    fn redact_legacy_messages_label(&mut self) -> bool {
-        let [row] = &mut self.rows;
-        // Old rows carry only an ability id and display text. A known Messages
-        // row can keep an exact safe phrase, but cannot recover a chat count
-        // from a name or tell whether a differently named ability read chats.
-        if row.id == MESSAGES_ABILITY && !safe_messages_label(&row.scope_label) {
-            row.scope_label = MESSAGES_TITLE.into();
-            return true;
+    fn redact_legacy_reduction(&mut self) -> bool {
+        // Switching an ability off never recorded individual choices.
+        if !matches!(self.pressed, Pressed::AbilityReduced) {
+            return false;
         }
-        false
+        // Only a built-in ID proves which store the old ability could read.
+        // A Catalog ability may have changed or disappeared since the press.
+        let [row] = &mut self.rows;
+        let label = if row.id == MESSAGES_ABILITY {
+            MESSAGES_TITLE
+        } else if crate::ability_catalog::reconcile::builtin(&row.id) {
+            return false;
+        } else {
+            "Ability"
+        };
+        row.scope_label = label.into();
+        true
     }
-}
-
-fn safe_messages_label(label: &str) -> bool {
-    if label == MESSAGES_TITLE {
-        return true;
-    }
-    let Some(detail) = label.strip_prefix("Messages: ") else {
-        return false;
-    };
-    matches!(detail, ALL_CHATS_LABEL | "1 chat")
-        || detail.strip_suffix(" chats").is_some_and(|digits| {
-            digits
-                .parse::<usize>()
-                .is_ok_and(|count| count > 1 && count.to_string() == digits)
-        })
 }
 
 #[derive(Default)]
