@@ -189,7 +189,12 @@ impl Registry {
         all(feature = "desk-probe", target_os = "macos")
     ))]
     pub(crate) fn register(&self, agent: &str, signal: Signal, send: Option<SendHandoff>) -> Token {
-        self.register_for(crate::ability::MAIL_DRAFTS, agent, signal, send)
+        self.register_for(
+            cerebellum_ability::package::MAIL_DRAFTS,
+            agent,
+            signal,
+            send,
+        )
     }
 
     /// Everything that the end of the agent itself waits for.

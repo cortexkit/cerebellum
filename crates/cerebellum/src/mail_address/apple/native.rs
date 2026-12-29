@@ -9,7 +9,7 @@ use super::{
     raw::{EventError, Fact, Inbox, RawMail, Value},
 };
 
-use crate::mail_threads::Threads;
+use crate::email_rules::mail_threads::Threads;
 
 pub(in crate::mail_address) struct Native;
 

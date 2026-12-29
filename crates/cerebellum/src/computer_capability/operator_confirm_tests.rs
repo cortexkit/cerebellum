@@ -1,298 +1,12 @@
-use super::super::{app_use::SUMMARY, app_use_approval::Approval};
-use super::*;
+use super::app_use::resolve;
+use super::app_use_approval::Approval;
+use crate::agent_grants::app_use_approval::operator_confirm::{scope, Call};
 use cerebellum_core::config::AppUse;
 use serde_json::json;
-
-#[test]
-fn only_a_typed_confirmed_reply_approves_and_every_error_fails_closed() {
-    let frame = |kind, body| {
-        Frame::build(
-            kind,
-            crate::control_flags(),
-            0,
-            0,
-            1,
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .unwrap()
-    };
-    assert_eq!(
-        decode(&frame(
-            FrameType::Response,
-            json!({"op":"operator.confirm","outcome":"confirmed"})
-        )),
-        Ok(())
-    );
-    for body in [
-        json!({"outcome":"confirmed"}),
-        json!({"op":"operator.confirm","outcome":"ok"}),
-        json!(null),
-    ] {
-        assert_eq!(
-            decode(&frame(FrameType::Response, body)),
-            Err(Cause::NotConfirmed)
-        );
-    }
-    for (code, detail, expected) in [
-        ("operator_declined", json!(null), Cause::Declined),
-        (
-            "operator_declined",
-            json!({"reason":"backoff","retry_after_ms":1234}),
-            Cause::Backoff {
-                retry_after_ms: 1234,
-            },
-        ),
-        (
-            "operator_declined",
-            json!({"reason":"caller_cancelled"}),
-            Cause::Cancelled,
-        ),
-        (
-            "operator_presence_unavailable",
-            json!({"reason":"screen_locked"}),
-            Cause::PresenceUnavailable,
-        ),
-        (
-            "operator_summary_invalid",
-            json!(null),
-            Cause::SummaryInvalid,
-        ),
-        (
-            "operator_request_not_permitted",
-            json!(null),
-            Cause::NotPermitted,
-        ),
-        ("not_registered", json!(null), Cause::NotPermitted),
-        ("unsupported_control_frame", json!(null), Cause::Unsupported),
-        ("future_error", json!(null), Cause::PresenceUnavailable),
-    ] {
-        assert_eq!(
-            decode(&frame(
-                FrameType::Error,
-                json!({"code":code,"message":"refused","detail":detail})
-            )),
-            Err(expected)
-        );
-    }
-}
-
-#[tokio::test]
-async fn dropping_a_sent_request_withdraws_even_when_the_egress_queue_is_full() {
-    let wire = Arc::new(Wire::default());
-    let (writer, mut receiver) = mpsc::channel(2);
-    let request = {
-        let waiting = wire.request(&writer, (7, 9), SUMMARY);
-        tokio::pin!(waiting);
-        let request = tokio::select! {
-            _ = &mut waiting => panic!("request should wait for the daemon"),
-            frame = receiver.recv() => frame.unwrap(),
-        };
-        let body: OperatorConfirmRequest = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!((body.route_channel, body.route_epoch), (7, 9));
-        assert_eq!(request.header.channel, 0);
-        // One reserved slot is held for withdrawal, leaving only one ordinary slot.
-        writer.try_send(request.clone()).unwrap();
-        request
-    };
-    assert_eq!(receiver.recv().await.unwrap().header.ty, FrameType::Request);
-    let cancel = receiver.recv().await.unwrap();
-    assert_eq!(cancel.header.ty, FrameType::Cancel);
-    assert_eq!(cancel.header.corr, request.header.corr);
-    assert!(wire.pending.lock().unwrap().is_empty());
-    let response = Frame::build(
-        FrameType::Response,
-        crate::control_flags(),
-        0,
-        0,
-        request.header.corr,
-        br#"{"op":"operator.confirm","outcome":"confirmed"}"#.to_vec(),
-    )
-    .unwrap();
-    assert!(!wire.deliver(&response), "a late response has no waiter");
-}
-
-#[tokio::test(start_paused = true)]
-async fn operator_correlation_boundary_refuses_without_sending() {
-    let mut wire = Wire::default();
-    wire.correlations.seed_last_allocated(u64::MAX - 1);
-    let (writer, mut outgoing) = mpsc::channel(4);
-    let call = Call {
-        wire: Arc::new(wire),
-        writer,
-        route: (7, 9),
-    };
-    let waiting = confirm(Some(&call), SUMMARY);
-    tokio::pin!(waiting);
-    let request = tokio::select! {
-        _ = &mut waiting => panic!("the last available correlation should be sent"),
-        frame = outgoing.recv() => frame.unwrap(),
-    };
-    assert_eq!(request.header.ty, FrameType::Request);
-    assert_eq!(request.header.corr, u64::MAX);
-    for _ in 0..2 {
-        assert_eq!(confirm(Some(&call), SUMMARY).await, Err(Cause::RouteClosed));
-        assert!(matches!(
-            outgoing.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-    }
-    let response = Frame::build(
-        FrameType::Response,
-        crate::control_flags(),
-        0,
-        0,
-        u64::MAX,
-        br#"{"op":"operator.confirm","outcome":"confirmed"}"#.to_vec(),
-    )
-    .unwrap();
-    assert!(call.wire.deliver(&response));
-    assert_eq!(waiting.await, Ok(()));
-}
-
-#[tokio::test]
-async fn invalid_summaries_do_not_send_any_frames() {
-    let (writer, mut outgoing) = mpsc::channel(4);
-    let call = Call {
-        wire: Arc::new(Wire::default()),
-        writer,
-        route: (7, 9),
-    };
-    for summary in ["é".repeat(201), "title\u{0085}name".to_owned()] {
-        assert_eq!(
-            confirm(Some(&call), &summary).await,
-            Err(Cause::SummaryInvalid)
-        );
-    }
-    assert!(matches!(
-        outgoing.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-    assert!(call.wire.pending.lock().unwrap().is_empty());
-}
-
-/// Each shape the daemon's own summary rule refuses is refused here before a
-/// frame is sent, with the same `SummaryInvalid` cause. Time is paused, so a
-/// summary that slips through fails at once on the confirmation timeout
-/// instead of waiting it out.
-#[tokio::test(start_paused = true)]
-async fn every_summary_the_daemon_refuses_is_refused_before_sending() {
-    let (writer, mut outgoing) = mpsc::channel(4);
-    let call = Call {
-        wire: Arc::new(Wire::default()),
-        writer,
-        route: (7, 9),
-    };
-    let refused = [
-        ("empty", String::new()),
-        ("201 characters", "a".repeat(201)),
-        ("201 two-byte characters", "é".repeat(201)),
-        ("line feed", "Change Apple Mail\nsending".to_owned()),
-        ("carriage return", "Change Apple Mail\rsending".to_owned()),
-        (
-            "line separator",
-            "Change Apple Mail\u{2028}sending".to_owned(),
-        ),
-        (
-            "paragraph separator",
-            "Change Apple Mail\u{2029}sending".to_owned(),
-        ),
-        ("tab", "Change Apple Mail\tsending".to_owned()),
-        ("escape", "Change Apple Mail\u{1b}[2J".to_owned()),
-        ("zero-width space", "Change Apple\u{200b} Mail".to_owned()),
-        (
-            "right-to-left override",
-            "Change \u{202e}liaM elppA".to_owned(),
-        ),
-        ("isolate", "Change \u{2066}Apple Mail\u{2069}".to_owned()),
-        ("byte order mark", "\u{feff}Change Apple Mail".to_owned()),
-        // Refused since subc-protocol 0.40.6's is_display_safe_char.
-        ("arabic letter mark", "Change\u{061c} Apple Mail".to_owned()),
-        (
-            "mongolian vowel separator",
-            "Change\u{180e} Apple Mail".to_owned(),
-        ),
-        (
-            "deprecated format mark",
-            "Change\u{206a} Apple Mail".to_owned(),
-        ),
-        (
-            "last deprecated format mark",
-            "Change\u{206f} Apple Mail".to_owned(),
-        ),
-        (
-            "interlinear annotation anchor",
-            "Change\u{fff9} Apple Mail".to_owned(),
-        ),
-        (
-            "interlinear annotation terminator",
-            "Change\u{fffb} Apple Mail".to_owned(),
-        ),
-        ("leading space", " Change Apple Mail".to_owned()),
-        ("trailing space", "Change Apple Mail ".to_owned()),
-    ];
-    for (shape, summary) in refused {
-        assert_eq!(
-            confirm(Some(&call), &summary).await,
-            Err(Cause::SummaryInvalid),
-            "{shape}"
-        );
-    }
-    assert!(matches!(
-        outgoing.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-    assert!(call.wire.pending.lock().unwrap().is_empty());
-}
-
-/// A summary that names the agent by its fleet name, including non-ASCII
-/// letters, is one printable line and is sent. So is one of exactly 200
-/// two-byte characters: the limit counts characters, not bytes.
-#[tokio::test]
-async fn a_summary_with_an_embedded_fleet_name_is_sent() {
-    for summary in [
-        "Change Apple Mail sending permissions for Alfonso Çelik (#2)".to_owned(),
-        "é".repeat(200),
-    ] {
-        let (writer, mut outgoing) = mpsc::channel(4);
-        let call = Call {
-            wire: Arc::new(Wire::default()),
-            writer,
-            route: (7, 9),
-        };
-        let waiting = confirm(Some(&call), &summary);
-        tokio::pin!(waiting);
-        let request = tokio::select! {
-            result = &mut waiting => panic!("{summary}: refused before sending: {result:?}"),
-            frame = outgoing.recv() => frame.unwrap(),
-        };
-        let body: OperatorConfirmRequest = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!(body.summary, summary);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn unanswered_confirmation_times_out_at_295_seconds_and_withdraws() {
-    use tokio::time::Instant;
-
-    let (writer, mut outgoing) = mpsc::channel(4);
-    let call = Call {
-        wire: Arc::new(Wire::default()),
-        writer,
-        route: (7, 9),
-    };
-    let start = Instant::now();
-    let summary = "é".repeat(200);
-    assert_eq!(confirm(Some(&call), &summary).await, Err(Cause::Timeout));
-    assert_eq!(start.elapsed(), Duration::from_secs(295));
-    let request = outgoing.try_recv().unwrap();
-    let cancel = outgoing.try_recv().unwrap();
-    assert_eq!(request.header.ty, FrameType::Request);
-    let body: OperatorConfirmRequest = serde_json::from_slice(&request.body).unwrap();
-    assert_eq!(body.summary, summary);
-    assert_eq!(cancel.header.ty, FrameType::Cancel);
-    assert_eq!(cancel.header.corr, request.header.corr);
-    assert!(call.wire.pending.lock().unwrap().is_empty());
-}
+use std::sync::Arc;
+use std::time::Duration;
+use subc_protocol::{session::OperatorConfirmRequest, Frame, FrameType};
+use tokio::sync::mpsc;
 
 #[tokio::test]
 async fn app_use_keeps_its_missing_channel_remedy() {
@@ -302,7 +16,7 @@ async fn app_use_keeps_its_missing_channel_remedy() {
     let note = std::cell::RefCell::new(None);
     crate::tool_result::APP_USE_NOTE
         .scope(note, async {
-            assert_eq!(approval.resolve(AppUse::Foreground, &cancel).await, AppUse::Background);
+            assert_eq!(resolve(&approval, AppUse::Foreground, &cancel).await, AppUse::Background);
             crate::tool_result::APP_USE_NOTE.with(|note| {
                 assert_eq!(
                     note.borrow().as_deref(),
@@ -323,13 +37,9 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
     let approval = Approval::default();
     approval.observe(Some(AppUse::Foreground));
     let cancel = crate::CancelHandle::pending();
-    let approval = CALL.scope(
-        Call {
-            wire: planes.operator_confirm.clone(),
-            writer: writer.clone(),
-            route: (7, 9),
-        },
-        approval.resolve(AppUse::Foreground, &cancel),
+    let approval = scope(
+        Call::new(planes.operator_confirm.clone(), writer.clone(), (7, 9)),
+        resolve(&approval, AppUse::Foreground, &cancel),
     );
     let grant_request = Frame::build(
         FrameType::Request,
@@ -434,7 +144,8 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
 #[cfg(unix)]
 mod daemon {
     use super::*;
-    use crate::computer_capability::app_use::LiveAppUse;
+    use crate::agent_grants::app_use_approval::operator_confirm::{confirm, Cause, Wire};
+    use crate::computer_capability::app_use::{LiveAppUse, SUMMARY};
     use crate::settings::LiveSettings;
     use cerebellum_core::config::AppUse;
     use cortexkit_test_support::ScratchDir;
@@ -454,7 +165,7 @@ mod daemon {
     use tokio::time::timeout;
 
     const TEST_NAME: &str =
-        "computer_capability::operator_confirm::tests::daemon::operator_confirm_daemon_scenarios";
+        "computer_capability::operator_confirm_tests::daemon::operator_confirm_daemon_scenarios";
 
     fn frame(kind: FrameType, corr: u64, body: serde_json::Value) -> Frame {
         Frame::build(
@@ -518,7 +229,10 @@ mod daemon {
 
     struct Fixture {
         root: ScratchDir,
-        call: Call,
+        wire: Arc<Wire>,
+        writer: mpsc::Sender<Frame>,
+        route: (u16, u32),
+        requests: Arc<std::sync::Mutex<Vec<u64>>>,
         pumps: Vec<tokio::task::JoinHandle<()>>,
         _client_rx: mpsc::Receiver<OutboundFrame>,
         handler: Arc<ControlHandler>,
@@ -665,10 +379,12 @@ mod daemon {
                 opened["route_epoch"].as_u64().unwrap() as u32,
             );
             let wire = Arc::new(Wire::default());
-            let (writer, mut outgoing) = mpsc::channel(16);
+            let (writer, mut outgoing) = mpsc::channel::<Frame>(16);
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
             let responses = Arc::new(std::sync::Mutex::new(Vec::new()));
             let (reply_received, _) = tokio::sync::watch::channel(0);
             let request_pump = {
+                let requests = requests.clone();
                 let responses = responses.clone();
                 let reply_received = reply_received.clone();
                 let handler = handler.clone();
@@ -676,6 +392,9 @@ mod daemon {
                 let wire = wire.clone();
                 tokio::spawn(async move {
                     while let Some(request) = outgoing.recv().await {
+                        if request.header.ty == FrameType::Request {
+                            requests.lock().unwrap().push(request.header.corr);
+                        }
                         for response in handler
                             .handle_control_frame(&module, request)
                             .await
@@ -702,11 +421,10 @@ mod daemon {
             };
             Self {
                 root,
-                call: Call {
-                    wire,
-                    writer,
-                    route,
-                },
+                wire,
+                writer,
+                route,
+                requests,
                 pumps: vec![request_pump, response_pump],
                 _client_rx: client_rx,
                 handler,
@@ -718,6 +436,10 @@ mod daemon {
             }
         }
 
+        fn call_on(&self, route: (u16, u32)) -> Call {
+            Call::new(self.wire.clone(), self.writer.clone(), route)
+        }
+
         async fn mode(
             &self,
             live: &LiveAppUse,
@@ -726,7 +448,7 @@ mod daemon {
             crate::tool_result::APP_USE_NOTE
                 .scope(
                     std::cell::RefCell::new(None),
-                    CALL.scope(self.call.clone(), async {
+                    scope(self.call_on(self.route), async {
                         let mode = live.settings_for_call();
                         let mode = live.approved_mode(mode, cancel).await;
                         (
@@ -891,8 +613,7 @@ mod daemon {
         assert_eq!(mode, AppUse::Background);
         assert!(note.unwrap().contains("call's time limit"));
         assert_eq!(f.prompts(), 0, "a too-short call never starts a prompt");
-        let mut wrong_route = f.call.clone();
-        wrong_route.route.1 += 1;
+        let wrong_route = f.call_on((f.route.0, f.route.1 + 1));
         assert_eq!(
             confirm(Some(&wrong_route), SUMMARY).await,
             Err(Cause::NotPermitted)
@@ -929,9 +650,9 @@ mod daemon {
             _ = f.event("prompt_shown") => {},
         }
         let cancelled_corr = {
-            let pending = f.call.wire.pending.lock().unwrap();
-            assert_eq!(pending.len(), 1);
-            *pending.keys().next().unwrap()
+            let requests = f.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            requests[0]
         };
         let held_delivery = f.module_egress.reserve_many(16).await.unwrap();
         cancel.cancel();

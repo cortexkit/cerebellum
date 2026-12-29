@@ -28,6 +28,7 @@ pub(super) fn unusable_store(error: &StoreError, grants: bool) -> Value {
 pub(super) fn store_cause(error: &StoreError, grants: bool) -> Cause {
     let (code, before_saving) = match error {
         StoreError::DataHomeUnavailable
+        | StoreError::AlreadyOpen
         | StoreError::Read(_)
         | StoreError::Malformed(_)
         | StoreError::DuplicatePair => (Code::AbilityPermissionsUnreadable, true),
@@ -82,12 +83,11 @@ fn selection_cause(error: &SelectionError) -> Option<Cause> {
 
 pub(super) fn unresolved(error: ResolutionError) -> Value {
     let cause = match &error {
-        ResolutionError::Catalog(error) => Some(store_cause(error, false)),
         ResolutionError::Applied(error) => selection_cause(error),
         #[cfg(feature = "test-support")]
         ResolutionError::Local(_) => None,
     };
-    beside(error.reply(), cause)
+    beside(super::resolution_reply(error), cause)
 }
 
 /// Nothing can be chosen. `None` if the request has stopped.

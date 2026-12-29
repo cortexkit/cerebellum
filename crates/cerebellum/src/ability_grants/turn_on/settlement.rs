@@ -9,12 +9,15 @@ use cerebellum_ability::{page::ScopeChoice, scope::MAX_BOUND_IDS, Token};
 use serde_json::{json, Value};
 
 use super::{AbilityVersion, FiledTurnOn, Offer};
-use crate::ability_catalog::{
-    lookup::Lookup,
-    reconcile::{builtin, Reconciler, SelectionError},
+#[cfg(test)]
+use crate::ability_catalog::reconcile::resolve::Lookup;
+use crate::ability_catalog::reconcile::{
+    builtin,
+    resolve::{read_installed, ReadOffers},
+    Reconciler, SelectionError,
 };
 use crate::ability_grants::{
-    card_picks::{OfferedPicks, PickError, PickRequest, Target},
+    card_picks::{OfferedPicks, PickError, Target},
     AbilityGrants, CommittedChange, GrantCommit, GrantRow, NamedResolution, Picks, StoreError,
 };
 use crate::cingulate_client::{
@@ -27,9 +30,6 @@ use crate::cingulate_client::{
     wire::{CardState, Record},
 };
 use crate::consent_drain::ConsentDrain;
-use crate::{
-    ability::call::AbilityCall, ability_grants::card_picks::PickSource, AcceptedBindFacts,
-};
 
 #[cfg(test)]
 mod mail_layers_tests;
@@ -163,31 +163,17 @@ pub trait FreshChoices: Sync {
     fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>>;
 }
 
-/// Use the same store offer as the card, but do not run setup again while
-/// applying an answer.
-pub struct CallChoices<'a> {
-    pub(crate) source: PickSource<'a>,
-    pub facts: &'a AcceptedBindFacts,
-    pub(crate) gate: Arc<dyn AbilityCall>,
+#[derive(Clone, Copy)]
+pub(crate) enum OfferLookup<'a> {
+    Live(ReadOffers<'a>),
+    #[cfg(test)]
+    Fixture(&'a (dyn Fn(&str) -> Lookup<AbilityVersion, ()> + Sync)),
 }
 
-impl FreshChoices for CallChoices<'_> {
-    fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
-        Box::pin(self.source.plane.card_choices(
-            self.source.activity,
-            self.facts,
-            self.gate.clone(),
-            token,
-            PickRequest::Grant,
-        ))
-    }
-}
-
-/// The caller supplies the live package lookup and the grant-change publisher.
-/// The lookup runs under the store lock and must not re-enter the store.
+/// The package is looked up again while the grant-store lock is held.
 pub struct TurnOnSettlement<'a> {
     pub grants: &'a AbilityGrants,
-    pub(crate) resolve: &'a (dyn Fn(&str) -> Lookup<AbilityVersion, ()> + Sync),
+    pub(crate) resolve: OfferLookup<'a>,
     pub choices: &'a dyn FreshChoices,
     pub publish: &'a (dyn Fn(CommittedChange) + Sync),
     pub(crate) catalog: Option<&'a Reconciler>,
@@ -314,7 +300,10 @@ impl TurnOnSettlement<'_> {
                 return CallAnswer::Denied(Some(Settlement::AbilityChanged));
             };
             let snapshot = (|| {
-                let _commit = catalog.serving()?;
+                let commit = catalog.serving()?;
+                if matches!(self.resolve, OfferLookup::Live(_)) {
+                    self.grants.named_catalog(name, Some(&commit))?;
+                }
                 if catalog.verify_offer(identity).is_err() {
                     return Ok(None);
                 }
@@ -334,20 +323,35 @@ impl TurnOnSettlement<'_> {
             };
         }
         let catalog = self.catalog.filter(|_| !builtin(name));
-        let _commit = match catalog.map(Reconciler::serving).transpose() {
+        let commit = match catalog.map(Reconciler::serving).transpose() {
             Ok(guard) => guard,
             Err(error) => return CallAnswer::Store(error),
         };
         if catalog.is_some_and(|catalog| catalog.installed(name)) {
             return CallAnswer::Denied(Some(Settlement::AbilityChanged));
         }
-        match self.grants.resolve_named(
-            agent,
-            name,
-            || (self.resolve)(name),
-            |_| BTreeSet::new(),
-            self.publish,
-        ) {
+        let resolved = match self.resolve {
+            OfferLookup::Live(offers) => self
+                .grants
+                .resolve_named_read(agent, name, commit.as_ref(), offers, self.publish)
+                .map(|result| match result {
+                    NamedResolution::Resolved { ability, grant } => NamedResolution::Resolved {
+                        ability: AbilityVersion::from_package(ability.package()),
+                        grant,
+                    },
+                    NamedResolution::Missing(missing) => NamedResolution::Missing(missing),
+                    NamedResolution::Invalid(_) => NamedResolution::Invalid(()),
+                }),
+            #[cfg(test)]
+            OfferLookup::Fixture(resolve) => self.grants.resolve_named(
+                agent,
+                name,
+                || resolve(name),
+                |_| BTreeSet::new(),
+                self.publish,
+            ),
+        };
+        match resolved {
             Ok(NamedResolution::Resolved { ability, grant }) => {
                 if let Some(row) = grant
                     .row
@@ -491,7 +495,7 @@ impl TurnOnSettlement<'_> {
                 && Arc::ptr_eq(&offer.filing.offered, mapping)
         });
         let catalog = self.catalog.filter(|_| is_catalog);
-        let _commit = catalog.map(Reconciler::serving).transpose()?;
+        let commit = catalog.map(Reconciler::serving).transpose()?;
         let mut state = self.grants.lock()?;
         state.offers.prune();
         if !session.is_held() {
@@ -515,14 +519,17 @@ impl TurnOnSettlement<'_> {
         } else {
             let version = &filing.version;
             let eligibility = if let Some(identity) = &identity {
+                if matches!(self.resolve, OfferLookup::Live(_)) {
+                    self.grants
+                        .named_catalog(&filing.pair.ability, commit.as_ref())?;
+                }
                 catalog
                     .ok_or(SelectionError::Changed)
                     .and_then(|catalog| catalog.verify_offer(identity))
             } else if catalog.is_some_and(|catalog| catalog.installed(&filing.pair.ability)) {
                 Err(SelectionError::Changed)
             } else {
-                (self.resolve)(&filing.pair.ability)
-                    .available()
+                self.current_version(&filing.pair.ability, commit.as_ref())?
                     .filter(|current| {
                         current.ability == version.ability
                             && current.reach_digest == version.reach_digest
@@ -576,6 +583,29 @@ impl TurnOnSettlement<'_> {
             Ok((result, None))
         } else {
             Ok((result, change))
+        }
+    }
+
+    fn current_version(
+        &self,
+        name: &str,
+        serving: Option<&crate::ability_catalog::reconcile::Serving<'_>>,
+    ) -> Result<Option<AbilityVersion>, StoreError> {
+        match self.resolve {
+            OfferLookup::Live(offers) => {
+                let catalog = self.grants.named_catalog(name, serving)?;
+                Ok(read_installed(
+                    catalog,
+                    offers,
+                    name,
+                    self.grants._production.is_none(),
+                    self.grants.reviewed_builtins,
+                )
+                .available()
+                .map(|ability| AbilityVersion::from_package(ability.package())))
+            }
+            #[cfg(test)]
+            OfferLookup::Fixture(resolve) => Ok(resolve(name).available()),
         }
     }
 }

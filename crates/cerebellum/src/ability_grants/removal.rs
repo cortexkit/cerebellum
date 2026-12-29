@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
-use crate::{
-    ability_catalog::lookup::{Absent, Lookup},
-    private_content::ReplaceError,
+use crate::ability_catalog::reconcile::{
+    resolve::{read_installed, Absent, Lookup, ReadOffers, ResolutionError, ResolvedPackage},
+    Serving,
 };
+use cerebellum_core::file_replace::ReplaceError;
 
 use super::{
     AbilityGrants, AccessState, CommittedChange, Pair, ProcessState, Publishing, Rows, Snapshot,
@@ -61,13 +62,70 @@ struct Removal {
 }
 
 impl AbilityGrants {
+    pub(crate) fn resolve_named_read(
+        &self,
+        agent: &str,
+        ability: &str,
+        serving: Option<&Serving<'_>>,
+        offers: ReadOffers<'_>,
+        publish: impl FnMut(CommittedChange),
+    ) -> Result<NamedResolution<ResolvedPackage, ResolutionError>, StoreError> {
+        let catalog = self.named_catalog(ability, serving)?;
+        self.resolve_named(
+            agent,
+            ability,
+            || {
+                read_installed(
+                    catalog,
+                    offers,
+                    ability,
+                    self._production.is_none(),
+                    self.reviewed_builtins,
+                )
+            },
+            |_| BTreeSet::new(),
+            publish,
+        )
+    }
+
+    pub(crate) fn revoke_named_read<D>(
+        &self,
+        agent: &str,
+        ability: &str,
+        serving: Option<&Serving<'_>>,
+        offers: ReadOffers<'_>,
+        publish: impl FnMut(CommittedChange),
+        capture: impl FnOnce(bool) -> D,
+    ) -> Result<(Option<OwedNotice>, D, Option<ResolvedPackage>), StoreError> {
+        let catalog = self.named_catalog(ability, serving)?;
+        let mut package = None;
+        let (notice, drain) = self.revoke_named_then(
+            agent,
+            ability,
+            || {
+                read_installed(
+                    catalog,
+                    offers,
+                    ability,
+                    self._production.is_none(),
+                    self.reviewed_builtins,
+                )
+                .map(|resolved| package = Some(resolved))
+            },
+            |_| BTreeSet::new(),
+            publish,
+            capture,
+        )?;
+        Ok((notice, drain, package))
+    }
+
     /// Resolve a name for a call, choices, grant or get. Only the answer that
     /// the package is absent removes rows, and it removes those of every agent.
     ///
     /// The resolver and offer invalidator run under the store lock. Neither
     /// may reenter the store. The invalidator drops all offers for the ability
     /// and returns the agent IDs that had pending offers. Publication runs unlocked.
-    pub(crate) fn resolve_named<T, E>(
+    pub(super) fn resolve_named<T, E>(
         &self,
         agent_id: &str,
         ability: &str,
@@ -136,7 +194,7 @@ impl AbilityGrants {
     /// ability cannot have work in progress. That removal is then the entire
     /// change, with no second notice for the named pair. An ability that this
     /// build doesn't offer, or that can't be read, loses only the named row.
-    pub(crate) fn revoke_named_then<T, E, D>(
+    pub(super) fn revoke_named_then<T, E, D>(
         &self,
         agent_id: &str,
         ability: &str,
@@ -203,6 +261,9 @@ impl AbilityGrants {
             Lookup::NotOffered => NamedResolution::Missing(MissingAbility::Unknown),
             Lookup::Failed(error) => NamedResolution::Invalid(error),
             Lookup::Absent(uninstalled) => {
+                if uninstalled.name() != pair.ability {
+                    return Err(StoreError::DataHomeUnavailable);
+                }
                 absent = true;
                 let removed = match &removal {
                     Some(removed) => removed,

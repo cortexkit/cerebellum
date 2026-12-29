@@ -213,5 +213,6 @@ pub(crate) fn card_stamp(facts: &AcceptedBindFacts) -> Option<&ScopeStamp> {
     .flatten()
 }
 
+pub(crate) mod correlations;
 #[cfg(test)]
 mod prefrontal_alias_tests;

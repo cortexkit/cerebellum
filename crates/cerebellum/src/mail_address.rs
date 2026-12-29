@@ -51,7 +51,7 @@ use visible::ReadError;
 pub(crate) use worker::never_quotes_mail;
 pub(crate) use worker::MailWorker;
 
-use crate::mail_threads::RESTART_NEEDED;
+use crate::email_rules::mail_threads::RESTART_NEEDED;
 
 /// Mail needs about 2.5 seconds for the facts of this many mails.
 pub(crate) const PAGE_SIZE: usize = 25;

@@ -1217,7 +1217,7 @@ async fn without_a_record_of_what_is_owed_mail_stays_open() {
     let newer = format!(r#"{{"version":{},"owed":"more"}}"#, FORMAT.version + 1);
     for saved in [newer.as_str(), "not a record"] {
         let disk = Disk::new();
-        crate::private_content::write_atomically(&disk.file(), saved.as_bytes()).unwrap();
+        cerebellum_core::file_replace::write_atomically(&disk.file(), saved.as_bytes()).unwrap();
         let (desk, restarts) = connected(Desk::default(), disk.open());
         restarts.resume();
         assert_eq!(restarts.possible(), Err(Unmet::NoRecord));

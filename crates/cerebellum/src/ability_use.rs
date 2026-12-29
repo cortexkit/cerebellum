@@ -25,7 +25,7 @@ use crate::{
     },
     ability_grants::{
         card_picks::OfferedPicks,
-        turn_on::{AbilityVersion, CallAnswer, CallChoices, FilingError, TurnOnSettlement},
+        turn_on::{AbilityVersion, CallAnswer, FilingError, OfferLookup, TurnOnSettlement},
         GrantRow, InvocationGuard, NamedResolution, Stamp, StoreError,
     },
     ability_runtime::{grant_required, refusal, Failure, Progress},
@@ -67,7 +67,8 @@ pub(crate) struct Services<'a> {
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
     pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
     pub(crate) mail_address: &'a Option<Arc<crate::mail_address::MailWorker>>,
-    pub(crate) management: &'a Arc<crate::management::ManagementPlane>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
     pub(crate) permission_setup: &'a Arc<crate::permission_setup::Signals>,
     pub(crate) routes: &'a Arc<crate::RouteBindings>,
     pub(crate) consent_context: Box<ConsentContext<'a>>,
@@ -79,8 +80,8 @@ pub(crate) struct Services<'a> {
 }
 
 impl Services<'_> {
-    fn ability_pick_source(&self) -> crate::ability_grants::card_picks::PickSource<'_> {
-        crate::ability_grants::card_picks::PickSource {
+    fn ability_pick_source(&self) -> crate::ability::choices::PickSource<'_> {
+        crate::ability::choices::PickSource {
             plane: &self.lookup.abilities.abilities,
             activity: self.activity,
         }
@@ -163,11 +164,10 @@ fn covers(
         .ability_grants
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;
-    let catalog = reconcile::catalog(planes.catalog, name)?;
+    let catalog = crate::ability_catalog::catalog(planes.catalog, name)?;
     let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
     let current = store.snapshot(agent, name)?;
     let version = lookup::find(planes.catalog, planes.abilities, name)
-        .available()
         .map(|resolved| AbilityVersion::from_package(resolved.package()));
     Ok(stamp == Some(current.stamp)
         && version.is_some_and(|version| {
@@ -324,12 +324,7 @@ pub(super) async fn handle<'a, 'services>(
         );
     }
     #[cfg(test)]
-    if let Some(hook) = &planes
-        .management
-        .abilities
-        .ability_access_fixture
-        .audit_written
-    {
+    if let Some(hook) = &planes.lookup.abilities.ability_access_fixture.audit_written {
         hook();
     }
     #[cfg(test)]
@@ -474,37 +469,29 @@ impl Call<'_, '_> {
             if !reconcile::builtin(name) {
                 crate::ability_catalog::reconcile_in_call(self.planes.lookup.catalog).await;
             }
-            if let Some(catalog) = reconcile::catalog(self.planes.lookup.catalog, name)? {
+            if let Some(catalog) =
+                crate::ability_catalog::catalog(self.planes.lookup.catalog, name)?
+            {
                 catalog.check_serving()?;
             }
         }
         let store = self
             .planes
-            .management
+            .lookup
             .abilities
             .ability_grants
             .as_ref()
             .ok_or(StoreError::DataHomeUnavailable)?;
         store.check_usable()?;
 
-        let version = |name: &str| {
-            lookup::find(
-                self.planes.lookup.catalog,
-                self.planes.lookup.abilities,
-                name,
-            )
-            .map(|found| AbilityVersion::from_package(found.package()))
-            .map_err(drop)
-        };
         let publish = |change| self.planes.calls.events.ability_access_changed(change);
-        let choices = CallChoices {
-            source: self.planes.ability_pick_source(),
-            facts: self.facts,
-            gate: self.gate.clone(),
-        };
+        let choices = self
+            .planes
+            .ability_pick_source()
+            .for_call(self.facts, self.gate.clone());
         let settlement = TurnOnSettlement {
             grants: store,
-            resolve: &version,
+            resolve: OfferLookup::Live(self.planes.lookup.abilities.read_offers()),
             choices: &choices,
             publish: &publish,
             catalog: self
@@ -536,19 +523,14 @@ impl Call<'_, '_> {
 
         let request = values::Arguments::parse(arguments)?;
         let (resolved, grant) = {
-            let catalog = reconcile::catalog(self.planes.lookup.catalog, request.ability)?;
-            let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-            match store.resolve_named(
+            let catalog =
+                crate::ability_catalog::catalog(self.planes.lookup.catalog, request.ability)?;
+            let commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+            match store.resolve_named_read(
                 agent,
                 request.ability,
-                || {
-                    lookup::find(
-                        self.planes.lookup.catalog,
-                        self.planes.lookup.abilities,
-                        request.ability,
-                    )
-                },
-                |_| Default::default(),
+                commit.as_ref(),
+                self.planes.lookup.abilities.read_offers(),
                 publish,
             )? {
                 NamedResolution::Resolved { ability, grant } => {
@@ -564,7 +546,11 @@ impl Call<'_, '_> {
                     return Err(self.unknown_ability(store, agent, catalog.is_some())?);
                 }
                 NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
-                NamedResolution::Invalid(error) => return Err(Failure::Reply(error.reply())),
+                NamedResolution::Invalid(error) => {
+                    return Err(Failure::Reply(
+                        crate::management_dispatch::ability_access::resolution_reply(error),
+                    ));
+                }
             }
         };
         let package = resolved.package();
@@ -663,7 +649,7 @@ impl Call<'_, '_> {
             self.cancel.clone(),
         )?;
         crate::grant_enforcement::track_invocation(&guard);
-        if self.planes.management.abilities.abilities.platform
+        if self.planes.lookup.abilities.abilities.platform
             == cerebellum_ability::tokens::Platform::MacOs
         {
             if let values::PreparedInput::Native(call) = &prepared {
@@ -708,7 +694,7 @@ impl Call<'_, '_> {
     ) -> Result<Failure, StoreError> {
         // A built-in lookup doesn't need the catalog lock, but its suggestions
         // also include installed abilities.
-        let catalog = reconcile::installations(self.planes.lookup.catalog)?;
+        let catalog = crate::ability_catalog::installations(self.planes.lookup.catalog)?;
         let _commit = catalog
             .filter(|_| !catalog_locked)
             .map(reconcile::Reconciler::serving)
@@ -731,7 +717,7 @@ impl Call<'_, '_> {
             values::PreparedInput::Native(call) => {
                 let result = self
                     .planes
-                    .management
+                    .lookup
                     .abilities
                     .abilities
                     .read_guarded(self.gate.clone(), call, guard, || {
@@ -840,19 +826,21 @@ impl Call<'_, '_> {
             .map_err(|error| desk_failure(Ending::of_refusal(&error)))?;
         let picks = OfferedPicks::read_attended_miss(
             &session,
-            self.planes.ability_pick_source(),
-            self.facts,
-            self.gate.clone(),
+            self.planes
+                .ability_pick_source()
+                .for_call(self.facts, self.gate.clone()),
             &version.reach,
             |_| None,
         )
         .await
         .map_err(|error| pick_refusal(error).map_or(Failure::Stopped, Failure::Reply))?;
-        let name = match self.planes.management.abilities.ability_fleet_identity() {
+        let name = match self.planes.lookup.abilities.ability_fleet_identity() {
             Some(fleet) => fleet.name(agent).await,
             None => None,
         };
-        if let Some(catalog) = reconcile::catalog(self.planes.lookup.catalog, &version.ability)? {
+        if let Some(catalog) =
+            crate::ability_catalog::catalog(self.planes.lookup.catalog, &version.ability)?
+        {
             catalog.check_serving()?;
         }
         let filing = settlement

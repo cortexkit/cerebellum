@@ -215,17 +215,11 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
         let (_, question) = planes
             .management
             .websites
-            .open_in_call_browser_grant(
-                &identity.conversation_key,
-                vec![ORIGIN.into()],
-                vec![],
-                Some(2),
-                Some(holder.agent_id()),
-            )
+            .open_in_call_browser_grant(&head, vec![ORIGIN.into()], vec![], Some(2))
             .await
             .unwrap();
-        let mut question = question.unwrap();
-        question.bind_holder(Some(holder.clone())).unwrap();
+        let mut question = crate::management::Question::from(question.unwrap());
+        question.bind_for_website_approval(&head).unwrap();
         question.freeze_browser_fixture(offer, vec![SiteThirtyMinutes]);
         let (actual, _) = browser_consent::raise(
             &planes.management,

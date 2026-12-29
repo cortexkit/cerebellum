@@ -6,7 +6,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::operator_confirm::{self, Cause, Failure, CONFIRM_LIMIT};
+use crate::agent_grants::app_use_approval::operator_confirm::{
+    self, Cause, Failure, CONFIRM_LIMIT,
+};
 
 const DECLINE_HOLD: Duration = Duration::from_secs(30);
 
@@ -134,7 +136,9 @@ impl<T: Copy + Eq> Approval<T> {
         cancel: &crate::CancelHandle,
         approved: impl FnOnce(),
     ) -> Result<(), Failure> {
-        let deadline = crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok();
+        let deadline = cerebellum_core::call_context::CALL_DEADLINE
+            .try_with(|end| *end)
+            .ok();
         let (attempt, leader) = {
             let mut state = self.lock();
             if state.observed != Some(value) {
@@ -187,8 +191,7 @@ impl<T: Copy + Eq> Approval<T> {
                 _ = async { if !*stopped.borrow_and_update() { let _ = stopped.changed().await; } } => Err(Failure::SettingChanged),
                 _ = tokio::time::sleep_until(end) => Err(Failure::TimeLimit { remaining_ms: 0 }),
                 result = async {
-                    let call = operator_confirm::CALL.try_with(Clone::clone).ok();
-                    operator_confirm::confirm(call.as_ref(), summary)
+                    operator_confirm::confirm_current(summary)
                         .await
                         .map_err(|cause| failure(cause, self.decline_hold))
                 } => result,

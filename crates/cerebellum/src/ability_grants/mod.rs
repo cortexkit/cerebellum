@@ -29,13 +29,16 @@ pub(crate) use storage::ABILITY_GRANTS_FORMAT;
 use cerebellum_ability::mail_address::same_mail_address;
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(test)]
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
+use crate::ability_catalog::reconcile::resolve::ReviewedBuiltins;
 use publication::{GrantCell, ProcessState, Publishing};
 use storage::Filesystem;
 
-use crate::private_content::ReplaceError;
+use cerebellum_core::file_replace::ReplaceError;
 
 pub const STORE_FILE: &str = "ability-grants.json";
 
@@ -48,6 +51,7 @@ pub(crate) fn validate_store_snapshot(bytes: &[u8]) -> Result<(), StoreError> {
 #[derive(Debug)]
 pub enum StoreError {
     DataHomeUnavailable,
+    AlreadyOpen,
     Read(io::Error),
     Malformed(serde_json::Error),
     DuplicatePair,
@@ -167,6 +171,29 @@ pub struct AbilityGrants {
     grants: GrantCell,
     machine_uuid: Option<String>,
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
+    _production: Option<ProductionOwner<'static>>,
+    catalog: OnceLock<Option<Weak<crate::ability_catalog::reconcile::Reconciler>>>,
+    reviewed_builtins: ReviewedBuiltins,
+}
+
+static PRODUCTION_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The live grant file has one process-local owner. Arc clones of the store
+/// keep that reservation, including if loading the catalog fails.
+struct ProductionOwner<'a>(&'a AtomicBool);
+
+impl<'a> ProductionOwner<'a> {
+    fn acquire(slot: &'a AtomicBool) -> Result<Self, StoreError> {
+        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self(slot))
+            .map_err(|_| StoreError::AlreadyOpen)
+    }
+}
+
+impl Drop for ProductionOwner<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl AbilityGrants {
@@ -192,22 +219,37 @@ impl AbilityGrants {
             grants: GrantCell::new(Filesystem::in_memory()),
             machine_uuid: None,
             filings: Mutex::default(),
+            _production: None,
+            catalog: OnceLock::new(),
+            reviewed_builtins: ReviewedBuiltins::new(""),
         }
     }
 
-    pub fn production() -> Result<Self, StoreError> {
+    pub(crate) fn in_memory_with_reviews(reviewed_builtins: ReviewedBuiltins) -> Self {
+        Self {
+            reviewed_builtins,
+            ..Self::in_memory()
+        }
+    }
+
+    pub(crate) fn production(reviewed_builtins: ReviewedBuiltins) -> Result<Self, StoreError> {
+        let owner = ProductionOwner::acquire(&PRODUCTION_OPEN)?;
         let path = cerebellum_core::journal::journal_data_path(STORE_FILE)
             .map_err(|_| StoreError::DataHomeUnavailable)?;
         Ok(Self {
             grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid: crate::computer_grants::this_machine_uuid(),
             filings: Mutex::default(),
+            _production: Some(owner),
+            catalog: OnceLock::new(),
+            reviewed_builtins,
         })
     }
 
     /// Open against an explicit data home. The store does not touch the file
     /// until a row operation; a missing file is an empty store.
-    pub fn at_data_home(data_home: &Path, machine_uuid: Option<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn at_data_home(data_home: &Path, machine_uuid: Option<String>) -> Self {
         let path = data_home
             .join("cortexkit")
             .join("cerebellum")
@@ -217,7 +259,71 @@ impl AbilityGrants {
             grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid,
             filings: Mutex::default(),
+            _production: None,
+            catalog: OnceLock::new(),
+            reviewed_builtins: ReviewedBuiltins::new(env!("CEREBELLUM_BOUND_HOST_BUILTINS")),
         }
+    }
+
+    /// Keep a reader failure final for this owner. A later call cannot replace
+    /// the catalog opener, and an unavailable catalog is never an empty catalog.
+    pub(crate) fn bind_production_catalog(
+        self: &Arc<Self>,
+        opener: Arc<dyn crate::ability_catalog::reader::CatalogOpener>,
+        publish_batch: Arc<crate::ability_catalog::reconcile::PublishBatch>,
+    ) -> Result<crate::ability_catalog::reconcile::ProductionCatalog, StoreError> {
+        use crate::ability_catalog::reconcile::ProductionCatalog;
+        if self._production.is_none() {
+            return Err(StoreError::DataHomeUnavailable);
+        }
+        self.initialize_catalog(|| ProductionCatalog::load(Arc::clone(self), opener, publish_batch))
+    }
+
+    fn initialize_catalog(
+        &self,
+        load: impl FnOnce() -> crate::ability_catalog::reconcile::ProductionCatalog,
+    ) -> Result<crate::ability_catalog::reconcile::ProductionCatalog, StoreError> {
+        let mut loaded = None;
+        self.catalog.get_or_init(|| {
+            let catalog = load();
+            let weak = catalog.installations.as_ref().map(Arc::downgrade);
+            loaded = Some(catalog);
+            weak
+        });
+        loaded.ok_or(StoreError::AlreadyOpen)
+    }
+
+    fn installed_catalog(
+        &self,
+    ) -> Result<Arc<crate::ability_catalog::reconcile::Reconciler>, StoreError> {
+        self.catalog
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(Weak::upgrade)
+            .filter(|catalog| catalog.belongs_to(self))
+            .ok_or(StoreError::DataHomeUnavailable)
+    }
+
+    fn named_catalog<'a>(
+        &self,
+        name: &str,
+        serving: Option<&'a crate::ability_catalog::reconcile::Serving<'_>>,
+    ) -> Result<Option<&'a crate::ability_catalog::reconcile::Reconciler>, StoreError> {
+        if crate::ability_catalog::reconcile::builtin(name) {
+            return Ok(None);
+        }
+        let held = serving.map(|serving| serving.owner());
+        if self._production.is_some() {
+            let bound = self.installed_catalog()?;
+            return held
+                .filter(|held| std::ptr::eq(*held, Arc::as_ref(&bound)))
+                .map(Some)
+                .ok_or(StoreError::DataHomeUnavailable);
+        }
+        if held.is_some_and(|held| !held.belongs_to(self)) {
+            return Err(StoreError::DataHomeUnavailable);
+        }
+        Ok(held)
     }
 
     /// `at_data_home` for a file saved by `platform`, whichever system runs the test.

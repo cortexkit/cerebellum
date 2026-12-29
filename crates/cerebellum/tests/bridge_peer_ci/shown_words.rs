@@ -10,7 +10,7 @@ use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
 pub(super) fn planes() -> Planes {
     let mut planes = Planes::new(Arc::new(HealthState::new()));
     let store =
-        AgentGrants::in_memory(Some("shown-words-fixture".into())).with_plane_clock(&planes);
+        planes.attach_grant_clock(AgentGrants::in_memory(Some("shown-words-fixture".into())));
     let management = Arc::try_unwrap(planes.management)
         .ok()
         .expect("fixture management plane");

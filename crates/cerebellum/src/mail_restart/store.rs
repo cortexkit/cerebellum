@@ -107,7 +107,7 @@ impl Storage {
                 crate::permission_files::check(path)?;
                 floor.raise(FORMAT).map_err(io::Error::other)?;
                 let bytes = serde_json::to_vec(&document)?;
-                crate::private_content::write_atomically(path, &bytes)
+                cerebellum_core::file_replace::write_atomically(path, &bytes)
             }
         }
     }

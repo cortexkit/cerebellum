@@ -120,15 +120,37 @@ impl Home {
     /// `try_load` with the saved names `platform` uses in the grant file and
     /// the pending record, whichever system runs the test.
     fn try_load_on(&self, platform: cerebellum_ability::Platform) -> io::Result<Arc<Reconciler>> {
-        Reconciler::load(
-            &self.path,
-            Arc::new(CopyStore::at_data_home(&self.path)),
+        self.load_store(
             Arc::new(AbilityGrants::at_data_home_on(
                 &self.path,
                 Some("test-computer".into()),
                 platform,
             )),
-            Arc::new(Publisher::in_memory(Arc::default())),
+            Arc::new(Route::new(Value::Null, vec![])),
+        )
+    }
+
+    pub(crate) fn load_for(&self, grants: Arc<AbilityGrants>) -> Arc<Reconciler> {
+        self.load_store(grants, Arc::new(Route::new(Value::Null, vec![])))
+            .unwrap()
+    }
+
+    fn load_store(
+        &self,
+        grants: Arc<AbilityGrants>,
+        opener: Arc<dyn CatalogOpener>,
+    ) -> io::Result<Arc<Reconciler>> {
+        let events = Arc::new(crate::event_publish::Publisher::in_memory(Arc::default()));
+        Reconciler::load_with(
+            &self.path,
+            Arc::new(CopyStore::at_data_home(&self.path)),
+            grants,
+            opener,
+            {
+                let events = Arc::clone(&events);
+                Arc::new(move |changes| events.ability_access_batch(changes))
+            },
+            LoadFixtures { events },
         )
     }
 
@@ -303,7 +325,7 @@ fn untimed_deadline() -> Instant {
 
 async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Result<(), Failure> {
     install
-        .reconcile(route, Some(marker), untimed_deadline())
+        .reconcile_on(route, Some(marker), untimed_deadline())
         .await
 }
 
@@ -527,7 +549,7 @@ async fn blocked_ack_discards_pending_keeps_copies_and_retries_only_after_revisi
 
     let same = unchanged();
     install
-        .reconcile(&same, None, untimed_deadline())
+        .reconcile_on(&same, None, untimed_deadline())
         .await
         .unwrap();
     run(&install, &same, "marker-1").await.unwrap();

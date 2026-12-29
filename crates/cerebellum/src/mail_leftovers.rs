@@ -130,7 +130,7 @@ impl Note {
                 crate::permission_files::check(path)?;
                 floor.raise(FORMAT).map_err(io::Error::other)?;
                 let note = serde_json::json!({"version": FORMAT.version}).to_string();
-                crate::private_content::write_atomically(path, note.as_bytes())
+                cerebellum_core::file_replace::write_atomically(path, note.as_bytes())
             }
             Self::Unavailable => Err(io::ErrorKind::NotFound.into()),
         }
@@ -155,7 +155,7 @@ impl Note {
                 fs::remove_file(&*path)?;
                 // If this fails, the note may come back after a crash. It is
                 // then checked once more, which does no harm.
-                let _ = crate::private_content::sync_directory(
+                let _ = cerebellum_core::file_replace::sync_directory(
                     path.parent().expect("the note's folder"),
                 );
             }

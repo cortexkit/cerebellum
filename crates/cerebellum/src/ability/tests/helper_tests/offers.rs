@@ -67,18 +67,18 @@ async fn offer_of(
         let session = desk.session(&live).await.unwrap();
         return OfferedPicks::read_attended_miss(
             &session,
-            planes.ability_pick_source(),
-            &facts("prefrontal"),
-            gate,
+            planes
+                .ability_pick_source()
+                .for_call(&facts("prefrontal"), gate),
             &reach,
             |_| None,
         )
         .await;
     }
     OfferedPicks::read(
-        planes.ability_pick_source(),
-        &facts("prefrontal"),
-        gate,
+        planes
+            .ability_pick_source()
+            .for_call(&facts("prefrontal"), gate),
         &reach,
         request_kind,
         None,
@@ -118,9 +118,9 @@ async fn unsupported_turn_on_refuses_before_reading_any_personal_store_or_filing
         let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
         let error = OfferedPicks::read_attended_miss(
             &session,
-            planes.ability_pick_source(),
-            &facts("prefrontal"),
-            gate,
+            planes
+                .ability_pick_source()
+                .for_call(&facts("prefrontal"), gate),
             &calendar_reach(),
             |_| panic!("unsupported turn-on is not built"),
         )
@@ -174,9 +174,10 @@ async fn ability_turn_on_matches_the_pinned_cingulate_request() {
         let mut session = desk.session(&live).await.unwrap();
         let offer = OfferedPicks::read_attended_miss(
             &session,
-            planes.ability_pick_source(),
-            &facts("prefrontal"),
-            Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
+            planes.ability_pick_source().for_call(
+                &facts("prefrontal"),
+                Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
+            ),
             &calendar_reach(),
             |_| None,
         )
@@ -256,7 +257,7 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
 /// way.
 #[tokio::test]
 async fn a_messages_card_checks_readiness_without_listing_a_single_chat() {
-    use crate::ability_grants::turn_on::{CallChoices, FreshChoices};
+    use crate::ability_grants::turn_on::FreshChoices;
 
     let person = "private-marker@example.com";
     let (planes, fake) = fixture_helper(Config {
@@ -275,14 +276,15 @@ async fn a_messages_card_checks_readiness_without_listing_a_single_chat() {
     assert_eq!(sent["sections"][0]["options"][0]["label"], "All chats");
 
     let facts = facts("prefrontal");
-    let listed = CallChoices {
-        source: planes.ability_pick_source(),
-        facts: &facts,
-        gate: Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
-    }
-    .list(Token::Messages)
-    .await
-    .unwrap();
+    let listed = planes
+        .ability_pick_source()
+        .for_call(
+            &facts,
+            Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
+        )
+        .list(Token::Messages)
+        .await
+        .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, "all");
     assert_eq!(methods(&fake), ["status", "status"]);

@@ -5,7 +5,10 @@ mod sync;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::pending,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -14,9 +17,8 @@ use tokio::time::{timeout_at, Instant};
 
 use super::{
     super::{
-        reader::{CallError, CHECK_READ_BUDGET},
+        reader::{CallError, CatalogOpener, CHECK_READ_BUDGET},
         report_intent::{request_key, Intent, Kind},
-        Consumer,
     },
     generation::GenerationRead,
     Reconciler,
@@ -287,13 +289,13 @@ fn refusal(error: CallError, seen: &BTreeSet<Pin>) -> Failed {
 }
 
 async fn send(
-    consumer: &Consumer,
+    opener: &dyn CatalogOpener,
     method: &'static str,
     params: Value,
     seen: &BTreeSet<Pin>,
 ) -> Result<(), Failed> {
     let deadline = Instant::now() + CHECK_READ_BUDGET;
-    let mut route = timeout_at(deadline, consumer.opener.open())
+    let mut route = timeout_at(deadline, opener.open())
         .await
         .map_err(|_| Failed::Retry)?
         .map_err(|error| refusal(error, seen))?;
@@ -311,7 +313,7 @@ async fn send(
 }
 
 pub(in crate::ability_catalog) struct Connection<'a> {
-    install: &'a Reconciler,
+    install: &'a Arc<Reconciler>,
     read_at_connect: u64,
     observed: u64,
     initial: bool,
@@ -319,7 +321,7 @@ pub(in crate::ability_catalog) struct Connection<'a> {
 }
 
 impl<'a> Connection<'a> {
-    pub(in crate::ability_catalog) fn new(install: &'a Reconciler) -> Self {
+    pub(in crate::ability_catalog) fn new(install: &'a Arc<Reconciler>) -> Self {
         Self {
             install,
             read_at_connect: install.report_locks.lock().unwrap().read,
@@ -336,7 +338,7 @@ impl<'a> Connection<'a> {
         }
     }
 
-    pub(in crate::ability_catalog) async fn drain(&mut self, consumer: &Consumer) {
+    pub(in crate::ability_catalog) async fn drain(&mut self) {
         self.observed = self.install.reports.sequence();
         if self.install.report_locks.lock().unwrap().read == self.read_at_connect {
             // Require a valid install read since connect before using the locked incarnations.
@@ -344,9 +346,9 @@ impl<'a> Connection<'a> {
         }
 
         let mut outcome = if std::mem::take(&mut self.initial) || self.install.reports.dirty() {
-            self.sync(consumer).await
+            self.sync().await
         } else {
-            self.deltas(consumer).await
+            self.deltas().await
         };
         let mut rebuilt = false;
         let mut reconciled = false;
@@ -355,15 +357,10 @@ impl<'a> Connection<'a> {
                 Err(Failed::Unlisted) if !rebuilt => rebuilt = true,
                 Err(Failed::Stale(pins)) if !reconciled => {
                     reconciled = true;
-                    if let Some(install) = consumer.installations.as_ref() {
-                        let _ = install
-                            .reconcile(
-                                consumer.opener.as_ref(),
-                                None,
-                                Instant::now() + CHECK_READ_BUDGET,
-                            )
-                            .await;
-                    }
+                    let _ = self
+                        .install
+                        .reconcile(None, Instant::now() + CHECK_READ_BUDGET)
+                        .await;
                     // Coalesce changes made during the recovery read. If it did
                     // not align a named pin, wait for a later change.
                     self.observed = self.install.reports.sequence();
@@ -387,11 +384,11 @@ impl<'a> Connection<'a> {
                     return;
                 }
             }
-            outcome = self.sync(consumer).await;
+            outcome = self.sync().await;
         }
     }
 
-    async fn deltas(&mut self, consumer: &Consumer) -> Result<(), Failed> {
+    async fn deltas(&mut self) -> Result<(), Failed> {
         while let Some(intent) = self.install.take_delta(self.observed)? {
             if self.missing_users.contains(&intent.agent_id) {
                 continue;
@@ -407,7 +404,14 @@ impl<'a> Connection<'a> {
             let mut params = entry.wire();
             params["owner"] = json!("cerebellum");
             params["request_key"] = json!(intent.request_key);
-            match send(consumer, method, params, &[entry.pin.clone()].into()).await {
+            match send(
+                self.install.opener.as_ref(),
+                method,
+                params,
+                &[entry.pin.clone()].into(),
+            )
+            .await
+            {
                 Ok(()) if intent.kind == Kind::Clear => self.install.forget(|old| *old == entry)?,
                 Ok(()) | Err(Failed::MissingPackages(_)) => (),
                 Err(Failed::MissingUsers(_)) => self.drop_users([intent.agent_id].into())?,
@@ -417,7 +421,7 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    async fn sync(&mut self, consumer: &Consumer) -> Result<(), Failed> {
+    async fn sync(&mut self) -> Result<(), Failed> {
         let Snapshot {
             sequence,
             unaligned,
@@ -429,7 +433,7 @@ impl<'a> Connection<'a> {
         for mut batch in batch.split() {
             batch.drop_users(&self.missing_users);
             batch.drop_packages(&missing_packages);
-            self.sync_batch(consumer, batch, &locked, &mut missing_packages)
+            self.sync_batch(batch, &locked, &mut missing_packages)
                 .await?;
         }
         if unaligned {
@@ -442,7 +446,6 @@ impl<'a> Connection<'a> {
 
     async fn sync_batch(
         &mut self,
-        consumer: &Consumer,
         mut batch: Batch,
         locked: &BTreeMap<String, String>,
         missing_packages: &mut BTreeSet<String>,
@@ -451,7 +454,14 @@ impl<'a> Connection<'a> {
             self.install.check_batch_scope(&batch.seen)?;
             let key = request_key().map_err(|_| Failed::Retry)?;
             self.install.record_positives(&batch.uses)?;
-            match send(consumer, SYNC, batch.params(&key), &batch.seen).await {
+            match send(
+                self.install.opener.as_ref(),
+                SYNC,
+                batch.params(&key),
+                &batch.seen,
+            )
+            .await
+            {
                 Ok(()) => {
                     return self
                         .install

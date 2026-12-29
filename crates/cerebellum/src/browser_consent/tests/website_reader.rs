@@ -39,20 +39,15 @@ impl Fixture {
             .management
             .websites
             .open_in_call_browser_grant(
-                &facts.identity.conversation_key,
+                &facts,
                 origins.iter().map(|origin| (*origin).into()).collect(),
                 vec![],
                 Some(2),
-                Some("browser-tests"),
             )
             .await
             .unwrap();
-        let mut question = question.unwrap();
-        question
-            .bind_holder(Some(GrantHolder::Head {
-                agent_id: "browser-tests".into(),
-            }))
-            .unwrap();
+        let mut question = Question::from(question.unwrap());
+        question.bind_for_website_approval(&facts).unwrap();
         question.freeze_browser_fixture(offer, choices.to_vec());
         question
     }
@@ -1057,16 +1052,10 @@ async fn legacy_batch_with_one_conflicting_row_inserts_neither_site() {
         .planes
         .management
         .websites
-        .open_in_call_browser_grant(
-            &facts.identity.conversation_key,
-            vec![FIRST.into(), SECOND.into()],
-            vec![],
-            None,
-            Some("browser-tests"),
-        )
+        .open_in_call_browser_grant(&facts, vec![FIRST.into(), SECOND.into()], vec![], None)
         .await
         .unwrap();
-    let question = question.unwrap();
+    let question = Question::from(question.unwrap());
     let live = fixture.live();
     let mut session = fixture.planes.consent.session(&live).await.unwrap();
     fixture.raised("legacy");

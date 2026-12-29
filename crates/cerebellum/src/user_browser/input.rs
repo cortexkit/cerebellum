@@ -859,7 +859,10 @@ async fn input_inner(
             ));
             if let Some(key) = key {
                 for down in [true, false] {
-                    steps.push(command("Input.dispatchKeyEvent", key.event(down)));
+                    steps.push(command(
+                        "Input.dispatchKeyEvent",
+                        crate::browser::keys::event(key, down),
+                    ));
                 }
             } else {
                 if args["clear_first"] == true {

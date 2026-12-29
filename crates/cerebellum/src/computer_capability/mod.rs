@@ -116,7 +116,8 @@ pub(crate) mod image_withholding;
 pub mod mac_driver;
 #[cfg(test)]
 mod menu_settle_tests;
-pub(crate) mod operator_confirm;
+#[cfg(test)]
+mod operator_confirm_tests;
 #[cfg(test)]
 mod settle_tests;
 use image_freshness::{ImageFreshnessSource, NativeImageFreshnessSource};
@@ -1121,7 +1122,7 @@ where
             return None;
         }
         let mut reply = screen_locked_reply();
-        admission.decorate(&mut reply);
+        crate::computer_capability::hidden_apps::decorate_grant(admission, &mut reply);
         Some(reply)
     }
 
@@ -1236,19 +1237,19 @@ where
             )
             .await
         {
-            admission.decorate(&mut refusal);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
             return unposted(refusal);
         }
         let work = quarantine::CallWork::current();
         if let Some(mut busy) = work.bind(&self.serializer.quarantine, &grant).await {
-            admission.decorate(&mut busy);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut busy);
             return unposted(busy);
         }
         if let Err(mut unconfirmed) = self
             .confirm_held_input_released(capability.capability_id(), management, &work)
             .await
         {
-            admission.decorate(&mut unconfirmed);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut unconfirmed);
             return unposted(unconfirmed);
         }
 
@@ -1256,7 +1257,7 @@ where
         // refusal comes before the application is brought forward and before
         // its focus is read, which an open menu can hide.
         if let Some(mut refusal) = self.refuse_open_menu(&parsed.action, &grant).await {
-            admission.decorate(&mut refusal);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
             return unposted(refusal);
         }
 
@@ -1265,7 +1266,7 @@ where
             .try_semantic_select_all(&parsed, &grant, &identity, management, &work)
             .await
         {
-            admission.decorate(&mut reply);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
             return reply;
         }
 
@@ -1308,7 +1309,7 @@ where
             ) {
                 let (mut reply, decorate) = keystrokes::chord_refusal_reply(refusal, true);
                 if decorate {
-                    admission.decorate(&mut reply);
+                    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 }
                 return unposted(reply);
             }
@@ -1329,7 +1330,7 @@ where
         if let Some(mut refusal) =
             foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
         {
-            admission.decorate(&mut refusal);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
             return unposted(refusal);
         }
         // Before anything is posted or fronted: the target's own focused
@@ -1372,7 +1373,7 @@ where
             Ok(focus) => focus,
             Err(refusal) => {
                 let mut reply = refusal.reply();
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 return unposted(reply);
             }
         };
@@ -1418,7 +1419,7 @@ where
         if let fronting::ChordRoute::Refuse(refusal) = route {
             let (mut reply, decorate) = keystrokes::chord_refusal_reply(refusal, system_wide);
             if decorate {
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
             }
             return unposted(reply);
         }
@@ -1483,7 +1484,7 @@ where
                 }
                 Err(refusal) => {
                     let mut reply = refusal.reply(None);
-                    admission.decorate(&mut reply);
+                    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                     return unposted(reply);
                 }
             }
@@ -1525,7 +1526,7 @@ where
                 element_actions::Held::Stopped => quarantine::stopped_before_dispatch_reply(),
                 element_actions::Held::Refused(reply) => reply,
             };
-            admission.decorate(&mut reply);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
             return unposted(reply);
         }
 
@@ -1546,7 +1547,7 @@ where
             .unwrap_or(Err(keystrokes::FocusRefusal::Unreadable));
             if let Err(refusal) = focus {
                 let mut reply = refusal.reply();
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 return unposted(reply);
             }
         }
@@ -1619,7 +1620,7 @@ where
                             stop,
                         )),
                     };
-                    admission.decorate(&mut reply);
+                    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                     return unposted(reply);
                 }
             }
@@ -2163,7 +2164,7 @@ where
         if !unposted_refusal && !badge_gate.refused_for_end() {
             action_effects::append_lines(&mut reply, &effects.lines);
         }
-        admission.decorate(&mut reply);
+        crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
         reply
     }
 

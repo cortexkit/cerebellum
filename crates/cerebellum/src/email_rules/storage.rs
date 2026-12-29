@@ -8,7 +8,7 @@ use cerebellum_core::format_floor::{read_floors, DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 
 use super::{AddError, Effect, Error, Rule, State, FIRST_VERSION, FORMAT};
-use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
+use cerebellum_core::file_replace::{replace_atomically, sync_directory, ReplaceError};
 
 #[derive(Default)]
 pub(super) enum Storage {

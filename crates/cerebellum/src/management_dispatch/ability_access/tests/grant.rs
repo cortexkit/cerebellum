@@ -7,7 +7,7 @@ mod mail_address;
 use crate::ability_catalog::lookup::Lookup;
 use crate::ability_grants::{
     card_text::FleetIdentity,
-    turn_on::{CallAnswer, CallChoices, TurnOnSettlement},
+    turn_on::{CallAnswer, TurnOnSettlement},
 };
 use crate::cingulate_client::{
     desk::ConsentDesk,
@@ -791,21 +791,15 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
         let mut session = desk.session(&live).await.unwrap();
         let pkg = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
         let version = AbilityVersion::from_package(&pkg);
-        let source = CallChoices {
-            source: f.planes.ability_pick_source(),
-            facts: &desktop(),
-            gate: Arc::new(TerminalArbiter::new(request(json!({})))),
-        };
-        let offered = OfferedPicks::read_attended_miss(
-            &session,
-            f.planes.ability_pick_source(),
-            source.facts,
-            source.gate.clone(),
-            &version.reach,
-            |_| None,
-        )
-        .await
-        .unwrap();
+        let facts = desktop();
+        let source = f
+            .planes
+            .ability_pick_source()
+            .for_call(&facts, Arc::new(TerminalArbiter::new(request(json!({})))));
+        let offered =
+            OfferedPicks::read_attended_miss(&session, source.clone(), &version.reach, |_| None)
+                .await
+                .unwrap();
         let ask = "el_ability";
         service.then(
             wire::CONSENT_REQUEST,
@@ -818,7 +812,9 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
             .unwrap();
         let settlement = TurnOnSettlement {
             grants: f.store(),
-            resolve: &|_| Lookup::Available(version.clone()),
+            resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+                Lookup::Available(version.clone())
+            }),
             choices: &source,
             publish: &|change| f.planes.calls.events.ability_access_changed(change),
             catalog: None,

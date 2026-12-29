@@ -5,7 +5,6 @@ mod layers;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    sync::Arc,
 };
 
 use cerebellum_ability::{
@@ -17,16 +16,19 @@ use sha2::{Digest, Sha256};
 
 use super::{card_text, card_text::SectionKind, scope_keys, AppCommandReach, GrantRow, Reach};
 use crate::{
-    ability::call::AbilityCall,
-    cingulate_client::desk::DeskSession,
+    cingulate_client::{desk::DeskSession, route::BoxFuture},
     consent_card::{words, Phrase, Said},
-    AcceptedBindFacts,
 };
 
-#[derive(Clone, Copy)]
-pub(crate) struct PickSource<'a> {
-    pub(crate) plane: &'a crate::ability::AbilityPlane,
-    pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
+pub(crate) trait ChoiceReads: Sync {
+    fn platform(&self) -> Platform;
+    fn stopped(&self) -> bool;
+    fn read_choices(
+        &self,
+        token: Token,
+        request: PickRequest,
+        saved: Vec<String>,
+    ) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,16 +275,15 @@ impl OfferedPicks {
 
     /// Begin an attended turn-on only after coverage misses. A covered call
     /// does not use this path; an unsupported peer can't trigger a store read.
-    pub(crate) fn read_attended_miss<'a, F>(
+    pub(crate) fn read_attended_miss<'a, F, S>(
         session: &DeskSession<'_>,
-        source: PickSource<'a>,
-        facts: &'a AcceptedBindFacts,
-        gate: Arc<dyn AbilityCall>,
+        source: S,
         reach: &'a Reach,
         installed_name: F,
-    ) -> impl Future<Output = Result<Self, PickError>> + use<'a, F>
+    ) -> impl Future<Output = Result<Self, PickError>> + use<'a, F, S>
     where
         F: FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+        S: ChoiceReads + 'a,
     {
         // Check the approval service's features before waiting on a personal
         // store, without holding a reference to the desk session across the wait.
@@ -300,9 +301,7 @@ impl OfferedPicks {
         async move {
             checked?;
             Self::read_from_source(
-                source,
-                facts,
-                gate,
+                &source,
                 reach,
                 PickRequest::AttendedCall,
                 surface,
@@ -319,9 +318,7 @@ impl OfferedPicks {
     /// `saved` is this agent's grant, if any: the addresses it picked are
     /// offered even when the store would leave them out of its listing.
     pub(crate) async fn read(
-        source: PickSource<'_>,
-        facts: &AcceptedBindFacts,
-        gate: Arc<dyn AbilityCall>,
+        source: impl ChoiceReads,
         reach: &Reach,
         request: PickRequest,
         saved: Option<&GrantRow>,
@@ -331,9 +328,7 @@ impl OfferedPicks {
             return Err(PickError::CardUnsupported);
         }
         Self::read_from_source(
-            source,
-            facts,
-            gate,
+            &source,
             reach,
             request,
             Surface::Settings,
@@ -343,55 +338,35 @@ impl OfferedPicks {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn read_from_source(
-        source: PickSource<'_>,
-        facts: &AcceptedBindFacts,
-        gate: Arc<dyn AbilityCall>,
+        source: &impl ChoiceReads,
         reach: &Reach,
         request: PickRequest,
         surface: Surface,
         saved: Option<&GrantRow>,
         installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     ) -> Result<Self, PickError> {
-        if gate.stopped() {
+        if source.stopped() {
             return Err(PickError::Stopped);
         }
-        let plane = source.plane;
+        let platform = source.platform();
         let saved_mail = saved
             .map(|row| row.preselected_picks(reach, |_, _| true))
             .and_then(|mut picks| picks.stores.remove(Token::Mail.as_str()))
             .unwrap_or_default()
             .into_iter()
-            .map(|id| store_option_id(Token::Mail, plane.platform, &id))
+            .map(|id| store_option_id(Token::Mail, platform, &id))
             .collect();
         let result = build_with_saved(
             reach,
-            plane.platform,
+            platform,
             surface,
             &saved_mail,
             installed_name,
-            |token| {
-                let gate = gate.clone();
-                let saved = saved_addresses(saved, reach, token);
-                async move {
-                    match surface {
-                        Surface::Card | Surface::LayeredCard => {
-                            plane
-                                .card_choices(source.activity, facts, gate, token, request)
-                                .await
-                        }
-                        Surface::Settings => {
-                            plane
-                                .offer_choices(source.activity, facts, gate, token, request, saved)
-                                .await
-                        }
-                    }
-                }
-            },
+            |token| source.read_choices(token, request, saved_addresses(saved, reach, token)),
         )
         .await;
-        if gate.stopped() {
+        if source.stopped() {
             return Err(PickError::Stopped);
         }
         result

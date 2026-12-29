@@ -239,7 +239,7 @@ impl Storage {
 fn write(path: &Path, document: &Document) -> io::Result<()> {
     crate::permission_files::check(path)?;
     let bytes = serde_json::to_vec(document).map_err(io::Error::other)?;
-    crate::private_content::write_atomically(path, &bytes)
+    cerebellum_core::file_replace::write_atomically(path, &bytes)
 }
 
 /// An entry that [`MailReplies::note`] made.

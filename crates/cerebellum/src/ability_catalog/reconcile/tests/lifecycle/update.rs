@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ability_grants::{
         card_picks::{OfferedPicks, PickRequest},
-        turn_on::{AbilityVersion, CallAnswer, CallChoices, TurnOnSettlement},
+        turn_on::{AbilityVersion, CallAnswer, TurnOnSettlement},
     },
     cingulate_client::live_call::{CallHold, LiveCall},
 };
@@ -123,9 +123,9 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
         json!({}),
     )));
     let offered = OfferedPicks::read(
-        rig.planes.ability_pick_source(),
-        &facts,
-        gate.clone(),
+        rig.planes
+            .ability_pick_source()
+            .for_call(&facts, gate.clone()),
         &version.reach,
         PickRequest::Grant,
         None,
@@ -156,14 +156,12 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
         .iter()
         .any(|section| section["key"] == "sites" && section["options"][0]["label"] == SITE));
 
-    let choices = CallChoices {
-        source: rig.planes.ability_pick_source(),
-        facts: &facts,
-        gate,
-    };
+    let choices = rig.planes.ability_pick_source().for_call(&facts, gate);
     let settlement = TurnOnSettlement {
         grants: &rig.install.grants,
-        resolve: &|_| panic!("expected a catalog card"),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            panic!("expected a catalog card")
+        }),
         choices: &choices,
         publish: &|change| rig.install.events.ability_access_changed(change),
         catalog: Some(&rig.install),

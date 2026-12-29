@@ -63,7 +63,7 @@ pub fn planes_with_grants(
         None,
         Some(signed_in.clone()),
     );
-    let grants = Arc::new(grants.with_plane_clock(&planes));
+    let grants = Arc::new(planes.attach_grant_clock(grants));
     attach(planes, grants, Some(signed_in))
 }
 

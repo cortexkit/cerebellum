@@ -25,10 +25,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Principal, Priority};
-use tokio::{
-    sync::mpsc,
-    time::{timeout_at, Instant},
-};
+use tokio::{sync::mpsc, time::Instant};
+
+use self::reader::{deadline_exceeded, open_route, remaining, unavailable};
 
 use crate::{call_context::CALL_DEADLINE, AcceptedBindFacts, ModuleError, RouteSurface};
 
@@ -58,25 +57,27 @@ impl Consumer {
         grants: Option<&Arc<crate::ability_grants::AbilityGrants>>,
         events: &crate::journal::call_records::CallRecords,
     ) -> Self {
-        let home = cerebellum_core::platform_dirs::data_home();
-        let copies = home
-            .as_deref()
-            .map(copy_store::CopyStore::at_data_home)
-            .map(Arc::new);
-        let installations = home
-            .as_deref()
-            .zip(copies.as_ref())
-            .and_then(|(home, copies)| {
-                reconcile::Reconciler::load(
-                    home,
-                    Arc::clone(copies),
-                    grants.cloned()?,
-                    events.events.clone(),
-                )
-                .ok()
-            });
+        let opener: Arc<dyn reader::CatalogOpener> =
+            Arc::new(route::DaemonCatalog::from_config(config));
+        let events = events.events.clone();
+        let (copies, installations) = match grants.map(|grants| {
+            grants.bind_production_catalog(
+                Arc::clone(&opener),
+                Arc::new(move |changes| events.ability_access_batch(changes)),
+            )
+        }) {
+            Some(Ok(catalog)) => (catalog.copies, catalog.installations),
+            Some(Err(_)) => (None, None),
+            None => (
+                cerebellum_core::platform_dirs::data_home()
+                    .as_deref()
+                    .map(copy_store::CopyStore::at_data_home)
+                    .map(Arc::new),
+                None,
+            ),
+        };
         Self {
-            opener: Arc::new(route::DaemonCatalog::from_config(config)),
+            opener,
             copies,
             installations,
             triggers: Arc::default(),
@@ -106,12 +107,37 @@ impl Consumer {
             .installations
             .as_ref()
             .ok_or_else(reconcile::storage_unavailable)?;
+        #[cfg(not(test))]
+        let result = reconciling.reconcile(marker, deadline).await;
+        #[cfg(test)]
         let result = reconciling
-            .reconcile(self.opener.as_ref(), marker, deadline)
+            .reconcile_from_test_consumer(self.opener.as_ref(), marker, deadline)
             .await;
         reconciling.wake_reports();
         result
     }
+}
+
+pub(crate) fn catalog<'a>(
+    consumer: Option<&'a Consumer>,
+    name: &str,
+) -> Result<Option<&'a reconcile::Reconciler>, crate::ability_grants::StoreError> {
+    if reconcile::builtin(name) {
+        return Ok(None);
+    }
+    installations(consumer)
+}
+
+pub(crate) fn installations(
+    consumer: Option<&Consumer>,
+) -> Result<Option<&reconcile::Reconciler>, crate::ability_grants::StoreError> {
+    consumer
+        .map(|consumer| {
+            consumer
+                .installations()
+                .ok_or(crate::ability_grants::StoreError::DataHomeUnavailable)
+        })
+        .transpose()
 }
 
 /// Refresh before looking up an applied ability, leaving at least half the
@@ -226,41 +252,9 @@ async fn dispatch(
     }
 }
 
-async fn open_route(
-    opener: Option<&dyn route::CatalogOpener>,
-    deadline: Instant,
-) -> Result<Box<dyn reader::CatalogReadRoute>, ErrorBody> {
-    remaining(deadline)?;
-    timeout_at(deadline, opener.ok_or_else(unavailable)?.open())
-        .await
-        .map_err(|_| deadline_exceeded())?
-        .map_err(|_| unavailable())
-}
-
-fn remaining(deadline: Instant) -> Result<(), ErrorBody> {
-    if Instant::now() >= deadline {
-        return Err(deadline_exceeded());
-    }
-    Ok(())
-}
-
 fn read_rpc_error(error: reader::ReadError) -> ErrorBody {
     match error {
         reader::ReadError::Deadline => deadline_exceeded(),
         _ => unavailable(),
     }
-}
-
-fn unavailable() -> ErrorBody {
-    ErrorBody::new(
-        "unavailable",
-        "could not read the ability package from Entorhinal",
-    )
-}
-
-fn deadline_exceeded() -> ErrorBody {
-    ErrorBody::new(
-        "action_deadline_exceeded",
-        "catalog consumer deadline exceeded",
-    )
 }

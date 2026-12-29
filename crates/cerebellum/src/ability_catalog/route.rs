@@ -2,7 +2,7 @@
 //! module identity claim or a legacy launch nonce. Each check drops its own
 //! route after the last read.
 
-use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use cerebellum_ability::package::parse_json_with_unique_members;
 use cortexkit_role_agent_data::waiting_for::METHOD;
@@ -13,16 +13,10 @@ use subc_transport::{authenticate_client, connection_file, read_frame, write_fra
 use tokio::net::TcpStream;
 
 use super::reader::{CallError, CatalogReadReply, CatalogReadRoute};
+pub(crate) use super::reader::{CatalogOpener, OpenedRoute};
 
 const AUTH_DEADLINE: Duration = Duration::from_secs(5);
 const OPEN_CORRELATION: u64 = 1;
-
-pub(crate) type OpenedRoute<'a> =
-    Pin<Box<dyn Future<Output = Result<Box<dyn CatalogReadRoute>, CallError>> + Send + 'a>>;
-
-pub(crate) trait CatalogOpener: Send + Sync {
-    fn open(&self) -> OpenedRoute<'_>;
-}
 
 pub(crate) struct DaemonCatalog {
     connection_file: PathBuf,

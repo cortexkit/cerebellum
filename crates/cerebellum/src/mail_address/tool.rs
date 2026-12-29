@@ -305,7 +305,6 @@ impl Call<'_> {
             &self.planes.management.abilities,
             MAIL_ADDRESS,
         )
-        .available()
         .ok_or_else(|| refusal("internal_error"))?;
         let version = AbilityVersion::from_package(found.package());
         let current = store.snapshot(agent, MAIL_ADDRESS)?;

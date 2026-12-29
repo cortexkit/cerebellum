@@ -12,17 +12,18 @@ use std::{sync::Arc, time::Duration};
 use tokio::{sync::oneshot, task::spawn_blocking, time::Instant};
 
 use crate::{
+    ability_access::managed::MailComputer,
+    ability_grants::card_text::FleetIdentity,
+    agent_grants::AgentGrants,
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
+    email_rules::mail_threads::{LONGEST_CHECK, RESTART_NEEDED},
     email_rules::{
-        computer_self_on,
         matching::{
             CommitRules, Evaluation, MarkedRules, Path, Refusal as RuleRefusal, Review, SendScope,
         },
         ComputerId, Store,
     },
     mail_restart::LONGEST as LONGEST_RESTART,
-    mail_threads::{LONGEST_CHECK, RESTART_NEEDED},
-    management::ManagementPlane,
 };
 
 use super::{
@@ -35,7 +36,10 @@ use super::{
 };
 
 pub(in super::super) struct Services {
-    management: Arc<ManagementPlane>,
+    rules: Arc<Store>,
+    grants: Arc<AgentGrants>,
+    reader: Arc<MailComputer>,
+    fleet_identity: Arc<std::sync::OnceLock<Arc<FleetIdentity>>>,
     desk: Arc<ConsentDesk>,
     live: Option<Arc<LiveCall>>,
     agent: String,
@@ -87,7 +91,10 @@ impl Services {
             None
         };
         Self {
-            management: Arc::clone(call.planes.management),
+            rules: Arc::clone(&call.planes.lookup.abilities.email_rules),
+            grants: Arc::clone(call.planes.agent_grants),
+            reader: Arc::clone(&call.planes.lookup.abilities.email_computer),
+            fleet_identity: Arc::clone(&call.planes.lookup.abilities.ability_fleet_identity),
             desk: Arc::clone(call.planes.consent),
             live,
             agent: super::super::super::agent(call.facts)
@@ -104,7 +111,7 @@ impl Services {
     }
 
     async fn computer(&self) -> Option<ComputerId> {
-        computer_self_on(&self.management).await.ok()
+        self.reader.read().await.ok()
     }
 
     fn scope<'a>(&'a self, sender: &'a Sender, draft: &'a MailDraft) -> SendScope<'a> {
@@ -124,9 +131,7 @@ impl Services {
         cutoff: Instant,
     ) -> Result<(CommitRules<'_>, Option<ComputerId>), Refusal> {
         let rules = self
-            .management
-            .abilities
-            .email_rules
+            .rules
             .lock_commit_rules(cutoff)
             .await
             .map_err(rule_refusal)?;
@@ -148,7 +153,7 @@ impl Services {
         cutoff: Instant,
     ) -> Result<(), Refusal> {
         let (rules, current_self) = self.lock_rules(context, cutoff).await?;
-        let drain = &self.management.agent_grants().revoke_drain;
+        let drain = &self.grants.revoke_drain;
         rules
             .still_holds(
                 self.scope(sender, draft),
@@ -165,9 +170,9 @@ impl Services {
         sender: &Sender,
         cutoff: Instant,
     ) -> Result<Evaluation, Refusal> {
-        let rules = &self.management.abilities.email_rules;
+        let rules = &self.rules;
         let scope = self.scope(sender, draft);
-        let drain = &self.management.agent_grants().revoke_drain;
+        let drain = &self.grants.revoke_drain;
         rules
             .evaluate_with(scope, || self.computer(), drain, cutoff, K::ALLOWS_COUNT)
             .await
@@ -246,7 +251,7 @@ impl Services {
         tokio::select! {
             biased;
             _ = stop => Err(stopped(context)),
-            result = self.management.abilities.email_rules.approve(review, cutoff) => result.map_err(rule_refusal),
+            result = self.rules.approve(review, cutoff) => result.map_err(rule_refusal),
         }?;
         let _ = registered.send(());
         Ok(Approval::Granted)
@@ -461,13 +466,7 @@ async fn prepare_and_send<R: Request, A: Adapter>(
         _ => evaluation.answered.as_ref(),
     };
     if let Some(review) = review {
-        if services
-            .management
-            .abilities
-            .email_rules
-            .remove_review(review)
-            .await
-        {
+        if services.rules.remove_review(review).await {
             context.terminal.rule_save().taken_back();
         }
     }
@@ -666,7 +665,7 @@ async fn send_made<A: Adapter, K: Kind>(
                 services.scope(&sender, &work.draft),
                 evaluation,
                 current_self.as_ref(),
-                &services.management.agent_grants().revoke_drain,
+                &services.grants.revoke_drain,
             ).map_err(rule_refusal)
         } => approved,
     };
@@ -705,7 +704,7 @@ async fn send_made<A: Adapter, K: Kind>(
                 &marked_rules,
                 current_self.as_ref(),
             ).map_err(rule_refusal)?;
-            let drain = &services.management.agent_grants().revoke_drain;
+            let drain = &services.grants.revoke_drain;
             let mark = context.commit.claim_and_mark(context, cutoff, || {
                 // Revocation delivery from another device can start draining
                 // during the desk check, even with the rule lock held.
@@ -792,13 +791,9 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         }
         let cutoff = self.commit_cutoff();
         let authority = tokio::runtime::Handle::current().block_on(async {
-            let rules = Store::lock_issue_rules(
-                &services.management,
-                |management| &management.abilities.email_rules,
-                cutoff,
-            )
-            .await
-            .map_err(rule_refusal)?;
+            let rules = Store::lock_issue_rules(&services.rules, |store| store, cutoff)
+                .await
+                .map_err(rule_refusal)?;
             let current_self = tokio::time::timeout_at(cutoff, services.computer())
                 .await
                 .map_err(|_| Refusal::new("expired"))?;
@@ -824,7 +819,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             self.kind.never_left();
             return self.give_up(Refusal::new("expired"));
         }
-        let drain = &services.management.agent_grants().revoke_drain;
+        let drain = &services.grants.revoke_drain;
         let mut begun = None;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
@@ -858,12 +853,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             return self.give_up(error.refusal());
         };
         if !result.is_err_and(|error| !error.may_have_arrived()) {
-            services
-                .management
-                .abilities
-                .email_rules
-                .restarts
-                .mail_took_an_email();
+            services.rules.restarts.mail_took_an_email();
         }
         let outcome = match result {
             Ok(true) => self.with_copy(Outcome::Sent, sender),

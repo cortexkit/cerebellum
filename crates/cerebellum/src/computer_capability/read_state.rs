@@ -266,7 +266,7 @@ where
         let work = quarantine::CallWork::current();
         work.note_app(&grant.bundle_identity);
         if let Some(mut busy) = work.bind(&self.serializer.quarantine, &grant).await {
-            admission.decorate(&mut busy);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut busy);
             return busy;
         }
         // Foreground mode brings the application to the front before it is
@@ -299,7 +299,7 @@ where
                 if let Some(front) = foreground {
                     front.fronting.apply(&mut reply);
                 }
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 return reply;
             }
         }
@@ -321,7 +321,7 @@ where
                 )
                 .await
             {
-                admission.decorate(&mut refusal);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
                 return refusal;
             }
         }
@@ -347,12 +347,12 @@ where
                 }
                 ElementResolution::PreviousRun => {
                     let mut reply = element_actions::previous_run_reply();
-                    admission.decorate(&mut reply);
+                    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                     return reply;
                 }
                 _ => {
                     let mut reply = stale_zoom_reply();
-                    admission.decorate(&mut reply);
+                    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                     return reply;
                 }
             }
@@ -556,7 +556,7 @@ where
                         _ => "accessibility_tree_unavailable",
                     });
                 let mut reply = super::linux::semantic_read_refusal(reason);
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 return reply;
             }
             Err(StateReadFailure::Application(AppStateReadError::TargetGone)) => {
@@ -565,7 +565,7 @@ where
                     "bundle_identity": parsed.target,
                     "remedy": "the application quit while it was being read; start it and read again",
                 });
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 return reply;
             }
             Err(StateReadFailure::Application(error)) => {
@@ -574,12 +574,12 @@ where
                 } else {
                     unreadable_application_reply(error)
                 };
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 return reply;
             }
             Err(StateReadFailure::ZoomGone) => {
                 let mut reply = stale_zoom_reply();
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 return reply;
             }
             Err(StateReadFailure::ZoomUnreadable) => RawAppState {
@@ -595,12 +595,12 @@ where
                     if raw.roots.len() == 1 && root.handle.same_element(element.as_ref()) => {}
                 Some(_) => {
                     let mut reply = stale_zoom_reply();
-                    admission.decorate(&mut reply);
+                    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                     return reply;
                 }
                 None if raw.is_complete() => {
                     let mut reply = stale_zoom_reply();
-                    admission.decorate(&mut reply);
+                    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                     return reply;
                 }
                 None => raw.unreadable_subtrees = raw.unreadable_subtrees.max(1),
@@ -728,7 +728,7 @@ where
                 );
             } else {
                 let mut reply = stale_zoom_reply();
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 return reply;
             }
         }
@@ -886,7 +886,10 @@ where
                     if let Some(change) = prepared.change {
                         let mut refusal =
                             element_actions::state_changed_by_person_reply(&app_name, change);
-                        admission.decorate(&mut refusal);
+                        crate::computer_capability::hidden_apps::decorate_grant(
+                            &admission,
+                            &mut refusal,
+                        );
                         return refusal;
                     }
                     image_fronting = Some(fronting::Fronting::stopped(
@@ -920,7 +923,7 @@ where
         let capture_cancel = cancel;
         if std::time::Instant::now() >= work.dispatch_deadline() {
             let mut reply = quarantine::stopped_before_dispatch_reply();
-            admission.decorate(&mut reply);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
             return reply;
         }
         match self
@@ -1043,7 +1046,7 @@ where
         if !work.must_end() && crate::grant_enforcement::commit_current() {
             activity::observation_seen(&identity.witness);
         }
-        admission.decorate(&mut reply);
+        crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         if let (Some((image, image_id, background_fronting)), Some(number)) =
             (picture_to_supplement, retained_window_number)

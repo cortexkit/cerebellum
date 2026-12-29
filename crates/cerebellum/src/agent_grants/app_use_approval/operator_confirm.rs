@@ -4,6 +4,7 @@
 //! authority; a missing connection or any other reply fails closed.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use subc_protocol::session::{OperatorConfirmReply, OperatorConfirmRequest};
 use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::scope_watch::{CorrelationRange, Correlations};
+use crate::permission_scope::correlations::{control_flags, CorrelationRange, Correlations};
 
 /// How long the service may take to answer. It gives the person 285 seconds, and
 /// an older one 290.
@@ -46,7 +47,7 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    pub(super) fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         match self {
             Self::Declined => "operator confirmation declined".into(),
             Self::Backoff { retry_after_ms } => format!("operator confirmation is on hold; retry after {retry_after_ms} ms"),
@@ -77,6 +78,11 @@ impl Default for Wire {
 
 impl Wire {
     pub(crate) fn deliver(&self, frame: &Frame) -> bool {
+        if frame.header.channel != 0
+            || !matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+        {
+            return false;
+        }
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -94,17 +100,10 @@ impl Wire {
         let request = OperatorConfirmRequest::new(summary, route.0, route.1);
         let body = serde_json::to_vec(&request).map_err(|_| Cause::SummaryInvalid)?;
         let corr = self.correlations.allocate().ok_or(Cause::RouteClosed)?;
-        let request = Frame::build(FrameType::Request, crate::control_flags(), 0, 0, corr, body)
+        let request = Frame::build(FrameType::Request, control_flags(), 0, 0, corr, body)
             .map_err(|_| Cause::RouteClosed)?;
-        let cancel = Frame::build(
-            FrameType::Cancel,
-            crate::control_flags(),
-            0,
-            0,
-            corr,
-            Vec::new(),
-        )
-        .map_err(|_| Cause::RouteClosed)?;
+        let cancel = Frame::build(FrameType::Cancel, control_flags(), 0, 0, corr, Vec::new())
+            .map_err(|_| Cause::RouteClosed)?;
         // Reserve withdrawal capacity before sending: Drop must not lose a
         // cancellation just because the call's egress queue has filled up.
         let withdrawal = writer
@@ -184,13 +183,32 @@ fn decode(frame: &Frame) -> Result<(), Cause> {
 
 #[derive(Clone)]
 pub(crate) struct Call {
-    pub(crate) wire: Arc<Wire>,
-    pub(crate) writer: mpsc::Sender<Frame>,
-    pub(crate) route: (u16, u32),
+    wire: Arc<Wire>,
+    writer: mpsc::Sender<Frame>,
+    route: (u16, u32),
 }
 
 tokio::task_local! {
-    pub(crate) static CALL: Call;
+    static CALL: Call;
+}
+
+impl Call {
+    pub(crate) fn new(wire: Arc<Wire>, writer: mpsc::Sender<Frame>, route: (u16, u32)) -> Self {
+        Self {
+            wire,
+            writer,
+            route,
+        }
+    }
+}
+
+pub(crate) fn scope<F: Future>(call: Call, future: F) -> impl Future<Output = F::Output> {
+    CALL.scope(call, future)
+}
+
+pub(crate) async fn confirm_current(summary: &str) -> Result<(), Cause> {
+    let call = CALL.try_with(Clone::clone).ok();
+    confirm(call.as_ref(), summary).await
 }
 
 /// Whether the daemon will show `summary` in its prompt. This copies the
@@ -241,5 +259,4 @@ pub(crate) async fn confirm(call: Option<&Call>, summary: &str) -> Result<(), Ca
 }
 
 #[cfg(test)]
-#[path = "operator_confirm_tests.rs"]
 mod tests;

@@ -38,10 +38,10 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::{
+    email_rules::mail_threads::{Threads, BETWEEN_READINGS, RESTART_NEEDED},
     mail_handoffs::Token,
     mail_restart::UnderWay,
     mail_rule_save,
-    mail_threads::{Threads, BETWEEN_READINGS, RESTART_NEEDED},
 };
 
 use super::{Context, Outcome};

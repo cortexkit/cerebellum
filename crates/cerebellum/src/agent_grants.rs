@@ -481,19 +481,8 @@ impl AgentGrants {
         self.state.lock().stored().as_ref().err().cloned()
     }
 
-    /// Attach an isolated store to its service before issuing timed approvals.
+    /// Attach the same clock as the service before issuing timed approvals.
     /// Reattaching invalidates existing leases and pending clock samples.
-    /// The caller cannot replace the clock while existing grants still use it.
-    ///
-    /// ```compile_fail,E0616
-    /// fn replace_clock(planes: &mut cerebellum::Planes, other: &cerebellum::Planes) {
-    ///     planes.lease_clock = other.lease_clock.clone();
-    /// }
-    /// ```
-    pub fn with_plane_clock(self, planes: &crate::Planes) -> Self {
-        self.with_lease_clock(planes.lease_clock().clone())
-    }
-
     pub(crate) fn with_lease_clock(mut self, clock: Arc<WebsiteClock>) -> Self {
         if self.lease_clock.is_some() {
             self.state.clear_websites();
@@ -1034,3 +1023,5 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+pub(crate) mod agent_names;
+pub(crate) mod app_use_approval;

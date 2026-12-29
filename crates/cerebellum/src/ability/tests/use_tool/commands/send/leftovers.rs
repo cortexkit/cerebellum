@@ -27,7 +27,7 @@ impl Module {
         let mut f = rig_for(fake, false);
         let rules = home.join("journal").join(RULES);
         let management = Arc::get_mut(&mut f.planes.management).unwrap();
-        management.abilities.email_rules = Store::isolated_disk(rules);
+        management.abilities.email_rules = Arc::new(Store::isolated_disk(rules));
         management
             .abilities
             .email_rules
@@ -44,7 +44,8 @@ impl Module {
         let mut f = rig_for(fake, false);
         let management = Arc::get_mut(&mut f.planes.management).unwrap();
         // The person's rules are on disk, too.
-        management.abilities.email_rules = Store::isolated_disk(ended.journal().join(RULES));
+        management.abilities.email_rules =
+            Arc::new(Store::isolated_disk(ended.journal().join(RULES)));
         management
             .abilities
             .email_rules

@@ -19,7 +19,8 @@ use std::{
 };
 
 use super::{storage::Filesystem, turn_on, Pair, Rows, Stamp, StoreError};
-use crate::{ability_catalog::lookup::Absent, private_content::ReplaceError};
+use crate::ability_catalog::reconcile::resolve::Absent;
+use cerebellum_core::file_replace::ReplaceError;
 
 pub(super) struct ProcessState {
     rows: Rows,

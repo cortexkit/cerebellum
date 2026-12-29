@@ -12,9 +12,9 @@ use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
 use crate::{
+    email_rules::mail_threads::{LONGEST_CHECK, RESTART_NEEDED},
     mail_address::MAIL_UNAVAILABLE,
     mail_restart::{Ended, MailRestarts, NOT_REOPENED, RESTARTING},
-    mail_threads::{LONGEST_CHECK, RESTART_NEEDED},
 };
 
 use super::{

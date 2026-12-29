@@ -3,7 +3,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use cerebellum_ability::{package::builtin_manifest, tokens::Token, TOKENS};
+use cerebellum_ability::{
+    package::{builtin_manifest, HOST_BUILTINS},
+    tokens::Token,
+    TOKENS,
+};
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
 
@@ -59,7 +63,7 @@ impl SelectionError {
 
 pub(crate) fn builtin(name: &str) -> bool {
     // Reserve host-run names even when this build cannot list or serve them.
-    crate::ability::host_builtin(name).is_some() || builtin_reader(name).is_some()
+    HOST_BUILTINS.iter().any(|entry| entry.name == name) || builtin_reader(name).is_some()
 }
 
 /// The personal store that the built-in ability `name` reads, whether or not
@@ -81,28 +85,6 @@ fn builtin_reader(name: &str) -> Option<Token> {
         .iter()
         .find(|(_, builtin)| builtin == name)
         .map(|(token, _)| *token)
-}
-
-pub(crate) fn catalog<'a>(
-    consumer: Option<&'a crate::ability_catalog::Consumer>,
-    name: &str,
-) -> Result<Option<&'a Reconciler>, StoreError> {
-    if builtin(name) {
-        return Ok(None);
-    }
-    installations(consumer)
-}
-
-pub(crate) fn installations(
-    consumer: Option<&crate::ability_catalog::Consumer>,
-) -> Result<Option<&Reconciler>, StoreError> {
-    consumer
-        .map(|consumer| {
-            consumer
-                .installations()
-                .ok_or(StoreError::DataHomeUnavailable)
-        })
-        .transpose()
 }
 
 pub(crate) fn retryable_error() -> ErrorBody {

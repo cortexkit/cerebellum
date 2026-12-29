@@ -230,24 +230,19 @@ impl Fixture {
             .management
             .websites
             .open_in_call_browser_grant(
-                &facts.identity.conversation_key,
+                &facts,
                 origins.iter().map(|origin| (*origin).into()).collect(),
                 vec![],
                 Some(tier),
-                Some("browser-tests"),
             )
             .await
             .unwrap();
-        let mut question = question.unwrap();
-        question
-            .bind_holder_for_website_approval(Some(GrantHolder::Head {
-                agent_id: "browser-tests".into(),
-            }))
-            .unwrap();
+        let mut question = Question::from(question.unwrap());
+        question.bind_for_website_approval(&facts).unwrap();
         let live = self.live();
         let mut session = self.planes.consent.session(&live).await.unwrap();
         let timing = WebsiteTiming::InCall;
-        self.planes.management.websites.freeze_browser_offer(
+        self.planes.management.freeze_browser_offer(
             &mut question,
             &session,
             timing,
@@ -772,26 +767,20 @@ mod effect {
                 .management
                 .websites
                 .open_in_call_browser_grant(
-                    &facts.identity.conversation_key,
+                    &facts,
                     origins.iter().map(|origin| (*origin).into()).collect(),
                     vec![],
                     Some(2),
-                    Some("browser-tests"),
                 )
                 .await
                 .unwrap();
-            let mut question = question.unwrap();
-            question
-                .bind_holder_for_website_approval(Some(GrantHolder::Head {
-                    agent_id: "browser-tests".into(),
-                }))
-                .unwrap();
+            let mut question = Question::from(question.unwrap());
+            question.bind_for_website_approval(&facts).unwrap();
             let live = self.live();
             let mut session = self.planes.consent.session(&live).await.unwrap();
             let timing = WebsiteTiming::InCall;
             self.planes
                 .management
-                .websites
                 .freeze_browser_offer(
                     &mut question,
                     &session,

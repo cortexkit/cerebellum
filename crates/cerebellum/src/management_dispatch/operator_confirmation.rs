@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use subc_protocol::Frame;
 use tokio::{sync::mpsc, time::Instant};
 
+use crate::agent_grants::app_use_approval::operator_confirm::{self, Call, Cause, CONFIRM_LIMIT};
 use crate::causes::{beside, Code};
-use crate::computer_capability::operator_confirm::{self, Call, Cause, CONFIRM_LIMIT};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,11 +107,7 @@ pub(crate) async fn confirm(
             if planes.routes.get(route.0, route.1).is_none() {
                 return Outcome::from_cause(Cause::RouteClosed);
             }
-            let call = Call {
-                wire: Arc::clone(&planes.operator_confirm),
-                writer: writer.clone(),
-                route,
-            };
+            let call = Call::new(Arc::clone(&planes.operator_confirm), writer.clone(), route);
             match operator_confirm::confirm(Some(&call), summary).await {
                 Ok(()) => Outcome::Confirmed,
                 Err(cause) => Outcome::from_cause(cause),

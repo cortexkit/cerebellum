@@ -99,7 +99,7 @@ async fn a_failed_switch_keeps_the_grant_and_explains_what_to_do() {
     assert_eq!(admission.accessibility, Some(Attempt::Off));
     assert!(grants.holds(&consent.caller, &need));
     let mut reply = json!({"outcome": "completed"});
-    admission.decorate(&mut reply);
+    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
     assert!(reply["remedy"].as_str().unwrap().contains("gsettings set"));
 }
 

@@ -11,7 +11,7 @@
 use std::time::{Duration, Instant};
 
 use super::super::State;
-use crate::mail_threads::Threads;
+use crate::email_rules::mail_threads::Threads;
 
 /// An account's inbox, as Mail itself lists it.
 ///

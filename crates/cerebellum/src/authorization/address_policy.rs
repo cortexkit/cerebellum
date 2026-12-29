@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 pub const ADDRESS_POLICY_SCHEMA: &str = "ck-browser-address-policy/v1";
 
@@ -491,7 +492,7 @@ impl AddressPolicy {
     }
 }
 
-pub use crate::custody::canonical_json_bytes;
+pub use cerebellum_core::artifact_bytes::canonical_json_bytes;
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -518,6 +519,29 @@ pub fn fixture() -> Result<AddressPolicy, AddressPolicyError> {
 
 pub fn fixture_digest() -> String {
     sha256_hex(ADDRESS_POLICY_FIXTURE)
+}
+
+pub(crate) fn address_is_public(address: IpAddr) -> bool {
+    static POLICY: OnceLock<AddressPolicy> = OnceLock::new();
+    POLICY
+        .get_or_init(|| fixture().expect("checked-in address policy is valid"))
+        .allows(translated(address))
+}
+
+/// A network without IPv4 of its own reaches an IPv4 site through a translator, and its
+/// address then stands in the last four bytes behind `64:ff9b::` (RFC 6052). Where the site
+/// is, that IPv4 address says.
+fn translated(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => match v6.segments() {
+            [0x64, 0xff9b, 0, 0, 0, 0, _, _] => {
+                let [.., a, b, c, d] = v6.octets();
+                Ipv4Addr::new(a, b, c, d).into()
+            }
+            _ => address,
+        },
+        IpAddr::V4(_) => address,
+    }
 }
 
 #[cfg(test)]

@@ -5,9 +5,9 @@ use super::agent_enforcement::lasting_choice;
 use super::{BrowserGrantChoice, PendingBrowserGrant, Websites};
 use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder, RefusedAddress};
 use crate::authorization::{HazardClass, Severity, OBSERVE};
-use crate::browser_consent::WebsiteTiming;
 use crate::browser_standing_grants::origin_is_public;
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
+use crate::cingulate_client::card::GrantCardRequest;
 use crate::cingulate_client::desk::{DeskSession, Ending};
 use crate::cingulate_client::features::CingulateFeatures;
 use crate::computer_grants::ApprovalSettings;
@@ -18,7 +18,6 @@ use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Target, TargetKind, Urgency,
     MAX_OPTION_LABEL_CHARS,
 };
-use crate::management::{PreparedConsent, Question};
 use crate::permission_cards::website_subject::{encode, with_local_page, WebsiteGrantTerms};
 use crate::website_access::{
     all_public_offer, WebsiteAccessDemand, WebsiteAccessMode, WebsiteAccessOffer,
@@ -26,6 +25,27 @@ use crate::website_access::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::time::Duration;
+
+#[derive(Clone, Copy)]
+pub(crate) enum WebsiteTiming {
+    InCall,
+    InAdvance,
+}
+
+impl WebsiteTiming {
+    pub(crate) fn build(
+        self,
+        body: &Value,
+        deadline: Duration,
+        requester_ref: Option<&str>,
+    ) -> Result<GrantCardRequest, crate::cingulate_client::card::NotACard> {
+        let build = match self {
+            Self::InCall => GrantCardRequest::website_access_in_call,
+            Self::InAdvance => GrantCardRequest::website_access_in_advance,
+        };
+        build(body, deadline, requester_ref, None)
+    }
+}
 
 /// How many entries of an Always choice cover a whole domain and its
 /// subdomains. It decides whether, and for which entries, the choice says the
@@ -82,12 +102,9 @@ impl Websites {
     /// of the computers. `features` is what Approvals offers.
     pub(crate) async fn decide_reach(
         &self,
-        question: &mut Question,
+        pending: &mut PendingBrowserGrant,
         features: Option<CingulateFeatures>,
     ) {
-        let PreparedConsent::Browser(pending) = &mut question.prepared else {
-            return;
-        };
         let (Some(store), Some(holder)) = (&self.unified_grants, &pending.holder) else {
             return;
         };
@@ -115,14 +132,13 @@ impl Websites {
 
     pub(crate) fn freeze_browser_offer(
         &self,
-        question: &mut Question,
+        pending: &mut PendingBrowserGrant,
+        body: &mut Value,
+        deadline: Duration,
         session: &DeskSession<'_>,
         timing: WebsiteTiming,
         approvals: ApprovalSettings,
     ) -> Result<(), Ending> {
-        let PreparedConsent::Browser(pending) = &mut question.prepared else {
-            return Ok(());
-        };
         if pending.frozen_subject.is_some() {
             return Err(Ending::DeliveryFailed);
         }
@@ -132,7 +148,7 @@ impl Websites {
             .ok_or(Ending::DeliveryFailed)?;
         let site = demand.offer(approvals.website_access);
         let escalation = is_escalation(store, holder, pending);
-        let urgency = if question.body["params"]["urgency"] == "normal" {
+        let urgency = if body["params"]["urgency"] == "normal" {
             Urgency::Normal
         } else {
             Urgency::High
@@ -177,7 +193,7 @@ impl Websites {
         };
         let candidate = render(pending, &ids, Offers::new())?;
         let card = timing
-            .build(&candidate, question.deadline, None)
+            .build(&candidate, deadline, None)
             .map_err(|_| Ending::DeliveryFailed)?;
         let delivered = session.delivered_grant_ids(&card);
         if pending
@@ -195,9 +211,9 @@ impl Websites {
             if pending.grant_ids() != delivered {
                 return Err(Ending::DeliveryFailed);
             }
-            question.body = render(pending, &delivered, Offers::new())?;
+            *body = render(pending, &delivered, Offers::new())?;
         } else {
-            question.body = candidate;
+            *body = candidate;
         }
 
         // The device check is attached by the caller when it raises this card.
@@ -212,7 +228,7 @@ impl Websites {
         if pending.reach != Reach::Unsaid {
             // The subject says what each choice means, for the answer as well.
             let offers = pending.offers(store, &subject, &delivered);
-            question.body = render(pending, &delivered, offers)?;
+            *body = render(pending, &delivered, offers)?;
         }
         pending.frozen_subject = Some(subject);
         pending.severity = terms.severity;
@@ -293,29 +309,6 @@ impl Websites {
             assert!(!remedy.contains(loop_word), "{remedy}");
         }
         Some(previous["ask_id"].as_str().unwrap().to_string())
-    }
-}
-
-impl Question {
-    /// Turn the reply prepared before the card was raised into the reply for
-    /// a card that is now waiting under `ask_id`, the id the consent service
-    /// gave it. For a website permission request, the prepared reply lists
-    /// the requested sites and terms, so it is replaced whole by
-    /// [`website_pending_reply`]. Before that, the first site the card asks
-    /// about is handed to the codemode call detail, which routes a held call
-    /// (and names the site when a route that cannot hold the call refuses it)
-    /// without putting it in the reply the agent reads. Sites already covered
-    /// are not on the card, so they are never named. Other questions keep
-    /// their reply and only take the raised id.
-    pub(crate) fn note_pending(&self, ask_id: &str, reply: &mut Value) {
-        let PreparedConsent::Browser(pending) = &self.prepared else {
-            reply["ask_id"] = json!(ask_id);
-            return;
-        };
-        if let Some(origin) = pending.authorized_origins.first() {
-            crate::codemode::origin(origin);
-        }
-        *reply = website_pending_reply(ask_id);
     }
 }
 

@@ -121,7 +121,7 @@ where
             {
                 Ok(Some(result)) => {
                     let mut reply = wait_wire_reply(result);
-                    admission.decorate(&mut reply);
+                    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                     reply
                 }
                 _ => {
@@ -153,7 +153,7 @@ where
                 Some(parsed.predicate),
                 json!({"reason": "scoped_accessibility_read_unsupported"}),
             );
-            admission.decorate(&mut reply);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
             reply
         }
     }

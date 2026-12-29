@@ -29,6 +29,13 @@ pub(super) type RouteTestHandler =
 /// everywhere: the loop, the frame dispatcher, and each surface's handler all
 /// need the same set, and threading them one by one meant every new one touched
 /// every signature in the chain.
+/// A caller cannot replace the clock while existing grants still use it.
+///
+/// ```compile_fail,E0616
+/// fn replace_clock(planes: &mut cerebellum::Planes, other: &cerebellum::Planes) {
+///     planes.lease_clock = other.lease_clock.clone();
+/// }
+/// ```
 pub struct Planes {
     pub(super) agent_data: Arc<agent_data::Participant>,
     pub(super) catalog: Option<Arc<ability_catalog::Consumer>>,
@@ -56,7 +63,7 @@ pub struct Planes {
     pub(super) image_handles: Arc<image_handles::ImageHandles>,
     pub(super) signed_in: Arc<browser_signed_in::SignedInDomains>,
     pub(super) cancellations: RequestCancellations,
-    pub(super) operator_confirm: Arc<computer_capability::operator_confirm::Wire>,
+    pub(super) operator_confirm: Arc<crate::agent_grants::app_use_approval::operator_confirm::Wire>,
     pub(super) run_calls: codemode::RunCalls,
     pub(super) browser_resumes: Arc<browser_held::Tasks>,
     pub(super) browser_queue: Arc<call_queue::ConversationQueue>,
@@ -231,6 +238,15 @@ impl Planes {
         &self.lease_clock
     }
 
+    /// Attach an isolated grant store to the service's clock before issuing timed approvals.
+    #[doc(hidden)]
+    pub fn attach_grant_clock(
+        &self,
+        grants: agent_grants::AgentGrants,
+    ) -> agent_grants::AgentGrants {
+        grants.with_lease_clock(self.lease_clock().clone())
+    }
+
     pub(crate) fn approval_settings(&self) -> settings::ApprovalSettings {
         *self
             .approvals
@@ -254,8 +270,8 @@ impl Planes {
         }
     }
 
-    pub(crate) fn ability_pick_source(&self) -> ability_grants::card_picks::PickSource<'_> {
-        ability_grants::card_picks::PickSource {
+    pub(crate) fn ability_pick_source(&self) -> crate::ability::choices::PickSource<'_> {
+        crate::ability::choices::PickSource {
             plane: &self.management.abilities.abilities,
             activity: &self.activity,
         }
@@ -559,9 +575,9 @@ impl Planes {
             .with_standing_browser_grants(standing)
             .with_signed_in_domains(Arc::clone(&signed_in));
         if let Some(rules) = email_rules {
-            management.abilities.email_rules = rules;
+            management.abilities.email_rules = Arc::new(rules);
             management.abilities.ability_grants =
-                crate::ability_grants::AbilityGrants::production()
+                crate::ability_grants::AbilityGrants::production(crate::ability::REVIEWED_BUILTINS)
                     .ok()
                     .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
         }

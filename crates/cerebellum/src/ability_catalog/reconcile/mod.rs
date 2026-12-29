@@ -5,13 +5,14 @@ mod generation;
 mod records;
 mod removal;
 pub(super) mod reporting;
+pub(crate) mod resolve;
 mod selection;
 mod snapshot;
 mod stage;
 
 pub(crate) use records::{APPLIED_FORMAT, PENDING_FORMAT, USE_LEDGER_FORMAT, WITHDRAWN_FORMAT};
 pub(crate) use selection::{
-    builtin, catalog, installations, retryable_error, CatalogIdentity, SelectedCopy, SelectionError,
+    builtin, retryable_error, CatalogIdentity, SelectedCopy, SelectionError,
 };
 
 use std::{
@@ -36,16 +37,10 @@ use tokio::{
 
 use super::{
     copy_store::CopyStore,
-    open_route,
-    reader::{CallError, CatalogReadRoute},
-    remaining,
+    reader::{open_route, remaining, CallError, CatalogOpener, CatalogReadRoute},
     report_intent::Intents,
-    route::CatalogOpener,
 };
-use crate::{
-    ability_grants::{AbilityGrants, StoreError},
-    event_publish::Publisher,
-};
+use crate::ability_grants::{AbilityGrants, CommittedChange, StoreError};
 use generation::{ack_matches, Generation, GenerationRead};
 use records::{copy_references, AppliedSnapshot, Effects, Pending, Records};
 pub(in crate::ability_catalog) use removal::LEGACY_REMOVAL_GRACE;
@@ -178,7 +173,10 @@ pub(crate) struct Reconciler {
     committing: AtomicBool,
     checking_empty: AtomicBool,
     grants: Arc<AbilityGrants>,
-    events: Arc<Publisher>,
+    opener: Arc<dyn CatalogOpener>,
+    publish_batch: Arc<PublishBatch>,
+    #[cfg(test)]
+    events: Arc<crate::event_publish::Publisher>,
     reports: Intents,
     report_locks: Mutex<reporting::Locks>,
     #[cfg(test)]
@@ -189,13 +187,68 @@ pub(crate) struct Reconciler {
     marker_writes_fail: AtomicBool,
 }
 
+pub(crate) type PublishBatch = dyn Fn(&[CommittedChange]) -> bool + Send + Sync;
+
+pub(crate) struct ProductionCatalog {
+    pub(crate) copies: Option<Arc<CopyStore>>,
+    pub(crate) installations: Option<Arc<Reconciler>>,
+}
+
+pub(crate) struct Serving<'a> {
+    owner: &'a Reconciler,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl<'a> Serving<'a> {
+    pub(crate) fn owner(&self) -> &'a Reconciler {
+        self.owner
+    }
+}
+
+impl ProductionCatalog {
+    pub(crate) fn load(
+        grants: Arc<AbilityGrants>,
+        opener: Arc<dyn CatalogOpener>,
+        publish_batch: Arc<PublishBatch>,
+    ) -> Self {
+        let home = cerebellum_core::platform_dirs::data_home();
+        let copies = home.as_deref().map(CopyStore::at_data_home).map(Arc::new);
+        let installations = home
+            .as_deref()
+            .zip(copies.as_ref())
+            .and_then(|(home, copies)| {
+                Reconciler::load_with(
+                    home,
+                    Arc::clone(copies),
+                    grants,
+                    opener,
+                    publish_batch,
+                    Default::default(),
+                )
+                .ok()
+            });
+        Self {
+            copies,
+            installations,
+        }
+    }
+}
+
 impl Reconciler {
-    pub(super) fn load(
+    pub(crate) fn belongs_to(&self, grants: &AbilityGrants) -> bool {
+        std::ptr::eq(self.grants.as_ref(), grants)
+    }
+
+    fn load_with(
         home: &Path,
         copies: Arc<CopyStore>,
         grants: Arc<AbilityGrants>,
-        events: Arc<Publisher>,
+        opener: Arc<dyn CatalogOpener>,
+        publish_batch: Arc<PublishBatch>,
+        fixtures: LoadFixtures,
     ) -> io::Result<Arc<Self>> {
+        #[cfg(not(test))]
+        let _ = fixtures;
         let removal_grace_until = Instant::now() + LEGACY_REMOVAL_GRACE;
         let records = Records::at_data_home(home, grants.platform());
         let (applied, mut pending) = records.load().inspect_err(|_| {
@@ -239,7 +292,10 @@ impl Reconciler {
             committing: AtomicBool::new(committing),
             checking_empty: AtomicBool::new(false),
             grants,
-            events,
+            opener,
+            publish_batch,
+            #[cfg(test)]
+            events: fixtures.events,
             reports: Intents::default(),
             report_locks: Mutex::default(),
             #[cfg(test)]
@@ -279,14 +335,36 @@ impl Reconciler {
         Ok(())
     }
 
-    pub(crate) fn serving(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
+    pub(crate) fn serving(&self) -> Result<Serving<'_>, StoreError> {
         self.check_serving()?;
         let guard = self.lock_commit();
         self.check_serving()?;
-        Ok(guard)
+        Ok(Serving {
+            owner: self,
+            _lock: guard,
+        })
     }
 
     pub(super) async fn reconcile(
+        self: &Arc<Self>,
+        marker: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        self.reconcile_on(self.opener.as_ref(), marker, deadline)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn reconcile_from_test_consumer(
+        self: &Arc<Self>,
+        opener: &dyn CatalogOpener,
+        marker: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        self.reconcile_on(opener, marker, deadline).await
+    }
+
+    async fn reconcile_on(
         self: &Arc<Self>,
         opener: &dyn CatalogOpener,
         marker: Option<&str>,
@@ -788,6 +866,21 @@ impl Reconciler {
         let snapshot = Arc::new(snapshot);
         self.applied.publish(Arc::clone(&snapshot));
         snapshot
+    }
+}
+
+#[cfg_attr(not(test), derive(Default))]
+struct LoadFixtures {
+    #[cfg(test)]
+    events: Arc<crate::event_publish::Publisher>,
+}
+
+#[cfg(test)]
+impl Default for LoadFixtures {
+    fn default() -> Self {
+        Self {
+            events: Arc::new(crate::event_publish::Publisher::in_memory(Arc::default())),
+        }
     }
 }
 

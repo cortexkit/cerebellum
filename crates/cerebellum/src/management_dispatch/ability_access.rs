@@ -19,7 +19,7 @@ use subc_protocol::{call_mode::CallMode, Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
 use crate::ability_catalog::{
-    lookup::{self, ability_name_parts, ResolutionError, ResolvedPackage},
+    lookup::{ability_name_parts, ResolutionError, ResolvedPackage},
     reconcile,
     wording::refusal_text,
 };
@@ -329,20 +329,19 @@ fn valid_ability(ability: &str) -> bool {
     ability_name_parts(ability).is_some()
 }
 
-impl ResolutionError {
-    pub(crate) fn reply(self) -> Value {
-        match self {
-            Self::Catalog(error) => refusal(error.code()),
-            Self::Applied(crate::ability_catalog::reconcile::SelectionError::Checking) => json!({
+pub(crate) fn resolution_reply(error: ResolutionError) -> Value {
+    match error {
+        ResolutionError::Applied(crate::ability_catalog::reconcile::SelectionError::Checking) => {
+            json!({
                 "outcome": "unavailable",
                 "remedy": "The list of installed abilities is being checked. Try again in a minute.",
-            }),
-            Self::Applied(error) => catalog_refusal(error.code()),
-            #[cfg(feature = "test-support")]
-            Self::Local(error) => json!({"outcome": error.code(), "detail": {
-                "field": error.field, "reason": error.reason.as_str(),
-            }}),
+            })
         }
+        ResolutionError::Applied(error) => catalog_refusal(error.code()),
+        #[cfg(feature = "test-support")]
+        ResolutionError::Local(error) => json!({"outcome": error.code(), "detail": {
+            "field": error.field, "reason": error.reason.as_str(),
+        }}),
     }
 }
 
@@ -522,7 +521,7 @@ async fn dispatch(
         .as_ref()
         .ok_or(StoreError::DataHomeUnavailable)?;
     if method == LIST {
-        let catalog = reconcile::installations(planes.catalog.as_deref())?;
+        let catalog = crate::ability_catalog::installations(planes.catalog.as_deref())?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let abilities =
             listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
@@ -532,7 +531,7 @@ async fn dispatch(
         }})));
     }
     if method == GUIDES {
-        let catalog = reconcile::installations(planes.catalog.as_deref())?;
+        let catalog = crate::ability_catalog::installations(planes.catalog.as_deref())?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let guides = listing::turned_on_guides(store, planes, catalog, params.agent_id)?;
         return Ok(Some(json!({"result": {"guides": guides}})));
@@ -550,10 +549,8 @@ async fn dispatch(
         return call.run_items(store, params.agent_id, items).await;
     }
 
-    let catalog = reconcile::catalog(planes.catalog.as_deref(), params.ability)?;
+    let catalog = crate::ability_catalog::catalog(planes.catalog.as_deref(), params.ability)?;
     let publish = |change| planes.calls.events.ability_access_changed(change);
-    // The store owns and invalidates its pending turn-on offers under the lock.
-    let invalidate_external = |_: &str| Default::default();
     if method == REVOKE {
         let capture_mail = |removed| {
             (
@@ -578,7 +575,7 @@ async fn dispatch(
             );
         };
         let (owed, drain) = {
-            let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+            let commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
             if let Some(catalog) = catalog.filter(|catalog| catalog.installed(params.ability)) {
                 let (change, (removed, drain)) =
                     store.revoke_then(params.agent_id, params.ability, capture_mail)?;
@@ -599,21 +596,11 @@ async fn dispatch(
                 }
                 (None, drain)
             } else {
-                let mut package = None;
-                let (owed, (removed, drain)) = store.revoke_named_then(
+                let (owed, (removed, drain), package) = store.revoke_named_read(
                     params.agent_id,
                     params.ability,
-                    || {
-                        lookup::find(
-                            planes.catalog.as_deref(),
-                            &planes.management.abilities,
-                            params.ability,
-                        )
-                        .map(|resolved| {
-                            package = Some(resolved);
-                        })
-                    },
-                    invalidate_external,
+                    commit.as_ref(),
+                    planes.management.abilities.read_offers(),
                     publish,
                     capture_mail,
                 )?;
@@ -699,9 +686,7 @@ async fn dispatch(
     };
     let saved = grant.row.as_ref();
     let mut offer = match OfferedPicks::read(
-        planes.ability_pick_source(),
-        facts,
-        gate,
+        planes.ability_pick_source().for_call(facts, gate),
         &version.reach,
         request,
         saved,
@@ -768,20 +753,13 @@ fn resolve_named(
     agent_id: &str,
     ability: &str,
 ) -> Result<Result<(ResolvedPackage, Snapshot), Value>, StoreError> {
-    let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+    let commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
     Ok(
-        match store.resolve_named(
+        match store.resolve_named_read(
             agent_id,
             ability,
-            || {
-                lookup::find(
-                    planes.catalog.as_deref(),
-                    &planes.management.abilities,
-                    ability,
-                )
-            },
-            // The store owns and invalidates its pending turn-on offers under the lock.
-            |_: &str| Default::default(),
+            commit.as_ref(),
+            planes.management.abilities.read_offers(),
             |change| planes.calls.events.ability_access_changed(change),
         )? {
             NamedResolution::Resolved { ability, grant } => Ok((ability, *grant)),

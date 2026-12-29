@@ -45,7 +45,7 @@ async fn apple_mail_management_recordings_use_real_provider_rows() {
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .email_rules = crate::email_rules::Store::isolated_disk(path.clone());
+        .email_rules = Arc::new(crate::email_rules::Store::isolated_disk(path.clone()));
     let saved = [
         allow(&planes, "mail-1", "Personal@example.test", SCOPE).await,
         allow(&planes, "mail-2", "Work@example.test", SCOPE).await,

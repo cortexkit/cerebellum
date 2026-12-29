@@ -19,7 +19,8 @@ async fn withdraw(f: &Fixture, writer: &mpsc::Sender<Frame>, what: &str) {
             *f.planes
                 .management
                 .abilities
-                .email_fixture
+                .email_computer
+                .fixture
                 .self_now
                 .lock()
                 .unwrap() = Some(Some(other));

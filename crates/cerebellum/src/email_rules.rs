@@ -23,6 +23,7 @@ mod computer;
 mod deleted;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 pub(crate) mod from_card;
+pub(crate) mod mail_threads;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 pub(crate) mod matching;
 mod scope;
@@ -32,11 +33,9 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-pub(crate) use computer::computer_self_on;
 pub(crate) use computer::ComputerReader;
-#[cfg(any(test, app_commands_test_support))]
-pub(crate) use computer::Fixture as ComputerFixture;
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+pub(crate) use computer::{computer_self_on, ComputerUnavailable};
 #[cfg(test)]
 pub(crate) use scope::SPELLINGS;
 pub(crate) use scope::{ComputerId, RecipientScope};

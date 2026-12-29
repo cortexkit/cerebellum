@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin, time::Duration};
+use subc_protocol::ErrorBody;
 use tokio::time::{timeout_at, Instant};
 
 const CHUNK_BYTES: usize = 1_048_576;
@@ -30,6 +31,45 @@ pub(crate) type CatalogReadReply<'a> =
 pub(crate) trait CatalogReadRoute: Send {
     /// Send a call to Entorhinal and return the unwrapped RPC result.
     fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_>;
+}
+
+pub(crate) type OpenedRoute<'a> =
+    Pin<Box<dyn Future<Output = Result<Box<dyn CatalogReadRoute>, CallError>> + Send + 'a>>;
+
+pub(crate) trait CatalogOpener: Send + Sync {
+    fn open(&self) -> OpenedRoute<'_>;
+}
+
+pub(super) async fn open_route(
+    opener: Option<&dyn CatalogOpener>,
+    deadline: Instant,
+) -> Result<Box<dyn CatalogReadRoute>, ErrorBody> {
+    remaining(deadline)?;
+    timeout_at(deadline, opener.ok_or_else(unavailable)?.open())
+        .await
+        .map_err(|_| deadline_exceeded())?
+        .map_err(|_| unavailable())
+}
+
+pub(super) fn remaining(deadline: Instant) -> Result<(), ErrorBody> {
+    if Instant::now() >= deadline {
+        return Err(deadline_exceeded());
+    }
+    Ok(())
+}
+
+pub(super) fn unavailable() -> ErrorBody {
+    ErrorBody::new(
+        "unavailable",
+        "could not read the ability package from Entorhinal",
+    )
+}
+
+pub(super) fn deadline_exceeded() -> ErrorBody {
+    ErrorBody::new(
+        "action_deadline_exceeded",
+        "catalog consumer deadline exceeded",
+    )
 }
 
 /// A check shares one reader and absolute deadline across all of its packages.

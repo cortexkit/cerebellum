@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::{AbilityGrants, AccessState, CommittedChange, Pair, StoreError};
-use crate::private_content::ReplaceError;
+use cerebellum_core::file_replace::ReplaceError;
 
 impl AbilityGrants {
     /// Save nothing for the agents in this set, which the caller can add to, and

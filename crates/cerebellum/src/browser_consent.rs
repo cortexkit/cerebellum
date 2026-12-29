@@ -19,6 +19,7 @@ use crate::cingulate_client::route::BoxFuture;
 use crate::cingulate_client::wire::{CardState as State, Record};
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::management::{ManagementPlane, PreparedConsent, Question};
+pub(crate) use crate::website_grants::website_offer::WebsiteTiming;
 use crate::website_grants::{BrowserGrantSettlement, WebsiteAnswer};
 use crate::{AcceptedBindFacts, BoundRoute, Planes};
 
@@ -155,27 +156,6 @@ impl Drop for Creating<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum WebsiteTiming {
-    InCall,
-    InAdvance,
-}
-
-impl WebsiteTiming {
-    pub(crate) fn build(
-        self,
-        body: &Value,
-        deadline: Duration,
-        requester_ref: Option<&str>,
-    ) -> Result<GrantCardRequest, crate::cingulate_client::card::NotACard> {
-        let build = match self {
-            Self::InCall => GrantCardRequest::website_access_in_call,
-            Self::InAdvance => GrantCardRequest::website_access_in_advance,
-        };
-        build(body, deadline, requester_ref, None)
-    }
-}
-
 /// File the permission snapshot under the consent service's returned id before
 /// waiting for its answer. Serializing creation prevents two calls asking about
 /// the same conversation and origins from raising separate questions.
@@ -203,10 +183,9 @@ pub(crate) async fn raise(
     } else {
         None
     };
-    let _creation = management.websites.browser_consent.creation.lock().await;
+    let _creation = management.browser_cards.creation.lock().await;
     management
-        .websites
-        .browser_consent
+        .browser_cards
         .state
         .lock()
         .unwrap()
@@ -242,7 +221,10 @@ pub(crate) async fn raise(
     };
     let kind = card.kind;
     let grant_ids = session.delivered_grant_ids(card);
-    if !question.matches_delivered_browser_grants(&grant_ids) {
+    if question
+        .browser()
+        .is_some_and(|pending| !pending.matches_delivered_browser_grants(&grant_ids))
+    {
         return Err(Ending::DeliveryFailed);
     }
     #[cfg(windows)]
@@ -255,9 +237,11 @@ pub(crate) async fn raise(
                 && card.subject == subject
                 && card.grant_ids == grant_ids
                 && crate::cingulate_client::desk::agent_website_kind(card.kind)
-                && management
-                    .websites
-                    .same_browser_offer(question, &card.elicitation_id)
+                && question.browser().is_none_or(|pending| {
+                    management
+                        .websites
+                        .same_browser_offer(pending, &card.elicitation_id)
+                })
         })
     } else {
         desk.open_card_for(live.session(), &subject)
@@ -268,8 +252,7 @@ pub(crate) async fn raise(
         #[cfg(not(windows))]
         let may_join = true;
         let completion = management
-            .websites
-            .browser_consent
+            .browser_cards
             .state
             .lock()
             .unwrap()
@@ -300,24 +283,26 @@ pub(crate) async fn raise(
         return Err(Ending::DeliveryFailed);
     }
     management
-        .websites
-        .browser_consent
+        .browser_cards
         .state
         .lock()
         .unwrap()
         .creating
         .insert(subject.clone());
     let _creating = Creating {
-        cards: &management.websites.browser_consent,
+        cards: &management.browser_cards,
         subject: subject.clone(),
     };
-    let observation = management.websites.begin_agent_website(
-        desk,
-        live.session(),
-        question,
-        &subject,
-        &grant_ids,
-    )?;
+    let observation = question
+        .browser()
+        .map(|pending| {
+            management
+                .websites
+                .begin_agent_website(desk, live.session(), pending, &subject, &grant_ids)
+                .map(|observation| observation.map(|observation| (pending, observation)))
+        })
+        .transpose()?
+        .flatten();
     #[cfg(windows)]
     let delivered_deadline_ms = saved_rebind
         .then(|| session.delivered_rebind_deadline_ms(card))
@@ -348,12 +333,12 @@ pub(crate) async fn raise(
             return Err(Ending::DeliveryFailed);
         }
     }
-    if let Some(observation) = observation {
+    if let Some((pending, observation)) = observation {
         let current = desk.raised(&ask_id).ok_or(Ending::DeliveryFailed)?;
         if let Err(ending) =
             management
                 .websites
-                .register_agent_website(question, current, observation)
+                .register_agent_website(pending, current, observation)
         {
             let _ = session.withdraw(&ask_id).await;
             return Err(ending);
@@ -371,8 +356,7 @@ pub(crate) async fn raise(
     }
     let completion = Completion::new();
     management
-        .websites
-        .browser_consent
+        .browser_cards
         .state
         .lock()
         .unwrap()
@@ -636,8 +620,7 @@ impl ConsentEffects for BrowserEffects {
         self.0.upgrade().is_some_and(|management| {
             management.profiles.uses_saved_windows_rebind(card.kind)
                 && !management
-                    .websites
-                    .browser_consent
+                    .browser_cards
                     .state
                     .lock()
                     .unwrap()
@@ -660,7 +643,7 @@ impl ConsentEffects for BrowserEffects {
                 // Include expired previews so settlement can remove them.
                 return true;
             }
-            let state = management.websites.browser_consent.state.lock().unwrap();
+            let state = management.browser_cards.state.lock().unwrap();
             state.creating.contains(&card.subject) || state.open.contains_key(&card.elicitation_id)
         })
     }
@@ -671,7 +654,7 @@ impl ConsentEffects for BrowserEffects {
         let restored =
             agent_website_kind(card.kind) && management.websites.restore_agent_website(card);
         if restored {
-            let mut state = management.websites.browser_consent.state.lock().unwrap();
+            let mut state = management.browser_cards.state.lock().unwrap();
             state
                 .open
                 .insert(card.elicitation_id.clone(), Completion::new());
@@ -704,7 +687,7 @@ impl ConsentEffects for BrowserEffects {
         };
         #[cfg(windows)]
         if management.profiles.uses_saved_windows_rebind(card.kind) {
-            let state = management.websites.browser_consent.state.lock().unwrap();
+            let state = management.browser_cards.state.lock().unwrap();
             if state.creating.contains(&card.subject) {
                 return Err(ApplyFailed(
                     "the browser card is still being recorded".into(),
@@ -715,8 +698,7 @@ impl ConsentEffects for BrowserEffects {
                 .profiles
                 .settle_saved_windows_rebind(card, ending);
             let completion = management
-                .websites
-                .browser_consent
+                .browser_cards
                 .state
                 .lock()
                 .unwrap()
@@ -728,8 +710,7 @@ impl ConsentEffects for BrowserEffects {
             });
         }
         let completion = management
-            .websites
-            .browser_consent
+            .browser_cards
             .state
             .lock()
             .unwrap()
