@@ -577,7 +577,7 @@ impl Planes {
         if let Some(rules) = email_rules {
             management.abilities.email_rules = Arc::new(rules);
             management.abilities.ability_grants =
-                crate::ability_grants::AbilityGrants::production(crate::ability::REVIEWED_BUILTINS)
+                crate::ability_grants::AbilityGrants::production()
                     .ok()
                     .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
         }

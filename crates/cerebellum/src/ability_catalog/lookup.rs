@@ -15,14 +15,7 @@ pub(crate) fn find(
     name: &str,
 ) -> Option<ResolvedPackage> {
     let catalog = super::catalog(consumer, name).ok()?;
-    read_installed(
-        catalog,
-        abilities.read_offers(),
-        name,
-        true,
-        crate::ability::REVIEWED_BUILTINS,
-    )
-    .available()
+    read_installed(catalog, abilities.read_offers(), name, true).available()
 }
 
 /// The built-in abilities that this build offers here.
@@ -33,8 +26,5 @@ pub(crate) fn builtins(abilities: &AbilityPlane) -> impl Iterator<Item = Package
 pub(crate) fn builtins_with_guides(
     abilities: &AbilityPlane,
 ) -> impl Iterator<Item = (Package, &'static str)> {
-    offered_builtins(
-        ReadOffers::new(abilities.offered(), abilities.platform),
-        crate::ability::REVIEWED_BUILTINS,
-    )
+    offered_builtins(ReadOffers::new(abilities.offered(), abilities.platform))
 }

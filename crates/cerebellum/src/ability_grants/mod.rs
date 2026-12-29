@@ -34,7 +34,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
-use crate::ability_catalog::reconcile::resolve::ReviewedBuiltins;
 use publication::{GrantCell, ProcessState, Publishing};
 use storage::Filesystem;
 
@@ -173,7 +172,6 @@ pub struct AbilityGrants {
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
     _production: Option<ProductionOwner<'static>>,
     catalog: OnceLock<Option<Weak<crate::ability_catalog::reconcile::Reconciler>>>,
-    reviewed_builtins: ReviewedBuiltins,
 }
 
 static PRODUCTION_OPEN: AtomicBool = AtomicBool::new(false);
@@ -221,18 +219,10 @@ impl AbilityGrants {
             filings: Mutex::default(),
             _production: None,
             catalog: OnceLock::new(),
-            reviewed_builtins: ReviewedBuiltins::new(""),
         }
     }
 
-    pub(crate) fn in_memory_with_reviews(reviewed_builtins: ReviewedBuiltins) -> Self {
-        Self {
-            reviewed_builtins,
-            ..Self::in_memory()
-        }
-    }
-
-    pub(crate) fn production(reviewed_builtins: ReviewedBuiltins) -> Result<Self, StoreError> {
+    pub fn production() -> Result<Self, StoreError> {
         let owner = ProductionOwner::acquire(&PRODUCTION_OPEN)?;
         let path = cerebellum_core::journal::journal_data_path(STORE_FILE)
             .map_err(|_| StoreError::DataHomeUnavailable)?;
@@ -242,7 +232,6 @@ impl AbilityGrants {
             filings: Mutex::default(),
             _production: Some(owner),
             catalog: OnceLock::new(),
-            reviewed_builtins,
         })
     }
 
@@ -261,7 +250,6 @@ impl AbilityGrants {
             filings: Mutex::default(),
             _production: None,
             catalog: OnceLock::new(),
-            reviewed_builtins: ReviewedBuiltins::new(env!("CEREBELLUM_BOUND_HOST_BUILTINS")),
         }
     }
 

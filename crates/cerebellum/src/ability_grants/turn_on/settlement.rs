@@ -594,15 +594,11 @@ impl TurnOnSettlement<'_> {
         match self.resolve {
             OfferLookup::Live(offers) => {
                 let catalog = self.grants.named_catalog(name, serving)?;
-                Ok(read_installed(
-                    catalog,
-                    offers,
-                    name,
-                    self.grants._production.is_none(),
-                    self.grants.reviewed_builtins,
+                Ok(
+                    read_installed(catalog, offers, name, self.grants._production.is_none())
+                        .available()
+                        .map(|ability| AbilityVersion::from_package(ability.package())),
                 )
-                .available()
-                .map(|ability| AbilityVersion::from_package(ability.package())))
             }
             #[cfg(test)]
             OfferLookup::Fixture(resolve) => Ok(resolve(name).available()),
