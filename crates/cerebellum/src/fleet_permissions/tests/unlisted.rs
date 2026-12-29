@@ -547,10 +547,17 @@ async fn a_request_carried_out_during_the_read_clears_its_due_confirmation_befor
         // due confirmations, but before the delivery reaches it.
         moves_to(&desk, &json!(FLEET)).await;
         let done = desk.grants.unconfirmed_removal().unwrap();
+        let expected = json!({
+            "revoke_id": "rvk_true",
+            "grant_id": row,
+            "outcome": "revoked",
+            "applied_at_ms": NOW,
+            "fleet_revoke": done.record,
+        });
         bus.ask(&row, everywhere());
         assert!(!reading.await);
         assert!(!bus.is_empty());
-        if fail_confirmation {
+        let prior_calls: &[&str] = if fail_confirmation {
             assert_eq!(bus.calls(), ["publish"]);
             assert!(bus.confirms().is_empty());
             assert_eq!(
@@ -558,22 +565,27 @@ async fn a_request_carried_out_during_the_read_clears_its_due_confirmation_befor
                 done.revoke_id
             );
             bus.fail_confirmation(false);
-            // An empty feed can now send the due store confirmation without
-            // touching the outstanding delivery.
-            let empty = FakeBus::default();
-            assert!(empty.step(stores).await);
-            assert_eq!(empty.calls(), ["publish", "published"]);
-            assert_eq!(empty.confirms()[0]["fleet_revoke"], json!(done.record));
+            // The delivery still counts as outstanding while the reader sends
+            // the store's confirmation. An empty count would end the startup
+            // drain, letting the store's wake-up take the next pass instead.
+            assert!(bus.step(stores).await);
+            assert!(!bus.is_empty());
+            &["publish", "publish", "published"]
         } else {
-            assert_eq!(bus.calls(), ["publish", "published", "ack"]);
-            assert_eq!(bus.confirms()[0]["fleet_revoke"], json!(done.record));
-        }
+            &["publish", "published", "ack"]
+        };
+        assert_eq!(bus.calls(), prior_calls);
+        assert_eq!(bus.confirms(), [expected.clone()]);
         assert!(desk.grants.unconfirmed_removal().is_none());
+        assert!(desk.grants.revoke_drain.draining());
+
         bus.fail_acknowledgement(false);
         assert!(bus.step(stores).await);
-        let confirmation = bus.confirms().pop().unwrap();
-        assert_eq!(confirmation["outcome"], "revoked");
-        assert_eq!(confirmation["fleet_revoke"], json!(done.record));
+        assert_eq!(
+            bus.calls(),
+            [prior_calls, &["publish", "published", "ack"]].concat()
+        );
+        assert_eq!(bus.confirms(), [expected.clone(), expected]);
         assert!(bus.is_empty());
     }
 }
