@@ -16,6 +16,13 @@ pub(crate) struct ResolvedWorker {
     holder: GrantHolder,
 }
 
+#[cfg(test)]
+impl ResolvedWorker {
+    pub(crate) fn inspect_binding(&self) -> (&ScopeKey, &GrantHolder) {
+        (&self.parent, &self.holder)
+    }
+}
+
 tokio::task_local! {
     // A head may end between calls, so a successful lookup must never become
     // route-wide authority. All grant readers in this call share this answer.

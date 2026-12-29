@@ -276,6 +276,9 @@ crates/cerebellum/src/module_runtime.rs conformance flow_live it
 crates/cerebellum/src/module_runtime/revokes.rs conformance flow_live it
 crates/cerebellum/src/module_runtime/shared_bus.rs conformance flow_live it
 crates/cerebellum/src/permission_scope/dispatch.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/permission_scope/dispatch_tests.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/website_access_tests.rs conformance it
+crates/cerebellum/src/website_access_tests/removed.rs conformance it
 crates/cerebellum/src/permission_scope/correlations.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
 crates/cerebellum/src/permission_scope/key.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
 crates/cerebellum/src/permissions/revoke.rs browser_own_golden browser_session_wire conformance flow_live it

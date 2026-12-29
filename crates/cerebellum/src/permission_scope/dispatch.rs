@@ -59,6 +59,10 @@ pub(crate) async fn resolve_worker(
 }
 
 #[cfg(test)]
+#[path = "dispatch_tests.rs"]
+mod dispatch_tests;
+
+#[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::{Arc, Mutex};
 

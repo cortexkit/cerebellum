@@ -1,7 +1,6 @@
 //! Both browser adapters are fakes, but requests, approval answers and input
 //! go through the production checks.
 
-use super::WebsiteAccessMode::{ByLevel, FullSite};
 use crate::agent_grants::{
     AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, BrowserTarget,
     GrantDemand, GrantHolder, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
@@ -21,6 +20,7 @@ use crate::cingulate_client::wire;
 use crate::settings::{config_apply, config_declaration, config_review, ApprovalSettings};
 use crate::tests::ScriptedConsent;
 use crate::user_browser::tests as chrome;
+use crate::website_access::WebsiteAccessMode::{ByLevel, FullSite};
 use crate::Planes;
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};

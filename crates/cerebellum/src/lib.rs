@@ -253,6 +253,8 @@ mod user_browser;
 pub mod user_browser_bridge;
 mod webp;
 mod website_access;
+#[cfg(test)]
+mod website_access_tests;
 pub mod wire;
 
 use std::collections::BTreeMap;

@@ -356,6 +356,7 @@ permission_source_origins = {
     "management.rs": ("browser_consent.rs",),
     "permission_cards.rs": ("user_browser.rs",),
     "permission_scope/dispatch.rs": ("permission_scope.rs",),
+    "permission_scope/dispatch_tests.rs": ("permission_scope/prefrontal_alias_tests.rs",),
     "permission_scope/key.rs": ("scope_watch.rs",),
     "permission_scope/correlations.rs": ("scope_watch.rs", "wire.rs"),
     "permissions/revoke.rs": ("permissions.rs",),
@@ -365,6 +366,8 @@ permission_source_origins = {
     "test_support/live_call.rs": ("ability/tests/helper_tests/offers.rs", "profile/managed/windows_rebind_pending.rs",
                                   "management_dispatch/ability_access/tests.rs", "held_browser_press_key_tests.rs"),
     "website_grants/mod.rs": ("management.rs", "tool_dispatch.rs"),
+    "website_access_tests.rs": ("website_access/acceptance_tests.rs",),
+    "website_access_tests/removed.rs": ("website_access/acceptance_tests/removed.rs",),
     "website_grants/website_offer.rs": ("browser_consent.rs",),
 }
 for path in module_sources & permission_source_origins.keys():

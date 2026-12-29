@@ -143,6 +143,4 @@ pub(crate) fn all_public_offer(
 }
 
 #[cfg(test)]
-mod acceptance_tests;
-#[cfg(test)]
 mod tests;
