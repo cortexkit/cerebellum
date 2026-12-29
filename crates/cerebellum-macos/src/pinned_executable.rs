@@ -255,6 +255,9 @@ fn sweep_stale(root: &Path, mut is_live: impl FnMut(u32, u64) -> bool) -> io::Re
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos", target_arch = "x86_64"))]
+pub(crate) use tests::run_in_signed_copy;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +322,39 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.directory).unwrap();
         }
+    }
+
+    /// The Intel linker can leave Cargo's test program unsigned. Tests that
+    /// compare the running process with a child need a signature on both.
+    /// Run just that case from a private signed copy, leaving Cargo's file and
+    /// tests of genuinely unsigned processes alone.
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    pub(crate) fn run_in_signed_copy(case: &str) -> bool {
+        const CHILD_CASE: &str = "CEREBELLUM_SIGNED_TEST_CASE";
+        if std::env::var(CHILD_CASE).as_deref() == Ok(case) {
+            return false;
+        }
+        let fixture = Fixture::new();
+        let sign = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&fixture.module)
+            .output()
+            .unwrap();
+        assert!(sign.status.success(), "{sign:?}");
+        let run = Command::new(&fixture.module)
+            .args(["--exact", case, "--format", "pretty", "--color", "never"])
+            .env(CHILD_CASE, case)
+            .output()
+            .unwrap();
+        let expected = format!("test {case} ... ok");
+        assert!(
+            run.status.success()
+                && String::from_utf8_lossy(&run.stdout)
+                    .lines()
+                    .any(|line| line == expected),
+            "signed fixture did not pass {case}: {run:?}"
+        );
+        true
     }
 
     #[test]
@@ -475,6 +511,12 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn fallback_validates_the_suspended_child_before_release() {
+        #[cfg(target_arch = "x86_64")]
+        if run_in_signed_copy(
+            "pinned_executable::tests::fallback_validates_the_suspended_child_before_release",
+        ) {
+            return;
+        }
         let fixture = Fixture::new();
         let mut pin = fixture.capture();
         pin.fallback_identity = crate::executed_image_identity(std::process::id()).ok();

@@ -1025,8 +1025,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "aarch64")]
     fn a_matching_peer_requirement_reports_its_kernel_generation() {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pinned_executable::run_in_signed_copy(
+            "peer_attestation::tests::a_matching_peer_requirement_reports_its_kernel_generation",
+        ) {
+            return;
+        }
         let peer = SocketPeer::start();
         let requirement = crate::code_signing_identity(peer.child.id(), BOUND)
             .unwrap()

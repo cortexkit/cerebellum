@@ -858,12 +858,16 @@ mod tests {
         ));
     }
 
-    /// A binary cargo just built is signed ad hoc by the linker on Apple
-    /// silicon: no team, and a requirement that names the exact build by its
-    /// cdhash. That requirement is what binds a grant for such an application.
+    /// The linker signs ad hoc on Apple silicon. On Intel the test signs a
+    /// copy instead. Neither has a team, and both must name this exact build.
     #[test]
-    #[cfg(target_arch = "aarch64")]
-    fn a_linker_signed_test_binary_reads_as_ad_hoc_bound_to_its_cdhash() {
+    fn a_test_binary_reads_as_ad_hoc_bound_to_its_cdhash() {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pinned_executable::run_in_signed_copy(
+            "code_signing::tests::a_test_binary_reads_as_ad_hoc_bound_to_its_cdhash",
+        ) {
+            return;
+        }
         let identity = code_signing_identity(std::process::id(), BOUND)
             .expect("this binary's signature reads");
         assert!(identity.signed);
