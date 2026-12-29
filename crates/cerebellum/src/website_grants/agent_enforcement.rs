@@ -29,38 +29,6 @@ impl PendingBrowserGrant {
         self.frozen_subject.is_none() || self.grant_ids() == ids
     }
 
-    #[cfg(test)]
-    pub(crate) fn freeze_browser_fixture(
-        &mut self,
-        body: &mut Value,
-        offer: crate::website_access::WebsiteAccessOffer,
-        choices: Vec<BrowserGrantChoice>,
-    ) {
-        let pending = self;
-        pending.severity = offer.severity();
-        pending.disclosed_hazards = offer.hazards().iter().copied().collect();
-        pending.choices = choices;
-        pending.frozen_subject = Some(
-            crate::permission_cards::website_subject::encode(
-                &pending.subject(),
-                pending.grant_ids(),
-                WebsiteGrantTerms {
-                    severity: pending.severity,
-                    hazards: pending.disclosed_hazards.clone(),
-                },
-                false,
-            )
-            .unwrap(),
-        );
-        *body = super::website_offer::requested_question(
-            &pending.authorized_origins,
-            &pending.disclosed_hazards,
-            pending.severity,
-            crate::consent_card::Urgency::Normal,
-            &pending.choices,
-        );
-    }
-
     pub(crate) fn bind_for_website_approval(
         &mut self,
         body: &mut Value,

@@ -430,18 +430,6 @@ impl Question {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn freeze_browser_fixture(
-        &mut self,
-        offer: crate::website_access::WebsiteAccessOffer,
-        choices: Vec<crate::website_grants::BrowserGrantChoice>,
-    ) {
-        let PreparedConsent::Browser(pending) = &mut self.prepared else {
-            panic!("expected a browser question");
-        };
-        pending.freeze_browser_fixture(&mut self.body, offer, choices);
-    }
-
     /// Turn the reply prepared before the card was raised into the reply for
     /// a card that is now waiting under `ask_id`, the id the consent service
     /// gave it. For a website permission request, the prepared reply lists
