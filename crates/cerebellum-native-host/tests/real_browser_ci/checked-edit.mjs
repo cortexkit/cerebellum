@@ -25,6 +25,10 @@ const FIELDS = {
   email: `<input id="field" type="email">`,
   password: `<input id="field" type="password">`,
   disabled: `<textarea id="field" disabled></textarea>`,
+  "read-only": `<textarea id="field" readonly></textarea>`,
+  short: `<textarea id="field" maxlength="5"></textarea>`,
+  "beside a password": `<input id="field" type="text" name="username"><input id="neighbour" type="password">`,
+  "beside a card number": `<textarea id="field"></textarea><input id="neighbour" autocomplete="cc-number">`,
   "paragraph editor": `<div id="field" contenteditable="true"><p><br></p></div>`,
 };
 // What the page does about the edit. Runs in the page's own world.
@@ -38,13 +42,15 @@ const REACTIONS = {
   "changes the text after": `field.addEventListener("input", () => write("page"))`,
   "selects something else": `field.addEventListener("beforeinput", () => select(1, 2))`,
   "removes the field": `field.addEventListener("beforeinput", () => field.remove())`,
+  // Like a page whose Send button follows only what is typed with keys.
+  "listens to keys only": `for (const type of ["keydown", "keypress", "keyup"]) field.addEventListener(type, () => { send.disabled = false; send.textContent = "Send now"; })`,
   "asks for a password": `field.addEventListener("beforeinput", () => field.setAttribute("autocomplete", "current-password"))`,
 };
 
 function pageSource(field, reaction, old) {
   return `<!doctype html><meta charset="utf-8"><style>#field { width: 400px; min-height: 60px }</style>
-    <form>${FIELDS[field]}</form><textarea id="other"></textarea><script>
-    const field = document.getElementById("field"), other = document.getElementById("other");
+    <form>${FIELDS[field]}</form><textarea id="other"></textarea><button id="send" type="button" disabled>Send</button><script>
+    const field = document.getElementById("field"), other = document.getElementById("other"), send = document.getElementById("send");
     const write = text => { if ("value" in field) field.value = text; else field.textContent = text; };
     const select = (start, end) => {
       if ("value" in field) return field.setSelectionRange(start, end, "backward");
@@ -54,12 +60,15 @@ function pageSource(field, reaction, old) {
     const value = () => "value" in field ? field.value : [...field.childNodes].reduce((text, node) => node.nodeType === 3 ? text + node.data
       : node.localName === "br" ? text + (node.nextSibling ? "\\n" : "") : text + (node.previousSibling ? "\\n" : "") + node.textContent, "").replace(/\\u00a0/g, " ");
     const events = [];
-    for (const type of ["keydown", "keypress", "beforeinput", "input", "paste"]) addEventListener(type, event => {
+    for (const type of ["keydown", "keypress", "keyup", "beforeinput", "input", "paste"]) addEventListener(type, event => {
       events.push([type, event.isTrusted, event.target.id]);
     }, true);
     if (${JSON.stringify(old)}) { write(${JSON.stringify(old)}); }
     ${REACTIONS[reaction]};
-    const state = () => ({ value: value(), other: other.value, focus: document.activeElement.id, events });
+    const caret = () => "value" in field && field.selectionStart !== null ? [field.selectionStart, field.selectionEnd, field.selectionDirection]
+      : [getSelection().anchorOffset, getSelection().focusOffset, getSelection().rangeCount];
+    const state = () => ({ value: value(), other: other.value, neighbour: document.getElementById("neighbour")?.value ?? "", caret: caret(),
+      send: [send.disabled, send.textContent], focus: document.activeElement.id, events });
   </script>`;
 }
 
@@ -155,16 +164,30 @@ function serviceSource() {
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   globalThis.fixture = {
     invoke,
-    // A tab in the background that the person hands over.
+    // The person visits the form, hands it over and returns to a different tab.
     async open(url) {
-      const { id } = await chrome.tabs.create({ url, active: false });
+      const [cover] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const { id } = await chrome.tabs.create({ url, active: true });
       for (let tries = 0; (await chrome.tabs.get(id)).status !== "complete"; tries++) {
         if (tries === 400) throw new Error("The page didn't load in 20 s");
         await pause(50);
       }
+      const [{ result: painted }] = await chrome.scripting.executeScript({
+        target: { tabId: id },
+        func: async () => {
+          for (let tries = 0; tries < 100; tries++) {
+            if (performance.getEntriesByName("first-paint", "paint").length) return true;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          return false;
+        },
+      });
+      if (!painted) throw new Error("The form never painted");
       const { tabs, epochs } = globalThis.fixtureExtension;
       await tabs.toggle(id);
       await epochs.install(id);
+      await chrome.tabs.update(cover.id, { active: true });
+      if ((await chrome.tabs.get(id)).active) throw new Error("The form is still in front");
       const tab = tabs.tabs.get(id).handle;
       const claimed = await invoke({ action: "claim_tab", tab });
       if (claimed.type !== "completed") throw new Error(JSON.stringify(claimed));
@@ -250,7 +273,10 @@ test("one checked edit enters ordinary text in Chrome", { timeout: 600_000 }, as
       navigation_guard: { load: level, action: level, settle: { ms: 1000, quiet_ms: 50 }, fail_closed_on_cancel: true, guard_popups: true },
     });
     const focus = { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } };
+    const active = () => evaluate(service, `chrome.tabs.get(${opened.id}).then(tab => tab.active)`);
+    assert.equal(await active(), false);
     const begun = await plan([focus], "begin");
+    assert.equal(await active(), false);
     assert.equal(begun.type, "completed", JSON.stringify(begun));
     if (field !== "disabled") {
       const focused = await plan([focus, { method: "DOM.focus", params: { backendNodeId: node.backendNodeId } }], "keep");
@@ -262,6 +288,7 @@ test("one checked edit enters ordinary text in Chrome", { timeout: 600_000 }, as
       edit: async (text, replace = false) => {
         const start = performance.now();
         const reply = await plan([focus, { method: "Extension.editText", params: { backendNodeId: node.backendNodeId, text, replace } }], "keep");
+        assert.equal(await active(), false, "the form stayed in the background");
         const word = reply.result?.results[1].result.result.value;
         t.diagnostic(`${field}${inFrame ? " in a frame" : ""}, page ${reaction}: ${word ?? reply.reason?.reason}, ${Math.round(performance.now() - start)} ms`);
         assert.ok(!JSON.stringify(reply).includes(text), "the reply has no text");
@@ -311,6 +338,15 @@ test("one checked edit enters ordinary text in Chrome", { timeout: 600_000 }, as
   }
 
   for (const field of ["textarea", "editable"]) {
+    await t.test(`${field}: a page that listens to keys only`, () => at({ field, reaction: "listens to keys only" }, async page => {
+      const { word, reply } = await page.edit("a draft\nin two lines");
+      const { value, events, send } = await page.state();
+      assert.equal(word, "verified", JSON.stringify(reply));
+      assert.equal(value, "a draft\nin two lines");
+      assert.deepEqual(events.filter(([type]) => type.startsWith("key")), [], "no key");
+      assert.deepEqual(send, [true, "Send"], "the button stays as it was");
+      assert.equal(await page.epoch(), 0);
+    }));
     await t.test(`${field}: a page that refuses and writes later`, () => at({ field, reaction: "refuses and writes later", old: "old" }, async page => {
       const { word, reply } = await page.edit("new text", true);
       assert.equal(word, "unconfirmed", JSON.stringify(reply));
@@ -351,13 +387,17 @@ test("one checked edit enters ordinary text in Chrome", { timeout: 600_000 }, as
     }));
   }
 
-  for (const [field, expected] of [["email", "unsupported"], ["paragraph editor", "unsupported"], ["password", "stopped"], ["disabled", "stopped"]]) {
-    await t.test(`${field}: left alone`, () => at({ field }, async page => {
-      const { word, reply } = await page.edit("new");
+  for (const [field, expected, old = ""] of [["email", "unsupported"], ["paragraph editor", "unsupported"], ["password", "stopped"],
+    ["beside a password", "unsupported", "old"], ["beside a card number", "unsupported", "old"],
+    ["short", "too_long", "old"], ["read-only", "not_writable", "old"], ["disabled", "not_writable", "old"]]) {
+    for (const replace of [false, true]) await t.test(`${field}: ${replace ? "replace" : "append"} left alone`, () => at({ field, old }, async page => {
+      const before = await page.state();
+      const { word, reply } = await page.edit(field === "short" && replace ? "newest" : "new", replace);
       assert.equal(word, expected, JSON.stringify(reply));
       assert.equal(reply.input_dispatched, false);
-      const { value, events } = await page.state();
-      assert.deepEqual([value, events], ["", []]);
+      const after = await page.state();
+      assert.deepEqual([after.value, after.events], [old, []]);
+      assert.deepEqual(after, before, "neither the selection nor anything else changed");
     }));
   }
 });

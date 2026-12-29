@@ -10,7 +10,7 @@ export const EDIT_TEXT_METHOD = "Extension.editText";
 const MAX_CHARACTERS = 10_000;
 // How long Chrome's reports of a frame's worlds may come after its answer.
 const CONTEXT_WAIT_MS = 250;
-const RESULTS = ["verified", "unsupported", "stopped", "unconfirmed"];
+const RESULTS = ["verified", "unsupported", "too_long", "not_writable", "stopped", "unconfirmed"];
 
 export function validEditText({ params, frame_id, loader_id, session_id }) {
   const { backendNodeId, text, replace } = params;

@@ -263,28 +263,84 @@ test("a field that needs keys is left alone, so that keys can follow", () => {
   }
 });
 
-test("a protected field is a stop, never a reason to send keys", () => {
-  for (const [tag, attributes, form] of [
-    ["input", { type: "password" }], ["input", { type: "text", disabled: "" }], ["textarea", { readonly: "" }], ["textarea", { inert: "" }],
-    ["textarea", { autocomplete: "billing cc-number" }], ["textarea", { name: "userPassword" }], ["div", { ...EDITABLE, id: "card_number" }],
-    ["div", { contenteditable: "false" }], ["input", { type: "text" }, { type: "password" }], ["input", { type: "text" }, { type: "text", autocomplete: "one-time-code" }],
+const SENSITIVE = [{ type: "password" }, { type: "text", autocomplete: "one-time-code" }, { type: "text", autocomplete: "section-pay cc-number" }];
+
+// A field after another control in one form, with the caret inside the old text.
+function inForm(tag, attributes, neighbour) {
+  const f = fixture();
+  const form = f.page.document.body.insert(f.page.element("form"));
+  if (neighbour) f.page.field("input", neighbour, [], form);
+  const field = f.page.field(tag, attributes, tag === "div" ? ["old"] : [], form);
+  if (tag === "div") f.page.selection.addRange(f.page.range(field.childNodes[0], 1));
+  else { field.value = "old"; field.setSelectionRange(1, 2, "backward"); }
+  const caret = () => tag === "div" ? [f.page.selection.anchorNode, f.page.selection.anchorOffset, f.page.selection.focusOffset] : field.selection;
+  const before = caret();
+  const untouched = name => {
+    assert.deepEqual([f.page.read(field), f.page.offered.length, f.page.commands], ["old", 0, 0], name);
+    assert.deepEqual(caret(), before, name);
+    assert.deepEqual(f.history(), [], name);
+  };
+  return { ...f, form, field, untouched };
+}
+
+test("an ordinary field beside a sensitive control is left to the checks for keys", () => {
+  for (const neighbour of SENSITIVE) for (const [tag, attributes] of [["input", { type: "text", name: "username" }], ["textarea", {}], ["div", EDITABLE]]) {
+    for (const replace of [false, true]) {
+      const name = JSON.stringify([tag, neighbour, replace]);
+      const { field, edit, untouched } = inForm(tag, attributes, neighbour);
+      assert.equal(edit(field, "text", replace), "unsupported", name);
+      untouched(name);
+    }
+  }
+  const other = inForm("textarea", {}, undefined);
+  const elsewhere = other.page.document.body.insert(other.page.element("form"));
+  other.page.field("input", SENSITIVE[0], [], elsewhere);
+  other.page.document.activeElement = other.field;
+  assert.equal(other.edit(other.field, "text"), "verified", "a control of another form says nothing about this field");
+});
+
+test("a protected field is a stop, never a reason to send keys, whatever stands beside it", () => {
+  for (const neighbour of [undefined, ...SENSITIVE]) for (const [tag, attributes] of [
+    ["input", { type: "password" }], ["textarea", { inert: "" }], ["textarea", { autocomplete: "billing cc-number" }],
+    ["textarea", { name: "userPassword" }], ["div", { ...EDITABLE, id: "card_number" }], ["div", { contenteditable: "false" }],
+    ["input", { type: "password", readonly: "" }], ["input", { type: "text", name: "otp", disabled: "", maxlength: "1" }],
+    ["div", { ...EDITABLE, id: "card_number", class: "ProseMirror" }],
   ]) {
-    const { page, edit } = fixture();
-    const parent = page.document.body.insert(page.element("form"));
-    if (form) page.field("input", form, [], parent);
-    const field = page.field(tag, attributes, [], parent);
-    assert.equal(edit(field, "text"), "stopped", JSON.stringify([tag, attributes, form]));
-    assert.deepEqual([page.read(field), page.offered.length, page.commands], ["", 0, 0]);
+    const name = JSON.stringify([tag, attributes, neighbour]);
+    const { field, edit, untouched } = inForm(tag, attributes, neighbour);
+    assert.equal(edit(field, "text", true), "stopped", name);
+    untouched(name);
+  }
+});
+
+test("a disabled or read-only field says so, also when Chrome took its focus", () => {
+  for (const neighbour of [undefined, SENSITIVE[0]]) for (const [tag, attributes] of [
+    ["input", { type: "text", disabled: "" }], ["textarea", { disabled: "" }], ["textarea", { readonly: "" }], ["input", { type: "email", readonly: "", maxlength: "1" }],
+  ]) for (const keepsFocus of [true, false]) {
+    const name = JSON.stringify([tag, attributes, neighbour, keepsFocus]);
+    const { page, field, edit, untouched } = inForm(tag, attributes, neighbour);
+    if (!keepsFocus) page.document.activeElement = page.document.body;
+    assert.equal(edit(field, "text", true), "not_writable", name);
+    untouched(name);
+  }
+});
+
+test("a sensitive control that appears while the page has the text ends the edit", () => {
+  for (const [tag, attributes] of [["textarea", {}], ["div", EDITABLE]]) {
+    const { page, form, field, edit } = inForm(tag, attributes, { type: "text" });
+    field.listen("beforeinput", () => form.insert(page.element("input", SENSITIVE[0])));
+    assert.equal(edit(field, "text", true), "unconfirmed");
+    assert.deepEqual([page.read(field), page.offered.length, page.commands], ["old", 1, 0]);
   }
 });
 
 test("a text longer than the field allows leaves the old text whole", () => {
-  const { page, edit } = fixture();
-  const field = page.field("textarea", { maxlength: "5" });
-  field.value = "old";
-  assert.equal(edit(field, "123456", true), "stopped");
-  assert.equal(edit(field, "123", false), "stopped");
-  assert.deepEqual([field.value, page.offered.length, page.commands], ["old", 0, 0]);
+  for (const [text, replace] of [["123456", true], ["123", false], ["12👩", false]]) {
+    const { field, edit, untouched } = inForm("textarea", { maxlength: "5" });
+    assert.equal(edit(field, text, replace), "too_long", text);
+    untouched(text);
+  }
+  const { field, edit } = inForm("textarea", { maxlength: "5" });
   assert.equal(edit(field, "12345", true), "verified");
 });
 

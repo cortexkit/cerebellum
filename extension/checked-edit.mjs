@@ -4,7 +4,10 @@
 // its steps, only the page's own event handlers can. It answers with one word and
 // never with field content:
 // - "unsupported": not a field for this; nothing was touched, so keys may follow.
-// - "stopped": the page never got the text, neither as an event nor in the field.
+// - "too_long": the field's limit is shorter than the result; nothing was touched.
+// - "not_writable": the field is disabled or read-only; nothing was touched.
+// - "stopped": another check failed before the page got the text, as an event or in
+//   the field.
 // - "verified": the field holds exactly the expected text and still has the focus.
 // - "unconfirmed": anything else once the page got the text, even if nothing was
 //   written: the page may still write it later.
@@ -18,7 +21,7 @@ export default function checkedEdit(text, replace, request) {
     const same = (a, b) => a.length === b.length && a.every((value, index) => value === b[index]);
     const focused = () => this.isConnected && this.ownerDocument === page && this.getRootNode() === root
       && page.hasFocus() && root.activeElement === this;
-    if (!(this instanceof HTMLElement) || page !== document || !observer?.ready(request) || !focused()) return "stopped";
+    if (!(this instanceof HTMLElement) || page !== document || !this.isConnected || !observer?.ready(request)) return "stopped";
 
     // The same words that make cerebellum refuse a field (classification.rs), looked
     // up again because the page may have changed the field since.
@@ -35,12 +38,19 @@ export default function checkedEdit(text, replace, request) {
     const control = this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement;
     const formOf = () => control ? this.form : this.closest("form");
     const formControls = form => form ? [...root.querySelectorAll("input,select,textarea,button")].filter(node => node.form === form) : [];
-    const protectedField = () => this.matches(":disabled") || !!this.closest("[inert]") || control && this.readOnly
-      || !control && !this.isContentEditable || [this, ...formControls(formOf())].some(sensitive)
+    const protectedField = () => sensitive(this) || !!this.closest("[inert]") || !control && !this.isContentEditable
       || [attribute(this, "name"), attribute(this, "id")].flatMap(words).some(word => names.includes(word));
+    const writable = () => !this.matches(":disabled") && !(control && this.readOnly);
+    const besideSensitive = () => formControls(formOf()).some(node => node !== this && sensitive(node));
     if (protectedField()) return "stopped";
+    // Checked before the focus, because Chrome takes the focus from a disabled field.
+    if (!writable()) return "not_writable";
+    if (!focused()) return "stopped";
 
     // From here to the selection, "unsupported" is allowed: nothing has happened yet.
+    // An ordinary field may stand beside a password or card field, for example a user
+    // name. Whether it can be typed into is decided by the checks for keys.
+    if (besideSensitive()) return "unsupported";
     for (let ancestor = root; ancestor instanceof ShadowRoot; ancestor = ancestor.host.getRootNode()) {
       // The observer can't see which element inside a closed root gets an event.
       if (ancestor.mode === "closed" || !control) return "unsupported";
@@ -98,7 +108,7 @@ export default function checkedEdit(text, replace, request) {
     const old = control ? this.value : joined(before);
     const expected = control ? (replace ? "" : old) + text : joined([(replace ? "" : old) + text]);
     // Chrome would cut the text. The old text must not go for a part of the new.
-    if (control && this.maxLength >= 0 && expected.length > this.maxLength) return "stopped";
+    if (control && this.maxLength >= 0 && expected.length > this.maxLength) return "too_long";
 
     const watched = ["type", "name", "id", "autocomplete", "readonly", "disabled", "inert", "maxlength", "contenteditable", "role",
       "placeholder", "title", "aria-label", "aria-labelledby", "aria-readonly", "aria-disabled", "inputmode", "form"];
@@ -146,7 +156,7 @@ export default function checkedEdit(text, replace, request) {
     const [start, startOffset, end, endOffset] = initial.selection;
     if (control ? start !== (selects ? 0 : old.length) || startOffset !== old.length
       : !this.contains(start) || !this.contains(end) || (start === end && startOffset === endOffset) === selects) return "stopped";
-    const unchanged = () => observer.ready(request) && focused() && !protectedField()
+    const unchanged = () => observer.ready(request) && focused() && !protectedField() && writable() && !besideSensitive()
       && same(facts(), initial.facts) && same(content(), initial.content) && same(selection(), initial.selection);
     if (!unchanged()) return "stopped";
 

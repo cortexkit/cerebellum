@@ -178,7 +178,7 @@ test("input that only the page's observer has seen yet stops the edit too", asyn
 });
 
 test("a stop is told apart from an edit that may have happened", async () => {
-  const protectedField = await fixture({ attributes: { readonly: "" } });
+  const protectedField = await fixture({ attributes: { autocomplete: "cc-number" } });
   const stopped = await protectedField.edit();
   assert.deepEqual([value(stopped), stopped.input, protectedField.field.value, protectedField.page.offered.length], ["stopped", false, "", 0]);
 
@@ -200,6 +200,18 @@ test("a stop is told apart from an edit that may have happened", async () => {
   assert.deepEqual([value(unconfirmed), unconfirmed.input], ["unconfirmed", true]);
   assert.equal(JSON.stringify(unconfirmed.reply).includes("own"), false);
   for (const f of [protectedField, refused, changed]) assert.equal(f.edits().length, 1);
+});
+
+test("a field that can't take the text says why, and nothing counts as sent", async () => {
+  for (const [attributes, word] of [[{ maxlength: "2" }, "too_long"], [{ readonly: "" }, "not_writable"], [{ disabled: "" }, "not_writable"]]) {
+    const f = await fixture({ attributes });
+    const outcome = await f.edit({ text: "private words" });
+    assert.deepEqual([value(outcome), outcome.input], [word, false], String(outcome.error));
+    assert.deepEqual(Object.keys(outcome.reply.results[1].result.result), ["value"], "no length or other detail");
+    assert.equal(JSON.stringify(outcome.reply).includes("private words"), false);
+    assert.deepEqual([f.edits().length, f.field.value, f.page.offered.length, f.page.commands], [1, "", 0, 0]);
+    assert.equal(f.chrome.calls.some(([name, , method]) => name === "cdp" && method.startsWith("Input.")), false);
+  }
 });
 
 test("an answer that isn't the function's own means an unknown outcome, never a second edit", async () => {
