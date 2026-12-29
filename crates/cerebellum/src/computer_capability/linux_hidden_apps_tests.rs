@@ -148,6 +148,35 @@ async fn a_blocked_running_app_keeps_its_refusal_for_full_and_partial_names() {
     }
 }
 
+#[test]
+fn a_full_name_shared_by_two_running_instances_is_ambiguous() {
+    let app = |pid| semantic::Application {
+        name: "Semantic Editor".into(),
+        pid,
+        proof: Ok(VerifiedApp {
+            generation: ProcessGeneration {
+                pid,
+                boot_id: [0; 16],
+                start_ticks: 1,
+            },
+            exe_device: 1,
+            exe_inode: 1,
+            path: "/usr/bin/semantic-editor".into(),
+            subject: "dpkg:semantic-editor".into(),
+        }),
+        grant: Some(ProcessGrant {
+            pid,
+            bundle_identity: "dpkg:semantic-editor".into(),
+            process_generation_evidence: "fixture".into(),
+        }),
+    };
+    let apps = [app(10), app(11)];
+
+    let refusal = select_inventory_app(&apps, "Semantic Editor", false).unwrap_err();
+    assert_eq!(refusal["outcome"], "ambiguous", "{refusal}");
+    assert_eq!(refusal["reason"], "ambiguous_app", "{refusal}");
+}
+
 fn packaged_proof(pid: u32) -> Result<VerifiedApp, IdentityRefusal> {
     fixture_proof(pid).map(|app| VerifiedApp {
         subject: "dpkg:gnome-clocks".into(),
@@ -178,12 +207,7 @@ async fn an_open_app_is_found_by_the_name_of_its_package() {
     )
     .await;
     assert!(state_text(&read).contains("Message"), "{read}");
-    let qualified = wire(
-        &planes,
-        "read_state",
-        json!({"target":"dpkg:gnome-clocks"}),
-    )
-    .await;
+    let qualified = wire(&planes, "read_state", json!({"target":"dpkg:gnome-clocks"})).await;
     assert!(state_text(&qualified).contains("Message"), "{qualified}");
     let other = wire(&planes, "read_state", json!({"target":"gnome-clock"})).await;
     assert_eq!(other["outcome"], "no_running_app_named", "{other}");
