@@ -21,7 +21,7 @@ function withheldAddress(tab) {
   return tab;
 }
 
-export function fakeChrome({ documentAgeMs, os = "linux", wallFractionMs } = {}) {
+export function fakeChrome({ documentAgeMs, os = "linux", wallFractionMs, pageGlobals } = {}) {
   const calls = [];
   const tabData = new Map([[1, { id: 1, windowId: 3, groupId: -1, active: true }], [2, { id: 2, windowId: 3, groupId: -1, active: false }]]);
   const groups = new Map();
@@ -291,7 +291,7 @@ export function fakeChrome({ documentAgeMs, os = "linux", wallFractionMs } = {})
       const key = `${options.target.tabId}:${frameId}`;
       const existing = sentinels.get(key)?.send("sample");
       if (existing?.enabled) { observations.set(key, existing); return []; }
-      const observer = sentinel({ documentAgeMs, wallFractionMs, documentId: `doc-${++nextDocument}`, onInteraction: message => {
+      const observer = sentinel({ globals: pageGlobals, documentAgeMs, wallFractionMs, documentId: `doc-${++nextDocument}`, onInteraction: message => {
         observations.set(key, message);
         chrome.runtime.onMessage.emit(message, { id: chrome.runtime.id, tab: { id: options.target.tabId }, frameId });
       } });

@@ -1,3 +1,4 @@
+import { ExtensionContexts } from "./edit-text.mjs";
 import { commandFailed } from "./command-errors.mjs";
 import { bounded, Refusal } from "./errors.mjs";
 
@@ -44,10 +45,13 @@ export class Frames {
     this.sessions = new Map();
     this.pending = new Set();
     this.failures = new Set();
+    this.contexts = new ExtensionContexts(chrome.runtime.id);
     this.listener = (source, method, params) => {
       if (source.tabId !== state.tabId || source.sessionId && ![...this.sessions.values()].some(session => session.sessionId === source.sessionId)) return;
+      this.contexts.note(source, method, params);
       if (method === "Target.detachedFromTarget") {
         this.navigationGuard?.forget(params.sessionId);
+        this.contexts.forget(params.sessionId);
         for (const [id, session] of this.sessions) if (session.sessionId === params.sessionId) this.sessions.delete(id);
         return;
       }
@@ -104,7 +108,10 @@ export class Frames {
   }
 
   async start() { await this.autoAttach({ tabId: this.state.tabId }); }
-  close() { this.chrome.debugger.onEvent.removeListener(this.listener); }
+  close() {
+    this.chrome.debugger.onEvent.removeListener(this.listener);
+    this.contexts.clear();
+  }
 
   async navigation() {
     try { return await bounded(this.chrome.webNavigation.getAllFrames({ tabId: this.state.tabId }), "reply"); }

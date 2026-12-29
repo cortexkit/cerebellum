@@ -4,6 +4,7 @@ import { MARK_ACK_MS, observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, DETACH_MS, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
 import { CHOOSE_OPTION, LABELLED_CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "./runtime-functions.mjs";
+import { EDIT_TEXT_METHOD, prepareEditText, runEditText, validEditPlan } from "./edit-text.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
@@ -85,7 +86,7 @@ function isFocusTraversalPair(down, up) {
     && isTab(down.params) && isTab(up.params);
 }
 
-export function validatePlan(plan, boundNativeSelect = true, pressGuard = true) {
+export function validatePlan(plan, boundNativeSelect = true, pressGuard = true, editText = true) {
   if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold", "leave_extension_frame"]) || plan.version !== 2) throw new Refusal("invalid_plan");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
@@ -105,7 +106,8 @@ export function validatePlan(plan, boundNativeSelect = true, pressGuard = true) 
       // Chrome can expose an empty loader before a document commits. Preserve
       // top-level reads; frame resolution still rejects such a scope for input.
       if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan");
-      classifyCommand(command, boundNativeSelect, pressGuard);
+      if (classifyCommand(command, boundNativeSelect, pressGuard, editText) === "input" && command.method === EDIT_TEXT_METHOD
+          && !validEditPlan(plan, FOCUS_EMULATION)) throw new Refusal("invalid_command");
       const { method, params } = command;
       if (params.clickTarget?.approvedBackendNodeId !== undefined) {
         const release = plan.commands[index + 1];
@@ -576,9 +578,10 @@ export class Agent {
   async prepare(route, command, epoch) {
     const boundNativeSelect = this.contract.has(43);
     const revision45 = this.contract.has(45);
-    const plan = validatePlan(command, boundNativeSelect, revision45);
+    const revision46 = this.contract.has(46);
+    const plan = validatePlan(command, boundNativeSelect, revision45, revision46);
     for (const item of plan.commands ?? []) await verifyRuntime(item);
-    const state = { plan, boundNativeSelect, revision45, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
+    const state = { plan, boundNativeSelect, revision45, revision46, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
     this.active.add(state);
     try {
       this.alive(state);
@@ -1364,15 +1367,16 @@ export class Agent {
     let readObservation = null;
     let preSampleAttempted = false;
     let readFailure;
-    const hasInput = state.plan.commands.some(command => classifyCommand(command, state.boundNativeSelect, state.revision45) === "input");
+    const hasInput = state.plan.commands.some(command => classifyCommand(command, state.boundNativeSelect, state.revision45, state.revision46) === "input");
     // A focus result can authorize later input, but taking the sample is not input.
     const needsInputBaseline = hasInput || state.plan.commands.some(command => [HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD].includes(command.method));
     const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
     // The steps of one input follow each other at once: a page that isn't drawn by then refuses them.
-    const drawsFirst = !state.plan.commands.some(command => FRAME_INPUT_METHODS.has(command.method));
+    const needsPaint = command => FRAME_INPUT_METHODS.has(command.method) || command.method === EDIT_TEXT_METHOD;
+    const drawsFirst = !state.plan.commands.some(needsPaint);
     const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
-    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect, state.revision45) === "read");
+    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect, state.revision45, state.revision46) === "read");
     const baseline = this.baselines.get(state.tabId);
     probeReadDiagnostic("plan_baseline", { tabId: state.tabId, hasInput, hasRead, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, commandCount: state.plan.commands.length });
     if (needsInputBaseline && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
@@ -1408,7 +1412,7 @@ export class Agent {
         previousCapture = undefined;
         continue;
       }
-      const kind = classifyCommand(command, state.boundNativeSelect, state.revision45);
+      const kind = classifyCommand(command, state.boundNativeSelect, state.revision45, state.revision46);
       const labelledOption = state.revision45 && command.method === NATIVE_SELECT_METHOD;
       const checkInput = kind === "input" || focusCheck || clearState;
       const rootRead = kind === "read" && !needsInputBaseline;
@@ -1455,7 +1459,7 @@ export class Agent {
         const click = discharged?.startsWith("mouse:") && pressed && pressed.target.sessionId === target.sessionId && pressed.params.x === command.params.x && pressed.params.y === command.params.y
           ? await this.observeClickRelease(state, target, scope) : null;
         const paintKey = JSON.stringify([target.sessionId, scope?.frame.frame_id, scope?.frame.loader_id]);
-        const checkPaint = FRAME_INPUT_METHODS.has(command.method) && !paintedFrames.has(paintKey);
+        const checkPaint = needsPaint(command) && !paintedFrames.has(paintKey);
         if (checkPaint) {
           // The waiting plan ran before Rust's live hit and classification
           // checks. Here, if the frame has not painted yet, refuse rather than
@@ -1488,6 +1492,8 @@ export class Agent {
         const lineBreak = command.method === "Input.dispatchKeyEvent" && isNeutralEditorKey(command.params) && command.params.commands[0] === "insertLineBreak";
         if (focusBackendNodeId !== undefined) command = { ...command, params: keyboardParams };
         if (pressed?.focusBackendNodeId !== undefined) command = { ...command, params: pressed.params };
+        const editsText = command.method === EDIT_TEXT_METHOD;
+        let editField;
         const markedInput = isMarkedInput(command.method);
         const stampedInput = FRAME_INPUT_METHODS.has(command.method);
         if (stampedInput) await this.waitForInputStamp(state, frameId);
@@ -1531,6 +1537,7 @@ export class Agent {
             const { mappings } = await state.frames.read();
             pressGuard = await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
           }
+          if (current && editsText) editField = await prepareEditText(state.frames, scope, planned);
           if (current && focusBackendNodeId !== undefined) {
             if (lineBreak) {
               const targetKind = await frameLineBreakTarget(state.frames, scope, planned, focusBackendNodeId);
@@ -1570,7 +1577,7 @@ export class Agent {
           }
           if (!current) {
             this.tabs.custodyChanged();
-            if (retryingHint || ((clickTarget || focusBackendNodeId !== undefined) && groupChecks >= 2)) throw new Refusal("interaction_epoch_changed");
+            if (retryingHint || ((clickTarget || editsText || focusBackendNodeId !== undefined) && groupChecks >= 2)) throw new Refusal("interaction_epoch_changed");
             const remaining = Math.floor(state.replyDeadline - performance.now());
             if (remaining <= 0) throw navigationGuardBusy();
             await bounded(popups.rearm(), "reply", remaining);
@@ -1604,6 +1611,7 @@ export class Agent {
           continue;
         }
         if (clickTarget) command = { ...command, params: mouseParams };
+        editField?.current();
         inputMark?.dispatched();
         const priorInput = state.input;
         if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
@@ -1637,6 +1645,19 @@ export class Agent {
             state.input = priorInput;
             throw new Refusal("type_clear_not_ready", undefined, { input_dispatched: state.input });
           }
+          result = { result: { value } };
+        } else if (editsText) {
+          popups?.noteInput();
+          let value;
+          try {
+            value = await runEditText(this.chrome, target, editField, command.params, inputMark.request);
+          } finally {
+            inputMark.close();
+            inputMark = undefined;
+            popups?.noteInput();
+          }
+          // The function itself says that the page never got the text.
+          if (["unsupported", "stopped"].includes(value)) state.input = priorInput;
           result = { result: { value } };
         } else if (command.method === "Extension.settle") {
           result = await settlePage(this.chrome, target, command.params, () => this.guard(state),
@@ -1703,7 +1724,8 @@ export class Agent {
           }
           if (receipt === "unseen") result = { ...result, press_guard: "unseen" };
         }
-        const readbackNode = command.method === "Input.insertText" || isCharInput(command) ? focusBackendNodeId : pressed?.focusBackendNodeId;
+        const readbackNode = command.method === "Input.insertText" || isCharInput(command) ? focusBackendNodeId
+          : editsText && result.result.value === "verified" ? command.params.backendNodeId : pressed?.focusBackendNodeId;
         if (readbackNode !== undefined) {
           let confirmed = false;
           try {

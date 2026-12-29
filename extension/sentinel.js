@@ -1,5 +1,7 @@
 // This isolated-world observer stays alive between debugger attachments. It never
-// reads page text, field values or URLs.
+// reads page text, field values or URLs. checked-edit.mjs, which runs in this
+// same isolated world, reads the one field it edits and asks here for the
+// attribution of its edit.
 (() => {
   const previous = globalThis.__ckAgentSentinel;
   try {
@@ -195,6 +197,14 @@
     && (event.type !== "input" || !expected.requiresBeforeInput || (anchor.beforeInput && !anchor.beforeInput.defaultPrevented))
     && (!expected.inputTypes || expected.inputTypes.includes(event.inputType ?? null))
     && (expected.data === undefined || event.data === expected.data);
+  // A checked edit runs in one synchronous task, between `run` below setting and
+  // clearing `target`. No event of the person can arrive in that time, so a
+  // trusted `input` on that element is the edit's own.
+  const checkedEdit = event => {
+    const target = activeMark?.edit?.target;
+    return !!target && performance.now() < activeMark.expires && event.type === "input"
+      && typeof event.inputType === "string" && event.composedPath()[0] === target;
+  };
   const match = event => {
     if (activeMark && performance.now() >= activeMark.expires) dropMark();
     const mark = activeMark;
@@ -247,8 +257,15 @@
     // change comes with a trusted `click`, or the press or key before it, and
     // those count. So this event alone says nothing about a person.
     if (event.type === "input" && toggle(event.composedPath?.()[0] ?? event.target)) return;
+    const edit = activeMark?.edit;
+    const own = checkedEdit(event);
+    // Chrome sends an `input` for every line of the edit. A run of them is one
+    // entry, so that many lines can't push the person's events out of the history.
+    if (own && edit.recorded === sequence) return;
     sequence += 1;
-    const outcome = match(event);
+    const outcome = own ? { agent: activeMark.id } : match(event);
+    if (own) edit.recorded = sequence;
+    else if (edit?.target) edit.mixed = true;
     // Matching fields and element references die with the mark. History keeps
     // only the fact that a declared event was consumed or, for the probe, the
     // closed code and stamp offset of the rule it missed, never the event's data.
@@ -282,7 +299,7 @@
       const valid = Number.isFinite(stamp) && stamp > stampWindowMs && wall - wallStamp >= MIN_STAMP_BACKDATE_MS
         && (!lastStamp || wallStamp - lastStamp.wallStamp >= stampWindowMs + lastStamp.stampWindowMs + 1);
       if (valid) lastStamp = { wallStamp, stampWindowMs };
-      const mark = { id: message.mark, stamp: valid ? stamp : undefined, stampWindowMs, expectations: message.expectations, pageEdits: message.pageEdits === true, expires: age + MARK_LIFE_MS };
+      const mark = { id: message.mark, stamp: valid ? stamp : undefined, stampWindowMs, expectations: message.expectations, pageEdits: message.pageEdits === true, edit: message.edit === true ? { sequence } : undefined, expires: age + MARK_LIFE_MS };
       activeMark = mark;
       mark.timer = setTimeout(() => { if (activeMark === mark) dropMark(); }, MARK_LIFE_MS);
       reply({ ...observation(), age, mark: mark.id, stampAccepted: valid });
@@ -291,7 +308,27 @@
     if (message.operation === "disable") teardown();
     reply(observation());
   };
-  const state = { isAlive };
+  // The page can't reach this world, and the mark's identity comes only from the
+  // extension's own call. `ready` holds until an edit has used the mark, and only
+  // while nothing at all was observed since the mark was acknowledged.
+  const ready = ({ mark, documentId: expected, sequence: at } = {}) => {
+    const edit = isAlive() && activeMark?.id === mark ? activeMark.edit : undefined;
+    return !!edit && !edit.used && performance.now() < activeMark.expires
+      && expected === documentId && at === sequence && edit.sequence === sequence;
+  };
+  // Returns undefined without running `write` if the mark doesn't allow it.
+  // Otherwise returns whether every event of the write was the write's own.
+  const run = (request, target, write) => {
+    if (!ready(request)) return undefined;
+    const mark = activeMark;
+    const { edit } = mark;
+    edit.used = true;
+    edit.target = target;
+    try { write(); } finally { edit.target = undefined; }
+    return isAlive() && activeMark === mark && performance.now() < mark.expires
+      && !edit.mixed && edit.recorded === sequence;
+  };
+  const state = { isAlive, edit: { ready, run } };
   globalThis.__ckAgentSentinel = state;
   if (!isAlive()) return;
   try {

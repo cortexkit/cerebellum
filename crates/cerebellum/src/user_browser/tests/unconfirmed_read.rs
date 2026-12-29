@@ -35,6 +35,15 @@ fn releases_mouse(commands: &[Value]) -> bool {
 }
 
 impl AfterClick {
+    /// Refuse the plan with `step` for `reason`, although its input was sent.
+    pub(super) fn refuse_after(step: &'static str, reason: &'static str) -> Self {
+        Self {
+            step: Some(step),
+            refusal: Some(reason),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn replace_child(
         &mut self,
         commands: &[Value],
@@ -265,27 +274,30 @@ async fn a_click_plan_that_fails_after_sending_reports_what_changed_under_the_sa
 /// result.
 #[tokio::test]
 async fn a_replaced_top_page_is_read_once() {
-    let fixture = Fixture::new();
-    let (tab, page, _) = ready(&fixture).await;
-    {
-        let tab = tab.clone();
-        let mut state = fixture.state.lock().unwrap();
-        state.after_click.step = Some("char");
-        state.after_click.refusal = Some("observer_unavailable");
-        state.after_click.then = Some(Box::new(move |state| {
-            state.tabs.get_mut(&tab).unwrap().loader += 1;
-            state.observer_unavailable_reads = 1;
-        }));
+    for (revision, step) in [(45, "char"), (EXTENSION_REVISION, edit_text::METHOD)] {
+        let fixture = Fixture::new();
+        fixture.state.lock().unwrap().extension_revision = Some(Some(revision));
+        let (tab, page, _) = ready(&fixture).await;
+        {
+            let tab = tab.clone();
+            let mut state = fixture.state.lock().unwrap();
+            state.after_click.step = Some(step);
+            state.after_click.refusal = Some("observer_unavailable");
+            state.after_click.then = Some(Box::new(move |state| {
+                state.tabs.get_mut(&tab).unwrap().loader += 1;
+                state.observer_unavailable_reads = 1;
+            }));
+        }
+        let typing = json!({"browser":"user","action":"type","tab":tab,"ref":reference(&page,"Message"),"text":"hello"});
+        let (reply, _) = fixture.call(1, typing, "allow_30m").await;
+        assert_page(&reply);
+        assert_eq!(reply["state_report"], "replacement", "{reply}");
+        assert_eq!(main_captures(&fixture), 1);
+        let (clicked, _) = fixture
+            .call(1, click(&tab, &reply, &reference(&reply, "Go")), "deny")
+            .await;
+        assert_eq!(clicked["outcome"], "ok", "{clicked}");
     }
-    let typing = json!({"browser":"user","action":"type","tab":tab,"ref":reference(&page,"Message"),"text":"hello"});
-    let (reply, _) = fixture.call(1, typing, "allow_30m").await;
-    assert_page(&reply);
-    assert_eq!(reply["state_report"], "replacement", "{reply}");
-    assert_eq!(main_captures(&fixture), 1);
-    let (clicked, _) = fixture
-        .call(1, click(&tab, &reply, &reference(&reply, "Go")), "deny")
-        .await;
-    assert_eq!(clicked["outcome"], "ok", "{clicked}");
 }
 
 /// The page looks the same right after the click. That is no evidence that the

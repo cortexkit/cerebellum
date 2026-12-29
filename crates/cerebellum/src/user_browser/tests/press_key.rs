@@ -120,7 +120,7 @@ async fn user_native_multiline_enter_needs_edit() {
 #[tokio::test]
 async fn keyboard_input_rechecks_native_focus_after_a_passing_probe() {
     for action in ["type", "press_key"] {
-        let fixture = Fixture::new();
+        let fixture = type_replacement::with_keys(Fixture::new());
         let tab = fixture.claim(1).await;
         let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
         let target = reference(&snapshot, "Message");
@@ -196,7 +196,7 @@ async fn keyboard_input_without_focus_readback_is_sent_but_not_confirmed() {
 
 #[tokio::test]
 async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
-    let fixture = Fixture::new();
+    let fixture = type_replacement::with_keys(Fixture::new());
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"hello"}), "allow_30m").await;

@@ -635,9 +635,9 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":ORIGIN}));
     {
         let mut state = fixture.state.lock().unwrap();
-        assert_eq!(state.inputs, CLEARED_TYPING);
+        assert_eq!(state.inputs, CHECKED_TYPING);
         assert_eq!(state.typed_value, "sample");
-        let chars = state
+        let edits = state
             .commands
             .iter()
             .flat_map(|plan| {
@@ -647,15 +647,13 @@ async fn public_browse_and_named_site_edit_remain_independent() {
                     .flatten()
                     .map(move |step| (plan, step))
             })
-            .filter(|(_, step)| type_replacement::is_char(step))
+            .filter(|(_, step)| step["method"] == edit_text::METHOD)
             .collect::<Vec<_>>();
-        let expected = ["s", "a", "m", "p", "l", "e"];
-        assert_eq!(chars.len(), expected.len());
-        for ((plan, step), text) in chars.iter().zip(expected) {
-            assert!(std::ptr::eq(*plan, chars[0].0));
-            assert_eq!(plan["tab"], tab);
-            assert_eq!(step["params"]["text"], text);
-        }
+        let [(plan, step)] = edits[..] else {
+            panic!("one edit: {edits:?}");
+        };
+        assert_eq!(plan["tab"], tab);
+        assert_eq!(step["params"]["text"], "sample");
         let document = state.tabs.get_mut(&tab).unwrap();
         assert_eq!(document.url, format!("{ORIGIN}/"));
         document.url = format!("{OTHER}/");
@@ -673,7 +671,7 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(cards.len(), 1, "the other origin needs its own Edit grant");
     assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":OTHER}));
     let state = fixture.state.lock().unwrap();
-    assert_eq!(state.inputs, CLEARED_TYPING);
+    assert_eq!(state.inputs, CHECKED_TYPING);
     assert!(!state.commands[before_denial..]
         .iter()
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
@@ -1405,7 +1403,7 @@ fn text_posts(fixture: &Fixture) -> usize {
         .unwrap()
         .inputs
         .iter()
-        .filter(|method| *method == "Input.dispatchKeyEvent(char)")
+        .filter(|method| *method == edit_text::METHOD)
         .count()
 }
 
@@ -1739,6 +1737,38 @@ async fn revoking_the_approved_successor_before_dispatch_stops_all_input() {
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
 
+/// The fourth read of the page's elements is the last check before the text goes
+/// out, after the field got the focus.
+#[tokio::test]
+async fn revoking_the_approval_during_the_last_check_stops_the_text() {
+    let (store, clock) = store_at(T + 2);
+    let earlier = earlier_browse_receipt(&store).await;
+    let fixture = recovered(&store, &earlier);
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "deny").await;
+    *fixture.site.clock.lock().unwrap() = Some(clock);
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    fixture.state.lock().unwrap().pause_flattened_reply = Some(PauseFlattenedReply {
+        until: 4,
+        observed: observed.clone(),
+        resume: resume.clone(),
+    });
+    let held = fixture.start_arbitrated(type_message(&tab, &snapshot));
+    tokio::time::timeout(HANG_GUARD, observed.notified())
+        .await
+        .unwrap();
+    assert_eq!(fixture.state.lock().unwrap().inputs, ["DOM.focus"]);
+    let approval = rows(&store).pop().unwrap();
+    assert!(store.revoke(&approval.id, store.now_ms()).unwrap());
+    resume.notify_one();
+    let reply = fixture.finish(held).await;
+    assert_ne!(reply["outcome"], "ok", "{reply}");
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.inputs, ["DOM.focus"], "{reply}");
+    assert!(!state.commands.iter().any(edit_text::needed));
+}
+
 #[tokio::test]
 async fn only_the_last_site_holder_can_save_detach_proof() {
     const ID: &str = "el_shared_site";
@@ -1994,7 +2024,7 @@ async fn rollback_writer_browse_does_not_authorize_typing_but_mixed_public_edit_
         if types {
             assert_eq!(reply["outcome"], "ok", "{reply}");
             assert!(cards.is_empty());
-            assert_eq!(fixture.state.lock().unwrap().inputs, CLEARED_TYPING);
+            assert_eq!(fixture.state.lock().unwrap().inputs, CHECKED_TYPING);
         } else {
             assert_eq!(reply["reason"], "consent_declined", "{reply}");
             assert_eq!(cards.len(), 1);
@@ -2385,7 +2415,7 @@ async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no
     assert_eq!(rows(&store)[0].max_level, 4);
     let (typed, _) = fixture.call(1, type_message(&tab, &snapshot), "deny").await;
     assert_eq!(typed["outcome"], "ok", "{typed}");
-    assert_eq!(fixture.state.lock().unwrap().inputs, CLEARED_TYPING);
+    assert_eq!(fixture.state.lock().unwrap().inputs, CHECKED_TYPING);
 }
 
 #[tokio::test]
@@ -2472,7 +2502,7 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
             assert_eq!(still_live["outcome"], "ok", "{still_live}");
             assert_eq!(rows(&store), granted);
         }
-        assert_eq!(fixture.state.lock().unwrap().inputs, CLEARED_TYPING);
+        assert_eq!(fixture.state.lock().unwrap().inputs, CHECKED_TYPING);
     }
 }
 
@@ -3274,7 +3304,7 @@ async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_res
         }
         assert_eq!(
             fixture.state.lock().unwrap().inputs,
-            CLEARED_TYPING,
+            CHECKED_TYPING,
             "{form}"
         );
     }

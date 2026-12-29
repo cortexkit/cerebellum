@@ -3,7 +3,7 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../sentinel.js", import.meta.url), "utf8");
 
-export function sentinel({ documentId = "document-one", onInteraction = () => {}, randomUUIDAvailable = true, documentAgeMs = 60000, wallFractionMs = 0 } = {}) {
+export function sentinel({ documentId = "document-one", onInteraction = () => {}, randomUUIDAvailable = true, documentAgeMs = 60000, wallFractionMs = 0, globals = {} } = {}) {
   const handlers = new Map();
   const runtimes = [];
   let clock = 0;
@@ -72,6 +72,7 @@ export function sentinel({ documentId = "document-one", onInteraction = () => {}
     },
     removeEventListener(type, fn) { handlers.get(type)?.delete(fn); },
     chrome: { runtime: runtime() },
+    ...globals,
   };
   vm.createContext(context);
   const install = ({ reload = false } = {}) => {
@@ -92,6 +93,8 @@ export function sentinel({ documentId = "document-one", onInteraction = () => {}
       for (const fn of [...(handlers.get(event.type) ?? [])]) fn(event);
       return event;
     },
+    // Calls a function of the extension in this world, as Runtime.callFunctionOn does.
+    call(declaration, self, ...args) { sync(); return vm.runInContext(`(${declaration})`, context).apply(self, args); },
     // Chrome 152 and later convert a CDP stamp at dispatch with the live wall
     // and monotonic clocks, unrounded, so the event's timeStamp is the stamp
     // minus the current wall-to-monotonic offset.
