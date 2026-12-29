@@ -33,10 +33,34 @@ fn a_refusal_names_the_program_as_macos_lists_it() {
         ("bin/ck-cerebellum", "ck-cerebellum"),
         ("Contents/MacOS/ck-cerebellum", "ck-cerebellum"),
         ("Tools.app/ck-cerebellum", "ck-cerebellum"),
+        ("Other.app/Contents/MacOS/ck-cerebellum", "ck-cerebellum"),
     ] {
         let program = std::path::PathBuf::from(format!("{home}/{program}"));
         assert_eq!(super::permissions::listed_name(&program), name);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refusal_names_the_app_behind_the_installed_launch_link() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let home = cortexkit_test_support::ScratchDir::new("permission-app-name");
+    let bin = home.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let link = bin.join("ck-cerebellum");
+    let app = "apps/cerebellum/Browser and Computer Use.app/Contents/MacOS/ck-cerebellum";
+    let program = home.path().join(app);
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::write(&program, b"").unwrap();
+    symlink(format!("../{app}"), &link).unwrap();
+
+    assert_eq!(
+        super::permissions::listed_name(&link),
+        "Browser and Computer Use"
+    );
+    fs::remove_file(program).unwrap();
+    assert_eq!(super::permissions::listed_name(&link), "ck-cerebellum");
 }
 
 fn context(state: PermissionLiveness) -> CapabilityAdvertisementContext {

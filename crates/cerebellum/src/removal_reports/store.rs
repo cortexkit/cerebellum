@@ -18,6 +18,10 @@ const FORMAT: u32 = 1;
 #[derive(Deserialize)]
 struct Document {
     format: u32,
+    // Older writers omit this on every save. After an undo, assume the queue
+    // can contain contact names, even where a name looks like a chat count.
+    #[serde(default)]
+    chat_counts_only: bool,
     reports: VecDeque<Report>,
 }
 
@@ -32,8 +36,8 @@ impl Store {
         // Keep the queue outside the portable journal so a restore on another
         // computer does not announce a removal made on this one.
         let path = directory.join("removal-reports/removal-reports.json");
-        let (path, reports) = match load(&path) {
-            Ok(reports) => (Some(path), reports),
+        let (path, reports, redacted) = match load(&path) {
+            Ok((reports, redacted)) => (Some(path), reports, redacted),
             Err(_) => {
                 // If the unreadable file can't be put aside, keep reports in
                 // memory rather than write over evidence of a bad file.
@@ -42,13 +46,17 @@ impl Store {
                         fs::rename(&path, path.with_extension(format!("corrupt.{id}"))).is_ok()
                     })
                     .map(|_| path);
-                (path, VecDeque::new())
+                (path, VecDeque::new(), false)
             }
         };
-        Self {
+        let store = Self {
             path,
             reports: Mutex::new(reports),
+        };
+        if redacted {
+            store.save(&store.reports.lock().unwrap());
         }
+        store
     }
 
     pub(super) fn append(&self, reports: impl IntoIterator<Item = Report>, now: u64) -> bool {
@@ -96,10 +104,12 @@ impl Store {
             #[derive(Serialize)]
             struct Stored<'a> {
                 format: u32,
+                chat_counts_only: bool,
                 reports: &'a VecDeque<Report>,
             }
             let bytes = serde_json::to_vec(&Stored {
                 format: FORMAT,
+                chat_counts_only: true,
                 reports,
             })
             .expect("queued reports always serialize");
@@ -108,9 +118,11 @@ impl Store {
     }
 }
 
-fn load(path: &Path) -> io::Result<VecDeque<Report>> {
+fn load(path: &Path) -> io::Result<(VecDeque<Report>, bool)> {
     let file = match fs::File::open(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(VecDeque::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((VecDeque::new(), false))
+        }
         opened => opened?,
     };
     let mut bytes = Vec::new();
@@ -118,11 +130,17 @@ fn load(path: &Path) -> io::Result<VecDeque<Report>> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(io::Error::other("removal reports are too large"));
     }
-    let document: Document = serde_json::from_slice(&bytes)?;
+    let mut document: Document = serde_json::from_slice(&bytes)?;
     if document.format != FORMAT {
         return Err(io::Error::other("unknown removal report format"));
     }
-    Ok(document.reports)
+    let mut redacted = false;
+    if !document.chat_counts_only {
+        for report in &mut document.reports {
+            redacted |= report.redact_legacy_reduction();
+        }
+    }
+    Ok((document.reports, redacted))
 }
 
 fn prune(reports: &mut VecDeque<Report>, now: u64) {

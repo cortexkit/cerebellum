@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-fda"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cerebellum-ability",
  "cerebellum-macos",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-host"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde_json",
  "wasmi",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-pim"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cerebellum-ability",
  "cerebellum-macos",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-bridge-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "cerebellum-linux",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-computer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "cerebellum-core",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cerebellum-macos",
  "cerebellum-windows",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-linux"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jpeg-encoder",
  "libc",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-macos"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "block2",
  "libc",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-native-host"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cerebellum-bridge-protocol",
  "cerebellum-core",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-windows"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cortexkit-lease",
  "cortexkit-windows-program-info",
