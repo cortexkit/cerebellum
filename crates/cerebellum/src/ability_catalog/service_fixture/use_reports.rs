@@ -1,15 +1,29 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
+use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
-use super::{fixture_io::catalog_io, grant_effects::seed, *};
-use crate::ability_catalog::service_fixture::Home;
+use super::{Home, Loaded};
 use crate::ability_catalog::{
     marker_watch::test_bus::{Driver, FakeBus},
     module_load::TEST_COMPILE_SLOT,
+    reader::{CallError, CatalogOpener, CatalogReadReply, CatalogReadRoute, OpenedRoute},
+    reconcile::{
+        tests::{
+            active, calendar_fixture, copy_store,
+            fixture_io::catalog_io,
+            generation,
+            grant_effects::{row, seed},
+            grant_store, publish_fixture, reports_queued, run, view, Route, ACK, DEP, INSTALL,
+            ROOT,
+        },
+        CatalogIdentity,
+    },
     Consumer,
 };
 
@@ -176,7 +190,7 @@ impl Peer {
 
 struct Rig {
     home: Home,
-    install: Arc<Reconciler>,
+    install: Loaded,
     peer: Peer,
     sent: mpsc::UnboundedReceiver<(&'static str, Value)>,
 }
@@ -208,18 +222,16 @@ impl Rig {
             faults: Arc::default(),
             sent: send,
         };
-        let grants = if persistent {
-            AbilityGrants::at_data_home(&home.path, Some("test-computer".into()))
+        let opener = Arc::new(peer.clone());
+        let install = if persistent {
+            home.try_load_with_opener(crate::ability::platform(), opener)
+                .unwrap()
         } else {
-            AbilityGrants::in_memory()
+            home.load_in_memory_with_opener(opener)
         };
-        let install = home
-            .load_store(Arc::new(grants), Arc::new(peer.clone()))
-            .unwrap();
-        install.set_host_reviewed(true);
         Self {
             home,
-            install: install.install,
+            install,
             peer,
             sent,
         }
@@ -251,8 +263,8 @@ impl Rig {
         let (bus, driver) = FakeBus::new(true);
         let consumer = Consumer {
             opener: Arc::new(self.peer.clone()),
-            copies: Some(self.install.copies.clone()),
-            installations: Some(self.install.clone()),
+            copies: Some(copy_store(&self.install)),
+            installations: Some(self.install.install.clone()),
             triggers: Arc::default(),
         };
         (async move { bus.run(&consumer).await }, driver)
@@ -260,16 +272,38 @@ impl Rig {
 
     fn on(&self, package: &str, user: &str) {
         let _commit = self.install.serving().unwrap();
-        let selected = self.install.select(package).unwrap().unwrap();
-        let mut row = super::grant_effects::row(&self.install, user).0;
+        let applied = self.install.applied_snapshot();
+        let entry = &applied.packages[package];
+        let applied_identity = CatalogIdentity {
+            name: entry.copy.pin.name.clone(),
+            version: entry.copy.pin.version.clone(),
+            incarnation: entry.incarnation.clone(),
+        };
+        let selected = self.install.select(package);
+        let identity = if cfg!(ability_package_host_reviewed) {
+            let selected = selected.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(selected.identity, applied_identity);
+            &selected.identity
+        } else {
+            let Err(refusal) = &selected else {
+                panic!("a build without host review must refuse installed ability selection");
+            };
+            assert_eq!(refusal.code(), "ability_host_unavailable");
+            // A disabled host still reports grants left by an earlier enabled build.
+            &applied_identity
+        };
+        let mut row = row(&self.install, user).0;
         row.ability = package.into();
         seed(&self.install, row);
-        self.install.granted(user, &selected.identity).unwrap();
+        self.install.granted(user, identity).unwrap();
     }
 
     fn off(&self, user: &str) {
         let _commit = self.install.serving().unwrap();
-        self.install.grants.revoke(user, ROOT).unwrap().unwrap();
+        grant_store(&self.install)
+            .revoke(user, ROOT)
+            .unwrap()
+            .unwrap();
         self.install.revoked(user, ROOT).unwrap();
     }
 
@@ -370,8 +404,7 @@ async fn lost_set_reply_and_restart() {
     rig.install = rig
         .home
         .try_load_with_opener(crate::ability::platform(), Arc::new(rig.peer.clone()))
-        .unwrap()
-        .install;
+        .unwrap();
     let (task, _bus) = rig.start_isolated_watch("after restart").await;
     let sync = rig.report(SYNC).await;
     assert_eq!(sync["users"], json!([{"kind":"agent","id":agent}]));
@@ -409,7 +442,7 @@ async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
     rig.off(&toggled);
     let survivor = user(2);
     rig.on(ROOT, &survivor);
-    assert_eq!(rig.install.reports.queued().len(), 256);
+    assert_eq!(reports_queued(&rig.install), 256);
     let sync_reply = Arc::new(tokio::sync::Notify::new());
     rig.fault(SYNC, Fault::HoldReply(sync_reply.clone()));
     bus.replacements.send(1).unwrap();
@@ -499,8 +532,11 @@ async fn missing_user_is_dropped_and_live_users_converge_without_reconnect() {
 async fn stale_clear_does_not_report_blocked_ready_reinstall() {
     static BUSY_COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-    let mut rig =
-        Rig::with_ack_failure(false, true, Some(CallError::Refused(BLOCKED.into(), None)));
+    let mut rig = Rig::with_ack_failure(
+        false,
+        true,
+        Some(CallError::Refused("activation_blocked".into(), None)),
+    );
     // Model another compile holding the slot past the short report deadline,
     // without depending on work or timing in another test.
     let busy = BUSY_COMPILE_SLOT.try_acquire().unwrap();

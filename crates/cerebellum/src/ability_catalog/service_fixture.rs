@@ -10,6 +10,8 @@ mod packed_install;
 pub(in crate::ability_catalog) mod pin_status;
 mod replaces;
 mod saved_permissions;
+mod use_reports;
+mod watch_triggers;
 
 #[cfg(ability_package_host_reviewed)]
 pub(crate) use packed_install::install_and_grant;

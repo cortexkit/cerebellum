@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, future::Future, path::PathBuf, time::Duration};
 
 use cortexkit_test_support::ScratchDir;
 
@@ -8,8 +8,6 @@ pub(in crate::ability_catalog) mod pin_status;
 mod records;
 mod removal_consumers;
 mod stop_use;
-mod use_reports;
-mod watch_triggers;
 
 pub(in crate::ability_catalog) use super::records::Unsupported;
 use super::{
@@ -30,6 +28,30 @@ pub(crate) const ACK: &str = "catalog.ack_activation";
 tokio::task_local! {
     // Capture failures from just this reconcile, not from concurrent tests.
     pub(super) static RECORDED_FAILURES: std::cell::RefCell<Vec<Failure>>;
+}
+
+pub(in crate::ability_catalog) fn capture_failures<F: Future>(
+    trial: F,
+) -> impl Future<Output = F::Output> {
+    RECORDED_FAILURES.scope(Default::default(), trial)
+}
+
+pub(in crate::ability_catalog) fn recorded_failure_count() -> usize {
+    RECORDED_FAILURES.with(|failures| failures.borrow().len())
+}
+
+pub(in crate::ability_catalog) fn recorded_failure_codes() -> Vec<String> {
+    RECORDED_FAILURES.with(|failures| {
+        failures
+            .borrow()
+            .iter()
+            .map(|failure| failure.code.clone())
+            .collect()
+    })
+}
+
+pub(in crate::ability_catalog) fn failure_code(failure: &Failure) -> &str {
+    &failure.code
 }
 
 #[derive(Clone)]
@@ -167,7 +189,7 @@ impl<Q: NoticeQueue> TestHome<Q> {
         self.try_load_with_opener(platform, empty_route())
     }
 
-    fn try_load_with_opener(
+    pub(in crate::ability_catalog) fn try_load_with_opener(
         &self,
         platform: cerebellum_ability::Platform,
         opener: Arc<dyn CatalogOpener>,
@@ -184,6 +206,14 @@ impl<Q: NoticeQueue> TestHome<Q> {
 
     pub(crate) fn load_for(&self, grants: Arc<AbilityGrants>) -> Installation<Q> {
         self.load_store(grants, empty_route()).unwrap()
+    }
+
+    pub(in crate::ability_catalog) fn load_in_memory_with_opener(
+        &self,
+        opener: Arc<dyn CatalogOpener>,
+    ) -> Installation<Q> {
+        self.load_store(Arc::new(AbilityGrants::in_memory()), opener)
+            .unwrap()
     }
 
     fn load_store(
@@ -513,11 +543,6 @@ pub(crate) async fn run(
     install
         .reconcile_on(route, Some(marker), untimed_deadline())
         .await
-}
-
-#[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
-pub(crate) fn failure_code(failure: &Failure) -> &str {
-    &failure.code
 }
 
 pub(crate) fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {
