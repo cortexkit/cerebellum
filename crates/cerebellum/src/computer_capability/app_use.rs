@@ -8,9 +8,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use cerebellum_core::config::AppUse;
 
+use crate::agent_grants::app_use_approval::Approval;
 use crate::settings::LiveSettings;
-
-use super::app_use_approval::Approval;
 
 pub(super) const SUMMARY: &str = "Let Fonsos bring apps to the front and type into them";
 
@@ -30,18 +29,6 @@ impl LiveAppUse {
             ..Default::default()
         });
         live
-    }
-
-    /// For fixtures that exercise the foreground badge.
-    pub(crate) fn foreground_for_test() -> Self {
-        Self {
-            settings: Mutex::new(LiveSettings {
-                app_use: AppUse::Foreground,
-                approved: false,
-                ..Default::default()
-            }),
-            approval: Approval::approved_fixture(AppUse::Foreground),
-        }
     }
 
     fn lock(&self) -> MutexGuard<'_, LiveSettings> {

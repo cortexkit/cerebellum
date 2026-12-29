@@ -102,10 +102,11 @@ use wait::WAIT_REQUEST_FIELDS;
 use wait_reply::*;
 pub(crate) mod ability_reach;
 mod app_use;
-pub(crate) mod app_use_approval;
 pub mod apps;
 pub mod cursor;
 mod element_actions;
+#[cfg(test)]
+mod foreground_cursor_tests;
 pub(crate) mod fronting;
 #[cfg(test)]
 mod fronting_tests;
@@ -671,15 +672,6 @@ where
 
     pub fn cursor(&self) -> cursor::Coordinator {
         self.cursor.clone()
-    }
-
-    /// Serve every call in foreground mode.
-    /// For tests of the on-screen badge, which background mode (the default)
-    /// never draws.
-    #[doc(hidden)]
-    pub fn with_foreground_app_use_for_test(mut self) -> Self {
-        self.app_use = app_use::LiveAppUse::foreground_for_test();
-        self
     }
 
     /// Inject a memory-only cursor transport for deterministic desk doubles.

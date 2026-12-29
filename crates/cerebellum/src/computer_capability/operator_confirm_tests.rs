@@ -1,6 +1,6 @@
 use super::app_use::resolve;
-use super::app_use_approval::Approval;
 use crate::agent_grants::app_use_approval::operator_confirm::{scope, Call};
+use crate::agent_grants::app_use_approval::Approval;
 use cerebellum_core::config::AppUse;
 use serde_json::json;
 use std::sync::Arc;

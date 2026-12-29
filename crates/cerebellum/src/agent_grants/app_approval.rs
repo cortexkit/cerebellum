@@ -4,8 +4,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use super::app_use_approval::{Approval, DeclineHold};
 use super::{lock, AgentGrant, AgentGrants, GrantSubject};
-use crate::computer_capability::app_use_approval::{Approval, DeclineHold};
 
 const SUMMARY: &str = "Let Fonsos use signed apps without asking";
 

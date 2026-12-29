@@ -432,7 +432,7 @@ async fn a_global_drag_starting_after_guard_zero_waits_until_the_front_finishes(
 }
 
 #[allow(dead_code)]
-mod support {
+pub(super) mod support {
     use crate as cerebellum;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

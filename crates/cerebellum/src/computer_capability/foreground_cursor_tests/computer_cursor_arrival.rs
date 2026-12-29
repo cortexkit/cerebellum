@@ -7,7 +7,9 @@
 //! is exact rather than a real-time guess. The desk records, on that clock,
 //! when each press and write reached it.
 
+use super::super::app_use::LiveAppUse;
 use super::support;
+use crate as cerebellum;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,10 +21,10 @@ use cerebellum::computer_capability::{
 use cerebellum::management::ManagementPlane;
 use cerebellum::CancelHandle;
 use cerebellum_computer::app_state::source::{ElementFacts, RawElement};
-use cerebellum_computer::capture::{EnumeratedWindow, InMemoryCaptureBackend, WindowFrame};
+use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::cursor::{duration_ms, entry_ms, CursorEvent, CursorLine, MotionStyle};
-use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::FakeClock;
+use cerebellum_core::config::AppUse;
 use serde_json::{json, Value};
 use support::computer::{
     facts, grant, granted_management, identity, live_permissions, no_relay, Desk, DeskElement,
@@ -111,30 +113,13 @@ fn desk() -> Desk {
     desk
 }
 
-// Point-action fixtures capture fake windows, whose visibility cannot be read
-// from the real desktop. Certify only the fixture's fully visible window.
-struct VisibleFixture;
-impl cerebellum::computer_capability::image_freshness::ImageFreshnessSource for VisibleFixture {
-    fn inspect(
-        &self,
-        _: &ProcessGrant,
-        _: Option<&str>,
-    ) -> (
-        bool,
-        cerebellum::computer_capability::image_freshness::WindowVisibility,
-    ) {
-        (
-            false,
-            cerebellum::computer_capability::image_freshness::WindowVisibility::FullyVisible,
-        )
-    }
-}
+include!("../../../tests/it/support/point_action_fixture.rs");
 
 /// A plane in foreground mode: these tests are about the on-screen badge,
 /// which background mode (the default) never draws.
 fn plane(desk: &Desk) -> Plane {
     ComputerPlane::with_result_schema_enforcement(ResultSchemaEnforcement::Withhold)
-        .with_foreground_app_use_for_test()
+        .with_app_use(LiveAppUse::approved_for_test(AppUse::Foreground))
         .with_permission_liveness(live_permissions())
         .with_app_state_source(desk.source())
         .with_image_freshness_source(Arc::new(VisibleFixture))
@@ -838,33 +823,4 @@ async fn an_end_after_the_press_was_sent_leaves_it_completed() {
     .await;
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert_eq!(rig.desk.state().presses, [BUTTONS[0].0]);
-}
-
-fn jpeg(width: u16, height: u16) -> Vec<u8> {
-    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
-    bytes.extend_from_slice(&height.to_be_bytes());
-    bytes.extend_from_slice(&width.to_be_bytes());
-    bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
-    bytes
-}
-
-/// One window of the fixture application at (100, 50), 1000 by 600 points,
-/// captured at 2000 by 1200 and scaled to 1250 by 750.
-fn capturing() -> InMemoryCaptureBackend {
-    let mut backend = InMemoryCaptureBackend::default();
-    backend.set_windows(vec![EnumeratedWindow {
-        window_id: "77".into(),
-        owner_identity: grant(),
-        owner_identity_verified: true,
-        frame: WindowFrame {
-            x: 100,
-            y: 50,
-            width: 1000,
-            height: 600,
-        },
-        accessibility_root: None,
-    }]);
-    backend.set_frontmost_window(Some("77".into()));
-    backend.set_vision_frame("77", 2000, 1200, jpeg(1250, 750));
-    backend
 }
