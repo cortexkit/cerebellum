@@ -513,6 +513,8 @@ struct RecordingLauncher {
     /// While set, every navigation parks after recording its effect, standing
     /// for a CDP command that does not return.
     navigate_hold: Arc<NavigateHold>,
+    /// Delay reaping until the test releases it, without slowing any other browser.
+    reap_wait: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
 }
 
 #[derive(Default)]
@@ -588,6 +590,7 @@ impl BrowserSessionLauncher for RecordingLauncher {
                 cookie_reads: 0,
                 exited: Arc::clone(&self.exited),
                 navigate_hold: Arc::clone(&self.navigate_hold),
+                reap_wait: Arc::clone(&self.reap_wait),
             }),
             cleanup: Box::new(RecordingCleanup {
                 effects: Arc::clone(&self.effects),
@@ -653,6 +656,7 @@ struct RecordingProcess {
     cookie_reads: usize,
     exited: Arc<Mutex<bool>>,
     navigate_hold: Arc<NavigateHold>,
+    reap_wait: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
 }
 
 impl RecordingProcess {
@@ -1064,6 +1068,11 @@ impl OwnedBrowserProcess for RecordingProcess {
     }
 
     fn wait_until_reaped(&mut self) -> Result<(), ProcessControlFailure> {
+        let wait = self.reap_wait.lock().unwrap().take();
+        if let Some(release) = wait {
+            // A failed assertion drops the sender and lets the worker finish.
+            let _ = release.recv_timeout(HANG_GUARD);
+        }
         self.effects.lock().unwrap().push("reap");
         if self.reap_failure {
             Err(ProcessControlFailure::from_io(
@@ -7156,14 +7165,12 @@ async fn named_preset_refusal_records_refused_before_dispatch() {
     );
 }
 
-/// A route opened without a scope is served exactly as before scopes: its
-/// call record names no scope, its close tears the browser down at once as
-/// `route_unbound` and ends the conversation's computer state as it always
-/// did, and the module asks the daemon nothing.
+/// Closing the last unscoped route stops browser admission immediately. It
+/// does not need a scope lookup or the browser process to have exited.
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn an_unscoped_route_behaves_exactly_as_before_scopes() {
-    let (mut planes, _launcher) = blocking_grant_fixture().await;
+    let (mut planes, launcher) = blocking_grant_fixture().await;
     let storage = with_readable_call_records(&mut planes);
     grant_browser(&planes, "https://example.com", Vec::new()).await;
     bind_route(&planes, 9, reserved("prefrontal"), None).await;
@@ -7185,13 +7192,31 @@ async fn an_unscoped_route_behaves_exactly_as_before_scopes() {
     let stored = String::from_utf8(storage.contents().unwrap()).unwrap();
     assert!(stored.contains("\"scope\":null"), "{stored}");
 
+    let (release, wait) = std::sync::mpsc::channel();
+    *launcher.reap_wait.lock().unwrap() = Some(wait);
     assert!(planes.sessions.has_open_session("test-session"));
     cerebellum::handle_frame_for_test(goodbye(9), &tx, &planes)
         .await
         .unwrap();
-    // The browser is torn down on the frame loop itself, before the GOODBYE
-    // returns.
+    // GOODBYE marks the session on the frame loop. Only the blocking worker
+    // can finish cleanup, so keep it from winning the race with this check.
+    let status = planes.sessions.status(
+        "test-session",
+        planes.lease_clock().as_ref(),
+        std::time::SystemTime::UNIX_EPOCH,
+    );
+    assert_eq!(status["outcome"], "terminal", "{status}");
+    assert_eq!(status["terminal_outcome"], "route_unbound", "{status}");
+    effect_seen(&launcher, "force").await;
+    assert!(planes.sessions.has_open_session("test-session"));
+    release.send(()).unwrap();
+    wait_until_closed(&planes).await;
     assert!(!planes.sessions.has_open_session("test-session"));
+    assert!(launcher
+        .effects
+        .lock()
+        .unwrap()
+        .ends_with(&["reap", "cleanup"]));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         rx.try_recv().is_err(),
