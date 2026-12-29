@@ -32,18 +32,6 @@ impl LiveAppUse {
         live
     }
 
-    /// For fixtures that exercise the foreground badge.
-    pub(crate) fn foreground_for_test() -> Self {
-        Self {
-            settings: Mutex::new(LiveSettings {
-                app_use: AppUse::Foreground,
-                approved: false,
-                ..Default::default()
-            }),
-            approval: Approval::approved_fixture(AppUse::Foreground),
-        }
-    }
-
     fn lock(&self) -> MutexGuard<'_, LiveSettings> {
         self.settings
             .lock()

@@ -117,18 +117,6 @@ impl<T: Copy + Eq> Approval<T> {
         true
     }
 
-    /// Explicit desk fixtures have no operator route and never read live config.
-    pub(super) fn approved_fixture(value: T) -> Self {
-        Self {
-            state: Mutex::new(State {
-                observed: Some(value),
-                approved: true,
-                ..State::default()
-            }),
-            ..Self::default()
-        }
-    }
-
     pub(crate) async fn confirm(
         &self,
         value: T,
