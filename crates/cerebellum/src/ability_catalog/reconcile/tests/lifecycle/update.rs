@@ -1,11 +1,9 @@
 use super::*;
-use crate::{
-    ability_grants::{
-        card_picks::{OfferedPicks, PickRequest},
-        turn_on::{AbilityVersion, CallAnswer, TurnOnSettlement},
-    },
-    cingulate_client::live_call::{CallHold, LiveCall},
+use crate::ability_grants::{
+    card_picks::{OfferedPicks, PickRequest},
+    turn_on::{AbilityVersion, CallAnswer, TurnOnSettlement},
 };
+use crate::test_support::live_call::inbound_call;
 
 const SITE: &str = "https://example.com";
 
@@ -97,14 +95,6 @@ async fn assert_withdrawn(rig: &Rig) {
     );
 }
 
-struct Held;
-
-impl CallHold for Held {
-    fn held(&self) -> bool {
-        true
-    }
-}
-
 async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
     // A withdrawn use cannot raise a card. File the current offer directly so
     // the real answer path has to clear the marker written by the update.
@@ -113,7 +103,7 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
     let version = AbilityVersion::from_package(package);
     let mut facts = tool_facts_for(agent, false);
     facts.scope.as_mut().unwrap().scope_ref = "lifecycle-settings-card".into();
-    let live = LiveCall::with_hold_for_test(facts.scope.as_ref(), Arc::new(Held)).unwrap();
+    let (live, _guard) = inbound_call(facts.scope.as_ref());
     let mut session = rig.planes.consent.session(&live).await.unwrap();
     let gate = Arc::new(TerminalArbiter::new(frame(
         FrameType::Request,

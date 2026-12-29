@@ -8,13 +8,13 @@ use crate::ability_grants::{
     turn_on::AbilityVersion, GrantPair, GrantRow, GuardRefusal, InvocationGuard, Picks,
 };
 use crate::cingulate_client::{
-    desk::ConsentDesk,
-    features::CingulateFeatures,
-    live_call::{CallHold, LiveCall},
-    route::BoxFuture,
-    wire, Reply, ScriptedCingulate,
+    desk::ConsentDesk, features::CingulateFeatures, route::BoxFuture, wire, Reply,
+    ScriptedCingulate,
 };
-use crate::{test_support::cause_samples, AcceptedBindFacts, Planes};
+use crate::{
+    test_support::{cause_samples, live_call::inbound_call},
+    AcceptedBindFacts, Planes,
+};
 use cerebellum_ability::{page::ScopeChoice, Platform, Token};
 use subc_protocol::{
     peer::OperatorApp,
@@ -724,13 +724,6 @@ pub(super) fn reply(frame: &Frame) -> Value {
     serde_json::from_slice(&frame.body).unwrap()
 }
 
-struct Held;
-impl CallHold for Held {
-    fn held(&self) -> bool {
-        true
-    }
-}
-
 struct MustNotReadPicks;
 impl FreshChoices for MustNotReadPicks {
     fn list(&self, _: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
@@ -758,8 +751,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
         ..Default::default()
     }));
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
-    let live =
-        LiveCall::with_hold_for_test(tool_facts(false).scope.as_ref(), Arc::new(Held)).unwrap();
+    let (live, _guard) = inbound_call(tool_facts(false).scope.as_ref());
     let mut session = desk.session(&live).await.unwrap();
     let selected = install.select(ROOT).unwrap().unwrap();
     let version = AbilityVersion::from_package(&selected.copy.package);
