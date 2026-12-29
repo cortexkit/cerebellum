@@ -12,17 +12,18 @@ use subc_protocol::FrameType;
 
 const CALENDAR: &str = "@cortexkit/ability-calendar";
 const REVOKED: &str = "@acme/ability-revoked";
-const KEYLESS: &str = "ability_host_unavailable";
 
 /// A separate process writes each set of files and another build reads a copy.
-/// `scripts/lib/ability-host-crossing.sh` runs both the update and the undo.
+/// `scripts/lib/ability-host-crossing.sh` runs both the update and the undo. It
+/// also has one program prepare installations in mixed states, and both builds
+/// check a copy of those.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "ci: runs with the other build of the installed-ability host"]
 async fn installed_ability_across_host_change() {
     let phase = std::env::var("CEREBELLUM_CROSSING_PHASE").unwrap();
     let (step, key) = phase.split_once('-').unwrap();
-    assert!(matches!(step, "write" | "read"));
+    assert!(matches!(step, "write" | "read" | "prepare" | "check"));
     assert!(matches!(key, "with" | "without"));
     let reviewed = cfg!(ability_package_host_reviewed);
     assert_eq!(reviewed, key == "with");
@@ -38,6 +39,11 @@ async fn installed_ability_across_host_change() {
         fs::read(root.join("crossing-fixture")).unwrap(),
         b"catalog\n"
     );
+    match step {
+        "prepare" => return host_states::crossing::prepare(&root).await,
+        "check" => return host_states::crossing::check(&root).await,
+        _ => {}
+    }
     for state in ["given", "never", "withdrawn"] {
         let mut home = Home::new();
         home.path = root.join(state);

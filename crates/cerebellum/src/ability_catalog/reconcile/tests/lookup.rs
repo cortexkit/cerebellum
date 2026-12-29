@@ -12,6 +12,7 @@ use crate::{
 };
 
 mod codemode_sample;
+mod host_states;
 mod key_isolation;
 
 const AGENT: &str = "agent";
@@ -19,6 +20,7 @@ const FIRST_PARTY: &str = "@cortexkit/ability-catalog-sample";
 const REMOVED: &str = "@acme/ability-removed";
 const STAGED: &str = "@acme/ability-staged";
 const PREFETCHED: &str = "@acme/ability-prefetched";
+const KEYLESS: &str = "ability_host_unavailable";
 
 pub(super) fn planes(home: &Home, install: &Loaded) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
@@ -88,111 +90,13 @@ pub(super) async fn grant(planes: &Planes, agent: &str, name: &str, digest: &str
 async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads() {
     let home = Home::new();
     let install = home.load();
-    install.set_host_reviewed(false);
     let planes = linux_list_planes(&home, &install);
-    let before = list(&planes).await;
-    let before_unknown = unknown(&planes, "@acme/ability-unknown").await;
-    assert!(names(&before).contains(&"@cortexkit/ability-calendar"));
-
-    let (root, pin) = publish_fixture(calendar_fixture(), FIRST_PARTY, "3.0.0", "root", true);
-    let (dep, dep_pin) = packages(DEP, "1.0.0", "dep", false);
-    let (removed, removed_pin) = packages(REMOVED, "1.0.0", "old", true);
-    catalog_io!(run(
-        &install,
-        &active(
-            1,
-            "old",
-            &[pin.clone(), dep_pin.clone(), removed_pin],
-            vec![root, dep, removed],
-        ),
-        "1",
-    ))
-    .await
-    .unwrap();
-    let current_pins = [pin.clone(), dep_pin];
-    let mut current = active(2, "current", &current_pins, vec![]);
-    current.generation["active"]["consumers"] = json!(["cerebellum"]);
-    catalog_io!(run(&install, &current, "2")).await.unwrap();
-
-    let (staged, staged_pin) = packages(STAGED, "1.0.0", "staged", true);
-    let mut next_pins = current_pins.to_vec();
-    next_pins.push(staged_pin.clone());
-    let mut route = next(3, &next_pins, vec![staged]);
-    route.ack = Err(CallError::Transport);
-    catalog_io!(run(&install, &route, "3")).await.unwrap_err();
-    assert!(home
-        .records()
-        .load()
-        .unwrap()
-        .1
-        .unwrap()
-        .target
-        .packages
-        .contains_key(STAGED));
-    assert!(home.copy(&staged_pin).is_dir());
-
-    let (unapplied, unapplied_pin) = packages(PREFETCHED, "1.0.0", "only-copy", true);
-    catalog_io!(prefetch(&install, unapplied, &unapplied_pin)).await;
-    assert!(home.copy(&unapplied_pin).is_dir());
-    fs::write(home.copy(&pin).join("module.wasm"), b"corrupt").unwrap();
-
-    let listed = list(&planes).await;
-    let mut expected = names(&before);
-    expected.push(FIRST_PARTY);
-    expected.sort_unstable();
-    assert_eq!(names(&listed), expected);
-    assert_eq!(
-        listed
-            .iter()
-            .filter(|row| row["ability"] != FIRST_PARTY)
-            .cloned()
-            .collect::<Vec<_>>(),
-        before
-    );
-    assert_eq!(
-        listed
-            .iter()
-            .find(|row| row["ability"] == FIRST_PARTY)
-            .unwrap(),
-        &json!({
-            "ability":FIRST_PARTY,"title":"Package sample","version":"3.0.0","acts":false,
-            "operations":["sample.read"],
-            "durable":false,"state":"none","unavailable":"ability_host_unavailable",
-        })
-    );
-    let unknown = unknown(&planes, REMOVED).await;
-    assert_eq!(names(&unknown), expected);
-    assert_eq!(
-        unknown
-            .iter()
-            .filter(|row| row["ability"] != FIRST_PARTY)
-            .cloned()
-            .collect::<Vec<_>>(),
-        before_unknown
-    );
-    assert_eq!(
-        unknown
-            .iter()
-            .find(|row| row["ability"] == FIRST_PARTY)
-            .unwrap(),
-        &json!({
-            "ability":FIRST_PARTY,"title":"Package sample","operations":["sample.read"],
-            "turned_on":false,"unavailable":"ability_host_unavailable",
-        })
-    );
-    assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
-
-    install.set_host_reviewed(true);
-    let listed = list(&planes).await;
-    let entry = listed
-        .iter()
-        .find(|row| row["ability"] == FIRST_PARTY)
-        .unwrap();
-    assert!(
-        entry.get("unavailable").is_none(),
-        "LIST does not check the copy"
-    );
-    assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
+    let before = host_states::builtin_rows(&planes).await;
+    let downloaded = host_states::prepare_list(&home, &install).await;
+    host_states::check_list(&install, &planes, &before).await;
+    // The replies left the downloaded package out although its copy is still there.
+    assert!(home.copy(&downloaded).is_dir());
+    host_states::check_damaged_copy(&install, &planes).await;
 }
 
 #[tokio::test]
@@ -259,62 +163,8 @@ async fn prefetched_copy_is_neither_selectable_nor_listed() {
 async fn key_then_revocation_then_platform_refuse_without_loading_package_bytes() {
     let home = Home::new();
     let install = home.load();
-    let mut fixture = calendar_fixture();
-    let platform = if cfg!(target_os = "linux") {
-        "macos"
-    } else {
-        "linux"
-    };
-    fixture.ability["platforms"] = json!([platform]);
-    fixture.ck["body"]["ability"]["platforms"] = json!([platform]);
-    let (bytes, pin) = publish_fixture(fixture, FIRST_PARTY, "1.0.0", "inc", true);
-    let (other, other_pin) = {
-        let mut fixture = calendar_fixture();
-        fixture.ability["platforms"] = json!([platform]);
-        fixture.ck["body"]["ability"]["platforms"] = json!([platform]);
-        publish_fixture(fixture, ROOT, "1.0.0", "inc", true)
-    };
-    let mut route = active(1, "current", &[pin.clone(), other_pin], vec![bytes, other]);
-    route.generation["active"]["pinned_status"] =
-        json!([{"state":"revoked","name":FIRST_PARTY,"version":"1.0.0"}]);
-    run(&install, &route, "1").await.unwrap();
-    let (mut first_party_row, _) = row(&install, AGENT);
-    seed(&install, first_party_row.clone());
-    first_party_row.ability = FIRST_PARTY.into();
-    seed(&install, first_party_row);
-    fs::write(home.copy(&pin).join("module.wasm"), b"corrupt").unwrap();
-    let planes = planes(&home, &install);
-    let loads = install.copies.applied_loads.load(Relaxed);
-
-    for (reviewed, name, code) in [
-        (false, FIRST_PARTY, "ability_host_unavailable"),
-        (true, FIRST_PARTY, "ability_version_revoked"),
-        (true, ROOT, "platform_unlisted"),
-    ] {
-        install.set_host_reviewed(reviewed);
-        let before = install.grants.snapshot(AGENT, name).unwrap();
-        assert_eq!(reply(&invoke(&planes, name, true).await)["outcome"], code);
-        let refused = grant(&planes, AGENT, name, "unused").await;
-        let sample = format!("ability_access.grant.{code}");
-        cause_samples::sample(&sample, FrameType::Response, &refused);
-        assert_eq!(refused["outcome"], code);
-        assert_eq!(install.grants.snapshot(AGENT, name).unwrap(), before);
-        let listing = list(&planes).await;
-        assert_eq!(
-            listing.iter().find(|row| row["ability"] == name).unwrap()["unavailable"],
-            code
-        );
-        let identity = crate::ability_catalog::reconcile::CatalogIdentity {
-            name: name.into(),
-            version: "1.0.0".into(),
-            incarnation: "inc".into(),
-        };
-        let _commit = install.serving().unwrap();
-        assert_eq!(install.verify_offer(&identity).unwrap_err().code(), code);
-    }
-    assert_eq!(install.copies.applied_loads.load(Relaxed), loads);
-    assert!(install.events.drain_queued_access_changes().is_empty());
-    assert!(install.reports.queued().is_empty());
+    host_states::prepare_refusals(&home, &install).await;
+    host_states::check_refusals(&install, &planes(&home, &install)).await;
 }
 
 #[cfg(target_os = "linux")]
