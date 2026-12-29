@@ -1195,11 +1195,18 @@ pub(crate) mod website_offer;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
-    use crate::computer_capability::apps::TargetResolver;
-    use crate::management::ManagementPlane;
-    use cerebellum_computer::platform::TargetResolution;
+    use crate::agent_grants::{
+        AgentGrant, AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantSubject,
+    };
+    use crate::authorization::ACTUATE;
+    use crate::browser_standing_grants::ManualWallClock;
+    use cerebellum_core::clock::FakeClock;
+    use cerebellum_core::dispatch::DispatchTimingState;
+    use cerebellum_core::identity::AcceptedBindFacts;
+    use cerebellum_core::principal::SESSION_CALLER_MODULE_ID;
     use std::time::Duration;
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+    use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
     fn browser_report_holder() -> GrantHolder {
         GrantHolder::Head {
@@ -1207,19 +1214,23 @@ mod tests {
         }
     }
 
-    fn browser_report_plane() -> ManagementPlane {
-        plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(AgentGrants::in_memory(
-            Some("machine-test".into()),
-        )))
+    fn websites_with_agent_grants(store: AgentGrants) -> Websites {
+        let mut websites = Websites::isolated();
+        websites.use_agent_grants(Arc::new(store));
+        websites
+    }
+
+    fn websites_with_machine() -> Websites {
+        websites_with_agent_grants(AgentGrants::in_memory(Some("machine-test".into())))
     }
 
     fn seed_browser_report_row(
-        plane: &ManagementPlane,
+        websites: &Websites,
         subject: GrantSubject,
         tier: u8,
         hazards: &[HazardClass],
     ) {
-        let store = plane.agent_grants();
+        let store = websites.unified_agent_grants().unwrap();
         let now = store.now_ms();
         store
             .seed_grant(
@@ -1243,12 +1254,11 @@ mod tests {
     }
 
     async fn open_browser_report(
-        plane: &ManagementPlane,
+        websites: &Websites,
         origins: &[&str],
         can_raise_card: bool,
     ) -> (Value, Option<BrowserQuestion>) {
-        plane
-            .websites
+        websites
             .open_browser_grant_for_holder(
                 "conversation",
                 origins.iter().map(|origin| (*origin).into()).collect(),
@@ -1264,23 +1274,23 @@ mod tests {
 
     #[tokio::test]
     async fn browser_grant_report_uses_the_minimum_of_the_selected_scopes() {
-        let plane = browser_report_plane();
+        let websites = websites_with_machine();
         let exact = "https://app.example.org";
-        seed_browser_report_row(&plane, GrantSubject::AllSites, MUTATE_REVERSIBLE, &[]);
+        seed_browser_report_row(&websites, GrantSubject::AllSites, MUTATE_REVERSIBLE, &[]);
         seed_browser_report_row(
-            &plane,
+            &websites,
             GrantSubject::Domain("example.org".into()),
             MUTATE_DURABLE,
             &HazardClass::ALL,
         );
-        seed_browser_report_row(&plane, GrantSubject::Origin(exact.into()), COMPOSE, &[]);
+        seed_browser_report_row(&websites, GrantSubject::Origin(exact.into()), COMPOSE, &[]);
 
         // The common ceiling is MUTATE_REVERSIBLE in either order. Echoing
         // the requested COMPOSE level would understate the permission.
         let domain = "https://docs.example.org";
         let public = "https://example.net";
         for pair in [[domain, public], [public, domain]] {
-            let (reply, question) = open_browser_report(&plane, &pair, true).await;
+            let (reply, question) = open_browser_report(&websites, &pair, true).await;
             assert!(question.is_none());
             assert_eq!(
                 reply,
@@ -1292,7 +1302,7 @@ mod tests {
         }
 
         let origins = [domain, exact, public];
-        let (reply, question) = open_browser_report(&plane, &origins, true).await;
+        let (reply, question) = open_browser_report(&websites, &origins, true).await;
         assert!(question.is_none());
         // The exact row wins even though both the domain and public rows have higher tiers.
         assert_eq!(
@@ -1308,7 +1318,7 @@ mod tests {
     async fn browser_grant_report_preserves_legacy_hazards_without_pooling_flags() {
         use HazardClass::{CredentialFormSubmit, FinancialFormSubmit, UnverifiedFormContents};
 
-        let plane = browser_report_plane();
+        let websites = websites_with_machine();
         let credential = "https://example.org";
         let financial = "https://example.net";
         let unverified = "https://example.com";
@@ -1319,7 +1329,7 @@ mod tests {
         ];
         for (origin, hazards) in rows {
             seed_browser_report_row(
-                &plane,
+                &websites,
                 GrantSubject::Origin(origin.into()),
                 MUTATE_DURABLE,
                 hazards,
@@ -1352,7 +1362,7 @@ mod tests {
                 false,
             ),
         ] {
-            let (reply, question) = open_browser_report(&plane, &origins, false).await;
+            let (reply, question) = open_browser_report(&websites, &origins, false).await;
             assert!(question.is_none());
             assert_eq!(
                 reply,
@@ -1368,11 +1378,11 @@ mod tests {
 
     #[tokio::test]
     async fn browser_grant_report_keeps_request_terms_for_partial_coverage() {
-        let plane = browser_report_plane();
+        let websites = websites_with_machine();
         let covered = "https://example.org";
         let missing = "https://example.net";
         seed_browser_report_row(
-            &plane,
+            &websites,
             GrantSubject::Origin(covered.into()),
             MUTATE_DURABLE,
             &HazardClass::ALL,
@@ -1380,7 +1390,7 @@ mod tests {
 
         for can_raise_card in [true, false] {
             let (reply, question) =
-                open_browser_report(&plane, &[covered, missing], can_raise_card).await;
+                open_browser_report(&websites, &[covered, missing], can_raise_card).await;
             assert_eq!(reply["origins"], json!([missing]));
             assert_eq!(reply["hazards"], json!([]));
             assert_eq!(
@@ -1399,20 +1409,39 @@ mod tests {
         }
     }
 
-    struct Fixed(TargetResolution);
-
-    impl TargetResolver for Fixed {
-        fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
-            self.0.clone()
-        }
+    fn head_website_facts(conversation: &str, agent: &str) -> AcceptedBindFacts {
+        AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", conversation),
+            Some(Principal::Reserved {
+                module_id: SESSION_CALLER_MODULE_ID.into(),
+            }),
+            Some(&json!({"agentProjectId": agent, "sessionKind": "primary"})),
+            None,
+            &RouteTarget::ManagementSurface {
+                module_id: "cerebellum".into(),
+            },
+        )
     }
 
-    fn plane(resolution: TargetResolution) -> ManagementPlane {
-        ManagementPlane::new(Arc::new(Fixed(resolution)))
+    fn head_stamp(agent: &str) -> ScopeStamp {
+        ScopeStamp::new(
+            Principal::Reserved {
+                module_id: SESSION_CALLER_MODULE_ID.into(),
+            },
+            "card-tests",
+            1,
+            ScopeKind::Head,
+        )
+        .with_attributes(
+            ScopeAttributes::new()
+                .with_agent_id(Some(agent.into()))
+                .with_delegates(true),
+        )
+        .with_owner_authorized(true)
     }
 
     async fn answer_browser_grant(
-        plane: &ManagementPlane,
+        websites: &Websites,
         question: &BrowserQuestion,
         choice: BrowserGrantChoice,
     ) -> u64 {
@@ -1434,13 +1463,10 @@ mod tests {
             wire::CONSENT_REQUEST,
             Reply::Result(json!({"elicitation_id": question.ask_id})),
         );
-        let desk = ConsentDesk::new(Arc::new(peer.clone()))
-            .with_receipt_clock(plane.agent_grants().website_clock());
-        let live = LiveCall::with_hold_for_test(
-            Some(&crate::computer_grants::tests::stamp("head")),
-            Arc::new(Held),
-        )
-        .unwrap();
+        let store = websites.unified_agent_grants().unwrap();
+        let desk =
+            ConsentDesk::new(Arc::new(peer.clone())).with_receipt_clock(store.website_clock());
+        let live = LiveCall::with_hold_for_test(Some(&head_stamp("head")), Arc::new(Held)).unwrap();
         let subject = question.pending.subject();
         let card = GrantCardRequest::website_access_in_advance(
             &question.body,
@@ -1450,8 +1476,7 @@ mod tests {
         )
         .unwrap();
         let mut session = desk.session(&live).await.unwrap();
-        let observed = plane
-            .websites
+        let observed = websites
             .begin_agent_website(
                 &desk,
                 live.session(),
@@ -1462,17 +1487,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let id = session
-            .raise_grant(card, &subject, plane.agent_grants(), false)
+            .raise_grant(card, &subject, store, false)
             .await
             .unwrap();
-        plane
-            .websites
+        websites
             .register_agent_website(&question.pending, desk.raised(&id).unwrap(), observed)
             .unwrap();
         let choice_id = choice.option_id();
-        let answered_at_ms = plane.agent_grants().now_ms();
+        let answered_at_ms = store.now_ms();
         // Accepted on this computer now, by the clock the grant store reads.
-        let answered_uptime_ms = plane.agent_grants().accepted_uptime_ms();
+        let answered_uptime_ms = store.accepted_uptime_ms();
         peer.then(
             wire::CONSENT_GET,
             Reply::Result(json!({
@@ -1485,8 +1509,7 @@ mod tests {
         );
         let record = session.get(&id).await.unwrap();
         assert_eq!(
-            plane
-                .websites
+            websites
                 .settle_browser_grant_sync(
                     &id,
                     Some(&Ending::Granted {
@@ -1495,7 +1518,7 @@ mod tests {
                     Some(WebsiteAnswer {
                         desk: &desk,
                         record: &record,
-                        store: plane.agent_grants(),
+                        store,
                     }),
                 )
                 .unwrap(),
@@ -1515,10 +1538,8 @@ mod tests {
         };
         use crate::computer_grants::AlwaysOpenRoute;
 
-        let plane = browser_report_plane();
-        let websites = &plane.websites;
-        let facts = crate::test_support::head_website_facts("conversation", "head")
-            .with_scope(Some(crate::computer_grants::tests::stamp("head")));
+        let websites = websites_with_machine();
+        let facts = head_website_facts("conversation", "head").with_scope(Some(head_stamp("head")));
         let (_, question) = websites
             .open_browser_grant_on(
                 &facts,
@@ -1536,8 +1557,8 @@ mod tests {
             Reply::Result(json!({"elicitation_id":"open"})),
         );
         let desk = ConsentDesk::new(Arc::new(peer));
-        let clock = cerebellum_core::clock::FakeClock::new();
-        let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
+        let clock = FakeClock::new();
+        let timing = Arc::new(DispatchTimingState::new(&clock));
         let guard = Arc::new(timing.enter(&clock));
         let live = LiveCall::from_accepted(&facts, &guard, Arc::new(AlwaysOpenRoute)).unwrap();
         let mut session = desk.session(&live).await.unwrap();
@@ -1559,8 +1580,9 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        let store = websites.unified_agent_grants().unwrap();
         let id = session
-            .raise_grant(card, &subject, plane.agent_grants(), false)
+            .raise_grant(card, &subject, store, false)
             .await
             .unwrap();
         websites
@@ -1588,15 +1610,12 @@ mod tests {
     #[tokio::test]
     async fn browser_grant_question_renders_and_mints_the_exact_disclosed_scope() {
         const SETTLED_AT_MS: u64 = 100;
-        let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
-            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
-                .with_clock(Arc::new(
-                    crate::browser_standing_grants::ManualWallClock::at(SETTLED_AT_MS),
-                ))
+        let websites = websites_with_agent_grants(
+            AgentGrants::in_memory(Some("machine-test".into()))
+                .with_clock(Arc::new(ManualWallClock::at(SETTLED_AT_MS)))
                 .with_test_website_clock(),
-        ));
-        let (reply, question) = plane
-            .websites
+        );
+        let (reply, question) = websites
             .open_browser_grant_at_tier(
                 "conversation",
                 vec![
@@ -1644,19 +1663,17 @@ mod tests {
         // five minutes an application-control question gets.
         assert_eq!(question.deadline, Duration::from_secs(30 * 60));
 
-        answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
-        let rows = plane
-            .agent_grants()
-            .live_rows(None, plane.agent_grants().now_ms())
-            .unwrap();
+        answer_browser_grant(&websites, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
+        let store = websites.unified_agent_grants().unwrap();
+        let rows = store.live_rows(None, store.now_ms()).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows.iter()
                 .map(|row| row.subject.clone())
                 .collect::<Vec<_>>(),
             vec![
-                crate::agent_grants::GrantSubject::Origin("https://docs.example.com".into()),
-                crate::agent_grants::GrantSubject::Origin("https://example.net".into())
+                GrantSubject::Origin("https://docs.example.com".into()),
+                GrantSubject::Origin("https://example.net".into())
             ]
         );
         for row in rows {
@@ -1677,8 +1694,8 @@ mod tests {
                 "http://docs.example.com",
             ] {
                 assert!(
-                    !crate::agent_grants::GrantDemand::Browser {
-                        target: crate::agent_grants::BrowserTarget::AgentProfile,
+                    !GrantDemand::Browser {
+                        target: BrowserTarget::AgentProfile,
                         origin: origin.into(),
                         severity: Severity::new(OBSERVE, false, false),
                         hazards: Default::default(),
@@ -1692,13 +1709,8 @@ mod tests {
 
     #[tokio::test]
     async fn browser_grant_preserves_first_site_order_when_hosts_share_a_domain() {
-        use crate::agent_grants::GrantSubject;
-
-        let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
-            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
-        ));
-        let (_, question) = plane
-            .websites
+        let websites = websites_with_machine();
+        let (_, question) = websites
             .open_browser_grant_at_tier(
                 "conversation",
                 vec![
@@ -1714,8 +1726,13 @@ mod tests {
             )
             .await
             .unwrap();
-        answer_browser_grant(&plane, &question.unwrap(), BrowserGrantChoice::OriginAlways).await;
-        let store = plane.agent_grants();
+        answer_browser_grant(
+            &websites,
+            &question.unwrap(),
+            BrowserGrantChoice::OriginAlways,
+        )
+        .await;
+        let store = websites.unified_agent_grants().unwrap();
         let subjects: Vec<_> = store
             .live_rows(None, store.now_ms())
             .unwrap()
@@ -1737,12 +1754,9 @@ mod tests {
     /// financial flags, which only a disclosed hazard can grant.
     #[tokio::test]
     async fn a_requested_tier_is_told_to_the_person_and_raises_only_the_tier() {
-        let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
-            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
-                .with_test_website_clock(),
-        ));
-        let (reply, question) = plane
-            .websites
+        let store = AgentGrants::in_memory(Some("machine-test".into())).with_test_website_clock();
+        let websites = websites_with_agent_grants(store);
+        let (reply, question) = websites
             .open_browser_grant_at_tier(
                 "conversation",
                 vec!["https://example.com".to_string()],
@@ -1770,17 +1784,14 @@ mod tests {
             question.body["params"]["prompt"],
             "Fonso's own browser: allow Full site access, including sign-in and payment forms?"
         );
-        answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
-        let rows = plane
-            .agent_grants()
-            .live_rows(None, plane.agent_grants().now_ms())
-            .unwrap();
+        answer_browser_grant(&websites, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
+        let store = websites.unified_agent_grants().unwrap();
+        let rows = store.live_rows(None, store.now_ms()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].max_level, MUTATE_DURABLE);
         assert!(rows[0].hazards.is_empty());
 
-        let (reply, question) = plane
-            .websites
+        let (reply, question) = websites
             .open_browser_grant_at_tier(
                 "conversation",
                 vec!["https://example.com".to_string()],
@@ -1799,8 +1810,7 @@ mod tests {
 
         // A tier at or below what the hazards imply changes neither the
         // ceiling nor the words.
-        let (reply, question) = plane
-            .websites
+        let (reply, question) = websites
             .open_browser_grant_at_tier(
                 "conversation",
                 vec!["https://example.com".to_string()],
@@ -1820,11 +1830,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_requested_tier_outside_the_grantable_range_is_refused() {
-        let plane = plane(TargetResolution::NotRunning);
-        for tier in [0, crate::authorization::ACTUATE, u8::MAX] {
+        let websites = Websites::isolated();
+        for tier in [0, ACTUATE, u8::MAX] {
             assert_eq!(
-                plane
-                    .websites
+                websites
                     .open_browser_grant_at_tier(
                         "conversation",
                         vec!["https://example.com".to_string()],
@@ -1839,7 +1848,7 @@ mod tests {
                 "tier {tier}"
             );
         }
-        assert_eq!(plane.websites.browser_grant_count().await, 0);
+        assert_eq!(websites.browser_grant_count().await, 0);
     }
 
     /// The approval of a saved login asks about this note before it lets a Fonso
@@ -1847,13 +1856,10 @@ mod tests {
     #[tokio::test]
     async fn a_no_to_a_site_is_remembered_until_the_person_allows_the_site() {
         const SITE: &str = "https://example.test";
-        let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
-            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
-                .with_test_website_clock(),
-        ));
+        let store = AgentGrants::in_memory(Some("machine-test".into())).with_test_website_clock();
+        let websites = websites_with_agent_grants(store);
         for allowed in [false, true] {
-            let (_, question) = plane
-                .websites
+            let (_, question) = websites
                 .open_browser_grant_at_tier(
                     "conversation",
                     vec![SITE.to_string()],
@@ -1865,20 +1871,17 @@ mod tests {
                 .await
                 .unwrap();
             let question = question.unwrap();
-            plane
-                .websites
-                .record_prepared(&question.ask_id, &question.pending);
+            websites.record_prepared(&question.ask_id, &question.pending);
             if allowed {
-                answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes)
+                answer_browser_grant(&websites, &question, BrowserGrantChoice::SiteThirtyMinutes)
                     .await;
             } else {
-                plane
-                    .websites
+                websites
                     .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "deny"})))
                     .await;
             }
             // The browser plane reads the note through the grants that it shares.
-            let grants = plane.websites.browser_grants();
+            let grants = websites.browser_grants();
             let grants = grants.lock().await;
             let declined = grants.declined_sites();
             assert_eq!(declined.contains("conversation", SITE), !allowed);
@@ -1888,9 +1891,8 @@ mod tests {
 
     #[tokio::test]
     async fn browser_grant_refusal_and_no_agent_each_leave_the_store_empty() {
-        let plane = plane(TargetResolution::NotRunning);
-        let (reply, question) = plane
-            .websites
+        let websites = Websites::isolated();
+        let (reply, question) = websites
             .open_browser_grant(
                 "conversation",
                 vec!["https://example.test".to_string()],
@@ -1901,19 +1903,15 @@ mod tests {
             .unwrap();
         assert_eq!(reply["outcome"], "consent_pending");
         let question = question.unwrap();
-        plane
-            .websites
-            .record_prepared(&question.ask_id, &question.pending);
+        websites.record_prepared(&question.ask_id, &question.pending);
         assert!(
-            plane
-                .websites
+            websites
                 .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "deny"})))
                 .await
         );
-        assert_eq!(plane.websites.browser_grant_count().await, 0);
+        assert_eq!(websites.browser_grant_count().await, 0);
 
-        let (unavailable, question) = plane
-            .websites
+        let (unavailable, question) = websites
             .open_browser_grant(
                 "conversation",
                 vec!["https://example.test".to_string()],
@@ -1924,23 +1922,21 @@ mod tests {
             .unwrap();
         assert_eq!(unavailable["outcome"], "consent_unavailable");
         assert!(question.is_none());
-        assert_eq!(plane.websites.browser_grant_count().await, 0);
+        assert_eq!(websites.browser_grant_count().await, 0);
     }
 
     /// A browser call held open on the answer blocks the agent, so its card is
     /// sent at high urgency; the same grant asked ahead is not.
     #[tokio::test]
     async fn only_a_browser_grant_held_in_call_is_sent_at_high_urgency() {
-        let plane = plane(TargetResolution::NotRunning);
+        let websites = Websites::isolated();
         let origins = vec!["https://example.com".to_string()];
-        let facts = crate::test_support::head_website_facts("conversation", "");
-        let (_, held) = plane
-            .websites
+        let facts = head_website_facts("conversation", "");
+        let (_, held) = websites
             .open_in_call_browser_grant(&facts, origins.clone(), vec![], Some(OBSERVE))
             .await
             .unwrap();
-        let (_, ahead) = plane
-            .websites
+        let (_, ahead) = websites
             .open_browser_grant_at_tier("conversation", origins, vec![], Some(OBSERVE), true, None)
             .await
             .unwrap();
