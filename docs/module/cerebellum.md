@@ -101,6 +101,8 @@ On the Permissions page, a website row names the site and access level, for exam
 
 An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Allow** the app **for 30 minutes** or **Allow once, only for this one action**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
 
+When a Microsoft Store app closes, the Permissions page may show its registered name, such as **Microsoft.WindowsCalculator** instead of **Calculator**. If Windows can’t verify the app and its publisher, or the package contains several apps, the page shows the full app ID. The details always include that ID.
+
 Some programs run many different apps, such as Python, Java or Node. For those there's no **Always allow**, because one yes would count for every app that runs in them: on Windows the permission lasts until the program closes, on macOS 30 minutes. On Linux a Fonso can't use them as apps.
 
 A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different, and so is a program in a console window of Windows, such as `ssh` or `wsl`: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again. An editor with a terminal inside, such as VS Code, and an app that can run scripts, such as Shortcuts, count as ordinary apps.

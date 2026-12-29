@@ -79,14 +79,12 @@ fn verified_name(
     {
         return None;
     }
-    // A package can register several distinct apps. Check the exact application
-    // user model ID, not just the family that those apps share.
-    let mut matching_ids = registration
-        .application_ids
-        .iter()
-        .filter(|id| id.split_once('!') == Some((family.as_str(), application.as_str())));
-    matching_ids.next()?;
-    if matching_ids.next().is_some() {
+    // The package name alone would give two apps in the same package the
+    // same title. Keep their distinct full app IDs in that case.
+    let [id] = registration.application_ids.as_slice() else {
+        return None;
+    };
+    if id.split_once('!') != Some((family.as_str(), application.as_str())) {
         return None;
     }
     clean_app_name(&facts.name)

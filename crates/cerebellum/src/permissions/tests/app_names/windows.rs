@@ -27,7 +27,7 @@ fn registration() -> PackageApplicationRegistration {
     PackageApplicationRegistration {
         after: before.clone(),
         before,
-        application_ids: vec![format!("{FAMILY}!App"), format!("{FAMILY}!AnotherApp")],
+        application_ids: vec![format!("{FAMILY}!App")],
     }
 }
 
@@ -154,7 +154,11 @@ async fn the_full_code_stays_when_the_registration_does_not_prove_the_app() {
         reading
     };
     let mut different_app = registration();
-    different_app.application_ids.remove(0);
+    different_app.application_ids[0] = format!("{FAMILY}!AnotherApp");
+    let mut shared_package = registration();
+    shared_package.application_ids.push(format!("{FAMILY}!Editor"));
+    let mut empty = registration();
+    empty.application_ids.clear();
     let mut duplicate_app = registration();
     duplicate_app.application_ids.push(format!("{FAMILY}!App"));
     let mut replaced = registration();
@@ -168,6 +172,8 @@ async fn the_full_code_stays_when_the_registration_does_not_prove_the_app() {
         ("removed", vec![Err(io::ErrorKind::NotFound.into())]),
         ("replaced", vec![Ok(replaced)]),
         ("wrong application", vec![Ok(different_app)]),
+        ("several apps in the package", vec![Ok(shared_package)]),
+        ("no application ID", vec![Ok(empty)]),
         ("duplicate app ID", vec![Ok(duplicate_app)]),
         (
             "ambiguous packages",
