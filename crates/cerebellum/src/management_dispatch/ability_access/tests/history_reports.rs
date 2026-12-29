@@ -1,7 +1,9 @@
 use super::{grant, grant_items, paired_devices, *};
 use crate::cingulate_client::{
-    desk::ConsentDesk, features::CingulateFeatures, wire::PERMISSIONS_REPORT_REMOVED, Reply,
-    ScriptedCingulate,
+    desk::ConsentDesk,
+    features::CingulateFeatures,
+    wire::{self, PERMISSIONS_REPORT_REMOVED},
+    Reply, ScriptedCingulate,
 };
 use crate::test_support::HANG_GUARD;
 
@@ -31,6 +33,15 @@ fn choices_fixture() -> Fixture {
 }
 
 async fn choose(f: &Fixture, ability: &str, names: &[&str]) -> Value {
+    choose_options(f, ability, names, |option, name| option["label"] == name).await
+}
+
+async fn choose_options(
+    f: &Fixture,
+    ability: &str,
+    keys: &[&str],
+    matches: impl Fn(&Value, &str) -> bool,
+) -> Value {
     let response = call(
         &f.planes,
         CHOICES,
@@ -39,14 +50,9 @@ async fn choose(f: &Fixture, ability: &str, names: &[&str]) -> Value {
     .await;
     let section = &response["result"]["sections"][0];
     let options = section["options"].as_array().unwrap();
-    let ids: Vec<_> = names
+    let ids: Vec<_> = keys
         .iter()
-        .map(|name| {
-            &options
-                .iter()
-                .find(|option| option["label"] == *name)
-                .unwrap()["id"]
-        })
+        .map(|key| &options.iter().find(|option| matches(option, key)).unwrap()["id"])
         .collect();
     json!({
         "ability": ability,
@@ -85,6 +91,113 @@ fn labels(f: &Fixture) -> Vec<String> {
         .iter()
         .map(|report| report["rows"][0]["scope_label"].as_str().unwrap().into())
         .collect()
+}
+
+#[tokio::test]
+async fn messages_reductions_send_chat_counts_or_all_chats_without_contact_data() {
+    const MESSAGES: &str = "@cortexkit/ability-messages";
+    const KEPT: &str = "+12025550110";
+    const FIRST: &str = "+12025550111";
+    const SECOND: &str = "other-chat@example.invalid";
+    const THIRD: &str = "+12025550112";
+    const ALL: &str = "All chats";
+    const NAME: &str = "Synthetic Chat Contact";
+
+    for (before, label) in [
+        (&[KEPT, FIRST][..], "Messages: 1 chat"),
+        (&[KEPT, THIRD][..], "Messages: 1 chat"),
+        (&[KEPT, FIRST, SECOND, THIRD][..], "Messages: 3 chats"),
+        (&[ALL][..], "Messages: All chats"),
+    ] {
+        let choices = [
+            (KEPT, "Kept chat"),
+            (FIRST, NAME),
+            (SECOND, NAME),
+            (THIRD, ALL),
+        ]
+        .into_iter()
+        .map(|(address, name)| ScopeChoice {
+            id: format!("h:{address}"),
+            label: name.into(),
+            account: None,
+            kind: None,
+            detail: Some(address.into()),
+        })
+        .chain(std::iter::once(ScopeChoice {
+            id: "all".into(),
+            label: ALL.into(),
+            account: None,
+            kind: None,
+            detail: None,
+        }))
+        .collect();
+        let f = Fixture::on(Platform::MacOs, choices);
+        let by_address = |option: &Value, key: &str| {
+            if key == ALL {
+                option["label"] == ALL && option["detail"].is_null()
+            } else {
+                option["detail"] == key
+            }
+        };
+        let picks = choose_options(&f, MESSAGES, before, by_address).await;
+        assert_eq!(grant(&f, 20, picks).await["result"]["state"], "granted");
+        assert!(pending(&f).is_empty());
+        let picks = choose_options(&f, MESSAGES, &[KEPT], by_address).await;
+        assert_eq!(grant(&f, 21, picks).await["result"]["state"], "granted");
+        let body = sent_reduction(&f, MESSAGES, label).await;
+        for secret in [NAME, KEPT, FIRST, SECOND, THIRD] {
+            assert!(!body.contains(secret), "contact data in history: {body}");
+        }
+    }
+}
+
+async fn sent_reduction(f: &Fixture, ability: &str, label: &str) -> String {
+    let peer = ScriptedCingulate::new();
+    peer.report_features(Some(CingulateFeatures {
+        history_removals: Some(true),
+        ..Default::default()
+    }));
+    let (called, started) = tokio::sync::oneshot::channel();
+    let (answer, reply) = tokio::sync::oneshot::channel();
+    peer.then(
+        PERMISSIONS_REPORT_REMOVED,
+        Reply::Controlled { called, reply },
+    );
+    let desk = ConsentDesk::new(Arc::new(peer.clone()));
+    let history = &f.planes.consent_drain.history;
+    let calls = tokio::time::timeout(HANG_GUARD, async {
+        tokio::select! {
+            () = history.keep_sending(&desk) => unreachable!(),
+            started = started => {
+                started.unwrap();
+                peer.calls()
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(answer);
+    let [(method, params)] = calls.as_slice() else {
+        panic!("expected one removal report, got {calls:?}");
+    };
+    assert_eq!(method, PERMISSIONS_REPORT_REMOVED);
+    assert_eq!(
+        params,
+        &json!({
+            "by":{"place":"this_computer","verified":true},
+            "id":params["id"].as_str().unwrap(),
+            "pressed":"ability_reduced",
+            "removed_at_ms":params["removed_at_ms"].as_u64().unwrap(),
+            "rows":[{"id":ability,"scope_label":label,"holder":{"kind":"agent","agent_id":AGENT}}],
+            "scope":"this_computer",
+        })
+    );
+    let body = String::from_utf8(wire::envelope(method, params.clone())).unwrap();
+    assert!(
+        body.contains(&format!("\"scope_label\":\"{label}\"")),
+        "{body}"
+    );
+    body
 }
 
 #[tokio::test]
@@ -147,6 +260,7 @@ async fn fewer_calendar_picks_name_only_removed_picks_including_a_count_for_miss
             report["by"],
             json!({"place":"this_computer","verified":true})
         );
+        sent_reduction(&f, ABILITY, expected).await;
     }
 }
 
