@@ -1,9 +1,21 @@
-use super::*;
-use crate::ability_catalog::service_fixture::calls::{reply, settings, tool_facts_for};
-use crate::ability_catalog::service_fixture::{Home, Loaded};
+use super::{
+    calls::{reply, settings, tool_facts_for},
+    planes, Home, Loaded,
+};
 use crate::{
     ability_catalog::{
-        check_tests, reconcile::records::Unsupported, Consumer, CHECK, PREFETCH, SERVICE,
+        check_tests,
+        reader::{CallError, CatalogOpener, OpenedRoute},
+        reconcile::{
+            tests::{
+                ack, active, assert_no_pending, calendar_fixture, copy_store, failure_code,
+                generation, grant_store, publish_fixture, run, view, Route, Unsupported, ACK,
+                INSTALL,
+            },
+            Reconciler,
+        },
+        test_packages::{Fixture, Published},
+        Consumer, CHECK, PREFETCH, SERVICE,
     },
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
     cingulate_client::{
@@ -12,8 +24,16 @@ use crate::{
     test_support::HANG_GUARD,
     Planes, TerminalArbiter,
 };
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicU64, Ordering::Relaxed},
+    Arc,
+};
 use subc_protocol::{Frame, FrameType};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 mod retirement;
 mod update;
@@ -44,7 +64,7 @@ struct Rig {
 impl Rig {
     fn new(home: &Home) -> Self {
         let install = home.load();
-        let mut planes = lookup::planes(&install);
+        let mut planes = planes(&install);
         Arc::get_mut(&mut planes.management)
             .unwrap()
             .abilities
@@ -254,9 +274,7 @@ impl Rig {
                     .ends_with(&format!("#{version}#{incarnation}")),
                 "{request}"
             );
-            assert!(self
-                .install
-                .grants
+            assert!(grant_store(&self.install)
                 .snapshot(agent, PACKAGE)
                 .unwrap()
                 .row
@@ -272,7 +290,7 @@ impl Rig {
 fn consumer(install: &Arc<Reconciler>, opener: impl CatalogOpener + 'static) -> Arc<Consumer> {
     Arc::new(Consumer {
         opener: Arc::new(opener),
-        copies: Some(Arc::clone(&install.copies)),
+        copies: Some(copy_store(install)),
         installations: Some(Arc::clone(install)),
         triggers: Arc::default(),
     })
@@ -439,9 +457,7 @@ async fn never_granted_install_keeps_the_phase_one_flow_refusal_and_attended_car
             .await,
         success(VERSION)
     );
-    assert!(rig
-        .install
-        .grants
+    assert!(grant_store(&rig.install)
         .snapshot(ALICE, PACKAGE)
         .unwrap()
         .row
@@ -454,7 +470,10 @@ async fn unlisted_platform_is_applied_and_refused_without_losing_an_existing_gra
     let rig = Rig::new(&home);
     rig.publish(calendar_fixture(), VERSION, "first", 1).await;
     rig.turn_on(ALICE, PACKAGE).await;
-    let before = rig.install.grants.snapshot(ALICE, PACKAGE).unwrap().row;
+    let before = grant_store(&rig.install)
+        .snapshot(ALICE, PACKAGE)
+        .unwrap()
+        .row;
 
     let mut unlisted = calendar_fixture();
     let other = if cfg!(target_os = "linux") {
@@ -467,7 +486,10 @@ async fn unlisted_platform_is_applied_and_refused_without_losing_an_existing_gra
     let pin = rig.publish(unlisted, "2.0.0", "first", 2).await;
     assert!(home.copy(&pin).is_dir());
     assert_eq!(
-        rig.install.grants.snapshot(ALICE, PACKAGE).unwrap().row,
+        grant_store(&rig.install)
+            .snapshot(ALICE, PACKAGE)
+            .unwrap()
+            .row,
         before
     );
     assert_unsupported(&rig, Unsupported::PlatformUnlisted, "platform_unlisted").await;
@@ -476,7 +498,7 @@ async fn unlisted_platform_is_applied_and_refused_without_losing_an_existing_gra
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_app_reach_is_applied_and_refused_without_losing_a_saved_grant() {
-    use super::grant_effects::seed;
+    use crate::ability_catalog::reconcile::tests::grant_effects::seed;
     use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 
     let home = Home::new();
@@ -508,12 +530,18 @@ async fn linux_app_reach_is_applied_and_refused_without_losing_a_saved_grant() {
         machine_uuid: None,
     };
     seed(&rig.install, row);
-    let before = rig.install.grants.snapshot(ALICE, PACKAGE).unwrap().row;
+    let before = grant_store(&rig.install)
+        .snapshot(ALICE, PACKAGE)
+        .unwrap()
+        .row;
     let pin = rig.publish(apps, VERSION, "first", 1).await;
     assert!(home.copy(&pin).is_dir());
     assert_unsupported(&rig, Unsupported::ReachUnenforceable, "reach_unenforceable").await;
     assert_eq!(
-        rig.install.grants.snapshot(ALICE, PACKAGE).unwrap().row,
+        grant_store(&rig.install)
+            .snapshot(ALICE, PACKAGE)
+            .unwrap()
+            .row,
         before
     );
 }
@@ -525,21 +553,22 @@ async fn assert_unsupported(rig: &Rig, unsupported: Unsupported, code: &str) {
     let row = entry(&list, PACKAGE);
     assert_eq!(row["version"], applied.packages[PACKAGE].copy.pin.version);
     assert_eq!(row["unavailable"], code);
-    let before = rig.install.grants.snapshot(ALICE, PACKAGE).unwrap();
-    assert_eq!(
-        lookup::grant(
-            &rig.planes,
-            ALICE,
-            PACKAGE,
-            &applied.packages[PACKAGE].reach_digest
-        )
-        .await["outcome"],
-        code
-    );
+    let before = grant_store(&rig.install).snapshot(ALICE, PACKAGE).unwrap();
+    let grant = settings(
+        &rig.planes,
+        "ability_access.grant",
+        json!({"agent_id":ALICE,"ability":PACKAGE,
+            "reach_digest":applied.packages[PACKAGE].reach_digest,"picks":{}}),
+    )
+    .await;
+    assert_eq!(reply(&grant)["outcome"], code);
     for flow in [true, false] {
         assert_eq!(rig.use_package(ALICE, flow).await["outcome"], code);
     }
-    assert_eq!(rig.install.grants.snapshot(ALICE, PACKAGE).unwrap(), before);
+    assert_eq!(
+        grant_store(&rig.install).snapshot(ALICE, PACKAGE).unwrap(),
+        before
+    );
     assert_eq!(rig.consent.opens(), 0);
 }
 
@@ -552,13 +581,11 @@ async fn reconciliation_does_not_apply_or_ack_invalid_wasm_and_clears_refusal_on
     let (bytes, pin) = publish_fixture(invalid, PACKAGE, VERSION, "first", true);
     let route = ready(1, std::slice::from_ref(&pin), vec![bytes]);
     let refusal = run(&rig.install, &route, "generation-1").await.unwrap_err();
-    assert_eq!(refusal.code, "package_invalid");
+    assert_eq!(failure_code(&refusal), "package_invalid");
     assert!(!route.methods().contains(&ACK));
     assert!(!home.copy(&pin).exists());
     assert!(rig.install.applied_snapshot().packages.is_empty());
-    assert!(rig
-        .install
-        .grants
+    assert!(grant_store(&rig.install)
         .snapshot(ALICE, PACKAGE)
         .unwrap()
         .row
@@ -640,9 +667,7 @@ async fn active_adoption_does_not_ack_and_lost_removal_ack_refuses_use_before_co
         rig.use_package(ALICE, true).await,
         json!({"outcome":"ability_changed"})
     );
-    assert!(rig
-        .install
-        .grants
+    assert!(grant_store(&rig.install)
         .snapshot(ALICE, PACKAGE)
         .unwrap()
         .row

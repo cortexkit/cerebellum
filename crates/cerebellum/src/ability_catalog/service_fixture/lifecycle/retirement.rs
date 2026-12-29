@@ -1,4 +1,5 @@
 use super::*;
+use crate::ability_catalog::reconcile::tests::queued_report_incarnations;
 use crate::ability_runtime::{test_guest::scripted, AFTER_BLOCK_REPLY};
 
 fn two_step_guest() -> Fixture {
@@ -23,9 +24,7 @@ async fn make_grant_and_marker(rig: &Rig, expanded: Fixture) -> Value {
     }
     let pin = rig.publish(expanded, "2.0.0", "first", 2).await;
     rig.turn_on(ALICE, PACKAGE).await;
-    assert!(rig
-        .install
-        .grants
+    assert!(grant_store(&rig.install)
         .snapshot(ALICE, PACKAGE)
         .unwrap()
         .row
@@ -70,12 +69,9 @@ async fn new_incarnation_drops_grants_and_markers_even_if_removal_was_missed() {
         rig.install.events.drain_queued_access_changes(),
         [json!({"agent_id":ALICE,"ability":PACKAGE,"state":"none"})]
     );
-    assert!(rig
-        .install
-        .reports
-        .queued()
+    assert!(queued_report_incarnations(&rig.install)
         .iter()
-        .all(|report| report.incarnation == "first"));
+        .all(|incarnation| incarnation == "first"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -109,7 +105,8 @@ async fn remove_between_steps(reinstall_while_held: bool) {
                 "second host reply must not be delivered"
             );
             // Hold the real invocation between its two host replies while the
-            // reconciler commits on another worker. No synthetic copy lease.
+            // reconciler commits on another worker. The invocation itself
+            // holds the copy; the test does not hold a separate lease.
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     run(&install, &ready(3, &[], vec![]), "removed")
