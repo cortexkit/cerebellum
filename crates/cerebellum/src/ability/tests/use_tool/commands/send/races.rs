@@ -808,9 +808,20 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
             crate::handle_frame_for_test(frame, &writer, &f.planes)
                 .await
                 .unwrap();
-            tokio::time::timeout(HANG_GUARD, paused.notified())
-                .await
-                .unwrap();
+            tokio::select! {
+                biased;
+                () = paused.notified() => {},
+                frame = outgoing.recv() => {
+                    let reply: Value = serde_json::from_slice(&frame.unwrap().body).unwrap();
+                    panic!(
+                        "{action} ended before {stage:?} (after issue: {after_issue}): {}; steps: {:?}",
+                        reply["outcome"], fake.steps()
+                    );
+                },
+                () = tokio::time::sleep(HANG_GUARD) => panic!(
+                    "{action} never reached {stage:?} (after issue: {after_issue})"
+                ),
+            }
             assert_eq!(fake.terminal().witness().committed(), after_issue);
             let revoke = revoke_mail_ability(&f, AGENT, CHANNEL + 1);
             tokio::pin!(revoke);
