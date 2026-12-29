@@ -167,47 +167,35 @@ pub(crate) fn resolve_in_inventory(
             resolution => Ok(resolution),
         };
     }
-    let mut matches: Vec<_> = inventory
+    let matches: Vec<_> = inventory
         .apps
         .iter()
         .filter(|app| matching_names(app, target))
         .collect();
-    let full_name = !matches.is_empty();
-    if !full_name {
-        matches = inventory
-            .apps
-            .iter()
-            .filter(|app| names_in_part(&app.identity.display_name, target))
-            .collect();
-    }
-    let named = |name: &str, in_part: bool| {
-        program_matches(name, target) || (in_part && names_in_part(name, target))
+    let has_exact_match = !matches.is_empty();
+    // A partial name can explain a refusal, but it never selects an app or
+    // hides an exact match to an unrelated app.
+    let named_for_refusal = |name: &str| {
+        program_matches(name, target) || (!has_exact_match && names_in_part(name, target))
     };
-    // A word in the title of a window that no agent may use, as in
-    // "Alfonso - Settings", doesn't hide the app that goes by it.
-    let nothing_found = matches.is_empty();
-    if inventory
-        .blocked
-        .iter()
-        .any(|name| named(name, nothing_found))
+    if inventory.blocked.iter().any(|name| named_for_refusal(name))
+        || matches.iter().any(|app| blocked(&app.identity))
+        || (!has_exact_match
+            && inventory.apps.iter().any(|app| {
+                names_in_part(&app.identity.display_name, target) && blocked(&app.identity)
+            }))
     {
         return Err(operator_apps::refusal());
     }
-    if matches.iter().any(|app| blocked(&app.identity)) {
-        return Err(operator_apps::refusal());
-    }
-    if matches.is_empty() {
+    if !has_exact_match {
         if let Some(refusal) = refused_package(target, inventory) {
             return Err(refusal);
         }
     }
-    // An app's full name means the app that was found. Part of a name may mean a
-    // window whose program couldn't be read, so with one of those open nothing is
-    // chosen by part of a name.
     let mut unread = inventory
         .unreadable
         .iter()
-        .filter(|name| named(name, !full_name))
+        .filter(|name| named_for_refusal(name))
         .peekable();
     if unread.peek().is_some() {
         return if operator_apps::title_names_operator_app(target)
@@ -218,7 +206,7 @@ pub(crate) fn resolve_in_inventory(
             Err(unreadable("an app with this name could not be identified"))
         };
     }
-    if !full_name {
+    if !has_exact_match {
         inventory.require_complete().map_err(unreadable)?;
     }
     let principals: BTreeSet<_> = matches
@@ -713,18 +701,25 @@ mod tests {
         inventory.unattributed_windows = 0;
         assert!(matches!(
             resolve_in_inventory("Ordinary", &inventory),
-            Ok(TargetResolution::Resolved(grant)) if grant.pid == 2
+            Ok(TargetResolution::NotRunning)
         ));
+        assert_eq!(
+            resolve_in_inventory("Task", &inventory).unwrap_err()["detail"]["reason"],
+            "app_identity_unreadable"
+        );
     }
 
     #[test]
     fn windows_the_desktop_app_stays_blocked_and_hides_no_other_app() {
         let inventory = IdentityInventory {
-            apps: vec![fixture(2, 1, "SystemSettings.exe", "Settings Center")],
+            apps: vec![
+                fixture(2, 1, "SystemSettings.exe", "Settings Center"),
+                fixture(3, 1, "Alfonso.exe", "Operator Workspace"),
+            ],
             blocked: vec!["Alfonso - Settings".into(), "Alfonso.exe".into()],
             ..Default::default()
         };
-        for target in ["Settings Center", "SystemSettings.exe", "Settings"] {
+        for target in ["Settings Center", "SystemSettings.exe"] {
             assert!(
                 matches!(
                     resolve_in_inventory(target, &inventory),
@@ -741,6 +736,8 @@ mod tests {
             ("Alfonso", &inventory),
             ("alfonso.exe", &inventory),
             ("Alfonso - Settings", &inventory),
+            ("Workspace", &inventory),
+            ("Settings", &inventory),
             ("Settings", &alone),
         ] {
             assert_eq!(
