@@ -295,7 +295,10 @@ async fn a_remote_removal_saved_just_before_a_stop_holds_back_an_older_answer() 
         "the removed permission came back"
     );
     desk.hear().await;
-    assert!(!desk.allows(SITE, COMPOSE), "the late answer survived startup");
+    assert!(
+        !desk.allows(SITE, COMPOSE),
+        "the late answer survived startup"
+    );
 }
 
 #[tokio::test]
