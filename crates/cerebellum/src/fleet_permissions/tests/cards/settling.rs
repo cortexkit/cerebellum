@@ -14,6 +14,37 @@ impl Module {
     }
 }
 
+#[tokio::test]
+async fn a_signed_website_answer_is_taken_in_and_acked_without_a_pending_record() {
+    let desk = Desk::ready().await;
+    let module = module(&desk).await;
+    let card = module.card_for(&[SITE], 3).await;
+    let websites = &module.planes.management.websites;
+    let facts = module.planes.routes.get(HEAD, 3).unwrap();
+    assert!(websites.browser_grant_question_open(CARD).await);
+    websites
+        .end_browser_conversation(&facts.identity.conversation_key)
+        .await;
+    assert!(!websites.browser_grant_question_open(CARD).await);
+    assert!(desk.grants.shared_rows().is_empty());
+
+    desk.pass(2);
+    let answer = desk.signed(&card, ALWAYS);
+    module
+        .consent
+        .script
+        .then(wire::CONSENT_GET, Reply::Result(answer.clone()));
+    module.consent.feed(json!([answer]));
+    module.opens_without_a_card(SITE).await;
+    assert_eq!(desk.grants.shared_rows().len(), 1);
+    assert_eq!(module.history()["outcome"], "applied");
+    assert!(module.planes.consent.raised(CARD).unwrap().lifecycle.acked);
+    assert_eq!(
+        module.consent.script.methods().last().unwrap(),
+        wire::CONSENT_ACK
+    );
+}
+
 /// Approvals takes a second to say whether a tap is enough. Meanwhile another call of the
 /// same Fonso reads the answers.
 #[tokio::test]

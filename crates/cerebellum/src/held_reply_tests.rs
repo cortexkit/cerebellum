@@ -1718,7 +1718,7 @@ async fn app_and_takeover_cards_hold_as_consent_without_parking() {
                     std::cell::RefCell::new(Some(json!({"action":"read_state"}))),
                     tool_result::RESULT_BIND.scope(
                         Some(("computer_use".into(), facts.clone())),
-                        codemode::CALL_RECORDS.scope(
+                        codemode::with_card_records(
                             planes.calls.clone(),
                             call_context::CALL_KEY.scope("computer-key".into(), operation),
                         ),

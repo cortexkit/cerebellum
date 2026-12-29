@@ -21,7 +21,68 @@
 use super::{lock, ConsentDesk, DeskSession, Detach, Ending, RaisedCard};
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::live_call::LiveCall;
-use crate::journal::call_records::{CallRecords, ConsentEnding};
+use crate::cingulate_client::route::BoxFuture;
+use cerebellum_core::consent_ending::ConsentEnding;
+use std::sync::Arc;
+
+pub(crate) trait CardRecords: Send + Sync {
+    fn holds_consent(&self, id: &str) -> bool;
+    fn has_pending_consents(&self) -> bool;
+    fn finish_consent(&self, id: &str, ending: ConsentEnding) -> Result<(), String>;
+}
+
+pub(crate) trait ProgramWait: Send + Sync {
+    fn active(&self) -> bool;
+    fn accepts_held(&self) -> bool;
+    fn ends_on_card(&self) -> bool;
+    fn prepare<'a>(&'a self, id: &'a str, kind: CardKind) -> BoxFuture<'a, Result<(), Ending>>;
+    fn app(&self, bundle: &str);
+    fn origin(&self, origin: &str);
+}
+
+tokio::task_local! {
+    pub(crate) static CALL_RECORDS: Arc<dyn CardRecords>;
+    pub(crate) static PROGRAM_WAIT: Arc<dyn ProgramWait>;
+}
+
+pub(crate) fn active() -> bool {
+    PROGRAM_WAIT
+        .try_with(|program| program.active())
+        .unwrap_or(false)
+}
+
+pub(crate) fn accepts_held() -> bool {
+    PROGRAM_WAIT
+        .try_with(|program| program.accepts_held())
+        .unwrap_or(false)
+}
+
+pub(crate) fn ends_on_card() -> bool {
+    PROGRAM_WAIT
+        .try_with(|program| program.ends_on_card())
+        .unwrap_or(false)
+}
+
+pub(crate) fn app(bundle: &str) {
+    let _ = PROGRAM_WAIT.try_with(|program| program.app(bundle));
+}
+
+pub(crate) fn note_program_origin(origin: &str) -> bool {
+    PROGRAM_WAIT
+        .try_with(|program| program.origin(origin))
+        .is_ok()
+}
+
+/// A durable hold can belong to a program even when this is an ordinary call.
+pub(crate) fn program_holds(id: &str) -> bool {
+    CALL_RECORDS
+        .try_with(|calls| calls.holds_consent(id))
+        .unwrap_or(false)
+}
+
+pub(crate) fn end_program_holds(id: &str, ending: ConsentEnding) {
+    let _ = CALL_RECORDS.try_with(|calls| calls.finish_consent(id, ending));
+}
 
 /// One call waiting in place on a card, counted until it is dropped. Such a
 /// call takes the answer itself, or detaches the card when it stops waiting.
@@ -56,7 +117,7 @@ impl Drop for Waiting<'_> {
 
 /// Whether nothing resumes on, or waits in place for, a card kept for
 /// programs' calls.
-fn unheld(desk: &ConsentDesk, card: &RaisedCard, calls: Option<&CallRecords>) -> bool {
+fn unheld(desk: &ConsentDesk, card: &RaisedCard, calls: Option<&dyn CardRecords>) -> bool {
     card.lifecycle.program_waits
         && !calls.is_some_and(|calls| calls.holds_consent(&card.elicitation_id))
         && !lock(&desk.waiting).contains_key(&card.elicitation_id)
@@ -75,7 +136,7 @@ impl ConsentDesk {
         lock(&self.waiting).contains_key(id)
     }
 
-    pub(crate) fn owes_program_detach(&self, live: &LiveCall, calls: &CallRecords) -> bool {
+    pub(crate) fn owes_program_detach(&self, live: &LiveCall, calls: &dyn CardRecords) -> bool {
         self.unapplied_for(live)
             .iter()
             .any(|card| unheld(self, card, Some(calls)))
@@ -120,7 +181,10 @@ impl DeskSession<'_> {
         id: &str,
         kind: CardKind,
     ) -> Result<(), Ending> {
-        if !crate::codemode::accepts_held() {
+        let Ok(program) = PROGRAM_WAIT.try_with(Arc::clone) else {
+            return Ok(());
+        };
+        if !program.accepts_held() {
             return Ok(());
         }
         // A Your Chrome card a program raised already carries the mark. One
@@ -130,17 +194,15 @@ impl DeskSession<'_> {
         if kind != CardKind::UserBrowserSite {
             self.desk.set_program_waits(id, true);
         }
-        let held = crate::codemode::prepare_consent(id, kind).await;
+        let held = program.prepare(id, kind).await;
         if held.is_err() {
             // The call is refused instead of suspended, so it ends here.
-            let calls = crate::codemode::CALL_RECORDS
-                .try_with(std::sync::Arc::clone)
-                .ok();
+            let calls = CALL_RECORDS.try_with(Arc::clone).ok();
             self.detach_unheld_program_card(id, calls.as_deref()).await;
         } else if self.desk.raised(id).is_none() {
             // A call that was leaving the card withdrew it before it could
             // see this hold.
-            crate::codemode::end_program_holds(id, ConsentEnding::Withdrawn);
+            end_program_holds(id, ConsentEnding::Withdrawn);
         }
         held
     }
@@ -150,7 +212,7 @@ impl DeskSession<'_> {
     /// grant, and is detached once no program needs it.
     pub(super) async fn withdraw_unless_held(&mut self, card: &RaisedCard) {
         let id = &card.elicitation_id;
-        if crate::codemode::program_holds(id) {
+        if program_holds(id) {
             return;
         }
         if card.kind == CardKind::UserBrowserSite {
@@ -167,7 +229,7 @@ impl DeskSession<'_> {
     /// that went away while it was storing its hold.
     pub(super) fn forget_unanswerable(&self, id: &str) {
         self.desk.forget(&[id.to_string()]);
-        crate::codemode::end_program_holds(id, ConsentEnding::Withdrawn);
+        end_program_holds(id, ConsentEnding::Withdrawn);
     }
 
     /// Detach those of `cards` that are still open and were kept for programs'
@@ -178,7 +240,7 @@ impl DeskSession<'_> {
     pub(crate) async fn detach_ended_programs(
         &mut self,
         cards: &[RaisedCard],
-        calls: &CallRecords,
+        calls: &dyn CardRecords,
     ) {
         for card in cards {
             self.detach_unheld_program_card(&card.elicitation_id, Some(calls))
@@ -186,7 +248,7 @@ impl DeskSession<'_> {
         }
     }
 
-    async fn detach_unheld_program_card(&mut self, id: &str, calls: Option<&CallRecords>) {
+    async fn detach_unheld_program_card(&mut self, id: &str, calls: Option<&dyn CardRecords>) {
         let Some(card) = self
             .desk
             .raised(id)

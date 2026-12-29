@@ -3,7 +3,10 @@
 use super::*;
 use crate::agent_grants::{AgentGrants, GrantSubject};
 use crate::browser_standing_grants::{ManualWallClock, WallClock};
-use crate::cingulate_client::desk::{ApplyFailed, CardLifecycle, FileRegistryStore, RegistryStore};
+use crate::cingulate_client::card::CardKind;
+use crate::cingulate_client::desk::{
+    ApplyFailed, CardLifecycle, Ending, FileRegistryStore, RegistryStore,
+};
 use crate::cingulate_client::double::approvals::{Approvals, Caller};
 use crate::cingulate_client::wire::{self, Record};
 use crate::computer_grants::tests as app;
@@ -458,9 +461,14 @@ async fn a_yes_waits_until_the_removals_are_read_and_a_no_doesnt() {
     let (planes, saves) = started_with(&computer, &["el_1", "el_2"]);
     let removals = &planes.management.agent_grants().revoke_drain;
     removals.begin();
-    let _reader = reader(&planes);
     computer.answer("el_1", "allow_always");
     computer.answer("el_2", "deny");
+    let report = tokio::time::timeout(Duration::from_secs(1), read_all(&planes))
+        .await
+        .expect("a background pass does not wait for removals");
+    assert_eq!(report.failed, ["el_1"]);
+    assert!(report.acked.is_none());
+    let _reader = reader(&planes);
     planes.consent_drain.look();
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(saves.saved().is_empty());
@@ -518,12 +526,13 @@ pub(crate) struct NotYet {
 
 impl NotYet {
     pub(crate) fn guard(planes: &Planes) {
-        let mut gate = planes.consent_drain.own.gate.lock().unwrap();
-        *gate = Some(Arc::new(Self {
-            gate: gate.take().unwrap(),
-            grants: Arc::clone(planes.management.agent_grants()),
-            came: Default::default(),
-        }));
+        planes.consent_drain.wrap_gate_for_test(|gate| {
+            Arc::new(Self {
+                gate,
+                grants: Arc::clone(planes.management.agent_grants()),
+                came: Default::default(),
+            })
+        });
     }
 }
 

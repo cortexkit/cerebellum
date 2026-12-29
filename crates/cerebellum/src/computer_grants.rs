@@ -2018,7 +2018,7 @@ impl ComputerGrants {
             GrantNeed::Takeover => None,
         };
         let serialization = desk.settlement_lock(live.session());
-        let settlement = if crate::codemode::accepts_held() {
+        let settlement = if crate::cingulate_client::desk::program::accepts_held() {
             Some(serialization.lock().await)
         } else {
             None
@@ -2038,7 +2038,7 @@ impl ComputerGrants {
                 timed_takeover,
             )
             .await?;
-        if crate::codemode::active() {
+        if crate::cingulate_client::desk::program::active() {
             let kind = match need {
                 GrantNeed::App { .. } => CardKind::AppControl,
                 GrantNeed::Takeover => CardKind::Takeover,
@@ -2053,7 +2053,7 @@ impl ComputerGrants {
                 .hold_for_program(&waiter.ask_id, kind)
                 .await
                 .map_err(|ending| card_refusal(&ending))?;
-            crate::codemode::app(match need {
+            crate::cingulate_client::desk::program::app(match need {
                 GrantNeed::App {
                     bundle_identity, ..
                 } => bundle_identity,
@@ -2317,7 +2317,7 @@ impl ComputerGrants {
         let park_end = tokio::time::Instant::now() + self.login_park_limit();
         loop {
             let serialization = desk.settlement_lock(live.session());
-            let settlement = if crate::codemode::accepts_held() {
+            let settlement = if crate::cingulate_client::desk::program::accepts_held() {
                 Some(serialization.lock().await)
             } else {
                 None
@@ -2364,7 +2364,7 @@ impl ComputerGrants {
                     let decline = Some(card.decline_id.clone());
                     let ask_id = match desk.open_card_for(live.session(), &key) {
                         Some(card) => card.elicitation_id,
-                        None => match if crate::codemode::ends_on_card() {
+                        None => match if crate::cingulate_client::desk::program::ends_on_card() {
                             session.raise_detached(card, &key).await
                         } else {
                             session.raise(card, &key).await
@@ -2406,7 +2406,7 @@ impl ComputerGrants {
                 ask_id,
                 id,
             };
-            if crate::codemode::active() {
+            if crate::cingulate_client::desk::program::active() {
                 let kind = match request.capability {
                     LoginCapability::ImportLogin => CardKind::LoginImport,
                     LoginCapability::CaptureLogin => CardKind::LoginCapture,
@@ -2776,7 +2776,7 @@ impl ComputerGrants {
                     card,
                     &key,
                     &self.agent_grants,
-                    crate::codemode::ends_on_card(),
+                    crate::cingulate_client::desk::program::ends_on_card(),
                 )
                 .await
                 .map_err(|ending| card_refusal(&ending))?
@@ -3057,7 +3057,7 @@ impl ComputerGrants {
     fn leave(&self, waiter: Waiter<'_>, withdraw: bool) {
         let ask_id = waiter.ask_id.clone();
         drop(waiter);
-        if !withdraw || crate::codemode::program_holds(&ask_id) {
+        if !withdraw || crate::cingulate_client::desk::program::program_holds(&ask_id) {
             return;
         }
         let mut state = lock(&self.state);

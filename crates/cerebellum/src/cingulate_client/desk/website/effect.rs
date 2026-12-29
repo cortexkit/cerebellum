@@ -105,6 +105,22 @@ pub(crate) fn tolerant<'de, D: Deserializer<'de>>(
 }
 
 impl ConsentDesk {
+    /// Record what the signed permission of a settled answer did. A card keeps the first
+    /// note, so only whoever settles the answer may make it.
+    pub(crate) fn note_enclosed(&self, record: &crate::cingulate_client::wire::Record) {
+        use crate::fleet_permissions::Enclosed;
+        let effect = match &record.enclosed {
+            Some(Enclosed::InForce(rows)) => WebsiteEffect::applied(rows),
+            Some(Enclosed::Refused | Enclosed::RemovedSince) => Some(WebsiteEffect::NotApplied),
+            // The rows for 30 minutes are noted where they are written. A permission that only
+            // waits can come into force at any moment, so nothing is known of it here.
+            Some(Enclosed::ThirtyMinutes(_) | Enclosed::Later) | None => None,
+        };
+        if let Some((effect, card)) = effect.zip(self.raised(&record.elicitation_id)) {
+            self.note_website_effect(&card, effect);
+        }
+    }
+
     /// Set the effect on the card `expected` names, in memory only; the
     /// caller's next registry save stores it. Returns whether it was set. A
     /// card keeps the first effect recorded for it, so a replayed or duplicate

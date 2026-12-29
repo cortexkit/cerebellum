@@ -71,7 +71,7 @@ async fn program_asks(planes: &Planes, need: &GrantNeed, key: &str) -> Value {
                 std::cell::RefCell::new(Some(json!({"action":"read_state"}))),
                 tool_result::RESULT_BIND.scope(
                     Some(("computer_use".into(), facts.clone())),
-                    codemode::CALL_RECORDS.scope(
+                    codemode::with_card_records(
                         planes.calls.clone(),
                         call_context::CALL_KEY.scope(key.into(), operation),
                     ),
@@ -106,7 +106,7 @@ async fn head_asks_on(
     call_context::ROUTE_GUARD
         .scope(
             Arc::new(planes.health.enter_request()),
-            codemode::CALL_RECORDS.scope(planes.calls.clone(), asked),
+            codemode::with_card_records(planes.calls.clone(), asked),
         )
         .await
 }

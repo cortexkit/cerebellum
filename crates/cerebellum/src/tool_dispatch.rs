@@ -388,7 +388,7 @@ pub(super) async fn handle_admitted_keyed_tool_request(
                     std::cell::RefCell::new(None),
                     tool_result::APP_USE_NOTE.scope(
                         std::cell::RefCell::new(None),
-                        codemode::CALL_RECORDS.scope(
+                        codemode::with_card_records(
                             Arc::clone(&planes.calls),
                             computer_capability::operator_confirm::CALL
                                 .scope(operator_call, request),

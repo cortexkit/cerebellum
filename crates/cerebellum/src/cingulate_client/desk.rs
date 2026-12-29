@@ -41,13 +41,14 @@ use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCo
 use crate::computer_grants::linux_accessibility;
 use crate::fleet_permissions::Enclosed;
 use crate::health_sentences::Sentence;
-use crate::journal::call_records::ConsentEnding;
+use cerebellum_core::consent_ending::ConsentEnding;
 
 mod own_cards;
 #[cfg(test)]
 pub(crate) use own_cards::same_agent;
 pub(crate) use own_cards::{writes_permission, Admitted, Gate, OwnPass};
-mod program;
+pub(crate) mod program;
+pub(crate) use program::CardRecords;
 mod saved_write;
 use program::Waiting;
 pub(crate) use saved_write::{OptionWrite, SavedWrite};
@@ -2061,7 +2062,7 @@ impl DeskSession<'_> {
                         // Set with the card's first save, so a call that
                         // stops before it stored its hold still leaves the
                         // detach owed.
-                        program_waits: crate::codemode::accepts_held(),
+                        program_waits: program::accepts_held(),
                         #[cfg(windows)]
                         rebind_raise_sequence: (card.kind == CardKind::ProfileReidentification)
                             .then(|| {
@@ -2168,7 +2169,7 @@ impl DeskSession<'_> {
             // The answers feed may never list this card, and no answer can
             // come any more, so programs suspended on it are told now.
             InCall::Settled(ending @ (Ending::NoAnswer | Ending::Withdrawn)) => {
-                crate::codemode::end_program_holds(
+                program::end_program_holds(
                     elicitation_id,
                     if ending == Ending::Withdrawn {
                         ConsentEnding::Withdrawn
@@ -2179,7 +2180,7 @@ impl DeskSession<'_> {
                 (InCall::Settled(ending), record)
             }
             InCall::Settled(ending)
-                if record.is_none() && crate::codemode::program_holds(elicitation_id) =>
+                if record.is_none() && program::program_holds(elicitation_id) =>
             {
                 (InCall::LeftToProgram(ending), None)
             }
@@ -2304,7 +2305,7 @@ impl DeskSession<'_> {
                 let settlement = self.settlement_lock();
                 let _pass = settlement.lock().await;
                 // A program that still waits for the card needs its intent.
-                if !crate::codemode::program_holds(elicitation_id) {
+                if !program::program_holds(elicitation_id) {
                     self.desk.void_grant_intent(elicitation_id);
                 }
             }

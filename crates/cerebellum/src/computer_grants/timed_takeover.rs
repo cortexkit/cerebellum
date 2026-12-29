@@ -679,7 +679,7 @@ fn approval_key(
     let holder = context.caller.holder.as_ref()?;
     // A program has a scope of its own. Only one that runs for the Fonso's own
     // chat stands in for that chat here, and it is held to the chat's scope.
-    let scope = if crate::codemode::active() {
+    let scope = if crate::cingulate_client::desk::program::active() {
         context.program_chat.as_ref()?
     } else {
         context.caller.scope.as_ref()?

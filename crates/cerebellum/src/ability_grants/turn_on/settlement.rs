@@ -244,6 +244,7 @@ impl TurnOnSettlement<'_> {
         live: &LiveCall,
         calls: Option<&crate::journal::call_records::CallRecords>,
     ) -> Result<DrainReport, Ending> {
+        let calls = calls.map(|calls| calls as &dyn crate::cingulate_client::desk::CardRecords);
         drain.run_with_ability(desk, live, calls, Some(self)).await
     }
 

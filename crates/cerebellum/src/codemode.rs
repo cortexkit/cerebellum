@@ -1,5 +1,9 @@
 //! A run borrows a live, provider-admitted head route, not its bind's session id.
 
+use crate::cingulate_client::card::CardKind;
+use crate::cingulate_client::desk::{program as card_program, CardRecords, Ending};
+use crate::cingulate_client::route::BoxFuture;
+use crate::journal::call_records::{CallRecords, ConsentEnding};
 use crate::request_cancellations::CallCancellation;
 use crate::{AcceptedBindFacts, RouteBindings};
 use serde_json::{json, Value};
@@ -83,7 +87,59 @@ impl Drop for RunCall {
 tokio::task_local! {
     pub(crate) static CALL_MODE: subc_protocol::call_mode::CallMode;
     pub(crate) static CALL_DETAIL: RefCell<Option<Value>>;
-    pub(crate) static CALL_RECORDS: Arc<crate::journal::call_records::CallRecords>;
+}
+
+impl CardRecords for CallRecords {
+    fn holds_consent(&self, id: &str) -> bool {
+        CallRecords::holds_consent(self, id)
+    }
+
+    fn has_pending_consents(&self) -> bool {
+        CallRecords::has_pending_consents(self)
+    }
+
+    fn finish_consent(&self, id: &str, ending: ConsentEnding) -> Result<(), String> {
+        CallRecords::finish_consent(self, id, ending, crate::wall_clock_ms())
+            .map_err(|error| error.to_string())
+    }
+}
+
+struct Program(Arc<CallRecords>);
+
+impl card_program::ProgramWait for Program {
+    fn active(&self) -> bool {
+        active()
+    }
+
+    fn accepts_held(&self) -> bool {
+        accepts_held()
+    }
+
+    fn ends_on_card(&self) -> bool {
+        ends_on_card()
+    }
+
+    fn prepare<'a>(&'a self, id: &'a str, kind: CardKind) -> BoxFuture<'a, Result<(), Ending>> {
+        Box::pin(prepare_consent(&self.0, id, kind))
+    }
+
+    fn app(&self, bundle: &str) {
+        app(bundle);
+    }
+
+    fn origin(&self, origin: &str) {
+        note_origin(origin);
+    }
+}
+
+pub(crate) async fn with_card_records<F: std::future::Future>(
+    calls: Arc<CallRecords>,
+    dispatch: F,
+) -> F::Output {
+    let program = Arc::new(Program(Arc::clone(&calls)));
+    card_program::CALL_RECORDS
+        .scope(calls, card_program::PROGRAM_WAIT.scope(program, dispatch))
+        .await
 }
 
 pub(crate) fn program() -> bool {
@@ -98,7 +154,7 @@ pub(crate) fn active() -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn app(bundle: &str) {
+fn app(bundle: &str) {
     let _ = CALL_DETAIL.try_with(|detail| {
         if let Some(detail) = detail.borrow_mut().as_mut() {
             detail["app"] = json!(bundle);
@@ -109,6 +165,12 @@ pub(crate) fn app(bundle: &str) {
 /// Name the site a held or refused codemode step is about, when the call's
 /// arguments did not (a user-browser read names a tab, not a site).
 pub(crate) fn origin(origin: &str) {
+    if !card_program::note_program_origin(origin) {
+        note_origin(origin);
+    }
+}
+
+fn note_origin(origin: &str) {
     crate::tool_display::site(origin);
     let _ = CALL_DETAIL.try_with(|detail| {
         if let Some(detail) = detail.borrow_mut().as_mut() {
@@ -232,18 +294,7 @@ pub(crate) fn ends_on_card() -> bool {
 
 /// Whether a program's call is still suspended on this card. False outside a
 /// tool call, where no call records are in scope.
-pub(crate) fn program_holds(ask_id: &str) -> bool {
-    CALL_RECORDS
-        .try_with(|calls| calls.holds_consent(ask_id))
-        .unwrap_or(false)
-}
-
-/// Settle every program's call still suspended on a card that can no longer
-/// be answered, so its program goes on now instead of at its own time limit.
-pub(crate) fn end_program_holds(ask_id: &str, ending: crate::journal::call_records::ConsentEnding) {
-    let _ =
-        CALL_RECORDS.try_with(|calls| calls.finish_consent(ask_id, ending, crate::wall_clock_ms()));
-}
+pub(crate) use card_program::program_holds;
 
 /// Give a suspended program the same next step whatever card it waits for.
 /// The flows word their pending replies for a call that is over: the agent is
@@ -258,18 +309,16 @@ pub(crate) fn word_held_consent(reply: &mut Value) {
 /// an existing card. A competing inbound drain cannot acknowledge the answer
 /// before this call's durable obligation exists. Callers go through
 /// `DeskSession::hold_for_program`, which also accounts for the card's detach.
-pub(crate) async fn prepare_consent(
+async fn prepare_consent(
+    calls: &Arc<CallRecords>,
     ask_id: &str,
-    kind: crate::cingulate_client::card::CardKind,
-) -> Result<(), crate::cingulate_client::desk::Ending> {
-    use crate::cingulate_client::desk::Ending;
+    kind: CardKind,
+) -> Result<(), Ending> {
     if !accepts_held() {
         return Ok(());
     }
     CALL_DETAIL.with(|detail| detail.borrow_mut().as_mut().unwrap()["kind"] = json!(kind));
-    let calls = CALL_RECORDS
-        .try_with(Arc::clone)
-        .map_err(|_| Ending::DeliveryFailed)?;
+    let calls = Arc::clone(calls);
     let principal = crate::tool_result::RESULT_BIND.with(|binding| {
         crate::journal::call_records::principal_label(
             binding.as_ref().unwrap().1.principal.as_ref(),

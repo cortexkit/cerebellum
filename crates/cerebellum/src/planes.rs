@@ -360,7 +360,7 @@ impl Planes {
             &self.management,
             &self.consent,
         );
-        self.consent_drain.guard(&self);
+        consent_drain::own_cards::install_gate(&self);
         self
     }
 

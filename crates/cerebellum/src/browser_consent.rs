@@ -18,7 +18,6 @@ use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::route::BoxFuture;
 use crate::cingulate_client::wire::{CardState as State, Record};
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
-use crate::fleet_permissions::Enclosed;
 use crate::management::{ManagementPlane, PreparedConsent, Question};
 use crate::website_grants::{BrowserGrantSettlement, WebsiteAnswer};
 use crate::{AcceptedBindFacts, BoundRoute, Planes};
@@ -183,7 +182,7 @@ impl WebsiteTiming {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn raise(
     management: &ManagementPlane,
-    desk: &crate::cingulate_client::desk::ConsentDesk,
+    desk: &ConsentDesk,
     live: &LiveCall,
     session: &mut DeskSession<'_>,
     website_timing: WebsiteTiming,
@@ -384,7 +383,7 @@ pub(crate) async fn raise(
 
 /// Take in the permission that the person's device signed with this answer, if there is
 /// one, and write down in the record what became of it. The card's own history gets it from
-/// [`note_enclosed`], once the answer is settled.
+/// [`ConsentDesk::note_enclosed`], once the answer is settled.
 async fn take_in(
     management: &ManagementPlane,
     card: &RaisedCard,
@@ -407,21 +406,6 @@ async fn take_in(
         .take_in_answer(containers, offered.as_ref(), waits)
         .await;
     record.enclosed = Some(enclosed);
-}
-
-/// Note with the card what the signed permission of a settled answer did. A card keeps the
-/// first note, so only whoever settles the answer may make it.
-pub(crate) fn note_enclosed(desk: &ConsentDesk, record: &Record) {
-    let effect = match &record.enclosed {
-        Some(Enclosed::InForce(rows)) => WebsiteEffect::applied(rows),
-        Some(Enclosed::Refused | Enclosed::RemovedSince) => Some(WebsiteEffect::NotApplied),
-        // The rows for 30 minutes are noted where they are written. A permission that only
-        // waits can come into force at any moment, so nothing is known of it here.
-        Some(Enclosed::ThirtyMinutes(_) | Enclosed::Later) | None => None,
-    };
-    if let Some((effect, card)) = effect.zip(desk.raised(&record.elicitation_id)) {
-        desk.note_website_effect(&card, effect);
-    }
 }
 
 fn settle(
@@ -500,7 +484,7 @@ fn elect(
                     desk.note_website_effect(&card, WebsiteEffect::NotApplied);
                 }
             }
-            Some((desk, record)) => note_enclosed(desk, record),
+            Some((desk, record)) => desk.note_enclosed(record),
             None => {}
         }
         *completion.result.lock().unwrap() = Some((ending.clone(), result.clone()));
@@ -645,10 +629,7 @@ pub(crate) async fn park(
     )
 }
 
-struct BrowserEffects(
-    Weak<ManagementPlane>,
-    Weak<crate::cingulate_client::desk::ConsentDesk>,
-);
+struct BrowserEffects(Weak<ManagementPlane>, Weak<ConsentDesk>);
 impl ConsentEffects for BrowserEffects {
     #[cfg(windows)]
     fn check_remote_pending(&self, card: &RaisedCard) -> bool {

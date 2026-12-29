@@ -3853,7 +3853,7 @@ async fn dispatch_resolved_route(
                 // this call's ordinary reply with a consent refusal.
                 let _ = planes
                     .consent_drain
-                    .run_recording(&planes.consent, &live, Some(&planes.calls))
+                    .run_recording(&planes.consent, &live, Some(planes.calls.as_ref()))
                     .await;
             }
             Box::pin(browser_held::run_ready(planes)).await;

@@ -322,8 +322,12 @@ if "cingulate_daemon.rs" in module_sources:
     module_sources.add("cingulate_client/route.rs")
 permission_source_origins = {
     "ability_grants/invocation/commit.rs": ("tool_dispatch/plane.rs",),
+    "cingulate_client/desk/website/effect.rs": ("browser_consent.rs",),
     "cingulate_client/live_call.rs": ("lib.rs", "browser_consent.rs", "consent_drain.rs"),
     "computer_grants/approval_settings.rs": ("settings.rs",),
+    "consent_drain/answers.rs": ("consent_drain.rs",),
+    "consent_drain/answers/own_cards.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
+    "consent_drain/tests/passes.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
     "permission_scope/dispatch.rs": ("permission_scope.rs",),
     "permission_scope/key.rs": ("scope_watch.rs",),
     "terminal_arbiter/permission_tests.rs": ("computer_grants/tests.rs",),

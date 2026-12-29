@@ -7,11 +7,12 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use super::{lock, CardKind, ConsentDesk, DeskSession, RaisedCard, Record, SessionKey};
+use super::{
+    lock, CardKind, CardRecords, ConsentDesk, DeskSession, RaisedCard, Record, SessionKey,
+};
 use crate::cingulate_client::features::CingulateFeatures;
 use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::route::{BoxFuture, CallError};
-use crate::journal::call_records::CallRecords;
 
 /// What Approvals last said about the module's own route. It is read with every
 /// route that is opened, because Approvals can be updated, or go back a version,
@@ -70,7 +71,7 @@ pub(crate) trait Gate: Send + Sync {
 #[derive(Clone, Copy)]
 pub(crate) struct OwnPass<'a> {
     pub(crate) gate: Option<&'a dyn Gate>,
-    pub(crate) calls: Option<&'a CallRecords>,
+    pub(crate) calls: Option<&'a dyn CardRecords>,
 }
 
 impl OwnPass<'_> {
@@ -193,13 +194,13 @@ impl ConsentDesk {
 
     /// Whether Approvals has anything for the module's reader. Without it no
     /// route is opened.
-    pub(crate) fn has_own_work(&self, calls: Option<&CallRecords>) -> bool {
+    pub(crate) fn has_own_work(&self, calls: Option<&dyn CardRecords>) -> bool {
         lock(&self.registry).values().any(|card| {
             !card.applied
                 || card.lifecycle.ack_owed
                 || (card.lifecycle.answered && !card.lifecycle.acked && !card.lifecycle.ended)
         }) || self.has_pending_reports()
-            || calls.is_some_and(CallRecords::has_pending_consents)
+            || calls.is_some_and(CardRecords::has_pending_consents)
     }
 
     pub(crate) fn all_unapplied(&self) -> Vec<RaisedCard> {

@@ -12,29 +12,12 @@
 //! nor acknowledged. The end of the queue wakes the reader, and then the store decides
 //! which came first. A no is saved at once.
 
-use tokio::sync::{Mutex, Notify};
-
-use super::{ConsentDrain, DrainReport, Pass};
 use crate::agent_data::{released::Refusal, Participant};
 use crate::agent_grants::AgentGrants;
-use crate::cingulate_client::card::CardKind;
-use crate::cingulate_client::desk::{
-    writes_permission, AbilityAnswers, Admitted, ConsentDesk, Ending, Gate, OwnPass, RaisedCard,
-};
-use crate::cingulate_client::live_call::LiveCall;
+use crate::cingulate_client::desk::{writes_permission, Admitted, DrainReport, Gate, RaisedCard};
 use crate::cingulate_client::route::BoxFuture;
-use crate::journal::call_records::CallRecords;
 use crate::Planes;
 use std::sync::Arc;
-
-#[derive(Default)]
-pub(super) struct Reader {
-    /// Held for a whole pass, so that no two read the same answers at once.
-    pass: Mutex<()>,
-    /// Keeps one permit, so that any number of reasons makes one more look.
-    wanted: Notify,
-    gate: std::sync::Mutex<Option<Arc<dyn Gate>>>,
-}
 
 /// The rules that a call meets before it reads answers. The module's reader
 /// applies answers for every Fonso, so it asks for each card.
@@ -66,115 +49,11 @@ impl Gate for PlanesGate {
     }
 }
 
-impl ConsentDrain {
-    pub(crate) fn guard(&self, planes: &Planes) {
-        *self.own.gate.lock().unwrap() = Some(Arc::new(PlanesGate {
-            agent_data: Arc::clone(&planes.agent_data),
-            grants: Arc::clone(planes.management.agent_grants()),
-        }));
-    }
-
-    /// Read the answers soon. It says nothing about what they are.
-    pub(crate) fn look(&self) {
-        self.own.wanted.notify_one();
-        self.history.look();
-    }
-
-    /// Read and apply the answers to all of this module's cards. `None` when
-    /// Approvals doesn't offer this, so that the caller reads for its own session.
-    ///
-    /// For a call, `live` is its session: when another pass has settled its cards
-    /// meanwhile, there is nothing left to do.
-    pub(super) async fn run_own(
-        &self,
-        desk: &ConsentDesk,
-        live: Option<&LiveCall>,
-        calls: Option<&CallRecords>,
-        ability: Option<&dyn AbilityAnswers>,
-    ) -> Result<Option<DrainReport>, Ending> {
-        let _pass = self.own.pass.lock().await;
-        desk.require_registry()
-            .map_err(|error| Ending::of_refusal(&error))?;
-        let wanted = match live {
-            Some(live) => super::has_work(desk, live, calls, ability.is_some()),
-            None => desk.has_own_work(calls),
-        };
-        if !wanted {
-            return Ok(Some(DrainReport::default()));
-        }
-        let gate = self.own.gate.lock().unwrap().clone();
-        if let Some(gate) = gate.as_ref().filter(|_| live.is_some()) {
-            gate.removals().await;
-        }
-        let own = OwnPass {
-            gate: gate.as_deref(),
-            calls,
-        };
-        let Some(mut session) = desk
-            .own_session(live, own)
-            .await
-            .map_err(|error| Ending::of_refusal(&error))?
-        else {
-            return Ok(None);
-        };
-        let settled = desk.settled_in_calls();
-        let effects = self.effects.lock().unwrap().clone();
-        let mut answerable = Vec::new();
-        let mut failed = Vec::new();
-        for card in desk.all_unapplied() {
-            if card.kind == CardKind::AbilityTurnOn {
-                continue;
-            }
-            // Whoever is filing or settling this card is done with it after this.
-            let settling = desk.settlement_lock(&card.session).lock_owned().await;
-            let Some(card) = desk
-                .raised(&card.elicitation_id)
-                .filter(|card| !card.applied)
-            else {
-                continue;
-            };
-            let id = &card.elicitation_id;
-            if desk.is_lost_to_a_call(&card) {
-                // An earlier withdrawal didn't get through. An answer that came
-                // before it is acknowledged below.
-                let _ = session.withdraw(id).await;
-                continue;
-            }
-            if super::sweep_card(&effects, &mut session, desk, calls, &card, &mut failed)
-                .await
-                .unwrap_or_else(|_| {
-                    failed.push(id.clone());
-                    false
-                })
-            {
-                answerable.push(card);
-            }
-            drop(settling);
-        }
-        if let Some(calls) = calls {
-            for card in &answerable {
-                let _settling = desk.settlement_lock(&card.session).lock_owned().await;
-                session
-                    .detach_ended_programs(std::slice::from_ref(card), calls)
-                    .await;
-            }
-        }
-        let pass = Pass {
-            effects: &effects,
-            desk,
-            calls,
-        };
-        let report = pass.read(&mut session, ability, failed).await?;
-        if report.acked.is_some() {
-            desk.note_all_acknowledged(&settled);
-        }
-        if live.is_some() && !(report.waiting.is_empty() && report.failed.is_empty()) {
-            // This call goes on without them. The module's own look can wait for
-            // what holds them up.
-            self.look();
-        }
-        Ok(Some(report))
-    }
+pub(crate) fn install_gate(planes: &Planes) {
+    planes.consent_drain.install_gate(Arc::new(PlanesGate {
+        agent_data: Arc::clone(&planes.agent_data),
+        grants: Arc::clone(planes.management.agent_grants()),
+    }));
 }
 
 /// Look whenever there is a reason, until the module stops.
@@ -182,9 +61,9 @@ pub(crate) async fn keep_reading(planes: Planes) {
     let drain = Arc::clone(&planes.consent_drain);
     let mut stop = planes.drain_signal.subscribe();
     let reading = async {
-        drain.own.wanted.notify_one();
+        drain.request_read();
         loop {
-            drain.own.wanted.notified().await;
+            drain.wait_for_look().await;
             let removals = &planes.management.agent_grants().revoke_drain;
             let unread = removals.unread();
             let DrainReport {
@@ -196,12 +75,12 @@ pub(crate) async fn keep_reading(planes: Planes) {
                 continue;
             }
             tokio::select! {
-                () = drain.own.wanted.notified() => {}
+                () = drain.wait_for_look() => {}
                 // A call uses these answers first. The bus doesn't say when it's done.
                 () = planes.consent.let_go(&waiting), if !waiting.is_empty() => {}
                 () = removals.until_ready(), if held_back => {}
             }
-            drain.own.wanted.notify_one();
+            drain.request_read();
         }
     };
     tokio::select! {
@@ -214,7 +93,7 @@ pub(crate) async fn keep_reading(planes: Planes) {
 /// One look.
 async fn read_all(planes: &Planes) -> DrainReport {
     let desk = &planes.consent;
-    if !desk.has_own_work(Some(&planes.calls)) {
+    if !desk.has_own_work(Some(planes.calls.as_ref())) {
         return DrainReport::default();
     }
     if !desk.reads_own_cards() {
@@ -229,7 +108,7 @@ async fn read_all(planes: &Planes) -> DrainReport {
     }
     let report = planes
         .consent_drain
-        .run_own(desk, None, Some(&planes.calls), None)
+        .run_own(desk, None, Some(planes.calls.as_ref()), None)
         .await;
     // A program's browser step that waited for this answer runs now.
     crate::browser_held::run_ready(planes).await;
