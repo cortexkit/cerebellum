@@ -51,15 +51,10 @@ fn legacy_generic_worker_card_kinds_have_only_thirty_minute_or_single_use_option
             expected.iter().find(|row| row.0 == kind).unwrap().1,
             "{kind:?}"
         );
+        let (live, _) = live_call_for_stamp(&super::super::worker_vectors::worker_stamp());
         let raised = RaisedCard {
             elicitation_id: "el_worker".into(),
-            session: LiveCall::with_hold_for_test(
-                Some(&super::super::worker_vectors::worker_stamp()),
-                Arc::new(TestHold(AtomicBool::new(true))),
-            )
-            .unwrap()
-            .session()
-            .clone(),
+            session: live.session().clone(),
             kind,
             subject: "test".into(),
             grant_ids: card.grant_ids,

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cerebellum_core::dispatch::InFlightGuard;
 use serde_json::{json, Value};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use subc_protocol::Principal;
@@ -20,10 +21,11 @@ use super::double::{
     vector, vector_reply, vector_result, Reply, ScriptedCingulate, DETACH_PENDING, DETACH_SETTLED,
     DETACH_WRONG_OWNER,
 };
-use super::live_call::{CallHold, LiveCall, NotLive};
+use super::live_call::{LiveCall, NotLive};
 use super::route::CallError;
 use super::subject;
 use super::wire::{self, Record};
+use crate::computer_grants::RouteLiveness;
 use crate::health_sentences::Sentence;
 
 // ---------------------------------------------------------------------------
@@ -597,12 +599,34 @@ fn an_unfit_call_key_is_left_off_the_card() {
 // The desk against the scripted Cingulate
 // ---------------------------------------------------------------------------
 
-/// A held call whose holding a test can end.
-struct TestHold(AtomicBool);
+/// A route a test can close while the inbound call is still in flight.
+struct TestHold {
+    open: AtomicBool,
+    // LiveCall retains the route but only holds a weak reference to the guard.
+    guard: Arc<InFlightGuard>,
+}
 
-impl CallHold for TestHold {
-    fn held(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+impl TestHold {
+    fn new(open: bool) -> Arc<Self> {
+        use cerebellum_core::clock::FakeClock;
+        use cerebellum_core::dispatch::DispatchTimingState;
+
+        let clock = FakeClock::default();
+        let timing = Arc::new(DispatchTimingState::new(&clock));
+        Arc::new(Self {
+            open: AtomicBool::new(open),
+            guard: Arc::new(timing.enter(&clock)),
+        })
+    }
+}
+
+impl RouteLiveness for TestHold {
+    fn route_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    fn conversation_open(&self) -> bool {
+        self.route_open()
     }
 }
 
@@ -619,12 +643,14 @@ fn stamp(scope_ref: &str, agent: Option<&str>) -> ScopeStamp {
     .with_owner_authorized(true)
 }
 
-/// A live call on the session `sc_head_alf`, and the switch that ends it.
+/// A live call on the given session, and the route a test can close to end it.
 fn live_call(scope_ref: &str) -> (LiveCall, Arc<TestHold>) {
-    let hold = Arc::new(TestHold(AtomicBool::new(true)));
-    let live =
-        LiveCall::with_hold_for_test(Some(&stamp(scope_ref, Some("agent-alf"))), hold.clone())
-            .unwrap();
+    live_call_for_stamp(&stamp(scope_ref, Some("agent-alf")))
+}
+
+fn live_call_for_stamp(stamp: &ScopeStamp) -> (LiveCall, Arc<TestHold>) {
+    let hold = TestHold::new(true);
+    let live = LiveCall::from_inbound(Some(stamp), &hold.guard, hold.clone()).unwrap();
     (live, hold)
 }
 
@@ -1221,7 +1247,7 @@ async fn a_closed_route_withdraws_its_card() {
         let hold = hold.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            hold.0.store(false, Ordering::SeqCst);
+            hold.open.store(false, Ordering::SeqCst);
         })
     };
     let ending = session
@@ -1860,7 +1886,7 @@ async fn the_route_is_never_opened_without_a_live_inbound_call() {
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
 
     let (live, hold) = live_call("sc_head_alf");
-    hold.0.store(false, Ordering::SeqCst);
+    hold.open.store(false, Ordering::SeqCst);
     assert_eq!(desk.session(&live).await.err(), Some(CallError::NotLive));
     assert_eq!(
         cingulate.opens(),
@@ -1868,24 +1894,30 @@ async fn the_route_is_never_opened_without_a_live_inbound_call() {
         "a route was opened for a call no longer held"
     );
 
-    let ended = Arc::new(TestHold(AtomicBool::new(false)));
+    let ended = TestHold::new(false);
     assert_eq!(
-        LiveCall::with_hold_for_test(Some(&stamp("sc_head_alf", Some("agent-alf"))), ended).err(),
+        LiveCall::from_inbound(
+            Some(&stamp("sc_head_alf", Some("agent-alf"))),
+            &ended.guard,
+            ended.clone(),
+        )
+        .err(),
         Some(NotLive::CallEnded)
     );
-    let held = Arc::new(TestHold(AtomicBool::new(true)));
+    let held = TestHold::new(true);
     assert_eq!(
-        LiveCall::with_hold_for_test(None, held.clone()).err(),
+        LiveCall::from_inbound(None, &held.guard, held.clone()).err(),
         Some(NotLive::Unscoped)
     );
+    let no_agent = stamp("sc_head_alf", None);
     assert_eq!(
-        LiveCall::with_hold_for_test(Some(&stamp("sc_head_alf", None)), held.clone()).err(),
+        LiveCall::from_inbound(Some(&no_agent), &held.guard, held.clone()).err(),
         Some(NotLive::NoAgent)
     );
     let mut flow = stamp("sc_flow", Some("agent-alf"));
     flow.attributes = flow.attributes.with_flow_id(Some("flow-1".into()));
     assert_eq!(
-        LiveCall::with_hold_for_test(Some(&flow), held).err(),
+        LiveCall::from_inbound(Some(&flow), &held.guard, held.clone()).err(),
         Some(NotLive::NoAgent)
     );
 
@@ -2585,12 +2617,11 @@ async fn rename_cleanup_consent_cards_follow_alias_and_epoch_boundary() {
         let cingulate = ScriptedCingulate::new();
         cingulate.then(wire::CONSENT_REQUEST, created());
         let desk = ConsentDesk::new(Arc::new(cingulate));
-        let hold = Arc::new(TestHold(AtomicBool::new(true)));
         let mut old = stamp("head", Some("test-project"));
         old.owner = subc_protocol::Principal::Reserved {
             module_id: before.into(),
         };
-        let live = LiveCall::with_hold_for_test(Some(&old), hold.clone()).unwrap();
+        let (live, _) = live_call_for_stamp(&old);
         desk.session(&live)
             .await
             .unwrap()
