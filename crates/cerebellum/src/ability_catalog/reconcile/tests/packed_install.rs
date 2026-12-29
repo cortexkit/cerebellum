@@ -8,7 +8,7 @@ use super::{
     *,
 };
 use crate::{
-    ability_catalog::{check_tests, Consumer, CHECK, PREFETCH, SERVICE},
+    ability_catalog::{check_tests, test_packages, Consumer, CHECK, PREFETCH, SERVICE},
     Planes,
 };
 
@@ -19,15 +19,15 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     let manifest = fs::read(folder.join("ck.json")).unwrap();
     let ck: Value = serde_json::from_slice(&manifest).unwrap();
     let mut archive = Vec::new();
-    check_tests::append_ustar(&mut archive, "ck.json", &manifest);
+    test_packages::append_ustar(&mut archive, "ck.json", &manifest);
     for member in ck["files"].as_array().unwrap() {
         let path = member["path"].as_str().unwrap();
-        check_tests::append_ustar(&mut archive, path, &fs::read(folder.join(path)).unwrap());
+        test_packages::append_ustar(&mut archive, path, &fs::read(folder.join(path)).unwrap());
     }
     archive.extend_from_slice(&[0; 1_024]);
     let pin = json!({
         "name": NAME, "version": "1.1.0", "kind": "ability", "root": true, "incarnation": "first",
-        "manifest_sha256": check_tests::digest(&manifest), "archive_sha256": check_tests::digest(&archive),
+        "manifest_sha256": test_packages::digest(&manifest), "archive_sha256": test_packages::digest(&archive),
     });
     let bytes = Published {
         pin: pin.clone(),

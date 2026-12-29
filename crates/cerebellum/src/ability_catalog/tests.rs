@@ -3,14 +3,11 @@ use serde_json::{json, Value};
 
 use crate::{ability_grants::Reach, ability_runtime};
 
-use super::{review::Review, wording::card_block};
-
-pub(super) const SAMPLE: &[u8] = include_bytes!(
-    "../../../cerebellum-ability/tests/vectors/package-v1/valid-reach/@acme/ability-sample/ability.json"
-);
-pub(super) const MODULE: &[u8] = include_bytes!(
-    "../../../cerebellum-ability/tests/vectors/package-v1/valid-reach/@acme/ability-sample/module.wasm"
-);
+use super::{
+    review::Review,
+    test_packages::{MODULE, SAMPLE},
+    wording::card_block,
+};
 
 fn sample() -> Package {
     load_bytes(SAMPLE, MODULE.to_vec()).unwrap()

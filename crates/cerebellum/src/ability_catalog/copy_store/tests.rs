@@ -5,9 +5,8 @@ use tokio::time::{Duration, Instant};
 
 use super::{
     super::{
-        check_tests::{Catalog, Fixture},
-        reader::CatalogReader,
-        route::CatalogOpener,
+        reader::{CatalogOpener, CatalogReader},
+        test_packages::{Catalog, Fixture, MODULE},
         verify::{read_archived_package, Pin},
     },
     *,
@@ -255,10 +254,7 @@ async fn missing_or_altered_copy_counts_invalid_and_keeps_the_verified_snapshot(
     assert!(matches!(restarted.load(&spec), Err(CopyInvalid)));
     assert!(health_counts().0 >= before + 5);
     assert_eq!(loaded.package.manifest()["title"], "Package sample");
-    assert_eq!(
-        loaded.package.module_bytes().unwrap(),
-        super::super::tests::MODULE
-    );
+    assert_eq!(loaded.package.module_bytes().unwrap(), MODULE);
 
     #[cfg(feature = "test-support")]
     {

@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::ability_catalog::check_tests::append_ustar;
+use crate::ability_catalog::test_packages::append_ustar;
 
 use super::{path_split, read};
 

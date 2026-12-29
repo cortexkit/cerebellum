@@ -326,6 +326,7 @@ if "cingulate_daemon.rs" in module_sources:
 permission_source_origins = {
     "ability/choices.rs": ("ability_grants/card_picks.rs", "ability_grants/turn_on/settlement.rs"),
     "ability_catalog/reader.rs": ("ability_catalog/mod.rs", "ability_catalog/route.rs"),
+    "ability_catalog/test_packages.rs": ("ability_catalog/check_tests.rs", "ability_catalog/tests.rs"),
     "ability_catalog/reconcile/mod.rs": ("ability_catalog/mod.rs", "ability_grants/mod.rs", "runtime/release.rs"),
     "ability_catalog/reconcile/resolve.rs": ("ability_catalog/lookup.rs", "ability.rs"),
     "ability_catalog/reconcile/resolve/packaged.rs": ("ability_catalog/lookup/packaged.rs",),

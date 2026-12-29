@@ -26,9 +26,8 @@ use super::{
     *,
 };
 use crate::ability_catalog::{
-    check_tests::{Catalog, Fixture, Published},
-    reader::CatalogReadReply,
-    route::OpenedRoute,
+    reader::{CatalogReadReply, OpenedRoute},
+    test_packages::{Catalog, Fixture, Published},
 };
 use fixture_io::catalog_io;
 

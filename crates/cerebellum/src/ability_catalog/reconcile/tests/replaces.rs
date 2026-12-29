@@ -6,7 +6,8 @@ use subc_protocol::FrameType;
 use super::{active, publish_fixture, run, Home};
 use crate::{
     ability_catalog::{
-        check_tests::{bind, call, digest, entorhinal, Catalog, Fixture},
+        check_tests::{bind, call, entorhinal},
+        test_packages::{digest, Catalog, Fixture},
         Consumer, CHECK, SERVICE,
     },
     HealthState, Planes,
