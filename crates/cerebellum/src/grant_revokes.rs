@@ -450,6 +450,8 @@ async fn bounded<T>(future: impl Future<Output = BusResult<T>>) -> BusResult<T> 
         .map_err(|_| ())?
 }
 
+/// The reader borrows these once, even across reconnects. The module updates
+/// each store in place. If it ever swaps a store, the reader must follow it.
 #[derive(Clone, Copy)]
 pub(crate) struct Stores<'a> {
     pub(crate) agents: &'a AgentGrants,
