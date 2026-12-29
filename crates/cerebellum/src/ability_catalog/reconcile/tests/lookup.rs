@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::ability_catalog::service_fixture::calls::{invoke, invoke_with_args, reply, settings};
-pub(super) use crate::ability_catalog::service_fixture::planes;
+use crate::ability_catalog::service_fixture::planes;
 use crate::ability_catalog::service_fixture::{Home, Loaded};
 #[cfg(target_os = "linux")]
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
@@ -63,7 +63,12 @@ fn names(entries: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-pub(super) async fn grant(planes: &Planes, agent: &str, name: &str, digest: &str) -> Value {
+pub(in crate::ability_catalog) async fn grant(
+    planes: &Planes,
+    agent: &str,
+    name: &str,
+    digest: &str,
+) -> Value {
     reply(
         &settings(
             planes,

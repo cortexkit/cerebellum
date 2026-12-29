@@ -1,55 +1,16 @@
 use super::{
     grant_effects::{row, seed},
-    lookup::{grant, planes},
     *,
 };
-use crate::ability_catalog::service_fixture::calls::{invoke, reply};
-use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::ability_grants::{GuardRefusal, InvocationGuard};
+use std::ops::AsyncFn;
 
 const AGENT: &str = "agent";
-const REVOKED: &str = "ability_version_revoked";
 
-struct Offline;
-
-impl CatalogOpener for Offline {
-    fn open(&self) -> OpenedRoute<'_> {
-        Box::pin(async { Err(CallError::Transport) })
-    }
-}
-
-pub(super) async fn assert_offline_refusal(install: &Loaded) {
-    install.set_host_reviewed(true);
-    let mut planes = planes(install);
-    Arc::get_mut(planes.catalog.as_mut().unwrap())
-        .unwrap()
-        .opener = Arc::new(Offline);
-    let before = install.grants.snapshot(AGENT, ROOT).unwrap();
-    let entry = &install.applied_snapshot().packages[ROOT];
-    let loads = install.copies.applied_loads.load(Relaxed);
-    assert_eq!(
-        reply(&invoke(&planes, ROOT, true).await)["outcome"],
-        REVOKED
-    );
-    assert_eq!(
-        grant(&planes, "new-agent", ROOT, &entry.reach_digest).await["outcome"],
-        REVOKED
-    );
-    assert_eq!(install.copies.applied_loads.load(Relaxed), loads);
-    assert_eq!(install.grants.snapshot(AGENT, ROOT).unwrap(), before);
-    assert!(install
-        .grants
-        .snapshot("new-agent", ROOT)
-        .unwrap()
-        .row
-        .is_none());
-    assert!(install.events.drain_queued_access_changes().is_empty());
-    assert!(install.reports.queued().is_empty());
-}
-
-#[tokio::test]
-async fn degraded_and_ready_blocked_keeps_the_applied_copy_and_grants_without_notices() {
-    let home = Home::new();
+pub(crate) async fn blocked_replacement<Q: NoticeQueue>(
+    home: &TestHome<Q>,
+    assert_offline_refusal: impl AsyncFn(&Installation<Q>),
+) {
     let install = home.load();
     let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
     // The Entorhinal catalog-install-target-v1/status.json capture uses a skill.
@@ -130,13 +91,15 @@ async fn degraded_and_ready_blocked_keeps_the_applied_copy_and_grants_without_no
         fs::read(home.copy(&pin).join("module.wasm")).unwrap(),
         old_copy
     );
-    assert_no_pending(&home);
+    assert_no_pending(home);
     assert_offline_refusal(&install).await;
 }
 
-#[tokio::test]
-async fn degraded_tombstone_survives_an_active_without_status_and_a_locked_only_offline_restart() {
-    let home = Home::new();
+pub(crate) async fn locked_restart<Q: NoticeQueue>(
+    home: &TestHome<Q>,
+    assert_offline_refusal: impl AsyncFn(&Installation<Q>),
+    drain: fn(&Q) -> Vec<Value>,
+) {
     let install = home.load();
     let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
     let pins = std::slice::from_ref(&pin);
@@ -156,7 +119,7 @@ async fn degraded_tombstone_survives_an_active_without_status_and_a_locked_only_
     let locked = Route::new(view(3, Value::Null, vec![], pins), vec![]);
     run(&install, &locked, "locked").await.unwrap();
     assert_eq!(locked.methods(), [INSTALL]);
-    assert!(install.events.drain_queued_access_changes().is_empty());
+    assert!(drain(&install.events).is_empty());
     drop(install);
 
     let restarted = home.load();
@@ -169,9 +132,10 @@ async fn degraded_tombstone_survives_an_active_without_status_and_a_locked_only_
     assert_offline_refusal(&restarted).await;
 }
 
-#[tokio::test]
-async fn terminal_mark_refuses_offline_use_even_when_the_applied_write_fails() {
-    let home = Home::new();
+pub(crate) async fn failed_write<Q: NoticeQueue>(
+    home: &TestHome<Q>,
+    assert_offline_refusal: impl AsyncFn(&Installation<Q>),
+) {
     let install = home.load();
     let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
     let pins = std::slice::from_ref(&pin);
@@ -201,6 +165,51 @@ async fn terminal_mark_refuses_offline_use_even_when_the_applied_write_fails() {
         .await
         .unwrap();
     assert_offline_refusal(&home.load()).await;
+}
+
+pub(crate) async fn unresolved_ack<Q: NoticeQueue>(
+    home: &TestHome<Q>,
+    assert_offline_refusal: impl AsyncFn(&Installation<Q>),
+    drain: fn(&Q) -> Vec<Value>,
+) {
+    let install = home.load();
+    let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
+    let pins = std::slice::from_ref(&pin);
+    run(&install, &active(1, "old", pins, vec![bytes]), "install")
+        .await
+        .unwrap();
+    seed(&install, row(&install, AGENT).0);
+    let mut replacement = Route::new(
+        view(2, Value::Null, vec![generation("next", "ready", &[])], pins),
+        vec![],
+    );
+    replacement.ack = Err(CallError::Transport);
+    assert_eq!(
+        run(&install, &replacement, "replacement")
+            .await
+            .unwrap_err()
+            .code,
+        UNAVAILABLE
+    );
+    let pending = fs::read(home.file(PENDING_FILE)).unwrap();
+
+    let mut status = active(1, "old", pins, vec![]);
+    status.generation["active"]["pinned_status"] =
+        json!([{"state":"tombstoned","name":ROOT,"version":"1.0.0"}]);
+    run(&install, &status, "status").await.unwrap();
+    assert_eq!(status.methods(), [INSTALL]);
+    assert_eq!(fs::read(home.file(PENDING_FILE)).unwrap(), pending);
+    assert!(drain(&install.events).is_empty());
+    drop(install);
+
+    let restarted = home.load();
+    assert!(restarted
+        .grants
+        .snapshot(AGENT, ROOT)
+        .unwrap()
+        .row
+        .is_some());
+    assert_offline_refusal(&restarted).await;
 }
 
 #[tokio::test]
@@ -256,49 +265,6 @@ async fn tombstone_invalidates_running_and_not_yet_bound_guards_without_changing
         GuardRefusal::GrantChanged
     );
     assert_eq!(fs::read(home.grant_document()).unwrap(), stored);
-}
-
-#[tokio::test]
-async fn status_marks_at_the_applied_revision_even_with_a_newer_unresolved_ack() {
-    let home = Home::new();
-    let install = home.load();
-    let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
-    let pins = std::slice::from_ref(&pin);
-    run(&install, &active(1, "old", pins, vec![bytes]), "install")
-        .await
-        .unwrap();
-    seed(&install, row(&install, AGENT).0);
-    let mut replacement = Route::new(
-        view(2, Value::Null, vec![generation("next", "ready", &[])], pins),
-        vec![],
-    );
-    replacement.ack = Err(CallError::Transport);
-    assert_eq!(
-        run(&install, &replacement, "replacement")
-            .await
-            .unwrap_err()
-            .code,
-        UNAVAILABLE
-    );
-    let pending = fs::read(home.file(PENDING_FILE)).unwrap();
-
-    let mut status = active(1, "old", pins, vec![]);
-    status.generation["active"]["pinned_status"] =
-        json!([{"state":"tombstoned","name":ROOT,"version":"1.0.0"}]);
-    run(&install, &status, "status").await.unwrap();
-    assert_eq!(status.methods(), [INSTALL]);
-    assert_eq!(fs::read(home.file(PENDING_FILE)).unwrap(), pending);
-    assert!(install.events.drain_queued_access_changes().is_empty());
-    drop(install);
-
-    let restarted = home.load();
-    assert!(restarted
-        .grants
-        .snapshot(AGENT, ROOT)
-        .unwrap()
-        .row
-        .is_some());
-    assert_offline_refusal(&restarted).await;
 }
 
 #[tokio::test]
