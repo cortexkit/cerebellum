@@ -866,10 +866,12 @@ value. In one synchronous task, the function:
 
 1. asks the sentinel whether this is the current unused edit mark, its document and
    sequence are unchanged and it hasn't expired, and checks that the field is
-   connected and has the focus, is writable and has no sign of a credential or payment
-   field (the words of `classification.rs`; a test compares the lists);
+   connected, isn't a credential or payment field, is writable and has the focus. A
+   password type, an `autocomplete` token or a word in the field's name or id marks such
+   a field, by the lists in `classification.rs`, which a test compares;
 2. checks that it can edit this kind of field: a visible text or search input, a
-   textarea, or an editing host with only text, line breaks and plain `div` lines;
+   textarea, or an editing host with only text, line breaks and plain `div` lines, and
+   no other control of its form for a password, one-time code or payment card;
 3. refuses a text that would exceed `maxlength`;
 4. selects the field's content to replace it, or puts the caret at its end;
 5. dispatches one cancelable, untrusted `beforeinput` with the text, because
@@ -888,7 +890,9 @@ spaces, a no-break space counts as the space that Chrome writes it for.
 | --- | --- | --- |
 | `verified` | the field holds the expected text and has the focus | true |
 | `unsupported` | step 2 refused: no selection, event or edit happened | false |
-| `stopped` | a check before step 5 failed: the page never got the text | false |
+| `too_long` | step 3 refused: no selection, event or edit happened | false |
+| `not_writable` | the field is disabled or read-only: no selection, event or edit happened | false |
+| `stopped` | another check before step 5 failed: the page never got the text | false |
 | `unconfirmed` | the page got the text, and nothing more is certain | true |
 
 From step 5 on, the page has the text. If it cancels `beforeinput` or changes the content,
@@ -900,7 +904,9 @@ the extension reads the focus once more and refuses as `type_focus_not_ready` wi
 `input_dispatched:true` if it has left.
 
 Cerebellum continues with keys only after `unsupported`, on the same focus hold and
-after checking the field again. It never sends an edit twice and never sends keys after any
+after checking the field again. So for a field beside a sensitive control, the checks for
+keys decide. `too_long` and `not_writable` reach the agent as `refused` with the reasons
+`type_field_limit` and `type_field_not_writable`, `input_dispatched:false` and no page. It never sends an edit twice and never sends keys after any
 other answer. It doesn't try the edit for an empty text, a tab, an input type other
 than text or search, or a line break in a single-line input.
 

@@ -25,7 +25,9 @@ pub(super) fn answer(script: &Script, field: Field<'_>, params: &Value) -> (Valu
     names.sort();
     assert_eq!(names, ["backendNodeId", "replace", "text"]);
     if let Some(value) = &script.answer {
-        let untouched = value == "unsupported" || value == "stopped";
+        let untouched = ["unsupported", "too_long", "not_writable", "stopped"]
+            .iter()
+            .any(|word| value == word);
         return (json!({"result":{"value":value}}), !untouched);
     }
     let word = if field.needs_keys {
@@ -256,6 +258,110 @@ async fn a_stopped_edit_says_that_the_text_was_not_sent() {
     assert!(!reply.to_string().contains("private words"), "{reply}");
     let (edits, keys) = sent(&fixture);
     assert_eq!((edits.len(), keys), (1, 0));
+}
+
+/// The reply is the same whether or not the page could be read afterwards: it says
+/// that nothing was sent, so it carries no page and asks for no other try.
+#[tokio::test]
+async fn a_field_that_cannot_take_the_text_says_why_and_nothing_more() {
+    for (word, reason, remedy) in [
+        (
+            "too_long",
+            "type_field_limit",
+            "The requested text was not sent. The result would exceed the field's length limit. Use shorter text.",
+        ),
+        (
+            "not_writable",
+            "type_field_not_writable",
+            "The requested text was not sent. The field is disabled or read-only.",
+        ),
+    ] {
+        for clear_first in [false, true] {
+            for page_readable in [true, false] {
+                let fixture = field("textarea");
+                {
+                    let mut state = fixture.state.lock().unwrap();
+                    state.edit.answer = Some(json!(word));
+                    state.typed_value = "old".into();
+                    state.after_click = unconfirmed_read::AfterClick::change_after(
+                        edit_text::METHOD,
+                        move |state| state.observer_unavailable = !page_readable,
+                    );
+                }
+                let reply = type_into(&fixture, "Message", "private words", clear_first).await;
+                assert_eq!(
+                    reply,
+                    json!({"browser":"user","outcome":"refused","reason":reason,"input_dispatched":false,"remedy":remedy}),
+                    "page readable: {page_readable}"
+                );
+                assert!(crate::browser::validate_user_browser_result("type", &reply).is_ok());
+                let text = refusal_texts::told(&reply);
+                assert!(text.contains(remedy), "{text}");
+                for wrong in ["focus", "caret", "keys", "Keyboard", "snapshot", "fresh read", "repeat", "retry"] {
+                    assert!(!text.contains(wrong), "{wrong}: {text}");
+                }
+                assert_eq!((sent(&fixture).0.len(), sent(&fixture).1), (1, 0));
+                let state = fixture.state.lock().unwrap();
+                assert_eq!(state.typed_value, "old");
+                let edit = state.commands.iter().position(edit_text::needed).unwrap();
+                let after: Vec<_> = state.commands[edit + 1..]
+                    .iter()
+                    .map(|plan| plan["action"].as_str().unwrap())
+                    .collect();
+                assert_eq!(after, ["release_focus"], "nothing is read or sent after it");
+            }
+        }
+    }
+}
+
+/// A sensitive control elsewhere in the form doesn't make an ordinary field
+/// sensitive. The edit leaves that field alone, and the usual checks let keys in. A
+/// sensitive field itself is refused before anything is sent.
+#[tokio::test]
+async fn a_field_beside_a_password_gets_keys_and_the_password_gets_nothing() {
+    for (target, neighbour, types) in [
+        (
+            json!(["type", "text", "name", "username"]),
+            json!(["type", "password"]),
+            true,
+        ),
+        (
+            json!(["type", "text"]),
+            json!(["autocomplete", "cc-number"]),
+            true,
+        ),
+        (json!(["type", "password"]), json!(["type", "text"]), false),
+        (
+            json!(["type", "text", "autocomplete", "cc-number"]),
+            json!(["type", "password"]),
+            false,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        {
+            let mut dom = dom(false, false, false, false);
+            dom["nodes"][3]["parentId"] = json!(7);
+            dom["nodes"][3]["attributes"] = target.clone();
+            dom["nodes"].as_array_mut().unwrap().extend([
+                json!({"nodeId":7,"parentId":2,"backendNodeId":7,"nodeType":1,"nodeName":"FORM","localName":"form","attributes":[]}),
+                json!({"nodeId":8,"parentId":7,"backendNodeId":8,"nodeType":1,"nodeName":"INPUT","localName":"input","attributes":neighbour}),
+            ]);
+            let mut state = fixture.state.lock().unwrap();
+            state.dom_override = Some(dom);
+            state.edit.answer = Some(json!("unsupported"));
+        }
+        let reply = type_into(&fixture, "Message", "ab", false).await;
+        let (edits, keys) = sent(&fixture);
+        if types {
+            assert_eq!(reply["outcome"], "ok", "{target}: {reply}");
+            assert_eq!((edits.len(), keys), (1, 2), "{target}");
+            assert_eq!(fixture.state.lock().unwrap().typed_value, "ab");
+        } else {
+            assert_eq!(reply["outcome"], "refused", "{target}: {reply}");
+            assert_eq!((edits.len(), keys), (0, 0), "{target}");
+            assert!(fixture.state.lock().unwrap().inputs.is_empty(), "{target}");
+        }
+    }
 }
 
 #[tokio::test]

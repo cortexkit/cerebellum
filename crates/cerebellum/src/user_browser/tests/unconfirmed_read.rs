@@ -35,6 +35,18 @@ fn releases_mouse(commands: &[Value]) -> bool {
 }
 
 impl AfterClick {
+    /// Run `then` on the scripted extension's state after the plan with `step` was answered.
+    pub(super) fn change_after(
+        step: &'static str,
+        then: impl FnOnce(&mut DoubleState) + Send + 'static,
+    ) -> Self {
+        Self {
+            step: Some(step),
+            then: Some(Box::new(then)),
+            ..Self::default()
+        }
+    }
+
     /// Refuse the plan with `step` for `reason`, although its input was sent.
     pub(super) fn refuse_after(step: &'static str, reason: &'static str) -> Self {
         Self {

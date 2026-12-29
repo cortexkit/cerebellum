@@ -37,8 +37,16 @@ pub(super) enum Edited {
     Entered(Box<Plan>),
     /// Nothing at all happened, because this field needs keys.
     NeedsKeys,
+    /// The field can't take this text, and neither text nor keys were sent.
+    Refused(Value),
     /// `sent` is false only if the page certainly never got the text.
     Failed { reply: Value, sent: bool },
+}
+
+fn refused(reason: &str) -> Edited {
+    let mut reply = refusal(reason);
+    reply["remedy"] = json!(refusal_text::for_code(reason));
+    Edited::Refused(reply)
 }
 
 /// Try the edit, once. Whatever comes back, the text is never sent again.
@@ -80,6 +88,8 @@ pub(super) async fn send(
     {
         Some("verified") => Edited::Entered(Box::new(plan)),
         Some("unsupported") => Edited::NeedsKeys,
+        Some("too_long") => refused("type_field_limit"),
+        Some("not_writable") => refused("type_field_not_writable"),
         Some("stopped") => Edited::Failed {
             reply: refusal("type_focus_not_ready"),
             sent: false,

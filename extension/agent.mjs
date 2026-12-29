@@ -1657,7 +1657,7 @@ export class Agent {
             popups?.noteInput();
           }
           // The function itself says that the page never got the text.
-          if (["unsupported", "stopped"].includes(value)) state.input = priorInput;
+          if (!["verified", "unconfirmed"].includes(value)) state.input = priorInput;
           result = { result: { value } };
         } else if (command.method === "Extension.settle") {
           result = await settlePage(this.chrome, target, command.params, () => this.guard(state),

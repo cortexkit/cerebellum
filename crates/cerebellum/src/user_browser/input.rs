@@ -1086,6 +1086,8 @@ async fn input_inner(
                         break;
                     }
                     edit_text::Edited::NeedsKeys => {}
+                    // The focus before it isn't an edit, so the call sent nothing.
+                    edit_text::Edited::Refused(reply) => return Err(reply),
                     edit_text::Edited::Failed { reply, sent } => {
                         attempt.text_attempted = sent;
                         return Err(prior_input(reply, dispatched));
