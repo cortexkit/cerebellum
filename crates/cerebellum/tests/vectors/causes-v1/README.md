@@ -41,14 +41,20 @@ reads (`ability_use`, `browser_use`, `computer_use`) and the cards have none eit
 
 `crates/cerebellum/tests/fixtures/replies-before-causes.json` has the same replies from
 before the list was added. The tests check that nothing else has changed, that every cause
-stands in the published list, and that the replies are the recorded ones. The two
-variables compile the abilities for Apple Mail in, which a build leaves out without a
-release key. Their values here are only for tests:
+stands in the published list, and that the replies are the recorded ones. The first
+build includes Apple Mail but not support for installed abilities. It checks the
+reply when that support is missing. The second build checks what happens when the
+publisher has revoked a version or the ability does not support this platform.
+The review values below are only for tests:
 
+    unset CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
     CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
     CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci \
       cargo test --locked -p cerebellum --lib -- ability_access permissions:: \
-      fleet_permissions::tests fleet_permissions_wire_tests:: reconcile::tests
+      fleet_permissions::tests fleet_permissions_wire_tests:: ability_catalog::
+    CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION=ability-package-host-ci \
+      cargo test --locked -p cerebellum --lib -- \
+      key_then_revocation_then_platform_refuse_without_loading_package_bytes
 
 To record, also set `CEREBELLUM_RECORD_CAUSES` to the absolute path of a folder. The tests
 then write the files there instead. Three of them need Linux: `reach_unenforceable`, and
