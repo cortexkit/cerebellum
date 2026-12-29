@@ -1,7 +1,6 @@
 use super::{AppStateSource, InstalledApp, LaunchCheck, OpenAppError, ResolvedInstalled, Value};
 use crate::computer_capability::{
     fronting::Fronting,
-    target_resolution::names_in_part,
     windows_identity::known_publisher,
     windows_identity_card::{program_card_name, program_provenance},
 };
@@ -458,7 +457,6 @@ pub(super) fn resolve(
     resolve_entries(target, entries, |name| source.running_app_instances(name))
 }
 
-#[derive(Clone, Copy)]
 struct Entry<'a> {
     app: &'a InstalledApp,
     executable_name: Option<&'a str>,
@@ -467,13 +465,12 @@ struct Entry<'a> {
 
 fn resolve_entries<'a>(
     target: &str,
-    entries: impl Iterator<Item = Entry<'a>> + Clone,
+    entries: impl Iterator<Item = Entry<'a>>,
     running: impl FnOnce(&str) -> Result<Vec<RunningAppInstance>, AppStateReadError>,
 ) -> Result<ResolvedInstalled, Value> {
     let wanted = target.trim();
     let canonical = wanted.parse::<Principal>().ok();
-    let mut matches: Vec<_> = entries
-        .clone()
+    let matches: Vec<_> = entries
         .filter(|entry| {
             let app = entry.app;
             let Ok(principal) = app.bundle_identity.parse::<Principal>() else {
@@ -491,11 +488,6 @@ fn resolve_entries<'a>(
                     .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
         })
         .collect();
-    if canonical.is_none() && matches.is_empty() {
-        matches = entries
-            .filter(|entry| names_in_part(&entry.app.name, wanted))
-            .collect();
-    }
     match matches.as_slice() {
         [] => Err(super::no_installed_app(wanted)),
         [entry] => {
@@ -585,20 +577,22 @@ mod tests {
 
     #[test]
     fn windows_open_app_session_writable_only_match_is_not_launchable() {
-        let writable = app("Writable Editor", "VerifiedEditor.exe", 1);
-        let entry = Entry {
-            app: &writable,
-            executable_name: Some("Editor.exe"),
-            session_writable: true,
+        let writable = app("Writable Editor Tool", "VerifiedEditor.exe", 1);
+        let entries = || {
+            [Entry {
+                app: &writable,
+                executable_name: Some("Editor.exe"),
+                session_writable: true,
+            }]
+            .into_iter()
         };
         for target in [
-            "Writable Editor",
+            "Writable Editor Tool",
             "Editor.exe",
             "VerifiedEditor.exe",
-            "Writable",
             &writable.bundle_identity,
         ] {
-            let reply = resolve_entries(target, [entry].into_iter(), |_| {
+            let reply = resolve_entries(target, entries(), |_| {
                 panic!("a verified writable app must be refused before running-instance lookup")
             })
             .err()
@@ -612,6 +606,17 @@ mod tests {
                 reply["remedy"],
                 "Can't be opened from the app list. Ask the person to start it; once it runs, it can be approved for this session.",
                 "{reply}"
+            );
+        }
+        for target in ["Writable", "Editor"] {
+            let reply = resolve_entries(target, entries(), |_| {
+                panic!("a partial name must not reach running-instance lookup")
+            })
+            .err()
+            .expect("a partial name must not match the installed app");
+            assert_eq!(
+                reply["outcome"], "no_installed_app_named",
+                "{target}: {reply}"
             );
         }
     }

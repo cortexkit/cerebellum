@@ -104,6 +104,146 @@ impl crate::management::TargetResolver for Resolver {
     }
 }
 
+struct NamedInventory {
+    inventory: cerebellum_computer::platform::windows::identity::IdentityInventory,
+    reads: AtomicUsize,
+}
+
+impl crate::management::TargetResolver for NamedInventory {
+    fn resolve(&self, target: &str) -> TargetResolution {
+        self.resolve_with_policy(target)
+            .unwrap_or(TargetResolution::NotRunning)
+    }
+
+    fn resolve_with_policy(&self, target: &str) -> Result<TargetResolution, Value> {
+        windows_identity::resolve_in_inventory(target, &self.inventory)
+    }
+
+    fn resolves_windows_names(&self) -> bool {
+        true
+    }
+
+    fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
+        self.inventory
+            .apps
+            .iter()
+            .find(|app| app.pid == pid)
+            .map(|app| app.identity.grant(pid))
+    }
+
+    fn app_code(&self, _: &ProcessGrant) -> Arc<dyn AppCode> {
+        Arc::new(FixtureCode)
+    }
+}
+
+impl AppStateSource for NamedInventory {
+    fn read_app_state(
+        &self,
+        grant: &ProcessGrant,
+        _: ReadBounds,
+    ) -> Result<RawAppState, AppStateReadError> {
+        let app = self
+            .inventory
+            .apps
+            .iter()
+            .find(|app| app.pid == grant.pid)
+            .unwrap();
+        assert_eq!(*grant, app.identity.grant(app.pid));
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(RawAppState {
+            roots: vec![RawElement::fixture(1, "AXWindow")
+                .titled(&app.identity.display_name)
+                .with_children(vec![RawElement::fixture(2, "AXTextField")])],
+            focused: None,
+            unreadable_subtrees: 0,
+            limits_hit: Default::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn windows_read_state_rejects_partial_names_before_consent_or_read() {
+    use cerebellum_computer::platform::windows::identity::{
+        IdentityInventory, LiveIdentity, Principal, RunningIdentity,
+    };
+
+    let running = |pid, principal, image: &str, display: &str| RunningIdentity {
+        pid,
+        window_count: 1,
+        identity: LiveIdentity {
+            principal,
+            image_path: format!(r"C:\fixtures\{image}").into(),
+            image_name: image.into(),
+            original_filename: None,
+            display_name: display.into(),
+            generation: 1,
+            session_writable: false,
+            package: None,
+        },
+    };
+    let registry = Principal::Signed {
+        root: [1; 32],
+        cn: "Fixture signer".into(),
+        organization: String::new(),
+        program: "regedit.exe".into(),
+    };
+    let notepad = Principal::Signed {
+        root: [1; 32],
+        cn: "Fixture signer".into(),
+        organization: String::new(),
+        program: "notepad.exe".into(),
+    };
+    let registry_id = registry.to_string();
+    let notepad_id = notepad.to_string();
+    let fixture = Arc::new(NamedInventory {
+        inventory: IdentityInventory {
+            apps: vec![
+                running(41, registry, "regedit.exe", "Registry Editor"),
+                running(42, notepad, "Notepad.ExE", "Windows-Editor"),
+            ],
+            ..Default::default()
+        },
+        reads: AtomicUsize::new(0),
+    });
+    let planes = rig(&exact_inputs(), fixture.clone(), Some(fixture.clone()));
+
+    for approved in [false, true] {
+        if approved {
+            for (target, display, expected_questions) in [
+                (registry_id.as_str(), "Registry Editor", 1),
+                (" rEGISTRY eDITOR ", "Registry Editor", 0),
+                ("REGEDIT.EXE", "Registry Editor", 0),
+                ("Regedit", "Registry Editor", 0),
+                ("Windows-Editor", "Windows-Editor", 1),
+                ("Notepad.exe", "Windows-Editor", 0),
+                (notepad_id.as_str(), "Windows-Editor", 0),
+            ] {
+                let before = fixture.reads.load(Ordering::SeqCst);
+                let (reply, questions) =
+                    wire_with_questions(&planes, "read_state", json!({"target":target})).await;
+                assert_eq!(questions, expected_questions, "{target}: {reply}");
+                assert_eq!(reply["outcome"], "completed", "{target}: {reply}");
+                assert!(
+                    reply["state_text"].as_str().unwrap().contains(display),
+                    "{reply}"
+                );
+                assert_eq!(fixture.reads.load(Ordering::SeqCst), before + 1, "{target}");
+            }
+        }
+        for target in ["Editor", "Regist", "Note", "Windows-Ed"] {
+            let before = fixture.reads.load(Ordering::SeqCst);
+            let (reply, questions) =
+                wire_with_questions(&planes, "read_state", json!({"target":target})).await;
+            assert_eq!(
+                reply["outcome"], "no_running_app_named",
+                "{target}: {reply}"
+            );
+            assert_eq!(questions, 0, "{target}: {reply}");
+            assert_eq!(fixture.reads.load(Ordering::SeqCst), before, "{target}");
+        }
+    }
+}
+
 struct ActionFixture {
     pid: u32,
     frontmost: bool,
