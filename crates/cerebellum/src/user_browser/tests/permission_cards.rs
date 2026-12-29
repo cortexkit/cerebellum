@@ -1825,7 +1825,7 @@ async fn ordinary_form_fill_needs_edit_not_an_always_browse_answer() {
     assert_eq!(typed["outcome"], "ok", "{typed}");
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["scope"]["severity_tier"], 3);
-    assert_eq!(fixture.state.lock().unwrap().inputs, CLEARED_TYPING);
+    assert_eq!(fixture.state.lock().unwrap().inputs, CHECKED_TYPING);
 }
 
 fn put_message_in_form(fixture: &Fixture) {
@@ -1882,7 +1882,7 @@ async fn ordinary_form_fill_needs_no_card_after_legacy_always_read_answer() {
         .await;
     assert_eq!(typed["outcome"], "ok", "{typed}");
     assert!(cards.is_empty());
-    assert_eq!(fixture.state.lock().unwrap().inputs, CLEARED_TYPING);
+    assert_eq!(fixture.state.lock().unwrap().inputs, CHECKED_TYPING);
 }
 
 #[tokio::test]

@@ -2,7 +2,9 @@
 
 use serde_json::{json, Value};
 
-use super::{extension_frame, focus_hold, input, invoke, refusal, screenshot, settle, Context};
+use super::{
+    edit_text, extension_frame, focus_hold, input, invoke, refusal, screenshot, settle, Context,
+};
 
 /// The revision of the cerebellum-to-extension contract this build speaks. It
 /// is told to the extension on each connection. The extension stamps its own
@@ -15,7 +17,7 @@ use super::{extension_frame, focus_hold, input, invoke, refusal, screenshot, set
 /// running an old copy that reports the same `version`, and replies
 /// from such a copy must refuse with a remedy instead of failing to
 /// decode.
-pub(crate) const EXTENSION_REVISION: u64 = 45;
+pub(crate) const EXTENSION_REVISION: u64 = 46;
 
 // An extension newer than this build stamps this build's revision, so that number
 // has to meet every minimum below. A revision never switches a check off. A lower
@@ -38,6 +40,7 @@ const _: () = {
         BOUND_NATIVE_SELECT_MIN_REVISION,
         PRESS_GUARD_MIN_REVISION,
         LABELLED_NATIVE_SELECT_MIN_REVISION,
+        EDIT_TEXT_MIN_REVISION,
     ];
     let mut index = 0;
     while index < minimums.len() {
@@ -73,6 +76,8 @@ pub(super) const BOUND_NATIVE_SELECT_MIN_REVISION: u64 = 43;
 pub(crate) const PRESS_GUARD_MIN_REVISION: u64 = 45;
 /// Older contracts bind the option but cannot check its words in the same step.
 pub(super) const LABELLED_NATIVE_SELECT_MIN_REVISION: u64 = 45;
+/// Older extensions still get a key event for each character of a text.
+pub(crate) const EDIT_TEXT_MIN_REVISION: u64 = 46;
 
 pub(crate) fn needs_press_guard(command: &Value) -> bool {
     command["commands"].as_array().is_some_and(|commands| {
@@ -97,7 +102,11 @@ pub(super) fn needed(command: &Value) -> (u64, u64) {
             .as_array()
             .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
     };
-    let minimum = if needs_press_guard(command) {
+    // First, because every edit also has a guard and may be part of a focus hold,
+    // which need less.
+    let minimum = if edit_text::needed(command) {
+        EDIT_TEXT_MIN_REVISION
+    } else if needs_press_guard(command) {
         PRESS_GUARD_MIN_REVISION
     } else if focus_hold::needed(command) {
         FOCUS_HOLD_MIN_REVISION

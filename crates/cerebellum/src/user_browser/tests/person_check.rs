@@ -26,11 +26,7 @@ async fn same_url_history_reactions_to_focus_allow_all_text() {
         let (reply, inputs, value) = type_into_reacting_field(reaction).await;
         assert_eq!(reply["outcome"], "ok", "{reaction:?}: {reply}");
         assert!(reply.get("reason").is_none(), "{reaction:?}: {reply}");
-        assert_eq!(
-            inputs,
-            ["DOM.focus", "Input.dispatchKeyEvent(char)"],
-            "{reaction:?}"
-        );
+        assert_eq!(inputs, ["DOM.focus", edit_text::METHOD], "{reaction:?}");
         assert_eq!(value, "rust language", "{reaction:?}");
     }
 }
@@ -185,7 +181,7 @@ async fn a_type_without_page_reaction_inserts_its_text() {
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(
         fixture.state.lock().unwrap().inputs,
-        ["DOM.focus", "Input.dispatchKeyEvent(char)"]
+        ["DOM.focus", edit_text::METHOD]
     );
 }
 

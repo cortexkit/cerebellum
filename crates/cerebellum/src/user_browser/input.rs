@@ -55,6 +55,19 @@ fn typing_command_width(command: &Value) -> usize {
     }
 }
 
+/// The steps after the focus that enter the text of a `type` call with keys.
+fn append_key_steps(steps: &mut Vec<Value>, args: &Value) {
+    steps.push(if args["clear_first"] == true {
+        command(typing::TYPE_CLEAR_STATE_METHOD, json!({}))
+    } else {
+        command(
+            "Runtime.callFunctionOn",
+            json!({"functionDeclaration":functions::APPEND_CARET,"returnByValue":true}),
+        )
+    });
+    append_typing_steps(steps, args["text"].as_str().expect("validated type text"));
+}
+
 fn append_typing_steps(steps: &mut Vec<Value>, text: &str) {
     let mut scalars = text.chars().peekable();
     while let Some(scalar) = scalars.next() {
@@ -844,6 +857,9 @@ async fn input_inner(
         });
     }
     let approved_select = classification.native_option_select;
+    let edit = (action == "type" && extension >= revision::EDIT_TEXT_MIN_REVISION)
+        .then(|| edit_text::plain(args["text"].as_str().expect("validated type text")))
+        .flatten();
     let build_steps = |identity: &BackendNodeIdentity, position: Option<(f64, f64)>| {
         let mut steps = Vec::new();
         if native_option {
@@ -861,19 +877,10 @@ async fn input_inner(
                 for down in [true, false] {
                     steps.push(command("Input.dispatchKeyEvent", key.event(down)));
                 }
+            } else if edit.is_some() {
+                steps.push(command(edit_text::METHOD, json!({})));
             } else {
-                if args["clear_first"] == true {
-                    steps.push(command(typing::TYPE_CLEAR_STATE_METHOD, json!({})));
-                } else {
-                    steps.push(command(
-                        "Runtime.callFunctionOn",
-                        json!({"functionDeclaration":functions::APPEND_CARET,"returnByValue":true}),
-                    ));
-                }
-                append_typing_steps(
-                    &mut steps,
-                    args["text"].as_str().expect("validated type text"),
-                );
+                append_key_steps(&mut steps, args);
             }
         } else {
             let (x, y) = position.expect("a click has a position");
@@ -885,6 +892,23 @@ async fn input_inner(
             }
         }
         steps.into_iter().peekable()
+    };
+    let still_granted = |dispatched: bool| {
+        if context.granted_with_peer(&input_origin, severity, &hazards, Some(once), peer)
+            && destinations.iter().flatten().all(|destination| {
+                context.granted(
+                    destination,
+                    severity,
+                    &hazards,
+                    destination_grants.get(destination),
+                ) || context.granted(destination, severity, &hazards, Some(once))
+            })
+        {
+            return Ok(());
+        }
+        let mut reply = refusal("grant_revoked");
+        reply["input_dispatched"] = json!(dispatched);
+        Err(reply)
     };
     let mut dispatched = false;
     let mut popup = false;
@@ -926,20 +950,7 @@ async fn input_inner(
             break;
         };
         let just_focused = std::mem::take(&mut after_focus);
-        if !context.granted_with_peer(&input_origin, severity, &hazards, Some(once), peer)
-            || destinations.iter().flatten().any(|destination| {
-                !context.granted(
-                    destination,
-                    severity,
-                    &hazards,
-                    destination_grants.get(destination),
-                ) && !context.granted(destination, severity, &hazards, Some(once))
-            })
-        {
-            let mut reply = refusal("grant_revoked");
-            reply["input_dispatched"] = json!(dispatched);
-            return Err(reply);
-        }
+        still_granted(dispatched)?;
         let verification = verify_input(
             context,
             tab,
@@ -1032,6 +1043,60 @@ async fn input_inner(
                 }
                 Err(reply) => return Err(prior_input(reply, dispatched)),
             }
+        }
+        if let Some(text) = edit
+            .as_deref()
+            .filter(|_| step["method"] == edit_text::METHOD)
+        {
+            // The focus may have brought another field, so its kind counts now.
+            if edit_text::fits(&classification, text) {
+                typing::confirm_focus(context, tab, &snapshot, &frame, &identity, &policy())
+                    .await
+                    .map_err(|reply| prior_input(reply, dispatched))?;
+                verify_input(
+                    context,
+                    tab,
+                    &snapshot,
+                    &frame,
+                    &identity,
+                    (&mut classification, &destinations_before, None),
+                    InputCheck::PreInsertion,
+                )
+                .await
+                .map_err(|reply| prior_input(reply, dispatched))?;
+                still_granted(dispatched)?;
+                let edited = Box::pin(edit_text::send(
+                    context,
+                    tab,
+                    &snapshot,
+                    &frame,
+                    &identity,
+                    (text, args["clear_first"] == true),
+                    &policy(),
+                ))
+                .await;
+                match edited {
+                    edit_text::Edited::Entered(result) => {
+                        attempt.text_attempted = true;
+                        attempt.settled = result.navigation_settled;
+                        popup |= result.popup;
+                        download = result.download.or(download);
+                        // This call sends nothing more that needs the focus.
+                        focus_hold::release(context, tab).await;
+                        break;
+                    }
+                    edit_text::Edited::NeedsKeys => {}
+                    edit_text::Edited::Failed { reply, sent } => {
+                        attempt.text_attempted = sent;
+                        return Err(prior_input(reply, dispatched));
+                    }
+                }
+            }
+            // Every check of the first key step runs again before it.
+            let mut keys = Vec::new();
+            append_key_steps(&mut keys, args);
+            steps = keys.into_iter().peekable();
+            continue;
         }
         let clears = step["method"] == typing::TYPE_CLEAR_STATE_METHOD;
         let mut commands = if native_option {

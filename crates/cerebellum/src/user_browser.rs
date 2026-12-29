@@ -1455,6 +1455,7 @@ async fn plan(
                     || method == "Runtime.callFunctionOn"
                     || method == input::NATIVE_SELECT_METHOD
                     || method == typing::PREPARE_TYPE_CLEAR_METHOD
+                    || method == edit_text::METHOD
                     // A click scrolls its target into view only to measure
                     // it, before any input. For a scroll action, scrolling
                     // is the action itself, so once Chrome has done it the
@@ -4525,12 +4526,14 @@ use chrome_errors::{cdp_error_detail, command_error, CdpError};
 use counted_input::OBSERVED_INPUT_EVENTS;
 use counted_input::{epoch_moved, recognized_cause};
 mod document_peers;
+mod edit_text;
 use document_peers::PeerScope;
 mod embedded_blocks;
 mod ended_claims;
 mod error_page;
 mod extension_frame;
 mod focus_hold;
+pub(crate) use edit_text::needed as needs_edit_text;
 pub(crate) use extension_frame::needed as leaves_extension_frame;
 pub(crate) use focus_hold::needed as needs_focus_hold;
 pub(crate) mod functions;
@@ -4538,9 +4541,9 @@ use revision::extension_revision_mismatch;
 #[cfg(test)]
 use revision::MINIMUM_EXTENSION_REVISION;
 pub(crate) use revision::{
-    needs_press_guard, EXTENSION_OUTDATED_REMEDY, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION,
-    LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION, PRESS_GUARD_MIN_REVISION,
-    RELEASE_TAB_MIN_REVISION,
+    needs_press_guard, EDIT_TEXT_MIN_REVISION, EXTENSION_OUTDATED_REMEDY, EXTENSION_REVISION,
+    FOCUS_HOLD_MIN_REVISION, LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
+    PRESS_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;

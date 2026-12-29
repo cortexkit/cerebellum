@@ -27,9 +27,9 @@
 //! commands, including after a new connection epoch.
 
 use crate::user_browser::{
-    leaves_extension_frame, needs_focus_hold, needs_press_guard, EXTENSION_REVISION,
-    FOCUS_HOLD_MIN_REVISION, LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
-    RELEASE_TAB_MIN_REVISION,
+    leaves_extension_frame, needs_edit_text, needs_focus_hold, needs_press_guard,
+    EDIT_TEXT_MIN_REVISION, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION, LEAVE_FRAME_MIN_REVISION,
+    NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
 };
 use crate::CancelHandle;
 use cerebellum_bridge_protocol::MAX_FRAME_BYTES;
@@ -986,7 +986,9 @@ impl UserBrowserBridge {
             })
         });
         let mutating = crate::user_browser::mutating_plan(&command);
-        let minimum_revision = if needs_press_guard(&command) {
+        let minimum_revision = if needs_edit_text(&command) {
+            Some(EDIT_TEXT_MIN_REVISION)
+        } else if needs_press_guard(&command) {
             Some(crate::user_browser::PRESS_GUARD_MIN_REVISION)
         } else if command["action"] == "release_tab" {
             Some(RELEASE_TAB_MIN_REVISION)

@@ -313,6 +313,8 @@ export class InteractionEpochs {
       return {
         close,
         timestamp,
+        // What a checked edit must present to the sentinel (see edit-text.mjs).
+        request: { mark, documentId: previous.documentId, sequence: reply.sequence },
         dispatched: () => {
           if (!current()) throw unavailable(record.observerProblem);
           if (performance.now() >= deadline) throw unavailable("sample_timeout");

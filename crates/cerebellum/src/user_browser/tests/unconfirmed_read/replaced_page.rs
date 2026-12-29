@@ -327,7 +327,7 @@ async fn typing_and_selecting_are_reported_only_if_their_own_plan_confirmed_them
     for select in [false, true] {
         for refused in [false, true] {
             let case = format!("select: {select}, plan refused: {refused}");
-            let fixture = Fixture::new();
+            let fixture = type_replacement::with_keys(Fixture::new());
             let (tab, step, request) = if select {
                 native_select::configure_select(&fixture);
                 let (tab, _, request) = native_select::prepare(&fixture).await;
@@ -476,7 +476,7 @@ async fn a_key_that_replaced_its_page_is_reported_whichever_check_noticed_it() {
 /// page doesn't turn typing into `ok`.
 #[tokio::test]
 async fn typing_into_a_page_that_was_replaced_stays_unconfirmed() {
-    let fixture = Fixture::new();
+    let fixture = type_replacement::with_keys(Fixture::new());
     let (tab, page, _) = ready(&fixture).await;
     let request = json!({"browser":"user","action":"type","tab":tab,
         "ref":reference(&page,"Message"),"text":"hello"});
