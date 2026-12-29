@@ -144,11 +144,7 @@ impl ManagementPlane {
         Self {
             abilities: Abilities {
                 abilities: crate::ability::AbilityPlane::default(),
-                ability_grants: Some(Arc::new(
-                    crate::ability_grants::AbilityGrants::in_memory_with_reviews(
-                        crate::ability::REVIEWED_BUILTINS,
-                    ),
-                )),
+                ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
                 email_rules: Default::default(),
                 email_computer: Default::default(),
                 #[cfg(feature = "test-support")]
@@ -428,18 +424,6 @@ impl Question {
             pending.bind_for_website_approval(&mut self.body, facts)?;
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn freeze_browser_fixture(
-        &mut self,
-        offer: crate::website_access::WebsiteAccessOffer,
-        choices: Vec<crate::website_grants::BrowserGrantChoice>,
-    ) {
-        let PreparedConsent::Browser(pending) = &mut self.prepared else {
-            panic!("expected a browser question");
-        };
-        pending.freeze_browser_fixture(&mut self.body, offer, choices);
     }
 
     /// Turn the reply prepared before the card was raised into the reply for

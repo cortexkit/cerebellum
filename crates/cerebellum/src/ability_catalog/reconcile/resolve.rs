@@ -118,26 +118,21 @@ pub(crate) enum ResolutionError {
     Local(PackageError),
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ReviewedBuiltins(&'static str);
-
-impl ReviewedBuiltins {
-    pub(crate) const fn new(bound_keys: &'static str) -> Self {
-        Self(bound_keys)
-    }
-
-    pub(crate) fn permits(
-        self,
-        builtin: &cerebellum_ability::package::HostBuiltin,
-        platform: Platform,
-    ) -> bool {
-        let platform = match platform {
-            Platform::MacOs => "macos",
-            Platform::Windows => "windows",
-            Platform::Linux => "linux",
-        };
-        builtin.platform == platform && self.0.split(',').any(|key| key == builtin.review_key)
-    }
+/// Only the build script determines the reviewed set. Callers opening a store
+/// or looking up an ability cannot supply their own list of keys.
+pub(crate) fn host_builtin_reviewed(
+    builtin: &cerebellum_ability::package::HostBuiltin,
+    platform: Platform,
+) -> bool {
+    let platform = match platform {
+        Platform::MacOs => "macos",
+        Platform::Windows => "windows",
+        Platform::Linux => "linux",
+    };
+    builtin.platform == platform
+        && env!("CEREBELLUM_BOUND_HOST_BUILTINS")
+            .split(',')
+            .any(|key| key == builtin.review_key)
 }
 
 #[cfg(test)]
@@ -183,12 +178,11 @@ pub(crate) fn read_installed(
     offers: ReadOffers<'_>,
     name: &str,
     isolated: bool,
-    reviewed: ReviewedBuiltins,
 ) -> Lookup<ResolvedPackage, ResolutionError> {
     if builtin(name) {
         // The build reserves the names of all its built-in abilities, so one
         // that it doesn't offer is never an uninstalled package.
-        return offered_builtins(offers, reviewed)
+        return offered_builtins(offers)
             .map(|(package, _)| package)
             .find(|package| package.manifest()["name"] == name)
             .map_or(Lookup::NotOffered, |package| {
@@ -266,15 +260,13 @@ pub(crate) fn ability_name_parts(ability: &str) -> Option<(&str, &str)> {
 
 pub(crate) fn offered_builtins(
     offers: ReadOffers<'_>,
-    reviewed: ReviewedBuiltins,
 ) -> impl Iterator<Item = (Package, &'static str)> + '_ {
     offers
         .readers
         .iter()
         .map(|&token| (builtin_manifest(token), builtin_guide(token)))
         .chain(HOST_BUILTINS.iter().filter_map(move |builtin| {
-            reviewed
-                .permits(builtin, offers.platform)
+            host_builtin_reviewed(builtin, offers.platform)
                 .then_some((builtin.manifest, builtin.guide))
         }))
         .map(|(manifest, guide)| {

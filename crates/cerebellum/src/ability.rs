@@ -51,16 +51,7 @@ pub(crate) fn host_builtin(name: &str) -> Option<&'static HostBuiltin> {
     HOST_BUILTINS.iter().find(|builtin| builtin.name == name)
 }
 
-pub(crate) const REVIEWED_BUILTINS: crate::ability_catalog::reconcile::resolve::ReviewedBuiltins =
-    crate::ability_catalog::reconcile::resolve::ReviewedBuiltins::new(env!(
-        "CEREBELLUM_BOUND_HOST_BUILTINS"
-    ));
-
-pub(crate) fn host_builtin_reviewed(builtin: &HostBuiltin, platform: Platform) -> bool {
-    REVIEWED_BUILTINS.permits(builtin, platform)
-}
-
-pub(crate) use crate::ability_catalog::reconcile::resolve::platform;
+pub(crate) use crate::ability_catalog::reconcile::resolve::{host_builtin_reviewed, platform};
 
 /// What this build has a reader for. Windows is to read from Outlook, but that
 /// reader isn't connected yet, and an ability that can never work isn't offered.

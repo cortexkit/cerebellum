@@ -32,7 +32,18 @@ impl Fixture {
         origins: &[&str],
         offer: WebsiteAccessOffer,
         choices: &[BrowserGrantChoice],
+        timing: WebsiteTiming,
     ) -> Question {
+        use crate::website_access::WebsiteAccessMode;
+
+        // Ask to browse at tier 2, then use the setting to offer full site
+        // access. A sign-in request would hide the public-sites alternative.
+        let mut settings = self.planes.approval_settings();
+        settings.website_access = match offer {
+            Browse | Edit => WebsiteAccessMode::ByLevel,
+            Full => WebsiteAccessMode::FullSite,
+        };
+        let tier = if offer == Edit { 3 } else { 2 };
         let facts = self.planes.routes.get(4, 1).unwrap();
         let (_, question) = self
             .planes
@@ -42,13 +53,28 @@ impl Fixture {
                 &facts,
                 origins.iter().map(|origin| (*origin).into()).collect(),
                 vec![],
-                Some(2),
+                Some(tier),
             )
             .await
             .unwrap();
         let mut question = Question::from(question.unwrap());
         question.bind_for_website_approval(&facts).unwrap();
-        question.freeze_browser_fixture(offer, choices.to_vec());
+        let live = self.live();
+        let session = self.planes.consent.session(&live).await.unwrap();
+        self.planes
+            .management
+            .freeze_browser_offer(&mut question, &session, timing, settings)
+            .unwrap();
+        let card = timing
+            .build(&question.body, question.deadline, None)
+            .unwrap();
+        let delivered = session.delivered_grant_ids(&card);
+        for choice in choices {
+            assert!(
+                delivered.iter().any(|id| id == choice.option_id()),
+                "{choice:?} not in {delivered:?}"
+            );
+        }
         question
     }
 
@@ -59,7 +85,9 @@ impl Fixture {
         offer: WebsiteAccessOffer,
         choices: &[BrowserGrantChoice],
     ) {
-        let question = self.question(origins, offer, choices).await;
+        let question = self
+            .question(origins, offer, choices, WebsiteTiming::InAdvance)
+            .await;
         let live = self.live();
         let mut session = self.planes.consent.session(&live).await.unwrap();
         self.raised(id);
@@ -138,7 +166,9 @@ impl Fixture {
         choice: BrowserGrantChoice,
         between: impl FnOnce(),
     ) -> (InCall, BrowserGrantSettlement) {
-        let question = self.question(&[FIRST], Browse, &[choice]).await;
+        let question = self
+            .question(&[FIRST], Browse, &[choice], WebsiteTiming::InCall)
+            .await;
         let live = self.live();
         let mut session = self.planes.consent.session(&live).await.unwrap();
         self.service.then(
@@ -621,7 +651,12 @@ async fn a_failed_effect_save_keeps_the_grant_and_a_replay_never_reapplies_it() 
 async fn rollback_held_browse_uses_the_service_time_and_never_promotes_to_edit() {
     let fixture = Fixture::new(false);
     let question = fixture
-        .question(&[FIRST], Browse, &[SiteThirtyMinutes])
+        .question(
+            &[FIRST],
+            Browse,
+            &[SiteThirtyMinutes],
+            WebsiteTiming::InCall,
+        )
         .await;
     let live = fixture.live();
     let mut session = fixture.planes.consent.session(&live).await.unwrap();
@@ -708,7 +743,12 @@ async fn rollback_mixed_full_grants_only_the_frozen_public_edit_alternative() {
 async fn rollback_rejects_a_frozen_offer_if_delivery_would_remove_a_grant_id() {
     let fixture = Fixture::new(false);
     let question = fixture
-        .question(&[FIRST], Full, &[SiteThirtyMinutes, AllSitesThirtyMinutes])
+        .question(
+            &[FIRST],
+            Full,
+            &[SiteThirtyMinutes, AllSitesThirtyMinutes],
+            WebsiteTiming::InAdvance,
+        )
         .await;
     fixture.service.report_features(None);
     let live = fixture.live();
@@ -820,7 +860,12 @@ async fn held_calls_join_asked_ahead_only_on_equal_frozen_terms() {
         .file("ahead", &[FIRST, SECOND], Browse, &[SiteThirtyMinutes])
         .await;
     let question = fixture
-        .question(&[SECOND, FIRST], Browse, &[SiteThirtyMinutes])
+        .question(
+            &[SECOND, FIRST],
+            Browse,
+            &[SiteThirtyMinutes],
+            WebsiteTiming::InCall,
+        )
         .await;
     let live = fixture.live();
     let mut session = fixture.planes.consent.session(&live).await.unwrap();

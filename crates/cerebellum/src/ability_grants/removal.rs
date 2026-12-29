@@ -74,15 +74,7 @@ impl AbilityGrants {
         self.resolve_named(
             agent,
             ability,
-            || {
-                read_installed(
-                    catalog,
-                    offers,
-                    ability,
-                    self._production.is_none(),
-                    self.reviewed_builtins,
-                )
-            },
+            || read_installed(catalog, offers, ability, self._production.is_none()),
             |_| BTreeSet::new(),
             publish,
         )
@@ -103,14 +95,8 @@ impl AbilityGrants {
             agent,
             ability,
             || {
-                read_installed(
-                    catalog,
-                    offers,
-                    ability,
-                    self._production.is_none(),
-                    self.reviewed_builtins,
-                )
-                .map(|resolved| package = Some(resolved))
+                read_installed(catalog, offers, ability, self._production.is_none())
+                    .map(|resolved| package = Some(resolved))
             },
             |_| BTreeSet::new(),
             publish,
