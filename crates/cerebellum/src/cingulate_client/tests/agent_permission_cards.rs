@@ -553,13 +553,18 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
         let choices: Vec<&str> = std::iter::once(temporary).chain(permanent).collect();
         let mut grant_id = None;
         let before = store.live_rows(None, store.now_ms()).unwrap().len();
-        for (round, choice) in choices.iter().enumerate() {
+        // Prepare both offers before the first answer covers this request.
+        // Filing and settling still happen in order against the same grant store.
+        let mut questions = Vec::new();
+        for _ in &choices {
             let (_, question) = plane
                 .websites
                 .open_browser_grant_on(&facts, vec![origin.into()], vec![], Some(3), true)
                 .await
                 .unwrap();
-            let mut question = crate::management::Question::from(question.unwrap());
+            questions.push(crate::management::Question::from(question.unwrap()));
+        }
+        for (round, (choice, mut question)) in choices.iter().zip(questions).enumerate() {
             crate::permission_scope::WORKER_HOLDER.sync_scope(resolved.clone(), || {
                 question.bind_for_website_approval(&facts).unwrap();
             });
