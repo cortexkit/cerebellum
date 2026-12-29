@@ -303,6 +303,7 @@ crates/cerebellum/src/permissions/revoke.rs browser_own_golden browser_session_w
 crates/cerebellum/src/terminal_arbiter/permission_tests.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it scope_revocation_live shutdown_endings
 crates/cerebellum/src/durable_formats.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it scope_revocation_live
 crates/cerebellum/src/test_support/live_call.rs browser_own_golden browser_session_wire conformance flow_live format_floor it mail_privacy scope_revocation_live
+crates/cerebellum/src/test_support/permission.rs ability_helper_signing conformance it mail_privacy
 crates/cerebellum/src/website_grants/mod.rs conformance flow_live it scope_revocation_live
 crates/cerebellum/src/website_grants/website_offer.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
 EOF

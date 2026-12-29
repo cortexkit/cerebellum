@@ -385,6 +385,7 @@ permission_source_origins = {
     "ability_grants/tests/invocation.rs": ("grant_enforcement.rs",),
     "test_support/live_call.rs": ("ability/tests/helper_tests/offers.rs", "profile/managed/windows_rebind_pending.rs",
                                   "management_dispatch/ability_access/tests.rs", "held_browser_press_key_tests.rs"),
+    "test_support/permission.rs": ("test_support.rs",),
     "website_grants/mod.rs": ("management.rs", "tool_dispatch.rs"),
     "website_access_tests.rs": ("website_access/acceptance_tests.rs",),
     "website_access_tests/removed.rs": ("website_access/acceptance_tests/removed.rs",),
