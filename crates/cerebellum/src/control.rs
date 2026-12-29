@@ -2,6 +2,11 @@ use super::*;
 use crate::health_sentences::{Report, Sentence};
 use subc_protocol::{call_mode::CallMode, RouteTarget};
 
+pub(super) use crate::health_sentences::degrade_health;
+
+#[cfg(test)]
+mod health_tests;
+
 pub(super) async fn handle_control_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -332,7 +337,7 @@ pub(super) fn health_report(
     route_bindings: &RouteBindings,
     planes: Option<&Planes>,
 ) -> ModuleControlResponse {
-    collected_health(health_state, route_bindings, planes).into_response()
+    collected_health(health_state, route_bindings, planes).response
 }
 
 /// The health report before it's sent, with everything that is wrong for the person. The
@@ -461,24 +466,6 @@ pub(super) fn collected_health(
         }
     }
     report
-}
-
-/// `reason` is for operators. `sentence` is what the person reads if no other reason matters
-/// more. `None` only for something that they don't notice and can do nothing about.
-pub(super) fn degrade_health(report: &mut Report, reason: &str, sentence: Option<Sentence>) {
-    if let ModuleControlResponse::HealthCheck { status, detail, .. } = &mut report.response {
-        use subc_protocol::session::HealthStatus;
-        if *status == HealthStatus::Ok {
-            *status = HealthStatus::Degraded;
-        }
-        *detail = Some(match detail.take() {
-            Some(existing) => format!("{existing}; {reason}"),
-            None => reason.to_owned(),
-        });
-    }
-    if let Some(sentence) = sentence {
-        report.show(sentence);
-    }
 }
 
 pub(super) fn is_health_request(frame: &Frame) -> bool {
@@ -857,5 +844,5 @@ fn add_process_gauges(report: &mut Report) {
 pub(super) fn with_process_gauges(report: ModuleControlResponse) -> ModuleControlResponse {
     let mut report = report.into();
     add_process_gauges(&mut report);
-    report.into_response()
+    report.response
 }
