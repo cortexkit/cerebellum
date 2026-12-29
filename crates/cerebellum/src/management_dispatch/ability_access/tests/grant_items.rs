@@ -441,13 +441,13 @@ async fn a_failed_save_keeps_the_earlier_grants_and_publishes_nothing() {
 #[tokio::test]
 async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_still_succeeds() {
     use crate::ability_catalog::reconcile::tests::{
-        apply_card_version, fail_marker_writes, grant_store, mark_withdrawn, reports_queued, ROOT,
+        fail_marker_writes, grant_store, install_card_version, mark_withdrawn, reports_queued, ROOT,
     };
     use crate::ability_catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
-    apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
+    install_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = fixture();
     f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
@@ -455,6 +455,18 @@ async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_s
         .abilities
         .ability_grants = Some(grant_store(&catalog).clone());
     let order = [CALENDAR, ROOT, REMINDERS];
+    if !cfg!(ability_package_host_reviewed) {
+        let calendar = item(&f, CALENDAR, 0).await;
+        let installed = json!({"ability": ROOT, "reach_digest": "sha256:test", "picks": {}});
+        let reminders = item(&f, REMINDERS, 0).await;
+        let params = json!({"agent_id": AGENT, "items": [calendar, installed, reminders]});
+        let answer = call(&f.planes, GRANT, params).await;
+        assert_eq!(answer["outcome"], "ability_host_unavailable", "{answer}");
+        assert_eq!(answer["detail"]["ability"], ROOT);
+        assert_nothing_saved(&f, &order);
+        assert_eq!(reports_queued(&catalog), 0);
+        return;
+    }
     let picks = [(CALENDAR, 0), (ROOT, 0), (REMINDERS, 0)];
     let summary = "Turn on Calendar, Package sample and Reminders for this Fonso";
     let (writer, mut outgoing) = mpsc::channel(8);
@@ -464,7 +476,7 @@ async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_s
     let check = confirmation(&mut outgoing, summary).await;
     // The same version reinstalled is a different installation from the one the
     // operator was asked about.
-    apply_card_version(&catalog, 2, "1.0.0", "second", false).await;
+    install_card_version(&catalog, 2, "1.0.0", "second", false).await;
     mark_withdrawn(&catalog, AGENT);
     allow(&f, check);
     assert_eq!(

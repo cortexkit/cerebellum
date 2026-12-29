@@ -44,7 +44,8 @@ before the list was added. The tests check that nothing else has changed, that e
 stands in the published list, and that the replies are the recorded ones. The first
 build includes Apple Mail but not support for installed abilities. It checks the
 reply when that support is missing. The second build checks what happens when the
-publisher has revoked a version, the platform is unsupported or the copy is damaged.
+publisher has revoked a version, the platform is unsupported, the copy is damaged,
+or the system cannot enforce the requested access.
 The review values below are only for tests:
 
     unset CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
@@ -55,7 +56,8 @@ The review values below are only for tests:
     CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION=ability-package-host-ci \
       cargo test --locked -p cerebellum --lib -- \
       key_then_revocation_then_platform_refuse_without_loading_package_bytes \
-      settings_say_that_the_copy_of_an_ability_is_damaged
+      settings_say_that_the_copy_of_an_ability_is_damaged \
+      linux_app_reach_is_listed_but_unenforceable_without_loading_the_copy
 
 To record, also set `CEREBELLUM_RECORD_CAUSES` to the absolute path of a folder. The tests
 then write the files there instead. Three of them need Linux: `reach_unenforceable`, and

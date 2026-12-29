@@ -15,6 +15,10 @@ own_build_tests=(
     ability_catalog::service_fixture::lookup::host_unreviewed_list_row_matches_the_recorded_sample
     ability_catalog::service_fixture::lookup::codemode_sample::automations_and_guides_match_the_recorded_sample
     ability_catalog::service_fixture::lookup::codemode_sample::codemode_lists_its_own_agent_and_matches_the_recorded_sample
+    ability_catalog::service_fixture::grant_effects::live_applied_write_failure_blocks_catalog_use_and_list_until_detached_retry
+    management_dispatch::ability_access::tests::grant::a_grant_whose_marker_write_fails_still_succeeds_and_publishes
+    management_dispatch::ability_access::tests::grant::catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the_marker
+    management_dispatch::ability_access::tests::grant_items::an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_still_succeeds
 )
 
 build() {
@@ -71,7 +75,7 @@ refuses require_passed "$root/result" "$case_name"
 refuses require_passed "$root/result" "$case_name"
 printf 'test %s ... ok\n' "${own_build_tests[0]}" > "$root/result"
 refuses require_passed "$root/result" "${own_build_tests[@]}"
-printf 'test %s ... ok\n' "${own_build_tests[0]}" "${own_build_tests[1]}_renamed" > "$root/result"
+printf 'test %s ... ok\n' "${own_build_tests[0]}_renamed" "${own_build_tests[@]:1}" > "$root/result"
 refuses require_passed "$root/result" "${own_build_tests[@]}"
 printf 'test %s ... FAILED\n' "$case_name" > "$root/result"
 refuses require_passed "$root/result" "$case_name"

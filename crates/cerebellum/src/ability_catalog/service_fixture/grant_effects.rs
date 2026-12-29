@@ -3,9 +3,9 @@
 use super::calls::{invoke, invoke_with_args, reply, settings, tool_facts};
 use super::{consumer, Home};
 use crate::ability_catalog::reconcile::tests::{
-    apply_card_version, assert_no_pending,
+    assert_no_pending, copy_store,
     grant_effects::{self, added_site, commit_refusals, committing, row, seed, ReplayStop},
-    grant_store, mark_withdrawn, next, publish_fixture, run, ROOT,
+    grant_store, install_card_version, mark_withdrawn, next, publish_fixture, run, ROOT,
 };
 use crate::ability_grants::{
     card_picks::{self, PickError, Surface},
@@ -91,7 +91,7 @@ async fn startup_replays_all_three_notices_after_the_first_was_delivered() {
 async fn a_marker_left_beside_a_saved_grant_does_not_turn_it_off_after_a_restart() {
     let home = Home::new();
     let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
+    install_card_version(&install, 1, "1.0.0", "inc", false).await;
     mark_withdrawn(&install, "agent");
     let saved = row(&install, "agent").0;
     seed(&install, saved.clone());
@@ -145,7 +145,7 @@ impl FreshChoices for MustNotReadPicks {
 async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_retry() {
     let home = Home::new();
     let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
+    install_card_version(&install, 1, "1.0.0", "inc", false).await;
     seed(&install, row(&install, "agent").0);
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
     planes.catalog = Some(consumer(&install));
@@ -163,8 +163,24 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
     let (live, _guard) = inbound_call(tool_facts(false).scope.as_ref());
     let mut session = desk.session(&live).await.unwrap();
-    let selected = install.select(ROOT).unwrap().unwrap();
-    let version = AbilityVersion::from_package(&selected.copy.package);
+    // A card can outlive the build that offered it. A disabled host still has
+    // the original copy but cannot select it for execution.
+    let installed = &install.applied_snapshot().packages[ROOT];
+    let identity = crate::ability_catalog::reconcile::CatalogIdentity {
+        name: ROOT.into(),
+        version: installed.copy.pin.version.clone(),
+        incarnation: installed.incarnation.clone(),
+    };
+    let copy = if cfg!(ability_package_host_reviewed) {
+        let selected = install.select(ROOT).unwrap().unwrap();
+        assert_eq!(selected.identity, identity);
+        selected.copy
+    } else {
+        let error = install.select(ROOT).err().expect("host is disabled");
+        assert_eq!(error.code(), "ability_host_unavailable");
+        copy_store(&install).load(&installed.copy).unwrap()
+    };
+    let version = AbilityVersion::from_package(&copy.package);
     let offer = card_picks::build(
         &version.reach,
         Platform::Linux,
@@ -189,10 +205,10 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     let filing = grant_store(&install)
         .file_turn_on_with_identity(
             &mut session,
-            &selected.copy.package,
+            &copy.package,
             offer,
             None,
-            Some(&selected.identity),
+            Some(&identity),
         )
         .await
         .unwrap();
@@ -313,6 +329,10 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     for flow in [false, true] {
         let frame = invoke(&planes, ROOT, flow).await;
         assert_eq!(frame.header.ty, FrameType::Response);
+        if !cfg!(ability_package_host_reviewed) {
+            assert_eq!(reply(&frame)["outcome"], "ability_host_unavailable");
+            continue;
+        }
         assert_eq!(reply(&frame)["outcome"], "ability_off");
         assert_eq!(
             reply(&frame)["remedy"],

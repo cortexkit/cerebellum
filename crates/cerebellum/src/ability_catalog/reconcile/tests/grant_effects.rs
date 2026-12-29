@@ -335,7 +335,7 @@ async fn the_first_refresh_with_an_intact_installation_record_keeps_acting_permi
 pub(crate) async fn check_commit<Q: NoticeQueue>(drain: fn(&Q) -> Vec<Value>) {
     let home = TestHome::<Q>::new();
     let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
+    install_card_version(&install, 1, "1.0.0", "inc", false).await;
     seed(&install, row(&install, "turned-off").0);
     let new_row = row(&install, "turned-on").0;
     let (bytes, entry) = publish_fixture(added_site(), ROOT, "2.0.0", "inc", true);
@@ -467,7 +467,7 @@ pub(crate) async fn replay_after_interruption<Q: NoticeQueue>(
 ) {
     let home = TestHome::<Q>::new();
     let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
+    install_card_version(&install, 1, "1.0.0", "inc", false).await;
     let expected: Vec<_> = ["a", "b", "c"]
         .into_iter()
         .map(|agent| {

@@ -17,24 +17,32 @@ use crate::test_support::{live_call::inbound_call, HANG_GUARD};
 #[tokio::test]
 async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the_marker() {
     use crate::ability_catalog::reconcile::tests::{
-        apply_card_version, grant_store, mark_withdrawn, reports_queued, ROOT,
+        grant_store, install_card_version, mark_withdrawn, reports_queued, ROOT,
     };
     use crate::ability_catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
-    apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
+    install_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = Fixture::new();
     f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
         .ability_grants = Some(grant_store(&catalog).clone());
+    if !cfg!(ability_package_host_reviewed) {
+        let named = json!({"agent_id": AGENT, "ability": ROOT});
+        let answer = call(&f.planes, CHOICES, named).await;
+        assert_eq!(answer["outcome"], "ability_host_unavailable");
+        assert_no_effect(&f, ROOT);
+        assert_eq!(reports_queued(&catalog), 0);
+        return;
+    }
     let (writer, mut outgoing) = mpsc::channel(8);
     let offer = choices(&f, ROOT).await;
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
     let check = confirmation(&mut outgoing, FIRST_OF_PACKAGE).await;
-    apply_card_version(&catalog, 2, "1.0.0", "second", false).await;
+    install_card_version(&catalog, 2, "1.0.0", "second", false).await;
     allow(&f, check);
     assert_eq!(reply(&mut outgoing, 7).await["outcome"], "ability_changed");
     assert_no_effect(&f, ROOT);
@@ -57,13 +65,13 @@ async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the
 #[tokio::test]
 async fn a_grant_whose_marker_write_fails_still_succeeds_and_publishes() {
     use crate::ability_catalog::reconcile::tests::{
-        apply_card_version, fail_marker_writes, grant_store, mark_withdrawn, ROOT,
+        fail_marker_writes, grant_store, install_card_version, mark_withdrawn, ROOT,
     };
     use crate::ability_catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
-    apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
+    install_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = Fixture::new();
     f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
@@ -72,6 +80,14 @@ async fn a_grant_whose_marker_write_fails_still_succeeds_and_publishes() {
         .ability_grants = Some(grant_store(&catalog).clone());
     mark_withdrawn(&catalog, AGENT);
     fail_marker_writes(&catalog);
+    if !cfg!(ability_package_host_reviewed) {
+        let named = json!({"agent_id": AGENT, "ability": ROOT});
+        let answer = call(&f.planes, CHOICES, named).await;
+        assert_eq!(answer["outcome"], "ability_host_unavailable");
+        assert_no_effect(&f, ROOT);
+        assert!(catalog.withdrawn(AGENT, ROOT).unwrap());
+        return;
+    }
     let (writer, mut outgoing) = mpsc::channel(8);
     let offer = choices(&f, ROOT).await;
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
