@@ -20,11 +20,15 @@ fn windows_startup_pins_registration_before_dpi_and_runtime() {
         "print_usage()",
         "cerebellum::doctor::run(",
         "print_version()",
-        "print_manifest()",
+        "cerebellum::manifest_for_inspection()",
+        "cerebellum::printed_causes()",
         "agent_cursor()",
     ] {
+        let position = main
+            .find(before)
+            .unwrap_or_else(|| panic!("main is missing {before}"));
         assert!(
-            main.find(before).unwrap() < pin,
+            position < pin,
             "{before} must precede registration validation"
         );
     }
