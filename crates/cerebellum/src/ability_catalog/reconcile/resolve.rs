@@ -173,6 +173,14 @@ impl<'a> ReadOffers<'a> {
     }
 }
 
+pub(in crate::ability_catalog) fn read_available(
+    catalog: Option<&Reconciler>,
+    offers: ReadOffers<'_>,
+    name: &str,
+) -> Option<ResolvedPackage> {
+    read_installed(catalog, offers, name, true).available()
+}
+
 pub(crate) fn read_installed(
     catalog: Option<&Reconciler>,
     offers: ReadOffers<'_>,
@@ -210,17 +218,14 @@ pub(crate) fn read_installed(
     Lookup::Absent(Absent::new(name))
 }
 
-/// The answer of what a test uses in place of the catalog: a function, or a
-/// folder of packages. `None` if it uses neither or the name isn't valid.
+/// A fixture callback can supply a package, but only a checked source can
+/// establish that the package is absent.
 #[cfg(any(test, feature = "test-support"))]
 fn stand_in(offers: ReadOffers<'_>, name: &str) -> Option<Lookup<Package, ResolutionError>> {
     let (_scope, _package) = ability_name_parts(name)?;
     #[cfg(test)]
-    if let Some(resolve) = offers.fixture {
-        return Some(match resolve(name) {
-            Some(package) => Lookup::Available(package),
-            None => Lookup::Absent(Absent::new(name)),
-        });
+    if let Some(package) = offers.fixture.and_then(|resolve| resolve(name)) {
+        return Some(Lookup::Available(package));
     }
     #[cfg(feature = "test-support")]
     if let Some(folder) = offers.folder {
