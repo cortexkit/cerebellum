@@ -32,7 +32,8 @@ launch-wire computer_capability::open_app_tests::daemon_calls::daemon_worker_rep
 launch-wire computer_capability::open_app_tests::daemon_calls::denied_and_incomplete_daemon_launches_do_not_start_the_fake_target
 launch-wire computer_capability::app_launch::tests::windows_launch_cannot_record_a_resume_from_another_latch
 launch-wire computer_capability::app_launch::tests::windows_launch_cancel_before_resume_is_definite_even_after_audit_commit
-# In windows.yml, unbound disables the agent browser; bound enables it.
+# tests.yml runs unbound without review keys. In windows.yml, bound enables
+# the agent browser and desktop actions with their review keys for testing.
 # Neither enables handoff of the person's own Chrome tabs. The handoff step tests that separately.
 # The reviewed Windows builds and macOS both check the six launch-attempt lifecycle cases.
 lifecycle tool_dispatch::browser_lifecycle_tests::launch_attempts::late_success_cannot_install_in_the_replacement_slot
@@ -42,6 +43,10 @@ lifecycle tool_dispatch::browser_lifecycle_tests::launch_attempts::dropping_publ
 lifecycle tool_dispatch::browser_lifecycle_tests::launch_attempts::an_unpublished_browser_without_exit_proof_keeps_custody
 lifecycle tool_dispatch::browser_lifecycle_tests::launch_attempts::cancellation_after_establishment_waits_for_retirement_and_returns_the_id
 unbound platform::windows::fronting::bracket::tests::only_known_elevation_gets_the_administrator_window_stop
+unbound computer_grants_wire_tests::process::windows_exact_process_admission_does_not_depend_on_principal_inventory
+unbound computer_grants_wire_tests::windows_package_signer::a_forged_display_name_selects_another_package_but_grants_it_nothing
+bound computer_grants_wire_tests::process::windows_exact_process_admission_does_not_depend_on_principal_inventory
+bound computer_grants_wire_tests::windows_package_signer::a_forged_display_name_selects_another_package_but_grants_it_nothing
 desk-x64 computer_capability::windows_app_state_tests::actions::addressed_served_rows_require_current_generation_app_grant_and_person_check
 desk-x64 computer_capability::windows_app_state_tests::actions::addressed_test_route_needs_exact_keys_and_does_not_advertise_production
 desk-x64 computer_capability::windows_app_state_tests::actions::windows_foreground_read_is_unavailable_with_all_windows_review_keys

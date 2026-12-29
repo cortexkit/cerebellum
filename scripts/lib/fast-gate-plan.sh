@@ -323,6 +323,10 @@ if core_sources & core_source_origins.keys() and cerebellum_tests:
         module_sources.update(core_source_origins[path])
 if "cingulate_daemon.rs" in module_sources:
     module_sources.add("cingulate_client/route.rs")
+# Moving desktop approval tests to the service must not drop any of the
+# permission store, recovery or health checks that ran for them before.
+if any(path.startswith("computer_consent_wire_tests/grants/") for path in module_sources):
+    module_sources.add("computer_grants/tests.rs")
 permission_source_origins = {
     "ability/choices.rs": ("ability_grants/card_picks.rs", "ability_grants/turn_on/settlement.rs"),
     "ability_catalog/reader.rs": ("ability_catalog/mod.rs", "ability_catalog/route.rs"),
