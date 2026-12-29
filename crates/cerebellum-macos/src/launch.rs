@@ -2082,6 +2082,12 @@ mod tests {
     fn a_helper_accepts_only_its_unchanged_parent_on_the_peer_end() {
         use std::io::Write;
         let _serial = serialize_launch_fixtures();
+        #[cfg(target_arch = "x86_64")]
+        if crate::pinned_executable::run_in_signed_copy(
+            "launch::tests::a_helper_accepts_only_its_unchanged_parent_on_the_peer_end",
+        ) {
+            return;
+        }
         let executable = relocated_test_executable();
         let requirement = own_requirement();
         let helper_args = fixture_args("launch::tests::parent_peer_check_fixture");
