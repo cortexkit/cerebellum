@@ -32,7 +32,7 @@ impl Store {
         // Keep the queue outside the portable journal so a restore on another
         // computer does not announce a removal made on this one.
         let path = directory.join("removal-reports/removal-reports.json");
-        let (path, reports) = match load(&path) {
+        let (path, mut reports) = match load(&path) {
             Ok(reports) => (Some(path), reports),
             Err(_) => {
                 // If the unreadable file can't be put aside, keep reports in
@@ -45,10 +45,18 @@ impl Store {
                 (path, VecDeque::new())
             }
         };
-        Self {
+        let mut redacted = false;
+        for report in &mut reports {
+            redacted |= report.redact_legacy_messages_label();
+        }
+        let store = Self {
             path,
             reports: Mutex::new(reports),
+        };
+        if redacted {
+            store.save(&store.reports.lock().unwrap());
         }
+        store
     }
 
     pub(super) fn append(&self, reports: impl IntoIterator<Item = Report>, now: u64) -> bool {
