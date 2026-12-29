@@ -2,9 +2,10 @@
 # Save the first test program before Cargo relinks it with support for installed abilities.
 set -euo pipefail
 umask 077
+source "$(dirname "${BASH_SOURCE[0]}")/fail-closed-exit.sh"
 root=$(mktemp -d)
 root=$(cd "$root" && pwd -P)
-trap 'rm -rf -- "$root"' EXIT
+trap 'fail_closed_exit rm -rf -- "$root"' EXIT
 case_name=ability_catalog::reconcile::tests::lookup::key_isolation::installed_ability_across_host_change
 # These run in both programs, and each expects what its own program supports.
 own_build_tests=(
@@ -121,3 +122,4 @@ for key in without with; do
     cd "$root/mixed-$key"
     exercise check "$key"
 done
+finished=1
