@@ -96,7 +96,6 @@ pub(super) enum Taken {
     Never,
 }
 
-#[derive(Debug)]
 pub(crate) struct HeldRecords {
     pub(crate) containers: Vec<Vec<u8>>,
     pub(crate) next_cursor: Option<String>,

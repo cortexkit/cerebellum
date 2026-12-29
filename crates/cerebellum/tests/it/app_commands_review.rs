@@ -293,6 +293,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "chooses the tests to run before a merge",
     ),
     (
+        "scripts/lib/fast-gate.test.sh",
+        "tests the pre-merge planner, including which suites an email rules change selects",
+    ),
+    (
         "scripts/lib/test-support-gate.sh",
         "runs tests with the key for tests",
     ),

@@ -642,7 +642,12 @@ async fn a_file_that_cant_be_read_allows_nothing_and_stays_as_it_is() {
         assert!(desk.grants.shared_rows().is_empty(), "{case}");
         let code = "shared_permissions_unreadable";
         assert_eq!(
-            desk.grants.held_shared(None).await.unwrap_err().code(),
+            desk.grants
+                .held_shared(None)
+                .await
+                .err()
+                .expect("an unreadable store must not return held records")
+                .code(),
             code
         );
         assert_eq!(desk.deliver(&permission(2)).await.unwrap_err().code(), code);
