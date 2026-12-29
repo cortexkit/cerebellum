@@ -16,8 +16,11 @@ use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccoun
 use crate::grant_revokes::FirstDrain;
 
 pub(crate) const ADA: &str = "ada@work.example";
+
 pub(crate) const BOSS: &str = "boss@acme.com";
-pub(super) const ACME: &str = "domain:acme.com";
+
+pub(crate) const ACME: &str = "domain:acme.com";
+
 const MARBLE: &str = "agent-marble";
 
 pub(crate) fn here() -> ComputerId {
@@ -94,7 +97,7 @@ pub(crate) async fn local(desk: &Desk, agent: &str, to: RecipientScope, effect: 
     created[0].rule_id.clone()
 }
 
-async fn with(records: &[Vec<u8>]) -> Desk {
+pub(crate) async fn with(records: &[Vec<u8>]) -> Desk {
     let desk = Desk::ready().await;
     for record in records {
         desk.deliver(record).await.unwrap();
@@ -1067,45 +1070,6 @@ async fn health_says_that_a_no_of_another_group_no_longer_counts() {
             assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, expected);
         }
     }
-}
-
-/// Several things can be wrong at once, and none hides another.
-#[tokio::test]
-async fn health_says_everything_the_most_serious_first() {
-    let mut browser = no_email(one(CEDAR), None);
-    browser.subject.id = "browser".into();
-    let mut ahead = no(11, one(CEDAR), "exact:boss@acme.com");
-    // Up to 48 hours ahead it would count at once.
-    ahead.issued_at_ms = NOW + 3 * 24 * 60 * 60 * 1_000;
-    let mut desk = with(&[
-        no(9, one(CEDAR), ACME).sign_in_a_later_form(),
-        No::new(10, vec![browser]).sign(),
-        ahead.sign(),
-    ])
-    .await;
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-    std::fs::remove_file(desk.mark()).unwrap();
-    desk.restart();
-    desk.outbox(false).await;
-    let health = desk.health();
-    let parts = [
-        "update Browser and Computer Use",
-        "its date lies ahead",
-        "has no effect on this computer",
-        "once Connected Devices has delivered",
-    ];
-    assert_eq!(health.len(), parts.len(), "{health:?}");
-    for (text, part) in health.iter().zip(parts) {
-        assert!(text.contains(part), "{part}: {text}");
-    }
-    let said = super::operations::health(&super::operations::planes(&desk));
-    assert!(health.iter().all(|text| said.contains(text)), "{said}");
-
-    // Its time comes 48 hours before its date.
-    desk.clock.advance_ms(24 * 60 * 60 * 1_000);
-    desk.outbox(true).await;
-    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
-    assert_eq!(desk.health().len(), parts.len() - 1);
 }
 
 fn rules_version(desk: &Desk) -> (u64, u64) {

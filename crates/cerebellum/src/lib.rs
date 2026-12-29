@@ -159,6 +159,8 @@ pub mod flat_tools;
 mod fleet_permissions;
 #[path = "fleet_permissions/route.rs"]
 mod fleet_permissions_route;
+#[cfg(test)]
+mod fleet_permissions_wire_tests;
 mod fleet_transport;
 mod grant_enforcement;
 mod grant_revokes;

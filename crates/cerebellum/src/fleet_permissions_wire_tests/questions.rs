@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use subc_protocol::FrameType;
 
-use super::super::operations::CAUGHT_UP;
 use super::durable::{goes_away_and_comes_back, restored};
 use super::operations::{call, planes, route};
 use super::*;
 use crate::authorization::COMPOSE;
+use crate::fleet_permissions::operations::CAUGHT_UP;
 
 const SITE: &str = "https://www.example.com";
 const MINUTE: Duration = Duration::from_secs(60);
@@ -25,7 +25,7 @@ fn last_name(desk: &Desk) -> String {
 async fn asks_a_minute_later(desk: &Desk) {
     let before = questions(desk).len();
     tokio::time::advance(MINUTE).await;
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     assert_eq!(questions(desk).len(), before + 1);
 }
 
@@ -42,10 +42,7 @@ async fn caught_up_with(desk: &Desk, request: Option<Value>) -> (FrameType, Valu
 async fn ends_the_pause(desk: &Desk, request: Option<&str>) -> bool {
     let reply = caught_up_with(desk, request.map(|name| json!(name))).await;
     assert_eq!(reply, (FrameType::Response, json!({"result": {}})));
-    assert_eq!(
-        desk.allows(SITE, COMPOSE),
-        !desk.grants.fleet.records().paused
-    );
+    assert_eq!(desk.allows(SITE, COMPOSE), !desk.paused());
     desk.allows(SITE, COMPOSE)
 }
 
@@ -54,7 +51,7 @@ async fn ends_the_pause(desk: &Desk, request: Option<&str>) -> bool {
 #[tokio::test(start_paused = true)]
 async fn an_answer_that_was_on_its_way_before_the_question_ends_no_pause() {
     let desk = restored().await;
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     assert!(!ends_the_pause(&desk, None).await);
     assert!(!ends_the_pause(&desk, Some("somebody-else")).await);
     let name = last_name(&desk);
@@ -70,7 +67,7 @@ async fn an_answer_that_was_on_its_way_before_the_question_ends_no_pause() {
 async fn a_named_question_counts_only_once_it_was_taken_over() {
     let desk = restored().await;
     desk.devices.takes.store(false, Ordering::SeqCst);
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let name = last_name(&desk);
     assert!(!ends_the_pause(&desk, Some(&name)).await, "no answer");
     desk.devices.takes.store(true, Ordering::SeqCst);
@@ -81,7 +78,7 @@ async fn a_named_question_counts_only_once_it_was_taken_over() {
     asks_a_minute_later(&desk).await;
 
     // A message that can't be read takes the keys away, but not the question.
-    desk.grants.take_key_book(b"unreadable").await;
+    desk.hears(b"unreadable").await;
     assert!(!ends_the_pause(&desk, Some(&name)).await, "no keys");
     desk.hear().await;
     assert!(ends_the_pause(&desk, Some(&name)).await);
@@ -91,24 +88,21 @@ async fn a_named_question_counts_only_once_it_was_taken_over() {
 #[tokio::test(start_paused = true)]
 async fn an_answer_to_a_question_from_before_the_computer_was_away_counts_for_nothing() {
     let desk = restored().await;
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let first = last_name(&desk);
     goes_away_and_comes_back(&desk).await;
     assert!(!ends_the_pause(&desk, Some(&first)).await);
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let second = last_name(&desk);
     assert_ne!(first, second);
     assert!(!ends_the_pause(&desk, Some(&first)).await);
 
     // The same when the reply to the question comes only after the return.
     desk.devices.slow.store(true, Ordering::SeqCst);
-    tokio::join!(
-        desk.grants.fleet.ask_for_all(),
-        goes_away_and_comes_back(&desk)
-    );
+    tokio::join!(desk.ask_for_all(), goes_away_and_comes_back(&desk));
     assert_eq!(questions(&desk).len(), 3);
     assert!(!ends_the_pause(&desk, Some(&second)).await);
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let third = last_name(&desk);
     assert!(ends_the_pause(&desk, Some(&third)).await);
 }
@@ -117,7 +111,7 @@ async fn an_answer_to_a_question_from_before_the_computer_was_away_counts_for_no
 #[tokio::test(start_paused = true)]
 async fn an_answer_to_a_question_from_before_the_watch_was_lost_counts_for_nothing() {
     let desk = restored().await;
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let first = last_name(&desk);
     desk.devices.go_silent();
     desk.hear().await;
@@ -138,7 +132,7 @@ async fn nothing_is_asked_and_nothing_ends_the_pause_while_names_dont_come_back(
     let desk = restored().await;
     let names = &desk.devices.names_resync;
     names.store(false, Ordering::SeqCst);
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     assert!(questions(&desk).is_empty());
     assert!(!ends_the_pause(&desk, None).await);
 
@@ -154,7 +148,7 @@ async fn nothing_is_asked_and_nothing_ends_the_pause_while_names_dont_come_back(
 #[tokio::test]
 async fn a_name_that_no_question_can_have_is_refused() {
     let desk = restored().await;
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let long = "a".repeat(65);
     let others = ["", "a b", "a/b", "é", "a\n", &long];
     let others = others.into_iter().map(|name| json!(name));

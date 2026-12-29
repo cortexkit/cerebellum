@@ -2,10 +2,11 @@
 //! count. The person or the Fonso is told that it's removed, so it must never count
 //! again without a new answer.
 
-use super::mail_page::{ask, list, page, row_id};
+use super::mail_page::{ask, list, page};
 use super::*;
 use crate::authorization::COMPOSE;
 use crate::browser_standing_grants::RevokeTarget;
+use crate::fleet_permissions::tests::{by_device, phone, removal};
 use crate::module_runtime::revokes::test_feed::{
     comes_again, confirmed, confirmed_by_itself, put_aside, running,
 };
@@ -85,7 +86,7 @@ async fn a_fonso_can_give_up_a_site_that_approvals_was_too_slow_for() {
     for domain in ["example.com", "example.org"] {
         assert_eq!(gives_up(&desk, domain).await, nothing, "{domain}");
     }
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let removals = removals(&desk);
     assert_eq!(removals.len(), 1);
     assert_eq!(removals[0]["computers"], json!([HERE]));
@@ -120,7 +121,7 @@ async fn each_row_of_an_unchecked_permission_is_removed_by_itself_and_only_once(
             assert_eq!(reply, json!({"outcome": outcome}), "{index}");
         }
     }
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     assert_eq!(removals(&desk).len(), 2);
 }
 
@@ -148,7 +149,7 @@ async fn what_is_removed_outside_the_group_never_counts_again() {
                     .await
                     .unwrap();
             }
-            desk.outbox(false).await;
+            desk.run_outbox(false).await;
             desk.devices.say(|book| book["fleet_id"] = group.clone());
             desk.hear().await;
             for _ in 0..2 {
@@ -180,7 +181,7 @@ async fn what_is_removed_outside_the_group_never_counts_again() {
             assert!(desk.allows(OTHER_SITE, COMPOSE), "{case}");
             assert_eq!(saved(&desk).get("wished_removals"), None, "{case}");
 
-            desk.outbox(false).await;
+            desk.run_outbox(false).await;
             let removals = removals(&desk);
             assert_eq!(removals.len(), 1, "{case}");
             assert_eq!(removals[0]["computers"], json!([HERE]), "{case}");
@@ -290,7 +291,7 @@ async fn a_wish_ends_when_its_permission_is_gone() {
     desk.devices.say(|book| book["fleet_id"] = Value::Null);
     desk.hear().await;
     gives_up(&desk, "example.com").await;
-    desk.outbox(true).await;
+    desk.run_outbox(true).await;
     let mut file = saved(&desk);
     assert!(file.get("wished_removals").is_some(), "it's still held");
     file["state"]["records"] = json!([]);
@@ -388,7 +389,7 @@ async fn a_site_that_a_fonso_gives_up_during_a_pause_is_closed_for_what_is_on_it
     };
     let everything = RevokeTarget::Everything;
     assert_eq!(gives_up_as(&desk, &worker, &everything).await, nothing);
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let removals = removals(&desk);
     assert_eq!(removals.len(), 1);
     assert_eq!(removals[0]["computers"], json!([HERE]));
@@ -444,7 +445,7 @@ async fn a_removal_on_all_computers_outside_the_group_is_confirmed_after_the_ret
                     .await
                     .unwrap();
             }
-            desk.outbox(false).await;
+            desk.run_outbox(false).await;
             moves_to(&desk, &group).await;
             // Approvals asks again each day. That is the same wish, from the same moment.
             for _ in 0..2 {
@@ -470,7 +471,7 @@ async fn a_removal_on_all_computers_outside_the_group_is_confirmed_after_the_ret
             let planes = page(&desk, true);
             let confirms = confirmed_by_itself(&planes).await;
             assert_eq!(confirms.len(), 1, "{case}");
-            desk.outbox(false).await;
+            desk.run_outbox(false).await;
             let removals = removals(&desk);
             assert_eq!(removals.len(), 1, "{case}");
             assert_eq!(removals[0]["computers"], "fleet", "{case}");
@@ -597,7 +598,7 @@ async fn a_shared_wish_saved_before_mark_clear_fails_comes_again_without_confirm
     use crate::module_runtime::revokes::stores;
 
     let mut desk = Desk::new();
-    let mark_path = desk.module.join("journal").join("unread-revokes.json");
+    let mark_path = desk.file().with_file_name("unread-revokes.json");
     Arc::get_mut(&mut desk.grants).unwrap().revoke_drain = isolated_disk_drain(mark_path.clone());
     desk.caught_up().await;
     desk.deliver(&permission(1, &[EXAMPLE]).sign())
@@ -635,9 +636,9 @@ async fn a_shared_wish_saved_before_mark_clear_fails_comes_again_without_confirm
 #[cfg(app_commands_reviewed)]
 #[tokio::test(start_paused = true)]
 async fn the_store_retries_delayed_confirmation_only_after_withdrawn_mail_returns() {
-    use super::mail::{cutoff, here, scope, ACME, ADA};
     use super::signed_mail::sending;
     use crate::email_rules::matching::Path;
+    use crate::fleet_permissions::tests::mail::{cutoff, here, scope, ACME, ADA};
     use crate::grant_revokes::tests::FakeBus;
     use crate::mail_handoffs::Signal;
     use crate::module_runtime::revokes::stores;
@@ -766,7 +767,7 @@ async fn a_removal_on_all_computers_reaches_the_others_whatever_is_left_here() {
             .unwrap();
         if !lost {
             confirmed(&page(&desk, true), &row_id(1, 0), None).await;
-            desk.outbox(false).await;
+            desk.run_outbox(false).await;
             desk.devices.calls.lock().unwrap().clear();
         }
         moves_to(&desk, &Value::Null).await;
@@ -780,7 +781,7 @@ async fn a_removal_on_all_computers_reaches_the_others_whatever_is_left_here() {
         moves_to(&desk, &json!(FLEET)).await;
         let confirms = confirmed_by_itself(&page(&desk, true)).await;
         assert_eq!(confirms.len(), 1, "lost {lost}");
-        desk.outbox(false).await;
+        desk.run_outbox(false).await;
         let removals = removals(&desk);
         assert_eq!(removals.len(), 1, "lost {lost}");
         assert_eq!(removals[0]["computers"], "fleet");
@@ -811,7 +812,7 @@ async fn the_same_row_from_two_groups_is_confirmed_with_the_removal_for_the_revi
     moves_to(&desk, &json!(FLEET)).await;
     let confirms = confirmed_by_itself(&planes).await;
     assert_eq!(confirms.len(), 1);
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let removals = removals(&desk);
     let record = removals.iter().find(|record| record["fleet_id"] == FLEET);
     assert_eq!(confirms[0]["fleet_revoke"]["id"], record.unwrap()["id"]);
@@ -889,7 +890,7 @@ async fn a_removal_of_what_is_gone_already_names_a_removal_that_exists() {
         let first = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
         assert_eq!(first["outcome"], "not_found", "{case}");
         assert_eq!(first.get("fleet_error"), None, "{case}");
-        desk.outbox(false).await;
+        desk.run_outbox(false).await;
         let record = match earlier {
             Some(signed) => serde_json::from_slice::<Value>(&signed).unwrap()["record"].clone(),
             None => removals(&desk).pop().unwrap(),
@@ -909,7 +910,7 @@ async fn a_removal_of_what_is_gone_already_names_a_removal_that_exists() {
             assert_eq!(again["outcome"], "not_found", "{case}");
             assert_eq!(again["fleet_revoke"], named, "{case}");
         }
-        desk.outbox(false).await;
+        desk.run_outbox(false).await;
         assert_eq!(std::fs::read(desk.file()).unwrap(), file, "{case}");
         assert_eq!(removals(&desk).len(), asked, "{case}");
     }
