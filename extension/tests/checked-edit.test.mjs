@@ -88,16 +88,16 @@ test("Chrome's no-break spaces count as the spaces they stand for only where spa
 
 test("a page that refuses, changes or loses the edit gets no second one", () => {
   const cases = {
-    "refused text": [({ field }) => field.listen("beforeinput", event => event.preventDefault()), "stopped", 0],
-    "focus moved before the edit": [({ page, field, other }) => field.listen("beforeinput", () => { page.document.activeElement = other; }), "stopped", 0],
+    "refused text": [({ field }) => field.listen("beforeinput", event => event.preventDefault()), "unconfirmed", 0],
+    "focus moved before the edit": [({ page, field, other }) => field.listen("beforeinput", () => { page.document.activeElement = other; }), "unconfirmed", 0],
     "another nonempty selection": [({ page, field }) => field.listen("beforeinput", () => {
       if (field.localName === "div") Object.assign(page.selection.getRangeAt(0), page.range(field.childNodes[0], 0, field.childNodes[0], 2));
       else field.setSelectionRange(0, 2);
-    }), "stopped", 0],
-    "a removed field": [({ field }) => field.listen("beforeinput", () => field.remove()), "stopped", 0],
-    "a field that turned read-only": [({ field }) => field.listen("beforeinput", () => field.setAttribute(field.localName === "div" ? "inert" : "readonly", "")), "stopped", 0],
-    "a field that asks for a password now": [({ field }) => field.listen("beforeinput", () => field.setAttribute("autocomplete", "current-password")), "stopped", 0],
-    "a field with another meaning": [({ field }) => field.listen("beforeinput", () => field.setAttribute("aria-label", "Something else")), "stopped", 0],
+    }), "unconfirmed", 0],
+    "a removed field": [({ field }) => field.listen("beforeinput", () => field.remove()), "unconfirmed", 0],
+    "a field that turned read-only": [({ field }) => field.listen("beforeinput", () => field.setAttribute(field.localName === "div" ? "inert" : "readonly", "")), "unconfirmed", 0],
+    "a field that asks for a password now": [({ field }) => field.listen("beforeinput", () => field.setAttribute("autocomplete", "current-password")), "unconfirmed", 0],
+    "a field with another meaning": [({ field }) => field.listen("beforeinput", () => field.setAttribute("aria-label", "Something else")), "unconfirmed", 0],
     "text the page wrote itself": [({ page, field }) => field.listen("beforeinput", event => {
       event.preventDefault();
       if (field.localName === "div") field.childNodes[0].data = "page"; else field.value = "page";
@@ -126,7 +126,32 @@ test("a page that refuses, changes or loses the edit gets no second one", () => 
     assert.equal(f.edit(field, "new\nline", true), result, `${tag}: ${name}`);
     assert.equal(f.page.commands, commands, `${tag}: ${name}`);
     assert.equal(other.value, "", `${tag}: ${name}`);
-    if (result === "stopped") assert.equal(f.page.read(field), "old", `${tag}: ${name}`);
+    // The page got the text once, and nothing but the page itself changed the field.
+    assert.equal(f.page.offered.length, 1, `${tag}: ${name}`);
+    if (!commands && !f.page.wrote) assert.equal(f.page.read(field), "old", `${tag}: ${name}`);
+  }
+});
+
+test("a page that refuses the text and writes it later got it once", async () => {
+  for (const [tag, attributes] of [["textarea", {}], ["div", EDITABLE]]) {
+    const { page, observer, mark, edit } = fixture();
+    const field = page.field(tag, attributes, tag === "div" ? ["old"] : []);
+    if (tag !== "div") field.value = "old";
+    const written = Promise.withResolvers();
+    field.listen("beforeinput", event => {
+      event.preventDefault();
+      setTimeout(() => {
+        if (tag === "div") field.childNodes[0].data = event.data; else field.value = event.data;
+        written.resolve();
+      });
+    });
+    const request = mark();
+    assert.equal(edit(field, "new", true, request), "unconfirmed", tag);
+    assert.equal(page.read(field), "old", "the field is still unchanged when the function answers");
+    await written.promise;
+    assert.equal(page.read(field), "new");
+    assert.deepEqual([page.offered.length, page.commands], [1, 0]);
+    assert.deepEqual(observer.send("sample").interactions, []);
   }
 });
 
@@ -169,6 +194,22 @@ test("only the current unused mark of this document allows an edit, and only bef
   assert.equal(f.edit(field, "twice", false, request), "stopped");
   assert.equal(f.edit(field, "twice", false, { ...request, sequence: request.sequence + 1 }), "stopped");
   assert.equal(field.value, "once");
+});
+
+test("a mark that ends while the page has the text leaves the outcome open", () => {
+  for (const end of [
+    f => f.observer.send("close", { mark: "edit", documentId: "document" }),
+    f => f.observer.event({ type: "keydown", isTrusted: true, target: f.field }),
+    f => { f.observer.runtime.id = undefined; },
+    // Still ready at the last check, but not when the edit begins.
+    f => { const { run } = f.observer.marker.edit; f.observer.marker.edit.run = (...args) => { f.observer.send("close", { mark: "edit", documentId: "document" }); return run(...args); }; },
+  ]) {
+    const f = fixture();
+    f.field = f.page.field("textarea");
+    f.field.listen("beforeinput", () => end(f));
+    assert.equal(f.edit(f.field, "text"), "unconfirmed", end.toString());
+    assert.deepEqual([f.field.value, f.page.offered.length, f.page.commands], ["", 1, 0], end.toString());
+  }
 });
 
 test("another input during the edit makes it unconfirmed and isn't attributed", () => {

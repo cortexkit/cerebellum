@@ -37,7 +37,7 @@ pub(super) enum Edited {
     Entered(Box<Plan>),
     /// Nothing at all happened, because this field needs keys.
     NeedsKeys,
-    /// `sent` is false only if the text certainly wasn't written.
+    /// `sent` is false only if the page certainly never got the text.
     Failed { reply: Value, sent: bool },
 }
 

@@ -888,12 +888,13 @@ spaces, a no-break space counts as the space that Chrome writes it for.
 | --- | --- | --- |
 | `verified` | the field holds the expected text and has the focus | true |
 | `unsupported` | step 2 refused: no selection, event or edit happened | false |
-| `stopped` | the text wasn't written | false |
-| `unconfirmed` | the text may be in the field | true |
+| `stopped` | a check before step 5 failed: the page never got the text | false |
+| `unconfirmed` | the page got the text, and nothing more is certain | true |
 
-A page that cancels `beforeinput` or changes the selection, focus or field during it gives
-`stopped`. If it changed the content, the answer is `unconfirmed`, because the page may have
-written the offered text itself. An exception, any other value or a failed command after
+From step 5 on, the page has the text. If it cancels `beforeinput` or changes the content,
+selection, focus or field during it, the function writes nothing, but the answer is
+`unconfirmed`, even while the field is unchanged: the page may still write the offered text
+in a later task. An exception after step 5, any other value or a failed command after
 sending is `unconfirmed` too. No answer, refusal or log contains the text. After `verified`,
 the extension reads the focus once more and refuses as `type_focus_not_ready` with
 `input_dispatched:true` if it has left.

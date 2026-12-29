@@ -178,17 +178,28 @@ test("input that only the page's observer has seen yet stops the edit too", asyn
 });
 
 test("a stop is told apart from an edit that may have happened", async () => {
+  const protectedField = await fixture({ attributes: { readonly: "" } });
+  const stopped = await protectedField.edit();
+  assert.deepEqual([value(stopped), stopped.input, protectedField.field.value, protectedField.page.offered.length], ["stopped", false, "", 0]);
+
+  // A page that refuses the text has it all the same, and may write it later.
   const refused = await fixture();
-  refused.field.listen("beforeinput", event => event.preventDefault());
-  const stopped = await refused.edit();
-  assert.deepEqual([value(stopped), stopped.input, refused.field.value], ["stopped", false, ""]);
+  refused.field.listen("beforeinput", event => {
+    event.preventDefault();
+    setTimeout(() => { refused.field.value = event.data; });
+  });
+  const open = await refused.edit({ text: "private words" });
+  assert.deepEqual([value(open), open.input], ["unconfirmed", true]);
+  assert.equal(JSON.stringify(open.reply).includes("private words"), false);
+  assert.deepEqual([refused.field.value, refused.page.offered.length, refused.page.commands], ["private words", 1, 0]);
+  assert.equal(refused.chrome.calls.some(([name, , method]) => name === "cdp" && method.startsWith("Input.")), false);
 
   const changed = await fixture();
   changed.field.listen("input", () => { changed.field.value = "the page's own"; });
   const unconfirmed = await changed.edit();
   assert.deepEqual([value(unconfirmed), unconfirmed.input], ["unconfirmed", true]);
   assert.equal(JSON.stringify(unconfirmed.reply).includes("own"), false);
-  for (const f of [refused, changed]) assert.equal(f.edits().length, 1);
+  for (const f of [protectedField, refused, changed]) assert.equal(f.edits().length, 1);
 });
 
 test("an answer that isn't the function's own means an unknown outcome, never a second edit", async () => {

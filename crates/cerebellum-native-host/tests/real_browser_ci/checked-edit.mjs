@@ -31,6 +31,7 @@ const FIELDS = {
 const REACTIONS = {
   none: "",
   refuses: `field.addEventListener("beforeinput", event => event.preventDefault())`,
+  "refuses and writes later": `field.addEventListener("beforeinput", event => { event.preventDefault(); setTimeout(() => write(event.data), 300); })`,
   "moves the focus first": `field.addEventListener("beforeinput", () => other.focus())`,
   "moves the focus after": `field.addEventListener("input", () => other.focus(), { once: true })`,
   "writes itself": `field.addEventListener("beforeinput", event => { event.preventDefault(); write("page"); })`,
@@ -79,6 +80,14 @@ async function serve(t, host) {
   return `${host}:${server.address().port}`;
 }
 
+async function until(what, ready) {
+  for (let tries = 0; tries < 400; tries++) {
+    if (await ready()) return;
+    await sleep(50);
+  }
+  throw new Error(`Waited 20 s for ${what}`);
+}
+
 function pipe(browser, input, output) {
   const pending = new Map();
   let serial = 0;
@@ -115,7 +124,6 @@ function serviceSource() {
   const epoch = 50;
   const waiting = new Map();
   let port;
-  const connected = Promise.withResolvers();
   const connectNative = () => {
     port = { onMessage: event(), onDisconnect: event(), disconnect() {}, postMessage({ message: { id, body } }) {
       if (["attached", "completed", "refused", "cancelled"].includes(body.type)) waiting.get(id)?.(body);
@@ -123,7 +131,7 @@ function serviceSource() {
     setTimeout(() => {
       port.onMessage.emit({ type: "host_accepted", protocol: 1, epoch });
       relay(0, { type: "contract", revision: globalThis.fixtureRevision });
-      connected.resolve();
+      globalThis.fixture.ready = true;
     });
     return port;
   };
@@ -131,7 +139,6 @@ function serviceSource() {
   const relay = (id, body) => port.onMessage.emit({ type: "relay", message: { id, epoch, body } });
   let last = 0;
   const invoke = async command => {
-    await connected.promise;
     const id = ++last;
     const next = () => new Promise(resolve => waiting.set(id, resolve));
     let reply = next();
@@ -151,7 +158,10 @@ function serviceSource() {
     // A tab in the background that the person hands over.
     async open(url) {
       const { id } = await chrome.tabs.create({ url, active: false });
-      while ((await chrome.tabs.get(id)).status !== "complete") await pause(50);
+      for (let tries = 0; (await chrome.tabs.get(id)).status !== "complete"; tries++) {
+        if (tries === 400) throw new Error("The page didn't load in 20 s");
+        await pause(50);
+      }
       const { tabs, epochs } = globalThis.fixtureExtension;
       await tabs.toggle(id);
       await epochs.install(id);
@@ -180,7 +190,7 @@ test("one checked edit enters ordinary text in Chrome", { timeout: 600_000 }, as
   assert.equal(source.split(start).length, 2, "the worker's last line starts the extension");
   await writeFile(worker, `import { EXTENSION_REVISION } from "./revision.mjs";\n${source.replace(start,
     () => `globalThis.fixtureRevision = EXTENSION_REVISION;\n(${serviceSource})();\nglobalThis.fixtureExtension = start(globalThis.chrome);`)}`);
-  const browser = spawn(chromePath ?? "/opt/google/chrome/chrome", ["--headless=new", "--no-sandbox",
+  const browser = spawn(chromePath ?? "/opt/google/chrome/chrome", ["--headless=new",
     "--disable-dev-shm-usage", "--no-first-run", "--disable-background-networking", "--no-proxy-server",
     "--site-per-process", "--enable-unsafe-extension-debugging", "--remote-debugging-pipe",
     `--user-data-dir=${join(scratch, "profile")}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
@@ -210,7 +220,7 @@ test("one checked edit enters ordinary text in Chrome", { timeout: 600_000 }, as
     return result.value;
   };
   const service = await attach(await target(({ type, url }) => type === "service_worker" && url.includes(id)));
-  while (!await evaluate(service, "!!globalThis.fixtureExtension && !!globalThis.fixture")) await sleep(50);
+  await until("the extension's worker", () => evaluate(service, "!!globalThis.fixtureExtension && !!globalThis.fixture?.ready"));
   const invoke = command => evaluate(service, `fixture.invoke(${JSON.stringify(command)})`);
   const top = await serve(t, "127.0.0.1");
   const child = await serve(t, "127.0.0.2");
@@ -301,21 +311,32 @@ test("one checked edit enters ordinary text in Chrome", { timeout: 600_000 }, as
   }
 
   for (const field of ["textarea", "editable"]) {
+    await t.test(`${field}: a page that refuses and writes later`, () => at({ field, reaction: "refuses and writes later", old: "old" }, async page => {
+      const { word, reply } = await page.edit("new text", true);
+      assert.equal(word, "unconfirmed", JSON.stringify(reply));
+      assert.equal(reply.input_dispatched, true);
+      await until("the page to write the text", async () => (await page.state()).value === "new text");
+      const { events, other } = await page.state();
+      assert.deepEqual(events, [["beforeinput", false, "field"]], "one offer, no edit of ours and no key");
+      assert.equal(other, "");
+    }));
     for (const [reaction, expected, value] of [
-      ["refuses", "stopped", "old"],
-      ["moves the focus first", "stopped", "old"],
+      ["refuses", "unconfirmed", "old"],
+      ["moves the focus first", "unconfirmed", "old"],
       ["moves the focus after", "unconfirmed"],
       ["writes itself", "unconfirmed", "page"],
       ["changes the text after", "unconfirmed", "page"],
-      ["selects something else", "stopped", "old"],
-      ["removes the field", "stopped", "old"],
-      ["asks for a password", "stopped", "old"],
+      ["selects something else", "unconfirmed", "old"],
+      ["removes the field", "unconfirmed", "old"],
+      ["asks for a password", "unconfirmed", "old"],
     ]) {
       await t.test(`${field}: a page that ${reaction}`, () => at({ field, reaction, old: "old" }, async page => {
         const { word, reply } = await page.edit("new\ntext", true);
         const state = await page.state();
         assert.equal(word, expected, JSON.stringify(reply));
-        assert.equal(reply.input_dispatched, expected === "unconfirmed");
+        assert.equal(reply.input_dispatched, true);
+        assert.equal(state.events.filter(([type]) => type === "beforeinput").length, 1, "one offer");
+        assert.ok(!state.events.some(([type]) => type.startsWith("key")), "no key");
         if (value) assert.equal(state.value, value);
         assert.equal(state.other, "", "the text never goes to the other field");
       }));

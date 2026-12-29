@@ -1656,7 +1656,7 @@ export class Agent {
             inputMark = undefined;
             popups?.noteInput();
           }
-          // The function itself saw that it didn't write the text.
+          // The function itself says that the page never got the text.
           if (["unsupported", "stopped"].includes(value)) state.input = priorInput;
           result = { result: { value } };
         } else if (command.method === "Extension.settle") {

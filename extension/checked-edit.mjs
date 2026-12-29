@@ -4,9 +4,10 @@
 // its steps, only the page's own event handlers can. It answers with one word and
 // never with field content:
 // - "unsupported": not a field for this; nothing was touched, so keys may follow.
-// - "stopped": the text wasn't written.
+// - "stopped": the page never got the text, neither as an event nor in the field.
 // - "verified": the field holds exactly the expected text and still has the focus.
-// - "unconfirmed": anything else once the page may have taken the text.
+// - "unconfirmed": anything else once the page got the text, even if nothing was
+//   written: the page may still write it later.
 // edit-text.mjs sends the source of this function, so it can use nothing outside it.
 export default function checkedEdit(text, replace, request) {
   let offered = false;
@@ -149,17 +150,17 @@ export default function checkedEdit(text, replace, request) {
       && same(facts(), initial.facts) && same(content(), initial.content) && same(selection(), initial.selection);
     if (!unchanged()) return "stopped";
 
-    // execCommand sends no beforeinput, so offer the text to the page this way.
+    // execCommand sends no beforeinput, so offer the text to the page this way. From
+    // here on the page has the text. A page that cancels the event may write the text
+    // by itself in a later task, so an unchanged field proves nothing any more.
     offered = true;
     const accepted = this.dispatchEvent(new InputEvent("beforeinput",
       { data: text, inputType: "insertText", bubbles: true, cancelable: true, composed: true }));
-    // The page may have put the offered text in by itself.
-    if (!same(content(), initial.content)) return "unconfirmed";
-    if (!accepted || !unchanged()) return "stopped";
+    if (!accepted || !unchanged()) return "unconfirmed";
 
     // Chrome's own editing command, so that the person can undo it.
     const clean = observer.run(request, this, () => { page.execCommand("insertText", false, text); });
-    if (clean === undefined) return "stopped";
+    if (clean === undefined) return "unconfirmed";
     const after = control ? this.value : linesOf(node => ["div", "p"].includes(node.localName));
     return clean && focused() && after !== undefined && (control ? after : joined(after)) === expected ? "verified" : "unconfirmed";
   } catch {
