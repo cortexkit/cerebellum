@@ -10,6 +10,7 @@ use crate::agent_grants::{
 use crate::browser_standing_grants::{ManualWallClock, WallClock};
 use crate::cingulate_client::answer_time::{applying, AnswerTime};
 use crate::computer_grants::terminal_apps::FIXTURE as TERMINAL;
+use std::ops::AsyncFn;
 use std::sync::atomic::AtomicBool;
 
 pub(crate) const EDITOR: &str = "com.example.Editor";
@@ -1116,67 +1117,20 @@ async fn a_waiting_call_counts_the_30_minutes_of_one_run_from_the_answer() {
 /// How a call uses the app: like typing into it, or by moving the real mouse
 /// over it, which only checks the app's permission.
 #[derive(Clone, Copy, Debug)]
-enum Uses {
+pub(crate) enum Uses {
     App,
     Pointer,
 }
 
-/// A call uses `app` in this conversation under a yes for the whole computer.
-/// Meanwhile `change` happens. Whether the call was stopped by it.
-async fn stopped_by(
-    clocks: &Clocks,
-    (uses, app, conversation): (Uses, &str, &str),
-    change: impl FnOnce(),
-) -> bool {
-    let need = need(app);
-    let mut consent = clocks.consent.clone();
-    consent.caller.conversation_key = conversation.into();
-    let cancel = CancelHandle::pending();
-    let terminal = Arc::new(crate::TerminalArbiter::new(super::app_request(99)));
-    let call = async {
-        let admitted = match uses {
-            Uses::App => Some(
-                clocks
-                    .grants
-                    .require(&need, &consent, &CancelHandle::pending())
-                    .await
-                    .unwrap(),
-            ),
-            Uses::Pointer => {
-                assert!(clocks
-                    .grants
-                    .holds_for_pointer_dispatch(&consent.caller, &need));
-                None
-            }
-        };
-        assert!(terminal.gate.begin_mutation());
-        // Let the check that waits for a change begin to wait.
-        tokio::task::yield_now().await;
-
-        change();
-
-        // Far below the second after which a waiting check looks by itself.
-        let woken = tokio::time::timeout(Duration::from_millis(1), cancel.cancelled())
-            .await
-            .is_ok();
-        let stopped = !terminal.gate.begin_mutation();
-        assert_eq!(woken, stopped);
-        assert_eq!(terminal.gate.stopped(), stopped);
-        if let Some(admitted) = admitted {
-            assert_eq!(admitted.commit(), !stopped);
-        }
-        stopped
-    };
-    crate::terminal_arbiter::scope_call(
-        terminal.clone(),
-        crate::grant_enforcement::scope(cancel.clone(), call),
-    )
-    .await
-}
-
 /// The refusal answers an older card, so it removes no permission.
-#[tokio::test(start_paused = true)]
-async fn dont_allow_stops_a_running_call_for_that_app_in_that_conversation_only() {
+pub(crate) async fn check_running_app_refusal(
+    stopped_by: impl for<'a> AsyncFn(
+        &'a Arc<ComputerGrants>,
+        &'a ConsentContext,
+        (Uses, GrantNeed, &'a str),
+        Box<dyn FnOnce() + 'a>,
+    ) -> bool,
+) {
     for uses in [Uses::App, Uses::Pointer] {
         for (app, conversation, stops) in [
             (EDITOR, "conversation", true),
@@ -1196,7 +1150,13 @@ async fn dont_allow_stops_a_running_call_for_that_app_in_that_conversation_only(
             .await;
             let time = AnswerTime::Answered(START);
             let deny = || clocks.apply(&older, DENY, time, Some(clocks.uptime.now_ms()));
-            let stopped = stopped_by(&clocks, (uses, app, conversation), deny).await;
+            let stopped = stopped_by(
+                &clocks.grants,
+                &clocks.consent,
+                (uses, need(app), conversation),
+                Box::new(deny),
+            )
+            .await;
             assert_eq!(stopped, stops, "{case}");
             assert_eq!(clocks.rows().len(), 1, "{case}: the wider yes stays");
             assert!(clocks
@@ -1207,7 +1167,15 @@ async fn dont_allow_stops_a_running_call_for_that_app_in_that_conversation_only(
             // A removal ends the call in the same way.
             clocks.grants.end_conversation("conversation");
             let remove = || clocks.remove();
-            assert!(stopped_by(&clocks, (uses, app, conversation), remove).await);
+            assert!(
+                stopped_by(
+                    &clocks.grants,
+                    &clocks.consent,
+                    (uses, need(app), conversation),
+                    Box::new(remove),
+                )
+                .await
+            );
         }
     }
 }

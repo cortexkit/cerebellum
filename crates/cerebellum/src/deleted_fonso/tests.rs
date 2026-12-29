@@ -1086,7 +1086,7 @@ async fn a_running_session_loses_its_app_although_nothing_is_saved() {
     );
 
     let terminal = Arc::new(crate::TerminalArbiter::new(
-        crate::computer_grants::tests::app_request(99),
+        crate::computer_grants_wire_tests::app_request(99),
     ));
     let cancel = crate::CancelHandle::pending();
     let action = async {

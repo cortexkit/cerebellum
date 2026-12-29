@@ -1,7 +1,10 @@
 //! Service-side computer permission tests driven by the real handlers.
 
+#[cfg(target_os = "linux")]
+mod accessibility_switch;
 mod apps;
 mod browser;
+mod deleted_fonso;
 #[cfg(unix)]
 mod health;
 mod holders;
@@ -105,6 +108,10 @@ pub(crate) fn app_planes() -> Planes {
     );
     planes.management = Arc::new(crate::management::ManagementPlane::new(Arc::new(Running)));
     install_cards(planes, 1, 1)
+}
+
+pub(crate) fn app_request(corr: u64) -> Frame {
+    Frame::build_with_version(PROTOCOL_VERSION, FrameType::Request, Flags::new(false, Priority::Interactive, false), 1, 1, corr, serde_json::to_vec(&json!({"method":"computer.open_target","params":{"bundle_identity":"com.example.Editor"}})).unwrap()).unwrap()
 }
 
 pub(crate) async fn wire_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> Value {

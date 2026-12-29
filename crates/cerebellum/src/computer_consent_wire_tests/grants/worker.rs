@@ -1,9 +1,8 @@
 //! Worker app permission cards use the production frame handler and grant store.
 
-use super::{app_planes, wire_reply, Running};
+use super::{app_planes, app_request, wire_reply, Running};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
 use crate::cingulate_client::wire;
-use crate::computer_grants::tests::app_request;
 use crate::computer_grants::{
     ComputerGrants, GrantCaller, GrantNeed, GrantStorage, InMemoryGrantStorage, SignedByFixtureTeam,
 };

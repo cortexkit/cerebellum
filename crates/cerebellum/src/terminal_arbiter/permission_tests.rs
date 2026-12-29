@@ -8,9 +8,10 @@ use crate::cingulate_client::{
 };
 use crate::computer_grants::{
     question_body,
-    tests::{app_request, stamp, CardService},
+    tests::{stamp, CardService},
     GrantNeed, QuestionCarrier, RouteLiveness, TAKEOVER_QUESTION_DEADLINE,
 };
+use crate::computer_grants_wire_tests::app_request;
 use cerebellum_core::dispatch::InFlightGuard;
 
 #[tokio::test]

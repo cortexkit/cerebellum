@@ -79,8 +79,7 @@ async fn only_the_shown_warning_and_a_live_yes_switch_on_accessibility() {
     }
 }
 
-#[tokio::test]
-async fn a_failed_switch_keeps_the_grant_and_explains_what_to_do() {
+pub(crate) async fn admit_app_with_failed_switch() -> GrantAdmission {
     let service = CardService::new();
     let carrier = TestCarrier::new(&service);
     let grants = Arc::new(ComputerGrants::in_memory());
@@ -98,9 +97,7 @@ async fn a_failed_switch_keeps_the_grant_and_explains_what_to_do() {
     let admission = result.unwrap();
     assert_eq!(admission.accessibility, Some(Attempt::Off));
     assert!(grants.holds(&consent.caller, &need));
-    let mut reply = json!({"outcome": "completed"});
-    crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
-    assert!(reply["remedy"].as_str().unwrap().contains("gsettings set"));
+    admission
 }
 
 #[tokio::test]

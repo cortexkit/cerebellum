@@ -1,7 +1,7 @@
-use super::{app_planes, drain_call, wire_reply};
+use super::{app_planes, app_request, drain_call, wire_reply};
 use crate::cingulate_client::desk::RegistryStore;
 use crate::cingulate_client::{wire, ScriptedAnswer};
-use crate::computer_grants::tests::{app_request, until};
+use crate::computer_grants::tests::until;
 use crate::computer_grants::{GrantCaller, GrantNeed, SignedByFixtureTeam};
 use crate::test_support::HANG_GUARD;
 use crate::FrameType;
