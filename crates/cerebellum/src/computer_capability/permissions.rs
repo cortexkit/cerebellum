@@ -461,18 +461,18 @@ pub(super) fn turn_on_in_settings(name: &str, pane: &str) -> String {
     format!("Turn on {name} in System Settings > Privacy & Security > {pane}, then try again.")
 }
 
-/// The name under which macOS lists this program in System Settings. A release
-/// packs it as an app, which is listed by the name of its folder. A plain
-/// program is listed by its file name.
+/// macOS can return the launch link in `bin` rather than the executable
+/// inside the app. Resolve it for display only. Never suggest granting
+/// control to an arbitrary app just because its folder surrounds the link target.
 #[cfg(any(test, not(any(target_os = "windows", target_os = "linux"))))]
-pub(super) fn listed_name(program: &std::path::Path) -> &str {
-    program
-        .parent()
-        .filter(|folder| folder.ends_with("Contents/MacOS"))
-        .and_then(|folder| folder.ancestors().nth(2))
-        .filter(|app| app.extension().is_some_and(|extension| extension == "app"))
-        .and_then(|app| app.file_stem()?.to_str())
-        .unwrap_or("ck-cerebellum")
+pub(super) fn listed_name(program: &std::path::Path) -> &'static str {
+    let resolved = program.canonicalize();
+    let executable = resolved.as_deref().unwrap_or(program);
+    if executable.ends_with("Browser and Computer Use.app/Contents/MacOS/ck-cerebellum") {
+        "Browser and Computer Use"
+    } else {
+        "ck-cerebellum"
+    }
 }
 
 #[cfg(target_os = "linux")]
