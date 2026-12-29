@@ -257,7 +257,7 @@ jobs:
             printf '%s\n' EOF
           } >> "$GITHUB_OUTPUT"
       - name: Generate third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
+        uses: cortexkit/commons/.github/actions/third-party-notices@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
           target: ${{ steps.shipped.outputs.target }}
@@ -499,7 +499,7 @@ jobs:
       # extension, which has no Cargo manifest of its own.
       - name: Generate third-party notices
         if: matrix.platform != 'darwin-x64'
-        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
+        uses: cortexkit/commons/.github/actions/third-party-notices@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
           target: ${{ steps.shipped.outputs.target }}
@@ -717,7 +717,7 @@ jobs:
       - &module-notices
         name: Check notices in the module ZIP
         if: matrix.platform != 'darwin-x64' || runner.arch == 'ARM64'
-        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
+        uses: cortexkit/commons/.github/actions/third-party-notices@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -729,7 +729,7 @@ jobs:
       - &host-notices
         name: Check notices in the native-host ZIP
         if: steps.shipped.outputs.host == 'yes' && (matrix.platform != 'darwin-x64' || runner.arch == 'ARM64')
-        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
+        uses: cortexkit/commons/.github/actions/third-party-notices@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -741,7 +741,7 @@ jobs:
       - &extension-notices
         name: Check notices in the extension ZIP
         if: steps.shipped.outputs.host == 'yes' && (matrix.platform != 'darwin-x64' || runner.arch == 'ARM64')
-        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
+        uses: cortexkit/commons/.github/actions/third-party-notices@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -753,7 +753,7 @@ jobs:
       - &pim-notices
         name: Check notices in the PIM helper ZIP
         if: steps.shipped.outputs.readers == 'yes' && (matrix.platform != 'darwin-x64' || runner.arch == 'ARM64')
-        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
+        uses: cortexkit/commons/.github/actions/third-party-notices@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -765,7 +765,7 @@ jobs:
       - &fda-notices
         name: Check notices in the FDA helper ZIP
         if: steps.shipped.outputs.readers == 'yes' && (matrix.platform != 'darwin-x64' || runner.arch == 'ARM64')
-        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0 # untagged, 22 Dec 2026
+        uses: cortexkit/commons/.github/actions/third-party-notices@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
