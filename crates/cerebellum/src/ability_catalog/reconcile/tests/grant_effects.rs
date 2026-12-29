@@ -1,24 +1,23 @@
 use super::*;
-use crate::ability_catalog::service_fixture::calls::{
-    invoke, invoke_with_args, reply, settings, tool_facts,
-};
-use crate::ability_catalog::service_fixture::Home;
-use crate::ability_grants::{
-    card_picks::{self, PickError, Surface},
-    turn_on::{CallAnswer, FreshChoices, TurnOnSettlement},
-};
 use crate::ability_grants::{
     turn_on::AbilityVersion, GrantPair, GrantRow, GuardRefusal, InvocationGuard, Picks,
 };
-use crate::cingulate_client::{
-    desk::ConsentDesk, features::CingulateFeatures, route::BoxFuture, wire, Reply,
-    ScriptedCingulate,
-};
-use crate::test_support::{cause_samples, live_call::inbound_call};
-use cerebellum_ability::{page::ScopeChoice, Platform, Token};
-use subc_protocol::FrameType;
 
-pub(super) fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersion) {
+pub(crate) use super::commit::ReplayStop;
+
+pub(crate) fn committing(install: &Reconciler) -> bool {
+    install.committing.load(Acquire)
+}
+
+pub(crate) fn commit_refusals() -> u64 {
+    COMMIT_REFUSED.load(Relaxed)
+}
+
+pub(crate) fn applied_file(home: &TestHome<impl NoticeQueue>) -> PathBuf {
+    home.file(APPLIED_FILE)
+}
+
+pub(crate) fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersion) {
     let applied = install.applied.get();
     let copy = install.copies.load(&applied.packages[ROOT].copy).unwrap();
     let version = AbilityVersion::from_package(&copy.package);
@@ -52,7 +51,7 @@ pub(super) fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersio
     )
 }
 
-pub(super) fn seed(install: &Reconciler, row: GrantRow) {
+pub(crate) fn seed(install: &Reconciler, row: GrantRow) {
     let stamp = install
         .grants
         .snapshot(&row.agent_id, &row.ability)
@@ -65,7 +64,7 @@ pub(super) fn seed(install: &Reconciler, row: GrantRow) {
         .unwrap();
 }
 
-fn added_site() -> Fixture {
+pub(in crate::ability_catalog) fn added_site() -> Fixture {
     let mut fixture = calendar_fixture();
     fixture.ability["reach"]["sites"] = json!(["https://example.com"]);
     fixture
@@ -232,62 +231,50 @@ fn acting_fixture(adds_operation: bool) -> Fixture {
     fixture
 }
 
-#[tokio::test]
-async fn an_install_without_its_old_record_asks_again_before_it_can_act() {
-    for missing_directory in [true, false] {
-        let home = Home::new();
-        let before = home.load();
-        let (old, pin) = publish_fixture(acting_fixture(false), ROOT, "1.0.0", "inc", true);
-        run(&before, &active(1, "old", &[pin], vec![old]), "1")
-            .await
-            .unwrap();
-        for agent in ["agent", "other"] {
-            seed(&before, row(&before, agent).0);
-        }
-        let mut builtin = row(&before, "agent").0;
-        let builtin_name = "@cortexkit/ability-calendar";
-        builtin.ability = builtin_name.into();
-        seed(&before, builtin);
-        let builtin_saved = before.grants.snapshot("agent", builtin_name).unwrap().row;
-        drop(before);
-
-        if missing_directory {
-            fs::remove_dir_all(home.file("")).unwrap();
-        } else {
-            fs::write(home.file(APPLIED_FILE), b"broken").unwrap();
-            assert!(home.try_load().is_err());
-            fs::remove_file(home.file(APPLIED_FILE)).unwrap();
-        }
-        let install = home.load();
-        assert!(install.never_refreshed());
-        let (new, pin) = publish_fixture(acting_fixture(true), ROOT, "2.0.0", "inc", true);
-        run(&install, &next(2, &[pin], vec![new]), "2")
-            .await
-            .unwrap();
-        for agent in ["agent", "other"] {
-            assert!(install.grants.snapshot(agent, ROOT).unwrap().row.is_none());
-            assert!(install.withdrawn(agent, ROOT).unwrap());
-        }
-        assert_eq!(
-            install.events.drain_queued_access_changes(),
-            ["agent", "other"].map(|agent| json!({"agent_id":agent,"ability":ROOT,"state":"none"}))
-        );
-        assert_eq!(install.reports.queued().len(), 2);
-        assert_eq!(
-            install.grants.snapshot("agent", builtin_name).unwrap().row,
-            builtin_saved
-        );
-        install.set_host_reviewed(true);
-        let planes = lookup::planes(&install);
-        let answer =
-            reply(&invoke_with_args(&planes, ROOT, "sample.delete", json!({}), true).await);
-        assert_eq!(answer["outcome"], "ability_off");
-        assert_eq!(answer["message"], "This ability is off for this Fonso.");
-        assert_eq!(
-            answer["remedy"],
-            "Turn on this ability in this Fonso's settings."
-        );
+/// Lose the installation record without losing grants. Keep the installation
+/// alive for the service to inspect the actual notifications and call the ability.
+pub(crate) async fn restore_without_record<Q: NoticeQueue>(
+    home: &TestHome<Q>,
+    missing_directory: bool,
+) -> Installation<Q> {
+    let before = home.load();
+    let (old, pin) = publish_fixture(acting_fixture(false), ROOT, "1.0.0", "inc", true);
+    run(&before, &active(1, "old", &[pin], vec![old]), "1")
+        .await
+        .unwrap();
+    for agent in ["agent", "other"] {
+        seed(&before, row(&before, agent).0);
     }
+    let mut builtin = row(&before, "agent").0;
+    let builtin_name = "@cortexkit/ability-calendar";
+    builtin.ability = builtin_name.into();
+    seed(&before, builtin);
+    let builtin_saved = before.grants.snapshot("agent", builtin_name).unwrap().row;
+    drop(before);
+
+    if missing_directory {
+        fs::remove_dir_all(home.file("")).unwrap();
+    } else {
+        fs::write(home.file(APPLIED_FILE), b"broken").unwrap();
+        assert!(home.try_load().is_err());
+        fs::remove_file(home.file(APPLIED_FILE)).unwrap();
+    }
+    let install = home.load();
+    assert!(install.never_refreshed());
+    let (new, pin) = publish_fixture(acting_fixture(true), ROOT, "2.0.0", "inc", true);
+    run(&install, &next(2, &[pin], vec![new]), "2")
+        .await
+        .unwrap();
+    for agent in ["agent", "other"] {
+        assert!(install.grants.snapshot(agent, ROOT).unwrap().row.is_none());
+        assert!(install.withdrawn(agent, ROOT).unwrap());
+    }
+    assert_eq!(install.reports.queued().len(), 2);
+    assert_eq!(
+        install.grants.snapshot("agent", builtin_name).unwrap().row,
+        builtin_saved
+    );
+    install
 }
 
 #[tokio::test]
@@ -345,9 +332,8 @@ async fn the_first_refresh_with_an_intact_installation_record_keeps_acting_permi
     assert!(install.events.drain_queued_access_changes().is_empty());
 }
 
-#[tokio::test]
-async fn commit_uses_rows_held_after_ack_including_a_new_checked_grant() {
-    let home = Home::new();
+pub(crate) async fn check_commit<Q: NoticeQueue>(drain: fn(&Q) -> Vec<Value>) {
+    let home = TestHome::<Q>::new();
     let install = home.load();
     apply_card_version(&install, 1, "1.0.0", "inc", false).await;
     seed(&install, row(&install, "turned-off").0);
@@ -382,7 +368,7 @@ async fn commit_uses_rows_held_after_ack_including_a_new_checked_grant() {
     assert!(!install.withdrawn("turned-off", ROOT).unwrap());
     assert!(install.withdrawn("turned-on", ROOT).unwrap());
     assert_eq!(
-        install.events.drain_queued_access_changes(),
+        drain(&install.events),
         [json!({"agent_id":"turned-on","ability":ROOT,"state":"none"})]
     );
     let reports = install.reports.queued();
@@ -394,9 +380,8 @@ async fn commit_uses_rows_held_after_ack_including_a_new_checked_grant() {
     assert_eq!(reports[0].incarnation, "inc");
 }
 
-#[tokio::test]
-async fn removal_withdraws_all_rows_retires_the_last_held_copy_and_does_not_report_clear() {
-    let home = Home::new();
+pub(crate) async fn check_removal<Q: NoticeQueue>(drain: fn(&Q) -> Vec<Value>) {
+    let home = TestHome::<Q>::new();
     let install = home.load();
     let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
     run(
@@ -447,7 +432,7 @@ async fn removal_withdraws_all_rows_retires_the_last_held_copy_and_does_not_repo
     assert_eq!(guard.check(), Err(GuardRefusal::GrantChanged));
     assert!(install.records.withdrawn().unwrap().is_empty());
     assert_eq!(
-        install.events.drain_queued_access_changes(),
+        drain(&install.events),
         [
             json!({"agent_id":"first","ability":ROOT,"state":"none"}),
             json!({"agent_id":"second","ability":ROOT,"state":"none"}),
@@ -473,11 +458,14 @@ async fn removal_withdraws_all_rows_retires_the_last_held_copy_and_does_not_repo
         assert!(install.grants.snapshot(agent, ROOT).unwrap().row.is_none());
         assert!(!install.withdrawn(agent, ROOT).unwrap());
     }
-    assert!(install.events.drain_queued_access_changes().is_empty());
+    assert!(drain(&install.events).is_empty());
 }
 
-async fn replay_after_interruption(point: commit::ReplayStop) {
-    let home = Home::new();
+pub(crate) async fn replay_after_interruption<Q: NoticeQueue>(
+    point: ReplayStop,
+    drain: fn(&Q) -> Vec<Value>,
+) {
+    let home = TestHome::<Q>::new();
     let install = home.load();
     apply_card_version(&install, 1, "1.0.0", "inc", false).await;
     let expected: Vec<_> = ["a", "b", "c"]
@@ -530,7 +518,7 @@ async fn replay_after_interruption(point: commit::ReplayStop) {
             2
         }
     );
-    let published = install.events.drain_queued_access_changes();
+    let published = drain(&install.events);
     let delivered_before_crash: Vec<_> = published.into_iter().take(1).collect();
     if point == commit::ReplayStop::Notices {
         assert_eq!(delivered_before_crash, expected[..1]);
@@ -544,257 +532,10 @@ async fn replay_after_interruption(point: commit::ReplayStop) {
     let reopened = home.load();
     assert_no_pending(&home);
     assert_eq!(reopened.applied.get().revision, 2);
-    assert_eq!(reopened.events.drain_queued_access_changes(), expected);
+    assert_eq!(drain(&reopened.events), expected);
     assert_eq!(reopened.reports.queued().len(), 3);
     for agent in ["a", "b", "c"] {
         assert!(reopened.withdrawn(agent, ROOT).unwrap());
         assert!(reopened.grants.snapshot(agent, ROOT).unwrap().row.is_none());
-    }
-}
-
-#[tokio::test]
-async fn startup_replays_after_saving_grants_before_withdrawn_markers() {
-    replay_after_interruption(commit::ReplayStop::Rows).await;
-}
-
-#[tokio::test]
-async fn startup_replays_all_notices_after_publishing_applied() {
-    replay_after_interruption(commit::ReplayStop::Applied).await;
-}
-
-#[tokio::test]
-async fn startup_replays_all_three_notices_after_the_first_was_delivered() {
-    replay_after_interruption(commit::ReplayStop::Notices).await;
-}
-
-/// A crash after saving a grant can leave the marker of an earlier withdrawal
-/// behind. Startup keeps the marker, and it must not turn the new grant off.
-#[tokio::test]
-async fn a_marker_left_beside_a_saved_grant_does_not_turn_it_off_after_a_restart() {
-    let home = Home::new();
-    let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
-    mark_withdrawn(&install, "agent");
-    let saved = row(&install, "agent").0;
-    seed(&install, saved.clone());
-    drop(install);
-
-    let reopened = home.load();
-    reopened.set_host_reviewed(true);
-    assert!(reopened.withdrawn("agent", ROOT).unwrap());
-    let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
-    planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&reopened));
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .ability_grants = Some(reopened.grants.clone());
-    // `invoke` sends an invalid input, which is refused only after the marker
-    // check has passed.
-    assert_eq!(
-        reply(&invoke(&planes, ROOT, false).await)["outcome"],
-        "ability_input_invalid"
-    );
-    let stored = reopened
-        .grants
-        .snapshot("agent", ROOT)
-        .unwrap()
-        .row
-        .unwrap();
-    assert_eq!(stored.picks, saved.picks);
-
-    // Without the row, the same marker refuses the call.
-    reopened.grants.revoke("agent", ROOT).unwrap();
-    assert_eq!(
-        reply(&invoke(&planes, ROOT, false).await)["outcome"],
-        "ability_off"
-    );
-}
-
-struct MustNotReadPicks;
-impl FreshChoices for MustNotReadPicks {
-    fn list(&self, _: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
-        panic!("a settling install must refuse before reading fresh picks")
-    }
-}
-
-#[tokio::test]
-async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_retry() {
-    let home = Home::new();
-    let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
-    seed(&install, row(&install, "agent").0);
-    let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
-    planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&install));
-    let management = Arc::get_mut(&mut planes.management).unwrap();
-    management.abilities.ability_grants = Some(install.grants.clone());
-    // Windows offers no built-in ability to ask for.
-    management.abilities.abilities.pretend(Platform::Linux);
-
-    let cingulate = ScriptedCingulate::new().accept_execution_reports();
-    cingulate.report_features(Some(CingulateFeatures {
-        card_picks: true,
-        card_presence: true,
-        ..Default::default()
-    }));
-    let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
-    let (live, _guard) = inbound_call(tool_facts(false).scope.as_ref());
-    let mut session = desk.session(&live).await.unwrap();
-    let selected = install.select(ROOT).unwrap().unwrap();
-    let version = AbilityVersion::from_package(&selected.copy.package);
-    let offer = card_picks::build(
-        &version.reach,
-        Platform::Linux,
-        Surface::Card,
-        |_| None,
-        |_| async {
-            Ok(vec![ScopeChoice {
-                id: "live".into(),
-                label: "Live".into(),
-                account: None,
-                kind: None,
-                detail: None,
-            }])
-        },
-    )
-    .await
-    .unwrap();
-    cingulate.then(
-        wire::CONSENT_REQUEST,
-        Reply::Result(json!({"elicitation_id":"el_busy"})),
-    );
-    let filing = install
-        .grants
-        .file_turn_on_with_identity(
-            &mut session,
-            &selected.copy.package,
-            offer,
-            None,
-            Some(&selected.identity),
-        )
-        .await
-        .unwrap();
-
-    let (bytes, entry) = publish_fixture(added_site(), ROOT, "2.0.0", "inc", true);
-    let mut route = next(2, &[entry], vec![bytes]);
-    let path = home.file(APPLIED_FILE);
-    let obstacle = path.clone();
-    route.before_ack = Some(Arc::new(move || {
-        fs::remove_file(&obstacle).unwrap();
-        fs::create_dir(&obstacle).unwrap();
-    }));
-    let waiter = tokio::spawn({
-        let install = install.clone();
-        async move { run(&install, &route, "2").await }
-    });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while install
-            .grants
-            .snapshot("agent", ROOT)
-            .unwrap()
-            .row
-            .is_some()
-            || !install.withdrawn("agent", ROOT).unwrap()
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(path.is_dir());
-    assert_eq!(install.applied.get().revision, 1);
-    assert!(install.withdrawn("agent", ROOT).unwrap());
-    // Cancel the original waiter before the inbound probes spend their refresh
-    // budgets. Leave the obstacle at the applied-record path until they finish.
-    waiter.abort();
-    assert!(waiter.await.unwrap_err().is_cancelled());
-    let refusals = COMMIT_REFUSED.load(Relaxed);
-    let listed = settings(&planes, "ability_access.list", json!({"agent_id":"agent"})).await;
-    let granted = settings(
-        &planes,
-        "ability_access.grant",
-        json!({"agent_id":"agent","ability":ROOT,"reach_digest":"sha256:test","picks":{}}),
-    )
-    .await;
-    for (name, frame) in [("list", &listed), ("grant", &granted)] {
-        let name = format!("ability_access.{name}.updating");
-        cause_samples::sample(&name, frame.header.ty, &reply(frame));
-    }
-    for frame in [
-        invoke(&planes, ROOT, false).await,
-        invoke(&planes, ROOT, true).await,
-        listed,
-        granted,
-    ] {
-        assert_eq!(frame.header.ty, FrameType::Error, "{}", reply(&frame));
-        assert_eq!(reply(&frame)["code"], "unavailable");
-        assert_eq!(reply(&frame)["detail"]["retryable"], true);
-    }
-    assert!(COMMIT_REFUSED.load(Relaxed) >= refusals + 4);
-    let settlement = TurnOnSettlement {
-        grants: &install.grants,
-        resolve: crate::ability_grants::turn_on::OfferLookup::Live(
-            planes.management.abilities.read_offers(),
-        ),
-        choices: &MustNotReadPicks,
-        publish: &|_| panic!("a committing install cannot save a card grant"),
-        catalog: Some(&install),
-    };
-    cingulate.then(
-        wire::CONSENT_AWAIT,
-        Reply::Result(json!({
-            "elicitation_id": filing.ask_id(), "state":"answered", "answered_choice_id":"allow",
-            "picks_digest":filing.offered.picks_digest, "presence":"verified",
-            "selections":{"calendar":[filing.offered.card_picks.sections[0].options[0].id]},
-        })),
-    );
-    assert!(matches!(
-        settlement
-            .await_filed(
-                &mut session,
-                &filing,
-                Duration::from_secs(5),
-                std::future::pending()
-            )
-            .await,
-        CallAnswer::Store(StoreError::CatalogCommitting)
-    ));
-    let builtin = settings(
-        &planes,
-        "ability_access.get",
-        json!({"agent_id":"agent","ability":"@cortexkit/ability-calendar"}),
-    )
-    .await;
-    assert_eq!(builtin.header.ty, FrameType::Response);
-    assert_eq!(reply(&builtin)["result"]["state"], "none");
-
-    fs::remove_dir(&path).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while install.committing.load(Acquire) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_no_pending(&home);
-    assert_eq!(install.applied.get().revision, 2);
-    assert_eq!(
-        install.events.drain_queued_access_changes(),
-        [json!({"agent_id":"agent","ability":ROOT,"state":"none"})]
-    );
-    assert_eq!(
-        settings(&planes, "ability_access.list", json!({"agent_id":"agent"}))
-            .await
-            .header
-            .ty,
-        FrameType::Response
-    );
-    for flow in [false, true] {
-        let frame = invoke(&planes, ROOT, flow).await;
-        assert_eq!(frame.header.ty, FrameType::Response);
-        assert_eq!(reply(&frame)["outcome"], "ability_off");
-        assert_eq!(
-            reply(&frame)["remedy"],
-            "Turn on this ability in this Fonso's settings."
-        );
     }
 }

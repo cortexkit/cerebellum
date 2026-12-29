@@ -1,6 +1,7 @@
 //! Join a test installation to the same notification queue as the service.
 
 pub(super) mod calls;
+mod grant_effects;
 #[cfg(ability_package_host_reviewed)]
 mod packed_install;
 mod replaces;
