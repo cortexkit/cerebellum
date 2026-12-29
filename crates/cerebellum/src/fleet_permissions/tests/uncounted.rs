@@ -3,7 +3,6 @@
 //! before brings back a part of it.
 
 use super::mail::{cutoff, here, scope, ACME, ADA};
-use super::mail_page::row_id;
 use super::signed_mail::sending;
 use super::*;
 use crate::agent_grants::browser_answer::BrowserAnswerAdmission;

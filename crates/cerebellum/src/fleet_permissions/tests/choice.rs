@@ -4,12 +4,12 @@ use cingulate_grant::RecordFacts;
 
 use super::*;
 
-pub(super) fn bytes(text: &Value) -> Vec<u8> {
+pub(crate) fn bytes(text: &Value) -> Vec<u8> {
     URL_SAFE_NO_PAD.decode(text.as_str().unwrap()).unwrap()
 }
 
 /// Decode the grant record and its payload from the choice on the card.
-pub(super) fn read(grant: &Value) -> (GrantRecord, GrantPayload) {
+pub(crate) fn read(grant: &Value) -> (GrantRecord, GrantPayload) {
     let Ok(Record::Grant(record)) = Record::decode(&bytes(&grant["record_b64url"])) else {
         panic!("not a permission: {grant}");
     };
@@ -26,16 +26,16 @@ pub(super) fn read(grant: &Value) -> (GrantRecord, GrantPayload) {
     (record, payload)
 }
 
-pub(super) fn signed_with(grant: &Value, key: &SigningKey) -> Vec<u8> {
+pub(crate) fn signed_with(grant: &Value, key: &SigningKey) -> Vec<u8> {
     let record = Record::Grant(read(grant).0);
     by_device(&record, key, Some(&bytes(&grant["payload_b64url"])))
 }
 
-pub(super) fn signed_by_the_phone(grant: &Value) -> Vec<u8> {
+pub(crate) fn signed_by_the_phone(grant: &Value) -> Vec<u8> {
     signed_with(grant, &phone())
 }
 
-pub(super) fn enclosed(container: &[u8]) -> Value {
+pub(crate) fn enclosed(container: &[u8]) -> Value {
     let read: Value = serde_json::from_slice(container).unwrap();
     json!({
         "grant_id": read["record"]["id"],
@@ -44,14 +44,14 @@ pub(super) fn enclosed(container: &[u8]) -> Value {
 }
 
 /// The keys and labels of the rows, with the level of each.
-pub(super) fn rows_of(payload: &GrantPayload) -> Vec<(String, String)> {
+pub(crate) fn rows_of(payload: &GrantPayload) -> Vec<(String, String)> {
     let rows = payload.rows().iter();
     rows.map(|row| (row.row_key().to_owned(), row.actions()[0].id.clone()))
         .collect()
 }
 
 /// Removes this row of every permission given before now, on all computers.
-pub(super) fn removal_by_row(number: u64, row_key: &str, issued_at_ms: u64) -> Vec<u8> {
+pub(crate) fn removal_by_row(number: u64, row_key: &str, issued_at_ms: u64) -> Vec<u8> {
     let subject = rules::subject_of(row_key).unwrap();
     let record = Record::Revoke(Revoke {
         id: id(number),

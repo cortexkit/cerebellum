@@ -38,10 +38,6 @@ pub(super) async fn list(planes: &Planes, params: Value) -> Vec<Value> {
     reply["grants"].as_array().unwrap().clone()
 }
 
-pub(super) fn row_id(record: u64, index: usize) -> String {
-    format!("fleet:{}:{index}", id(record))
-}
-
 fn found<'a>(rows: &'a [Value], id: &str) -> &'a Value {
     let mut rows = rows.iter();
     rows.find(|row| row["id"] == id)
@@ -380,7 +376,7 @@ async fn a_no_of_another_group_needs_a_signature_as_well() {
             if group == two {
                 // The new group begins with a pause. During one, the removal of a lifted
                 // "Don't allow" could be refused only because this computer is catching up.
-                desk.grants.fleet.ask_for_all().await;
+                desk.ask_for_all().await;
                 desk.answered(two).await;
             }
             let planes = page(&desk, true);
@@ -419,7 +415,7 @@ async fn a_shared_permission_for_emails_is_removed_here_or_on_every_computer() {
     assert_eq!(reply, json!({"outcome": "revoked"}));
     let (_, reply) = ask(&planes, REVOKE, json!({"id": row_id(2, 0)})).await;
     assert_eq!(reply, json!({"outcome": "not_found"}));
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let row_key = format!("agent:{CEDAR}|connection:apple-mail:{ADA}|email:{ACME}");
     let asked = desk.devices.calls_of(carrier::SIGN_REMOVAL);
     assert_eq!(asked[0]["record"]["computers"], json!([HERE]));
@@ -437,7 +433,7 @@ async fn a_shared_permission_for_emails_is_removed_here_or_on_every_computer() {
     .await;
     assert_eq!(confirmed["outcome"], "revoked");
     assert!(list(&planes, json!({})).await.is_empty());
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let asked = desk.devices.calls_of(carrier::SIGN_REMOVAL);
     let record = &asked[1]["record"];
     assert_eq!(record["computers"], "fleet");

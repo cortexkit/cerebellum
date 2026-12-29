@@ -1,23 +1,20 @@
 //! A computer with its files, its clock and a stand-in for Connected Devices,
 //! and records that a made-up phone or computer really signed.
 
-mod addresses;
-mod cards;
-mod choice;
+pub(crate) mod addresses;
+pub(crate) mod cards;
+pub(crate) mod choice;
 pub(crate) mod durable;
 mod email_card;
 mod key_book;
 pub(crate) mod mail;
-mod mail_page;
-mod operations;
+pub(crate) mod operations;
 mod outbox;
-mod questions;
 mod records;
-mod removal;
+pub(crate) mod removal;
 pub(crate) mod signed_mail;
-mod taps;
+pub(crate) mod taps;
 mod uncounted;
-mod unlisted;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -45,28 +42,28 @@ use crate::agent_grants::{
 use crate::browser_standing_grants::ManualWallClock;
 use cerebellum_core::backup_exclusion::{BackupExclusion, ToolError};
 
-pub(super) const HERE: &str = "0000000000000000000000000000000a";
-pub(super) const ELSEWHERE: &str = "0000000000000000000000000000000b";
-pub(super) const FLEET: &str = "fleet-one";
-pub(super) const NOW: u64 = 1_800_000_000_000;
-pub(super) const DAY: u64 = 24 * 60 * 60 * 1_000;
+pub(crate) const HERE: &str = "0000000000000000000000000000000a";
+pub(crate) const ELSEWHERE: &str = "0000000000000000000000000000000b";
+pub(crate) const FLEET: &str = "fleet-one";
+pub(crate) const NOW: u64 = 1_800_000_000_000;
+pub(crate) const DAY: u64 = 24 * 60 * 60 * 1_000;
 pub(crate) const CEDAR: &str = "agent-cedar";
-pub(super) const EXAMPLE: &str = "domain:example.com";
+pub(crate) const EXAMPLE: &str = "domain:example.com";
 
 pub(crate) fn id(number: u64) -> String {
     format!("{number:032x}")
 }
 
-fn phone() -> SigningKey {
+pub(crate) fn phone() -> SigningKey {
     SigningKey::from_slice(&[7; 32]).unwrap()
 }
 
 /// The phone's second key, which signs after a mere tap.
-pub(super) fn tap_key() -> SigningKey {
+pub(crate) fn tap_key() -> SigningKey {
     SigningKey::from_slice(&[6; 32]).unwrap()
 }
 
-fn public_key(key: &SigningKey) -> Vec<u8> {
+pub(crate) fn public_key(key: &SigningKey) -> Vec<u8> {
     let point = key.verifying_key().to_encoded_point(false);
     point.as_bytes().to_vec()
 }
@@ -75,7 +72,7 @@ fn computer_key() -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[9; 32])
 }
 
-pub(super) fn action(level: &str) -> Action {
+pub(crate) fn action(level: &str) -> Action {
     let definition = DEFINITIONS
         .iter()
         .find(|definition| definition.id == level)
@@ -88,7 +85,7 @@ pub(super) fn action(level: &str) -> Action {
     }
 }
 
-pub(super) fn site(agent: &str, key: &str, level: &str) -> RowInput {
+pub(crate) fn site(agent: &str, key: &str, level: &str) -> RowInput {
     RowInput {
         holder: Holder::Agent {
             agent_id: agent.into(),
@@ -110,25 +107,30 @@ pub(super) fn site(agent: &str, key: &str, level: &str) -> RowInput {
     }
 }
 
-pub(super) fn row_key(agent: &str, key: &str) -> String {
+pub(crate) fn row_key(agent: &str, key: &str) -> String {
     format!("agent:{agent}|ability:browser|website:{key}")
 }
 
+/// The id of one row of a permission, as every list and every removal names it.
+pub(crate) fn row_id(record: u64, index: usize) -> String {
+    format!("fleet:{}:{index}", id(record))
+}
+
 /// A permission as the phone signs it. A test changes what it needs first.
-pub(super) struct Permission {
+pub(crate) struct Permission {
     pub(super) number: u64,
     pub(super) rows: Vec<RowInput>,
-    pub(super) computers: Vec<String>,
-    pub(super) fleet_id: String,
-    pub(super) issuer: String,
+    pub(crate) computers: Vec<String>,
+    pub(crate) fleet_id: String,
+    pub(crate) issuer: String,
     pub(super) decision: Decision,
-    pub(super) replaces: Vec<String>,
-    pub(super) issued_at_ms: u64,
+    pub(crate) replaces: Vec<String>,
+    pub(crate) issued_at_ms: u64,
     pub(super) expires_at_ms: Option<i64>,
 }
 
 impl Permission {
-    pub(super) fn new(number: u64, rows: Vec<RowInput>) -> Self {
+    pub(crate) fn new(number: u64, rows: Vec<RowInput>) -> Self {
         Self {
             number,
             rows,
@@ -142,11 +144,11 @@ impl Permission {
         }
     }
 
-    pub(super) fn sign(&self) -> Vec<u8> {
+    pub(crate) fn sign(&self) -> Vec<u8> {
         self.sign_with(&phone())
     }
 
-    pub(super) fn sign_with(&self, key: &SigningKey) -> Vec<u8> {
+    pub(crate) fn sign_with(&self, key: &SigningKey) -> Vec<u8> {
         let payload = GrantPayload::encode(
             GrantInput {
                 grant_id: id(self.number),
@@ -173,7 +175,7 @@ impl Permission {
     }
 }
 
-fn by_device(record: &Record, key: &SigningKey, payload: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn by_device(record: &Record, key: &SigningKey, payload: Option<&[u8]>) -> Vec<u8> {
     let signer = Signer::Device {
         fingerprint: fingerprint(&public_key(key)),
     };
@@ -182,7 +184,7 @@ fn by_device(record: &Record, key: &SigningKey, payload: Option<&[u8]>) -> Vec<u
 }
 
 /// "On all computers", signed by the phone.
-pub(super) fn removal(number: u64, grant: u64) -> Vec<u8> {
+pub(crate) fn removal(number: u64, grant: u64) -> Vec<u8> {
     removal_at(number, grant, NOW)
 }
 
@@ -190,7 +192,7 @@ fn removal_at(number: u64, grant: u64, issued_at_ms: u64) -> Vec<u8> {
     removal_of(number, &id(grant), issued_at_ms)
 }
 
-pub(super) fn removal_of(number: u64, grant_id: &str, issued_at_ms: u64) -> Vec<u8> {
+pub(crate) fn removal_of(number: u64, grant_id: &str, issued_at_ms: u64) -> Vec<u8> {
     let record = Record::Revoke(Revoke {
         id: id(number),
         fleet_id: FLEET.into(),
@@ -222,22 +224,31 @@ pub(super) fn signed_by_this_computer(record: &Value) -> Vec<u8> {
         .unwrap()
 }
 
+/// The names of the calls to Connected Devices, for tests that look at what it was told.
+pub(crate) mod calls {
+    use super::super::carrier;
+
+    pub(crate) const REPORT: &str = carrier::REPORT;
+    pub(crate) const RESYNC: &str = carrier::RESYNC;
+    pub(crate) const SIGN_REMOVAL: &str = carrier::SIGN_REMOVAL;
+}
+
 /// Connected Devices, as far as this module calls it.
 pub(crate) struct Devices {
     /// What it says about the keys and the group, or that nobody is there.
     pub(super) book: tokio::sync::watch::Sender<Option<Value>>,
     /// Whether it takes answers, removals and the question for everything over.
-    pub(super) takes: AtomicBool,
+    pub(crate) takes: AtomicBool,
     /// What it replies when it takes the question for everything over.
-    pub(super) resync: Mutex<Value>,
+    pub(crate) resync: Mutex<Value>,
     /// Whether it says that it gives the name of that question back with the answer.
-    pub(super) names_resync: AtomicBool,
+    pub(crate) names_resync: AtomicBool,
     /// Whether it takes a second to answer.
-    pub(super) slow: AtomicBool,
-    pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
+    pub(crate) slow: AtomicBool,
+    pub(crate) calls: Mutex<Vec<(&'static str, Value)>>,
     /// What it says when it's asked for the names of the computers. `None` is no answer,
     /// ever.
-    pub(super) computers: Mutex<Option<Value>>,
+    pub(crate) computers: Mutex<Option<Value>>,
 }
 
 impl Devices {
@@ -257,14 +268,14 @@ impl Devices {
     }
 
     /// The name of the last question for everything, also if nobody took it over.
-    pub(super) fn last_question(&self) -> Option<String> {
+    pub(crate) fn last_question(&self) -> Option<String> {
         let last = self.calls_of(carrier::RESYNC).pop()?;
         let name = last["request"].as_str().expect("a question has a name");
         assert_eq!(last, json!({"request": name}));
         Some(name.to_owned())
     }
 
-    pub(super) fn calls_of(&self, method: &str) -> Vec<Value> {
+    pub(crate) fn calls_of(&self, method: &str) -> Vec<Value> {
         let calls = self.calls.lock().unwrap();
         let mine = calls.iter().filter(|(name, _)| *name == method);
         mine.map(|(_, params)| params.clone()).collect()
@@ -357,16 +368,16 @@ impl KeyBookWatch for Watching {
 
 /// Approvals, as far as this module asks it.
 #[derive(Default)]
-pub(super) struct Setting {
+pub(crate) struct Setting {
     /// The whole reply, or `None` when nobody is there.
-    pub(super) reply: Mutex<Option<Value>>,
+    pub(crate) reply: Mutex<Option<Value>>,
     /// Never answers.
-    pub(super) hangs: AtomicBool,
-    pub(super) asked: AtomicUsize,
+    pub(crate) hangs: AtomicBool,
+    pub(crate) asked: AtomicUsize,
 }
 
 impl Setting {
-    pub(super) fn say(&self, card_check: &str) {
+    pub(crate) fn say(&self, card_check: &str) {
         let reply = json!({"result": {"card_check": card_check}});
         *self.reply.lock().unwrap() = Some(reply);
     }
@@ -445,13 +456,13 @@ pub(crate) struct Desk {
     restore_waits: fn(&Path) -> bool,
     /// The id of its hardware.
     machine: &'static str,
-    pub(super) clock: Arc<ManualWallClock>,
+    pub(crate) clock: Arc<ManualWallClock>,
     pub(super) uptime: Arc<TestWebsiteClock>,
     pub(crate) devices: Arc<Devices>,
-    pub(super) setting: Arc<Setting>,
+    pub(crate) setting: Arc<Setting>,
     pub(super) time_machine: Arc<TimeMachine>,
-    pub(super) ended: EndedAgents,
-    pub(super) grants: Arc<AgentGrants>,
+    pub(crate) ended: EndedAgents,
+    pub(crate) grants: Arc<AgentGrants>,
     pub(crate) rules: Arc<EmailRules>,
 }
 
@@ -524,7 +535,7 @@ impl Desk {
 
     /// Say "on all computers" here. Returns whether the reviewed row was here, and
     /// the removal as it arrives on the other computers.
-    pub(super) async fn remove_everywhere(&self, grant: u64, row_key: &str) -> (bool, Vec<u8>) {
+    pub(crate) async fn remove_everywhere(&self, grant: u64, row_key: &str) -> (bool, Vec<u8>) {
         let request = EverywhereRequest {
             revoke_id: "rvk_1",
             grant_id: &id(grant),
@@ -590,10 +601,20 @@ impl Desk {
         match book {
             Some(book) => {
                 let message = book.to_string();
-                self.grants.take_key_book(message.as_bytes()).await;
+                self.hears(message.as_bytes()).await;
             }
             None => self.grants.fleet.key_book_lost(),
         }
+    }
+
+    /// The watch has brought this message, whether it can be read or not.
+    pub(crate) async fn hears(&self, message: &[u8]) {
+        self.grants.take_key_book(message).await;
+    }
+
+    /// Let the outbox run once, for tests that only look at what it told Connected Devices.
+    pub(crate) async fn run_outbox(&self, due: bool) {
+        self.outbox(due).await;
     }
 
     pub(super) async fn outbox(&self, due: bool) -> super::outbox::Rest {
@@ -611,13 +632,27 @@ impl Desk {
     /// Connected Devices is asked for everything and has delivered it.
     pub(crate) async fn caught_up(&self) {
         self.hear().await;
-        self.grants.fleet.ask_for_all().await;
+        self.ask_for_all().await;
         self.answered(FLEET).await;
+    }
+
+    pub(crate) async fn ask_for_all(&self) {
+        self.grants.fleet.ask_for_all().await;
+    }
+
+    /// Whether the records pause.
+    pub(crate) fn paused(&self) -> bool {
+        self.grants.fleet.records().paused
+    }
+
+    /// Whether the first look of this start at the records was saved.
+    pub(crate) fn opened(&self) -> bool {
+        self.grants.fleet.records().opened
     }
 
     /// Connected Devices says that everything was delivered, with the name of the last
     /// question.
-    pub(super) async fn answered(&self, group: &str) {
+    pub(crate) async fn answered(&self, group: &str) {
         let name = self.devices.last_question();
         let caught_up = self
             .grants
@@ -629,7 +664,7 @@ impl Desk {
         self.module.join("journal").join(FILE)
     }
 
-    pub(super) fn local_file(&self) -> PathBuf {
+    pub(crate) fn local_file(&self) -> PathBuf {
         self.module.join("journal").join("agent-grants.json")
     }
 
@@ -642,7 +677,7 @@ impl Desk {
     }
 
     /// Whether Cedar may do this on the page, without being asked about.
-    pub(super) fn allows(&self, origin: &str, tier: u8) -> bool {
+    pub(crate) fn allows(&self, origin: &str, tier: u8) -> bool {
         self.grants
             .authorize(&cedar(), browse(origin, tier))
             .is_some()
@@ -654,7 +689,7 @@ impl Desk {
     }
 
     /// The last answer about this record that is still to be reported.
-    pub(super) fn answer(&self, number: u64) -> Option<(String, Option<String>)> {
+    pub(crate) fn answer(&self, number: u64) -> Option<(String, Option<String>)> {
         let records = self.grants.fleet.records();
         records.answers.get(&id(number)).map(|answer| {
             let state = serde_json::to_value(answer.state).unwrap();
@@ -704,13 +739,13 @@ fn start(
     (Arc::new(grants), Arc::new(rules))
 }
 
-pub(super) fn cedar() -> GrantHolder {
+pub(crate) fn cedar() -> GrantHolder {
     GrantHolder::Head {
         agent_id: CEDAR.into(),
     }
 }
 
-pub(super) fn browse(origin: &str, tier: u8) -> GrantDemand {
+pub(crate) fn browse(origin: &str, tier: u8) -> GrantDemand {
     GrantDemand::Browser {
         target: crate::agent_grants::BrowserTarget::AgentProfile,
         origin: origin.into(),
