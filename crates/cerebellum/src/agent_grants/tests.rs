@@ -15,6 +15,8 @@ mod durable_projection;
 mod elapsed_only;
 #[cfg(unix)]
 mod pending_write;
+#[cfg(unix)]
+pub(crate) use pending_write::PendingGrantFiles;
 mod publication;
 mod removals;
 mod row_identity;

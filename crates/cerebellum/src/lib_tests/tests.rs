@@ -1,5 +1,8 @@
 #[path = "tests/capture_cancel_tests.rs"]
 mod capture_cancel_tests;
+#[cfg(unix)]
+#[path = "../tests/grant_recovery.rs"]
+mod grant_recovery;
 #[path = "tests/management_grant_fence.rs"]
 mod management_grant_fence;
 #[path = "tests/scripted_consent_tests.rs"]
@@ -15,7 +18,6 @@ async fn isolated_plane_without_profile_lifecycle_refuses_rebind_without_touchin
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
-
     fn snapshot(root: &std::path::Path) -> BTreeMap<PathBuf, Option<std::time::SystemTime>> {
         let mut entries = BTreeMap::new();
         let Ok(children) = fs::read_dir(root) else {
@@ -31,13 +33,11 @@ async fn isolated_plane_without_profile_lifecycle_refuses_rebind_without_touchin
         }
         entries
     }
-
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     let browser_root = data_home.map(|root| root.join("cortexkit/cerebellum/browser"));
     let before = browser_root.as_deref().map(snapshot);
-
     let planes = Planes::new(Arc::new(HealthState::new()));
     let (reply, question) = planes
         .management
