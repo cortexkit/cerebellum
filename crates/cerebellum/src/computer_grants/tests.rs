@@ -332,13 +332,9 @@ pub(crate) fn session_key(agent: &str) -> crate::cingulate_client::live_call::Se
 pub(crate) async fn with_live<T>(future: impl std::future::Future<Output = T>) -> T {
     let clock = cerebellum_core::clock::FakeClock::new();
     let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
-    crate::call_context::ROUTE_GUARD
+    cerebellum_core::call_context::ROUTE_GUARD
         .scope(Arc::new(timing.enter(&clock)), future)
         .await
-}
-
-pub(crate) fn app_request(corr: u64) -> Frame {
-    Frame::build_with_version(PROTOCOL_VERSION, FrameType::Request, Flags::new(false, Priority::Interactive, false), 1, 1, corr, serde_json::to_vec(&json!({"method":"computer.open_target","params":{"bundle_identity":"com.example.Editor"}})).unwrap()).unwrap()
 }
 
 pub(crate) async fn until(check: impl FnMut() -> bool) {
@@ -400,7 +396,7 @@ pub(crate) fn context(carrier: Arc<dyn QuestionCarrier>) -> ConsentContext {
     let (tx, drain) = watch::channel(false);
     std::mem::forget(tx);
     let mut caller = GrantCaller::new("conversation".into(), "test-project".into(), true);
-    caller.scope = Some(crate::scope_watch::ScopeKey::from_stamp(&stamp(
+    caller.scope = Some(crate::permission_scope::ScopeKey::from_stamp(&stamp(
         "test-project",
     )));
     ConsentContext::new(
@@ -831,7 +827,7 @@ async fn a_raising_card_is_not_swept_before_its_memory_record_is_registered() {
 }
 
 #[cfg(target_os = "linux")]
-mod accessibility_switch;
+pub(crate) mod accessibility_switch;
 mod agent_app_ops;
 pub(crate) mod cards;
 pub(crate) mod terminal_apps;

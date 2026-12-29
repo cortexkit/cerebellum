@@ -350,7 +350,7 @@ pub(crate) fn holder_context_at_epoch(
     }
     let mut context = context(TestCarrier::with_scope(service, stamp.clone()));
     context.caller.agent_project_id = agent.into();
-    context.caller.scope = Some(crate::scope_watch::ScopeKey::from_stamp(&stamp));
+    context.caller.scope = Some(crate::permission_scope::ScopeKey::from_stamp(&stamp));
     context.caller.holder = Some(holder);
     context
 }

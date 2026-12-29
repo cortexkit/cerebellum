@@ -1,14 +1,17 @@
-use super::{app_planes, Running};
+use super::{app_planes, app_request, Running};
 use crate::ability_grants::card_text::FleetIdentity;
 use crate::cingulate_client::route::BoxFuture;
 use crate::computer_grants::terminal_apps::FIXTURE as TERMINAL;
 use crate::computer_grants::tests::cards::{approve_settings_fixture_card, grants};
-use crate::computer_grants::tests::terminal_apps::{need, EDITOR, FONSO};
+use crate::computer_grants::tests::terminal_apps::{
+    check_running_app_refusal, need, Uses, EDITOR, FONSO,
+};
 use crate::computer_grants::tests::{CardService, TestCarrier};
+use crate::computer_grants::{ComputerGrants, ConsentContext, GrantNeed};
 use crate::login_capture::vault::{CookieVault, VaultReachError, VaultRoute};
-use crate::Planes;
+use crate::{CancelHandle, Planes};
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
 struct Names;
@@ -114,4 +117,58 @@ fn the_stores_of_the_module_run_on_the_modules_own_clock() {
         let clock = store.website_clock().unwrap();
         assert_eq!(Arc::as_ptr(&clock).cast::<()>(), own);
     }
+}
+
+/// Check whether `change` stops the call using an app under a whole-computer grant.
+async fn stopped_by(
+    grants: &Arc<ComputerGrants>,
+    consent: &ConsentContext,
+    (uses, need, conversation): (Uses, GrantNeed, &str),
+    change: Box<dyn FnOnce() + '_>,
+) -> bool {
+    let mut consent = consent.clone();
+    consent.caller.conversation_key = conversation.into();
+    let cancel = CancelHandle::pending();
+    let terminal = Arc::new(crate::TerminalArbiter::new(app_request(99)));
+    let call = async {
+        let admitted = match uses {
+            Uses::App => Some(
+                grants
+                    .require(&need, &consent, &CancelHandle::pending())
+                    .await
+                    .unwrap(),
+            ),
+            Uses::Pointer => {
+                assert!(grants.holds_for_pointer_dispatch(&consent.caller, &need));
+                None
+            }
+        };
+        assert!(terminal.gate.begin_mutation());
+        // Let the check that waits for a change begin to wait.
+        tokio::task::yield_now().await;
+
+        change();
+
+        // Far below the second after which a waiting check looks by itself.
+        let woken = tokio::time::timeout(Duration::from_millis(1), cancel.cancelled())
+            .await
+            .is_ok();
+        let stopped = !terminal.gate.begin_mutation();
+        assert_eq!(woken, stopped);
+        assert_eq!(terminal.gate.stopped(), stopped);
+        if let Some(admitted) = admitted {
+            assert_eq!(admitted.commit(), !stopped);
+        }
+        stopped
+    };
+    crate::terminal_arbiter::scope_call(
+        terminal.clone(),
+        crate::grant_enforcement::scope(cancel.clone(), call),
+    )
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn dont_allow_stops_a_running_call_for_that_app_in_that_conversation_only() {
+    check_running_app_refusal(stopped_by).await;
 }

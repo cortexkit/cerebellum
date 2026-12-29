@@ -3,8 +3,8 @@
 
 use super::*;
 
-const GONE: &str = "test-project";
-const OTHER: &str = "another-project";
+pub(crate) const GONE: &str = "test-project";
+pub(crate) const OTHER: &str = "another-project";
 
 fn app() -> GrantNeed {
     GrantNeed::App {
@@ -21,7 +21,7 @@ fn session(agent: &str) -> (Arc<CardService>, Arc<ConsentContext>) {
     scope.scope_ref = format!("session of {agent}");
     let mut consent = context(TestCarrier::with_scope(&service, scope.clone()));
     consent.caller = GrantCaller::new(format!("chat of {agent}"), agent.into(), true);
-    consent.caller.scope = Some(crate::scope_watch::ScopeKey::from_stamp(&scope));
+    consent.caller.scope = Some(crate::permission_scope::ScopeKey::from_stamp(&scope));
     (service, Arc::new(consent))
 }
 
@@ -48,7 +48,7 @@ async fn allow(service: &CardService) {
 async fn remove(grants: &ComputerGrants, agent: &str) {
     grants
         .agent_grants()
-        .remove_agent(agent, &mut crate::deleted_fonso::Counts::default())
+        .remove_agent(agent, &mut Default::default())
         .await
         .unwrap();
     grants.revoke_process_approvals_for_agent(agent);
@@ -179,7 +179,7 @@ async fn an_approval_that_is_still_there_allows_a_deleted_fonso_nothing() {
 
 /// What a card offers "once" for: taking over the mouse, and an app when the
 /// saved permissions can't be read.
-fn offered_once() -> [(Arc<ComputerGrants>, GrantNeed); 2] {
+pub(crate) fn offered_once() -> [(Arc<ComputerGrants>, GrantNeed); 2] {
     let scratch = cortexkit_test_support::ScratchDir::new("once-unreadable-grants");
     let file = scratch.join("agent-grants.json");
     std::fs::write(&file, "{").unwrap();
@@ -198,7 +198,7 @@ fn offered_once() -> [(Arc<ComputerGrants>, GrantNeed); 2] {
 }
 
 /// Put `need` to the person and let `before_answer` run while the card is open.
-async fn allow_once(
+pub(crate) async fn allow_once(
     grants: &Arc<ComputerGrants>,
     need: &GrantNeed,
     before_answer: impl FnOnce(),
@@ -243,33 +243,6 @@ async fn an_answer_for_one_call_allows_a_deleted_fonso_nothing() {
                 "{need:?}: {refused:?}"
             );
         }
-    }
-}
-
-/// The Fonso is deleted after the person said yes to this one call and before
-/// the call is done.
-#[tokio::test]
-async fn a_call_that_was_allowed_once_ends_with_its_fonso() {
-    for (grants, need) in offered_once() {
-        let terminal = Arc::new(crate::TerminalArbiter::new(super::super::app_request(99)));
-        let call = async {
-            let admitted = allow_once(&grants, &need, || {}).await.unwrap();
-            assert!(admitted.commit());
-            assert!(terminal.gate.begin_mutation());
-
-            grants.agent_grants().end_for_test(OTHER);
-            assert!(admitted.commit());
-            assert!(terminal.gate.begin_mutation());
-
-            grants.agent_grants().end_for_test(GONE);
-            assert!(!admitted.commit(), "{need:?}");
-            assert!(!terminal.gate.begin_mutation(), "{need:?}");
-        };
-        crate::terminal_arbiter::scope_call(
-            terminal.clone(),
-            crate::grant_enforcement::scope(CancelHandle::pending(), call),
-        )
-        .await;
     }
 }
 

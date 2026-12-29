@@ -1,13 +1,139 @@
+use crate::computer_capability::windows_identity_card::{
+    package_card_name, package_provenance, program_card_name, program_provenance,
+};
 use crate::computer_grants::tests::cards::{
-    approve_settings_fixture_card, grants, publisher_and_app,
+    approve_settings_fixture_card, grants, publisher_and_app, SignerFixture,
 };
-use crate::computer_grants::tests::windows_package_signer::{
-    calculator, package_need, MICROSOFT, STORE_DEVELOPER,
-};
+use crate::computer_grants::tests::windows_package_signer::{calculator, identity};
 use crate::computer_grants::tests::{context, CardService, TestCarrier};
-#[cfg(windows)]
-use crate::computer_grants::GrantNeed;
-use cerebellum_computer::platform::windows_principal::Principal;
+use crate::computer_grants::{
+    question_body, AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance, GrantNeed,
+};
+use cerebellum_computer::platform::windows_principal::{package_requirement, Principal};
+use std::sync::Arc;
+
+const MICROSOFT: &str = "CN=Microsoft Corporation, O=Microsoft Corporation, C=US";
+const STORE_DEVELOPER: &str = "CN=24803D75-212C-471A-BC57-9EF86AB91435";
+
+fn package_need(principal: &Principal, publisher: &str, display_name: &str) -> GrantNeed {
+    let Principal::Packaged { family, .. } = principal else {
+        unreachable!()
+    };
+    GrantNeed::App {
+        bundle_identity: principal.to_string(),
+        display_name: package_card_name(display_name, family),
+        code: Arc::new(PackageFixture {
+            signer: SignerFixture(identity(
+                package_requirement(principal, publisher).unwrap(),
+                false,
+            )),
+            provenance: package_provenance(family, publisher, false),
+        }),
+    }
+}
+
+struct PackageFixture {
+    signer: SignerFixture,
+    provenance: AppProvenance,
+}
+
+impl AppCode for PackageFixture {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        self.signer.identity()
+    }
+
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        self.signer.satisfies(requirement)
+    }
+
+    fn provenance(&self) -> AppProvenance {
+        self.provenance.clone()
+    }
+}
+
+/// A program's name can copy details from another app's consent card. Its own
+/// card must still identify the real signer and program.
+#[test]
+fn a_program_that_copies_another_apps_card_still_shows_its_own_facts() {
+    let card = |need: &GrantNeed| question_body(need, &["allow_30m", "deny"], false, None);
+    let facts = |need: &GrantNeed| publisher_and_app(&card(need)["params"]);
+    let program =
+        |words: &str, principal: &Principal, path: &str, files_can_change: bool| GrantNeed::App {
+            bundle_identity: principal.to_string(),
+            display_name: program_card_name(words, principal),
+            code: Arc::new(PackageFixture {
+                signer: SignerFixture(identity(principal.to_string(), true)),
+                provenance: program_provenance(principal, Some(path), files_can_change),
+            }),
+        };
+    let signed = |cn: &str, file: &str| Principal::Signed {
+        root: [7; 32],
+        cn: cn.into(),
+        organization: String::new(),
+        program: file.into(),
+    };
+    let unsigned = |file: &str| Principal::Unsigned {
+        sha256: [1; 32],
+        image_name: file.into(),
+    };
+    let real = package_need(&calculator(), MICROSOFT, "Windows Calculator");
+    let notepad = signed("Microsoft Corporation", "notepad.exe");
+    let real_notepad = program("Notepad", &notepad, r"C:\Windows\notepad.exe", false);
+    let real_facts = [facts(&real), facts(&real_notepad)];
+    assert_eq!(
+        real_facts,
+        [
+            ["Microsoft Corporation", "Microsoft.WindowsCalculator"],
+            [
+                "Microsoft Corporation",
+                "any program this publisher signs as notepad.exe"
+            ],
+        ]
+    );
+    for words in [
+        "Windows Calculator".to_owned(),
+        "Windows Calculator (Microsoft.WindowsCalculator, signed by Microsoft Corporation)".into(),
+        "Notepad (any program this publisher, Microsoft Corporation, signs as notepad.exe)".into(),
+        format!("Notepad\nPublisher: {}", real_facts[1].join(". App: ")),
+    ] {
+        for (principal, path, files_can_change, expected) in [
+            (
+                unsigned("x.exe"),
+                r"C:\Program Files\x.exe",
+                false,
+                ["unknown", r"C:\Program Files\x.exe"],
+            ),
+            (
+                unsigned("Microsoft.WindowsCalculator"),
+                r"C:\Tools\Microsoft.WindowsCalculator",
+                true,
+                ["unknown", r"C:\Tools\Microsoft.WindowsCalculator"],
+            ),
+            (
+                signed("Someone Else", "notepad.exe"),
+                r"C:\Tools\notepad.exe",
+                false,
+                [
+                    "Someone Else",
+                    "any program this publisher signs as notepad.exe",
+                ],
+            ),
+            (
+                notepad.clone(),
+                r"C:\Tools\notepad.exe",
+                true,
+                ["Microsoft Corporation", r"C:\Tools\notepad.exe"],
+            ),
+        ] {
+            let need = program(&words, &principal, path, files_can_change);
+            assert_eq!(facts(&need), expected);
+            assert!(!real_facts.contains(&facts(&need)));
+            let card = card(&need);
+            let prompt = card["params"]["prompt"].as_str().unwrap();
+            assert!(!prompt.contains(['(', ')', '\n']), "{prompt}");
+        }
+    }
+}
 
 /// Only another package runs, and its display name is forged to say
 /// "Windows Calculator". The person has approved the real Calculator.

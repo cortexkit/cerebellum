@@ -1852,7 +1852,7 @@ mod tests {
                 .unwrap();
             let executable: super::super::ExecutableReader = Arc::new(|_| Err(Default::default()));
             let terminal = Arc::new(crate::TerminalArbiter::new(
-                crate::computer_grants::tests::app_request(99),
+                crate::computer_grants_wire_tests::app_request(99),
             ));
             let cancel = crate::CancelHandle::pending();
             crate::terminal_arbiter::scope_call(

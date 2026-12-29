@@ -9,7 +9,7 @@ use crate::cingulate_client::desk::{
 };
 use crate::cingulate_client::double::approvals::{Approvals, Caller};
 use crate::cingulate_client::wire::{self, Record};
-use crate::computer_grants::tests::{app_request, session_key, with_live};
+use crate::computer_grants::tests::{session_key, with_live};
 use crate::computer_grants_wire_tests as app;
 use crate::consent_drain::arrivals::Task;
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
@@ -114,7 +114,7 @@ pub(crate) fn editor() -> GrantSubject {
 /// Ask to use the app, and return where the reply comes.
 pub(crate) async fn ask(planes: &Planes) -> mpsc::Receiver<Frame> {
     let (writer, reply) = mpsc::channel(8);
-    crate::handle_frame(app_request(1), &writer, planes)
+    crate::handle_frame(app::app_request(1), &writer, planes)
         .await
         .unwrap();
     reply

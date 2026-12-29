@@ -1,9 +1,8 @@
 //! Holder admission is exercised by the same management dispatch that native
 //! app actions use, with a code-signature fixture and an isolated grant store.
 
-use super::{app_planes, wire_reply};
+use super::{app_planes, app_request, wire_reply};
 use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
-use crate::computer_grants::tests::app_request;
 use crate::test_support::HANG_GUARD;
 use crate::Planes;
 use serde_json::{json, Value};

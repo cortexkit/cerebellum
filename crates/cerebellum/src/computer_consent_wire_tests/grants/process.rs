@@ -1,9 +1,9 @@
-use super::{install_cards, wire_reply};
+use super::{app_request, install_cards, wire_reply};
 use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_grants::tests::cards::{
     grants, writable_code, AppProcessFixture, PROCESS_BUNDLE,
 };
-use crate::computer_grants::tests::{app_request, until};
+use crate::computer_grants::tests::until;
 #[cfg(windows)]
 use crate::computer_grants::tests::{context, CardService, TestCarrier};
 use crate::computer_grants::{AppCode, GrantNeed};

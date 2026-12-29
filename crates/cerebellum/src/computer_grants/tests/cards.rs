@@ -2,7 +2,7 @@ use super::*;
 use crate::agent_grants::{AppApproval, GrantHolder, GrantSubject};
 use cerebellum_ability::label::clean_publisher;
 
-mod deleted_fonso;
+pub(crate) mod deleted_fonso;
 #[cfg(takeover_timed_approval_reviewed)]
 pub(crate) mod timed_takeover;
 
@@ -30,7 +30,7 @@ pub(crate) fn publisher_and_app(params: &Value) -> [String; 2] {
     })
 }
 
-pub(super) struct SignerFixture(pub(super) AppIdentity);
+pub(crate) struct SignerFixture(pub(crate) AppIdentity);
 
 impl AppCode for SignerFixture {
     fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
