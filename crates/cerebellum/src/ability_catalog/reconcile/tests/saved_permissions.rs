@@ -16,6 +16,7 @@ use super::{
     lookup::planes,
     *,
 };
+use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::{
     ability_catalog::Consumer,
     ability_grants::{
@@ -89,7 +90,7 @@ impl World {
         if known == Known::Altered {
             home.corrupt_applied_module(&install);
         }
-        let mut planes = planes(&home, &install);
+        let mut planes = planes(&install);
         // No personal-data reader is connected on Windows, so a build for it
         // hides Calendar.
         let platform = if known == Known::Hidden {

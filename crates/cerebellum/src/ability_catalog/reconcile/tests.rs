@@ -93,12 +93,51 @@ impl CatalogReadRoute for Route {
     }
 }
 
-pub(crate) struct Loaded {
-    pub(crate) install: Arc<Reconciler>,
-    events: Arc<crate::event_publish::Publisher>,
+pub(crate) fn empty_route() -> Arc<dyn CatalogOpener> {
+    Arc::new(Route::new(Value::Null, vec![]))
 }
 
-impl std::ops::Deref for Loaded {
+pub(crate) fn copy_store(install: &Reconciler) -> Arc<CopyStore> {
+    Arc::clone(&install.copies)
+}
+
+/// Open the queue before loading the installation: recovery can publish
+/// notices while replaying a commit, before the loader returns.
+pub(crate) trait NoticeQueue: Sized {
+    fn open() -> (Arc<Self>, Arc<PublishBatch>);
+}
+
+/// Rule tests inspect what the commit handed off, before the service turns
+/// it into messages. Service tests use the real publisher and its receiver.
+pub(crate) type Home = TestHome<Changes>;
+
+#[derive(Default)]
+pub(crate) struct Changes(Mutex<Vec<CommittedChange>>);
+
+impl NoticeQueue for Changes {
+    fn open() -> (Arc<Self>, Arc<PublishBatch>) {
+        let queue = Arc::new(Self::default());
+        let sender = Arc::clone(&queue);
+        let publish: Arc<PublishBatch> = Arc::new(move |batch| {
+            sender.0.lock().unwrap().extend_from_slice(batch);
+            true
+        });
+        (queue, publish)
+    }
+}
+
+impl Changes {
+    fn drain_queued_access_changes(&self) -> Vec<CommittedChange> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+pub(crate) struct Installation<Q> {
+    pub(crate) install: Arc<Reconciler>,
+    pub(crate) events: Arc<Q>,
+}
+
+impl<Q> std::ops::Deref for Installation<Q> {
     type Target = Arc<Reconciler>;
 
     fn deref(&self) -> &Self::Target {
@@ -106,40 +145,42 @@ impl std::ops::Deref for Loaded {
     }
 }
 
-pub(crate) struct Home {
+pub(crate) struct TestHome<Q> {
     _scratch: ScratchDir,
     path: PathBuf,
+    queue: std::marker::PhantomData<Q>,
 }
 
-impl Home {
+impl<Q: NoticeQueue> TestHome<Q> {
     pub(crate) fn new() -> Self {
         let scratch = ScratchDir::new("ability-reconcile");
         let path = scratch.path().canonicalize().unwrap();
         Self {
             _scratch: scratch,
             path,
+            queue: std::marker::PhantomData,
         }
     }
 
-    pub(crate) fn load(&self) -> Loaded {
+    pub(crate) fn load(&self) -> Installation<Q> {
         self.try_load().unwrap()
     }
 
-    fn try_load(&self) -> io::Result<Loaded> {
-        self.try_load_on(crate::ability::platform())
+    fn try_load(&self) -> io::Result<Installation<Q>> {
+        self.try_load_on(resolve::platform())
     }
 
     /// `try_load` with the saved names `platform` uses in the grant file and
     /// the pending record, whichever system runs the test.
-    fn try_load_on(&self, platform: cerebellum_ability::Platform) -> io::Result<Loaded> {
-        self.try_load_with_opener(platform, Arc::new(Route::new(Value::Null, vec![])))
+    fn try_load_on(&self, platform: cerebellum_ability::Platform) -> io::Result<Installation<Q>> {
+        self.try_load_with_opener(platform, empty_route())
     }
 
     fn try_load_with_opener(
         &self,
         platform: cerebellum_ability::Platform,
         opener: Arc<dyn CatalogOpener>,
-    ) -> io::Result<Loaded> {
+    ) -> io::Result<Installation<Q>> {
         self.load_store(
             Arc::new(AbilityGrants::at_data_home_on(
                 &self.path,
@@ -150,48 +191,32 @@ impl Home {
         )
     }
 
-    pub(crate) fn load_for(&self, grants: Arc<AbilityGrants>) -> Loaded {
-        self.load_store(grants, Arc::new(Route::new(Value::Null, vec![])))
-            .unwrap()
+    pub(crate) fn load_for(&self, grants: Arc<AbilityGrants>) -> Installation<Q> {
+        self.load_store(grants, empty_route()).unwrap()
     }
 
     fn load_store(
         &self,
         grants: Arc<AbilityGrants>,
         opener: Arc<dyn CatalogOpener>,
-    ) -> io::Result<Loaded> {
-        let events = Arc::new(crate::event_publish::Publisher::in_memory(Arc::default()));
+    ) -> io::Result<Installation<Q>> {
+        let (events, publish_batch) = Q::open();
         let install = Reconciler::load_with(
             &self.path,
             Arc::new(CopyStore::at_data_home(&self.path)),
             grants,
             opener,
-            {
-                let events = Arc::clone(&events);
-                Arc::new(move |changes| events.ability_access_batch(changes))
-            },
+            publish_batch,
         )?;
-        Ok(Loaded { install, events })
+        Ok(Installation { install, events })
     }
 
     fn records(&self) -> Records {
-        Records::at_data_home(&self.path, crate::ability::platform())
+        Records::at_data_home(&self.path, resolve::platform())
     }
 
     fn file(&self, name: &str) -> PathBuf {
         self.path.join("cortexkit/cerebellum/abilities").join(name)
-    }
-
-    pub(crate) fn consumer(
-        &self,
-        install: &Arc<Reconciler>,
-    ) -> Arc<crate::ability_catalog::Consumer> {
-        Arc::new(crate::ability_catalog::Consumer {
-            opener: Arc::new(Route::new(json!(null), vec![])),
-            copies: Some(Arc::clone(&install.copies)),
-            installations: Some(Arc::clone(install)),
-            triggers: Arc::default(),
-        })
     }
 
     fn copy(&self, entry: &Value) -> PathBuf {
@@ -381,7 +406,7 @@ async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Result<(
         .await
 }
 
-fn assert_no_pending(home: &Home) {
+fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {
     assert!(
         !home.file(PENDING_FILE).exists(),
         "unexpected pending record"
@@ -403,7 +428,7 @@ async fn ready_stages_roots_and_dependencies_before_ack_and_keeps_them_after_res
     let root_path = home.copy(&root_pin);
     let dependency_path = home.copy(&dep_pin);
     route.before_ack = Some(Arc::new(move || {
-        let (applied, pending) = Records::at_data_home(&path, crate::ability::platform())
+        let (applied, pending) = Records::at_data_home(&path, resolve::platform())
             .load()
             .unwrap();
         assert!(applied.packages.is_empty());
@@ -957,7 +982,7 @@ async fn identical_bytes_in_a_new_incarnation_stage_a_removal_not_an_update() {
     let mut ready = next(2, &[new_pin], vec![]);
     let path = home.path.clone();
     ready.before_ack = Some(Arc::new(move || {
-        let (applied, pending) = Records::at_data_home(&path, crate::ability::platform())
+        let (applied, pending) = Records::at_data_home(&path, resolve::platform())
             .load()
             .unwrap();
         assert_eq!(applied.packages[ROOT].incarnation, "old");

@@ -191,7 +191,7 @@ async fn sample_planes(home: &Home) -> (std::sync::Arc<Reconciler>, Planes) {
         .load(&applied.packages[PLANNER].copy)
         .unwrap();
     seed(&install, grant(AGENT, &planner.package));
-    let planes = linux_list_planes(home, &install);
+    let planes = linux_list_planes(&install);
     (install.install, planes)
 }
 

@@ -441,15 +441,15 @@ async fn a_failed_save_keeps_the_earlier_grants_and_publishes_nothing() {
 #[tokio::test]
 async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_still_succeeds() {
     use crate::ability_catalog::reconcile::tests::{
-        apply_card_version, fail_marker_writes, grant_store, mark_withdrawn, reports_queued, Home,
-        ROOT,
+        apply_card_version, fail_marker_writes, grant_store, mark_withdrawn, reports_queued, ROOT,
     };
+    use crate::ability_catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
     apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = fixture();
-    f.planes.catalog = Some(home.consumer(&catalog));
+    f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities

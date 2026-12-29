@@ -17,14 +17,15 @@ use crate::test_support::{live_call::inbound_call, HANG_GUARD};
 #[tokio::test]
 async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the_marker() {
     use crate::ability_catalog::reconcile::tests::{
-        apply_card_version, grant_store, mark_withdrawn, reports_queued, Home, ROOT,
+        apply_card_version, grant_store, mark_withdrawn, reports_queued, ROOT,
     };
+    use crate::ability_catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
     apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = Fixture::new();
-    f.planes.catalog = Some(home.consumer(&catalog));
+    f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
@@ -56,14 +57,15 @@ async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the
 #[tokio::test]
 async fn a_grant_whose_marker_write_fails_still_succeeds_and_publishes() {
     use crate::ability_catalog::reconcile::tests::{
-        apply_card_version, fail_marker_writes, grant_store, mark_withdrawn, Home, ROOT,
+        apply_card_version, fail_marker_writes, grant_store, mark_withdrawn, ROOT,
     };
+    use crate::ability_catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
     apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = Fixture::new();
-    f.planes.catalog = Some(home.consumer(&catalog));
+    f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities

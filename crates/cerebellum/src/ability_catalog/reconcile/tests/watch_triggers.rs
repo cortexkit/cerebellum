@@ -7,6 +7,7 @@ use super::{
     pin_status::assert_offline_refusal,
     *,
 };
+use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::{
     ability_catalog::{
         check_tests,
@@ -1147,7 +1148,7 @@ async fn duplicate_after_apply_is_ignored_but_the_other_marker_key_still_reconci
         .unwrap()
         .row
         .is_some());
-    assert_offline_refusal(&home, &restarted).await;
+    assert_offline_refusal(&restarted).await;
 }
 
 #[tokio::test]

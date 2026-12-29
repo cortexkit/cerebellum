@@ -69,7 +69,7 @@ async fn installed_ability_across_host_change() {
             saved
         };
         let before = check_grant();
-        let planes = planes(&home, &install);
+        let planes = planes(&install);
         let entry = list(&planes)
             .await
             .into_iter()
@@ -134,7 +134,7 @@ async fn package_host_release_key_isolated() {
         installations: Some(install.clone()),
         triggers: Arc::default(),
     });
-    let mut planes = planes(&home, &install);
+    let mut planes = planes(&install);
     planes.catalog = Some(consumer.clone());
     Arc::get_mut(&mut planes.management)
         .unwrap()

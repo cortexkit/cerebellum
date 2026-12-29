@@ -1,4 +1,5 @@
 use super::*;
+use crate::ability_catalog::service_fixture::Home;
 use crate::ability_grants::{
     card_picks::{self, PickError, Surface},
     turn_on::{CallAnswer, FreshChoices, TurnOnSettlement},
@@ -282,7 +283,7 @@ async fn an_install_without_its_old_record_asks_again_before_it_can_act() {
             builtin_saved
         );
         install.set_host_reviewed(true);
-        let planes = lookup::planes(&home, &install);
+        let planes = lookup::planes(&install);
         let answer =
             reply(&invoke_with_args(&planes, ROOT, "sample.delete", json!({}), true).await);
         assert_eq!(answer["outcome"], "ability_off");
@@ -587,7 +588,7 @@ async fn a_marker_left_beside_a_saved_grant_does_not_turn_it_off_after_a_restart
     reopened.set_host_reviewed(true);
     assert!(reopened.withdrawn("agent", ROOT).unwrap());
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
-    planes.catalog = Some(home.consumer(&reopened));
+    planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&reopened));
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
@@ -737,7 +738,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     apply_card_version(&install, 1, "1.0.0", "inc", false).await;
     seed(&install, row(&install, "agent").0);
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
-    planes.catalog = Some(home.consumer(&install));
+    planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&install));
     let management = Arc::get_mut(&mut planes.management).unwrap();
     management.abilities.ability_grants = Some(install.grants.clone());
     // Windows offers no built-in ability to ask for.

@@ -3,6 +3,7 @@ use super::{
     lookup::{grant, planes},
     *,
 };
+use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::ability_grants::{GuardRefusal, InvocationGuard};
 
 const AGENT: &str = "agent";
@@ -16,9 +17,9 @@ impl CatalogOpener for Offline {
     }
 }
 
-pub(super) async fn assert_offline_refusal(home: &Home, install: &Loaded) {
+pub(super) async fn assert_offline_refusal(install: &Loaded) {
     install.set_host_reviewed(true);
-    let mut planes = planes(home, install);
+    let mut planes = planes(install);
     Arc::get_mut(planes.catalog.as_mut().unwrap())
         .unwrap()
         .opener = Arc::new(Offline);
@@ -129,7 +130,7 @@ async fn degraded_and_ready_blocked_keeps_the_applied_copy_and_grants_without_no
         old_copy
     );
     assert_no_pending(&home);
-    assert_offline_refusal(&home, &install).await;
+    assert_offline_refusal(&install).await;
 }
 
 #[tokio::test]
@@ -164,7 +165,7 @@ async fn degraded_tombstone_survives_an_active_without_status_and_a_locked_only_
     assert_eq!(applied.packages[ROOT].incarnation, "inc");
     assert!(home.copy(&pin).is_dir());
     assert_eq!(fs::read(home.grant_document()).unwrap(), grants);
-    assert_offline_refusal(&home, &restarted).await;
+    assert_offline_refusal(&restarted).await;
 }
 
 #[tokio::test]
@@ -191,14 +192,14 @@ async fn terminal_mark_refuses_offline_use_even_when_the_applied_write_fails() {
         UNAVAILABLE
     );
     assert!(FAILED_COUNT.load(Relaxed) > failed);
-    assert_offline_refusal(&home, &install).await;
+    assert_offline_refusal(&install).await;
 
     fs::remove_dir(&applied).unwrap();
     fs::rename(&saved, &applied).unwrap();
     run(&install, &active(1, "old", pins, vec![]), "recovered")
         .await
         .unwrap();
-    assert_offline_refusal(&home, &home.load()).await;
+    assert_offline_refusal(&home.load()).await;
 }
 
 #[tokio::test]
@@ -296,7 +297,7 @@ async fn status_marks_at_the_applied_revision_even_with_a_newer_unresolved_ack()
         .unwrap()
         .row
         .is_some());
-    assert_offline_refusal(&home, &restarted).await;
+    assert_offline_refusal(&restarted).await;
 }
 
 #[tokio::test]

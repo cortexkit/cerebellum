@@ -2,6 +2,7 @@ use super::{
     grant_effects::{reply, settings, tool_facts_for},
     *,
 };
+use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::{
     ability_catalog::{
         check_tests, reconcile::records::Unsupported, Consumer, CHECK, PREFETCH, SERVICE,
@@ -45,7 +46,7 @@ struct Rig {
 impl Rig {
     fn new(home: &Home) -> Self {
         let install = home.load();
-        let mut planes = lookup::planes(home, &install);
+        let mut planes = lookup::planes(&install);
         Arc::get_mut(&mut planes.management)
             .unwrap()
             .abilities

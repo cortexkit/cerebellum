@@ -125,6 +125,15 @@ async fn active_without_cerebellum_retains_omitted_grants_but_adopts_new_package
     assert_eq!(has_grants(&install), [false; 2]);
     assert!(!install.applied.get().packages.contains_key(ROOT));
     assert!(install.applied.get().packages.contains_key(DEP));
+    assert_eq!(
+        install.events.drain_queued_access_changes(),
+        ["first", "second"].map(|agent| CommittedChange {
+            agent_id: agent.into(),
+            ability: ROOT.into(),
+            state: crate::ability_grants::AccessState::None,
+            row_removed: true,
+        })
+    );
 }
 
 #[tokio::test]

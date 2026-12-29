@@ -6,6 +6,7 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
 use super::{fixture_io::catalog_io, grant_effects::seed, *};
+use crate::ability_catalog::service_fixture::Home;
 use crate::ability_catalog::{
     marker_watch::test_bus::{Driver, FakeBus},
     module_load::TEST_COMPILE_SLOT,

@@ -3,6 +3,7 @@ use super::{
     grant_effects::{invoke, reply, row, seed, settings},
     *,
 };
+use crate::ability_catalog::service_fixture::{Home, Loaded};
 #[cfg(target_os = "linux")]
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 use subc_protocol::FrameType;
@@ -20,9 +21,9 @@ const REMOVED: &str = "@acme/ability-removed";
 const STAGED: &str = "@acme/ability-staged";
 const PREFETCHED: &str = "@acme/ability-prefetched";
 
-pub(super) fn planes(home: &Home, install: &Loaded) -> Planes {
+pub(super) fn planes(install: &Loaded) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
-    planes.catalog = Some(home.consumer(install));
+    planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(install));
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
@@ -89,7 +90,7 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
     let home = Home::new();
     let install = home.load();
     install.set_host_reviewed(false);
-    let planes = linux_list_planes(&home, &install);
+    let planes = linux_list_planes(&install);
     let before = list(&planes).await;
     let before_unknown = unknown(&planes, "@acme/ability-unknown").await;
     assert!(names(&before).contains(&"@cortexkit/ability-calendar"));
@@ -204,7 +205,7 @@ async fn unknown_keeps_a_legacy_applied_entry_without_inventing_operation_names(
     applied.packages.get_mut(ROOT).unwrap().operations = None;
     install.records.write_applied(&applied).unwrap();
     let install = home.load();
-    let planes = planes(&home, &install);
+    let planes = planes(&install);
 
     assert!(names(&list(&planes).await).contains(&ROOT));
     let entries = unknown(&planes, "@acme/ability-unknown").await;
@@ -219,7 +220,7 @@ async fn unknown_off_platform_builtin_still_suggests_applied_roots() {
     let home = Home::new();
     let install = home.load();
     catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
-    let mut planes = planes(&home, &install);
+    let mut planes = planes(&install);
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
@@ -245,7 +246,7 @@ async fn prefetched_copy_is_neither_selectable_nor_listed() {
         .await;
     drop(busy);
     assert!(home.copy(&pin).is_dir());
-    let planes = planes(&home, &install);
+    let planes = planes(&install);
     assert!(!names(&unknown(&planes, FIRST_PARTY).await).contains(&FIRST_PARTY));
     assert!(!names(&list(&planes).await).contains(&FIRST_PARTY));
     assert_eq!(
@@ -283,7 +284,7 @@ async fn key_then_revocation_then_platform_refuse_without_loading_package_bytes(
     first_party_row.ability = FIRST_PARTY.into();
     seed(&install, first_party_row);
     fs::write(home.copy(&pin).join("module.wasm"), b"corrupt").unwrap();
-    let planes = planes(&home, &install);
+    let planes = planes(&install);
     let loads = install.copies.applied_loads.load(Relaxed);
 
     for (reviewed, name, code) in [
@@ -327,7 +328,7 @@ async fn linux_app_reach_is_listed_but_unenforceable_without_loading_the_copy() 
         .await
         .unwrap();
     install.set_host_reviewed(true);
-    let planes = planes(&home, &install);
+    let planes = planes(&install);
     let code = "reach_unenforceable";
     assert_eq!(reply(&invoke(&planes, ROOT, true).await)["outcome"], code);
     let refused = grant(&planes, AGENT, ROOT, "unused").await;
@@ -396,7 +397,7 @@ async fn offline_alteration_refuses_use_and_turn_on_but_allows_turn_off() {
     fs::write(home.copy(&pin).join("module.wasm"), b"altered offline").unwrap();
     let reopened = home.load();
     reopened.set_host_reviewed(true);
-    let planes = planes(&home, &reopened);
+    let planes = planes(&reopened);
     let before = reopened.grants.snapshot(AGENT, ROOT).unwrap();
     let invalid_before = crate::ability_catalog::copy_store::health_counts().0;
     let code = "ability_copy_invalid";
@@ -426,7 +427,7 @@ async fn publisher_revocation_keeps_the_row_until_turn_off_publishes_the_clear()
     seed(&install, row(&install, AGENT).0);
     seed(&install, row(&install, "other").0);
     catalog_io!(apply_card_version(&install, 2, "1.0.0", "inc", true)).await;
-    let planes = planes(&home, &install);
+    let planes = planes(&install);
     let before = install.grants.snapshot(AGENT, ROOT).unwrap();
     let reads = install.copies.applied_loads.load(Relaxed);
     assert_eq!(
@@ -474,7 +475,7 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
         .unwrap();
     install.set_host_reviewed(true);
     seed(&install, row(&install, AGENT).0);
-    let planes = planes(&home, &install);
+    let planes = planes(&install);
     let count = || {
         use subc_protocol::session::ModuleControlResponse;
         let ModuleControlResponse::HealthCheck {
@@ -531,8 +532,8 @@ fn recorded_list_reply(name: &str) -> Vec<u8> {
     bytes.strip_suffix(b"\n").expect("vector newline").to_vec()
 }
 
-fn linux_list_planes(home: &Home, install: &Loaded) -> Planes {
-    let mut planes = planes(home, install);
+fn linux_list_planes(install: &Loaded) -> Planes {
+    let mut planes = planes(install);
     // Built-in rows must not depend on the host running the test.
     std::sync::Arc::get_mut(&mut planes.management)
         .unwrap()
@@ -646,7 +647,7 @@ async fn unavailable_installed_rows_match_the_recorded_list_sample() {
     // `granted` and `unavailable` at once.
     seed(&install, covering_grant(&install, AGENT, SAMPLE_REVOKED));
 
-    let planes = linux_list_planes(&home, &install);
+    let planes = linux_list_planes(&install);
     let frame = recorded_list_frame(&planes).await;
     assert_eq!(frame.body, recorded_list_reply("list.unavailable"));
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
@@ -687,7 +688,7 @@ async fn host_unreviewed_list_row_matches_the_recorded_sample() {
         .unwrap();
     install.set_host_reviewed(false);
 
-    let planes = linux_list_planes(&home, &install);
+    let planes = linux_list_planes(&install);
     let frame = recorded_list_frame(&planes).await;
     assert_eq!(frame.body, recorded_list_reply("list.unavailable-host"));
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();

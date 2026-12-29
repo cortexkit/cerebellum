@@ -19,6 +19,8 @@ mod review;
 #[cfg(test)]
 mod check_tests;
 #[cfg(test)]
+pub(crate) mod service_fixture;
+#[cfg(test)]
 mod test_packages;
 #[cfg(test)]
 mod tests;
