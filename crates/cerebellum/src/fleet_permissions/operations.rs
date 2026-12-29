@@ -1,4 +1,4 @@
-//! The three calls that Connected Devices makes to this module.
+//! The calls that Connected Devices makes to this module.
 //!
 //! Each reply stands in `{"result": ...}`. Connected Devices takes a bare one for a
 //! refusal.
@@ -7,6 +7,7 @@
 //! | --- | --- |
 //! | `fleet.record_deliver {container_b64url}` | `{}` once the record is saved and in force, and also for one that can never count here. The answer about the record is reported separately. |
 //! | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`: the records as they came, for a hub that lost them. |
+//! | `fleet.recovery_inventory {hold, fleet_id, snapshot?, cursor?}` | `{snapshot, containers_b64url: [...], next_cursor?, to_sign}`: a consistent inventory taken during the named hold. |
 //! | `fleet.records_caught_up {through, fleet_id, request?}` | `{}`. Every removal and every "Don't allow" was delivered, so the pause after a restore ends. The reply is the same when the call comes too early and ends no pause, see [`AgentGrants::shared_caught_up`]. |
 //!
 //! Only `reserved:callosum` may call them, on the route that it opens for itself.
@@ -17,8 +18,10 @@
 //!
 //! | Code | Meaning |
 //! | --- | --- |
-//! | `no_current_fleet` | This computer is in no group of computers, so nothing is shared with it. All three calls are refused with this one on a computer without paired computers. |
+//! | `no_current_fleet` | This computer is in no group of computers, so nothing is shared with it. |
 //! | `fleet_mismatch` | The record belongs to another group than this computer's. |
+//! | `hold_unknown` | The recovery hold or its fleet does not match the book. |
+//! | `snapshot_changed` | The inventory changed. Start again without a snapshot or cursor. |
 //! | `record_unsettled` | Another record with this id still waits for its check. |
 //! | `state_full` | There is no room for another record. What counted before still counts. |
 //! | `connected_devices_unavailable` | It isn't known yet which computer this is, because the key book hasn't come yet. |
@@ -31,7 +34,7 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cerebellum_core::identity::PairedBind;
-use cortexkit_fleet_guard::{Class, PageLimit, Tap};
+use cortexkit_fleet_guard::{Class, PageLimit, Refusal, Tap};
 use serde_json::{json, Map, Value};
 use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
@@ -44,6 +47,7 @@ use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
 
 pub(crate) const DELIVER: &str = "fleet.record_deliver";
 pub(crate) const HELD: &str = "fleet.records_held";
+pub(crate) const RECOVERY_INVENTORY: &str = "fleet.recovery_inventory";
 pub(crate) const CAUGHT_UP: &str = "fleet.records_caught_up";
 
 /// What the manifest declares so that Connected Devices finds this module.
@@ -63,7 +67,7 @@ const PAGE: PageLimit = PageLimit {
 };
 
 pub(crate) fn is_operation(method: &str) -> bool {
-    matches!(method, DELIVER | HELD | CAUGHT_UP)
+    matches!(method, DELIVER | HELD | RECOVERY_INVENTORY | CAUGHT_UP)
 }
 
 /// Whether a question to Connected Devices can have this name, as its contract limits it.
@@ -146,8 +150,8 @@ pub(crate) fn is_carrier(facts: &AcceptedBindFacts) -> bool {
             if module_id == cerebellum_core::identity::PAIRED_DEVICE_CARRIER)
 }
 
-/// Serve everything that comes over the carrier's own route. It may call only
-/// these three, and none of them applies a consent answer or touches a session.
+/// Serve the fleet operations on the carrier's own route. None applies a consent
+/// answer or touches a session.
 pub(crate) async fn handle(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
@@ -183,6 +187,19 @@ pub(crate) async fn handle(
             Some(Value::String(cursor)) => grants.held_shared(Some(cursor)).await,
             Some(_) => return invalid(writer, route, "cursor").await,
         },
+        RECOVERY_INVENTORY => {
+            let request = match InventoryRequest::parse(params) {
+                Ok(request) => request,
+                Err(field) => return invalid(writer, route, field).await,
+            };
+            match grants.recovery_inventory(request).await {
+                Ok(reply) => Ok(reply),
+                Err(problem) => {
+                    let (code, message) = problem.wire_error();
+                    return refuse(writer, route, code, message).await;
+                }
+            }
+        }
         _ => {
             let Some(through) = params.get("through").and_then(Value::as_u64) else {
                 return invalid(writer, route, "through").await;
@@ -203,6 +220,58 @@ pub(crate) async fn handle(
             crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await
         }
         Err(problem) => refuse(writer, route, problem.code(), problem.message()).await,
+    }
+}
+
+struct InventoryRequest<'a> {
+    hold: &'a str,
+    fleet_id: &'a str,
+    snapshot: Option<&'a str>,
+    cursor: Option<&'a str>,
+}
+
+impl<'a> InventoryRequest<'a> {
+    fn parse(params: &'a Map<String, Value>) -> Result<Self, &'static str> {
+        let text = |field: &'static str| match params.get(field) {
+            None => Ok(None),
+            Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.as_str())),
+            Some(_) => Err(field),
+        };
+        let hold = text("hold")?.ok_or("hold")?;
+        let fleet_id = text("fleet_id")?.ok_or("fleet_id")?;
+        let snapshot = text("snapshot")?;
+        let cursor = text("cursor")?;
+        match (snapshot, cursor) {
+            (None, Some(_)) => Err("snapshot"),
+            (Some(_), None) => Err("cursor"),
+            _ => Ok(Self {
+                hold,
+                fleet_id,
+                snapshot,
+                cursor,
+            }),
+        }
+    }
+}
+
+enum InventoryProblem {
+    HoldUnknown,
+    Step(Problem),
+}
+
+impl InventoryProblem {
+    fn wire_error(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::HoldUnknown => (
+                "hold_unknown",
+                "The hold or fleet is not current on this computer. Try again.",
+            ),
+            Self::Step(Problem::Refused(Refusal::SnapshotChanged)) => (
+                Refusal::SnapshotChanged.code(),
+                "The inventory changed. Start again without a snapshot or cursor.",
+            ),
+            Self::Step(problem) => (problem.code(), problem.message()),
+        }
     }
 }
 
@@ -366,6 +435,53 @@ impl AgentGrants {
             .map(|container| URL_SAFE_NO_PAD.encode(container))
             .collect();
         let mut reply = json!({"containers_b64url": containers});
+        if let Some(cursor) = page.next_cursor {
+            reply["next_cursor"] = json!(cursor);
+        }
+        Ok(reply)
+    }
+
+    async fn recovery_inventory(
+        &self,
+        request: InventoryRequest<'_>,
+    ) -> Result<Value, InventoryProblem> {
+        let mut mail = self.fleet.mail().lock().await;
+        let page = crate::blocking_permits::block_in_place_if_supported(|| {
+            let mut records = self.fleet.records();
+            // Check the book with the records locked, before the shared step can refuse
+            // a missing group. Keep the same lock while reading the page.
+            if !records.current_group
+                || records.book.hold() != Some(request.hold)
+                || !records
+                    .computer()
+                    .is_some_and(|computer| computer.fleet_id.as_deref() == Some(request.fleet_id))
+            {
+                return Err(InventoryProblem::HoldUnknown);
+            }
+            let step = self
+                .fleet_step_locked(&mut mail, &mut records, None, |work| {
+                    work.guard.inventory(
+                        &work.state,
+                        request.snapshot,
+                        request.cursor,
+                        PAGE,
+                        &work.env,
+                    )
+                })
+                .map_err(InventoryProblem::Step)?;
+            Ok(step.reply)
+        })?;
+        drop(mail);
+        let containers: Vec<_> = page
+            .containers
+            .iter()
+            .map(|container| URL_SAFE_NO_PAD.encode(container))
+            .collect();
+        let mut reply = json!({
+            "snapshot": page.snapshot,
+            "containers_b64url": containers,
+            "to_sign": page.to_sign,
+        });
         if let Some(cursor) = page.next_cursor {
             reply["next_cursor"] = json!(cursor);
         }

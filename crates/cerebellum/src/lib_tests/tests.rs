@@ -4308,6 +4308,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                             "permissions.record"
                                 | "fleet.record_deliver"
                                 | "fleet.records_held"
+                                | "fleet.recovery_inventory"
                                 | "fleet.records_caught_up"
                         )
                     )
@@ -4367,7 +4368,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(removed, 7);
         assert_eq!(removed_tools, 1 + mail_tool);
         assert_eq!(removed_detect, 1);
-        assert_eq!(removed_shared, 4);
+        assert_eq!(removed_shared, 5);
         assert_eq!(restored_grant_operations, 4);
         #[cfg(target_os = "linux")]
         let manifest = {
