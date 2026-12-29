@@ -253,6 +253,12 @@ crates/cerebellum/src/agent_grants/app_use_approval/operator_confirm/tests.rs br
 crates/cerebellum/src/authorization/address_policy.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/authorization/declined_sites.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/authorization/keys.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/card_recordings.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/card_recordings/every_card_kind.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/card_recordings/samples.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/card_recordings/samples/abilities.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/card_recordings/samples/websites.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/card_recordings/words.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/cingulate_client/desk/website/effect.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
 crates/cerebellum/src/cingulate_client/live_call.rs ability_helper_signing bridge_peer_ci browser_own_golden browser_session_wire computer_grant_store_health conformance doctor doctor_windows durable_permissions flow_live format_floor hardware_observer_health it mail_privacy manifest_flag registration_live scope_revocation_live shutdown_endings vault_deposit_live windows_chrome_devtools_pipe
 crates/cerebellum/src/computer_grants/approval_settings.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
@@ -271,7 +277,9 @@ crates/cerebellum/src/grant_revokes.rs conformance flow_live it
 crates/cerebellum/src/grant_revokes/tests.rs conformance flow_live it
 crates/cerebellum/src/permission_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/grant_revokes/transport.rs conformance flow_live it
+crates/cerebellum/src/control/health_tests.rs conformance it
 crates/cerebellum/src/health_sentences.rs conformance it
+crates/cerebellum/src/tests/grant_recovery.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live it scope_revocation_live
 crates/cerebellum/src/management.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
 crates/cerebellum/src/module_runtime.rs conformance flow_live it
 crates/cerebellum/src/module_runtime/revokes.rs conformance flow_live it

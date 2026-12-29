@@ -23,7 +23,7 @@ grants is recorded by cerebellum against its id when the card is sent, and an
 answer is mapped back through that record, never through the id's spelling.
 
 `SHA256SUMS` pins each file. The test
-`consent_card::every_card_kind::browser_site_access_card_vectors_are_pinned`
+`card_recordings::every_card_kind::browser_site_access_card_vectors_are_pinned`
 rebuilds every card with the production builder, compares it with these
 files, and checks the Cingulate request made from it offers the same options. After a deliberate change
 to the card, rerun that test with `CEREBELLUM_WRITE_SITE_CARD_VECTORS=1` to

@@ -93,6 +93,19 @@ impl CatalogReadRoute for Route {
     }
 }
 
+pub(crate) struct Loaded {
+    pub(crate) install: Arc<Reconciler>,
+    events: Arc<crate::event_publish::Publisher>,
+}
+
+impl std::ops::Deref for Loaded {
+    type Target = Arc<Reconciler>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.install
+    }
+}
+
 pub(crate) struct Home {
     _scratch: ScratchDir,
     path: PathBuf,
@@ -108,17 +121,17 @@ impl Home {
         }
     }
 
-    pub(crate) fn load(&self) -> Arc<Reconciler> {
+    pub(crate) fn load(&self) -> Loaded {
         self.try_load().unwrap()
     }
 
-    fn try_load(&self) -> io::Result<Arc<Reconciler>> {
+    fn try_load(&self) -> io::Result<Loaded> {
         self.try_load_on(crate::ability::platform())
     }
 
     /// `try_load` with the saved names `platform` uses in the grant file and
     /// the pending record, whichever system runs the test.
-    fn try_load_on(&self, platform: cerebellum_ability::Platform) -> io::Result<Arc<Reconciler>> {
+    fn try_load_on(&self, platform: cerebellum_ability::Platform) -> io::Result<Loaded> {
         self.try_load_with_opener(platform, Arc::new(Route::new(Value::Null, vec![])))
     }
 
@@ -126,7 +139,7 @@ impl Home {
         &self,
         platform: cerebellum_ability::Platform,
         opener: Arc<dyn CatalogOpener>,
-    ) -> io::Result<Arc<Reconciler>> {
+    ) -> io::Result<Loaded> {
         self.load_store(
             Arc::new(AbilityGrants::at_data_home_on(
                 &self.path,
@@ -137,7 +150,7 @@ impl Home {
         )
     }
 
-    pub(crate) fn load_for(&self, grants: Arc<AbilityGrants>) -> Arc<Reconciler> {
+    pub(crate) fn load_for(&self, grants: Arc<AbilityGrants>) -> Loaded {
         self.load_store(grants, Arc::new(Route::new(Value::Null, vec![])))
             .unwrap()
     }
@@ -146,9 +159,9 @@ impl Home {
         &self,
         grants: Arc<AbilityGrants>,
         opener: Arc<dyn CatalogOpener>,
-    ) -> io::Result<Arc<Reconciler>> {
+    ) -> io::Result<Loaded> {
         let events = Arc::new(crate::event_publish::Publisher::in_memory(Arc::default()));
-        Reconciler::load_with(
+        let install = Reconciler::load_with(
             &self.path,
             Arc::new(CopyStore::at_data_home(&self.path)),
             grants,
@@ -157,8 +170,8 @@ impl Home {
                 let events = Arc::clone(&events);
                 Arc::new(move |changes| events.ability_access_batch(changes))
             },
-            LoadFixtures { events },
-        )
+        )?;
+        Ok(Loaded { install, events })
     }
 
     fn records(&self) -> Records {
@@ -272,7 +285,7 @@ pub(crate) async fn after_uninstall(home: &Home) -> Arc<Reconciler> {
         .unwrap();
     assert!(!install.installed(ROOT));
     assert_eq!(install.applied_snapshot().revision, 2);
-    install
+    install.install
 }
 
 /// No abilities remain installed. The catalog names this module as a consumer

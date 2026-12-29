@@ -219,10 +219,23 @@ impl Report {
             .expect("a report is made of a health report");
         HealthAnswer::new(report).with_causes(self.causes())
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn into_response(self) -> ModuleControlResponse {
-        self.response
+/// `reason` is for operators. `sentence` is what the person reads if no other reason matters
+/// more. `None` only for something that they don't notice and can do nothing about.
+pub(crate) fn degrade_health(report: &mut Report, reason: &str, sentence: Option<Sentence>) {
+    if let ModuleControlResponse::HealthCheck { status, detail, .. } = &mut report.response {
+        use subc_protocol::session::HealthStatus;
+        if *status == HealthStatus::Ok {
+            *status = HealthStatus::Degraded;
+        }
+        *detail = Some(match detail.take() {
+            Some(existing) => format!("{existing}; {reason}"),
+            None => reason.to_owned(),
+        });
+    }
+    if let Some(sentence) = sentence {
+        report.show(sentence);
     }
 }
 

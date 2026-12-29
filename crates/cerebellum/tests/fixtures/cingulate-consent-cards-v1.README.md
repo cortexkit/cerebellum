@@ -8,8 +8,8 @@ pins each file.
 `every_legacy_card_kind_matches_its_golden` (in
 `crates/cerebellum/src/cingulate_client/tests.rs`) renders every card anew and
 compares it with its file and the sums. Beside it, `no_card_carries_a_next_step`
-proves that the agent's next step stays off the card. The module `every_card_kind` in
-`crates/cerebellum/src/consent_card.rs` checks each kind's request, urgency and
+proves that the agent's next step stays off the card. The tests in
+`crates/cerebellum/src/card_recordings/every_card_kind.rs` check each kind's request, urgency and
 scope in a test of its own, so the test that fails names the kind that changed.
 
 After a deliberate change to a card, run the golden test with

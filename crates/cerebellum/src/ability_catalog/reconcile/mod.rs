@@ -184,8 +184,6 @@ pub(crate) struct Reconciler {
     grants: Arc<AbilityGrants>,
     opener: Arc<dyn CatalogOpener>,
     publish_batch: Arc<PublishBatch>,
-    #[cfg(test)]
-    events: Arc<crate::event_publish::Publisher>,
     reports: Intents,
     report_locks: Mutex<reporting::Locks>,
     #[cfg(test)]
@@ -228,15 +226,7 @@ impl ProductionCatalog {
             .as_deref()
             .zip(copies.as_ref())
             .and_then(|(home, copies)| {
-                Reconciler::load_with(
-                    home,
-                    Arc::clone(copies),
-                    grants,
-                    opener,
-                    publish_batch,
-                    Default::default(),
-                )
-                .ok()
+                Reconciler::load_with(home, Arc::clone(copies), grants, opener, publish_batch).ok()
             });
         Self {
             copies,
@@ -256,10 +246,7 @@ impl Reconciler {
         grants: Arc<AbilityGrants>,
         opener: Arc<dyn CatalogOpener>,
         publish_batch: Arc<PublishBatch>,
-        fixtures: LoadFixtures,
     ) -> io::Result<Arc<Self>> {
-        #[cfg(not(test))]
-        let _ = fixtures;
         let removal_grace_until = Instant::now() + LEGACY_REMOVAL_GRACE;
         let records = Records::at_data_home(home, grants.platform());
         let (applied, mut pending) = records.load().inspect_err(|_| {
@@ -305,8 +292,6 @@ impl Reconciler {
             grants,
             opener,
             publish_batch,
-            #[cfg(test)]
-            events: fixtures.events,
             reports: Intents::default(),
             report_locks: Mutex::default(),
             #[cfg(test)]
@@ -886,21 +871,6 @@ impl Reconciler {
         let snapshot = Arc::new(snapshot);
         self.applied.publish(Arc::clone(&snapshot));
         snapshot
-    }
-}
-
-#[cfg_attr(not(test), derive(Default))]
-struct LoadFixtures {
-    #[cfg(test)]
-    events: Arc<crate::event_publish::Publisher>,
-}
-
-#[cfg(test)]
-impl Default for LoadFixtures {
-    fn default() -> Self {
-        Self {
-            events: Arc::new(crate::event_publish::Publisher::in_memory(Arc::default())),
-        }
     }
 }
 

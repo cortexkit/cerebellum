@@ -774,7 +774,7 @@ macro_rules! phrases {
 
         /// The names in the code, in the order of the list.
         #[cfg(test)]
-        const NAMES: &[&str] = &[$(stringify!($name),)+];
+        pub(crate) const NAMES: &[&str] = &[$(stringify!($name),)+];
     };
 }
 
@@ -1391,3 +1391,6 @@ phrases! {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::assert_words_cover;

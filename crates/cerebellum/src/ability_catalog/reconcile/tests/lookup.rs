@@ -20,7 +20,7 @@ const REMOVED: &str = "@acme/ability-removed";
 const STAGED: &str = "@acme/ability-staged";
 const PREFETCHED: &str = "@acme/ability-prefetched";
 
-pub(super) fn planes(home: &Home, install: &Arc<Reconciler>) -> Planes {
+pub(super) fn planes(home: &Home, install: &Loaded) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     planes.catalog = Some(home.consumer(install));
     Arc::get_mut(&mut planes.management)
@@ -531,7 +531,7 @@ fn recorded_list_reply(name: &str) -> Vec<u8> {
     bytes.strip_suffix(b"\n").expect("vector newline").to_vec()
 }
 
-fn linux_list_planes(home: &Home, install: &std::sync::Arc<Reconciler>) -> Planes {
+fn linux_list_planes(home: &Home, install: &Loaded) -> Planes {
     let mut planes = planes(home, install);
     // Built-in rows must not depend on the host running the test.
     std::sync::Arc::get_mut(&mut planes.management)
