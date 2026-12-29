@@ -156,7 +156,9 @@ async fn the_full_code_stays_when_the_registration_does_not_prove_the_app() {
     let mut different_app = registration();
     different_app.application_ids[0] = format!("{FAMILY}!AnotherApp");
     let mut shared_package = registration();
-    shared_package.application_ids.push(format!("{FAMILY}!Editor"));
+    shared_package
+        .application_ids
+        .push(format!("{FAMILY}!Editor"));
     let mut empty = registration();
     empty.application_ids.clear();
     let mut duplicate_app = registration();
