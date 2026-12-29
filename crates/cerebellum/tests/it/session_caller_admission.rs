@@ -861,6 +861,7 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("session.turn_ended", "principal_denied"),
         ("fleet.record_deliver", "principal_denied"),
         ("fleet.records_held", "principal_denied"),
+        ("fleet.recovery_inventory", "principal_denied"),
         ("fleet.records_caught_up", "principal_denied"),
         ("permissions.list", "permissions_operator_required"),
         ("permissions.revoke", "permissions_operator_required"),

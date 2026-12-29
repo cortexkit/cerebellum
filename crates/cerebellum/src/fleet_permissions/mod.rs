@@ -183,6 +183,7 @@ struct Records {
     /// Whether the group in `book` was ever said, in this start or before. Otherwise
     /// "none" means nothing.
     group_known: bool,
+    current_group: bool,
     /// A message changed the book, and no saved step has looked at the records since.
     look_again: bool,
     /// Since when there is no key book. `None` while there is one, and before the first

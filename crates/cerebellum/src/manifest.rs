@@ -220,6 +220,7 @@ fn management_surface() -> ProviderRole {
             (crate::permissions::RECORD, "Return the signed record behind a permission or a \"Don't allow\" that counts on several computers. Cingulate aggregator only."),
             (crate::fleet_permissions::operations::DELIVER, "Take in one signed permission, removal, \"Don't allow\" or its lift that counts on several computers. Connected Devices only."),
             (crate::fleet_permissions::operations::HELD, "Return the signed permissions, removals, \"Don't allow\" answers and their lifts that this computer holds. Connected Devices only."),
+            (crate::fleet_permissions::operations::RECOVERY_INVENTORY, "Read a consistent inventory of signed records and the number still awaiting signature during a recovery hold. Connected Devices only."),
             (crate::fleet_permissions::operations::CAUGHT_UP, "Note that every signed removal and \"Don't allow\" has been delivered. Connected Devices only."),
             (crate::private_content::QUERY, "Query scope and parent-head private-content provenance. Broca only."),
             (
@@ -1496,6 +1497,8 @@ mod tests {
 
     #[test]
     fn hello_manifest_callosum_operations_are_on_the_management_surface() {
+        use crate::fleet_permissions::operations::RECOVERY_INVENTORY;
+
         let manifest = build("cerebellum");
         let Some(ProviderRole::ManagementSurface { operations, .. }) = manifest
             .provides
@@ -1504,6 +1507,11 @@ mod tests {
         else {
             panic!("expected a ManagementSurface role");
         };
+        let inventory = operations
+            .iter()
+            .find(|operation| operation.name == RECOVERY_INVENTORY)
+            .expect("management declares recovery inventory");
+        assert_eq!(inventory.kind, ManagementOperationKind::Query);
         let declarations = manifest.provider_declarations.as_ref().unwrap();
         let phone_operations = declarations["callosum"]["phone_operations"]
             .as_array()
@@ -1511,6 +1519,7 @@ mod tests {
         for operation in phone_operations {
             let name = operation["name"].as_str().unwrap();
             assert_ne!(name, crate::management::DETECT_BROWSER);
+            assert_ne!(name, RECOVERY_INVENTORY);
             assert!(
                 operations.iter().any(|operation| operation.name == name),
                 "Callosum declares {name}, which is not on the management surface"
@@ -1575,6 +1584,7 @@ mod tests {
             crate::permissions::RECORD,
             crate::fleet_permissions::operations::DELIVER,
             crate::fleet_permissions::operations::HELD,
+            crate::fleet_permissions::operations::RECOVERY_INVENTORY,
             crate::fleet_permissions::operations::CAUGHT_UP,
             crate::private_content::QUERY,
             crate::management::SESSION_TURN_ENDED,

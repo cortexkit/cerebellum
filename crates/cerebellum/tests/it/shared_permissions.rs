@@ -77,6 +77,10 @@ fn calls() -> [Value; 3] {
     ]
 }
 
+fn inventory_call() -> Value {
+    json!({"method": "fleet.recovery_inventory", "params": {"hold": "hold-1", "fleet_id": "one"}})
+}
+
 #[tokio::test]
 async fn connected_devices_gets_a_route_for_records_and_a_refusal_by_name() {
     let planes = Planes::new(Arc::new(HealthState::new()));
@@ -92,6 +96,12 @@ async fn connected_devices_gets_a_route_for_records_and_a_refusal_by_name() {
         assert_eq!(reply["code"], "connected_devices_unavailable", "{call}");
         assert!(reply["message"].as_str().unwrap().contains("Try again"));
     }
+    let (kind, reply) = exchange(&planes, 21, 1, inventory_call()).await;
+    assert_eq!(
+        (kind, &reply["code"]),
+        (FrameType::Error, &json!("hold_unknown"))
+    );
+    assert!(reply["message"].as_str().unwrap().contains("Try again"));
     let other = json!({"method": "permissions.list", "params": {}});
     let (kind, reply) = exchange(&planes, 21, 1, other).await;
     assert_eq!(
@@ -124,7 +134,7 @@ async fn nobody_else_can_deliver_a_record() {
             FrameType::Response,
             "{module}"
         );
-        for call in calls() {
+        for call in calls().into_iter().chain([inventory_call()]) {
             let (kind, reply) = exchange(&planes, channel, 1, call.clone()).await;
             assert_eq!(kind, FrameType::Error, "{module} {call}: {reply}");
             assert_eq!(reply["code"], "principal_denied", "{module} {call}");
