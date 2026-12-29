@@ -626,7 +626,11 @@ async fn an_automation_cannot_reply() {
 async fn a_shared_allow_still_shows_the_card_and_a_shared_no_refuses_without_one() {
     use crate::fleet_permissions::tests::signed_mail::{one, sending, Phone};
     let rig = Replies::new();
-    let phone = Phone::paired_with(&rig.f.planes.management).await;
+    let phone = Phone::paired_with(
+        rig.f.planes.management.agent_grants(),
+        &rig.f.planes.management.abilities.email_rules,
+    )
+    .await;
     let from = "from@example.net";
     phone.allow(1, vec![sending(AGENT, from, "anyone")]).await;
     let declined = rig.shown().await.answer("deny").await;
@@ -635,7 +639,11 @@ async fn a_shared_allow_still_shows_the_card_and_a_shared_no_refuses_without_one
 
     for to in ["exact:writer+x@example.com", "domain:example.com"] {
         let rig = Replies::new();
-        let phone = Phone::paired_with(&rig.f.planes.management).await;
+        let phone = Phone::paired_with(
+            rig.f.planes.management.agent_grants(),
+            &rig.f.planes.management.abilities.email_rules,
+        )
+        .await;
         phone
             .deliver(&phone.no(9, one(AGENT), Some(to)).sign())
             .await;

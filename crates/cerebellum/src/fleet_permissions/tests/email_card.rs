@@ -4,7 +4,7 @@
 use std::slice;
 
 use super::super::email_card::{EnclosedMail, MailChoice};
-use super::cards::{enclosed, read, rows_of, signed_by_the_phone};
+use super::choice::{enclosed, read, rows_of, signed_by_the_phone};
 use super::durable::block;
 use super::signed_mail::sending;
 use super::*;
@@ -249,7 +249,7 @@ async fn a_permission_that_would_count_only_later_isnt_offered() {
     let desk = Desk::ready().await;
     let key = format!("agent:{CEDAR}|connection:apple-mail:{ADA}|email:{TO_BOSS}");
     let ahead = desk.grants.now_ms() + 20 * 60 * 1_000;
-    let removal = super::cards::stand_in::removal_by_row(9, &key, ahead);
+    let removal = super::choice::removal_by_row(9, &key, ahead);
     desk.deliver(&removal).await.unwrap();
     let computers = desk.grants.computers_to_offer().await.unwrap();
     let offer = desk.grants.offer_emails(&choice(), &computers).await;

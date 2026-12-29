@@ -23,7 +23,11 @@ const YES: u64 = 1;
 const NO: u64 = 9;
 
 async fn phone(f: &Fixture) -> Phone {
-    Phone::paired_with(&f.planes.management).await
+    Phone::paired_with(
+        f.planes.management.agent_grants(),
+        &f.planes.management.abilities.email_rules,
+    )
+    .await
 }
 
 async fn allowed(f: &Fixture) -> (Phone, String) {

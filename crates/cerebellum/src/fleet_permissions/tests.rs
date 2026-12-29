@@ -3,6 +3,7 @@
 
 mod addresses;
 mod cards;
+mod choice;
 mod durable;
 mod email_card;
 mod key_book;
@@ -42,7 +43,7 @@ use crate::agent_grants::{
     FilesystemAgentGrantStorage, GrantDemand, GrantHolder, TestWebsiteClock,
 };
 use crate::browser_standing_grants::ManualWallClock;
-use crate::login_capture::{BackupExclusion, ToolError};
+use cerebellum_core::backup_exclusion::{BackupExclusion, ToolError};
 
 pub(super) const HERE: &str = "0000000000000000000000000000000a";
 pub(super) const ELSEWHERE: &str = "0000000000000000000000000000000b";

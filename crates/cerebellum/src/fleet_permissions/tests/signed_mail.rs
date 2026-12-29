@@ -185,20 +185,17 @@ pub(crate) struct Phone {
 
 #[cfg(mail_reviewed)]
 impl Phone {
-    pub(crate) async fn paired_with(management: &crate::management::ManagementPlane) -> Self {
-        let phone = Self::first_paired_with(management).await;
+    pub(crate) async fn paired_with(grants: &Arc<AgentGrants>, rules: &EmailRules) -> Self {
+        let phone = Self::first_paired_with(grants, rules).await;
         phone.caught_up().await;
         phone
     }
 
     /// Connected Devices has said which group this computer is in and nothing more. So the
     /// first record that comes begins with a pause.
-    pub(crate) async fn first_paired_with(management: &crate::management::ManagementPlane) -> Self {
-        let grants = management.agent_grants();
+    pub(crate) async fn first_paired_with(grants: &Arc<AgentGrants>, rules: &EmailRules) -> Self {
         // The start of the module joins the two. A test may have built its own plane.
-        grants
-            .fleet
-            .publish_mail_to(&management.abilities.email_rules);
+        grants.fleet.publish_mail_to(rules);
         let devices = Arc::new(Devices::new());
         grants
             .fleet
@@ -247,13 +244,13 @@ impl Phone {
     pub(crate) fn enclosed(&self, containers: &[Vec<u8>]) -> Value {
         containers
             .iter()
-            .map(|container| super::cards::enclosed(container))
+            .map(|container| super::choice::enclosed(container))
             .collect()
     }
 
     /// The phone signs what a choice of a card carries.
     pub(crate) fn signs(&self, grant: &Value) -> Vec<u8> {
-        super::cards::signed_by_the_phone(grant)
+        super::choice::signed_by_the_phone(grant)
     }
 
     /// The phone signs a permission that no card offered.

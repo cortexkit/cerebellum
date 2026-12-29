@@ -8,10 +8,9 @@ pub(super) mod stand_in;
 use std::net::IpAddr;
 use std::slice;
 
-use cingulate_grant::RecordFacts;
-
 use super::super::offer::Enclosed;
 use super::super::rules::WebsiteChoice;
+use super::choice::{bytes, enclosed, read, rows_of, signed_by_the_phone, signed_with};
 use super::durable::block;
 use super::*;
 use crate::agent_grants::{AgentGrant, GrantSubject, RefusedAddress};
@@ -223,57 +222,11 @@ fn option<'a>(card: &'a Value, id: &str) -> &'a Value {
     options.iter().find(|option| option["id"] == id).unwrap()
 }
 
-fn bytes(text: &Value) -> Vec<u8> {
-    URL_SAFE_NO_PAD.decode(text.as_str().unwrap()).unwrap()
-}
-
-/// What stands behind a choice, as the library reads it.
-pub(super) fn read(grant: &Value) -> (GrantRecord, GrantPayload) {
-    let Ok(Record::Grant(record)) = Record::decode(&bytes(&grant["record_b64url"])) else {
-        panic!("not a permission: {grant}");
-    };
-    let Computers::Listed(computers) = &record.computers else {
-        panic!("a permission names its computers");
-    };
-    let facts = RecordFacts {
-        id: &record.id,
-        computers,
-        payload_digest: &record.payload_digest,
-        issued_at_ms: record.issued_at_ms as i64,
-    };
-    let payload = GrantPayload::decode(&bytes(&grant["payload_b64url"]), facts).unwrap();
-    (record, payload)
-}
-
-fn signed_with(grant: &Value, key: &SigningKey) -> Vec<u8> {
-    let record = Record::Grant(read(grant).0);
-    by_device(&record, key, Some(&bytes(&grant["payload_b64url"])))
-}
-
-pub(super) fn signed_by_the_phone(grant: &Value) -> Vec<u8> {
-    signed_with(grant, &phone())
-}
-
-pub(super) fn enclosed(container: &[u8]) -> Value {
-    let read: Value = serde_json::from_slice(container).unwrap();
-    json!({
-        "grant_id": read["record"]["id"],
-        "container_b64url": URL_SAFE_NO_PAD.encode(container),
-    })
-}
-
 /// A permission that the phone signed for something of its own choosing.
 fn permission(rows: Vec<RowInput>, now_ms: u64) -> Vec<u8> {
     let mut permission = Permission::new(77, rows);
     permission.issued_at_ms = now_ms;
     permission.sign()
-}
-
-/// The keys and labels of the rows, with the level of each.
-pub(super) fn rows_of(payload: &GrantPayload) -> Vec<(String, String)> {
-    let rows = payload.rows().iter();
-    rows.map(|row| (row.row_key().to_owned(), row.actions()[0].id.clone()))
-        .collect()
 }
 
 /// Take away what a choice for all computers has more than today's.

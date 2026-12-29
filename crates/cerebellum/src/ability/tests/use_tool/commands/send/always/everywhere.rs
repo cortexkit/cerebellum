@@ -31,7 +31,11 @@ fn can_sign() -> CingulateFeatures {
 async fn paired(fake: &Fake) -> (Fixture, Phone) {
     let f = rig_with(fake);
     f.service.report_features(Some(can_sign()));
-    let phone = Phone::paired_with(&f.planes.management).await;
+    let phone = Phone::paired_with(
+        f.planes.management.agent_grants(),
+        &f.planes.management.abilities.email_rules,
+    )
+    .await;
     (f, phone)
 }
 
@@ -272,7 +276,11 @@ async fn a_no_stops_an_email_whose_signed_answer_cant_count_yet() {
 async fn first_paired(fake: &Fake) -> (Fixture, Phone) {
     let f = rig_with(fake);
     f.service.report_features(Some(can_sign()));
-    let phone = Phone::first_paired_with(&f.planes.management).await;
+    let phone = Phone::first_paired_with(
+        f.planes.management.agent_grants(),
+        &f.planes.management.abilities.email_rules,
+    )
+    .await;
     (f, phone)
 }
 

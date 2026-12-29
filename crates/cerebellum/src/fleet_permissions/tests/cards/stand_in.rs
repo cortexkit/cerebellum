@@ -1,6 +1,7 @@
 //! A row for 30 minutes and the signed permission that it stands for are removed together,
 //! whichever is removed and wherever.
 
+use super::super::choice::removal_by_row;
 use super::*;
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
 use crate::agent_grants::{BrowserTarget, GrantUse};
@@ -15,24 +16,6 @@ pub(super) fn fonso() -> GrantHolder {
     GrantHolder::Head {
         agent_id: FONSO.into(),
     }
-}
-
-/// Removes this row of every permission given before now, on all computers.
-pub(in super::super) fn removal_by_row(number: u64, row_key: &str, issued_at_ms: u64) -> Vec<u8> {
-    let subject = rules::subject_of(row_key).unwrap();
-    let record = Record::Revoke(Revoke {
-        id: id(number),
-        fleet_id: FLEET.into(),
-        issuer: "cerebellum".into(),
-        computers: Computers::Fleet,
-        cancels: vec![Cancel::Subject {
-            subject,
-            row_key: Some(row_key.to_owned()),
-            action_id: None,
-        }],
-        issued_at_ms,
-    });
-    by_device(&record, &phone(), None)
 }
 
 /// "Always allow", allowed with a mere tap.
