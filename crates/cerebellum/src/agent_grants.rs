@@ -39,6 +39,8 @@ pub(crate) use enforcement_tests::ChangingSigner;
 pub(crate) mod fenced_fixture;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) use tests::PendingGrantFiles;
 
 pub use legacy::{LegacyGrantSource, LegacyGrantStores};
 #[cfg(all(test, unix))]
