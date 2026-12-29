@@ -15,7 +15,7 @@ use std::time::Duration;
 use cortexkit_fleet_guard::{Answer, AnswerState, CarrierBook, RecordToSign};
 use serde_json::{json, Value};
 
-use super::{carrier, random, Problem};
+use super::{carrier, random, Problem, Records};
 use crate::agent_grants::AgentGrants;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -132,6 +132,20 @@ impl AgentGrants {
         };
         unsaved |= todo.look_again;
 
+        // The acknowledgment is independent of the pending removals. A lost
+        // reply must not keep those records from reaching the carrier again.
+        let held = match self.acknowledge_hold().await {
+            Ok(held) => held,
+            Err(Rest::RetrySave) => {
+                unsaved = true;
+                true
+            }
+            Err(_) => {
+                failed = true;
+                true
+            }
+        };
+
         // "Applied" and "removed" tell the person that something no longer happens
         // here. That isn't so yet while an email that it stops is being handed to
         // Mail.
@@ -157,7 +171,7 @@ impl AgentGrants {
         if !(taken.is_empty() && signed.is_empty()) {
             failed |= self.note_taken_over(&taken, &signed).await.is_err();
         }
-        if todo.paused && self.fleet.may_ask_for_all() {
+        if todo.paused && !held && self.fleet.may_ask_for_all() {
             self.fleet.ask_for_all().await;
         }
         if unsaved {
@@ -248,7 +262,8 @@ impl AgentGrants {
         self.fleet.ask(carrier::SIGN_REMOVAL, params).await
     }
 
-    /// What was taken over isn't handed over again.
+    /// During recovery the guard still returns our own removals and denies
+    /// until their signed forms arrive. The carrier may have lost its queue.
     async fn note_taken_over(&self, answers: &[Answer], signed: &[String]) -> Result<(), Problem> {
         let step = self.fleet_step(|work| {
             for answer in answers {
@@ -271,6 +286,42 @@ impl AgentGrants {
         }
         Ok(())
     }
+
+    /// Tell Connected Devices that even a restart cannot bring back an old
+    /// permission. Never send this on the strength of the in-memory pause.
+    async fn acknowledge_hold(&self) -> Result<bool, Rest> {
+        let (generation, name, hold) = {
+            let mut records = self.fleet.records();
+            let Some(hold) = records.book.hold().map(str::to_owned) else {
+                return Ok(false);
+            };
+            if !records.current_group || records.asked.is_some() {
+                return Ok(true);
+            }
+            if !records.opened || !records.paused || records.look_again {
+                return Err(Rest::RetrySave);
+            }
+            let saved = records.saved.as_ref().and_then(|saved| saved.state.mark());
+            if let Some(place) = &records.place {
+                records.mark = place.load_mark();
+                self.save_mark(&mut records);
+                if saved.is_none() || records.mark != saved {
+                    return Err(Rest::RetrySave);
+                }
+            }
+            let name = name_of_question(&mut records).ok_or(Rest::Retry)?;
+            (records.group_changes, name, hold)
+        };
+        let params = json!({"request": name, "hold": hold});
+        if !self.fleet.ask(carrier::RESYNC, params).await {
+            return Err(Rest::Retry);
+        }
+        let mut records = self.fleet.records();
+        if records.group_changes == generation {
+            records.asked = Some(name);
+        }
+        Ok(true)
+    }
 }
 
 impl super::Fleet {
@@ -284,6 +335,9 @@ impl super::Fleet {
     /// start the delivery from the beginning.
     fn may_ask_for_all(&self) -> bool {
         let mut records = self.records();
+        if records.book.hold().is_some() {
+            return false;
+        }
         let may = records
             .asked_for_all
             .is_none_or(|asked| asked.elapsed() >= PAUSED_RETRY);
@@ -304,9 +358,15 @@ impl super::Fleet {
         if !self.names_resync().await {
             return;
         }
-        let asked_at = self.records().group_changes;
-        let Some(name) = self.name_of_question() else {
-            return;
+        let (asked_at, name) = {
+            let mut records = self.records();
+            if records.book.hold().is_some() {
+                return;
+            }
+            let Some(name) = name_of_question(&mut records) else {
+                return;
+            };
+            (records.group_changes, name)
         };
         if !self.ask(carrier::RESYNC, json!({"request": name})).await {
             return;
@@ -315,20 +375,6 @@ impl super::Fleet {
         if records.group_changes == asked_at {
             records.asked = Some(name);
         }
-    }
-
-    /// `None` in no group, and when there is no randomness: a name that somebody could know
-    /// beforehand would prove nothing. Then it's tried again with the next question.
-    fn name_of_question(&self) -> Option<String> {
-        let mut records = self.records();
-        let failed = Cell::new(false);
-        let mut book = CarrierBook::clone(&records.book);
-        let name = book.question(&mut random(&failed))?.to_owned();
-        if failed.get() {
-            return None;
-        }
-        records.book = Arc::new(book);
-        Some(name)
     }
 
     /// Whether Connected Devices gives the name of a question back, as it says now.
@@ -349,6 +395,18 @@ impl super::Fleet {
             None => Err(carrier::NoAnswer),
         }
     }
+}
+
+/// A predictable name proves nothing. Don't keep the question on failure.
+fn name_of_question(records: &mut Records) -> Option<String> {
+    let failed = Cell::new(false);
+    let mut book = CarrierBook::clone(&records.book);
+    let name = book.question(&mut random(&failed))?.to_owned();
+    if failed.get() {
+        return None;
+    }
+    records.book = Arc::new(book);
+    Some(name)
 }
 
 fn taken_over(method: &str, reply: &Result<Value, carrier::NoAnswer>) -> bool {

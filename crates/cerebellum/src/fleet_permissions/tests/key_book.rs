@@ -9,6 +9,8 @@ use cortexkit_fleet_guard::cortexkit_fleet_records::KeyBook as _;
 use super::*;
 use crate::authorization::COMPOSE;
 
+mod recovery;
+
 const SAMPLES: &str = include_str!("../../../tests/vectors/tap-key-v1/key-book.json");
 const SHA256: &str = "fe5cca73fdf4d8ffe41a84dbe09a71d0889451e4b03073288ba543e27136422e";
 const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v2/cases.json");

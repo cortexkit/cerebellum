@@ -34,6 +34,8 @@ impl Records {
     /// Take one message in. A step that follows has the new keys and the new group.
     fn hear(&mut self, message: &[u8]) {
         self.no_book_since = None;
+        let current = std::mem::take(&mut self.current_group);
+        let waiting = self.book.awaits_first_book();
         let group = |records: &Self| records.book.fleet_id().map(str::to_owned);
         // The membership changes each time the computer comes back to an account, even to the same group.
         let membership = |records: &Self| {
@@ -53,25 +55,32 @@ impl Records {
         // a group, and it doesn't pass on which computer the book is for.
         let message: Value = serde_json::from_slice(message).unwrap_or_default();
         let named = message["box_id"].as_str().filter(|id| is_computer_id(id));
+        self.current_group = named.is_some() && message["fleet_id"].is_string();
         if let Some(id) = named {
             self.computer_id = Some(id.to_owned());
         }
         let came_back = was_member.is_some() && was_member != membership(self);
-        if self.group_known && (before != group(self) || came_back) {
+        let moved = self.group_known && (before != group(self) || came_back);
+        let held = self.book.hold().is_some();
+        if moved || taken.hold_changed || (held && self.current_group && !current) {
             // While it was away, nobody brought it the removals of the group. So what was
             // asked before is no answer any more, also if it comes back to the same one.
             self.group_changes += 1;
-            self.group_changed = true;
+            self.group_changed |= moved;
             self.asked = None;
             self.asked_for_all = None;
         }
         let learned = !self.group_known && message.get("fleet_id").is_some();
         self.group_known |= learned;
-        // A computer that never shared anything has nothing to look at, and it gets no
-        // file from a message alone.
+        // Even a computer with no records must durably pause before it can
+        // acknowledge recovery. An ordinary book alone still creates no file.
         let something_there =
             self.saved.is_some() || self.something_was_shared || self.restore_note.is_some();
-        if (taken.changed() || learned) && something_there && self.computer().is_some() {
+        let first = waiting && !self.book.awaits_first_book();
+        if (taken.changed() || learned || first || held && !current)
+            && (something_there || held && self.current_group)
+            && self.computer().is_some()
+        {
             self.look_again = true;
         }
     }
@@ -81,6 +90,9 @@ impl Fleet {
     pub(super) fn key_book_lost(&self) {
         let mut records = self.records();
         Arc::make_mut(&mut records.book).lost();
+        records.current_group = false;
+        records.group_changes += 1;
+        records.asked = None;
         records.no_book_since.get_or_insert_with(Instant::now);
         self.show_health(&records);
     }
@@ -128,9 +140,22 @@ impl AgentGrants {
         let mut mail = self.fleet.mail().lock().await;
         crate::blocking_permits::block_in_place_if_supported(|| {
             let mut records = self.fleet.records();
+            let waiting = records.book.awaits_first_book();
             records.hear(message);
             if records.look_again {
-                let _ = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
+                let step = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
+                if step.is_err() && records.book.hold().is_some() {
+                    // A full disk must not let yesterday's rows keep counting.
+                    // If the hold disappears before the retry, the next saved
+                    // step must still require a new delivery of all removals.
+                    records.group_changed = true;
+                    records.paused = true;
+                    mail.pause_shared_rows();
+                    self.pause_shared_rows();
+                }
+            }
+            if waiting && !records.book.awaits_first_book() {
+                self.fleet.first_book.notify_waiters();
             }
             self.fleet.show_health(&records);
         });

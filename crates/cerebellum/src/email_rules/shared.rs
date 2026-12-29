@@ -396,6 +396,16 @@ pub(crate) struct Publisher<'a> {
 }
 
 impl Publisher<'_> {
+    /// Keep all known refusals when a recovery pause cannot yet be saved.
+    pub(crate) fn pause_shared_rows(&mut self) {
+        let mut next = self.state.shared.clone();
+        next.paused = true;
+        for allow in &mut next.allows {
+            allow.paused = true;
+        }
+        self.publish(next);
+    }
+
     /// Ask about each email while a refusal may be missing after a restore.
     pub(crate) fn pause_allows(&mut self) {
         self.state.shared.paused = true;

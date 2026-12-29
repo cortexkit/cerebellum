@@ -139,6 +139,9 @@ pub(crate) struct Fleet {
     approvals: OnceLock<Arc<dyn Approvals>>,
     /// Wakes the task that talks to Connected Devices.
     work: tokio::sync::Notify,
+    /// A caller that would have to ask only because this start hasn't heard
+    /// which group it belongs to waits briefly for the first answer.
+    first_book: tokio::sync::Notify,
     /// The folder of the mark. `None` for records in memory.
     mark_folder: Option<Arc<MarkFolder>>,
     /// Wakes the task that proves that the folder stays out of backups, because a mark
@@ -183,6 +186,7 @@ struct Records {
     /// Whether the group in `book` was ever said, in this start or before. Otherwise
     /// "none" means nothing.
     group_known: bool,
+    current_group: bool,
     /// A message changed the book, and no saved step has looked at the records since.
     look_again: bool,
     /// Since when there is no key book. `None` while there is one, and before the first
@@ -220,9 +224,9 @@ struct Records {
     /// The name of the last question for everything that Connected Devices took over, in
     /// this start and since this computer came into the group. It comes back with the answer.
     asked: Option<String>,
-    /// How often this computer left a group or came into one in this start.
+    /// A reply in flight belongs only to the same group, hold and watch.
     group_changes: u64,
-    /// It did, and no step was saved since then.
+    /// An unsaved change requires asking Connected Devices for all removals again.
     group_changed: bool,
 }
 
@@ -308,6 +312,8 @@ impl Problem {
                 Refusal::RecordUnsettled => "Another permission with the same id still waits for its check. Try again later.",
                 Refusal::StateFull => "There is no more room on this computer for changes to shared permissions. What counted before still counts. Revoking permissions frees no room, so ask for help.",
                 Refusal::CursorInvalid => "This list has no such position. Start again from the beginning.",
+                Refusal::HoldUnknown => "This recovery is not active on this computer. Check the current group and recovery before trying again.",
+                Refusal::SnapshotChanged => "The list changed during recovery. Read it again from the beginning.",
                 _ => "This computer can't use this permission, and trying again won't help.",
             },
             Self::NotRemoved(refusal) => match refusal {
@@ -705,9 +711,8 @@ impl AgentGrants {
             self.fleet.show_health(&records);
         } else if records.saved.is_some() {
             mail.hold_back(Problem::NotSaved.no_email_leaves());
-            // Works without asking anybody: what was proven once stays proven. If
-            // the result can't be saved, nothing counts, no email leaves, and the
-            // outbox tries again.
+            // Shared permissions wait for the first book, but a known refusal
+            // must count even before Connected Devices answers.
             let _ = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
         } else if records.unopened() {
             // Something was shared, and a "Don't allow" may have been among it.
@@ -1002,6 +1007,9 @@ impl AgentGrants {
             // removal may be missing, too.
             if records.opened {
                 self.save_mark(&mut records);
+                if records.book.hold().is_some() {
+                    self.fleet.work.notify_one();
+                }
             }
         });
     }
