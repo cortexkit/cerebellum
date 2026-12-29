@@ -36,7 +36,7 @@ use cerebellum_core::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::mail_threads::Threads;
+use crate::email_rules::mail_threads::Threads;
 use store::{Document, Duty, Storage};
 pub(crate) use store::{FILE, FORMAT};
 

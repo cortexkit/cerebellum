@@ -29,6 +29,13 @@ pub(super) type RouteTestHandler =
 /// everywhere: the loop, the frame dispatcher, and each surface's handler all
 /// need the same set, and threading them one by one meant every new one touched
 /// every signature in the chain.
+/// A caller cannot replace the clock while existing grants still use it.
+///
+/// ```compile_fail,E0616
+/// fn replace_clock(planes: &mut cerebellum::Planes, other: &cerebellum::Planes) {
+///     planes.lease_clock = other.lease_clock.clone();
+/// }
+/// ```
 pub struct Planes {
     pub(super) agent_data: Arc<agent_data::Participant>,
     pub(super) catalog: Option<Arc<ability_catalog::Consumer>>,
@@ -559,7 +566,7 @@ impl Planes {
             .with_standing_browser_grants(standing)
             .with_signed_in_domains(Arc::clone(&signed_in));
         if let Some(rules) = email_rules {
-            management.abilities.email_rules = rules;
+            management.abilities.email_rules = Arc::new(rules);
             management.abilities.ability_grants =
                 crate::ability_grants::AbilityGrants::production()
                     .ok()

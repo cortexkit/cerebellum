@@ -129,7 +129,13 @@ async fn each_missing_condition_files_the_card_without_the_offer() {
         }),
         ("this computer's id is unknown", |f, _, _| {
             before_filing(f, |management| {
-                *management.abilities.email_fixture.self_now.lock().unwrap() = Some(None);
+                *management
+                    .abilities
+                    .email_computer
+                    .fixture
+                    .self_now
+                    .lock()
+                    .unwrap() = Some(None);
             });
         }),
         ("a block matches", |f, disk, blocked| {

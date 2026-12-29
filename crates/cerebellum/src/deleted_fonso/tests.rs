@@ -140,7 +140,7 @@ impl Home {
             Some(MACHINE.into()),
         )
         .with_ended_agents(ended())
-        .with_plane_clock(&planes);
+        .with_lease_clock(planes.lease_clock().clone());
         let mut management = ManagementPlane::with_profile_lifecycle(
             Arc::new(PlatformResolver::new()),
             Arc::new(profiles),
@@ -151,9 +151,10 @@ impl Home {
             AbilityGrants::at_data_home(&self.0.join("abilities"), Some(MACHINE.into()))
                 .with_ended_agents(ended()),
         ));
-        management.abilities.email_rules =
+        management.abilities.email_rules = Arc::new(
             email_rules::Store::isolated_disk(journal.join("email-rules.json"))
-                .with_ended_agents(ended());
+                .with_ended_agents(ended()),
+        );
         planes.management = Arc::new(management);
         planes.signed_in = Arc::new(
             SignedInDomains::open(self.0.join("browser/signed-in-domains.json"))

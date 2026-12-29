@@ -32,6 +32,8 @@ pub use runtime::error::ModuleError;
 use runtime::replies::{send, send_route_error, send_tool_response, tool_response_frame};
 pub use tool_dispatch::handle_browser_consent_deadline_for_test;
 use tool_dispatch::*;
+#[cfg(test)]
+use website_grants::standing_offer_agent;
 
 mod ability;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -1872,7 +1874,6 @@ async fn revoke_scope(planes: &Planes, conversations: &std::collections::BTreeSe
     for conversation_key in conversations {
         planes
             .management
-            .websites
             .end_browser_conversation(conversation_key)
             .await;
         planes.management.end_conversation(conversation_key);
@@ -2344,17 +2345,19 @@ fn prepare_module(
             ),
         )),
     );
-    let _ = planes
-        .management
-        .abilities
-        .email_computer
-        .set(email_rules::ComputerReader::new(Box::new(
-            login_capture::vault::ClaustrumVault::management(
-                config.connection_file_path.clone(),
-                config.module_id.clone(),
-                "callosum",
-            ),
-        )));
+    let _ =
+        planes
+            .management
+            .abilities
+            .email_computer
+            .reader
+            .set(email_rules::ComputerReader::new(Box::new(
+                login_capture::vault::ClaustrumVault::management(
+                    config.connection_file_path.clone(),
+                    config.module_id.clone(),
+                    "callosum",
+                ),
+            )));
     let fleet = &planes.management.agent_grants().fleet;
     fleet.set_carrier(Arc::new(fleet_permissions::ConnectedDevices::supervised(
         config.connection_file_path.clone(),

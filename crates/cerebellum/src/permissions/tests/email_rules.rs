@@ -8,7 +8,7 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
     let path = scratch.join("journal").join("email-rules.json");
     let (mut planes, grants, _, _) = fixture(corpus_rows());
     let mut management = management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(grants);
-    management.abilities.email_rules = Store::isolated_disk(path.clone());
+    management.abilities.email_rules = Arc::new(Store::isolated_disk(path.clone()));
     planes.management = Arc::new(management);
 
     let self_id = "0123456789abcdef0123456789abcdef";
@@ -108,7 +108,7 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
 async fn block_rules_are_listed_as_standing_denials_and_allow_rules_carry_no_effect() {
     let (mut planes, grants, _, _) = fixture(corpus_rows());
     let mut management = management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(grants);
-    management.abilities.email_rules = Store::default();
+    management.abilities.email_rules = Arc::default();
     planes.management = Arc::new(management);
     let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
     let reviewed = [ReviewedAccount {
@@ -198,7 +198,7 @@ async fn block_rule_with_catalog(
 ) -> (Planes, String) {
     let (mut planes, grants, _, _) = fixture(corpus_rows());
     let mut management = management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(grants);
-    management.abilities.email_rules = Store::default();
+    management.abilities.email_rules = Arc::default();
     planes.management = Arc::new(management);
     planes.consent = Arc::new(crate::cingulate_client::desk::ConsentDesk::new(opener));
     let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();

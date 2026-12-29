@@ -325,20 +325,31 @@ if "cingulate_daemon.rs" in module_sources:
     module_sources.add("cingulate_client/route.rs")
 permission_source_origins = {
     "ability_grants/invocation/commit.rs": ("tool_dispatch/plane.rs",),
+    "agent_grants/agent_names.rs": ("computer_capability/cursor/agent_names.rs",),
+    "ability_access/managed.rs": ("email_rules/computer.rs",),
+    "authorization/address_policy.rs": ("network/address_policy.rs", "browser/document_network.rs"),
+    "authorization/declined_sites.rs": ("browser/login_press.rs",),
+    "authorization/keys.rs": ("browser/keys.rs",),
     "cingulate_client/desk/website/effect.rs": ("browser_consent.rs",),
     "cingulate_client/live_call.rs": ("lib.rs", "browser_consent.rs", "consent_drain.rs"),
+    "computer_capability/hidden_apps.rs": ("computer_grants.rs",),
     "computer_grants/approval_settings.rs": ("settings.rs",),
     "consent_drain/answers.rs": ("consent_drain.rs",),
     "consent_drain/answers/own_cards.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
     "consent_drain/tests/passes.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
+    "consent_card/offer.rs": ("management.rs",),
     "email_rules.rs": ("permissions.rs",),
+    "email_rules/mail_threads.rs": ("mail_threads.rs",),
     "fleet_permissions/budgets.rs": ("budgets.rs",),
     "fleet_permissions/route.rs": ("fleet_permissions/operations.rs",),
     "health_sentences.rs": ("deleted_fonso.rs",),
+    "management.rs": ("browser_consent.rs",),
     "permission_scope/dispatch.rs": ("permission_scope.rs",),
     "permission_scope/key.rs": ("scope_watch.rs",),
     "permissions/revoke.rs": ("permissions.rs",),
     "terminal_arbiter/permission_tests.rs": ("computer_grants/tests.rs",),
+    "website_grants/mod.rs": ("management.rs", "tool_dispatch.rs"),
+    "website_grants/website_offer.rs": ("browser_consent.rs",),
 }
 for path in module_sources & permission_source_origins.keys():
     module_sources.update(permission_source_origins[path])

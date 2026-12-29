@@ -38,7 +38,8 @@ use super::{
     visible::{is_visible, ReadError},
     Details, Found, FullMail, InboxMail, Lookup, MailKey, MailSource, Original, SourceError, State,
 };
-use crate::mail_threads::{note, Threads};
+use crate::email_rules::mail_threads::Threads;
+use crate::mail_threads::note;
 
 #[cfg(target_os = "macos")]
 pub(super) use native::Native;

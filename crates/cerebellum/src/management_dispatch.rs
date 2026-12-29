@@ -913,18 +913,10 @@ pub(super) async fn handle_management_request_observed(
         let opened = planes
             .management
             .websites
-            .open_browser_grant_for_holder(
-                &facts.identity.conversation_key,
-                origins,
-                hazards,
-                severity_tier,
-                true,
-                standing_offer_agent(facts),
-                permission_scope::authorizing_holder(facts).as_ref(),
-            )
+            .open_browser_grant_on(facts, origins, hazards, severity_tier, true)
             .await;
         let (reply, question) = match opened {
-            Ok(opened) => opened,
+            Ok((reply, question)) => (reply, question.map(crate::management::Question::from)),
             Err(crate::website_grants::BrowserGrantRequestError::InvalidOrigins) => {
                 return send_invalid_request_response(
                     writer,
@@ -1073,9 +1065,7 @@ pub(super) async fn handle_management_request_observed(
     };
 
     if let Some(mut question) = question {
-        if let Err(error) =
-            question.bind_holder_for_website_approval(permission_scope::minting_holder(facts))
-        {
+        if let Err(error) = question.bind_for_website_approval(facts) {
             error.apply_to_reply(
                 &mut reply,
                 planes
@@ -1097,15 +1087,11 @@ pub(super) async fn handle_management_request_observed(
             let timing = browser_consent::WebsiteTiming::InAdvance;
             let reach = planes
                 .management
-                .websites
-                .decide_reach(&mut question, session.features());
+                .decide_website_reach(&mut question, session.features());
             Box::pin(reach).await;
-            planes.management.websites.freeze_browser_offer(
-                &mut question,
-                &session,
-                timing,
-                approvals,
-            )?;
+            planes
+                .management
+                .freeze_browser_offer(&mut question, &session, timing, approvals)?;
             browser_consent::raise(
                 &planes.management,
                 &planes.consent,

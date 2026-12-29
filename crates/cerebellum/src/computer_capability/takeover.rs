@@ -816,14 +816,14 @@ where
         let admission = takeover.admission().clone();
         let work = super::quarantine::CallWork::current();
         if let Some(mut busy) = work.bind(&self.serializer.quarantine, &target).await {
-            admission.decorate(&mut busy);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut busy);
             return busy;
         }
         if let Err(mut unconfirmed) = self
             .confirm_held_input_released(capability.capability_id(), management, &work)
             .await
         {
-            admission.decorate(&mut unconfirmed);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut unconfirmed);
             return unconfirmed;
         }
         let mut reply = self
@@ -843,7 +843,7 @@ where
                 consent.timed_worker_scopes,
             )
             .await;
-        admission.decorate(&mut reply);
+        crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
         reply
     }
 

@@ -1135,8 +1135,6 @@ impl GrantAdmission {
     /// The reason goes into `reason` only when the reply does not already
     /// carry one of its own, which would otherwise be overwritten.
     pub fn decorate(&self, reply: &mut Value) {
-        #[cfg(target_os = "linux")]
-        crate::computer_capability::hidden_apps::note_attempt(reply, self.accessibility);
         let (Some(persisted), Some(object)) = (self.persisted.as_ref(), reply.as_object_mut())
         else {
             return;
@@ -1981,7 +1979,7 @@ impl ComputerGrants {
             {
                 let identity = code.identity().map_err(|unreadable| unreadable.refusal())?;
                 return Err(ConsentRefusal::MissingFlowGrant {
-                    detail: json!({"reason":"unattended_flow", "grant":crate::management::encode_grant(json!({"tool":"computer_use", "target":bundle_identity, "signer":identity.designated_requirement, "level":4})), "grant_label":format!("control of {display_name}")}),
+                    detail: json!({"reason":"unattended_flow", "grant":crate::consent_card::offer::encode_grant(json!({"tool":"computer_use", "target":bundle_identity, "signer":identity.designated_requirement, "level":4})), "grant_label":format!("control of {display_name}")}),
                 });
             }
         }

@@ -2532,7 +2532,7 @@ where
                 )
                 .await
             {
-                admission.decorate(&mut refusal);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
                 return PressDone::alone(refusal);
             }
         }
@@ -2557,7 +2557,7 @@ where
         for reply in std::iter::once(&mut done.reply).chain(&mut done.later) {
             work.settle_for_lock(ComputerCapability::PressElement, reply);
         }
-        admission.decorate(&mut done.reply);
+        crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut done.reply);
         done
     }
 
@@ -2631,7 +2631,7 @@ where
             .refuse_if_person_changed(management, &conversation_key, &grant, ActsOn::NamedElement)
             .await
         {
-            admission.decorate(&mut refusal);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
             return refusal;
         }
         let point = image
@@ -2664,7 +2664,7 @@ where
             )
             .await
             .into_reply();
-        admission.decorate(&mut reply);
+        crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
         reply
     }
 
@@ -2740,13 +2740,13 @@ where
                 )
                 .await
             {
-                admission.decorate(&mut refusal);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
                 return refusal;
             }
         }
         let work = super::quarantine::CallWork::current();
         if let Some(mut busy) = work.bind(&self.serializer.quarantine, &grant).await {
-            admission.decorate(&mut busy);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut busy);
             return busy;
         }
         if parsed.mode == WriteMode::ReplaceValue && !self.uses_linux_semantics() {
@@ -2822,7 +2822,7 @@ where
         if let Some(mut refusal) =
             foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
         {
-            admission.decorate(&mut refusal);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
             return refusal;
         }
         let source = self.app_state_source.clone();
@@ -2855,7 +2855,7 @@ where
             .await
         {
             let mut refusal = held.reply();
-            admission.decorate(&mut refusal);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
             return refusal;
         }
         let gate = BadgeGate::new(work.gate_for(&grant), watch);
@@ -2929,7 +2929,7 @@ where
         if let Some(front) = foreground {
             front.fronting.apply(&mut reply);
         }
-        admission.decorate(&mut reply);
+        crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
         reply
     }
 

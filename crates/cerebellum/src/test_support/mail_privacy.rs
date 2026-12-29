@@ -70,8 +70,10 @@ impl Fixture {
             .ability_access_fixture
             .invoke_app_command = Some(fake.driver());
         let computer = ComputerId::from_connected_devices_self(MACHINE.into()).unwrap();
-        management.abilities.email_fixture.self_id = Some(computer.clone());
-        management.abilities.email_rules = email_rules::Store::isolated_disk(rules_file);
+        management
+            .abilities
+            .set_mail_computer_fixture(Some(computer.clone()));
+        management.abilities.email_rules = Arc::new(email_rules::Store::isolated_disk(rules_file));
         management
             .abilities
             .email_rules

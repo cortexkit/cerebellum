@@ -23,15 +23,15 @@ impl CallHold for Held {
 /// Ask for a 30-minute site grant on `management`, answer it at once, and
 /// settle the answer as the in-call wait does. Returns the card's id.
 async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
+    let facts = crate::test_support::head_website_facts("conversation", "test-agent");
     let (_, question) = management
         .websites
-        .open_browser_grant_at_tier(
-            "conversation",
+        .open_browser_grant_on(
+            &facts,
             vec!["http://127.0.0.1:53967".into()],
             vec![HazardClass::CredentialFormSubmit],
             None,
             true,
-            Some("test-agent"),
         )
         .await
         .unwrap();
@@ -47,7 +47,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         Arc::new(Held),
     )
     .unwrap();
-    let subject = question.subject();
+    let subject = question.pending.subject();
     let card =
         GrantCardRequest::website_access_in_advance(&question.body, question.deadline, None, None)
             .unwrap();
@@ -57,7 +57,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         .begin_agent_website(
             &desk,
             live.session(),
-            &question,
+            &question.pending,
             &subject,
             &session.delivered_grant_ids(&card),
         )
@@ -69,7 +69,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         .unwrap();
     management
         .websites
-        .register_agent_website(&question, desk.raised(&id).unwrap(), observed)
+        .register_agent_website(&question.pending, desk.raised(&id).unwrap(), observed)
         .unwrap();
     // Accepted on this computer now, by the clock the grant store reads.
     let store = management.agent_grants();

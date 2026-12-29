@@ -3,39 +3,39 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex as SyncMutex};
 
+use cerebellum_core::identity::AcceptedBindFacts;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use crate::authorization::declined_sites::DeclinedSites;
 use crate::authorization::{
     ActionGrant, GrantStore, HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE,
     OBSERVE,
 };
-use crate::browser::login_press::DeclinedSites;
 use crate::browser_standing_grants::{
     origin_is_public, standing_browser_grant_covers, StandingBrowserGrants, StandingSubject,
     ALL_SITES_SHORT_GRANT_MS,
 };
 use crate::cingulate_client::desk::{ApplyFailed, Ending, NoCard};
 use crate::classification::canonical_grant_origin;
-use crate::fleet_permissions::Enclosed;
-use crate::management::{
+use crate::consent_card::offer::{
     encode_grant, ending_from_answer, note_reachability, previous_request_not_put_to_anyone,
-    PreparedConsent, Question, PHONE_CONSENT_DEADLINE,
+    PHONE_CONSENT_DEADLINE,
 };
+use crate::fleet_permissions::Enclosed;
 
 pub struct Websites {
-    pub(crate) unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
+    unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
 
-    pub(crate) browser_consent: crate::browser_consent::BrowserCards,
-    pub(crate) browser_grants: Arc<Mutex<GrantStore>>,
+    browser_grants: Arc<Mutex<GrantStore>>,
     /// Standing per-agent browser rows; the same store `browser_grants`
     /// consults.
-    pub(crate) standing_browser_grants: Arc<StandingBrowserGrants>,
+    standing_browser_grants: Arc<StandingBrowserGrants>,
     /// What the person said no to on a site card, for the browser plane.
-    pub(crate) declined_sites: Arc<DeclinedSites>,
-    pub(crate) signed_in_domains: Arc<crate::browser_signed_in::SignedInDomains>,
-    pub(crate) pending_browser_grants: SyncMutex<BTreeMap<String, PendingBrowserGrant>>,
-    pub(crate) agent_website_order: SyncMutex<agent_enforcement::WebsiteOrder>,
+    declined_sites: Arc<DeclinedSites>,
+    signed_in_domains: Arc<crate::browser_signed_in::SignedInDomains>,
+    pending_browser_grants: SyncMutex<BTreeMap<String, PendingBrowserGrant>>,
+    agent_website_order: SyncMutex<agent_enforcement::WebsiteOrder>,
 
     /// Browser grant questions that reached no person, by conversation and
     /// the sorted origins asked about, holding the ask id that was never put.
@@ -45,7 +45,7 @@ pub struct Websites {
     /// caller is told to wait for an answer nobody was offered the chance to
     /// give. Not a refusal: the question is still put each time, because a
     /// person who becomes reachable should simply be asked.
-    pub(crate) unreached_browser_grants: SyncMutex<BTreeMap<(String, Vec<String>), String>>,
+    unreached_browser_grants: SyncMutex<BTreeMap<(String, Vec<String>), String>>,
 }
 
 /// The key under which a browser grant question is remembered: the same
@@ -75,6 +75,15 @@ pub(crate) struct PendingBrowserGrant {
     standing_agent: Option<String>,
     /// The page shows one of the person's own network, and the card says so.
     embedded_local_page: bool,
+}
+
+/// A browser permission question before the consent service assigns its id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserQuestion {
+    pub(crate) pending: PendingBrowserGrant,
+    pub ask_id: String,
+    pub body: Value,
+    pub deadline: std::time::Duration,
 }
 
 /// One granting option of the browser site-access card, and what answering
@@ -184,7 +193,79 @@ pub(crate) fn ending_choice(ending: &Ending) -> Option<&str> {
     }
 }
 
+/// Only an admitted primary head may be offered a permanent site grant.
+/// Workers and flows must never borrow a head's minting authority.
+pub(crate) fn standing_offer_agent(facts: &AcceptedBindFacts) -> Option<&str> {
+    matches!(
+        crate::permission_scope::minting_holder(facts),
+        Some(crate::agent_grants::GrantHolder::Head { .. })
+    )
+    .then_some(facts.identity.agent_project_id.as_str())
+}
+
 impl Websites {
+    pub(crate) fn isolated() -> Self {
+        let standing_browser_grants = Arc::new(StandingBrowserGrants::in_memory());
+        let signed_in_domains = Arc::new(crate::browser_signed_in::SignedInDomains::default());
+        let declined_sites = Arc::<DeclinedSites>::default();
+        Self {
+            unified_grants: None,
+            browser_grants: Arc::new(Mutex::new(
+                GrantStore::default()
+                    .with_declined_sites(Arc::clone(&declined_sites))
+                    .with_standing_grants(Arc::clone(&standing_browser_grants))
+                    .with_public_web_baseline(Arc::clone(&signed_in_domains)),
+            )),
+            standing_browser_grants,
+            declined_sites,
+            signed_in_domains,
+            pending_browser_grants: SyncMutex::default(),
+            agent_website_order: SyncMutex::default(),
+            unreached_browser_grants: SyncMutex::default(),
+        }
+    }
+
+    pub(crate) fn use_agent_grants(&mut self, grants: Arc<crate::agent_grants::AgentGrants>) {
+        self.unified_grants = Some(Arc::clone(&grants));
+        self.browser_grants = Arc::new(Mutex::new(
+            GrantStore::default()
+                .with_declined_sites(Arc::clone(&self.declined_sites))
+                .with_standing_grants(Arc::clone(&self.standing_browser_grants))
+                .with_public_web_baseline(Arc::clone(&self.signed_in_domains))
+                .with_agent_grants(grants),
+        ));
+    }
+
+    pub(crate) fn token_grant_answer(
+        &self,
+        agent: &str,
+        grant: &Value,
+        target: &str,
+    ) -> (&'static str, &'static str) {
+        browser_token_grant_answer(
+            &self.standing_browser_grants,
+            &self.signed_in_domains,
+            agent,
+            grant,
+            target,
+        )
+    }
+
+    pub(crate) fn standing_grant_answer(
+        &self,
+        agent: &str,
+        target: &str,
+        level: Option<u64>,
+    ) -> (&'static str, &'static str) {
+        browser_standing_grant_answer(
+            &self.standing_browser_grants,
+            &self.signed_in_domains,
+            agent,
+            target,
+            level,
+        )
+    }
+
     pub(crate) fn unified_agent_grants(&self) -> Option<&Arc<crate::agent_grants::AgentGrants>> {
         self.unified_grants.as_ref()
     }
@@ -236,7 +317,7 @@ impl Websites {
         origins: Vec<String>,
         hazards: Vec<HazardClass>,
         can_raise_card: bool,
-    ) -> Result<(Value, Option<Question>), BrowserGrantRequestError> {
+    ) -> Result<(Value, Option<BrowserQuestion>), BrowserGrantRequestError> {
         self.open_browser_grant_at_tier(
             conversation_key,
             origins,
@@ -261,7 +342,7 @@ impl Websites {
     /// `standing_agent` is the attested agent of a primary session, for which
     /// the card may also offer standing options; `None` offers only this
     /// conversation.
-    pub async fn open_browser_grant_at_tier(
+    async fn open_browser_grant_at_tier(
         &self,
         conversation_key: &str,
         origins: Vec<String>,
@@ -269,7 +350,7 @@ impl Websites {
         severity_tier: Option<u8>,
         can_raise_card: bool,
         standing_agent: Option<&str>,
-    ) -> Result<(Value, Option<Question>), BrowserGrantRequestError> {
+    ) -> Result<(Value, Option<BrowserQuestion>), BrowserGrantRequestError> {
         let holder = standing_agent.map(|agent| crate::agent_grants::GrantHolder::Head {
             agent_id: agent.into(),
         });
@@ -285,10 +366,30 @@ impl Websites {
         .await
     }
 
+    pub(crate) async fn open_browser_grant_on(
+        &self,
+        facts: &AcceptedBindFacts,
+        origins: Vec<String>,
+        hazards: Vec<HazardClass>,
+        severity_tier: Option<u8>,
+        can_raise_card: bool,
+    ) -> Result<(Value, Option<BrowserQuestion>), BrowserGrantRequestError> {
+        self.open_browser_grant_for_holder(
+            &facts.identity.conversation_key,
+            origins,
+            hazards,
+            severity_tier,
+            can_raise_card,
+            standing_offer_agent(facts),
+            crate::permission_scope::authorizing_holder(facts).as_ref(),
+        )
+        .await
+    }
+
     /// Check the call's resolved holder, which can be a scoped worker, rather
     /// than the agent eligible for permanent choices on a new consent card.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn open_browser_grant_for_holder(
+    async fn open_browser_grant_for_holder(
         &self,
         conversation_key: &str,
         origins: Vec<String>,
@@ -297,7 +398,7 @@ impl Websites {
         can_raise_card: bool,
         standing_agent: Option<&str>,
         holder: Option<&crate::agent_grants::GrantHolder>,
-    ) -> Result<(Value, Option<Question>), BrowserGrantRequestError> {
+    ) -> Result<(Value, Option<BrowserQuestion>), BrowserGrantRequestError> {
         let key = browser_grant_key(conversation_key, &origins);
         let (mut reply, question) = self
             .open_browser_grant_with_urgency(
@@ -326,22 +427,21 @@ impl Websites {
     /// [`Self::open_browser_grant_at_tier`] for a browser call that is held
     /// open while the person decides. The agent is blocked on the answer, so
     /// the card is sent at high urgency.
-    pub async fn open_in_call_browser_grant(
+    pub(crate) async fn open_in_call_browser_grant(
         &self,
-        conversation_key: &str,
+        facts: &AcceptedBindFacts,
         origins: Vec<String>,
         hazards: Vec<HazardClass>,
         severity_tier: Option<u8>,
-        standing_agent: Option<&str>,
-    ) -> Result<(Value, Option<Question>), BrowserGrantRequestError> {
+    ) -> Result<(Value, Option<BrowserQuestion>), BrowserGrantRequestError> {
         self.open_browser_grant_with_urgency(
-            conversation_key,
+            &facts.identity.conversation_key,
             origins,
             hazards,
             severity_tier,
             true,
             crate::consent_card::Urgency::High,
-            standing_agent,
+            standing_offer_agent(facts),
             None,
         )
         .await
@@ -358,7 +458,7 @@ impl Websites {
         urgency: crate::consent_card::Urgency,
         standing_agent: Option<&str>,
         holder: Option<&crate::agent_grants::GrantHolder>,
-    ) -> Result<(Value, Option<Question>), BrowserGrantRequestError> {
+    ) -> Result<(Value, Option<BrowserQuestion>), BrowserGrantRequestError> {
         if severity_tier.is_some_and(|tier| {
             !(crate::authorization::OBSERVE..=crate::authorization::MAX_GRANTABLE_TIER)
                 .contains(&tier)
@@ -510,8 +610,8 @@ impl Websites {
             urgency,
             &choices,
         );
-        let question = Question {
-            prepared: PreparedConsent::Browser(pending),
+        let question = BrowserQuestion {
+            pending,
             ask_id: ask_id.clone(),
             body,
             deadline: PHONE_CONSENT_DEADLINE,
@@ -738,25 +838,60 @@ impl Websites {
         conversation_key: &str,
         origins: Vec<String>,
         hazards: Vec<HazardClass>,
-    ) -> Question {
+    ) -> BrowserQuestion {
         let (_, question) = self
             .open_browser_grant(conversation_key, origins, hazards, true)
             .await
             .expect("test browser grant scope is valid");
         let question = question.expect("an elicitable browser grant produces a question");
-        if let PreparedConsent::Browser(pending) = &question.prepared {
-            self.pending_browser_grants
-                .lock()
-                .unwrap()
-                .entry(question.ask_id.as_str().into())
-                .or_insert_with(|| pending.clone());
-        }
+        self.record_prepared(&question.ask_id, &question.pending);
         question
     }
 
     /// How many browser grant questions are still waiting to be settled.
     pub async fn browser_grant_pending_count(&self) -> usize {
         self.pending_browser_grants.lock().unwrap().len()
+    }
+
+    pub(crate) fn record_prepared(&self, id: &str, pending: &PendingBrowserGrant) {
+        self.pending_browser_grants
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_insert_with(|| pending.clone());
+    }
+
+    pub(crate) fn withdraw_pending(&self, id: &str) -> bool {
+        let removed = self
+            .pending_browser_grants
+            .lock()
+            .unwrap()
+            .remove(id)
+            .is_some();
+        if removed {
+            self.forget_agent_website(id);
+        }
+        removed
+    }
+
+    pub(crate) fn rekey_pending(&self, old: &str, new: Option<&str>) {
+        let mut pending = self.pending_browser_grants.lock().unwrap();
+        if let Some(record) = pending.remove(old) {
+            if let Some(new) = new {
+                pending.insert(new.into(), record);
+            }
+        }
+        drop(pending);
+        self.forget_agent_website(old);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_subject(&self, id: &str) -> Option<String> {
+        self.pending_browser_grants
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(PendingBrowserGrant::subject)
     }
 
     pub async fn browser_grant_count(&self) -> usize {
@@ -799,7 +934,11 @@ impl Websites {
     /// For a conversation whose session scope ended. An ordinary route close
     /// does not come here: browser grants outlive a route, and a session that
     /// reconnects keeps them.
-    pub async fn end_browser_conversation(&self, conversation_key: &str) {
+    pub async fn end_browser_conversation(
+        &self,
+        conversation_key: &str,
+        forget: &(dyn Fn(&[String]) + Sync),
+    ) {
         let mut over = Vec::new();
         self.pending_browser_grants
             .lock()
@@ -811,7 +950,9 @@ impl Websites {
                 }
                 !ends
             });
-        self.browser_consent.forget(&over);
+        // Forgetting may inspect pending questions. Release their lock first,
+        // but keep the ordering records until the caller has forgotten the cards.
+        forget(&over);
         self.agent_website_order
             .lock()
             .unwrap()
@@ -1105,7 +1246,7 @@ mod tests {
         plane: &ManagementPlane,
         origins: &[&str],
         can_raise_card: bool,
-    ) -> (Value, Option<Question>) {
+    ) -> (Value, Option<BrowserQuestion>) {
         plane
             .websites
             .open_browser_grant_for_holder(
@@ -1272,7 +1413,7 @@ mod tests {
 
     async fn answer_browser_grant(
         plane: &ManagementPlane,
-        question: &Question,
+        question: &BrowserQuestion,
         choice: BrowserGrantChoice,
     ) -> u64 {
         use crate::cingulate_client::card::GrantCardRequest;
@@ -1300,7 +1441,7 @@ mod tests {
             Arc::new(Held),
         )
         .unwrap();
-        let subject = question.subject();
+        let subject = question.pending.subject();
         let card = GrantCardRequest::website_access_in_advance(
             &question.body,
             question.deadline,
@@ -1314,7 +1455,7 @@ mod tests {
             .begin_agent_website(
                 &desk,
                 live.session(),
-                question,
+                &question.pending,
                 &subject,
                 &session.delivered_grant_ids(&card),
             )
@@ -1326,7 +1467,7 @@ mod tests {
             .unwrap();
         plane
             .websites
-            .register_agent_website(question, desk.raised(&id).unwrap(), observed)
+            .register_agent_website(&question.pending, desk.raised(&id).unwrap(), observed)
             .unwrap();
         let choice_id = choice.option_id();
         let answered_at_ms = plane.agent_grants().now_ms();
@@ -1361,6 +1502,87 @@ mod tests {
             BrowserGrantSettlement::Granted(choice)
         );
         answered_at_ms
+    }
+
+    #[tokio::test]
+    async fn closing_the_conversation_forgets_pending_cards_before_clearing_order() {
+        use crate::cingulate_client::{
+            card::GrantCardRequest,
+            desk::ConsentDesk,
+            double::{Reply, ScriptedCingulate},
+            live_call::LiveCall,
+            wire,
+        };
+        use crate::computer_grants::AlwaysOpenRoute;
+
+        let plane = browser_report_plane();
+        let websites = &plane.websites;
+        let facts = crate::test_support::head_website_facts("conversation", "head")
+            .with_scope(Some(crate::computer_grants::tests::stamp("head")));
+        let (_, question) = websites
+            .open_browser_grant_on(
+                &facts,
+                vec!["https://example.com".into()],
+                vec![],
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let question = question.unwrap();
+        let peer = ScriptedCingulate::new();
+        peer.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":"open"})),
+        );
+        let desk = ConsentDesk::new(Arc::new(peer));
+        let clock = cerebellum_core::clock::FakeClock::new();
+        let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
+        let guard = Arc::new(timing.enter(&clock));
+        let live = LiveCall::from_accepted(&facts, &guard, Arc::new(AlwaysOpenRoute)).unwrap();
+        let mut session = desk.session(&live).await.unwrap();
+        let subject = question.pending.subject();
+        let card = GrantCardRequest::website_access_in_advance(
+            &question.body,
+            question.deadline,
+            None,
+            None,
+        )
+        .unwrap();
+        let observed = websites
+            .begin_agent_website(
+                &desk,
+                live.session(),
+                &question.pending,
+                &subject,
+                &session.delivered_grant_ids(&card),
+            )
+            .unwrap()
+            .unwrap();
+        let id = session
+            .raise_grant(card, &subject, plane.agent_grants(), false)
+            .await
+            .unwrap();
+        websites
+            .register_agent_website(&question.pending, desk.raised(&id).unwrap(), observed)
+            .unwrap();
+        assert!(websites.browser_grant_question_open(&id).await);
+
+        let forgot = std::sync::atomic::AtomicBool::new(false);
+        websites
+            .end_browser_conversation("conversation", &|ids| {
+                assert_eq!(ids, &[id.clone()]);
+                assert!(!websites
+                    .pending_browser_grants
+                    .try_lock()
+                    .unwrap()
+                    .contains_key(&id));
+                assert!(websites.agent_website_order.lock().unwrap().has_card(&id));
+                forgot.store(true, std::sync::atomic::Ordering::Relaxed);
+            })
+            .await;
+        assert!(forgot.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!websites.agent_website_order.lock().unwrap().has_card(&id));
     }
 
     #[tokio::test]
@@ -1643,7 +1865,9 @@ mod tests {
                 .await
                 .unwrap();
             let question = question.unwrap();
-            plane.record_prepared_consent(&question, &question.ask_id);
+            plane
+                .websites
+                .record_prepared(&question.ask_id, &question.pending);
             if allowed {
                 answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes)
                     .await;
@@ -1677,7 +1901,9 @@ mod tests {
             .unwrap();
         assert_eq!(reply["outcome"], "consent_pending");
         let question = question.unwrap();
-        plane.record_prepared_consent(&question, &question.ask_id);
+        plane
+            .websites
+            .record_prepared(&question.ask_id, &question.pending);
         assert!(
             plane
                 .websites
@@ -1707,15 +1933,10 @@ mod tests {
     async fn only_a_browser_grant_held_in_call_is_sent_at_high_urgency() {
         let plane = plane(TargetResolution::NotRunning);
         let origins = vec!["https://example.com".to_string()];
+        let facts = crate::test_support::head_website_facts("conversation", "");
         let (_, held) = plane
             .websites
-            .open_in_call_browser_grant(
-                "conversation",
-                origins.clone(),
-                vec![],
-                Some(OBSERVE),
-                None,
-            )
+            .open_in_call_browser_grant(&facts, origins.clone(), vec![], Some(OBSERVE))
             .await
             .unwrap();
         let (_, ahead) = plane

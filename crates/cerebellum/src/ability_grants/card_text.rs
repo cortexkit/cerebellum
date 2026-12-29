@@ -20,7 +20,7 @@ use cerebellum_core::peer_route::Opener;
 use super::{LinuxIdentity, MacosIdentity, WindowsIdentity};
 use crate::{
     ability_catalog::wording::{acts_sentence, audit_sentence},
-    computer_capability::cursor::agent_names::Names,
+    agent_grants::agent_names::Names,
     consent_card::{
         words::{Ability, EVERY_MAILBOX},
         Fonso, Name, Phrase, Said,

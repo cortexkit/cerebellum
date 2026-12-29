@@ -31,8 +31,7 @@ fn rig_for(fake: &Fake, preview_once: bool) -> Fixture {
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .email_fixture
-        .self_id = ComputerId::from_connected_devices_self(MACHINE.into());
+        .set_mail_computer_fixture(ComputerId::from_connected_devices_self(MACHINE.into()));
     f.service.report_features(Some(CingulateFeatures {
         transient_preview_once: preview_once,
         ..Default::default()

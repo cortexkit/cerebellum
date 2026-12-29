@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
 use cerebellum_core::peer_route::Opener;
 
@@ -65,34 +65,10 @@ impl ComputerReader {
     }
 }
 
-/// The id of this computer in a test, in place of what Connected Devices says.
-#[cfg(any(test, app_commands_test_support))]
-#[derive(Default)]
-pub(crate) struct Fixture {
-    pub(crate) self_id: Option<ComputerId>,
-    /// What it is from now on, in place of `self_id`.
-    #[cfg(test)]
-    pub(crate) self_now: std::sync::Mutex<Option<Option<ComputerId>>>,
-}
-
 pub(crate) async fn computer_self_on(
-    management: &crate::management::ManagementPlane,
+    reader: &OnceLock<ComputerReader>,
 ) -> Result<ComputerId, ComputerUnavailable> {
-    #[cfg(test)]
-    if let Some(now) = &*management.abilities.email_fixture.self_now.lock().unwrap() {
-        return now.clone().ok_or(ComputerUnavailable);
-    }
-    #[cfg(any(test, app_commands_test_support))]
-    if let Some(id) = &management.abilities.email_fixture.self_id {
-        return Ok(id.clone());
-    }
-    management
-        .abilities
-        .email_computer
-        .get()
-        .ok_or(ComputerUnavailable)?
-        .read()
-        .await
+    reader.get().ok_or(ComputerUnavailable)?.read().await
 }
 
 fn decode(bytes: &[u8]) -> Result<ComputerId, ComputerUnavailable> {

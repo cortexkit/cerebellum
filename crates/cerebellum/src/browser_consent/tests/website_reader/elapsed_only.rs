@@ -419,22 +419,11 @@ async fn check_revoke_before_profile_settlement(choice: BrowserGrantChoice, oper
     assert_eq!(fixture.effect("pending"), Some(WebsiteEffect::NotApplied));
 
     let facts = fixture.planes.routes.get(4, 1).unwrap();
-    let holder = GrantHolder::Head {
-        agent_id: "browser-tests".into(),
-    };
     let (_, question) = fixture
         .planes
         .management
         .websites
-        .open_browser_grant_for_holder(
-            &facts.identity.conversation_key,
-            vec![SITE.into()],
-            vec![],
-            Some(3),
-            true,
-            Some("browser-tests"),
-            Some(&holder),
-        )
+        .open_browser_grant_on(&facts, vec![SITE.into()], vec![], Some(3), true)
         .await
         .unwrap();
     assert!(question.is_some(), "the next request must ask again");

@@ -49,6 +49,15 @@ pub(crate) fn app_might_be_open(remedy: &str) -> bool {
     remedy == APP_MAY_BE_HIDDEN
 }
 
+pub(crate) fn decorate_grant(
+    admission: &crate::computer_grants::GrantAdmission,
+    reply: &mut serde_json::Value,
+) {
+    #[cfg(target_os = "linux")]
+    note_attempt(reply, admission.accessibility);
+    admission.decorate(reply);
+}
+
 #[cfg(target_os = "linux")]
 const STILL_OFF: &str = "The desktop's accessibility support is still off. To switch it on, the person runs `gsettings set org.gnome.desktop.interface toolkit-accessibility true` once in a terminal, then closes the app and opens it again.";
 #[cfg(target_os = "linux")]

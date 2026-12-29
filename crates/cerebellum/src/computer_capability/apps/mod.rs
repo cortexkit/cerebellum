@@ -899,7 +899,7 @@ impl Apps {
                     "bundle_identity": bundle_identity,
                     "pid": grant.pid,
                 });
-                admission.decorate(&mut reply);
+                crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
                 reply
             }
             Err(refusal) => {

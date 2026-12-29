@@ -1,7 +1,7 @@
 //! The address policy that tells public addresses from local ones, and the
 //! reading of URLs. Neither opens a socket or asks a resolver.
 
-pub mod address_policy;
+pub use crate::authorization::address_policy;
 pub mod url;
 
 pub use address_policy::{

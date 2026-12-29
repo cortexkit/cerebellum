@@ -12,8 +12,8 @@ use cerebellum_macos::{
 };
 
 use crate::{
+    email_rules::mail_threads::Threads,
     mail_restart::{Contents, Mail, Process, Quit},
-    mail_threads::Threads,
 };
 
 use super::{native::Native, Adapter};

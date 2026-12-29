@@ -3,6 +3,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
+pub(crate) mod offer;
 pub(crate) mod words;
 pub(crate) use words::{Fonso, Name, Phrase, Said};
 

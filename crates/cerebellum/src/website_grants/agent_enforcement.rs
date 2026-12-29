@@ -2,6 +2,7 @@
 //! grant. The original caller or a later session call reading Cingulate's
 //! answers must apply the answer to that same holder, not to the later caller.
 
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -17,27 +18,25 @@ use crate::cingulate_client::desk::{
 use crate::cingulate_client::live_call::SessionKey;
 use crate::cingulate_client::wire::{CardState, Record};
 use crate::fleet_permissions::{Enclosed, WebsiteChoice};
-use crate::management::{PreparedConsent, Question};
 use crate::permission_cards::website_subject::{
     answer_terms, frozen_terms, website_parts, without_device_check, WebsiteAnswerTerms,
     WebsiteGrantTerms,
 };
+use cerebellum_core::identity::AcceptedBindFacts;
 
-impl Question {
+impl PendingBrowserGrant {
     pub(crate) fn matches_delivered_browser_grants(&self, ids: &[String]) -> bool {
-        !matches!(&self.prepared, PreparedConsent::Browser(pending)
-            if pending.frozen_subject.is_some() && pending.grant_ids() != ids)
+        self.frozen_subject.is_none() || self.grant_ids() == ids
     }
 
     #[cfg(test)]
     pub(crate) fn freeze_browser_fixture(
         &mut self,
+        body: &mut Value,
         offer: crate::website_access::WebsiteAccessOffer,
         choices: Vec<BrowserGrantChoice>,
     ) {
-        let PreparedConsent::Browser(pending) = &mut self.prepared else {
-            panic!("expected a browser question");
-        };
+        let pending = self;
         pending.severity = offer.severity();
         pending.disclosed_hazards = offer.hazards().iter().copied().collect();
         pending.choices = choices;
@@ -53,7 +52,7 @@ impl Question {
             )
             .unwrap(),
         );
-        self.body = super::website_offer::requested_question(
+        *body = super::website_offer::requested_question(
             &pending.authorized_origins,
             &pending.disclosed_hazards,
             pending.severity,
@@ -62,41 +61,45 @@ impl Question {
         );
     }
 
-    #[cfg(test)]
-    pub(crate) fn bind_holder(
+    pub(crate) fn bind_for_website_approval(
         &mut self,
-        holder: Option<GrantHolder>,
+        body: &mut Value,
+        facts: &AcceptedBindFacts,
     ) -> Result<(), crate::permission_cards::GrantCardRefusal> {
-        self.bind_holder_for_website_approval(holder)
+        self.bind_holder(body, crate::permission_scope::minting_holder(facts))
     }
 
-    pub(crate) fn bind_holder_for_website_approval(
+    fn bind_holder(
         &mut self,
+        body: &mut Value,
         holder: Option<GrantHolder>,
     ) -> Result<(), crate::permission_cards::GrantCardRefusal> {
-        if let PreparedConsent::Browser(pending) = &mut self.prepared {
-            pending.holder = holder;
-            pending.choices = crate::permission_cards::browser_choices(
-                &pending.authorized_origins,
-                &pending.disclosed_hazards,
-                pending.severity,
-                pending.holder.as_ref(),
-                pending.can_record,
-            );
-            self.body = super::website_offer::requested_question(
-                &pending.authorized_origins,
-                &pending.disclosed_hazards,
-                pending.severity,
-                if self.body["params"]["urgency"] == "normal" {
-                    crate::consent_card::Urgency::Normal
-                } else {
-                    crate::consent_card::Urgency::High
-                },
-                &pending.choices,
-            );
-            crate::permission_cards::require_grant_choice(&self.body, pending.holder.as_ref())?;
-        }
-        Ok(())
+        let pending = self;
+        pending.holder = holder;
+        pending.choices = crate::permission_cards::browser_choices(
+            &pending.authorized_origins,
+            &pending.disclosed_hazards,
+            pending.severity,
+            pending.holder.as_ref(),
+            pending.can_record,
+        );
+        let urgency = if body["params"]["urgency"] == "normal" {
+            crate::consent_card::Urgency::Normal
+        } else {
+            crate::consent_card::Urgency::High
+        };
+        *body = super::website_offer::requested_question(
+            &pending.authorized_origins,
+            &pending.disclosed_hazards,
+            pending.severity,
+            urgency,
+            &pending.choices,
+        );
+        crate::permission_cards::require_grant_choice(body, pending.holder.as_ref())
+    }
+
+    pub(crate) fn first_origin(&self) -> Option<&str> {
+        self.authorized_origins.first().map(String::as_str)
     }
 }
 
@@ -310,6 +313,11 @@ pub(crate) struct WebsiteOrder {
 }
 
 impl WebsiteOrder {
+    #[cfg(test)]
+    pub(super) fn has_card(&self, id: &str) -> bool {
+        self.registered.contains_key(id)
+    }
+
     pub(crate) fn forget(&mut self, id: &str) {
         self.registered.remove(id);
     }
@@ -343,13 +351,11 @@ impl Websites {
         &self,
         desk: &ConsentDesk,
         session: &SessionKey,
-        question: &Question,
+        pending: &PendingBrowserGrant,
         subject: &str,
         grant_ids: &[String],
     ) -> Result<Option<WebsiteObservation>, Ending> {
-        let (Some(store), PreparedConsent::Browser(pending)) =
-            (&self.unified_grants, &question.prepared)
-        else {
+        let Some(store) = &self.unified_grants else {
             return Ok(None);
         };
         let holder = pending.holder.as_ref().ok_or(Ending::DeliveryFailed)?;
@@ -425,13 +431,10 @@ impl Websites {
 
     pub(crate) fn register_agent_website(
         &self,
-        question: &Question,
+        pending: &PendingBrowserGrant,
         card: RaisedCard,
         observed: WebsiteObservation,
     ) -> Result<(), Ending> {
-        let PreparedConsent::Browser(pending) = &question.prepared else {
-            return Err(Ending::DeliveryFailed);
-        };
         if card.applied
             || card.lifecycle.ended
             || card.lifecycle.answer_lost
@@ -576,10 +579,7 @@ impl Websites {
         true
     }
 
-    pub(crate) fn same_browser_offer(&self, question: &Question, id: &str) -> bool {
-        let PreparedConsent::Browser(incoming) = &question.prepared else {
-            return true;
-        };
+    pub(crate) fn same_browser_offer(&self, incoming: &PendingBrowserGrant, id: &str) -> bool {
         self.pending_browser_grants
             .lock()
             .unwrap()

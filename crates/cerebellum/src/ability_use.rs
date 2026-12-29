@@ -67,7 +67,8 @@ pub(crate) struct Services<'a> {
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
     pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
     pub(crate) mail_address: &'a Option<Arc<crate::mail_address::MailWorker>>,
-    pub(crate) management: &'a Arc<crate::management::ManagementPlane>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
     pub(crate) permission_setup: &'a Arc<crate::permission_setup::Signals>,
     pub(crate) routes: &'a Arc<crate::RouteBindings>,
     pub(crate) consent_context: Box<ConsentContext<'a>>,
@@ -324,12 +325,7 @@ pub(super) async fn handle<'a, 'services>(
         );
     }
     #[cfg(test)]
-    if let Some(hook) = &planes
-        .management
-        .abilities
-        .ability_access_fixture
-        .audit_written
-    {
+    if let Some(hook) = &planes.lookup.abilities.ability_access_fixture.audit_written {
         hook();
     }
     #[cfg(test)]
@@ -480,7 +476,7 @@ impl Call<'_, '_> {
         }
         let store = self
             .planes
-            .management
+            .lookup
             .abilities
             .ability_grants
             .as_ref()
@@ -663,7 +659,7 @@ impl Call<'_, '_> {
             self.cancel.clone(),
         )?;
         crate::grant_enforcement::track_invocation(&guard);
-        if self.planes.management.abilities.abilities.platform
+        if self.planes.lookup.abilities.abilities.platform
             == cerebellum_ability::tokens::Platform::MacOs
         {
             if let values::PreparedInput::Native(call) = &prepared {
@@ -731,7 +727,7 @@ impl Call<'_, '_> {
             values::PreparedInput::Native(call) => {
                 let result = self
                     .planes
-                    .management
+                    .lookup
                     .abilities
                     .abilities
                     .read_guarded(self.gate.clone(), call, guard, || {
@@ -848,7 +844,7 @@ impl Call<'_, '_> {
         )
         .await
         .map_err(|error| pick_refusal(error).map_or(Failure::Stopped, Failure::Reply))?;
-        let name = match self.planes.management.abilities.ability_fleet_identity() {
+        let name = match self.planes.lookup.abilities.ability_fleet_identity() {
             Some(fleet) => fleet.name(agent).await,
             None => None,
         };

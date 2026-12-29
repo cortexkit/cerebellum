@@ -12,26 +12,20 @@
 //! the grants of every agent is Approvals' work, see [`crate::permissions`].
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 
 use cerebellum_computer::app_state::session::AppStateSessions;
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
 
 use crate::ability_access::managed::Abilities;
-use crate::authorization::GrantStore;
-use crate::browser::login_press::DeclinedSites;
-use crate::browser_standing_grants::StandingBrowserGrants;
 use crate::cingulate_client::desk::Ending;
 use crate::classification::canonical_grant_origin;
 use crate::computer_capability::apps::{Apps, TargetResolver};
 use crate::computer_grants::ComputerGrants;
 use crate::profile::managed::{PendingLaunchRecoveryClear, PendingProfileRootRebind, Profiles};
 use crate::profile::ProfileLifecycle;
-use crate::website_grants::{
-    browser_standing_grant_answer, browser_token_grant_answer, PendingBrowserGrant, Websites,
-};
+use crate::website_grants::{BrowserQuestion, PendingBrowserGrant, Websites};
 
 #[cfg(test)]
 pub(crate) use crate::profile::managed::{launch_recovery_clear_question, sample_rebind_question};
@@ -106,64 +100,18 @@ pub fn call_limits(method: &str) -> Option<&'static crate::budgets::ManagementLi
         .find(|limits| limits.method == method)
 }
 
-/// How long a question the person usually answers from a phone may stay open:
-/// a browser grant, or re-identifying the profile root.
-///
-/// Both are scoped decisions that change nothing until answered, and the agent
-/// is only waiting, so the deadline is sized to how long a person takes to
-/// notice a phone prompt rather than to a desk session. Measured: an operator
-/// answered a grant after about 12 minutes, after a 5-minute deadline had
-/// already expired it.
-pub(crate) const PHONE_CONSENT_DEADLINE: Duration = Duration::from_secs(30 * 60);
+pub(crate) use crate::consent_card::offer::{
+    encode_grant, ending_from_answer, note_reachability, previous_request_not_put_to_anyone,
+    PHONE_CONSENT_DEADLINE,
+};
 
 /// The state a management route needs.
 pub struct ManagementPlane {
     pub apps: Apps,
     pub websites: Websites,
+    pub(crate) browser_cards: crate::browser_consent::BrowserCards,
     pub profiles: Profiles,
     pub abilities: Abilities,
-}
-
-/// What a consent question settled by `ask_id` is reported as on the next
-/// request for the same thing, when the carrier said it could put the question
-/// to nobody. The remedy deliberately does not say to wait or to ask again:
-/// the new question goes out anyway, and it reaches nobody either until the
-/// caller's consent route can reach a person.
-pub(crate) fn previous_request_not_put_to_anyone(ask_id: &str) -> Value {
-    json!({
-        "ask_id": ask_id,
-        "disposition": "not_put_to_anyone",
-        "remedy": "the previous question was shown to no one; this one is put the same way and reaches no one either until the caller's consent route can put it to a person",
-    })
-}
-
-/// Note how a consent question about `key` ended, for the next request about
-/// the same thing. Only a question nobody was shown is remembered. Any ending
-/// that shows a person was reached (an answer, or silence from someone who was
-/// asked) clears an earlier note, since it is now stale. A question that could
-/// not be sent, or one withdrawn before it ended, says nothing about whether a
-/// person is reachable, so it leaves the note as it was.
-pub(crate) fn note_reachability<K: Ord>(
-    unreached: &SyncMutex<BTreeMap<K, String>>,
-    key: K,
-    ask_id: &str,
-    ending: Option<&Ending>,
-) {
-    match ending {
-        Some(Ending::NotPutToAnyone) => {
-            unreached.lock().unwrap().insert(key, ask_id.to_string());
-        }
-        Some(Ending::Granted { .. } | Ending::Declined { .. } | Ending::NoAnswer) => {
-            unreached.lock().unwrap().remove(&key);
-        }
-        Some(Ending::DeliveryFailed | Ending::Withdrawn | Ending::NoCard(_)) | None => {}
-    }
-}
-
-pub(crate) fn ending_from_answer(answer: &Value) -> Ending {
-    Ending::Granted {
-        choice_id: answer["decision"].as_str().unwrap_or_default().to_string(),
-    }
 }
 
 impl ManagementPlane {
@@ -171,16 +119,9 @@ impl ManagementPlane {
         // A store without the person's files. With them it was joined before the
         // records were looked at, and that stays.
         grants.fleet.publish_mail_to(&self.abilities.email_rules);
-        self.websites.unified_grants = Some(Arc::clone(&grants));
         self.apps.computer_grants =
             Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::clone(&grants)));
-        self.websites.browser_grants = Arc::new(Mutex::new(
-            GrantStore::default()
-                .with_declined_sites(Arc::clone(&self.websites.declined_sites))
-                .with_standing_grants(Arc::clone(&self.websites.standing_browser_grants))
-                .with_public_web_baseline(Arc::clone(&self.websites.signed_in_domains))
-                .with_agent_grants(grants),
-        ));
+        self.websites.use_agent_grants(grants);
         self
     }
 
@@ -200,20 +141,15 @@ impl ManagementPlane {
         resolver: Arc<dyn TargetResolver>,
         computer_grants: Arc<ComputerGrants>,
     ) -> Self {
-        let standing_browser_grants = Arc::new(StandingBrowserGrants::in_memory());
-        let signed_in_domains = Arc::new(crate::browser_signed_in::SignedInDomains::default());
-        let declined_sites = Arc::<DeclinedSites>::default();
         Self {
             abilities: Abilities {
                 abilities: crate::ability::AbilityPlane::default(),
                 ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
-                email_rules: crate::email_rules::Store::default(),
-                email_computer: OnceLock::new(),
-                #[cfg(any(test, app_commands_test_support))]
-                email_fixture: Default::default(),
+                email_rules: Default::default(),
+                email_computer: Default::default(),
                 #[cfg(feature = "test-support")]
                 ability_package_folder: None,
-                ability_fleet_identity: OnceLock::new(),
+                ability_fleet_identity: Default::default(),
                 #[cfg(any(test, app_commands_test_support))]
                 ability_access_fixture: Default::default(),
             },
@@ -223,22 +159,8 @@ impl ManagementPlane {
                 resolver,
                 names_check: Arc::default(),
             },
-            websites: Websites {
-                unified_grants: None,
-                browser_consent: crate::browser_consent::BrowserCards::default(),
-                browser_grants: Arc::new(Mutex::new(
-                    GrantStore::default()
-                        .with_declined_sites(Arc::clone(&declined_sites))
-                        .with_standing_grants(Arc::clone(&standing_browser_grants))
-                        .with_public_web_baseline(Arc::clone(&signed_in_domains)),
-                )),
-                standing_browser_grants,
-                declined_sites,
-                signed_in_domains,
-                pending_browser_grants: SyncMutex::new(BTreeMap::new()),
-                agent_website_order: SyncMutex::default(),
-                unreached_browser_grants: SyncMutex::new(BTreeMap::new()),
-            },
+            websites: Websites::isolated(),
+            browser_cards: crate::browser_consent::BrowserCards::default(),
             profiles: Profiles::new(),
         }
     }
@@ -260,7 +182,11 @@ impl ManagementPlane {
                         grant["subject"]["origin"].as_str().map(str::to_owned).unwrap_or_else(|| format!("https://{}", grant["subject"]["domain"].as_str().unwrap()))
                     } else { grant["target"].as_str().unwrap().to_owned() };
                     let (verdict, reason) = if tool == "browser_use" {
-                        if self.websites.unified_grants.is_some() { self.websites.agent_browser_answer(self.agent_grants(), &request.agent_id, &target, grant["level"].as_u64(), grant["subject"]["domain"].as_str()) } else { browser_token_grant_answer(&self.websites.standing_browser_grants, &self.websites.signed_in_domains, &request.agent_id, grant, &target) }
+                        if self.websites.unified_agent_grants().is_some() {
+                            self.websites.agent_browser_answer(self.agent_grants(), &request.agent_id, &target, grant["level"].as_u64(), grant["subject"]["domain"].as_str())
+                        } else {
+                            self.websites.token_grant_answer(&request.agent_id, grant, &target)
+                        }
                     } else if self.apps.computer_grants.has_exact_standing_app_grant(&request.agent_id, &target, grant["signer"].as_str().unwrap()) {
                         ("yes", "standing_grant")
                     } else { ("would_ask", "no_standing_grant") };
@@ -279,14 +205,11 @@ impl ManagementPlane {
                 let (verdict, reason) = if !valid {
                     ("no", "invalid_target")
                 } else if item.tool == "browser_use" {
-                    if self.websites.unified_grants.is_some() { self.websites.agent_browser_answer(self.agent_grants(), &request.agent_id, target, item.level, None) } else {
-                    browser_standing_grant_answer(
-                        &self.websites.standing_browser_grants,
-                        &self.websites.signed_in_domains,
-                        &request.agent_id,
-                        target,
-                        item.level,
-                    ) }
+                    if self.websites.unified_agent_grants().is_some() {
+                        self.websites.agent_browser_answer(self.agent_grants(), &request.agent_id, target, item.level, None)
+                    } else {
+                        self.websites.standing_grant_answer(&request.agent_id, target, item.level)
+                    }
                 } else if self
                     .apps.computer_grants
                     .has_standing_app_grant(&request.agent_id, target)
@@ -317,21 +240,18 @@ impl ManagementPlane {
             .end_conversation(conversation_key);
     }
 
+    pub(crate) async fn end_browser_conversation(&self, conversation_key: &str) {
+        self.websites
+            .end_browser_conversation(conversation_key, &|ids| self.browser_cards.forget(ids))
+            .await;
+    }
+
     /// Close the consent question `ask_id`, whichever plane asked it, so an
     /// answer that arrives afterwards writes no grant. Returns whether a
     /// question was open. Ask ids are unique across both planes.
     pub async fn withdraw_consent_question(&self, ask_id: &str) -> bool {
         let computer = self.apps.computer_grants.withdraw_question_by_id(ask_id);
-        let browser = self
-            .websites
-            .pending_browser_grants
-            .lock()
-            .unwrap()
-            .remove(ask_id)
-            .is_some();
-        if browser {
-            self.websites.forget_agent_website(ask_id);
-        }
+        let browser = self.websites.withdraw_pending(ask_id);
         computer || browser
     }
 
@@ -348,12 +268,7 @@ impl ManagementPlane {
     pub(crate) fn record_prepared_consent(&self, question: &Question, id: &str) {
         match &question.prepared {
             PreparedConsent::Browser(pending) => {
-                self.websites
-                    .pending_browser_grants
-                    .lock()
-                    .unwrap()
-                    .entry(id.into())
-                    .or_insert_with(|| pending.clone());
+                self.websites.record_prepared(id, pending);
             }
             PreparedConsent::Rebind(pending) => {
                 self.profiles
@@ -380,13 +295,9 @@ impl ManagementPlane {
     ) -> Option<String> {
         use crate::cingulate_client::{card::CardKind, subject};
         match kind {
-            CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => self
-                .websites
-                .pending_browser_grants
-                .lock()
-                .unwrap()
-                .get(ask_id)
-                .map(PendingBrowserGrant::subject),
+            CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => {
+                self.websites.pending_subject(ask_id)
+            }
             CardKind::ProfileReidentification => self
                 .profiles
                 .pending_profile_root_rebinds
@@ -427,12 +338,7 @@ impl ManagementPlane {
         use crate::cingulate_client::card::CardKind;
         match kind {
             CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => {
-                rekey(&self.websites.pending_browser_grants, old, new);
-                self.websites
-                    .agent_website_order
-                    .lock()
-                    .unwrap()
-                    .forget(old);
+                self.websites.rekey_pending(old, new);
             }
             CardKind::ProfileReidentification => {
                 rekey(&self.profiles.pending_profile_root_rebinds, old, new)
@@ -442,6 +348,36 @@ impl ManagementPlane {
             }
             _ => {}
         }
+    }
+
+    pub(crate) async fn decide_website_reach(
+        &self,
+        question: &mut Question,
+        features: Option<crate::cingulate_client::features::CingulateFeatures>,
+    ) {
+        if let PreparedConsent::Browser(pending) = &mut question.prepared {
+            self.websites.decide_reach(pending, features).await;
+        }
+    }
+
+    pub(crate) fn freeze_browser_offer(
+        &self,
+        question: &mut Question,
+        session: &crate::cingulate_client::desk::DeskSession<'_>,
+        timing: crate::website_grants::website_offer::WebsiteTiming,
+        approvals: crate::computer_grants::ApprovalSettings,
+    ) -> Result<(), Ending> {
+        let PreparedConsent::Browser(pending) = &mut question.prepared else {
+            return Ok(());
+        };
+        self.websites.freeze_browser_offer(
+            pending,
+            &mut question.body,
+            question.deadline,
+            session,
+            timing,
+            approvals,
+        )
     }
 }
 /// A permission snapshot not yet filed under a consent-service card id.
@@ -461,7 +397,68 @@ pub struct Question {
     pub deadline: Duration,
 }
 
+impl From<BrowserQuestion> for Question {
+    fn from(browser: BrowserQuestion) -> Self {
+        Self {
+            prepared: PreparedConsent::Browser(browser.pending),
+            ask_id: browser.ask_id,
+            body: browser.body,
+            deadline: browser.deadline,
+        }
+    }
+}
+
 impl Question {
+    pub(crate) fn browser(&self) -> Option<&PendingBrowserGrant> {
+        match &self.prepared {
+            PreparedConsent::Browser(pending) => Some(pending),
+            PreparedConsent::Rebind(_) | PreparedConsent::Clear(_) => None,
+        }
+    }
+
+    pub(crate) fn bind_for_website_approval(
+        &mut self,
+        facts: &crate::AcceptedBindFacts,
+    ) -> Result<(), crate::permission_cards::GrantCardRefusal> {
+        if let PreparedConsent::Browser(pending) = &mut self.prepared {
+            pending.bind_for_website_approval(&mut self.body, facts)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn freeze_browser_fixture(
+        &mut self,
+        offer: crate::website_access::WebsiteAccessOffer,
+        choices: Vec<crate::website_grants::BrowserGrantChoice>,
+    ) {
+        let PreparedConsent::Browser(pending) = &mut self.prepared else {
+            panic!("expected a browser question");
+        };
+        pending.freeze_browser_fixture(&mut self.body, offer, choices);
+    }
+
+    /// Turn the reply prepared before the card was raised into the reply for
+    /// a card that is now waiting under `ask_id`, the id the consent service
+    /// gave it. For a website permission request, the prepared reply lists
+    /// the requested sites and terms, so it is replaced whole by
+    /// [`website_pending_reply`]. Before that, the first site the card asks
+    /// about is handed to the codemode call detail, which routes a held call
+    /// (and names the site when a route that cannot hold the call refuses it)
+    /// without putting it in the reply the agent reads. Sites already covered
+    /// are not on the card, so they are never named. Other questions keep
+    /// their reply and only take the raised id.
+    pub(crate) fn note_pending(&self, ask_id: &str, reply: &mut Value) {
+        let PreparedConsent::Browser(pending) = &self.prepared else {
+            reply["ask_id"] = json!(ask_id);
+            return;
+        };
+        if let Some(origin) = pending.first_origin() {
+            crate::codemode::origin(origin);
+        }
+        *reply = crate::website_grants::website_offer::website_pending_reply(ask_id);
+    }
+
     pub(crate) fn subject(&self) -> String {
         use crate::cingulate_client::subject;
         match &self.prepared {
@@ -599,18 +596,6 @@ pub(crate) fn would_ask_result_schema() -> Value {
             }
         }}
     }})
-}
-
-/// A stateless description of a missing permission, not an authorization credential.
-/// The checksum rejects damaged or edited descriptions; possession grants no access.
-pub(crate) fn encode_grant(value: Value) -> String {
-    let bytes = serde_json::to_vec(&value).expect("grant description serializes");
-    use sha2::{Digest, Sha256};
-    format!(
-        "g1.{}.{:x}",
-        cerebellum_core::serde_base64::encode(&bytes),
-        Sha256::digest(&bytes)
-    )
 }
 
 pub(crate) fn decode_grant(token: &str) -> Result<Value, String> {

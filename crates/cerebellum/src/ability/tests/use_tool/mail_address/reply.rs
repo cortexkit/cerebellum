@@ -66,7 +66,7 @@ impl Replies {
             ..Default::default()
         }));
         let management = Arc::get_mut(&mut f.planes.management).unwrap();
-        management.abilities.email_fixture.self_id = computer();
+        management.abilities.set_mail_computer_fixture(computer());
         management.abilities.ability_access_fixture.reply_to_mail = Some(fake.reply_driver());
         management
             .abilities
@@ -83,7 +83,7 @@ impl Replies {
         let mut rig = Self::with(fake);
         let management = Arc::get_mut(&mut rig.f.planes.management).unwrap();
         let rules = home.join("journal").join(email_rules::FILE);
-        management.abilities.email_rules = email_rules::Store::isolated_disk(rules);
+        management.abilities.email_rules = Arc::new(email_rules::Store::isolated_disk(rules));
         rig
     }
 

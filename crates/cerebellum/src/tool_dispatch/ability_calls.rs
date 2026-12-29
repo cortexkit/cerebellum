@@ -28,7 +28,8 @@ impl Planes {
             consent: &self.consent,
             consent_drain: &self.consent_drain,
             mail_address: &self.mail_address,
-            management: &self.management,
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            agent_grants: self.management.agent_grants(),
             permission_setup: &self.permission_setup,
             routes: &self.routes,
             consent_context: Box::new(move || {

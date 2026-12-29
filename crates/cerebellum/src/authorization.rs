@@ -14,16 +14,20 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use self::declined_sites::DeclinedSites;
 use crate::agent_grants::{
     AgentGrant, AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantUse, RefusedAddress,
 };
-use crate::browser::login_press::DeclinedSites;
 use crate::browser_standing_grants::StandingBrowserGrants;
 use crate::classification::{
     canonical_grant_origin, canonical_origin, NonTypeClassificationFingerprint,
     NonTypeClassificationRecord,
 };
 use crate::website_access::WebsiteAccessOffer;
+
+pub mod address_policy;
+pub(crate) mod declined_sites;
+pub(crate) mod keys;
 
 /// The start of the grant id of every decision made under a standing browser
 /// row rather than a conversation grant. The rest of the id is the row's key,
@@ -1060,7 +1064,7 @@ impl GrantStore {
         mut request: AuthorizationRequest<'_>,
         attempted_origin: &str,
         public_document: bool,
-        key: Option<crate::browser::keys::Key>,
+        key: Option<keys::Key>,
     ) -> Result<AuthorizationDecision, AuthorizationError> {
         self.ensure_valid()?;
         let (computed, fingerprint) =
@@ -1208,10 +1212,10 @@ pub fn authorize(
 pub(crate) fn site_input_floor(
     action: Action,
     record: Option<&NonTypeClassificationRecord>,
-    key: Option<crate::browser::keys::Key>,
+    key: Option<keys::Key>,
     selects_value: bool,
 ) -> Severity {
-    use crate::browser::keys::Key;
+    use keys::Key;
     let input_type = record.and_then(|record| record.effective_input_type.as_deref());
     let selects = record.is_some_and(|record| record.native_select);
     let resets = record.is_some_and(|record| record.native_reset);
@@ -1701,7 +1705,7 @@ mod tests {
     }
 
     fn public_edit_baseline_after_sign_in(commit: bool) {
-        use crate::browser::keys::Key;
+        use super::keys::Key;
         use crate::browser_signed_in::SignedInDomains;
         const ORIGIN: &str = "https://example.com";
         for (action, key) in [

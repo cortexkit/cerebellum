@@ -21,20 +21,13 @@ async fn ask_website(planes: &Planes) -> String {
         let management = &planes.management;
         let (_, question) = management
             .websites
-            .open_browser_grant_at_tier(
-                &facts.identity.conversation_key,
-                vec![SITE.into()],
-                vec![],
-                None,
-                true,
-                Some(FONSO),
-            )
+            .open_browser_grant_on(&facts, vec![SITE.into()], vec![], None, true)
             .await
             .unwrap();
-        let mut question = question.expect("a card about the website");
+        let mut question =
+            crate::management::Question::from(question.expect("a card about the website"));
         let timing = WebsiteTiming::InAdvance;
         management
-            .websites
             .freeze_browser_offer(&mut question, &session, timing, planes.approval_settings())
             .unwrap();
         let raised = browser_consent::raise(

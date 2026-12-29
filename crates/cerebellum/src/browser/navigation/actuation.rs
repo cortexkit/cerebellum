@@ -60,7 +60,7 @@ impl Input<'_> {
             }
             Self::Key(key) => (
                 KEY_EVENT,
-                key.event(down)
+                crate::browser::keys::event(key, down)
                     .as_object()
                     .expect("CDP command parameters")
                     .clone(),

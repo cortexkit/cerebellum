@@ -56,7 +56,7 @@ impl Disk {
         Arc::get_mut(&mut f.planes.management)
             .unwrap()
             .abilities
-            .email_rules = self.open();
+            .email_rules = Arc::new(self.open());
     }
 
     fn open(&self) -> Store {

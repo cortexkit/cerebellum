@@ -81,9 +81,12 @@ impl Fixture {
         let management = Arc::get_mut(&mut planes.management).unwrap();
         management.abilities.abilities = AbilityPlane::for_mail_privacy_test();
         management.abilities.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
-        management.abilities.email_fixture.self_id =
-            ComputerId::from_connected_devices_self(super::MACHINE.into());
-        management.abilities.email_rules = email_rules::Store::isolated_disk(rules);
+        management
+            .abilities
+            .set_mail_computer_fixture(ComputerId::from_connected_devices_self(
+                super::MACHINE.into(),
+            ));
+        management.abilities.email_rules = Arc::new(email_rules::Store::isolated_disk(rules));
         #[cfg(mail_address_reviewed)]
         {
             let mut fake = super::Fake::default();

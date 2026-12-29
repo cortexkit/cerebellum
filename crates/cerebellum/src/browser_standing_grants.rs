@@ -993,7 +993,7 @@ pub(crate) fn names_local_host(origin: &str) -> bool {
         None => authority.split(':').next().unwrap_or_default(),
     };
     match host.parse::<IpAddr>() {
-        Ok(address) => !crate::browser::document_network::address_is_public(address),
+        Ok(address) => !crate::authorization::address_policy::address_is_public(address),
         Err(_) => {
             let host = host.trim_end_matches('.');
             !host.contains('.')

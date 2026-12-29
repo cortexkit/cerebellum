@@ -37,13 +37,13 @@ use tokio::{
 use crate::{
     agent_grants::shared_rows::row_id,
     consent_card::{words::Where, Fonso, Said},
+    email_rules::mail_threads::RESTART_NEEDED,
     email_rules::{
         from_card::NotSaved,
         matching::{Evaluation, Path, SendScope},
         ComputerId, Store,
     },
     fleet_permissions::{EnclosedMail, MailChoice},
-    mail_threads::RESTART_NEEDED,
 };
 
 use super::{
@@ -83,7 +83,7 @@ impl Services {
         }
         let fonso = self.fonso(cutoff).await;
         let label = card::always_label(fonso.as_ref(), recipient, Where::Unsaid)?;
-        let store = &self.management.abilities.email_rules;
+        let store = &self.rules;
         let rules = store.lock_commit_rules(cutoff).await.ok()?;
         let current_self = timeout_at(cutoff, self.computer()).await.ok()?;
         let can_save = store.can_save_from_card(
@@ -97,7 +97,7 @@ impl Services {
         if !can_save {
             return None;
         }
-        let grants = self.management.agent_grants();
+        let grants = &self.grants;
         if !grants.in_a_group() {
             let everywhere = None;
             let always = card::Always { label, everywhere };
@@ -118,7 +118,7 @@ impl Services {
 
     /// The asking Fonso by its name, if the name can be read in time.
     async fn fonso(&self, cutoff: Instant) -> Option<Fonso> {
-        let names = self.management.abilities.ability_fleet_identity()?;
+        let names = self.fleet_identity.get()?;
         let name = timeout_at(cutoff, names.name(&self.agent)).await.ok()??;
         Fonso::named(&self.agent, &name)
     }
@@ -130,7 +130,7 @@ impl Services {
         recipient: &str,
         local_label: &Said,
     ) -> Option<card::Everywhere> {
-        let grants = self.management.agent_grants();
+        let grants = &self.grants;
         let choice = MailChoice::new(&self.agent, &sender.address, recipient)?;
         let computers = grants.computers_to_offer().await?;
         Some(card::Everywhere {
@@ -183,7 +183,7 @@ impl Answer {
         let Some(signed) = self.signed else {
             return without_one(why);
         };
-        let grants = services.management.agent_grants();
+        let grants = &services.grants;
         let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
         if Box::pin(taken).await == EnclosedMail::Refused {
             return without_one(why);
@@ -360,15 +360,13 @@ async fn save(
     let (rules, current_self) = services.lock_rules(context, cutoff).await?;
     let mut refused = None;
     let saved = services
-        .management
-        .abilities
-        .email_rules
+        .rules
         .save_from_card(
             rules,
             scope,
             evaluation,
             current_self.as_ref(),
-            &services.management.agent_grants().revoke_drain,
+            &services.grants.revoke_drain,
             || {
                 // Before the check: a stop that arrives between the two then
                 // answers that the rule may be saved, never that it isn't.
@@ -433,7 +431,7 @@ async fn accept(
     let locked = services.lock_rules(context, cutoff).await;
     let (rules, current_self) = locked.map_err(|why| (why, as_it_is as WithoutOne))?;
     let mut refused = None;
-    let grants = services.management.agent_grants();
+    let grants = &services.grants;
     let accepted = Store::accept_signed_from_card(
         rules,
         scope,
@@ -470,7 +468,7 @@ async fn take_in(
     signed: &Signed,
 ) -> Result<(), Refusal> {
     let rule_save = context.terminal.rule_save();
-    let grants = services.management.agent_grants();
+    let grants = &services.grants;
     let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
     match Box::pin(taken).await {
         EnclosedMail::InForce(ids) => {

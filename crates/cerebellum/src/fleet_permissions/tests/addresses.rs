@@ -151,18 +151,11 @@ async fn a_read_under_eligible_public_sites_leaves_embedded_private_pages_out() 
 /// What an explicit request for this site is answered with.
 async fn request(desk: &Desk, conversation: &str, origin: &str, tier: u8) -> String {
     let planes = planes(desk);
+    let facts = crate::test_support::head_website_facts(conversation, CEDAR);
     let (reply, card) = planes
         .management
         .websites
-        .open_browser_grant_for_holder(
-            conversation,
-            vec![origin.into()],
-            Vec::new(),
-            Some(tier),
-            true,
-            Some(CEDAR),
-            Some(&cedar()),
-        )
+        .open_browser_grant_on(&facts, vec![origin.into()], Vec::new(), Some(tier), true)
         .await
         .unwrap();
     let outcome = reply["outcome"].as_str().unwrap().to_owned();

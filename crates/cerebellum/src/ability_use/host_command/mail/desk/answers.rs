@@ -152,7 +152,7 @@ impl Replies {
         let replies = Self::new(mail, email_rules::Store::production(), notes)?;
         let management = &replies.planes.management;
         let reader = email_rules::ComputerReader::made_up(computer);
-        let _ = management.abilities.email_computer.set(reader);
+        let _ = management.abilities.email_computer.reader.set(reader);
         {
             // As the module does at its start.
             let _entered = replies.runtime.enter();
@@ -180,7 +180,7 @@ impl Replies {
             JournalPersistence::Isolated,
         );
         let management = Arc::get_mut(&mut planes.management).ok_or("the planes are shared")?;
-        management.abilities.email_rules = rules;
+        management.abilities.email_rules = Arc::new(rules);
         management.abilities.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
         let decider = Arc::<Decider>::default();
         let opener = ToDecider(Arc::clone(&decider));

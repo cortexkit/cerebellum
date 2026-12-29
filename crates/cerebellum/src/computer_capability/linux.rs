@@ -1858,7 +1858,7 @@ where
         })
         .await
         .unwrap_or_else(|_| launch_failure("backend_unavailable"));
-        admission.decorate(&mut reply);
+        crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
         use crate::computer_grants::linux_accessibility::{self, Attempt};
         if admission.accessibility == Some(Attempt::Enabled)
             || ((accessibility == Some(true)
@@ -2009,7 +2009,7 @@ pub(super) async fn poll_wait(
             if let Some(reason) = terminal_reason {
                 reply["reason"] = json!(reason);
             }
-            admission.decorate(&mut reply);
+            crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
             reply
         }
         _ => super::wait_indeterminate_reply(None, json!({"reason": "polling_task_unavailable"})),

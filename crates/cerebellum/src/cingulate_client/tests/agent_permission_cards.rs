@@ -521,6 +521,30 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
         (false, "allow_all_sites_30m", None),
     ] {
         let identity = holder(head);
+        let mut facts =
+            crate::test_support::head_website_facts("conversation", identity.agent_id());
+        let resolved = if head {
+            None
+        } else {
+            use subc_protocol::scope::ScopeParent;
+            let owner = Principal::Reserved {
+                module_id: "prefrontal".into(),
+            };
+            facts.principal = Some(owner.clone());
+            facts.scope = Some(
+                ScopeStamp::new(owner.clone(), "worker-golden", 3, ScopeKind::Worker)
+                    .with_owner_authorized(true)
+                    .with_parent(Some(ScopeParent::new(owner, "head", 7))),
+            );
+            crate::permission_scope::resolve_worker(&facts, |_, _| async {
+                let mut answer = crate::permission_scope_dispatch::test_support::live_head();
+                answer["scope"]["ref"] = "head".into();
+                answer["scope"]["attributes"]["agent_id"] = identity.agent_id().into();
+                Some(answer)
+            })
+            .await
+            .unwrap()
+        };
         let origin = if temporary.contains("all_sites") {
             "https://example.com"
         } else {
@@ -530,20 +554,15 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
         let mut grant_id = None;
         let before = store.live_rows(None, store.now_ms()).unwrap().len();
         for (round, choice) in choices.iter().enumerate() {
-            let (_, mut question) = plane
+            let (_, question) = plane
                 .websites
-                .open_browser_grant_at_tier(
-                    "conversation",
-                    vec![origin.into()],
-                    vec![],
-                    Some(3),
-                    true,
-                    None,
-                )
+                .open_browser_grant_on(&facts, vec![origin.into()], vec![], Some(3), true)
                 .await
                 .unwrap();
-            let question = question.as_mut().unwrap();
-            question.bind_holder(Some(identity.clone())).unwrap();
+            let mut question = crate::management::Question::from(question.unwrap());
+            crate::permission_scope::WORKER_HOLDER.sync_scope(resolved.clone(), || {
+                question.bind_for_website_approval(&facts).unwrap();
+            });
             let offered = question.body["params"]["options"].as_array().unwrap();
             assert!(offered.iter().any(|option| option["id"] == *choice));
             if !head {
@@ -576,7 +595,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                 .begin_agent_website(
                     &desk,
                     live.session(),
-                    question,
+                    question.browser().unwrap(),
                     &subject,
                     &session.delivered_grant_ids(&card),
                 )
@@ -588,7 +607,11 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                 .unwrap();
             plane
                 .websites
-                .register_agent_website(question, desk.raised(&id).unwrap(), observed)
+                .register_agent_website(
+                    question.browser().unwrap(),
+                    desk.raised(&id).unwrap(),
+                    observed,
+                )
                 .unwrap();
             clock.advance_ms(1);
             uptime.advance_ms(1);
@@ -650,21 +673,21 @@ async fn stripped_profile_danger_answers_never_mint_a_row() {
         crate::computer_capability::apps::PlatformResolver::new(),
     ))
     .with_agent_grants(store.clone());
-    let (_, mut question) = plane
+    let facts = crate::test_support::head_website_facts("conversation", holder(true).agent_id());
+    let (_, question) = plane
         .websites
-        .open_browser_grant_at_tier(
-            "conversation",
+        .open_browser_grant_on(
+            &facts,
             vec!["https://example.com".into()],
             vec![],
             Some(3),
             true,
-            Some("head"),
         )
         .await
         .unwrap();
-    let question = question.as_mut().unwrap();
-    question.bind_holder(Some(holder(true))).unwrap();
-    plane.record_prepared_consent(question, &question.ask_id);
+    let mut question = crate::management::Question::from(question.unwrap());
+    question.bind_for_website_approval(&facts).unwrap();
+    plane.record_prepared_consent(&question, &question.ask_id);
     assert_eq!(
         plane
             .websites

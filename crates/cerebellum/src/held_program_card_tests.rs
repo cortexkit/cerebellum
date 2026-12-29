@@ -709,6 +709,8 @@ async fn a_card_that_must_be_withdrawn_settles_the_program_at_once() {
     assert_held(&program_asks(&planes, &app(), "asked").await, "consent");
     assert!(head_asks(&planes, &app()).await.is_err());
     assert!(!planes.calls.has_pending_consents());
+    // The ordinary call had no program context. Its withdrawal still leaves
+    // the program's completed record for the program's own next read.
     let entries = late(&planes, 9).await;
     assert_eq!(only_entry(&entries)["kind"], "not_started");
     assert_eq!(only_entry(&entries)["detail"]["consent"], "withdrawn");

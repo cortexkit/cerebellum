@@ -2642,23 +2642,16 @@ async fn serve_browser_with_consent_inner(
         }
     }
     let detached = codemode::active() || (invocation.is_some() && codemode::program());
-    let Ok((mut pending, Some(mut question))) = planes
+    let Ok((mut pending, Some(question))) = planes
         .management
         .websites
-        .open_in_call_browser_grant(
-            &facts.identity.conversation_key,
-            origins,
-            hazards,
-            Some(tier),
-            standing_offer_agent(facts),
-        )
+        .open_in_call_browser_grant(facts, origins, hazards, Some(tier))
         .await
     else {
         return Ok(reply);
     };
-    if let Err(error) =
-        question.bind_holder_for_website_approval(permission_scope::minting_holder(facts))
-    {
+    let mut question = crate::management::Question::from(question);
+    if let Err(error) = question.bind_for_website_approval(facts) {
         error.apply_to_reply(
             &mut reply,
             planes
@@ -2708,15 +2701,11 @@ async fn serve_browser_with_consent_inner(
     let raised = async {
         let reach = planes
             .management
-            .websites
-            .decide_reach(&mut question, session.features());
+            .decide_website_reach(&mut question, session.features());
         Box::pin(reach).await;
-        planes.management.websites.freeze_browser_offer(
-            &mut question,
-            &session,
-            timing,
-            approvals,
-        )?;
+        planes
+            .management
+            .freeze_browser_offer(&mut question, &session, timing, approvals)?;
         browser_consent::raise(
             &planes.management,
             &planes.consent,
@@ -2861,16 +2850,6 @@ async fn serve_browser_with_consent_inner(
 pub(super) fn standing_caller(facts: &AcceptedBindFacts) -> Option<authorization::StandingCaller> {
     permission_scope::authorizing_holder(facts)
         .map(|holder| authorization::StandingCaller { holder })
-}
-
-/// Only an admitted primary head may be offered a permanent site grant.
-/// Workers and flows must never borrow a head's minting authority.
-pub(super) fn standing_offer_agent(facts: &AcceptedBindFacts) -> Option<&str> {
-    matches!(
-        permission_scope::minting_holder(facts),
-        Some(agent_grants::GrantHolder::Head { .. })
-    )
-    .then_some(facts.identity.agent_project_id.as_str())
 }
 
 /// The `detail.decision` a browser action held open on a grant question
