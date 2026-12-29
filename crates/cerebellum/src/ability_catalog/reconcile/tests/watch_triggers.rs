@@ -123,7 +123,7 @@ impl CatalogReadRoute for Script {
 
 struct Rig {
     _home: Home,
-    install: Arc<Reconciler>,
+    install: Loaded,
     consumer: Arc<Consumer>,
     planes: Planes,
     script: Script,
@@ -151,7 +151,7 @@ impl Rig {
         let consumer = Arc::new(Consumer {
             opener,
             copies: Some(install.copies.clone()),
-            installations: Some(install.clone()),
+            installations: Some(Arc::clone(&install)),
             triggers: Arc::default(),
         });
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
