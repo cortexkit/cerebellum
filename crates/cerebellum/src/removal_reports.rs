@@ -13,6 +13,9 @@ use crate::cingulate_client::{
 mod store;
 use store::Store;
 
+const MESSAGES_ABILITY: &str = "@cortexkit/ability-messages";
+const MESSAGES_TITLE: &str = "Messages";
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Pressed {
@@ -112,6 +115,25 @@ impl Report {
         let mut params = serde_json::to_value(self).expect("a report always serializes");
         params["scope"] = Value::from("this_computer");
         params
+    }
+
+    fn redact_legacy_reduction(&mut self) -> bool {
+        // Switching an ability off never recorded individual choices.
+        if !matches!(self.pressed, Pressed::AbilityReduced) {
+            return false;
+        }
+        // Only a built-in ID proves which store the old ability could read.
+        // A Catalog ability may have changed or disappeared since the press.
+        let [row] = &mut self.rows;
+        let label = if row.id == MESSAGES_ABILITY {
+            MESSAGES_TITLE
+        } else if crate::ability_catalog::reconcile::builtin(&row.id) {
+            return false;
+        } else {
+            "Ability"
+        };
+        row.scope_label = label.into();
+        true
     }
 }
 

@@ -207,7 +207,7 @@ mod takeover;
 mod target_resolution;
 pub(crate) use target_resolution::INCOMPLETE_APP_LIST_REMEDY;
 mod typed_focus;
-use target_resolution::{match_target_name, TargetSyntax, MATCHED_APP};
+use target_resolution::{match_target_name, TargetSyntax};
 
 use crate::computer_capability::apps::AppRefusal;
 use crate::computer_grants::{ConsentContext, ConsentRefusal};
@@ -903,148 +903,114 @@ where
             return finish(capability.capability(), reply);
         }
         let grant_cancel = context.cancel.clone();
-        let matched_app = Arc::new(std::sync::Mutex::new(None));
         let preview_call = Arc::new(preview_call::PreviewCall::default());
         // Capability work holds the app-consent wait and eventual platform
         // call. Keep that future on the heap before the grant watcher adds
         // polling and cancellation-cleanup frames around it.
-        let mut reply = MATCHED_APP
-            .scope(
-                Arc::clone(&matched_app),
-                crate::grant_enforcement::scope(
-                    grant_cancel,
-                    Box::pin(work.scope(app_use::scope(app_use, async {
-                        #[cfg(test)]
-                        self.app_use_seen_for_test
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(app_use::call_mode());
-                        // Before any action's own work: an application no
-                        // agent may use is refused here, ahead of every grant
-                        // lookup, question and read. After the screen-lock
-                        // refusal, which must come before any application is
-                        // resolved.
-                        if let Some(refused) =
-                            Box::pin(self.operator_app_refusal(capability, arguments, &context))
+        let mut reply = crate::grant_enforcement::scope(
+            grant_cancel,
+            Box::pin(work.scope(app_use::scope(app_use, async {
+                #[cfg(test)]
+                self.app_use_seen_for_test
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(app_use::call_mode());
+                // Before any action's own work: an application no
+                // agent may use is refused here, ahead of every grant
+                // lookup, question and read. After the screen-lock
+                // refusal, which must come before any application is
+                // resolved.
+                if let Some(refused) =
+                    Box::pin(self.operator_app_refusal(capability, arguments, &context)).await
+                {
+                    return match capability.served() {
+                        Served::Type | Served::Keys => {
+                            synthetic_wire_envelope(keystrokes::refused_before_posting(refused))
+                        }
+                        _ => refused,
+                    };
+                }
+                // Boxed where it is built: the match holds every
+                // action's future, and wrapping it unboxed in the
+                // call-front tracking would copy it into this block's
+                // state several times over, on the stack of a thread
+                // that polls a real call.
+                // The call's badges report into `preview_call`.
+                let (mut reply, call_front) = preview_call::scope(
+                    preview_call.clone(),
+                    fronting::tracking_call_front(Box::pin(async {
+                        match capability.served() {
+                            Served::ReadState => {
+                                self.serve_read_state(arguments, context, make_backend)
+                                    .await
+                            }
+                            Served::Wait => self.serve_wait(arguments, context).await,
+                            Served::OpenApp => self.serve_open_app(arguments, context).await,
+                            Served::ListApps => self.serve_list_apps(arguments, context).await,
+                            Served::PressElement => {
+                                self.serve_press_element(arguments, context).await
+                            }
+                            Served::PressPoint => self.serve_press_point(arguments, context).await,
+                            Served::WriteText => self.serve_write_text(arguments, context).await,
+                            Served::Type => synthetic_wire_envelope(
+                                self.serve_synthetic(ComputerCapability::Type, arguments, context)
+                                    .await,
+                            ),
+                            Served::Keys => synthetic_wire_envelope(
+                                self.serve_synthetic(ComputerCapability::Keys, arguments, context)
+                                    .await,
+                            ),
+                            Served::TakeoverMove => {
+                                Box::pin(self.serve_takeover(
+                                    ComputerCapability::TakeoverMove,
+                                    arguments,
+                                    context,
+                                ))
                                 .await
-                        {
-                            return match capability.served() {
-                                Served::Type | Served::Keys => synthetic_wire_envelope(
-                                    keystrokes::refused_before_posting(refused),
-                                ),
-                                _ => refused,
-                            };
+                            }
+                            Served::TakeoverClick => {
+                                Box::pin(self.serve_takeover(
+                                    ComputerCapability::TakeoverClick,
+                                    arguments,
+                                    context,
+                                ))
+                                .await
+                            }
+                            Served::TakeoverDrag => {
+                                Box::pin(self.serve_takeover(
+                                    ComputerCapability::TakeoverDrag,
+                                    arguments,
+                                    context,
+                                ))
+                                .await
+                            }
+                            Served::TakeoverScroll => {
+                                Box::pin(self.serve_takeover(
+                                    ComputerCapability::TakeoverScroll,
+                                    arguments,
+                                    context,
+                                ))
+                                .await
+                            }
                         }
-                        // Boxed where it is built: the match holds every
-                        // action's future, and wrapping it unboxed in the
-                        // call-front tracking would copy it into this block's
-                        // state several times over, on the stack of a thread
-                        // that polls a real call.
-                        // The call's badges report into `preview_call`.
-                        let (mut reply, call_front) = preview_call::scope(
-                            preview_call.clone(),
-                            fronting::tracking_call_front(Box::pin(async {
-                                match capability.served() {
-                                    Served::ReadState => {
-                                        self.serve_read_state(arguments, context, make_backend)
-                                            .await
-                                    }
-                                    Served::Wait => self.serve_wait(arguments, context).await,
-                                    Served::OpenApp => {
-                                        self.serve_open_app(arguments, context).await
-                                    }
-                                    Served::ListApps => {
-                                        self.serve_list_apps(arguments, context).await
-                                    }
-                                    Served::PressElement => {
-                                        self.serve_press_element(arguments, context).await
-                                    }
-                                    Served::PressPoint => {
-                                        self.serve_press_point(arguments, context).await
-                                    }
-                                    Served::WriteText => {
-                                        self.serve_write_text(arguments, context).await
-                                    }
-                                    Served::Type => synthetic_wire_envelope(
-                                        self.serve_synthetic(
-                                            ComputerCapability::Type,
-                                            arguments,
-                                            context,
-                                        )
-                                        .await,
-                                    ),
-                                    Served::Keys => synthetic_wire_envelope(
-                                        self.serve_synthetic(
-                                            ComputerCapability::Keys,
-                                            arguments,
-                                            context,
-                                        )
-                                        .await,
-                                    ),
-                                    Served::TakeoverMove => {
-                                        Box::pin(self.serve_takeover(
-                                            ComputerCapability::TakeoverMove,
-                                            arguments,
-                                            context,
-                                        ))
-                                        .await
-                                    }
-                                    Served::TakeoverClick => {
-                                        Box::pin(self.serve_takeover(
-                                            ComputerCapability::TakeoverClick,
-                                            arguments,
-                                            context,
-                                        ))
-                                        .await
-                                    }
-                                    Served::TakeoverDrag => {
-                                        Box::pin(self.serve_takeover(
-                                            ComputerCapability::TakeoverDrag,
-                                            arguments,
-                                            context,
-                                        ))
-                                        .await
-                                    }
-                                    Served::TakeoverScroll => {
-                                        Box::pin(self.serve_takeover(
-                                            ComputerCapability::TakeoverScroll,
-                                            arguments,
-                                            context,
-                                        ))
-                                        .await
-                                    }
-                                }
-                            })),
-                        )
-                        .await;
-                        // A reply that returned early, after its one-way
-                        // front, reports that front.
-                        if let (Some(fronting), Some(object)) =
-                            (call_front.fronting, reply.as_object_mut())
-                        {
-                            object
-                                .entry("fronting")
-                                .or_insert_with(|| fronting.to_value());
-                        }
-                        reply
-                    }))),
-                ),
-            )
-            .await;
+                    })),
+                )
+                .await;
+                // Even an early return must say if the call brought the app forward.
+                if let (Some(fronting), Some(object)) = (call_front.fronting, reply.as_object_mut())
+                {
+                    object
+                        .entry("fronting")
+                        .or_insert_with(|| fronting.to_value());
+                }
+                reply
+            }))),
+        )
+        .await;
         // The screen may have locked after the check above. The gate and the
         // reads stopped at their next step; the reply says that, and what had
         // been sent by then.
         screen_lock::settle_reply(capability.capability(), &screen, &mut reply);
-        // A target that named a running application only in part was taken
-        // to mean the one application it fits; the reply names it, so the
-        // caller can tell if that was not the application it meant.
-        let matched_app = matched_app
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
-        if let (Some(name), Some(object)) = (matched_app, reply.as_object_mut()) {
-            object.insert("matched_app".into(), json!(name));
-        }
         // What the call noticed and went ahead on, such as the application
         // moving its own focus since the last read, is said on the reply.
         action_effects::append_lines(&mut reply, &disclosures.take_disclosures());

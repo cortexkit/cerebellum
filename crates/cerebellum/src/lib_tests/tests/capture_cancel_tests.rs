@@ -78,6 +78,37 @@ fn assert_nothing_stored_and_profile_gone(fixture: &Fixture) {
     );
 }
 
+/// The first reply only says that the window is open. Check the words the
+/// Fonso actually gets after the window disappears, not the driver's reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_window_does_not_claim_a_capture_or_instruct_an_automatic_retry() {
+    let fixture = fixture();
+    fixture
+        .launcher
+        .script
+        .lock()
+        .unwrap()
+        .closes_window_at_poll = Some(1);
+    let consent = ScriptedConsent::new();
+    consent
+        .raises("el_closed")
+        .answered_in_call("el_closed", "allow");
+    let planes = consent.planes(&fixture);
+    let (tx, mut rx) = mpsc::channel(8);
+    let first = capture_initial_reply(&planes, &tx, &mut rx, 384, ollama_capture_params()).await;
+    assert_eq!(first["outcome"], "capture_pending", "{first}");
+    let entry = capture_late(&planes, 384).await;
+    let result = &entry["result"];
+    assert_eq!(result["outcome"], "session_invalid", "{result}");
+    assert_nothing_stored_and_profile_gone(&fixture);
+    let bytes = crate::tool_result::encode(result.clone()).unwrap();
+    let wire: Value = serde_json::from_slice(&bytes).unwrap();
+    let text = wire["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("nothing was saved"), "{text}");
+    assert!(text.contains("window may have closed"), "{text}");
+    assert!(!text.contains("Call capture_login again"), "{text}");
+}
+
 /// The browser launch runs on the blocking pool. A Cancel that chooses the
 /// reply while it runs must stop the capture once the launch returns: the
 /// window is never shown, nothing is handed over or stored, and the profile

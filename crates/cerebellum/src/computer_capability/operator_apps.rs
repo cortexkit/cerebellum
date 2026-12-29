@@ -1094,10 +1094,10 @@ impl Lookup {
             };
             titles.extend(
                 apps.iter()
-                    .filter(|app| app.bundle_identity == matched.bundle_identity)
+                    .filter(|app| app.bundle_identity == matched)
                     .map(|app| app.name.clone()),
             );
-            matched.bundle_identity
+            matched
         };
         if self.identity_refused(&bundle_identity) {
             return Some(
