@@ -72,9 +72,9 @@
 //! An email that was being handed to Mail is waited for only once all of them are
 //! released.
 
-mod approvals;
+pub(crate) mod approvals;
 pub(crate) mod budgets;
-mod carrier;
+pub(crate) mod carrier;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 mod email_card;
 mod health;
@@ -91,8 +91,6 @@ mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use approvals::RunningApprovals;
-pub(crate) use carrier::ConnectedDevices;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) use email_card::{EnclosedMail, MailChoice};
 pub(crate) use health::sentence_of;

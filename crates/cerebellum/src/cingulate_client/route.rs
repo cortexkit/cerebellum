@@ -5,13 +5,11 @@ pub use cerebellum_core::peer_route::BoxFuture;
 use super::live_call::LiveCall;
 use super::wire::Refusal;
 
-pub use crate::cingulate_daemon::DaemonCingulate;
-
 /// Why a call to Cingulate produced no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallError {
     /// The channel owner could not attest this outbound connection.
-    Claim(crate::registration::ClaimError),
+    Claim(cerebellum_core::peer_route::ClaimError),
     /// Cingulate answered with an Error frame.
     Refused(Refusal),
     /// The daemon or the route failed: no connection, a refused route.open,
@@ -41,8 +39,7 @@ pub trait CingulateRoute: Send {
     ) -> BoxFuture<'a, Result<serde_json::Value, CallError>>;
 }
 
-/// Opens routes to Cingulate. Production is [`DaemonCingulate`]; the wire
-/// tests use a scripted double.
+/// Opens routes to Cingulate without exposing the daemon connection to the caller.
 pub trait CingulateOpener: Send + Sync {
     /// Open one route under `live`'s session scope. Callers reach this only
     /// through `ConsentDesk::session`, which checks the call is still held.

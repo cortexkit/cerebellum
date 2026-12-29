@@ -157,6 +157,7 @@ pub mod flat_tools;
 mod fleet_permissions;
 #[path = "fleet_permissions/route.rs"]
 mod fleet_permissions_route;
+mod fleet_transport;
 mod grant_enforcement;
 mod grant_revokes;
 mod health_sentences;
@@ -2280,7 +2281,7 @@ fn prepare_module(
         browser_choice::PlaneInputs::new(config.browser.clone(), real_module),
     )
     .with_cingulate(
-        Arc::new(cingulate_client::route::DaemonCingulate::supervised(
+        Arc::new(cingulate_daemon::DaemonCingulate::supervised(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )),
@@ -2359,11 +2360,11 @@ fn prepare_module(
                 ),
             )));
     let fleet = &planes.management.agent_grants().fleet;
-    fleet.set_carrier(Arc::new(fleet_permissions::ConnectedDevices::supervised(
+    fleet.set_carrier(Arc::new(fleet_transport::ConnectedDevices::supervised(
         config.connection_file_path.clone(),
         config.module_id.clone(),
     )));
-    fleet.set_approvals(Arc::new(fleet_permissions::RunningApprovals::supervised(
+    fleet.set_approvals(Arc::new(fleet_transport::RunningApprovals::supervised(
         config.connection_file_path.clone(),
         config.module_id.clone(),
     )));
