@@ -345,7 +345,7 @@ async fn linux_app_reach_is_listed_but_unenforceable_without_loading_the_copy() 
     assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
 }
 
-async fn turn_off(planes: &Planes, install: &Reconciler) {
+async fn turn_off(planes: &Planes, install: &Loaded) {
     let before = install.copies.applied_loads.load(Relaxed);
     assert_eq!(
         reply(
