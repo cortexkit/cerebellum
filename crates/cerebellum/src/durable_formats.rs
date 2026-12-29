@@ -189,6 +189,13 @@ mod tests {
     }
 
     #[test]
+    fn the_module_advertises_the_exact_agent_and_ability_grant_readers() {
+        let reader_formats = readable_formats();
+        assert!(reader_formats.contains(&crate::agent_grants::AGENT_GRANT_STORE_FORMAT));
+        assert!(reader_formats.contains(&crate::ability_grants::ABILITY_GRANTS_FORMAT));
+    }
+
+    #[test]
     fn release_formats_include_grant_readers_and_the_browser_journal_ceiling() {
         let names: BTreeSet<_> = readable_formats()
             .iter()

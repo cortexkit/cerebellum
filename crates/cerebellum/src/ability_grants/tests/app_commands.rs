@@ -2,12 +2,12 @@ use cerebellum_ability::{
     package::{builtin_mail_drafts_manifest, builtin_manifest, load_dir, parse_builtin},
     Token,
 };
+use cerebellum_core::file_replace::directory_faults;
 use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
 use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::ability_grants::turn_on::AbilityVersion;
-use crate::private_content::directory_faults;
 
 fn version() -> AbilityVersion {
     AbilityVersion::from_package(&parse_builtin(builtin_mail_drafts_manifest()).unwrap())
@@ -135,8 +135,6 @@ fn legacy_grant_bytes_and_floor_stay_unchanged_until_a_command_grant() {
         json!(2),
         "a command image must not pass the old reader's exact format-1 check"
     );
-    let reader_formats = crate::durable_formats::readable_formats();
-    assert!(reader_formats.contains(&ABILITY_GRANTS_FORMAT));
     assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 2);
     let reopened = home.store(Some(MACHINE));
     assert_eq!(snapshot(&reopened).row, Some(row()));

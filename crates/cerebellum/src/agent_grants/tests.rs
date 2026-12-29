@@ -384,7 +384,6 @@ fn durable_store_raises_registered_floor_and_uses_private_permissions() {
         FilesystemAgentGrantStorage::new(directory.join(AGENT_GRANT_STORE_FILE))
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::at(&floor_path)),
     );
-    assert!(crate::durable_formats::readable_formats().contains(&AGENT_GRANT_STORE_FORMAT));
     open(storage.clone(), &empty_legacy())
         .upsert(row(), NOW)
         .unwrap();

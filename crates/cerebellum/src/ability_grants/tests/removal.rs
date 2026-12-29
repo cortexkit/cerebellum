@@ -262,7 +262,7 @@ fn owed_cleanup_blocks_every_named_lookup_and_revoke_even_after_restoration() {
 
 #[test]
 fn visible_package_removal_stays_owed_until_the_survivor_is_durable() {
-    use crate::private_content::directory_faults;
+    use cerebellum_core::file_replace::directory_faults;
 
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));
@@ -306,7 +306,7 @@ fn visible_package_removal_stays_owed_until_the_survivor_is_durable() {
 
 #[test]
 fn replayed_catalog_removal_does_not_confirm_an_unsynced_noop() {
-    use crate::private_content::directory_faults;
+    use cerebellum_core::file_replace::directory_faults;
 
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));

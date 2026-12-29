@@ -1,11 +1,10 @@
 //! The durable format and exclusive ownership of an address on this computer.
 
-use cerebellum_ability::Platform;
+use cerebellum_ability::{package::MAIL_ADDRESS, Platform};
 use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
 
 use super::app_commands::command_row;
 use super::*;
-use crate::ability::MAIL_ADDRESS;
 
 const ADDRESS: &str = "Ada@example.com";
 

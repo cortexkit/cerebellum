@@ -347,6 +347,7 @@ permission_source_origins = {
     "consent_drain/tests/passes.rs": ("consent_drain.rs", "consent_drain/own_cards.rs"),
     "consent_card/offer.rs": ("management.rs",),
     "deleted_fonso/ended.rs": ("deleted_fonso.rs",),
+    "durable_formats.rs": ("agent_grants/tests.rs", "ability_grants/tests/app_commands.rs"),
     "email_rules.rs": ("permissions.rs",),
     "email_rules/mail_threads.rs": ("mail_threads.rs",),
     "fleet_permissions/budgets.rs": ("budgets.rs",),
@@ -361,6 +362,8 @@ permission_source_origins = {
     "planes.rs": ("agent_grants.rs",),
     "terminal_arbiter/permission_tests.rs": ("computer_grants/tests.rs", "ability_grants/tests/invocation.rs", "agent_grants/enforcement_tests.rs"),
     "ability_grants/tests/invocation.rs": ("grant_enforcement.rs",),
+    "test_support/live_call.rs": ("ability/tests/helper_tests/offers.rs", "profile/managed/windows_rebind_pending.rs",
+                                  "management_dispatch/ability_access/tests.rs", "held_browser_press_key_tests.rs"),
     "website_grants/mod.rs": ("management.rs", "tool_dispatch.rs"),
     "website_grants/website_offer.rs": ("browser_consent.rs",),
 }

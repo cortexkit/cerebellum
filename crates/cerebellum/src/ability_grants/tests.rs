@@ -213,9 +213,7 @@ fn measure_permission_check_per_lookup() {
         let started = Instant::now();
         for _ in 0..LOOKUPS {
             let bytes = read(&path).unwrap();
-            std::hint::black_box(
-                storage::Filesystem::decode(&bytes, crate::ability::platform()).unwrap(),
-            );
+            std::hint::black_box(storage::Filesystem::decode(&bytes, store.platform()).unwrap());
         }
         started.elapsed() / LOOKUPS
     };
@@ -318,7 +316,9 @@ fn staged_failure_after_sync_before_rename_leaves_the_store_unchanged() {
 }
 
 fn assert_staged_failure_keeps_store_unchanged(fault: Fault) {
-    use crate::private_content::replacement_faults::{Fault as ReplacementFault, StagedFailure};
+    use cerebellum_core::file_replace::replacement_faults::{
+        Fault as ReplacementFault, StagedFailure,
+    };
 
     let home = DataHome::new();
     let path = home.path();

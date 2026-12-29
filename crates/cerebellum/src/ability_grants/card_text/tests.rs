@@ -1,24 +1,21 @@
 use super::*;
-use crate::login_capture::vault::{BoxFuture, VaultReachError, VaultRoute};
+use cerebellum_core::peer_route::{BoxFuture, ReachError, Route};
 
 struct Entorhinal(Option<&'static [u8]>);
 
 impl Opener for Entorhinal {
-    fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
-        Box::pin(async { Ok(Box::new(Entorhinal(self.0)) as Box<dyn VaultRoute>) })
+    fn open(&self) -> BoxFuture<'_, Result<Box<dyn Route>, ReachError>> {
+        Box::pin(async { Ok(Box::new(Entorhinal(self.0)) as Box<dyn Route>) })
     }
 }
 
-impl VaultRoute for Entorhinal {
-    fn call<'a>(
-        &'a mut self,
-        request: &'a [u8],
-    ) -> BoxFuture<'a, Result<Vec<u8>, VaultReachError>> {
+impl Route for Entorhinal {
+    fn call<'a>(&'a mut self, request: &'a [u8]) -> BoxFuture<'a, Result<Vec<u8>, ReachError>> {
         Box::pin(async move {
             assert_eq!(request, br#"{"method":"agent.fleet_identity","params":{}}"#);
             self.0
                 .map(<[u8]>::to_vec)
-                .ok_or(VaultReachError::CallFailed { code: None })
+                .ok_or(ReachError::CallFailed { code: None })
         })
     }
 }
@@ -69,10 +66,10 @@ async fn fleet_identity_opens_on_read_for_at_most_one_second() {
 
     struct Unavailable(Arc<AtomicUsize>);
     impl Opener for Unavailable {
-        fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
+        fn open(&self) -> BoxFuture<'_, Result<Box<dyn Route>, ReachError>> {
             match self.0.fetch_add(1, Ordering::SeqCst) {
                 0 => Box::pin(std::future::pending()),
-                _ => Box::pin(async { Err(VaultReachError::Unreachable) }),
+                _ => Box::pin(async { Err(ReachError::Unreachable) }),
             }
         }
     }
