@@ -138,6 +138,17 @@ async fn exchange(planes: &Planes, channel: u16, corr: u64, body: Value) -> Fram
         .unwrap()
 }
 
+fn with_program_detail<F: std::future::Future>(
+    planes: &Planes,
+    detail: Option<Value>,
+    request: F,
+) -> impl std::future::Future<Output = F::Output> {
+    codemode::CALL_DETAIL.scope(
+        std::cell::RefCell::new(detail),
+        codemode::with_program_wait(Arc::clone(&planes.calls), request),
+    )
+}
+
 async fn bind_head(planes: &Planes) {
     let scope = ScopeStamp::new(
         session_caller_principal_for_test().unwrap(),
@@ -367,6 +378,143 @@ async fn codemode_consent_asks_the_head_without_parking() {
 }
 
 #[tokio::test]
+async fn a_linked_management_run_detaches_app_consent_without_parking() {
+    let consent = tests::ScriptedConsent::new();
+    detach(&consent, "run-app");
+    let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    planes.management = Arc::new(ManagementPlane::new(Arc::new(
+        computer_grants::tests::Running,
+    )));
+    let planes = planes.with_cingulate(Arc::new(consent.script.clone()), Arc::new(consent.store()));
+    bind_head(&planes).await;
+    let mut bind = run_bind(run_stamp());
+    let ModuleControlRequest::RouteBind { target, .. } = &mut bind else {
+        unreachable!();
+    };
+    *target = subc_protocol::RouteTarget::ManagementSurface {
+        module_id: "cerebellum".into(),
+    };
+    let bound = exchange(&planes, 0, 2, serde_json::to_value(bind).unwrap()).await;
+    assert_eq!(bound.header.ty, FrameType::Response, "{:?}", bound.body);
+    let facts = planes.routes.get(9, 3).unwrap();
+    assert!(facts.codemode_head.is_some());
+    assert!(!cortexkit_role_tool_provider::consumer_reads_held_reply_v1(
+        facts.consumer_capabilities()
+    ));
+
+    let reply = exchange(
+        &planes,
+        9,
+        3,
+        json!({"method":management::OPEN_TARGET,"params":{"bundle_identity":"com.example.Editor"}}),
+    )
+    .await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply["outcome"], "held_unsupported", "{reply}");
+    assert_eq!(
+        reply["detail"],
+        json!({"action":management::OPEN_TARGET,"app":"com.example.Editor","ask_id":"run-app","step":"consent"})
+    );
+    assert_eq!(
+        consent.methods(),
+        [
+            cingulate_client::wire::CONSENT_REQUEST,
+            cingulate_client::wire::CONSENT_DETACH
+        ]
+    );
+    assert!(planes.consent.raised("run-app").is_some());
+    assert!(!planes.calls.holds_consent("run-app"));
+}
+
+#[tokio::test]
+async fn program_wait_reads_live_detail_and_binding_and_restores_nested_scopes() {
+    use crate::cingulate_client::desk::program;
+
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    bind_head(&planes).await;
+    let mut bind = run_bind(run_stamp());
+    if let ModuleControlRequest::RouteBind {
+        consumer_capabilities,
+        ..
+    } = &mut bind
+    {
+        consumer_capabilities
+            .as_mut()
+            .unwrap()
+            .push(cortexkit_role_tool_provider::HELD_REPLY_V1.into());
+    }
+    let reply = exchange(&planes, 0, 2, serde_json::to_value(bind).unwrap()).await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    let facts = planes.routes.get(9, 3).unwrap();
+    let origin = "https://example.test";
+    let check_origin = || {
+        codemode::CALL_DETAIL.with(|detail| {
+            assert_eq!(detail.borrow().as_ref().unwrap()["origin"], origin);
+        })
+    };
+    assert!(!program::active());
+    with_program_detail(&planes, Some(json!({"action":"navigate"})), async {
+        assert!(program::active());
+        assert!(!program::accepts_held());
+        assert!(program::ends_on_card());
+        assert!(program::CALL_RECORDS.try_with(|_| ()).is_err());
+        program::PROGRAM_WAIT.with(|adapter| {
+            assert!(std::ptr::addr_eq(
+                Arc::as_ptr(adapter),
+                Arc::as_ptr(&planes.calls)
+            ));
+        });
+        codemode::origin(origin);
+        check_origin();
+        codemode::with_card_records(Arc::clone(&planes.calls), async {
+            tool_result::RESULT_BIND
+                .scope(Some(("browser_use".into(), facts)), async {
+                    assert!(program::ends_on_card());
+                    call_context::CALL_KEY
+                        .scope("live-key".into(), async {
+                            assert!(program::active());
+                            assert!(program::accepts_held());
+                            assert!(!program::ends_on_card());
+                            let other = isolated_test_planes(&Arc::new(HealthState::new()));
+                            with_program_detail(&other, None, async {
+                                assert!(!program::active());
+                                assert!(!program::accepts_held());
+                                assert!(!program::ends_on_card());
+                                program::CALL_RECORDS.with(|records| {
+                                    assert!(std::ptr::addr_eq(
+                                        Arc::as_ptr(records),
+                                        Arc::as_ptr(&planes.calls)
+                                    ));
+                                });
+                            })
+                            .await;
+                            assert!(program::accepts_held());
+                            check_origin();
+                        })
+                        .await;
+                    assert!(program::ends_on_card());
+                })
+                .await;
+        })
+        .await;
+        assert!(program::CALL_RECORDS.try_with(|_| ()).is_err());
+    })
+    .await;
+    assert!(!program::active());
+    assert!(!program::ends_on_card());
+    assert!(program::PROGRAM_WAIT.try_with(|_| ()).is_err());
+    assert!(codemode::CALL_DETAIL.try_with(|_| ()).is_err());
+    codemode::CALL_DETAIL
+        .scope(std::cell::RefCell::new(Some(json!({}))), async {
+            assert!(program::PROGRAM_WAIT.try_with(|_| ()).is_err());
+            codemode::origin(origin);
+            check_origin();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn legacy_run_without_call_mode_keeps_no_ask_policy() {
     let consent = tests::ScriptedConsent::new();
     let planes = attach_consent(
@@ -499,7 +647,7 @@ async fn codemode_app_consent_detaches_and_standing_grants_short_circuit() {
     call_context::ROUTE_GUARD
         .scope(
             guard,
-            codemode::CALL_DETAIL.scope(std::cell::RefCell::new(detail), async {
+            with_program_detail(&planes, detail, async {
                 let context = consent_context(&planes, &facts, &tx, 9, 3);
                 assert!(!context.agent_run);
                 let need = GrantNeed::App {

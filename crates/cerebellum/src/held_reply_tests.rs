@@ -1714,8 +1714,9 @@ async fn app_and_takeover_cards_hold_as_consent_without_parking() {
         call_context::ROUTE_GUARD
             .scope(
                 Arc::new(planes.health.enter_request()),
-                codemode::CALL_DETAIL.scope(
-                    std::cell::RefCell::new(Some(json!({"action":"read_state"}))),
+                with_program_detail(
+                    &planes,
+                    Some(json!({"action":"read_state"})),
                     tool_result::RESULT_BIND.scope(
                         Some(("computer_use".into(), facts.clone())),
                         codemode::with_card_records(

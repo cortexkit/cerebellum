@@ -3801,9 +3801,12 @@ async fn handle_route_request(
                     cursor_session,
                     codemode::CALL_DETAIL.scope(
                         std::cell::RefCell::new(detail),
-                        codemode::CALL_MODE.scope(
-                            facts.call_mode.clone(),
-                            dispatch_resolved_route(frame, writer, planes, &facts, skip_sweep),
+                        codemode::with_program_wait(
+                            Arc::clone(&planes.calls),
+                            codemode::CALL_MODE.scope(
+                                facts.call_mode.clone(),
+                                dispatch_resolved_route(frame, writer, planes, &facts, skip_sweep),
+                            ),
                         ),
                     ),
                 ),

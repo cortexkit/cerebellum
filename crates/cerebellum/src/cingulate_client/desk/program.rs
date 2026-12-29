@@ -35,7 +35,7 @@ pub(crate) trait ProgramWait: Send + Sync {
     fn active(&self) -> bool;
     fn accepts_held(&self) -> bool;
     fn ends_on_card(&self) -> bool;
-    fn prepare<'a>(&'a self, id: &'a str, kind: CardKind) -> BoxFuture<'a, Result<(), Ending>>;
+    fn prepare(self: Arc<Self>, id: &str, kind: CardKind) -> BoxFuture<'_, Result<(), Ending>>;
     fn app(&self, bundle: &str);
     fn origin(&self, origin: &str);
 }

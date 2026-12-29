@@ -51,7 +51,11 @@ async fn chat_moves(planes: &Planes) -> Moved {
     call_context::ROUTE_GUARD
         .scope(
             Arc::new(planes.health.enter_request()),
-            codemode::with_card_records(planes.calls.clone(), move_mouse(planes, &facts, 8)),
+            with_program_detail(
+                planes,
+                None,
+                codemode::with_card_records(planes.calls.clone(), move_mouse(planes, &facts, 8)),
+            ),
         )
         .await
 }
@@ -70,8 +74,9 @@ async fn program_moves(planes: &Planes, facts: &AcceptedBindFacts, key: &str) ->
     call_context::ROUTE_GUARD
         .scope(
             Arc::new(planes.health.enter_request()),
-            codemode::CALL_DETAIL.scope(
-                std::cell::RefCell::new(Some(json!({"action":"move"}))),
+            with_program_detail(
+                planes,
+                Some(json!({"action":"move"})),
                 tool_result::RESULT_BIND.scope(
                     Some(("computer_use".into(), facts.clone())),
                     codemode::with_card_records(

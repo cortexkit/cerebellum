@@ -104,9 +104,7 @@ impl CardRecords for CallRecords {
     }
 }
 
-struct Program(Arc<CallRecords>);
-
-impl card_program::ProgramWait for Program {
+impl card_program::ProgramWait for CallRecords {
     fn active(&self) -> bool {
         active()
     }
@@ -119,8 +117,8 @@ impl card_program::ProgramWait for Program {
         ends_on_card()
     }
 
-    fn prepare<'a>(&'a self, id: &'a str, kind: CardKind) -> BoxFuture<'a, Result<(), Ending>> {
-        Box::pin(prepare_consent(&self.0, id, kind))
+    fn prepare(self: Arc<Self>, id: &str, kind: CardKind) -> BoxFuture<'_, Result<(), Ending>> {
+        Box::pin(prepare_consent(self, id, kind))
     }
 
     fn app(&self, bundle: &str) {
@@ -132,14 +130,18 @@ impl card_program::ProgramWait for Program {
     }
 }
 
-pub(crate) async fn with_card_records<F: std::future::Future>(
+pub(crate) fn with_program_wait<F: std::future::Future>(
     calls: Arc<CallRecords>,
     dispatch: F,
-) -> F::Output {
-    let program = Arc::new(Program(Arc::clone(&calls)));
-    card_program::CALL_RECORDS
-        .scope(calls, card_program::PROGRAM_WAIT.scope(program, dispatch))
-        .await
+) -> impl std::future::Future<Output = F::Output> {
+    card_program::PROGRAM_WAIT.scope(calls, dispatch)
+}
+
+pub(crate) fn with_card_records<F: std::future::Future>(
+    calls: Arc<CallRecords>,
+    dispatch: F,
+) -> impl std::future::Future<Output = F::Output> {
+    card_program::CALL_RECORDS.scope(calls, dispatch)
 }
 
 pub(crate) fn program() -> bool {
@@ -310,7 +312,7 @@ pub(crate) fn word_held_consent(reply: &mut Value) {
 /// before this call's durable obligation exists. Callers go through
 /// `DeskSession::hold_for_program`, which also accounts for the card's detach.
 async fn prepare_consent(
-    calls: &Arc<CallRecords>,
+    calls: Arc<CallRecords>,
     ask_id: &str,
     kind: CardKind,
 ) -> Result<(), Ending> {
@@ -318,7 +320,10 @@ async fn prepare_consent(
         return Ok(());
     }
     CALL_DETAIL.with(|detail| detail.borrow_mut().as_mut().unwrap()["kind"] = json!(kind));
-    let calls = Arc::clone(calls);
+    // A management request can have program detail but does not install tool call records.
+    card_program::CALL_RECORDS
+        .try_with(|_| ())
+        .map_err(|_| Ending::DeliveryFailed)?;
     let principal = crate::tool_result::RESULT_BIND.with(|binding| {
         crate::journal::call_records::principal_label(
             binding.as_ref().unwrap().1.principal.as_ref(),
