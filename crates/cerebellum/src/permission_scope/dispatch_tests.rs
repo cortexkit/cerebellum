@@ -69,12 +69,9 @@ async fn worker_parent_is_described_once_under_the_current_owner() {
                     .agent_id()
                     .map(str::to_owned)
             };
-            let plain = LiveCall::from_inbound(
-                card_stamp(&facts),
-                &guard,
-                Arc::new(AlwaysOpenRoute),
-            )
-            .unwrap();
+            let plain =
+                LiveCall::from_inbound(card_stamp(&facts), &guard, Arc::new(AlwaysOpenRoute))
+                    .unwrap();
             assert_eq!(plain.agent_id(), None);
             assert_eq!(agent(&facts).as_deref(), Some("test-project"));
             let mut names_agent = facts.clone();
