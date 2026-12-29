@@ -203,7 +203,7 @@ fn agent_grants_over(storage: Arc<dyn AgentGrantStorage>) -> ComputerGrants {
         MACHINE,
         Arc::new(cerebellum::browser_standing_grants::SystemWallClock),
     );
-    ComputerGrants::in_memory().with_agent_grants(Arc::new(store.with_plane_clock(&planes)))
+    ComputerGrants::in_memory().with_agent_grants(Arc::new(planes.attach_grant_clock(store)))
 }
 
 /// The rows in force. Those with an end are never saved.

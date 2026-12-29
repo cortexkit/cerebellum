@@ -5472,7 +5472,7 @@ async fn blocking_grant_fixture_with_store(
     let (mut planes, _) = planes_on_clock(config());
     if let Some(store) = store {
         let store = Arc::into_inner(store).expect("the fresh fixture store is uniquely owned");
-        let store = Arc::new(store.with_plane_clock(&planes));
+        let store = Arc::new(planes.attach_grant_clock(store));
         planes = permission_support::attach(planes, store, None);
     }
     planes.launch_service = Some(launcher.clone());

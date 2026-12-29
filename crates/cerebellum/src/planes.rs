@@ -238,6 +238,15 @@ impl Planes {
         &self.lease_clock
     }
 
+    /// Attach an isolated grant store to the service's clock before issuing timed approvals.
+    #[doc(hidden)]
+    pub fn attach_grant_clock(
+        &self,
+        grants: agent_grants::AgentGrants,
+    ) -> agent_grants::AgentGrants {
+        grants.with_lease_clock(self.lease_clock().clone())
+    }
+
     pub(crate) fn approval_settings(&self) -> settings::ApprovalSettings {
         *self
             .approvals

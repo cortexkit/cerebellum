@@ -21,11 +21,25 @@ pub struct Abilities {
 pub(crate) struct MailComputer {
     pub(crate) reader: OnceLock<crate::email_rules::ComputerReader>,
     #[cfg(any(test, app_commands_test_support))]
+    #[cfg_attr(
+        not(mail_reviewed),
+        allow(
+            dead_code,
+            reason = "the fixture is consumed only by reviewed Mail commands"
+        )
+    )]
     pub(crate) fixture: ComputerFixture,
 }
 
 /// The id of this computer in a test, in place of what Connected Devices says.
 #[cfg(any(test, app_commands_test_support))]
+#[cfg_attr(
+    not(mail_reviewed),
+    allow(
+        dead_code,
+        reason = "the fixture is consumed only by reviewed Mail commands"
+    )
+)]
 #[derive(Default)]
 pub(crate) struct ComputerFixture {
     pub(crate) self_id: Option<crate::email_rules::ComputerId>,
@@ -64,6 +78,13 @@ impl Abilities {
         offers
     }
     #[cfg(any(test, app_commands_test_support))]
+    #[cfg_attr(
+        not(mail_reviewed),
+        allow(
+            dead_code,
+            reason = "only reviewed Mail command tests install the fixture"
+        )
+    )]
     pub(crate) fn set_mail_computer_fixture(&mut self, id: Option<crate::email_rules::ComputerId>) {
         Arc::get_mut(&mut self.email_computer)
             .expect("install the fixture before sharing the reader")

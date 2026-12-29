@@ -1571,7 +1571,7 @@ mod tests {
         let forgot = std::sync::atomic::AtomicBool::new(false);
         websites
             .end_browser_conversation("conversation", &|ids| {
-                assert_eq!(ids, &[id.clone()]);
+                assert_eq!(ids, std::slice::from_ref(&id));
                 assert!(!websites
                     .pending_browser_grants
                     .try_lock()
