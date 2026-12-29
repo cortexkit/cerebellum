@@ -28,7 +28,7 @@ pub struct Apps {
     /// with it.
     pub(crate) app_state_sessions: Arc<AppStateSessions>,
     pub(crate) resolver: Arc<dyn TargetResolver>,
-    /// Held while [`Self::names_of_running`] checks signatures. A check that
+    /// Held while [`Self::names_for_permissions`] checks names. A check that
     /// panics frees it: unlike the standard library's mutex, Tokio's has no
     /// poisoned state that would keep names away until the module restarts.
     pub(crate) names_check: Arc<Mutex<()>>,
@@ -122,6 +122,26 @@ pub trait TargetResolver: Send + Sync {
         _identities: &BTreeSet<String>,
     ) -> Option<BTreeMap<String, RunningName>> {
         None
+    }
+
+    /// The running names and the identities known to have no running app.
+    /// An unreadable or ambiguous result is not evidence that an app is closed.
+    #[cfg(windows)]
+    fn windows_permission_running_names(
+        &self,
+        _identities: &BTreeSet<String>,
+        _deadline: Instant,
+    ) -> Option<(BTreeMap<String, RunningName>, BTreeSet<String>)> {
+        None
+    }
+
+    #[cfg(windows)]
+    fn windows_permission_registrations(
+        &self,
+        _families: &BTreeSet<String>,
+        _deadline: Instant,
+    ) -> std::io::Result<cerebellum_windows::PackageApplicationReadings> {
+        Ok(BTreeMap::new())
     }
 
     /// The name the window server lists for the resolved process, where that
@@ -317,15 +337,26 @@ impl AppCode for LinuxAppCode {
     }
 }
 
-/// Read what runs once, and pass on the name of each application whose running
-/// process satisfies the requirement stored for it. Stops when `done` answers
-/// `false`.
+/// Read what runs once and pass on names proven against the saved requirements.
+/// On Windows, use the time left to read registrations for apps known to be closed.
 fn proven_names(
     resolver: &dyn TargetResolver,
     apps: BTreeMap<String, String>,
+    #[cfg_attr(not(windows), allow(unused_variables))] deadline: Instant,
     mut done: impl FnMut(StoredApp, Option<String>) -> bool,
 ) {
-    let mut running = resolver.running_names(&apps.keys().cloned().collect());
+    let identities = apps.keys().cloned().collect();
+    #[cfg(windows)]
+    let (mut running, closed) = resolver
+        .windows_permission_running_names(&identities, deadline)
+        .map_or_else(
+            || (resolver.running_names(&identities), BTreeSet::new()),
+            |(running, closed)| (Some(running), closed),
+        );
+    #[cfg(not(windows))]
+    let mut running = resolver.running_names(&identities);
+    #[cfg(windows)]
+    let mut closed_apps = Vec::new();
     for (identity, requirement) in apps {
         let named = match &mut running {
             Some(running) => running.remove(&identity),
@@ -342,7 +373,18 @@ fn proven_names(
         let name = named
             .filter(|named| named.code.satisfies(&requirement).unwrap_or(false))
             .and_then(|named| clean_app_name(&named.name));
+        #[cfg(windows)]
+        if name.is_none() && closed.contains(&identity) {
+            closed_apps.push((identity, requirement));
+            continue;
+        }
         if !done((identity, requirement), name) {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    for (app, name) in crate::permissions::verified_windows_names(resolver, closed_apps, deadline) {
+        if !done(app, Some(name)) {
             return;
         }
     }
@@ -519,12 +561,23 @@ impl TargetResolver for PlatformResolver {
     }
 
     #[cfg(windows)]
-    fn running_names(
+    fn windows_permission_running_names(
         &self,
         identities: &BTreeSet<String>,
-    ) -> Option<BTreeMap<String, RunningName>> {
-        Self::HAS_APP_IDENTITY_READER
-            .then(|| crate::computer_capability::windows_identity::running_names(identities))
+        deadline: Instant,
+    ) -> Option<(BTreeMap<String, RunningName>, BTreeSet<String>)> {
+        Self::HAS_APP_IDENTITY_READER.then(|| {
+            crate::computer_capability::windows_identity::running_names(identities, deadline)
+        })
+    }
+
+    #[cfg(windows)]
+    fn windows_permission_registrations(
+        &self,
+        families: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> std::io::Result<cerebellum_windows::PackageApplicationReadings> {
+        cerebellum_windows::current_user_package_applications(families, deadline)
     }
 
     #[cfg(windows)]
@@ -671,17 +724,16 @@ impl Apps {
             .unwrap_or_else(|| UNNAMED_APP.to_owned())
     }
 
-    /// The names of these applications for a list that shows many of them. One
-    /// that doesn't run, runs several times, or can't be proven to satisfy the
-    /// stored requirement has none: any program can claim an application's
-    /// identity and choose its name. An application stored with several
-    /// requirements is checked against only one of them, so that no signature
+    /// The names of these applications for the permissions list. Only a name
+    /// proven against the saved requirement is shown. On Windows this includes
+    /// the registered name of a closed Store app. An application stored with
+    /// several requirements is checked against only one, so that no signature
     /// is read twice. This may read every running program, so it doesn't belong
     /// on a thread that answers other calls.
     ///
     /// Without names while an earlier check still runs. One that hangs would
     /// otherwise get another beside it each time the list is asked for.
-    pub(crate) fn names_of_running(
+    pub(crate) fn names_for_permissions(
         &self,
         apps: impl IntoIterator<Item = StoredApp>,
     ) -> BTreeMap<StoredApp, String> {
@@ -701,7 +753,7 @@ impl Apps {
                 // check names again.
                 let sender = sender;
                 let _only_check = only_check;
-                proven_names(resolver.as_ref(), apps, |app, name| {
+                proven_names(resolver.as_ref(), apps, deadline, |app, name| {
                     Instant::now() < deadline && sender.send((app, name)).is_ok()
                 });
             }),

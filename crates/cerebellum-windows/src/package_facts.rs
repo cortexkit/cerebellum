@@ -12,6 +12,11 @@ use windows::ApplicationModel::Package;
 use windows::Management::Deployment::PackageManager;
 use windows_sys::Win32::System::Com::CoIncrementMTAUsage;
 
+mod applications;
+pub use applications::{
+    current_user_package_applications, PackageApplicationReadings, PackageApplicationRegistration,
+};
+
 /// The registration fields that describe where a package's files are and who
 /// signed it, as Windows' deployment service records them.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,14 +103,7 @@ pub fn current_user_package_registration(full_name: &str) -> io::Result<PackageR
 
 fn registration_facts(package: &Package) -> io::Result<PackageRegistrationFacts> {
     let id = package.Id().map_err(os_error)?;
-    let mut external_paths = Vec::new();
-    for path in [
-        package.EffectiveExternalPath(),
-        package.MachineExternalPath(),
-        package.UserExternalPath(),
-    ] {
-        external_paths.extend(optional_path(path)?);
-    }
+    let external_paths = external_paths(package)?;
     Ok(PackageRegistrationFacts {
         full_name: text(id.FullName())?,
         family: text(id.FamilyName())?,
@@ -113,14 +111,60 @@ fn registration_facts(package: &Package) -> io::Result<PackageRegistrationFacts>
         display_name: text(package.DisplayName())?,
         signature_kind: package.SignatureKind().map_err(os_error)?.0,
         development_mode: package.IsDevelopmentMode().map_err(os_error)?,
-        status_ok: package
-            .Status()
-            .and_then(|status| status.VerifyIsOK())
-            .map_err(os_error)?,
+        status_ok: status_ok(package)?,
         installed_path: PathBuf::from(text(package.InstalledPath())?),
         mutable_path: optional_path(package.MutablePath())?,
         external_paths,
     })
+}
+
+/// Identity and health fields from Windows package registration, without reading
+/// localized values from the package's files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageRegistrationIdentity {
+    pub name: String,
+    pub full_name: String,
+    pub family: String,
+    pub publisher: String,
+    pub signature_kind: i32,
+    pub development_mode: bool,
+    pub status_ok: bool,
+    pub mutable_path: Option<PathBuf>,
+    pub external_paths: Vec<PathBuf>,
+}
+
+fn registration_identity(package: &Package) -> io::Result<PackageRegistrationIdentity> {
+    let id = package.Id().map_err(os_error)?;
+    Ok(PackageRegistrationIdentity {
+        name: text(id.Name())?,
+        full_name: text(id.FullName())?,
+        family: text(id.FamilyName())?,
+        publisher: text(id.Publisher())?,
+        signature_kind: package.SignatureKind().map_err(os_error)?.0,
+        development_mode: package.IsDevelopmentMode().map_err(os_error)?,
+        status_ok: status_ok(package)?,
+        mutable_path: optional_path(package.MutablePath())?,
+        external_paths: external_paths(package)?,
+    })
+}
+
+fn status_ok(package: &Package) -> io::Result<bool> {
+    package
+        .Status()
+        .and_then(|status| status.VerifyIsOK())
+        .map_err(os_error)
+}
+
+fn external_paths(package: &Package) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for path in [
+        package.EffectiveExternalPath(),
+        package.MachineExternalPath(),
+        package.UserExternalPath(),
+    ] {
+        paths.extend(optional_path(path)?);
+    }
+    Ok(paths)
 }
 
 /// The display names of the main packages registered to the current user,

@@ -347,16 +347,28 @@ pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
 /// The names of these applications as cards show them, from one inventory, which
 /// has also read who signed each. An application that this module can't use now
 /// has none.
-pub(crate) fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, RunningName> {
-    let Ok(inventory) = identity_inventory(Instant::now() + IDENTITY_BOUND) else {
-        return BTreeMap::new();
+pub(crate) fn running_names(
+    identities: &BTreeSet<String>,
+    deadline: Instant,
+) -> (BTreeMap<String, RunningName>, BTreeSet<String>) {
+    let Ok(inventory) = identity_inventory(deadline) else {
+        return (BTreeMap::new(), BTreeSet::new());
     };
-    identities
+    let mut closed = BTreeSet::new();
+    let names = identities
         .iter()
         .filter_map(|identity| {
-            let Ok(TargetResolution::Resolved(grant)) = resolve_in_inventory(identity, &inventory)
-            else {
-                return None;
+            let grant = match resolve_in_inventory(identity, &inventory) {
+                Ok(TargetResolution::Resolved(grant)) => grant,
+                Ok(TargetResolution::NotRunning)
+                    if inventory.refused.iter().all(|app| app.claimed.is_some()) =>
+                {
+                    // A package excluded from the inventory without an ID could
+                    // still be this app.
+                    closed.insert(identity.clone());
+                    return None;
+                }
+                _ => return None,
             };
             let mut apps = inventory.apps.iter().map(|app| &app.identity);
             let app = apps.find(|app| app.matches_grant(&grant))?;
@@ -364,7 +376,8 @@ pub(crate) fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, R
             let name = card_name(app);
             Some((identity.clone(), RunningName { name, code }))
         })
-        .collect()
+        .collect();
+    (names, closed)
 }
 
 /// The name exactly as the application gives it, with its publisher and
