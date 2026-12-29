@@ -24,7 +24,7 @@ const STAGED: &str = "@acme/ability-staged";
 const PREFETCHED: &str = "@acme/ability-prefetched";
 const KEYLESS: &str = "ability_host_unavailable";
 
-pub(super) fn planes(install: &Loaded) -> Planes {
+pub(in crate::ability_catalog) fn planes(install: &Loaded) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(install));
     Arc::get_mut(&mut planes.management)
@@ -77,7 +77,12 @@ fn names(entries: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-pub(super) async fn grant(planes: &Planes, agent: &str, name: &str, digest: &str) -> Value {
+pub(in crate::ability_catalog) async fn grant(
+    planes: &Planes,
+    agent: &str,
+    name: &str,
+    digest: &str,
+) -> Value {
     reply(
         &settings(
             planes,

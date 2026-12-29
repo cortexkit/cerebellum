@@ -6,11 +6,10 @@ pub(crate) mod fixture_io;
 mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
-mod lookup;
-mod pin_status;
+pub(in crate::ability_catalog) mod lookup;
+pub(in crate::ability_catalog) mod pin_status;
 mod records;
 mod removal_consumers;
-mod saved_permissions;
 mod stop_use;
 mod use_reports;
 mod watch_triggers;
@@ -228,6 +227,11 @@ impl<Q: NoticeQueue> TestHome<Q> {
         .unwrap();
     }
 
+    pub(crate) fn check_broken_installation_fails_to_open(&self) {
+        fs::write(self.file(APPLIED_FILE), b"broken").unwrap();
+        assert!(self.try_load().is_err());
+    }
+
     fn grant_document(&self) -> PathBuf {
         let journal = self.path.join("cortexkit/cerebellum").join("journal");
         fs::create_dir_all(&journal).unwrap();
@@ -243,7 +247,7 @@ fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Publis
     publish_fixture(Fixture::new(), name, version, incarnation, root)
 }
 
-pub(crate) fn publish_fixture(
+pub(in crate::ability_catalog) fn publish_fixture(
     mut fixture: Fixture,
     name: &str,
     version: &str,
@@ -278,6 +282,17 @@ pub(crate) async fn apply_card_version(
     revoked: bool,
 ) {
     install.set_host_reviewed(true);
+    install_card_version(install, revision, version, incarnation, revoked).await;
+}
+
+/// Service tests exercise the host support this build actually has.
+pub(crate) async fn install_card_version(
+    install: &Arc<Reconciler>,
+    revision: u64,
+    version: &str,
+    incarnation: &str,
+    revoked: bool,
+) {
     let (bytes, entry) = publish_fixture(calendar_fixture(), ROOT, version, incarnation, true);
     let id = format!("generation-{revision}");
     let mut route = active(revision, &id, &[entry], vec![bytes]);
@@ -318,7 +333,7 @@ pub(crate) async fn install_then_remove(install: &Arc<Reconciler>, name: &str) {
 
 /// No abilities remain installed. The catalog names this module as a consumer
 /// so the empty set applies to it, too.
-fn everything_uninstalled(revision: u64) -> Route {
+pub(crate) fn everything_uninstalled(revision: u64) -> Route {
     let mut route = active(revision, "empty", &[], vec![]);
     route.generation["active"]["consumers"] = json!(["cerebellum"]);
     route
@@ -326,6 +341,27 @@ fn everything_uninstalled(revision: u64) -> Route {
 
 pub(crate) fn reports_queued(install: &Reconciler) -> usize {
     install.reports.queued().len()
+}
+
+pub(crate) fn empty_read(revision: u64) -> Route {
+    Route::new(view(revision, Value::Null, vec![], &[]), vec![])
+}
+
+pub(crate) fn unreadable_read() -> Route {
+    Route::new(Value::Null, vec![])
+}
+
+pub(crate) fn confirm_empty_at(install: &Reconciler) -> Option<Instant> {
+    *install.empty_retry_at.borrow()
+}
+
+/// Model a package from an older version that used a name now reserved for a
+/// built-in ability. A normal installation can no longer produce this state.
+pub(crate) fn save_under_builtin_name(install: &Reconciler, name: &str) {
+    let mut applied = (*install.applied_snapshot()).clone();
+    let package = applied.packages.remove(ROOT).unwrap();
+    applied.packages.insert(name.into(), package);
+    install.records.write_applied(&applied).unwrap();
 }
 
 pub(crate) fn mark_withdrawn(install: &Reconciler, agent: &str) {
@@ -372,7 +408,11 @@ fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Va
     json!({"generation": revision, "active": active, "ready": ready, "locked": locked})
 }
 
-pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(in crate::ability_catalog) fn next(
+    revision: u64,
+    pins: &[Value],
+    bytes: Vec<Published>,
+) -> Route {
     Route::new(
         view(
             revision,
@@ -384,7 +424,12 @@ pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Rout
     )
 }
 
-pub(crate) fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(in crate::ability_catalog) fn active(
+    revision: u64,
+    id: &str,
+    pins: &[Value],
+    bytes: Vec<Published>,
+) -> Route {
     Route::new(
         view(revision, generation(id, "active", pins), vec![], pins),
         bytes,

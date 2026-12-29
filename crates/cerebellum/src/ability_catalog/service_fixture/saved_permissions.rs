@@ -1,6 +1,9 @@
-//! What each way of asking for an ability does to the permissions that two
-//! agents have saved for it. Only an uninstalled package may cost the agent
-//! that didn't ask its permission.
+//! Two Fonsos have the same permission. A request by one must not revoke the
+//! other's access unless the catalog confirms that the ability was uninstalled.
+
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
 
 use cerebellum_ability::{
     package::{builtin_manifest, parse_builtin, Package},
@@ -10,7 +13,14 @@ use cerebellum_ability::{
 
 use subc_protocol::FrameType;
 
-use super::{fixture_io::catalog_io, grant_effects::seed, lookup::planes, *};
+use crate::ability_catalog::reconcile::{
+    tests::{
+        confirm_empty_at, copy_store, empty_read, empty_route, everything_uninstalled,
+        fixture_io::catalog_io, grant_effects::seed, grant_store, install_card_version,
+        lookup::planes, run, save_under_builtin_name, unreadable_read, ROOT,
+    },
+    Reconciler,
+};
 use crate::ability_catalog::service_fixture::calls::{invoke, reply, settings, tool_facts};
 use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::{
@@ -32,6 +42,11 @@ const AGENT: &str = "agent";
 const OTHER: &str = "other";
 const CALENDAR: &str = "@cortexkit/ability-calendar";
 const GONE: &str = "@acme/ability-gone";
+const DAMAGED_COPY: &str = if cfg!(ability_package_host_reviewed) {
+    "ability_copy_invalid"
+} else {
+    "ability_host_unavailable"
+};
 /// A name nobody ever saved a permission for.
 const NOBODY: &str = "@acme/ability-nobody";
 
@@ -74,7 +89,7 @@ impl World {
         let home = Home::new();
         let install = home.load();
         if matches!(known, Known::Altered | Known::Absent) {
-            catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
+            catalog_io!(install_card_version(&install, 1, "1.0.0", "inc", false)).await;
         }
         if known == Known::Absent {
             run(&install, &everything_uninstalled(2), "empty")
@@ -101,8 +116,8 @@ impl World {
             .pretend(platform);
         if known == Known::Unreadable {
             planes.catalog = Some(Arc::new(Consumer {
-                opener: Arc::new(Route::new(Value::Null, vec![])),
-                copies: Some(Arc::clone(&install.copies)),
+                opener: empty_route(),
+                copies: Some(copy_store(&install)),
                 installations: None,
                 triggers: Arc::default(),
             }));
@@ -163,7 +178,13 @@ fn save_two(install: &Reconciler, name: &str) {
 
 /// Whether the permissions of [`AGENT`] and of [`OTHER`] are still saved.
 fn saved(install: &Reconciler, name: &str) -> [bool; 2] {
-    [AGENT, OTHER].map(|agent| install.grants.snapshot(agent, name).unwrap().row.is_some())
+    [AGENT, OTHER].map(|agent| {
+        grant_store(install)
+            .snapshot(agent, name)
+            .unwrap()
+            .row
+            .is_some()
+    })
 }
 
 /// Check that each lost permission, and no other, was announced as off.
@@ -188,7 +209,7 @@ async fn asking_in_settings_removes_only_the_permissions_of_an_uninstalled_abili
             (Known::Hidden, "ability_unknown", [true; 2]),
             (Known::Absent, "ability_not_installed", [false; 2]),
             (Known::Unreadable, "ability_grants_unavailable", [true; 2]),
-            (Known::Altered, "ability_copy_invalid", [true; 2]),
+            (Known::Altered, DAMAGED_COPY, [true; 2]),
             (Known::NeverRefreshed, "ability_unknown", [true; 2]),
         ] {
             let world = World::new(known).await;
@@ -233,9 +254,14 @@ async fn a_withdrawal_removes_another_agents_permission_only_with_an_uninstalled
 async fn settings_say_that_the_copy_of_an_ability_is_damaged() {
     let world = World::new(Known::Altered).await;
     let answer = world.whole_setting("ability_access.get", world.name).await;
-    assert_eq!(answer["outcome"], "ability_copy_invalid");
-    let name = "ability_access.get.ability_copy_invalid";
-    cause_samples::sample(name, FrameType::Response, &answer);
+    assert_eq!(answer["outcome"], DAMAGED_COPY);
+    if cfg!(ability_package_host_reviewed) {
+        cause_samples::sample(
+            "ability_access.get.ability_copy_invalid",
+            FrameType::Response,
+            &answer,
+        );
+    }
 }
 
 #[tokio::test]
@@ -244,7 +270,7 @@ async fn using_an_ability_removes_only_the_permissions_of_an_uninstalled_one() {
         (Known::Hidden, "ability_unknown", [true; 2]),
         (Known::Absent, "ability_not_installed", [false; 2]),
         (Known::Unreadable, "ability_grants_unavailable", [true; 2]),
-        (Known::Altered, "ability_copy_invalid", [true; 2]),
+        (Known::Altered, DAMAGED_COPY, [true; 2]),
         (Known::NeverRefreshed, "ability_unknown", [true; 2]),
     ] {
         let world = World::new(known).await;
@@ -309,9 +335,7 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
             wire::CONSENT_REQUEST,
             Reply::Result(json!({"elicitation_id": "el_card"})),
         );
-        let filing = world
-            .install
-            .grants
+        let filing = grant_store(&world.install)
             .file_turn_on(&mut session, &package, offer, None)
             .await
             .unwrap();
@@ -325,7 +349,7 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
             })),
         );
         let settlement = TurnOnSettlement {
-            grants: &world.install.grants,
+            grants: grant_store(&world.install),
             resolve: crate::ability_grants::turn_on::OfferLookup::Live(
                 world.planes.management.abilities.read_offers(),
             ),
@@ -357,7 +381,7 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
 #[tokio::test]
 async fn the_first_empty_catalog_waits_before_calls_can_remove_restored_permissions() {
     let world = World::new(Known::NeverRefreshed).await;
-    let empty = Route::new(view(1, Value::Null, vec![], &[]), vec![]);
+    let empty = empty_read(1);
     run(&world.install, &empty, "empty").await.unwrap();
     assert!(world.install.never_refreshed());
 
@@ -372,7 +396,7 @@ async fn the_first_empty_catalog_waits_before_calls_can_remove_restored_permissi
     assert_eq!(saved(&world.install, GONE), [true; 2]);
     assert_announced(&world.install, GONE, [true; 2]);
 
-    let confirm_at = world.install.empty_retry_at.borrow().unwrap();
+    let confirm_at = confirm_empty_at(&world.install).unwrap();
     let early = confirm_at - Duration::from_secs(5);
     tokio::time::pause();
     tokio::time::advance(early.saturating_duration_since(Instant::now())).await;
@@ -400,10 +424,10 @@ async fn the_first_empty_catalog_does_not_wait_without_saved_package_permissions
         if builtin_only {
             save_two(&install, CALENDAR);
         }
-        let empty = Route::new(view(1, Value::Null, vec![], &[]), vec![]);
+        let empty = empty_read(1);
         run(&install, &empty, "empty").await.unwrap();
         assert_eq!(install.applied_snapshot().revision, 1);
-        assert!(install.empty_retry_at.borrow().is_none());
+        assert!(confirm_empty_at(&install).is_none());
         assert_eq!(saved(&install, CALENDAR), [builtin_only; 2]);
         assert!(install.events.drain_queued_access_changes().is_empty());
     }
@@ -413,12 +437,12 @@ async fn the_first_empty_catalog_does_not_wait_without_saved_package_permissions
 async fn the_first_refresh_after_a_start_removes_the_permissions_of_an_uninstalled_ability() {
     let home = Home::new();
     let before = home.load();
-    catalog_io!(apply_card_version(&before, 1, "1.0.0", "inc", false)).await;
+    catalog_io!(install_card_version(&before, 1, "1.0.0", "inc", false)).await;
     save_two(&before, ROOT);
 
     let install = home.load();
     // An answer that can't be read tells nothing about what is installed.
-    let unreadable = Route::new(Value::Null, vec![]);
+    let unreadable = unreadable_read();
     run(&install, &unreadable, "unreadable").await.unwrap_err();
     assert_eq!(saved(&install, ROOT), [true; 2]);
     assert_announced(&install, ROOT, [true; 2]);
@@ -435,10 +459,9 @@ async fn the_first_refresh_after_a_start_removes_the_permissions_of_an_uninstall
 async fn a_start_that_cannot_read_the_installed_abilities_keeps_every_permission() {
     let home = Home::new();
     let before = home.load();
-    catalog_io!(apply_card_version(&before, 1, "1.0.0", "inc", false)).await;
+    catalog_io!(install_card_version(&before, 1, "1.0.0", "inc", false)).await;
     save_two(&before, ROOT);
-    fs::write(home.file(APPLIED_FILE), b"broken").unwrap();
-    assert!(home.try_load().is_err());
+    home.check_broken_installation_fails_to_open();
     assert_eq!(saved(&before, ROOT), [true; 2]);
 }
 
@@ -448,11 +471,8 @@ async fn a_start_that_cannot_read_the_installed_abilities_keeps_every_permission
 async fn the_first_refresh_after_a_start_keeps_the_permissions_of_a_built_in_ability() {
     let home = Home::new();
     let before = home.load();
-    catalog_io!(apply_card_version(&before, 1, "1.0.0", "inc", false)).await;
-    let mut applied = (*before.applied_snapshot()).clone();
-    let package = applied.packages.remove(ROOT).unwrap();
-    applied.packages.insert(CALENDAR.into(), package);
-    before.records.write_applied(&applied).unwrap();
+    catalog_io!(install_card_version(&before, 1, "1.0.0", "inc", false)).await;
+    save_under_builtin_name(&before, CALENDAR);
     save_two(&before, CALENDAR);
 
     let install = home.load();
