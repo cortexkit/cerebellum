@@ -110,6 +110,8 @@ mod call_mode_tests;
 mod call_record_supervisor;
 mod cancel_handle;
 pub mod capability;
+#[cfg(test)]
+mod card_recordings;
 mod causes;
 pub use causes::printed_list as printed_causes;
 pub mod cdp;

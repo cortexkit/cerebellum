@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use cerebellum_ability::label::{app_name_or_identity, clean_publisher};
+use cerebellum_core::artifact_bytes::sha256_hex;
 use serde_json::{json, Map, Value};
 
 use crate::cingulate_client::card::CardKind;
@@ -448,7 +449,7 @@ fn shown(sample: &Sample) -> Value {
     let params = params.replace(terminal, TERMINAL);
     if sample.name == TOO_MANY_MAILBOXES {
         // Its 500 rows would only make the recording hard to read.
-        return json!({ "sha256": super::tests::sha256_hex(params.as_bytes()) });
+        return json!({ "sha256": sha256_hex(params.as_bytes()) });
     }
     serde_json::from_str(&params).unwrap()
 }
