@@ -7,7 +7,7 @@ use crate::cingulate_client::{
     worker_vectors::worker_stamp,
     Reply, ScriptedCingulate,
 };
-use crate::permission_scope::test_support::{describe, live_head};
+use crate::permission_scope_dispatch::test_support::{describe, live_head};
 use crate::private_content_marks_tests::{bind_tool_scope, head_stamp};
 use crate::test_support::HANG_GUARD;
 use subc_protocol::{scope::ScopeStamp, BindIdentity};

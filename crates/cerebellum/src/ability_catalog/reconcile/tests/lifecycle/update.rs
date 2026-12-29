@@ -113,7 +113,7 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
     let version = AbilityVersion::from_package(package);
     let mut facts = tool_facts_for(agent, false);
     facts.scope.as_mut().unwrap().scope_ref = "lifecycle-settings-card".into();
-    let live = LiveCall::new(facts.scope.as_ref(), Arc::new(Held)).unwrap();
+    let live = LiveCall::with_hold_for_test(facts.scope.as_ref(), Arc::new(Held)).unwrap();
     let mut session = rig.planes.consent.session(&live).await.unwrap();
     let gate = Arc::new(TerminalArbiter::new(frame(
         FrameType::Request,

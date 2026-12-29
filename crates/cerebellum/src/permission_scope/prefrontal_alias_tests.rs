@@ -1,5 +1,8 @@
 use super::worker_parent;
+use crate::cingulate_client::live_call::LiveCall;
+use crate::computer_grants::AlwaysOpenRoute;
 use cerebellum_core::identity::AcceptedBindFacts;
+use std::sync::Arc;
 use subc_protocol::{
     scope::{ScopeKind, ScopeParent, ScopeStamp},
     BindIdentity, Principal, RouteTarget,
@@ -25,7 +28,7 @@ async fn worker_parent_is_described_once_under_the_current_owner() {
             .with_parent(Some(ScopeParent::new(owner.clone(), "head", 7))),
     );
     let scopes = crate::scope_watch::ScopeRevocation::default();
-    let mut answer = super::test_support::live_head();
+    let mut answer = crate::permission_scope_dispatch::test_support::live_head();
     answer["scope"]["ref"] = "head".into();
     let (writer, mut sent) = tokio::sync::mpsc::channel::<subc_protocol::Frame>(4);
     assert!(scopes.control.connect(&writer));
@@ -39,7 +42,10 @@ async fn worker_parent_is_described_once_under_the_current_owner() {
             crate::scope_watch::ControlAnswer::Response(answer),
         ));
     };
-    let (resolved, ()) = tokio::join!(super::resolve_worker(&facts, &scopes), respond);
+    let (resolved, ()) = tokio::join!(
+        crate::permission_scope_dispatch::resolve_worker(&facts, &scopes),
+        respond
+    );
     assert!(sent.try_recv().is_err());
     let resolved = resolved.unwrap().unwrap();
     assert_eq!(resolved.parent.owner, owner);
@@ -50,14 +56,45 @@ async fn worker_parent_is_described_once_under_the_current_owner() {
             scope_ref: "worker".into(),
         }
     );
+    let clock = cerebellum_core::clock::FakeClock::new();
+    let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
+    let guard = Arc::new(timing.enter(&clock));
     super::WORKER_HOLDER
         .scope(Some(resolved), async {
             assert!(super::authorizing_holder(&facts).is_some());
+            let agent = |facts: &AcceptedBindFacts| {
+                LiveCall::from_accepted(facts, &guard, Arc::new(AlwaysOpenRoute))
+                    .unwrap()
+                    .agent_id()
+                    .map(str::to_owned)
+            };
+            let plain = LiveCall::from_inbound(
+                super::card_stamp(&facts),
+                &guard,
+                Arc::new(AlwaysOpenRoute),
+            )
+            .unwrap();
+            assert_eq!(plain.agent_id(), None);
+            assert_eq!(agent(&facts).as_deref(), Some("test-project"));
+            let mut names_agent = facts.clone();
+            names_agent.scope.as_mut().unwrap().attributes.agent_id = Some("stamped-agent".into());
+            assert_eq!(agent(&names_agent).as_deref(), Some("stamped-agent"));
+            let mut another_parent = facts.clone();
+            another_parent
+                .scope
+                .as_mut()
+                .unwrap()
+                .parent
+                .as_mut()
+                .unwrap()
+                .scope_ref = "different-head".into();
+            assert_eq!(agent(&another_parent), None);
             facts.scope.as_mut().unwrap().scope_epoch += 1;
             assert!(super::authorizing_holder(&facts).is_none());
             facts.scope.as_mut().unwrap().scope_epoch -= 1;
             facts.scope.as_mut().unwrap().scope_ref = "different".into();
             assert!(super::authorizing_holder(&facts).is_none());
+            assert_eq!(agent(&facts), None);
         })
         .await;
 }

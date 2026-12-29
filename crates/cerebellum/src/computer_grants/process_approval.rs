@@ -13,7 +13,7 @@ use super::{
 };
 use crate::agent_grants::GrantHolder;
 use crate::consent_card::Phrase;
-use crate::scope_watch::ScopeKey;
+use crate::permission_scope::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::MonoInstant;
 use std::sync::{

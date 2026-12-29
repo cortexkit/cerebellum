@@ -2,10 +2,12 @@
 
 use cerebellum_core::identity::{AcceptedBindFacts, SessionKind};
 use subc_protocol::scope::{ScopeKind, ScopeStamp, ScopeStatus};
-use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
+use subc_protocol::{session::ModuleControlResponseToModule, Principal};
 
 use crate::agent_grants::GrantHolder;
-use crate::scope_watch::{ControlAnswer, ScopeKey};
+
+mod key;
+pub use key::ScopeKey;
 
 #[derive(Clone)]
 pub(crate) struct ResolvedWorker {
@@ -49,33 +51,6 @@ pub(crate) fn cursor_agent(
         .filter(|id| !id.is_empty())
 }
 
-/// The accepted route session and the head scope a call's badge belongs to.
-/// A worker's scope follows the parent link the daemon stamped, so the head's
-/// direct turn end covers its workers' badges too. The route session is what
-/// a Broca event names. Neither is read from the request body.
-pub(crate) fn cursor_session(
-    facts: &AcceptedBindFacts,
-) -> crate::computer_capability::cursor::BadgeSession {
-    let facts = facts.head_context();
-    use crate::computer_capability::cursor::{BadgeSession, SessionScope};
-    let scope = facts.scope.as_ref().and_then(|stamp| match stamp.kind {
-        ScopeKind::Head if stamp.owner_authorized => Some(SessionScope {
-            scope_ref: stamp.scope_ref.clone(),
-            epoch: stamp.scope_epoch,
-        }),
-        ScopeKind::Worker => worker_parent(facts).map(|parent| SessionScope {
-            scope_ref: parent.scope_ref,
-            epoch: parent.scope_epoch,
-        }),
-        _ => None,
-    });
-    BadgeSession {
-        scope,
-        #[cfg(any(target_os = "macos", test))]
-        route_session: facts.identity.conversation_key.clone(),
-    }
-}
-
 pub(crate) fn worker_parent(facts: &AcceptedBindFacts) -> Option<ScopeKey> {
     let stamp = facts.scope.as_ref()?;
     let parent = stamp.parent.as_ref()?;
@@ -96,31 +71,18 @@ pub(crate) fn worker_parent(facts: &AcceptedBindFacts) -> Option<ScopeKey> {
     })
 }
 
-/// Ask on the module's own daemon connection, before any grant is read or
-/// minted. The route's existing deadline bounds this future as well as dispatch.
+/// Verify the daemon's description of the parent stamped on this call before
+/// any grant is read or minted. The caller sends the request on its daemon
+/// connection and limits it to the remaining call time and describe timeout.
 pub(crate) async fn resolve_worker(
     facts: &AcceptedBindFacts,
-    scopes: &crate::scope_watch::ScopeRevocation,
+    describe: impl AsyncFnOnce(Principal, String) -> Option<serde_json::Value>,
 ) -> Result<Option<ResolvedWorker>, HeadRefusal> {
     let Some(stamp) = facts.scope.as_ref().filter(|s| s.kind == ScopeKind::Worker) else {
         return Ok(None);
     };
     let parent = worker_parent(facts).ok_or(HeadRefusal::NoHolder)?;
-    let timeout = crate::call_context::CALL_DEADLINE
-        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
-        .map_or(scopes.describe_timeout, |remaining| {
-            remaining.min(scopes.describe_timeout)
-        });
-    let answer = scopes
-        .control
-        .request_connected(
-            &ModuleControlRequestFromModule::ScopeDescribe {
-                owner: parent.owner.clone(),
-                scope_ref: parent.scope_ref.clone(),
-            },
-            timeout,
-        )
-        .await;
+    let answer = describe(parent.owner.clone(), parent.scope_ref.clone()).await;
     let agent_id = described_head_agent(answer, &parent)?;
     Ok(Some(ResolvedWorker {
         parent,
@@ -134,10 +96,10 @@ pub(crate) async fn resolve_worker(
 }
 
 fn described_head_agent(
-    answer: Option<ControlAnswer>,
+    answer: Option<serde_json::Value>,
     parent: &ScopeKey,
 ) -> Result<String, HeadRefusal> {
-    let Some(ControlAnswer::Response(body)) = answer else {
+    let Some(body) = answer else {
         return Err(HeadRefusal::Unavailable);
     };
     let Ok(ModuleControlResponseToModule::ScopeDescribe {
@@ -235,7 +197,7 @@ pub(crate) fn is_worker(facts: &AcceptedBindFacts) -> bool {
 }
 
 /// Return a scope for an admitted, non-flow head or worker call. Workers carry
-/// a parent rather than an agent identity: `LiveCall::new` requires that parent,
+/// a parent rather than an agent identity: `LiveCall` requires that parent,
 /// and Cingulate resolves it to a live head. A worker must still pass the same
 /// admitted-caller check as a head session.
 pub(crate) fn card_stamp(facts: &AcceptedBindFacts) -> Option<&ScopeStamp> {
@@ -249,53 +211,6 @@ pub(crate) fn card_stamp(facts: &AcceptedBindFacts) -> Option<&ScopeStamp> {
                 .is_some_and(|stamp| stamp.kind == ScopeKind::Worker)))
     .then_some(facts.scope.as_ref())
     .flatten()
-}
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    use std::sync::{Arc, Mutex};
-
-    use serde_json::{json, Value};
-
-    pub(crate) fn live_head() -> Value {
-        json!({
-            "op":"scope.describe", "status":"live", "scope_epoch":7,
-            "daemon_incarnation":"daemon-test", "owner_synced":true, "owner_configured":true,
-            "scope":{"owner":{"kind":"reserved","module_id":"prefrontal"},
-                "owner_authorized":true, "ref":"sc_head_alf", "scope_epoch":7, "kind":"head",
-                "attributes":{"agent_id":"test-project"}}
-        })
-    }
-
-    /// Exercise the production channel-0 request tracker with a scripted daemon.
-    pub(crate) fn describe(
-        planes: &crate::Planes,
-        answer: Value,
-    ) -> (Arc<Mutex<Value>>, Arc<Mutex<Vec<Value>>>) {
-        let answer = Arc::new(Mutex::new(answer));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<subc_protocol::Frame>(8);
-        if planes.scopes.control.connect(&tx) {
-            let scopes = planes.scopes.clone();
-            let answer = answer.clone();
-            let requests = requests.clone();
-            tokio::spawn(async move {
-                let _connection = tx;
-                while let Some(frame) = rx.recv().await {
-                    assert_eq!(frame.header.channel, 0);
-                    requests
-                        .lock()
-                        .unwrap()
-                        .push(serde_json::from_slice(&frame.body).unwrap());
-                    scopes.control.deliver(
-                        frame.header.corr,
-                        super::ControlAnswer::Response(answer.lock().unwrap().clone()),
-                    );
-                }
-            });
-        }
-        (answer, requests)
-    }
 }
 
 #[cfg(test)]

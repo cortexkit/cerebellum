@@ -10,6 +10,7 @@ use crate::browser_standing_grants::origin_is_public;
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 use crate::cingulate_client::desk::{DeskSession, Ending};
 use crate::cingulate_client::features::CingulateFeatures;
+use crate::computer_grants::ApprovalSettings;
 use crate::consent_card::words::{
     MoreAccess, Names, PublicAccess, SiteAccess, Where, WhichBrowser,
 };
@@ -19,7 +20,6 @@ use crate::consent_card::{
 };
 use crate::management::{PreparedConsent, Question};
 use crate::permission_cards::website_subject::{encode, with_local_page, WebsiteGrantTerms};
-use crate::settings::ApprovalSettings;
 use crate::website_access::{
     all_public_offer, WebsiteAccessDemand, WebsiteAccessMode, WebsiteAccessOffer,
 };

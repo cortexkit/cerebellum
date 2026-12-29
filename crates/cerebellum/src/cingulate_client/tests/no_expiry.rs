@@ -557,7 +557,7 @@ async fn a_dead_sessions_report_uses_any_live_call_but_agent_b_cannot_apply_agen
     let desk = ConsentDesk::with_store(Arc::new(peer.clone()), store.clone());
     desk.forget_session(&card.session).unwrap();
     drop(desk);
-    let live = LiveCall::new(
+    let live = LiveCall::with_hold_for_test(
         Some(&stamp("agent-b", Some("agent-b"))),
         Arc::new(TestHold(AtomicBool::new(true))),
     )

@@ -3,14 +3,13 @@
 use crate::ability::call::ABILITY_CALL;
 use crate::*;
 
-use crate::ability_grants::{invocation::CommitRefused, GuardRefusal, InvocationGuard};
+use crate::ability_grants::{
+    invocation::{commit::BLOCK_COMMIT, CommitRefused},
+    GuardRefusal, InvocationGuard,
+};
 use crate::computer_grants::{ConsentContext, ExpectedApp};
 use crate::flat_tools::FlatDispatch;
 use crate::private_content::ReplyPlane;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    OnceLock,
-};
 
 pub(crate) fn plane_consent_context(
     planes: &Planes,
@@ -67,7 +66,7 @@ pub(crate) fn plane_consent_context(
         .cloned();
     #[cfg(takeover_timed_approval_reviewed)]
     {
-        context.timed_worker_scopes = Some(Arc::clone(&planes.scopes));
+        context.timed_worker_scopes = Some(planes.scopes.clone());
         context.program_chat = chat_of_program(facts);
     }
     if context.unattended {
@@ -83,44 +82,6 @@ fn chat_of_program(facts: &AcceptedBindFacts) -> Option<scope_watch::ScopeKey> {
     browser::login_press::in_own_chat(facts)
         .then(|| head.scope.as_ref().map(scope_watch::ScopeKey::from_stamp))
         .flatten()
-}
-
-tokio::task_local! {
-    pub(crate) static BLOCK_COMMIT: Arc<CommitFacts>;
-}
-
-#[derive(Default)]
-pub(crate) struct CommitFacts {
-    refusal: OnceLock<CommitRefused>,
-    mutation_committed: AtomicBool,
-}
-
-impl CommitFacts {
-    pub(crate) fn mutation_committed(&self) -> bool {
-        self.mutation_committed.load(Ordering::Acquire)
-    }
-}
-
-/// A guarded dispatch's typed refusal, carried into the blocking job that
-/// checks the live target. The plane still returns its normal reply.
-pub(crate) struct CommitRefusals(Option<Arc<CommitFacts>>);
-
-impl CommitRefusals {
-    pub(crate) fn current() -> Self {
-        Self(BLOCK_COMMIT.try_with(Arc::clone).ok())
-    }
-
-    pub(crate) fn record_before_input(&self, refusal: CommitRefused) {
-        if let Some(slot) = &self.0 {
-            let _ = slot.refusal.set(refusal);
-        }
-    }
-
-    pub(crate) fn record_mutation_commit(&self) {
-        if let Some(slot) = &self.0 {
-            slot.mutation_committed.store(true, Ordering::Release);
-        }
-    }
 }
 
 pub(crate) enum PlaneDispatch<'a> {
@@ -292,7 +253,7 @@ impl<'a> PlaneCall<'a> {
                         if matches!(outcome, SeamOutcome::Suppressed) || self.suppressed(false) {
                             return SeamOutcome::Suppressed;
                         }
-                        match refusal.refusal.get().copied() {
+                        match refusal.refusal() {
                             Some(CommitRefused::OutOfReach) => SeamOutcome::OutOfReach,
                             Some(CommitRefused::Guard(reason)) => SeamOutcome::GuardRefused(reason),
                             None => match inner.guard.check() {
@@ -306,7 +267,7 @@ impl<'a> PlaneCall<'a> {
                 // the same batch already crossed its mutation gate.
                 (
                     outcome,
-                    refusal.refusal.get().is_some() && !refusal.mutation_committed(),
+                    refusal.refusal().is_some() && !refusal.mutation_committed(),
                 )
             }
         } else {

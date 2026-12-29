@@ -114,11 +114,32 @@ impl Drop for RequestCancellationGuard {
         // A reused correlation must not be removed by the older task's drop.
         if registry
             .get(&self.key)
-            .is_some_and(|call| Arc::ptr_eq(&call.handle.0, &self.handle().0))
+            .is_some_and(|call| call.handle.same_signal(self.handle()))
         {
             registry.remove(&self.key);
         }
         drop(registry);
         self.registry.1.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_previous_request_keeps_the_reused_correlation_registered() {
+        let requests = RequestCancellations::default();
+        let key = (1, 2, 3);
+        let previous = requests.register(key);
+        let current = requests.register(key);
+        assert!(!current.handle().same_signal(previous.handle()));
+        drop(previous);
+        let routed = requests.get(key).unwrap();
+        assert!(current.handle().same_signal(&routed));
+        routed.cancel();
+        assert!(current.handle().is_cancelled());
+        drop(current);
+        assert!(requests.get(key).is_none());
     }
 }

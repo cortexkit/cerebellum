@@ -1370,7 +1370,7 @@ where
         takeover_request: &TakeoverRequest,
         scroll_window: Option<u32>,
         #[cfg(takeover_timed_approval_reviewed)] scopes: Option<
-            Arc<crate::scope_watch::ScopeRevocation>,
+            Arc<dyn crate::computer_grants::TimedScopeLiveness>,
         >,
     ) -> Value {
         #[cfg(target_os = "linux")]

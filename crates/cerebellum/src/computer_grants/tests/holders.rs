@@ -109,8 +109,10 @@ async fn cursor_avatar_identity_is_the_stamped_head_or_resolved_workers_head() {
     head.scope = None;
     assert_eq!(crate::permission_scope::cursor_agent(&head, None), None);
     head.scope = Some(
-        serde_json::from_value(crate::permission_scope::test_support::live_head()["scope"].clone())
-            .unwrap(),
+        serde_json::from_value(
+            crate::permission_scope_dispatch::test_support::live_head()["scope"].clone(),
+        )
+        .unwrap(),
     );
     assert_eq!(
         crate::permission_scope::cursor_agent(&head, None).as_deref(),
@@ -119,11 +121,11 @@ async fn cursor_avatar_identity_is_the_stamped_head_or_resolved_workers_head() {
 
     let worker = parent_only_facts(&planes);
     assert_eq!(crate::permission_scope::cursor_agent(&worker, None), None);
-    crate::permission_scope::test_support::describe(
+    crate::permission_scope_dispatch::test_support::describe(
         &planes,
-        crate::permission_scope::test_support::live_head(),
+        crate::permission_scope_dispatch::test_support::live_head(),
     );
-    let resolved = crate::permission_scope::resolve_worker(&worker, &planes.scopes)
+    let resolved = crate::permission_scope_dispatch::resolve_worker(&worker, &planes.scopes)
         .await
         .unwrap();
     assert_eq!(
@@ -159,9 +161,9 @@ async fn parent_only_worker_mints_and_lists_under_the_described_heads_agent_id()
 async fn revived_worker_reuses_its_grant_but_a_fresh_scope_ref_asks_again() {
     let planes = app_planes();
     let facts = parent_only_facts(&planes);
-    let (_, requests) = crate::permission_scope::test_support::describe(
+    let (_, requests) = crate::permission_scope_dispatch::test_support::describe(
         &planes,
-        crate::permission_scope::test_support::live_head(),
+        crate::permission_scope_dispatch::test_support::live_head(),
     );
     let (reply, planes) = dispatch(planes, facts.clone(), "allow_30m").await;
     assert_eq!(reply["outcome"], "granted", "{reply}");
@@ -199,9 +201,9 @@ async fn revived_worker_reuses_its_grant_but_a_fresh_scope_ref_asks_again() {
 async fn a_head_ending_between_calls_refuses_even_an_existing_worker_grant() {
     let planes = app_planes();
     let facts = parent_only_facts(&planes);
-    let (answer, requests) = crate::permission_scope::test_support::describe(
+    let (answer, requests) = crate::permission_scope_dispatch::test_support::describe(
         &planes,
-        crate::permission_scope::test_support::live_head(),
+        crate::permission_scope_dispatch::test_support::live_head(),
     );
     let (reply, planes) = dispatch(planes, facts.clone(), "allow_30m").await;
     assert_eq!(reply["outcome"], "granted", "{reply}");
@@ -216,14 +218,38 @@ async fn a_head_ending_between_calls_refuses_even_an_existing_worker_grant() {
 }
 
 #[tokio::test]
+async fn identical_worker_scopes_resolve_again_after_a_parent_changes_agents_or_disappears() {
+    let planes = app_planes();
+    let facts = parent_only_facts(&planes);
+    let (answer, requests) = crate::permission_scope_dispatch::test_support::describe(
+        &planes,
+        crate::permission_scope_dispatch::test_support::live_head(),
+    );
+    let (reply, planes) = dispatch(planes, facts.clone(), "allow_30m").await;
+    assert_eq!(reply["outcome"], "granted", "{reply}");
+
+    answer.lock().unwrap()["scope"]["attributes"]["agent_id"] = json!("different-agent");
+    let (reply, planes) = dispatch(planes, facts.clone(), "deny").await;
+    assert_eq!(reply["outcome"], "consent_denied", "{reply}");
+
+    answer.lock().unwrap()["owner_synced"] = json!(false);
+    let (reply, _) = dispatch(planes, facts, "allow_30m").await;
+    assert_eq!(reply["reason"], "worker_head_unavailable", "{reply}");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[1], requests[2]);
+}
+
+#[tokio::test]
 async fn an_unsynced_head_owner_is_unavailable_never_gone() {
     for status in ["live", "not_live", "ended"] {
         let planes = app_planes();
         let facts = parent_only_facts(&planes);
-        let mut answer = crate::permission_scope::test_support::live_head();
+        let mut answer = crate::permission_scope_dispatch::test_support::live_head();
         answer["owner_synced"] = json!(false);
         answer["status"] = json!(status);
-        crate::permission_scope::test_support::describe(&planes, answer);
+        crate::permission_scope_dispatch::test_support::describe(&planes, answer);
         let (reply, planes) = dispatch(planes, facts, "allow_30m").await;
         assert_eq!(reply["reason"], "worker_head_unavailable", "{reply}");
         assert_eq!(reply["detail"]["retryable"], true);
@@ -236,10 +262,10 @@ async fn an_unsynced_head_owner_is_unavailable_never_gone() {
 async fn a_describe_failure_never_defaults_to_a_worker_holder() {
     let planes = app_planes();
     let facts = parent_only_facts(&planes);
-    let mut answer = crate::permission_scope::test_support::live_head();
+    let mut answer = crate::permission_scope_dispatch::test_support::live_head();
     // A control error or malformed response cannot establish an identity.
     answer["op"] = json!("not-scope-describe");
-    let (_, requests) = crate::permission_scope::test_support::describe(&planes, answer);
+    let (_, requests) = crate::permission_scope_dispatch::test_support::describe(&planes, answer);
     let (reply, planes) = dispatch(planes, facts, "allow_30m").await;
     assert_eq!(reply["reason"], "worker_head_unavailable", "{reply}");
     let owners: Vec<_> = requests
@@ -268,7 +294,7 @@ async fn parent_owner_epoch_kind_and_carrier_must_match_the_admitted_worker() {
     ] {
         let planes = app_planes();
         let mut facts = parent_only_facts(&planes);
-        let mut answer = crate::permission_scope::test_support::live_head();
+        let mut answer = crate::permission_scope_dispatch::test_support::live_head();
         let stamp = facts.scope.as_mut().unwrap();
         match alteration {
             "parent-owner" => stamp.parent.as_mut().unwrap().owner = Principal::Direct,
@@ -282,7 +308,7 @@ async fn parent_owner_epoch_kind_and_carrier_must_match_the_admitted_worker() {
             "carrier" => facts.principal = Some(Principal::Direct),
             _ => unreachable!(),
         }
-        crate::permission_scope::test_support::describe(&planes, answer);
+        crate::permission_scope_dispatch::test_support::describe(&planes, answer);
         let (reply, planes) = dispatch(planes, facts, "allow_30m").await;
         if alteration == "carrier" {
             assert_eq!(reply["code"], "session_caller_not_admitted", "{reply}");
@@ -298,9 +324,9 @@ async fn parent_owner_epoch_kind_and_carrier_must_match_the_admitted_worker() {
 async fn a_parent_epoch_mismatch_refuses_a_live_head() {
     let planes = app_planes();
     let facts = parent_only_facts(&planes);
-    let mut answer = crate::permission_scope::test_support::live_head();
+    let mut answer = crate::permission_scope_dispatch::test_support::live_head();
     answer["scope_epoch"] = json!(8);
-    crate::permission_scope::test_support::describe(&planes, answer);
+    crate::permission_scope_dispatch::test_support::describe(&planes, answer);
     let (reply, _) = dispatch(planes, facts, "allow_30m").await;
     assert_eq!(reply["reason"], "no_agent_session", "{reply}");
 }
@@ -333,7 +359,7 @@ async fn worker_describe_spends_only_the_calls_remaining_deadline() {
         HANG_GUARD,
         crate::call_context::CALL_DEADLINE.scope(
             deadline,
-            crate::permission_scope::resolve_worker(&facts, &planes.scopes),
+            crate::permission_scope_dispatch::resolve_worker(&facts, &planes.scopes),
         ),
     )
     .await

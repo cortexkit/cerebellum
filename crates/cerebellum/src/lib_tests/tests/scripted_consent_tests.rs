@@ -25,7 +25,7 @@ async fn reused_process_id_does_not_retry_a_previous_fixtures_report_before_rais
     let scratch = ScriptedConsent::new();
     let stale = ScriptedConsent::in_temp_dir(scratch.dir(), &AtomicU64::new(1));
     let stamp = crate::computer_grants::tests::stamp("test-project");
-    let live = LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap();
+    let live = LiveCall::with_hold_for_test(Some(&stamp), Arc::new(Held)).unwrap();
     let old_card = RaisedCard {
         elicitation_id: "old-card".into(),
         session: live.session().clone(),

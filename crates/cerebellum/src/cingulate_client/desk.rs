@@ -2204,9 +2204,8 @@ impl DeskSession<'_> {
                 None,
             );
         }
-        if let Some(terminal) = crate::terminal_arbiter::TerminalArbiter::current() {
-            terminal.set_step(crate::terminal_arbiter::CallStep::Consent);
-        }
+        let _ = cerebellum_core::call::CURRENT_CALL
+            .try_with(|call| call.set_step(cerebellum_core::call::CallStep::Consent));
         let _waiting = Waiting::enter(self.desk, elicitation_id);
         // Keep the timeout and cancellation futures out of the park future's
         // inline state so nested polling uses less of the route's stack.

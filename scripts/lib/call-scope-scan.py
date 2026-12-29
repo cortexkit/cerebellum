@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the five call task-locals writable only through the call-scope owner."""
+"""Keep the six call task-locals writable only through the call-scope owner."""
 
 import importlib.util
 from pathlib import Path
@@ -21,6 +21,7 @@ SLOT_PATHS = (
     "crate::computer_capability::call::DESKTOP_CALL",
     "crate::user_browser::call::CHROME_CALL",
     "crate::ability::call::ABILITY_CALL",
+    "crate::grant_enforcement::PERMISSION_CALL",
 )
 SLOTS = tuple(path.rsplit("::", 1)[-1] for path in SLOT_PATHS)
 INSTALLERS = {"scope_call": "scope", "scope_call_sync": "sync_scope"}

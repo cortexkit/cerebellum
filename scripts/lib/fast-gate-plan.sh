@@ -320,6 +320,16 @@ if core_sources & core_source_origins.keys() and cerebellum_tests:
         module_sources.update(core_source_origins[path])
 if "cingulate_daemon.rs" in module_sources:
     module_sources.add("cingulate_client/route.rs")
+permission_source_origins = {
+    "ability_grants/invocation/commit.rs": ("tool_dispatch/plane.rs",),
+    "cingulate_client/live_call.rs": ("lib.rs", "browser_consent.rs", "consent_drain.rs"),
+    "computer_grants/approval_settings.rs": ("settings.rs",),
+    "permission_scope/dispatch.rs": ("permission_scope.rs",),
+    "permission_scope/key.rs": ("scope_watch.rs",),
+    "terminal_arbiter/permission_tests.rs": ("computer_grants/tests.rs",),
+}
+for path in module_sources & permission_source_origins.keys():
+    module_sources.update(permission_source_origins[path])
 for suite, patterns in standalone_sources.items():
     if suite in cerebellum_tests and (all_cerebellum_suites or any(
         fnmatchcase(path, pattern) for path in module_sources for pattern in patterns

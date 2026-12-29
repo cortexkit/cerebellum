@@ -5,16 +5,34 @@
 
 use std::sync::{Arc, Mutex};
 
+use cerebellum_core::call::Call;
+
 use crate::ability_grants::InvocationGuard;
 #[cfg(any(windows, test))]
 use crate::agent_grants::GrantLapse;
 use crate::agent_grants::{ClassificationUse, GrantUse};
+use crate::cingulate_client::desk::ConsentDesk;
 use crate::computer_grants::once::OnceUse;
 #[cfg(any(windows, test))]
 use crate::computer_grants::process_approval::ProcessApprovalUse;
 use crate::CancelHandle;
 
 pub(crate) mod reply_release;
+
+pub(crate) trait PermissionCall: Call {
+    fn bind_grants(&self, grants: Arc<CallGrants>);
+    fn track_grant_consent(&self, id: &str);
+    fn track_consent(&self, desk: Arc<ConsentDesk>, id: &str);
+    fn consent_call_held(&self) -> bool;
+}
+
+tokio::task_local! {
+    pub(crate) static PERMISSION_CALL: Arc<dyn PermissionCall>;
+}
+
+pub(crate) fn current_call() -> Option<Arc<dyn PermissionCall>> {
+    PERMISSION_CALL.try_with(Arc::clone).ok()
+}
 
 #[derive(Default)]
 pub(crate) struct CallGrants {
@@ -135,8 +153,8 @@ pub(crate) fn track_invocation(guard: &Arc<InvocationGuard>) {
         *grants.invocation.lock().unwrap() = Some(Arc::clone(guard));
         // Do not notify `invalidated`: this grant refuses future commits, but
         // the outer call still owns the refusal reply and its journal record.
-        if let Some(terminal) = crate::TerminalArbiter::current() {
-            terminal.gate.bind_grants(Arc::clone(grants));
+        if let Some(call) = current_call() {
+            call.bind_grants(Arc::clone(grants));
         }
     });
 }
@@ -166,8 +184,8 @@ pub(crate) fn track_process(process: &ProcessApprovalUse) {
     let _ = CALL_GRANTS.try_with(|grants| {
         grants.processes.lock().unwrap().push(process.clone());
         grants.changed.notify_waiters();
-        if let Some(terminal) = crate::TerminalArbiter::current() {
-            terminal.gate.bind_grants(Arc::clone(grants));
+        if let Some(call) = current_call() {
+            call.bind_grants(Arc::clone(grants));
         }
     });
 }
@@ -177,8 +195,8 @@ pub(crate) fn track_process(process: &ProcessApprovalUse) {
 pub(crate) fn track_once(once: &OnceUse) {
     let _ = CALL_GRANTS.try_with(|grants| {
         grants.once.lock().unwrap().push(once.clone());
-        if let Some(terminal) = crate::TerminalArbiter::current() {
-            terminal.gate.bind_grants(Arc::clone(grants));
+        if let Some(call) = current_call() {
+            call.bind_grants(Arc::clone(grants));
         }
     });
 }
@@ -195,11 +213,8 @@ pub(crate) fn track_classification(row: &GrantUse) -> Option<Arc<ClassificationU
 
 fn track_grant(row: &GrantUse, classification: Option<Arc<ClassificationUse>>) {
     reply_release::track(row, classification.as_ref());
-    if let (Some(terminal), Some(id)) = (
-        crate::TerminalArbiter::current(),
-        row.row().elicitation_ref(),
-    ) {
-        terminal.track_grant_consent(id);
+    if let (Some(call), Some(id)) = (current_call(), row.row().elicitation_ref()) {
+        call.track_grant_consent(id);
     }
     let _ = CALL_GRANTS.try_with(|grants| {
         grants.rows.lock().unwrap().push(TrackedGrant {
@@ -208,8 +223,8 @@ fn track_grant(row: &GrantUse, classification: Option<Arc<ClassificationUse>>) {
         });
         row.register(grants);
         grants.changed.notify_waiters();
-        if let Some(terminal) = crate::TerminalArbiter::current() {
-            terminal.gate.bind_grants(Arc::clone(grants));
+        if let Some(call) = current_call() {
+            call.bind_grants(Arc::clone(grants));
         }
     });
 }
@@ -386,4 +401,61 @@ pub(crate) async fn scope<F: std::future::Future>(cancel: CancelHandle, future: 
             }
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn nested_grants_end_only_their_own_list_and_keep_the_launch_invocation() {
+        let guard = crate::ability_runtime::invocation_guard_for_test();
+        let outer = scope(CancelHandle::pending(), async {
+            track_invocation(&guard);
+            let outer = current_grants().unwrap();
+            let inner = scope(CancelHandle::pending(), async {
+                let inner = current_grants().unwrap();
+                assert!(!Arc::ptr_eq(&inner, &outer));
+                assert!(outer.active.load(Ordering::Acquire));
+                assert!(inner.active.load(Ordering::Acquire));
+                assert!(current_invocation().is_none());
+                assert!(Arc::ptr_eq(&guard, &inner.launch_invocation().unwrap()));
+                inner
+            })
+            .await;
+            assert!(!inner.active.load(Ordering::Acquire));
+            assert!(outer.active.load(Ordering::Acquire));
+            assert!(Arc::ptr_eq(&outer, &current_grants().unwrap()));
+            assert!(Arc::ptr_eq(&guard, &current_invocation().unwrap()));
+            outer
+        })
+        .await;
+        assert!(!outer.active.load(Ordering::Acquire));
+        assert!(current_grants().is_none());
+    }
+
+    #[cfg(ability_package_host_reviewed)]
+    #[tokio::test]
+    async fn inherited_job_reads_the_same_list_even_after_it_has_ended() {
+        let (grants, live_job, ended_job) = scope(CancelHandle::pending(), async {
+            let grants = current_grants().unwrap();
+            let observe = || async {
+                let grants = current_grants().unwrap();
+                let active = grants.active.load(Ordering::Acquire);
+                (grants, active)
+            };
+            let live_job = tokio::spawn(inherit(observe()));
+            let ended_job = inherit(observe());
+            (grants, live_job.await.unwrap(), ended_job)
+        })
+        .await;
+        assert!(Arc::ptr_eq(&grants, &live_job.0));
+        assert!(live_job.1);
+        assert!(current_grants().is_none());
+        let (ended_grants, active) = ended_job.await;
+        assert!(Arc::ptr_eq(&grants, &ended_grants));
+        assert!(!active);
+        assert!(current_grants().is_none());
+    }
 }

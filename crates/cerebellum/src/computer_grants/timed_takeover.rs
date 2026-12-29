@@ -5,7 +5,6 @@ use crate::agent_grants::GrantHolder;
 use crate::cingulate_client::answer_time::{self, Applying, THIRTY_MINUTES_MS};
 use crate::cingulate_client::live_call::SessionKey;
 use crate::consent_card::{Fact, Name, Phrase, Said, Scope, Target, TargetKind};
-use crate::scope_watch::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::{MonoInstant, MonotonicClock};
 use cerebellum_core::consent::TakeoverAction;
@@ -41,7 +40,7 @@ impl Approval {
         &self,
         grants: &ComputerGrants,
         clock: &impl MonotonicClock,
-        scopes: Option<&crate::scope_watch::ScopeRevocation>,
+        scopes: Option<&dyn TimedScopeLiveness>,
         start: impl FnOnce() -> T,
     ) -> Option<T> {
         let mut state = lock(&grants.state);
@@ -424,7 +423,7 @@ impl ComputerGrants {
                     if let (Some(card), Some(carrier), Some(terminal)) = (
                         program_card,
                         &context.carrier,
-                        crate::TerminalArbiter::current(),
+                        crate::grant_enforcement::current_call(),
                     ) {
                         terminal.track_consent(carrier.desk(), &card);
                     }

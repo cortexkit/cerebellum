@@ -176,9 +176,9 @@ fn worker_facts() -> AcceptedBindFacts {
 #[tokio::test]
 async fn retained_self_revoke_only_removes_callers_rows_on_the_called_target() {
     let (planes, store, _, _) = fixture(retained_rows());
-    let mut description = crate::permission_scope::test_support::live_head();
+    let mut description = crate::permission_scope_dispatch::test_support::live_head();
     description["scope"]["attributes"]["agent_id"] = json!("agent-alf");
-    crate::permission_scope::test_support::describe(&planes, description);
+    crate::permission_scope_dispatch::test_support::describe(&planes, description);
     assert_eq!(
         call(
             &planes,

@@ -96,7 +96,9 @@ async fn management_refuses_head_paired_and_flow_routes_without_a_probe() {
 
 #[tokio::test]
 async fn permission_status_refuses_a_worker_without_resolving_its_parent() {
-    use crate::{cingulate_client::worker_vectors::worker_stamp, permission_scope::test_support};
+    use crate::{
+        cingulate_client::worker_vectors::worker_stamp, permission_scope_dispatch::test_support,
+    };
 
     let stamp = worker_stamp();
     let worker = AcceptedBindFacts {

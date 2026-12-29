@@ -53,7 +53,7 @@ fn legacy_generic_worker_card_kinds_have_only_thirty_minute_or_single_use_option
         );
         let raised = RaisedCard {
             elicitation_id: "el_worker".into(),
-            session: LiveCall::new(
+            session: LiveCall::with_hold_for_test(
                 Some(&super::super::worker_vectors::worker_stamp()),
                 Arc::new(TestHold(AtomicBool::new(true))),
             )

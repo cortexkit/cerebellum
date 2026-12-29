@@ -572,7 +572,7 @@ pub(crate) mod fixture {
                 true
             }
         }
-        LiveCall::new(Some(stamp), Arc::new(Held)).unwrap()
+        LiveCall::with_hold_for_test(Some(stamp), Arc::new(Held)).unwrap()
     }
 
     pub(crate) fn live() -> LiveCall {

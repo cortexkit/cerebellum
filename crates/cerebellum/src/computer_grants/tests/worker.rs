@@ -25,9 +25,9 @@ fn worker_planes(parent: bool) -> (Planes, Arc<InMemoryGrantStorage>) {
 }
 
 pub(super) fn scripted(planes: Planes, choice: &str) -> (Planes, Arc<ScriptedCingulate>) {
-    crate::permission_scope::test_support::describe(
+    crate::permission_scope_dispatch::test_support::describe(
         &planes,
-        crate::permission_scope::test_support::live_head(),
+        crate::permission_scope_dispatch::test_support::live_head(),
     );
     scripted_consent(planes, choice)
 }

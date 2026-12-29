@@ -21,11 +21,11 @@ use super::{
         AdmissionRefusal, AdmittedBlock, Host, InvocationMarks, Kind, Request as InnerRequest,
     },
     own_browser::{self, BrowserRun, OwnBrowser},
-    plane::{CommitFacts, BLOCK_COMMIT},
     reply::packaged::{self, Answer, Ending, Vocabulary},
     request, Failure, Progress, SeamOutcome,
 };
 use crate::ability::call::AbilityCall;
+use crate::ability_grants::invocation::commit::{CommitFacts, BLOCK_COMMIT};
 use crate::{
     ability_catalog::copy_store::LoadedCopy, ability_grants::InvocationGuard, AcceptedBindFacts,
     CancelHandle,
@@ -366,6 +366,8 @@ impl Invocation<'_> {
                 }),
             ),
         )));
+        #[cfg(test)]
+        let job = tests::inherit_job_observer(job);
         Ok(Pending {
             slot: Some(slot),
             task: match route_guard {
@@ -512,6 +514,11 @@ async fn plane(
     args: &Value,
     browser: &Arc<OwnBrowser>,
 ) -> BlockReply {
+    #[cfg(test)]
+    tests::observe_job(match kind {
+        Kind::Computer => CallKind::Computer,
+        Kind::OwnBrowser => CallKind::Browser,
+    });
     let reach = match kind {
         Kind::Computer => "app",
         Kind::OwnBrowser => "site",
@@ -667,6 +674,8 @@ async fn store(
     guard: &InvocationGuard,
     args: &Value,
 ) -> Answer {
+    #[cfg(test)]
+    tests::observe_job(CallKind::Store);
     let call = match request::store(args) {
         Ok(call) => call,
         Err(reason) => return Answer::Abort(reason),

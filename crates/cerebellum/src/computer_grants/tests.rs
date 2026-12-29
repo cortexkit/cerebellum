@@ -35,6 +35,10 @@ pub(crate) struct CardService {
 }
 
 impl CardService {
+    pub(crate) fn scratch(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn enable_card_picks(&self) {
         lock(&self.state).card_picks = true;
     }
@@ -1612,94 +1616,6 @@ async fn a_raising_card_is_not_swept_before_its_memory_record_is_registered() {
         .calls()
         .iter()
         .any(|(method, _)| method == wire::CONSENT_WITHDRAW));
-}
-
-#[tokio::test]
-async fn retained_accounting_guard_cannot_authorize_a_card_after_terminal_finalization() {
-    let service = CardService::new();
-    let carrier = TestCarrier::new(&service);
-    let script = crate::cingulate_client::ScriptedCingulate::new();
-    script.then(
-        wire::CONSENT_REQUEST,
-        crate::cingulate_client::Reply::Result(json!({"elicitation_id":"el_after_reply"})),
-    );
-    let desk = ConsentDesk::with_store(
-        Arc::new(script.clone()),
-        Arc::new(crate::cingulate_client::desk::FileRegistryStore::new(
-            service.root.join("terminal.json"),
-        )),
-    );
-    let terminal = Arc::new(crate::TerminalArbiter::new(app_request(19)));
-    crate::terminal_arbiter::scope_call(terminal.clone(), async {
-        let live = carrier.live().unwrap();
-        let mut opened = desk.session(&live).await.unwrap();
-        let retained_guard = carrier.guard.clone();
-        terminal.finalize_reply_for_test();
-        assert!(Arc::strong_count(&retained_guard) > 1);
-        assert!(
-            !live.is_held(),
-            "an accounting guard is not post-reply consent authority"
-        );
-        assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
-        let card = GrantCardRequest::takeover(
-            &question_body(&GrantNeed::Takeover, &[ALLOW_ONCE, DENY], false, None),
-            TAKEOVER_QUESTION_DEADLINE,
-            None,
-            None,
-        )
-        .unwrap();
-        let store = crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()));
-        assert_eq!(
-            opened.raise_grant(card, "after-reply", &store, false).await,
-            Err(CardEnding::NoCard(NoCard::CallEnded))
-        );
-        assert_eq!(
-            script.opens(),
-            1,
-            "only the route opened before finalization is allowed"
-        );
-        assert!(
-            script.calls().is_empty(),
-            "the existing route must raise no late card"
-        );
-    })
-    .await;
-}
-
-struct FinalizingOpener(Arc<crate::cingulate_client::ScriptedCingulate>);
-impl CingulateOpener for FinalizingOpener {
-    fn open<'a>(
-        &'a self,
-        live: &'a LiveCall,
-    ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
-        Box::pin(async move {
-            crate::TerminalArbiter::current()
-                .unwrap()
-                .finalize_reply_for_test();
-            self.0.open(live).await
-        })
-    }
-}
-
-#[tokio::test]
-async fn a_route_open_that_outlasts_the_call_returns_not_live() {
-    let service = CardService::new();
-    let carrier = TestCarrier::new(&service);
-    let script = crate::cingulate_client::ScriptedCingulate::new();
-    let desk = ConsentDesk::with_store(
-        Arc::new(FinalizingOpener(script.clone())),
-        Arc::new(crate::cingulate_client::desk::FileRegistryStore::new(
-            service.root.join("open-finalized.json"),
-        )),
-    );
-    let terminal = Arc::new(crate::TerminalArbiter::new(app_request(20)));
-    crate::terminal_arbiter::scope_call(terminal, async {
-        let live = carrier.live().unwrap();
-        assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
-        assert_eq!(script.opens(), 1);
-        assert!(script.calls().is_empty());
-    })
-    .await;
 }
 
 /// A scoped test route may ask whether its session remains live after unbinding.

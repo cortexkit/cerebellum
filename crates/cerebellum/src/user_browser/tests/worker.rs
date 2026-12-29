@@ -4,9 +4,9 @@ use super::*;
 
 fn worker_fixture() -> Fixture {
     let fixture = Fixture::new();
-    crate::permission_scope::test_support::describe(
+    crate::permission_scope_dispatch::test_support::describe(
         &fixture.planes,
-        crate::permission_scope::test_support::live_head(),
+        crate::permission_scope_dispatch::test_support::live_head(),
     );
     let mut facts = fixture.planes.routes.get(1, 1).unwrap();
     let mut stamp = crate::cingulate_client::worker_vectors::worker_stamp();
@@ -119,7 +119,8 @@ async fn released_parent_only_worker_cannot_repeat_a_granted_chrome_snapshot() {
         .unwrap()
         .to_owned();
     fixture.planes.routes.insert(1, 1, facts);
-    let (_, descriptions) = crate::permission_scope::test_support::describe(&fixture.planes, head);
+    let (_, descriptions) =
+        crate::permission_scope_dispatch::test_support::describe(&fixture.planes, head);
 
     let store = fixture.planes.management.agent_grants();
     let now = store.now_ms();

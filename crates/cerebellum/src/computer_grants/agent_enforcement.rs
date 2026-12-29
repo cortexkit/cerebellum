@@ -33,7 +33,7 @@ impl ComputerGrants {
                 .park_guard
                 .as_ref()
                 .map(|guard| guard.park_on_consent());
-            let _park_clock = crate::runtime::clock::park_clock();
+            let _park_clock = cerebellum_core::runtime::clock::park_clock();
             if !self.agent_grants.confirm_signed_apps(cancel).await {
                 return None;
             }

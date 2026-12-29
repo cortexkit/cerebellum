@@ -787,7 +787,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
                 true
             }
         }
-        let live = LiveCall::new(Some(&scope), Arc::new(Held)).unwrap();
+        let live = LiveCall::with_hold_for_test(Some(&scope), Arc::new(Held)).unwrap();
         let mut session = desk.session(&live).await.unwrap();
         let pkg = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
         let version = AbilityVersion::from_package(&pkg);

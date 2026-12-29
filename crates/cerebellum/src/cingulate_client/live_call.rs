@@ -12,9 +12,12 @@
 use std::sync::{Arc, Weak};
 
 use cerebellum_core::dispatch::InFlightGuard;
+use cerebellum_core::identity::AcceptedBindFacts;
 use subc_protocol::scope::{ScopeKind, ScopeSelector, ScopeStamp};
 
 use crate::computer_grants::RouteLiveness;
+use crate::grant_enforcement::{self, PermissionCall};
+use crate::permission_scope::{authorizing_holder, card_stamp};
 
 /// Whether the inbound call a [`LiveCall`] was made for is still held.
 pub trait CallHold: Send + Sync {
@@ -27,18 +30,17 @@ pub trait CallHold: Send + Sync {
 struct InboundCallHold {
     guard: Weak<InFlightGuard>,
     route: Arc<dyn RouteLiveness>,
-    terminal: Option<Weak<crate::terminal_arbiter::TerminalArbiter>>,
+    call: Option<Weak<dyn PermissionCall>>,
 }
 
 impl CallHold for InboundCallHold {
     fn held(&self) -> bool {
         self.guard.strong_count() > 0
             && self.route.route_open()
-            && self.terminal.as_ref().is_none_or(|terminal| {
-                terminal
-                    .upgrade()
-                    .is_some_and(|terminal| terminal.consent_call_held())
-            })
+            && self
+                .call
+                .as_ref()
+                .is_none_or(|call| call.upgrade().is_some_and(|call| call.consent_call_held()))
     }
 }
 
@@ -142,7 +144,7 @@ impl LiveCall {
     ) -> Result<Self, NotLive> {
         let hold = Arc::new(InboundCallHold {
             guard: Arc::downgrade(guard),
-            terminal: crate::terminal_arbiter::TerminalArbiter::current()
+            call: grant_enforcement::current_call()
                 .as_ref()
                 .map(Arc::downgrade),
             route,
@@ -150,10 +152,20 @@ impl LiveCall {
         Self::new(stamp, hold)
     }
 
-    pub(crate) fn new(
-        stamp: Option<&ScopeStamp>,
-        hold: Arc<dyn CallHold>,
+    /// Add the checked parent agent for a worker call whose stamp omits it.
+    pub(crate) fn from_accepted(
+        facts: &AcceptedBindFacts,
+        guard: &Arc<InFlightGuard>,
+        route: Arc<dyn RouteLiveness>,
     ) -> Result<Self, NotLive> {
+        Self::from_inbound(card_stamp(facts), guard, route).map(|live| {
+            live.with_authorizing_agent(
+                authorizing_holder(facts).map(|holder| holder.agent_id().to_owned()),
+            )
+        })
+    }
+
+    fn new(stamp: Option<&ScopeStamp>, hold: Arc<dyn CallHold>) -> Result<Self, NotLive> {
         let stamp = stamp.ok_or(NotLive::Unscoped)?;
         let agent_id = stamp
             .attributes
@@ -203,9 +215,22 @@ impl LiveCall {
         self.agent_id.as_deref()
     }
 
-    /// Worker stamps name a parent rather than an agent. Inbound callers may
-    /// supply the head identity only after daemon-backed worker resolution.
-    pub(crate) fn with_authorizing_agent(mut self, agent: Option<String>) -> Self {
+    /// Try the constructor's checks again with the hold already captured by
+    /// this call. This cannot return a new call or substitute another hold.
+    #[cfg(test)]
+    pub(crate) fn refusal_with_existing_hold(&self, stamp: Option<&ScopeStamp>) -> Option<NotLive> {
+        Self::new(stamp, Arc::clone(&self.hold)).err()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hold_for_test(
+        stamp: Option<&ScopeStamp>,
+        hold: Arc<dyn CallHold>,
+    ) -> Result<Self, NotLive> {
+        Self::new(stamp, hold)
+    }
+
+    fn with_authorizing_agent(mut self, agent: Option<String>) -> Self {
         if self.agent_id.is_none() {
             self.agent_id = agent;
         }

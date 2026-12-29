@@ -7,6 +7,121 @@ use serde_json::json;
 mod windows_launch;
 pub(super) use windows_launch::FAKE_WINDOWS_LAUNCH;
 
+type JobObservation = (CallKind, bool, Arc<CommitFacts>);
+
+tokio::task_local! {
+    static OBSERVE_JOB: mpsc::UnboundedSender<JobObservation>;
+}
+
+pub(super) fn inherit_job_observer<F: future::Future>(
+    job: F,
+) -> impl future::Future<Output = F::Output> {
+    let observe = OBSERVE_JOB.try_with(Clone::clone).ok();
+    async move {
+        match observe {
+            Some(observe) => OBSERVE_JOB.scope(observe, job).await,
+            None => job.await,
+        }
+    }
+}
+
+pub(super) fn observe_job(kind: CallKind) {
+    let _ = OBSERVE_JOB.try_with(|out| {
+        let worker = crate::permission_scope::WORKER_HOLDER
+            .try_with(Option::is_some)
+            .unwrap_or(false);
+        out.send((kind, worker, BLOCK_COMMIT.with(Arc::clone)))
+            .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn bridge_jobs_start_fresh_commit_blocks_and_only_own_browser_reenters_worker_binding() {
+    use crate::permission_scope::{resolve_worker, WORKER_HOLDER};
+
+    let key = (7, 1, 25);
+    let planes = crate::tests::management_bound_planes(key.0, key.1);
+    let facts = planes
+        .routes
+        .get(key.0, key.1)
+        .unwrap()
+        .with_scope(Some(crate::cingulate_client::worker_vectors::worker_stamp()));
+    let resolved = resolve_worker(&facts, |_, _| async {
+        Some(crate::permission_scope_dispatch::test_support::live_head())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let terminal = Arc::new(TerminalArbiter::new(
+        Frame::build(
+            FrameType::Request,
+            control_flags(),
+            key.0,
+            key.1,
+            key.2,
+            b"{}".to_vec(),
+        )
+        .unwrap(),
+    ));
+    let invocation = Invocation {
+        services: planes.ability_invocation(),
+        facts: &facts,
+        terminal,
+        guard: crate::ability_runtime::invocation_guard_for_test(),
+        cancel: None,
+        deadline: Instant::now() + Duration::from_secs(5),
+        request: key,
+        acts: true,
+    };
+    let browser =
+        BrowserRun::new(invocation.services.browser.clone(), facts.identity.clone()).unwrap();
+    let outer = Arc::new(CommitFacts::default());
+    let (send, mut observations) = mpsc::unbounded_channel();
+    BLOCK_COMMIT
+        .scope(
+            outer.clone(),
+            WORKER_HOLDER.scope(
+                Some(resolved),
+                OBSERVE_JOB.scope(send, async {
+                    let mut blocks = Vec::new();
+                    for (kind, args, expects_worker) in [
+                        (CallKind::Store, json!({}), false),
+                        (CallKind::Computer, json!({"action":"list_apps"}), false),
+                        (CallKind::Browser, json!({"action":"snapshot"}), true),
+                    ] {
+                        let expected_kind = std::mem::discriminant(&kind);
+                        let mut job = invocation
+                            .start(
+                                Request {
+                                    kind,
+                                    bytes: serde_json::to_vec(&args).unwrap(),
+                                    slot: Slot(None),
+                                },
+                                &browser.0,
+                            )
+                            .unwrap_or_else(|(_, reason)| panic!("job did not start: {reason:?}"));
+                        let reply = (&mut job.task).await.unwrap();
+                        job.record_result(
+                            Some(invocation.terminal.as_ref()),
+                            &mut Progress::default(),
+                            &reply,
+                        );
+                        let (observed_kind, worker, block) = observations.try_recv().unwrap();
+                        assert_eq!(std::mem::discriminant(&observed_kind), expected_kind);
+                        assert_eq!(worker, expects_worker);
+                        assert!(Arc::ptr_eq(&block, &job.commit));
+                        assert!(!Arc::ptr_eq(&block, &outer));
+                        assert!(blocks.iter().all(|earlier| !Arc::ptr_eq(&block, earlier)));
+                        blocks.push(block);
+                        assert!(BLOCK_COMMIT.with(|current| Arc::ptr_eq(current, &outer)));
+                    }
+                }),
+            ),
+        )
+        .await;
+    assert!(BLOCK_COMMIT.try_with(|_| ()).is_err());
+}
+
 fn sandbox(handler: Handler) -> JoinHandle<Outcome> {
     tokio::task::spawn_blocking(move || {
         Module::load(crate::ability_runtime::test_guest::STORE_GUEST)

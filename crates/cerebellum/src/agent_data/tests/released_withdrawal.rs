@@ -5,7 +5,7 @@ use crate::browser_session::{
     ProcessControlFailure, SessionCleanup, SessionCleanupOutcome,
 };
 use crate::journal::call_records::{CallState, Lookup};
-use crate::permission_scope::test_support::describe;
+use crate::permission_scope_dispatch::test_support::describe;
 use crate::test_support::HANG_GUARD;
 use crate::{Frame, FrameType, Planes, ProfileDisposition};
 use serde_json::{json, Value};

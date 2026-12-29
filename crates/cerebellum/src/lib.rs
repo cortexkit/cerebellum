@@ -193,6 +193,8 @@ mod permission_files;
 #[cfg_attr(test, allow(dead_code, reason = "no test watches the real Mac"))]
 mod permission_notice;
 mod permission_scope;
+#[path = "permission_scope/dispatch.rs"]
+mod permission_scope_dispatch;
 mod permission_setup;
 pub mod website_grants;
 #[cfg(target_os = "macos")]
@@ -1928,12 +1930,7 @@ impl computer_grants::QuestionCarrier for RouteCarrier {
             return Err(NotLive::Unscoped);
         }
         let guard = self.guard.as_ref().ok_or(NotLive::CallEnded)?;
-        LiveCall::from_inbound(stamp, guard, Arc::clone(&self.route)).map(|live| {
-            live.with_authorizing_agent(
-                permission_scope::authorizing_holder(&self.facts)
-                    .map(|holder| holder.agent_id().to_string()),
-            )
-        })
+        LiveCall::from_accepted(&self.facts, guard, Arc::clone(&self.route))
     }
     fn requester_ref(&self) -> Option<String> {
         self.call_key.clone()
@@ -3765,7 +3762,7 @@ async fn handle_route_request(
     // a permission or starts work, and refusing them would strand results that
     // exist only on this computer.
     let worker = if facts.admits_session_calls() && !provider_operation && !ability_without_agent {
-        match permission_scope::resolve_worker(&facts, &planes.scopes).await {
+        match permission_scope_dispatch::resolve_worker(&facts, &planes.scopes).await {
             Ok(worker) => worker,
             Err(refusal) => {
                 let (reason, remedy) = match refusal {
@@ -3793,7 +3790,7 @@ async fn handle_route_request(
     // operations also skip the lookup needed to identify a worker's parent.
     let skip_sweep =
         discovery || (provider_operation && permission_scope::is_worker(facts.head_context()));
-    let cursor_session = permission_scope::cursor_session(&facts);
+    let cursor_session = permission_scope_dispatch::cursor_session(&facts);
     let detail = codemode::call_detail(&frame, &facts);
     permission_scope::WORKER_HOLDER
         .scope(

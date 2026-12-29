@@ -758,7 +758,8 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
         ..Default::default()
     }));
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
-    let live = LiveCall::new(tool_facts(false).scope.as_ref(), Arc::new(Held)).unwrap();
+    let live =
+        LiveCall::with_hold_for_test(tool_facts(false).scope.as_ref(), Arc::new(Held)).unwrap();
     let mut session = desk.session(&live).await.unwrap();
     let selected = install.select(ROOT).unwrap().unwrap();
     let version = AbilityVersion::from_package(&selected.copy.package);

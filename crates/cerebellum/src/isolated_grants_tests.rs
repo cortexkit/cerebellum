@@ -42,7 +42,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         Reply::Result(json!({"elicitation_id":question.ask_id})),
     );
     let desk = ConsentDesk::new(Arc::new(service));
-    let live = LiveCall::new(
+    let live = LiveCall::with_hold_for_test(
         Some(&crate::computer_grants::tests::stamp("test-agent")),
         Arc::new(Held),
     )

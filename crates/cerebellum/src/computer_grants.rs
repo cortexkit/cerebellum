@@ -57,6 +57,7 @@ use crate::cingulate_client::wire::{Execution, Record};
 use crate::consent_card::Fonso;
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::health_sentences::Sentence;
+use crate::permission_scope::ScopeKey;
 use crate::CancelHandle;
 
 /// The file name of the "always" grant store, under the journal data home.
@@ -521,7 +522,7 @@ pub struct GrantCaller {
     pub holder: Option<crate::agent_grants::GrantHolder>,
     pub conversation_key: String,
     /// The caller's accepted session scope, including its epoch.
-    pub scope: Option<crate::scope_watch::ScopeKey>,
+    pub scope: Option<ScopeKey>,
     pub agent_project_id: String,
     /// Whether the daemon attested both the agent project id and the session
     /// kind, and this is not a worker session. Only then may an "always"
@@ -811,7 +812,7 @@ enum Subject {
     AppProcess {
         conversation_key: String,
         process: process_approval::ProcessScope,
-        scope: crate::scope_watch::ScopeKey,
+        scope: ScopeKey,
         holder: Option<crate::agent_grants::GrantHolder>,
     },
     Takeover {
@@ -834,18 +835,13 @@ enum Subject {
 
 impl Subject {
     #[cfg(any(windows, test))]
-    fn process_scope(&self) -> Option<&crate::scope_watch::ScopeKey> {
+    fn process_scope(&self) -> Option<&ScopeKey> {
         self.process_asker().map(|(scope, _)| scope)
     }
 
     /// The scope and the holder that ask about one running process.
     #[cfg(any(windows, test))]
-    fn process_asker(
-        &self,
-    ) -> Option<(
-        &crate::scope_watch::ScopeKey,
-        Option<&crate::agent_grants::GrantHolder>,
-    )> {
+    fn process_asker(&self) -> Option<(&ScopeKey, Option<&crate::agent_grants::GrantHolder>)> {
         match self {
             Self::AppProcess { scope, holder, .. } => Some((scope, holder.as_ref())),
             _ => None,
@@ -984,13 +980,13 @@ pub struct ConsentContext {
     pub(crate) expected_app: Option<crate::ability_grants::invocation::AppCall<ExpectedApp>>,
     pub(crate) ability_apps: Option<Vec<crate::ability_grants::AppReach>>,
     #[cfg(takeover_timed_approval_reviewed)]
-    pub(crate) timed_worker_scopes: Option<Arc<crate::scope_watch::ScopeRevocation>>,
+    pub(crate) timed_worker_scopes: Option<Arc<dyn TimedScopeLiveness>>,
     /// The chat of the Fonso that runs the calling program, if the program runs
     /// in the Fonso's own chat. `None` for every other call, so also for an
     /// automation, an ability, a worker and their programs.
     #[cfg(takeover_timed_approval_reviewed)]
-    pub(crate) program_chat: Option<crate::scope_watch::ScopeKey>,
-    pub(crate) approvals: crate::settings::ApprovalSettings,
+    pub(crate) program_chat: Option<ScopeKey>,
+    pub(crate) approvals: ApprovalSettings,
     /// Reads the asking Fonso's name for a card that says what it could do.
     pub(crate) agent_names: Option<Arc<crate::ability_grants::card_text::FleetIdentity>>,
     /// A flow (see `AcceptedBindFacts::flow_id`) has no person to ask: it may use
@@ -1027,7 +1023,8 @@ impl ConsentContext {
             return Ok(());
         };
         expected.check(observed).map_err(|refusal| {
-            crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+            crate::ability_grants::invocation::commit::CommitRefusals::current()
+                .record_before_input(refusal);
             ConsentRefusal::Unavailable {
                 reason: "app_identity_unreadable",
                 remedy: "The app restarted or changed just before the action, so nothing was sent. Call read_state, then try again with its new ids.",
@@ -1442,10 +1439,7 @@ struct GrantState {
     /// [`ComputerGrants::refusal`].
     in_use: HashMap<(String, Option<String>), Weak<AtomicBool>>,
     #[cfg(any(windows, test))]
-    process_approvals: HashMap<
-        (crate::scope_watch::ScopeKey, String, String),
-        Arc<process_approval::ProcessApproval>,
-    >,
+    process_approvals: HashMap<(ScopeKey, String, String), Arc<process_approval::ProcessApproval>>,
     takeover_denies: HashSet<String>,
     creating: HashSet<String>,
     /// There is only one raise at a time under `creation`. Clearing this
@@ -1925,7 +1919,7 @@ impl ComputerGrants {
             #[cfg(any(windows, test))]
             Standing::ProcessApproved(process) if !context.unattended => {
                 if let (Some(carrier), Some(terminal)) =
-                    (&context.carrier, crate::TerminalArbiter::current())
+                    (&context.carrier, crate::grant_enforcement::current_call())
                 {
                     terminal.track_consent(carrier.desk(), process.card_ref());
                 }
@@ -1941,7 +1935,7 @@ impl ComputerGrants {
                 if let (Some(carrier), Some(id), Some(terminal)) = (
                     &context.carrier,
                     used.row().elicitation_ref(),
-                    crate::TerminalArbiter::current(),
+                    crate::grant_enforcement::current_call(),
                 ) {
                     terminal.track_consent(carrier.desk(), id);
                 }
@@ -2074,7 +2068,7 @@ impl ComputerGrants {
             .park_guard
             .as_ref()
             .map(|guard| guard.park_on_consent());
-        let _park_clock = crate::runtime::clock::park_clock();
+        let _park_clock = cerebellum_core::runtime::clock::park_clock();
         let mut drain = context.drain.clone();
         let cancelled = async {
             tokio::select! {
@@ -2111,7 +2105,7 @@ impl ComputerGrants {
                 },
                 executor,
             ) if executor == Some(waiter.id) => {
-                if let Some(terminal) = crate::TerminalArbiter::current() {
+                if let Some(terminal) = crate::grant_enforcement::current_call() {
                     terminal.track_consent(Arc::clone(&desk), &waiter.ask_id);
                 }
                 let holder = caller.holder.clone();
@@ -2158,7 +2152,7 @@ impl ComputerGrants {
                     return Err(ConsentRefusal::GrantedNotExecuted);
                 };
                 crate::grant_enforcement::track_process(&process);
-                if let Some(terminal) = crate::TerminalArbiter::current() {
+                if let Some(terminal) = crate::grant_enforcement::current_call() {
                     terminal.track_consent(Arc::clone(&desk), &waiter.ask_id);
                 }
                 Ok(GrantAdmission {
@@ -2185,7 +2179,7 @@ impl ComputerGrants {
                     });
                 };
                 crate::grant_enforcement::track(&used);
-                if let Some(terminal) = crate::TerminalArbiter::current() {
+                if let Some(terminal) = crate::grant_enforcement::current_call() {
                     terminal.track_consent(Arc::clone(&desk), &waiter.ask_id);
                 }
                 Ok(GrantAdmission {
@@ -2429,7 +2423,7 @@ impl ComputerGrants {
                 .park_guard
                 .as_ref()
                 .map(|guard| guard.park_on_consent());
-            let _park_clock = crate::runtime::clock::park_clock();
+            let _park_clock = cerebellum_core::runtime::clock::park_clock();
             let mut drain = request.drain.clone();
             let cancelled = async {
                 tokio::select! {
@@ -3125,10 +3119,7 @@ impl ComputerGrants {
     /// Process cards and approvals end with the exact scope, not with any
     /// other scope that happens to carry the same conversation key.
     #[cfg(any(windows, test))]
-    pub(crate) fn revoke_process_scopes(
-        &self,
-        matches: impl Fn(&crate::scope_watch::ScopeKey) -> bool,
-    ) {
+    pub(crate) fn revoke_process_scopes(&self, matches: impl Fn(&ScopeKey) -> bool) {
         process_approval::revoke_matching(&mut lock(&self.state), |scope, _| matches(scope));
     }
 
@@ -3727,6 +3718,8 @@ pub(crate) fn login_execution_outcome(
 pub(crate) mod tests;
 
 mod agent_enforcement;
+mod approval_settings;
+pub(crate) use approval_settings::ApprovalSettings;
 mod cards;
 pub(crate) mod once;
 mod saved_cards;
@@ -3742,6 +3735,11 @@ pub(crate) mod shared_runtimes;
 pub(crate) mod terminal_apps;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
+
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) trait TimedScopeLiveness: Send + Sync {
+    fn timed_scope_ended(&self, key: &ScopeKey) -> bool;
+}
 #[cfg(takeover_timed_approval_reviewed)]
 pub(crate) use timed_takeover::TimedApp;
 

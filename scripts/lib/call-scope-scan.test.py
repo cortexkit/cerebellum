@@ -12,6 +12,7 @@ SCANNER = Path(__file__).with_name("call-scope-scan.py")
 OWNER = "crates/cerebellum/src/terminal_arbiter.rs"
 READER = "crates/another-crate/src/platform/nested/reader.rs"
 ABILITY = "crates/cerebellum/src/ability/call.rs"
+PERMISSIONS = "crates/cerebellum/src/grant_enforcement.rs"
 
 OWNER_SOURCE = """\
 use cerebellum_core::call::CURRENT_CALL;
@@ -26,7 +27,8 @@ macro_rules! call_scope {
             CALL_TERMINAL, /* keep the list together /* even here */ */ CURRENT_CALL,
             crate::computer_capability::call::DESKTOP_CALL,
             crate::user_browser::call::CHROME_CALL,
-            crate :: ability :: call :: ABILITY_CALL)
+            crate :: ability :: call :: ABILITY_CALL,
+            crate::grant_enforcement::PERMISSION_CALL)
     };
     (@nest $method:ident, $terminal:ident, $work:expr; $last:path) => {
         $last.$method($terminal, $work)
@@ -69,6 +71,7 @@ class CallScopeScanTests(unittest.TestCase):
             ("crates/cerebellum/src/computer_capability/call.rs", "DESKTOP_CALL"),
             ("crates/cerebellum/src/user_browser/call.rs", "CHROME_CALL"),
             (ABILITY, "ABILITY_CALL"),
+            (PERMISSIONS, "PERMISSION_CALL"),
         ):
             self.write(path, f"::tokio::task_local! {{ pub(crate) static {name}: usize; }}\n")
 
@@ -94,11 +97,12 @@ mod windows {
 #[cfg(test)]
 mod tests {
     fn check() { cerebellum_core::call::r#CURRENT_CALL.with(|_| ()); }
+    fn permission() { crate::grant_enforcement::PERMISSION_CALL.try_with(|_| ()); }
 }
 ''')
         result = self.scan()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("5 slots, 2 installers, 6 Rust source files", result.stdout)
+        self.assertIn("6 slots, 2 installers, 7 Rust source files", result.stdout)
 
     def test_empty_tree_fails(self):
         self.assert_rejected("crates:1: no Rust source found")
@@ -113,6 +117,11 @@ mod tests {
         self.write(READER, "tokio::task_local! { static CURRENT_CALL: usize; }\n")
         self.assert_rejected("duplicate tokio::task_local! declaration for CURRENT_CALL")
 
+    def test_omitted_permission_slot_declaration_fails(self):
+        self.complete_tree()
+        (self.root / PERMISSIONS).unlink()
+        self.assert_rejected(f"{OWNER}:1: missing tokio::task_local! declaration for PERMISSION_CALL")
+
     def test_omitted_macro_slot_fails(self):
         self.complete_tree()
         self.write(OWNER, OWNER_SOURCE.replace(",\n            crate :: ability :: call :: ABILITY_CALL", ""))
@@ -122,6 +131,14 @@ mod tests {
         self.complete_tree()
         self.write(READER, "\nuse cerebellum_core::call::{CURRENT_CALL /* alias */ as Call};\n")
         self.assert_rejected(f"{READER}:2: unexpected use of CURRENT_CALL")
+
+    def test_omitted_permission_macro_slot_and_direct_rescope_fail(self):
+        self.complete_tree()
+        self.write(OWNER, OWNER_SOURCE.replace(",\n            crate::grant_enforcement::PERMISSION_CALL", ""))
+        self.assert_rejected("call_scope! must nest exactly these slots in order")
+        self.write(OWNER, OWNER_SOURCE)
+        self.write(READER, "fn bypass() { crate::grant_enforcement::PERMISSION_CALL.scope(call, work); }\n")
+        self.assert_rejected(f"{READER}:1: unexpected use of PERMISSION_CALL")
 
     def test_direct_rescope_in_owner_fails(self):
         self.complete_tree()

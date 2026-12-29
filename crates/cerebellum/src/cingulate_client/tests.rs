@@ -622,7 +622,9 @@ fn stamp(scope_ref: &str, agent: Option<&str>) -> ScopeStamp {
 /// A live call on the session `sc_head_alf`, and the switch that ends it.
 fn live_call(scope_ref: &str) -> (LiveCall, Arc<TestHold>) {
     let hold = Arc::new(TestHold(AtomicBool::new(true)));
-    let live = LiveCall::new(Some(&stamp(scope_ref, Some("agent-alf"))), hold.clone()).unwrap();
+    let live =
+        LiveCall::with_hold_for_test(Some(&stamp(scope_ref, Some("agent-alf"))), hold.clone())
+            .unwrap();
     (live, hold)
 }
 
@@ -1868,22 +1870,22 @@ async fn the_route_is_never_opened_without_a_live_inbound_call() {
 
     let ended = Arc::new(TestHold(AtomicBool::new(false)));
     assert_eq!(
-        LiveCall::new(Some(&stamp("sc_head_alf", Some("agent-alf"))), ended).err(),
+        LiveCall::with_hold_for_test(Some(&stamp("sc_head_alf", Some("agent-alf"))), ended).err(),
         Some(NotLive::CallEnded)
     );
     let held = Arc::new(TestHold(AtomicBool::new(true)));
     assert_eq!(
-        LiveCall::new(None, held.clone()).err(),
+        LiveCall::with_hold_for_test(None, held.clone()).err(),
         Some(NotLive::Unscoped)
     );
     assert_eq!(
-        LiveCall::new(Some(&stamp("sc_head_alf", None)), held.clone()).err(),
+        LiveCall::with_hold_for_test(Some(&stamp("sc_head_alf", None)), held.clone()).err(),
         Some(NotLive::NoAgent)
     );
     let mut flow = stamp("sc_flow", Some("agent-alf"));
     flow.attributes = flow.attributes.with_flow_id(Some("flow-1".into()));
     assert_eq!(
-        LiveCall::new(Some(&flow), held).err(),
+        LiveCall::with_hold_for_test(Some(&flow), held).err(),
         Some(NotLive::NoAgent)
     );
 
@@ -2588,7 +2590,7 @@ async fn rename_cleanup_consent_cards_follow_alias_and_epoch_boundary() {
         old.owner = subc_protocol::Principal::Reserved {
             module_id: before.into(),
         };
-        let live = LiveCall::new(Some(&old), hold.clone()).unwrap();
+        let live = LiveCall::with_hold_for_test(Some(&old), hold.clone()).unwrap();
         desk.session(&live)
             .await
             .unwrap()

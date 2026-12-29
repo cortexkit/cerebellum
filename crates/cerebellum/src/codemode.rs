@@ -73,7 +73,7 @@ impl Drop for RunCall {
         let mut calls = self.registry.0.lock().unwrap();
         if calls
             .get(&self.key)
-            .is_some_and(|(_, cancel)| Arc::ptr_eq(&cancel.handle.0, &self.handle.0))
+            .is_some_and(|(_, cancel)| cancel.handle.same_signal(&self.handle))
         {
             calls.remove(&self.key);
         }

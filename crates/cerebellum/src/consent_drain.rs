@@ -517,12 +517,11 @@ fn live_call_for_route(
     routes: &Arc<crate::RouteBindings>,
     (channel, epoch): (u16, u32),
 ) -> Result<LiveCall, NotLive> {
-    let stamp = crate::permission_scope::card_stamp(facts);
     let guard = crate::call_context::ROUTE_GUARD
         .try_with(Arc::clone)
         .map_err(|_| NotLive::CallEnded)?;
-    LiveCall::from_inbound(
-        stamp,
+    LiveCall::from_accepted(
+        facts,
         &guard,
         Arc::new(BoundRoute {
             routes: Arc::clone(routes),
@@ -531,12 +530,6 @@ fn live_call_for_route(
             conversation_key: facts.identity.conversation_key.clone(),
         }),
     )
-    .map(|live| {
-        live.with_authorizing_agent(
-            crate::permission_scope::authorizing_holder(facts)
-                .map(|holder| holder.agent_id().to_string()),
-        )
-    })
 }
 
 /// Plane constructors without daemon configuration cannot open a route to

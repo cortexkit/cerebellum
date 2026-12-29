@@ -92,8 +92,8 @@ pub(crate) fn live_for_conversation(
     let guard = crate::call_context::ROUTE_GUARD
         .try_with(Arc::clone)
         .map_err(|_| Ending::NoCard(NoCard::CallEnded))?;
-    LiveCall::from_inbound(
-        stamp,
+    LiveCall::from_accepted(
+        facts,
         &guard,
         Arc::new(BoundRoute {
             routes: Arc::clone(routes),
@@ -102,12 +102,6 @@ pub(crate) fn live_for_conversation(
             conversation_key: conversation_key.to_owned(),
         }),
     )
-    .map(|live| {
-        live.with_authorizing_agent(
-            crate::permission_scope::authorizing_holder(facts)
-                .map(|holder| holder.agent_id().to_string()),
-        )
-    })
     .map_err(|error| Ending::NoCard(NoCard::of_not_live(error)))
 }
 
@@ -932,6 +926,7 @@ mod tests {
 
     struct Fixture {
         planes: Planes,
+        guard: Arc<cerebellum_core::dispatch::InFlightGuard>,
         service: Arc<ScriptedCingulate>,
         root: std::path::PathBuf,
         grant_storage: Arc<GrantStorage>,
@@ -1013,6 +1008,7 @@ mod tests {
                 facts.with_scope(Some(crate::computer_grants::tests::stamp("browser-tests"))),
             );
             Self {
+                guard: Arc::new(planes.health.enter_request()),
                 planes,
                 service,
                 root,
@@ -1021,6 +1017,13 @@ mod tests {
                 uptime,
             }
         }
+        fn live(&self) -> LiveCall {
+            let facts = self.planes.routes.get(4, 1).unwrap();
+            crate::call_context::ROUTE_GUARD.sync_scope(self.guard.clone(), || {
+                live(&facts, &self.planes.routes, 4, 1).unwrap()
+            })
+        }
+
         /// Let `ms` pass on both the wall clock and the suspend-inclusive clock.
         fn advance_ms(&self, ms: u64) {
             self.clock.advance_ms(ms);

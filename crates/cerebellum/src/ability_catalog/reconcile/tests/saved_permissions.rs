@@ -306,7 +306,8 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
             ..Default::default()
         }));
         let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
-        let live = LiveCall::new(tool_facts(false).scope.as_ref(), Arc::new(Held)).unwrap();
+        let live =
+            LiveCall::with_hold_for_test(tool_facts(false).scope.as_ref(), Arc::new(Held)).unwrap();
         let mut session = desk.session(&live).await.unwrap();
         let package = package(world.name);
         let offer = card_picks::build(

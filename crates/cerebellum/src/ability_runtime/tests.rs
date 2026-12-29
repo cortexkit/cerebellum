@@ -56,7 +56,7 @@ fn facts(observation: &CallObservation) -> AcceptedBindFacts {
     facts
 }
 
-pub(super) fn guard() -> Arc<InvocationGuard> {
+pub(crate) fn guard() -> Arc<InvocationGuard> {
     guard_with_store().0
 }
 
@@ -564,6 +564,60 @@ async fn an_ordinary_browser_error_after_commit_still_reports_possible_dispatch(
     );
     assert!(result.dispatched);
     assert!(outer_committed);
+}
+
+#[tokio::test]
+async fn nested_plane_puts_the_first_refusal_and_mutation_in_the_existing_block() {
+    use crate::ability_grants::invocation::{
+        commit::{CommitFacts, CommitRefusals, BLOCK_COMMIT},
+        CommitRefused,
+    };
+
+    let planes = planes();
+    let observation = CallObservation::new();
+    let mut facts = facts(&observation);
+    facts.identity.witness = observation.dispatch.linked();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+    let guard = guard();
+    let call = PlaneCall {
+        inner: Some(InnerChecks {
+            guard: &guard,
+            expected_app: None,
+        }),
+        ..PlaneCall::direct(&planes, &facts, REQUEST, &observation)
+    };
+    let block = Arc::new(CommitFacts::default());
+    BLOCK_COMMIT
+        .scope(block.clone(), async {
+            let result = call
+                .dispatch_with(async {
+                    facts.identity.witness.mark_committed();
+                    let refusals = CommitRefusals::current();
+                    tokio::task::spawn_blocking(move || {
+                        refusals.record_mutation_commit();
+                        refusals.record_before_input(CommitRefused::OutOfReach);
+                        refusals
+                            .record_before_input(CommitRefused::Guard(GuardRefusal::GrantChanged));
+                    })
+                    .await
+                    .unwrap();
+                    SeamOutcome::error(
+                        "fixture_worker_error",
+                        "an error after the last input check",
+                    )
+                })
+                .await;
+            assert!(matches!(result.outcome, SeamOutcome::OutOfReach));
+            assert!(
+                result.dispatched,
+                "earlier committed input cannot be unmarked"
+            );
+            assert_eq!(block.refusal(), Some(CommitRefused::OutOfReach));
+            assert!(block.mutation_committed());
+            assert!(BLOCK_COMMIT.with(|current| Arc::ptr_eq(current, &block)));
+        })
+        .await;
+    assert!(BLOCK_COMMIT.try_with(|_| ()).is_err());
 }
 
 async fn commit_then_fail_in_browser_worker(origin: &'static str) -> (SeamResult, bool) {

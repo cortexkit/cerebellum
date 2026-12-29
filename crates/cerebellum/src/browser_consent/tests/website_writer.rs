@@ -14,13 +14,6 @@ const FULL_HAZARDS: [&str; 3] = [
     "unverified_form_contents",
 ];
 
-struct Held;
-impl crate::cingulate_client::live_call::CallHold for Held {
-    fn held(&self) -> bool {
-        true
-    }
-}
-
 impl Fixture {
     fn writer_settings(&self, mode: WebsiteAccessMode, all_sites_first: bool) {
         let mut approvals = self.planes.approvals.write().unwrap();
@@ -251,9 +244,7 @@ impl Fixture {
                 agent_id: "browser-tests".into(),
             }))
             .unwrap();
-        let live = LiveCall::new(crate::permission_scope::card_stamp(&facts), Arc::new(Held))
-            .unwrap()
-            .with_authorizing_agent(Some("browser-tests".into()));
+        let live = self.live();
         let mut session = self.planes.consent.session(&live).await.unwrap();
         let timing = WebsiteTiming::InCall;
         self.planes.management.websites.freeze_browser_offer(
@@ -795,9 +786,7 @@ mod effect {
                     agent_id: "browser-tests".into(),
                 }))
                 .unwrap();
-            let live = LiveCall::new(crate::permission_scope::card_stamp(&facts), Arc::new(Held))
-                .unwrap()
-                .with_authorizing_agent(Some("browser-tests".into()));
+            let live = self.live();
             let mut session = self.planes.consent.session(&live).await.unwrap();
             let timing = WebsiteTiming::InCall;
             self.planes

@@ -534,67 +534,50 @@ pub(crate) struct LiveSettings {
     pub(crate) permission_notices: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ApprovalSettings {
-    pub(crate) browser_all_sites: bool,
-    pub(crate) user_browser_all_sites: bool,
-    pub(crate) signed_apps: bool,
-    /// The default of this type, before any settings have been read, is off, so
-    /// that each action asks. The setting's own default is on.
-    #[cfg(takeover_timed_approval_reviewed)]
-    pub(crate) takeover_timed: bool,
-    pub(crate) device_check: bool,
-    pub(crate) website_access: WebsiteAccessMode,
-}
+pub(crate) use crate::computer_grants::ApprovalSettings;
 
-impl ApprovalSettings {
-    fn from_effective(effective: &Value) -> Result<Self, String> {
-        let choice = |path, open, default| match effective.pointer(path).map(Value::as_str) {
-            Some(Some(value)) if value == open => Ok(true),
-            Some(Some(value)) if value == default => Ok(false),
-            None => Ok(false),
-            _ => Err(format!("settings delivery has an invalid value for {path}")),
-        };
-        #[cfg(not(takeover_timed_approval_reviewed))]
-        if effective.pointer(TAKEOVER_APPROVAL).is_some() {
-            return Err(format!(
-                "settings delivery has an invalid value for {TAKEOVER_APPROVAL}"
-            ));
-        }
-        Ok(Self {
-            browser_all_sites: choice(BROWSER_WEBSITE_APPROVAL, "all_sites", "each_site")?,
-            user_browser_all_sites: choice(
-                USER_BROWSER_WEBSITE_APPROVAL,
-                "all_sites",
-                "each_site",
-            )?,
-            signed_apps: choice(APP_APPROVAL, "signed_apps", "each_app")?,
-            #[cfg(takeover_timed_approval_reviewed)]
-            takeover_timed: effective.pointer(TAKEOVER_APPROVAL).is_none()
-                || choice(TAKEOVER_APPROVAL, "timed", "each_action")?,
-            device_check: match effective.pointer(DEVICE_CHECK) {
-                Some(Value::Bool(required)) => *required,
-                None => false,
+fn approval_settings_from_effective(effective: &Value) -> Result<ApprovalSettings, String> {
+    let choice = |path, open, default| match effective.pointer(path).map(Value::as_str) {
+        Some(Some(value)) if value == open => Ok(true),
+        Some(Some(value)) if value == default => Ok(false),
+        None => Ok(false),
+        _ => Err(format!("settings delivery has an invalid value for {path}")),
+    };
+    #[cfg(not(takeover_timed_approval_reviewed))]
+    if effective.pointer(TAKEOVER_APPROVAL).is_some() {
+        return Err(format!(
+            "settings delivery has an invalid value for {TAKEOVER_APPROVAL}"
+        ));
+    }
+    Ok(ApprovalSettings {
+        browser_all_sites: choice(BROWSER_WEBSITE_APPROVAL, "all_sites", "each_site")?,
+        user_browser_all_sites: choice(USER_BROWSER_WEBSITE_APPROVAL, "all_sites", "each_site")?,
+        signed_apps: choice(APP_APPROVAL, "signed_apps", "each_app")?,
+        #[cfg(takeover_timed_approval_reviewed)]
+        takeover_timed: effective.pointer(TAKEOVER_APPROVAL).is_none()
+            || choice(TAKEOVER_APPROVAL, "timed", "each_action")?,
+        device_check: match effective.pointer(DEVICE_CHECK) {
+            Some(Value::Bool(required)) => *required,
+            None => false,
+            _ => {
+                return Err(format!(
+                    "settings delivery has an invalid value for {DEVICE_CHECK}"
+                ))
+            }
+        },
+        website_access: match effective.pointer(WEBSITE_ACCESS) {
+            None => WebsiteAccessMode::FullSite,
+            Some(value) => match value.as_str() {
+                Some("by_level") => WebsiteAccessMode::ByLevel,
+                Some("full_site") => WebsiteAccessMode::FullSite,
                 _ => {
                     return Err(format!(
-                        "settings delivery has an invalid value for {DEVICE_CHECK}"
+                        "settings delivery has an invalid value for {WEBSITE_ACCESS}"
                     ))
                 }
             },
-            website_access: match effective.pointer(WEBSITE_ACCESS) {
-                None => WebsiteAccessMode::FullSite,
-                Some(value) => match value.as_str() {
-                    Some("by_level") => WebsiteAccessMode::ByLevel,
-                    Some("full_site") => WebsiteAccessMode::FullSite,
-                    _ => {
-                        return Err(format!(
-                            "settings delivery has an invalid value for {WEBSITE_ACCESS}"
-                        ))
-                    }
-                },
-            },
-        })
-    }
+        },
+    })
 }
 
 // Approval choices and the switch for permission notices are interpreted here,
@@ -701,7 +684,7 @@ impl StartupSettings {
             live: LiveSettings {
                 app_use: core.computer_use.app_use,
                 approved: matches!(view.status, ConfigStatus::Active | ConfigStatus::Pending),
-                approvals: ApprovalSettings::from_effective(&view.effective)?,
+                approvals: approval_settings_from_effective(&view.effective)?,
                 #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
                 permission_notices: match view.effective.pointer(PERMISSION_NOTICES) {
                     None => true,

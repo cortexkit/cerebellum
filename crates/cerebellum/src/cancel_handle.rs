@@ -11,16 +11,16 @@ use cerebellum_core::call::{Call, TerminalCause};
 /// A caller-owned interrupt signal; firing it never aborts the task that must
 /// release held input and finalize the journal.
 #[derive(Clone, Debug)]
-pub struct CancelHandle(pub(crate) Arc<CancelSignal>);
+pub struct CancelHandle(Arc<CancelSignal>);
 
 /// The flag a polling loop reads, and a notifier for a call that waits on
 /// something else (a person's answer) and must stop at once when cancelled.
 #[derive(Debug, Default)]
 pub struct CancelSignal {
-    pub(crate) cancelled: AtomicBool,
-    pub(crate) notify: Notify,
+    cancelled: AtomicBool,
+    notify: Notify,
     terminal: Mutex<Option<Weak<dyn Call>>>,
-    pub(crate) standalone_launch: Mutex<Option<Weak<LaunchLatch>>>,
+    standalone_launch: Mutex<Option<Weak<LaunchLatch>>>,
 }
 
 impl CancelHandle {
@@ -29,6 +29,9 @@ impl CancelHandle {
     }
     pub fn for_uninterruptible_probe() -> Self {
         Self::pending()
+    }
+    pub(crate) fn same_signal(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
     pub(crate) fn bind_call(&self, call: Arc<dyn Call>) {
         *self.0.terminal.lock().unwrap() = Some(Arc::downgrade(&call));

@@ -1295,7 +1295,7 @@ mod tests {
         );
         let desk = ConsentDesk::new(Arc::new(peer.clone()))
             .with_receipt_clock(plane.agent_grants().website_clock());
-        let live = LiveCall::new(
+        let live = LiveCall::with_hold_for_test(
             Some(&crate::computer_grants::tests::stamp("head")),
             Arc::new(Held),
         )

@@ -52,7 +52,7 @@ fn live(scope: &str) -> LiveCall {
     )
     .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())))
     .with_owner_authorized(true);
-    LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap()
+    LiveCall::with_hold_for_test(Some(&stamp), Arc::new(Held)).unwrap()
 }
 
 #[derive(Default)]

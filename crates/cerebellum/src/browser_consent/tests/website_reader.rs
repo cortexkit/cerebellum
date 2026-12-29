@@ -14,13 +14,6 @@ const STARTED: u64 = 101;
 const SETTLED: u64 = 102;
 const EXPIRES: u64 = STARTED + crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 
-struct Held;
-impl crate::cingulate_client::live_call::CallHold for Held {
-    fn held(&self) -> bool {
-        true
-    }
-}
-
 fn answer(id: &str, choice: BrowserGrantChoice, at: u64) -> Value {
     json!({"elicitation_id":id,"state":"answered","answered_choice_id":choice.option_id(),"answered_at_ms":at})
 }
@@ -32,13 +25,6 @@ impl Fixture {
         let mut record = answer(id, choice, at);
         record["answered_uptime_ms"] = json!(self.accepted_at_ms(at));
         record
-    }
-
-    fn live(&self) -> LiveCall {
-        let facts = self.planes.routes.get(4, 1).unwrap();
-        LiveCall::new(crate::permission_scope::card_stamp(&facts), Arc::new(Held))
-            .unwrap()
-            .with_authorizing_agent(Some("browser-tests".into()))
     }
 
     async fn question(

@@ -151,7 +151,7 @@ impl Fixture {
             epoch: 1,
             conversation_key,
         });
-        context.timed_worker_scopes = Some(Arc::clone(&self.planes.scopes));
+        context.timed_worker_scopes = Some(self.planes.scopes.clone());
         approve(
             &self.service,
             self.planes.management.apps.computer_grants(),

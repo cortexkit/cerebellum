@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(any(test, ability_package_host_reviewed))]
 use crate::tool_dispatch::plane;
 mod reply;
 
@@ -17,7 +18,7 @@ pub(crate) mod test_guest;
 #[cfg(any(test, ability_package_host_reviewed))]
 pub(crate) mod inner;
 
-pub(crate) use plane::CommitRefusals;
+pub(crate) use crate::ability_grants::invocation::commit::CommitRefusals;
 #[cfg(test)]
 use plane::PlaneCall;
 #[cfg(any(test, ability_package_host_reviewed))]
@@ -38,6 +39,8 @@ pub(super) use reply::guest_failed;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::guard as invocation_guard_for_test;
 
 const MODULE_INVALID: &str = "ability_module_invalid";
 static MODULE_INVALIDS: AtomicU64 = AtomicU64::new(0);

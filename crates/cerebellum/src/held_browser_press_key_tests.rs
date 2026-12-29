@@ -206,7 +206,9 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
             browser::Operation::CdpInputPress | browser::Operation::CdpInputRelease
         )
     };
-    let live = LiveCall::new(crate::permission_scope::card_stamp(&head), Arc::new(Held)).unwrap();
+    let live =
+        LiveCall::with_hold_for_test(crate::permission_scope::card_stamp(&head), Arc::new(Held))
+            .unwrap();
     let mut session = planes.consent.session(&live).await.unwrap();
     let store = planes.management.agent_grants();
     for (id, offer) in [("browser-card", Browse), ("edit-card", Edit)] {

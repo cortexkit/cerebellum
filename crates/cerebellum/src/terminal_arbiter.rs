@@ -35,6 +35,8 @@ mod desktop_call;
 pub(crate) mod desktop_launch;
 mod desktop_restore;
 #[cfg(test)]
+mod permission_tests;
+#[cfg(test)]
 mod windows_launch_wire_tests;
 
 /// Tracks whether ordinary external mutations may start. Once a terminal
@@ -306,7 +308,8 @@ macro_rules! call_scope {
             CURRENT_CALL,
             crate::computer_capability::call::DESKTOP_CALL,
             crate::user_browser::call::CHROME_CALL,
-            crate::ability::call::ABILITY_CALL)
+            crate::ability::call::ABILITY_CALL,
+            crate::grant_enforcement::PERMISSION_CALL)
     };
     (@nest $method:ident, $terminal:ident, $work:expr; $last:path) => {
         $last.$method($terminal, $work)
@@ -357,6 +360,24 @@ impl Call for TerminalArbiter {
 
     fn witness(&self) -> &DispatchWitness {
         &self.witness
+    }
+}
+
+impl crate::grant_enforcement::PermissionCall for TerminalArbiter {
+    fn bind_grants(&self, grants: Arc<crate::grant_enforcement::CallGrants>) {
+        self.gate.bind_grants(grants);
+    }
+
+    fn track_grant_consent(&self, id: &str) {
+        TerminalArbiter::track_grant_consent(self, id);
+    }
+
+    fn track_consent(&self, desk: Arc<crate::cingulate_client::desk::ConsentDesk>, id: &str) {
+        TerminalArbiter::track_consent(self, desk, id);
+    }
+
+    fn consent_call_held(&self) -> bool {
+        TerminalArbiter::consent_call_held(self)
     }
 }
 
@@ -1824,18 +1845,37 @@ mod agent_data_write_tests {
     async fn nested_call_scopes_restore_the_previous_call() {
         use crate::ability::call::ABILITY_CALL;
         use crate::computer_capability::call::DESKTOP_CALL;
+        use crate::grant_enforcement::PERMISSION_CALL;
         use crate::user_browser::call::CHROME_CALL;
 
         let outer = Arc::new(TerminalArbiter::new(request()));
         let inner = Arc::new(TerminalArbiter::new(request()));
         let assert_current = |expected: &Arc<TerminalArbiter>| {
             let witness = &expected.witness;
-            assert!(Arc::ptr_eq(&TerminalArbiter::current().unwrap(), expected));
+            assert!(CALL_TERMINAL.with(|call| Arc::ptr_eq(call, expected)));
+            assert!(CALL_TERMINAL.with(|call| std::ptr::eq(call.witness(), witness)));
             assert!(CURRENT_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
             assert!(DESKTOP_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
             assert!(CHROME_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
             assert!(ABILITY_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
+            assert!(PERMISSION_CALL.with(|call| std::ptr::eq(call.witness(), witness)));
         };
+        let assert_absent = || {
+            assert!(CALL_TERMINAL.try_with(|_| ()).is_err());
+            assert!(CURRENT_CALL.try_with(|_| ()).is_err());
+            assert!(DESKTOP_CALL.try_with(|_| ()).is_err());
+            assert!(CHROME_CALL.try_with(|_| ()).is_err());
+            assert!(ABILITY_CALL.try_with(|_| ()).is_err());
+            assert!(PERMISSION_CALL.try_with(|_| ()).is_err());
+        };
+
+        assert_absent();
+        scope_call_sync(outer.clone(), || {
+            assert_current(&outer);
+            scope_call_sync(inner.clone(), || assert_current(&inner));
+            assert_current(&outer);
+        });
+        assert_absent();
 
         scope_call(outer.clone(), async {
             assert_current(&outer);
@@ -1850,11 +1890,7 @@ mod agent_data_write_tests {
         })
         .await;
 
-        assert!(TerminalArbiter::current().is_none());
-        assert!(CURRENT_CALL.try_with(|_| ()).is_err());
-        assert!(DESKTOP_CALL.try_with(|_| ()).is_err());
-        assert!(CHROME_CALL.try_with(|_| ()).is_err());
-        assert!(ABILITY_CALL.try_with(|_| ()).is_err());
+        assert_absent();
     }
 
     fn assert_silent(terminal: &TerminalArbiter) {

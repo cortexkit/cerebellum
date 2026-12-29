@@ -43,7 +43,7 @@ async fn worker_request_and_read_use_the_served_vectors() {
             vector_reply("worker-consent-get-reply.json"),
         );
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
-    let live = LiveCall::new(Some(&worker_stamp()), Arc::new(Held)).unwrap();
+    let live = LiveCall::with_hold_for_test(Some(&worker_stamp()), Arc::new(Held)).unwrap();
     let mut session = desk.session(&live).await.unwrap();
     let card = GrantCardRequest::app_control(
         &vector("worker-consent-request.json"),
@@ -85,7 +85,7 @@ async fn worker_head_refusal_vectors_have_typed_endings() {
         let cingulate = ScriptedCingulate::new();
         cingulate.then(wire::CONSENT_REQUEST, vector_reply(file));
         let desk = ConsentDesk::new(Arc::new(cingulate));
-        let live = LiveCall::new(Some(&worker_stamp()), Arc::new(Held)).unwrap();
+        let live = LiveCall::with_hold_for_test(Some(&worker_stamp()), Arc::new(Held)).unwrap();
         let mut session = desk.session(&live).await.unwrap();
         let card = GrantCardRequest::app_control(
             &vector("worker-consent-request.json"),

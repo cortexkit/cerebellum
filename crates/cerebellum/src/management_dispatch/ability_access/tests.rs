@@ -758,7 +758,7 @@ async fn choices_match_the_card_and_return_only_surviving_granted_ids() {
     let stamp = ScopeStamp::new(principal("prefrontal"), "session", 1, ScopeKind::Head)
         .with_owner_authorized(true)
         .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())));
-    let live = LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap();
+    let live = LiveCall::with_hold_for_test(Some(&stamp), Arc::new(Held)).unwrap();
     let desk = ConsentDesk::new(Arc::new(peer));
     let session = desk.session(&live).await.unwrap();
     let card = OfferedPicks::read_attended_miss(

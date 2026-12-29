@@ -265,7 +265,7 @@ impl Tasks {
         }
     }
     pub(crate) fn cancel_handle(&self, cancel: &CancelHandle) {
-        self.cancel_matching(|job| Arc::ptr_eq(&job.cancel.0, &cancel.0));
+        self.cancel_matching(|job| job.cancel.same_signal(cancel));
     }
     pub(crate) fn cancel_route(&self, channel: u16, epoch: u32) {
         self.cancel_matching(|job| {
