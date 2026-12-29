@@ -312,8 +312,6 @@ impl Problem {
                 Refusal::RecordUnsettled => "Another permission with the same id still waits for its check. Try again later.",
                 Refusal::StateFull => "There is no more room on this computer for changes to shared permissions. What counted before still counts. Revoking permissions frees no room, so ask for help.",
                 Refusal::CursorInvalid => "This list has no such position. Start again from the beginning.",
-                Refusal::HoldUnknown => "This recovery is not active on this computer. Check the current group and recovery before trying again.",
-                Refusal::SnapshotChanged => "The list changed during recovery. Read it again from the beginning.",
                 _ => "This computer can't use this permission, and trying again won't help.",
             },
             Self::NotRemoved(refusal) => match refusal {
