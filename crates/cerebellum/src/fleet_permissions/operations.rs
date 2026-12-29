@@ -60,6 +60,10 @@ pub(crate) const KINDS: [&str; 4] = [PERMISSION, REMOVAL, DENY, "fleet-deny-lift
 /// person confirmed. Only then does the key book name the keys that sign after a tap.
 pub(crate) const TAP: &str = "fleet-guard-tap/v1";
 
+/// Connected Devices starts recovery only when every reader can keep shared
+/// access paused across a restart and report the records it still holds.
+pub(crate) const RECORD_HOLD: &str = "record-hold/v1";
+
 /// One page stays far below the largest frame, also as base64url.
 const PAGE: PageLimit = PageLimit {
     containers: 64,

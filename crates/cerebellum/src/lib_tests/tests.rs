@@ -4236,6 +4236,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(provides.remove(revoke), "grant-revoke/v1");
         assert_eq!(provides.remove(revoke), "grant-revoke-fleet/v1");
         assert_eq!(provides.remove(revoke), "fleet-guard-tap/v1");
+        assert_eq!(provides.remove(revoke), "record-hold/v1");
         // Version 2 requires the session owner and number alongside the reference.
         // Check the new tag in place before comparing the historical bytes.
         assert_eq!(provides[revoke], "private-content-marks/v2");
@@ -4301,18 +4302,14 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                 operations.retain(|op| op["name"] != "browser.detect");
                 removed_detect += before - operations.len();
                 let before = operations.len();
-                operations.retain(|op| {
-                    !matches!(
-                        op["name"].as_str(),
-                        Some(
-                            "permissions.record"
-                                | "fleet.record_deliver"
-                                | "fleet.records_held"
-                                | "fleet.recovery_inventory"
-                                | "fleet.records_caught_up"
-                        )
-                    )
-                });
+                let shared = [
+                    "permissions.record",
+                    "fleet.record_deliver",
+                    "fleet.records_held",
+                    "fleet.recovery_inventory",
+                    "fleet.records_caught_up",
+                ];
+                operations.retain(|op| !shared.iter().any(|name| op["name"] == *name));
                 removed_shared += before - operations.len();
                 assert!(operations
                     .iter()

@@ -972,6 +972,13 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
         .provides
         .iter()
         .any(|name| name == "fleet-guard-tap/v1"));
+    assert!(entry
+        .capabilities
+        .as_ref()
+        .unwrap()
+        .provides
+        .iter()
+        .any(|name| name == "record-hold/v1"));
     // The supervising module checks for this before it reports turn endings.
     assert!(entry
         .capabilities
