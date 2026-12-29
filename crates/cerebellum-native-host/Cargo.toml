@@ -19,6 +19,7 @@ bridge-test-identities = ["cerebellum-bridge-protocol/bridge-test-identities", "
 
 [dependencies]
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
+cortexkit-cli-output = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -19,6 +19,7 @@ path = "src/main.rs"
 [target.'cfg(target_os = "macos")'.dependencies]
 cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-macos = { path = "../cerebellum-macos", default-features = false, features = ["ability-fda"] }
+cortexkit-cli-output = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

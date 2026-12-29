@@ -262,6 +262,75 @@ fn short_help_flag_matches_long_help() {
     assert_eq!(short, long, "-h printed different usage than --help");
 }
 
+// Close the reader before the program starts. Even a one-line answer must
+// encounter the write error; a reader like `head` could exit too late.
+fn closed_reader() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "these flags exit before the daemon or a browser can start"
+)]
+fn run_with_streams(args: &[&str], stdout: Stdio, stderr: Stdio) -> std::process::Output {
+    Command::new(binary())
+        .args(args)
+        .stdout(stdout)
+        .stderr(stderr)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn closed_reader_does_not_change_the_status_of_help_or_version() {
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["--version"],
+        #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+        &["doctor", "--help"],
+    ] {
+        let open = run_with_streams(args, Stdio::piped(), Stdio::piped());
+        assert!(
+            open.status.success() && !open.stdout.is_empty(),
+            "{args:?}: {open:?}"
+        );
+        let closed = run_with_streams(args, closed_reader(), Stdio::piped());
+        assert_eq!(closed.status, open.status, "{args:?}: {closed:?}");
+        assert!(closed.stderr.is_empty(), "{args:?}: {closed:?}");
+    }
+    let bad = run_with_streams(&["--no-such-option"], Stdio::piped(), closed_reader());
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+}
+
+#[test]
+fn closed_reader_fails_required_json_without_panicking() {
+    for flag in ["--manifest", "--causes"] {
+        let out = run_with_streams(&[flag], closed_reader(), Stdio::piped());
+        assert_eq!(out.status.code(), Some(1), "{flag}: {out:?}");
+        assert!(!out.stderr.is_empty(), "{flag}");
+        let silent = run_with_streams(&[flag], closed_reader(), closed_reader());
+        assert_eq!(silent.status.code(), Some(1), "{flag}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_disk_fails_even_for_ordinary_output() {
+    for flag in ["--help", "--version", "--manifest", "--causes"] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = run_with_streams(&[flag], full.into(), Stdio::piped());
+        assert_eq!(out.status.code(), Some(1), "{flag}: {out:?}");
+        assert!(!out.stderr.is_empty(), "{flag}");
+    }
+}
+
 #[test]
 fn unknown_option_is_refused_by_name() {
     #[allow(

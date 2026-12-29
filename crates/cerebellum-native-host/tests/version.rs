@@ -1,6 +1,27 @@
 use std::process::Command;
 
 #[test]
+fn closed_reader_is_not_a_failure_for_the_hosts_help_or_version() {
+    let host =
+        cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-cerebellum-native-host"));
+    for flag in ["--version", "--help", "-h"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the native host exits before opening a Chrome connection for these flags"
+        )]
+        let output = Command::new(&host)
+            .arg(flag)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert!(output.stderr.is_empty(), "{flag}: {output:?}");
+    }
+}
+
+#[test]
 fn version_prints_package_version_and_clean_build_revision_without_a_browser() {
     #[allow(
         clippy::disallowed_methods,

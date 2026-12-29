@@ -5,97 +5,106 @@
 //! checks that no shipped path prints. A print on a rare path -- a failed
 //! delete, a missing listener -- passes every test and grows that file only on
 //! the machine where the rare thing happens. So the fence is structural: no
-//! print macro outside test code, in any crate of this workspace, except the
+//! print macro or CLI writer outside tests in any workspace crate, except the
 //! ones listed below with their reason.
 
 use std::path::{Path, PathBuf};
 
 use crate::support::source_scan;
 
-/// The print macros looked for. `print!(` also finds `eprint!(`.
-const PRINT_MACROS: &[&str] = &["println!(", "print!(", "dbg!("];
+/// Keep the standard macros as well as the shared command-line writers in the
+/// scan. `print!(` also finds `eprint!(`.
+const OUTPUT_CALLS: &[&str] = &[
+    "println!(",
+    "print!(",
+    "dbg!(",
+    "outln!(",
+    "out!(",
+    "errln!(",
+    "cortexkit_cli_output::write_all(",
+];
 
 /// Prints allowed outside test code, as (path from the workspace root, the
 /// text of the line, the reason).
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "crates/cerebellum/src/main.rs",
-        "println!(\"{version}\");",
+        "cortexkit_cli_output::outln!(\"{version}\");",
         "`--version` answers before module startup, for the person inspecting the binary",
     ),
     (
         "crates/cerebellum/src/main.rs",
-        "println!(\"{manifest}\");",
-        "`--manifest` answers before module startup, for the placement gate inspecting the binary",
+        "if let Err(error) = cortexkit_cli_output::write_all(text.as_bytes()) {",
+        "`--manifest` and `--causes` require delivery of the entire JSON document before startup",
     ),
     (
         "crates/cerebellum/src/main.rs",
-        "print!(\"{causes}\");",
-        "`--causes` answers before module startup, for the release and those who translate",
+        "cortexkit_cli_output::errln!(\"ck-cerebellum: could not write JSON: {error}\");",
+        "a failed one-shot JSON write reports the output error, not the document",
     ),
     (
         "crates/cerebellum/src/main.rs",
-        "println!(\"{usage}\");",
+        "cortexkit_cli_output::outln!(\"{usage}\");",
         "`--help` prints one-shot usage before startup, for the person reading the binary",
     ),
     (
         "crates/cerebellum/src/main.rs",
-        "eprintln!(\"unknown option \\\"{option}\\\"\");",
+        "cortexkit_cli_output::errln!(\"unknown option \\\"{option}\\\"\");",
         "an unknown top-level flag names itself in one stderr line instead of falling through",
     ),
     (
         "crates/cerebellum/src/main.rs",
-        "eprintln!(\"See 'ck-cerebellum --help' for usage.\");",
+        "cortexkit_cli_output::errln!(\"See 'ck-cerebellum --help' for usage.\");",
         "an unknown top-level flag points at `--help` on the next stderr line",
     ),
     (
         "crates/cerebellum-ability-pim/src/main.rs",
-        "println!(\"{version}\");",
+        "cortexkit_cli_output::outln!(\"{version}\");",
         "`--version` answers before the reader serves, for the release checking the finished program",
     ),
     (
         "crates/cerebellum-ability-fda/src/main.rs",
-        "println!(\"{version}\");",
+        "cortexkit_cli_output::outln!(\"{version}\");",
         "`--version` answers before the reader serves, for the release checking the finished program",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "println!(\"{version}{suffix}\");",
+        "outln!(\"{version}{suffix}\");",
         "exact `--version` answers before the relay starts, for setup checking the installed binary",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "println!(\"{usage}\");",
+        "outln!(\"{usage}\");",
         "`--help` answers before the relay starts, for setup checking the installed binary",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "eprintln!(\"{reason}\");",
+        "errln!(\"{reason}\");",
         "a bad command line names itself in one stderr line instead of starting the relay",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "eprintln!(\"See 'ck-cerebellum-native-host --help' for usage.\");",
+        "errln!(\"See 'ck-cerebellum-native-host --help' for usage.\");",
         "a bad command line points at `--help` on the next stderr line",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "eprintln!(\"ck-cerebellum-native-host --register: {reason}\");",
+        "errln!(\"ck-cerebellum-native-host --register: {reason}\");",
         "exact `--register` gives setup one stderr line when registration fails",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "eprintln!(\"ck-cerebellum-native-host --unregister: {reason}\");",
+        "errln!(\"ck-cerebellum-native-host --unregister: {reason}\");",
         "exact `--unregister` reports each failed removal before the relay starts",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "eprintln!(\"native messaging registration is unavailable on this platform\");",
+        "errln!(\"native messaging registration is unavailable on this platform\");",
         "registration commands on an unsupported platform say so instead of starting the relay",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
-        "eprintln!(\"{reason}\");",
+        "errln!(\"{reason}\");",
         "exact `--register` names the unbound build gate in one stderr line instead of starting the relay",
     ),
     (
@@ -133,7 +142,7 @@ fn shipped_code_prints_nothing() {
                 if code.starts_with("//") {
                     continue;
                 }
-                if PRINT_MACROS.iter().any(|name| code.contains(name)) {
+                if OUTPUT_CALLS.iter().any(|name| code.contains(name)) {
                     found.push((relative.clone(), line_number, code.to_string()));
                 }
             }
@@ -217,15 +226,19 @@ fn the_scan_skips_test_items_and_keeps_production_lines() {
                   mod elsewhere;\n\
                   fn b() {\n\
                   print!(\"b\");\n\
+                  outln!(\"c\");\n\
+                  out!(\"d\");\n\
+                  cortexkit_cli_output::errln!(\"e\");\n\
+                  cortexkit_cli_output::write_all(bytes)?;\n\
                   }\n";
     let kept: Vec<_> = source_scan::shipped_lines(source)
         .into_iter()
-        .filter(|(_, line)| PRINT_MACROS.iter().any(|name| line.contains(name)))
+        .filter(|(_, line)| OUTPUT_CALLS.iter().any(|name| line.contains(name)))
         .collect();
 
     assert_eq!(
         kept.iter().map(|(number, _)| *number).collect::<Vec<_>>(),
-        [1, 15],
-        "the scan must keep both production prints and drop the three in test code: {kept:?}"
+        [1, 15, 16, 17, 18, 19],
+        "the scan must keep all production prints and drop the three in test code: {kept:?}"
     );
 }

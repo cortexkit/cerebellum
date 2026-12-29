@@ -8,6 +8,7 @@ cfg-if v1.0.4
 charset v0.1.5
 chrono v0.4.45
 chrono-tz v0.10.4
+cortexkit-cli-output v0.1.0
 cpufeatures v0.2.17
 crypto-common v0.1.7
 data-encoding v2.11.1
