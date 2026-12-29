@@ -16,8 +16,8 @@ async fn shared_browser_types_to_the_ref_printed_for_an_empty_generic_editor() {
     });
     {
         let mut state = fixture.state.lock().unwrap();
-        // Use the revision shipped with v0.3.0 to check that the new ref works
-        // without an extension upgrade.
+        // The newer renderer must still produce a usable ref for an older
+        // extension that sends individual key events.
         state.extension_revision = Some(Some(41));
         state.dom_override = Some(markup);
         state.ax_override = Some(tree);
