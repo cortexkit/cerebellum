@@ -196,6 +196,8 @@ pub(crate) use permissions::live_for_test;
 pub(crate) use serialize::{arrive as computer_arrival, scope as serialized_call};
 mod takeover;
 mod target_resolution;
+#[cfg(windows)]
+pub(crate) use target_resolution::not_named;
 pub(crate) use target_resolution::INCOMPLETE_APP_LIST_REMEDY;
 mod typed_focus;
 use target_resolution::{match_target_name, TargetSyntax, MATCHED_APP};

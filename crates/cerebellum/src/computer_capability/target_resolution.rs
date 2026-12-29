@@ -324,7 +324,7 @@ pub(super) fn match_target_name(
     }
 }
 
-pub(super) fn not_named(wanted: &str) -> Value {
+pub(crate) fn not_named(wanted: &str) -> Value {
     json!({
             "outcome": "no_running_app_named",
             "target": wanted,

@@ -101,17 +101,35 @@ fn refused_package(target: &str, inventory: &IdentityInventory) -> Option<Value>
         .map(|refused| package_refused(refused.refusal))
 }
 
+/// A translated display name can be unrelated to the program name. Only the
+/// final .exe is optional: don't guess from part of a filename or package id.
+fn program_matches(name: &str, target: &str) -> bool {
+    if name.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    extension.eq_ignore_ascii_case("exe")
+        && !target.is_empty()
+        && stem.eq_ignore_ascii_case(target)
+        && !stem.contains(['/', '\\', ':'])
+        && !stem
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+}
+
 fn matching_names(app: &RunningIdentity, target: &str) -> bool {
     app.identity
         .display_name
         .trim()
         .eq_ignore_ascii_case(target)
-        || app.identity.image_name.eq_ignore_ascii_case(target)
+        || program_matches(&app.identity.image_name, target)
         || app
             .identity
             .principal
             .executable()
-            .is_some_and(|name| name.eq_ignore_ascii_case(target))
+            .is_some_and(|name| program_matches(name, target))
 }
 
 /// The running app that `target` names, by its app identity or by a name.
@@ -163,7 +181,7 @@ pub(crate) fn resolve_in_inventory(
             .collect();
     }
     let named = |name: &str, in_part: bool| {
-        name.eq_ignore_ascii_case(target) || (in_part && names_in_part(name, target))
+        program_matches(name, target) || (in_part && names_in_part(name, target))
     };
     // A word in the title of a window that no agent may use, as in
     // "Alfonso - Settings", doesn't hide the app that goes by it.
@@ -961,6 +979,101 @@ mod tests {
             },
         );
         app
+    }
+
+    fn german_editor() -> RunningIdentity {
+        let mut app = packaged(41, "CN=Microsoft Windows");
+        app.identity.principal = Principal::Packaged {
+            family: "Microsoft.WindowsNotepad_8wekyb3d8bbwe".into(),
+            application: "App".into(),
+        };
+        app.identity.image_name = "Notepad.ExE".into();
+        app.identity.image_path = r"C:\test\Notepad.ExE".into();
+        app.identity.display_name = "Windows-Editor".into();
+        app
+    }
+
+    #[test]
+    fn windows_program_name_finds_a_translated_app_without_changing_its_identity() {
+        assert!(!program_matches("notepad.exe.exe", "Notepad.exe"));
+        assert!(!program_matches("notepad.com", "Notepad"));
+        assert!(!program_matches(".exe", ""));
+        let editor = german_editor();
+        let expected = editor.identity.grant(editor.pid);
+        let inventory = IdentityInventory {
+            apps: vec![editor, fixture(42, 2, "Paint.Tools.exe", "Zeichnen")],
+            ..Default::default()
+        };
+        for name in ["Notepad", " NOTEPAD ", "Notepad.exe", "Windows-Editor"] {
+            assert!(
+                matches!(
+                    resolve_in_inventory(name, &inventory),
+                    Ok(TargetResolution::Resolved(grant)) if grant == expected
+                ),
+                "{name}"
+            );
+        }
+        for name in ["Paint.Tools", "renamed"] {
+            assert!(
+                matches!(
+                    resolve_in_inventory(name, &inventory),
+                    Ok(TargetResolution::Resolved(grant)) if grant.pid == 42
+                ),
+                "{name}"
+            );
+        }
+        for name in [
+            "Note",
+            "Paint",
+            "Notepad.ex",
+            "Microsoft.WindowsNotepad",
+            r"C:\test\Notepad",
+        ] {
+            assert!(
+                matches!(
+                    resolve_in_inventory(name, &inventory),
+                    Ok(TargetResolution::NotRunning)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_program_name_never_picks_between_matching_apps() {
+        let mut inventory = IdentityInventory {
+            apps: vec![german_editor()],
+            ..Default::default()
+        };
+        for other in [
+            fixture(42, 2, "other.exe", "Notepad"),
+            fixture(42, 2, "Notepad.exe", "Other"),
+        ] {
+            inventory.apps.push(other);
+            let reply = resolve_in_inventory("Notepad", &inventory).unwrap_err();
+            assert_eq!(reply["outcome"], "ambiguous_app");
+            assert_eq!(reply["candidates"][0]["name"], "Windows-Editor");
+            assert_eq!(reply["candidates"][1]["pid"], 42);
+            inventory.apps.pop();
+        }
+        inventory
+            .apps
+            .push(fixture(42, 2, "other.exe", "Notepad++"));
+        assert!(matches!(
+            resolve_in_inventory("Notepad", &inventory),
+            Ok(TargetResolution::Resolved(grant)) if grant.pid == 41
+        ));
+        inventory.apps.pop();
+        inventory.unreadable.push("NOTEPAD.exe".into());
+        assert_eq!(
+            resolve_in_inventory("Notepad", &inventory).unwrap_err()["detail"]["reason"],
+            "app_identity_unreadable"
+        );
+        inventory.blocked = std::mem::take(&mut inventory.unreadable);
+        assert_eq!(
+            resolve_in_inventory("Notepad", &inventory).unwrap_err()["reason"],
+            "operator_app_blocked"
+        );
     }
 
     #[test]

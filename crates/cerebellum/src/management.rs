@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerebellum_ability::label::{clean_app_name, UNNAMED_APP};
 use cerebellum_computer::app_state::session::AppStateSessions;
+#[cfg(windows)]
+use cerebellum_computer::platform::windows::identity::Principal as WindowsPrincipal;
 use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolution};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -1264,6 +1266,15 @@ impl ManagementPlane {
         let resolved = self.resolver.resolve(bundle_identity);
         match resolved {
             TargetResolution::Resolved(grant) => Ok(grant),
+            // Windows resolves names and canonical identities in one pass. A
+            // name miss doesn't tell us that the app itself isn't running.
+            #[cfg(windows)]
+            TargetResolution::NotRunning
+                if self.resolves_windows_names()
+                    && bundle_identity.trim().parse::<WindowsPrincipal>().is_err() =>
+            {
+                Err(crate::computer_capability::not_named(bundle_identity.trim()))
+            }
             TargetResolution::NotRunning => Err(json!({
                 "outcome": "not_running",
                 "bundle_identity": bundle_identity,
