@@ -94,6 +94,47 @@ async fn echo(fixture: &Fixture, name: &str) -> Value {
 
 #[cfg(feature = "test-support")]
 #[tokio::test]
+async fn a_fixture_miss_still_checks_the_package_folder_before_removing_access() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let folder = ScratchDir::new("packaged-callback-miss");
+    write_package(folder.path(), NAME, MANIFEST.as_bytes(), VALID_WASM);
+    let mut fixture = fixture(folder.path());
+    let misses = Arc::new(AtomicUsize::new(0));
+    let calls = misses.clone();
+    Arc::get_mut(&mut fixture.planes.management)
+        .unwrap()
+        .abilities
+        .ability_access_fixture
+        .resolve = Some(Box::new(move |name| {
+        assert_eq!(name, NAME);
+        calls.fetch_add(1, Ordering::Relaxed);
+        None
+    }));
+
+    // The read-only lookup must still find the valid package on disk.
+    seed(&fixture);
+    assert!(misses.swap(0, Ordering::Relaxed) > 0);
+    let saved = fixture.store().snapshot(AGENT, NAME).unwrap().row.unwrap();
+    write_package(folder.path(), NAME, b"broken", VALID_WASM);
+    let reply = echo(&fixture, NAME).await;
+    assert!(misses.swap(0, Ordering::Relaxed) > 0);
+    assert_eq!(reply["outcome"], "package_invalid", "{reply}");
+    assert_eq!(reply["detail"]["reason"], "manifest_not_json");
+    assert_eq!(
+        fixture.store().snapshot(AGENT, NAME).unwrap().row,
+        Some(saved)
+    );
+
+    fs::remove_dir_all(folder.path().join(NAME)).unwrap();
+    let reply = echo(&fixture, NAME).await;
+    assert!(misses.load(Ordering::Relaxed) > 0);
+    assert_eq!(reply["outcome"], "ability_not_installed", "{reply}");
+    assert!(fixture.store().snapshot(AGENT, NAME).unwrap().row.is_none());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
 async fn invalid_packages_report_the_parser_reason_without_removing_a_grant() {
     let folder = ScratchDir::new("packaged-invalid");
     let fixture = fixture(folder.path());
