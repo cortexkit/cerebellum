@@ -18,7 +18,7 @@ impl CatalogOpener for Offline {
     }
 }
 
-pub(super) async fn assert_offline_refusal(install: &Loaded) {
+pub(in crate::ability_catalog) async fn assert_offline_refusal(install: &Loaded) {
     install.set_host_reviewed(true);
     let mut planes = planes(install);
     Arc::get_mut(planes.catalog.as_mut().unwrap())

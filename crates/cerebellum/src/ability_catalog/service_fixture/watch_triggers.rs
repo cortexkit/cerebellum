@@ -1,18 +1,33 @@
-use std::future::{pending, Future};
+use std::{
+    future::{pending, Future},
+    sync::{atomic::Ordering::Relaxed, Arc, Mutex},
+    time::Duration,
+};
 
-use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
+use serde_json::{json, Map, Value};
+use tokio::{
+    sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore},
+    time::Instant,
+};
 
 use super::{
-    grant_effects::{row, seed},
-    pin_status::assert_offline_refusal,
-    *,
+    calls::{reply, settings, tool_facts},
+    Home, Loaded,
 };
-use crate::ability_catalog::service_fixture::calls::{reply, settings, tool_facts};
-use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::{
     ability_catalog::{
         check_tests,
         marker_watch::test_bus::{isolate_watch_refusal, Delivery, Driver, FakeBus},
+        reader::{CallError, CatalogOpener, CatalogReadReply, CatalogReadRoute, OpenedRoute},
+        reconcile::tests::{
+            active, assert_no_pending, calendar_fixture, capture_failures, copy_store,
+            failure_code, generation,
+            grant_effects::{row, seed},
+            grant_store, next,
+            pin_status::assert_offline_refusal,
+            publish_fixture, recorded_failure_codes, recorded_failure_count, reports_queued,
+            untimed_deadline, view, Route, ACK, INSTALL, ROOT,
+        },
         Consumer, PREFETCH, SERVICE,
     },
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
@@ -23,6 +38,7 @@ const AGENT: &str = "agent";
 const INSTALL_KEY: &str = "catalog.install";
 const STATUS_KEY: &str = "catalog.status";
 const WAIT: Duration = Duration::from_secs(8);
+const DEADLINE: &str = "action_deadline_exceeded";
 
 #[derive(Clone)]
 enum Read {
@@ -89,8 +105,8 @@ impl CatalogReadRoute for Script {
         }
         if method == ACK {
             if let Some(StaleAck { code, reply_at }) = self.stale_ack.lock().unwrap().take() {
-                self.route.calls.lock().unwrap().push((method, params));
-                *self.live.lock().unwrap() = Read::Reply(self.route.generation.clone());
+                self.route.record_call(method, params);
+                *self.live.lock().unwrap() = Read::Reply(self.route.generation().clone());
                 return Box::pin(async move {
                     if let Some(at) = reply_at {
                         tokio::time::sleep_until(at).await;
@@ -103,7 +119,7 @@ impl CatalogReadRoute for Script {
             return self.route.call(method, params);
         }
         assert_eq!(params, json!({}));
-        self.route.calls.lock().unwrap().push((method, params));
+        self.route.record_call(method, params);
         if self.fail_once(FailurePoint::Read) {
             return Box::pin(async { Err(CallError::Transport) });
         }
@@ -149,17 +165,16 @@ impl Rig {
         let install = home
             .try_load_with_opener(crate::ability::platform(), opener.clone())
             .unwrap();
-        install.set_host_reviewed(true);
         let consumer = Arc::new(Consumer {
             opener,
-            copies: Some(install.copies.clone()),
+            copies: Some(copy_store(&install)),
             installations: Some(Arc::clone(&install)),
             triggers: Arc::default(),
         });
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         planes.catalog = Some(consumer.clone());
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.abilities.ability_grants = Some(install.grants.clone());
+        management.abilities.ability_grants = Some(grant_store(&install).clone());
         management.abilities.abilities = crate::ability::fake_calendar_plane();
         Self {
             _home: home,
@@ -177,7 +192,7 @@ impl Rig {
     }
 
     fn ready(&self) {
-        self.read(Read::Reply(self.script.route.generation.clone()));
+        self.read(Read::Reply(self.script.route.generation().clone()));
     }
 
     fn methods(&self, method: &str) -> usize {
@@ -494,7 +509,7 @@ async fn missing_watch_applies_and_acks_during_absence_then_refreshes_on_silent_
         let release = Arc::new(Notify::new());
         rig.read(Read::Hold(
             release.clone(),
-            rig.script.route.generation.clone(),
+            rig.script.route.generation().clone(),
         ));
         tokio::time::sleep(Duration::from_secs(29)).await;
         assert!(driver.opened.try_recv().is_err(), "reopen must back off");
@@ -670,7 +685,7 @@ async fn failed_reset_read_retries_without_markers_and_ignores_stale_refresh_suc
 async fn stale_ack_rereads_and_acks_the_new_generation_on_the_same_trigger() {
     for code in ["invalid_transition", "plan_stale"] {
         let rig = Rig::new();
-        let mut stale = rig.script.route.generation.clone();
+        let mut stale = rig.script.route.generation().clone();
         stale["generation"] = json!(0);
         stale["ready"][0]["generation_id"] = json!("superseded");
         rig.read(Read::Reply(stale));
@@ -684,11 +699,12 @@ async fn stale_ack_rereads_and_acks_the_new_generation_on_the_same_trigger() {
             .await
             .unwrap_or_else(|error| panic!("{code} did not trigger a retry: {error:?}"));
 
-        let calls = rig.script.route.calls.lock().unwrap();
-        let observed: Vec<_> = calls
-            .iter()
+        let observed: Vec<_> = rig
+            .script
+            .route
+            .recorded_calls()
+            .into_iter()
             .filter(|(method, _)| matches!(*method, INSTALL | ACK))
-            .cloned()
             .collect();
         assert_eq!(
             observed,
@@ -729,7 +745,7 @@ async fn expired_ack_deadline_does_not_start_a_retry_read() {
         .unwrap_err();
 
     assert_eq!(rig.script.route.methods(), [INSTALL, ACK]);
-    assert_eq!(error.code, DEADLINE);
+    assert_eq!(failure_code(&error), DEADLINE);
     assert_no_pending(&rig._home);
 }
 
@@ -741,7 +757,7 @@ async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
     let (bus, _driver) = FakeBus::new(true);
     let (started, running) = oneshot::channel();
     let (release, hold) = std::sync::mpsc::channel::<()>();
-    rig.install.copies.before_prefetched_read(move || {
+    copy_store(&rig.install).before_prefetched_read(move || {
         let _ = started.send(());
         let _ = hold.recv_timeout(crate::test_support::HANG_GUARD);
     });
@@ -752,7 +768,7 @@ async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
         // The blocking thread keeps the paused clock from auto-advancing. Drive
         // past the original read deadline and through three fallback attempts.
         for _ in 0..200 {
-            if RECORDED_FAILURES.with(|failures| failures.borrow().len()) >= 4 {
+            if recorded_failure_count() >= 4 {
                 break;
             }
             tokio::time::advance(Duration::from_secs(1)).await;
@@ -760,26 +776,21 @@ async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
         assert_eq!(rig.methods(INSTALL), 4, "three fallback reads must run");
         assert_eq!(rig.methods(ACK), 0);
         assert_eq!(
-            rig.install.copies.prefetched_reads.load(Relaxed),
+            copy_store(&rig.install).prefetched_reads.load(Relaxed),
             1,
             "later ticks must not start more workers while the first holds the copy lock"
         );
-        RECORDED_FAILURES.with(|failures| {
-            let failures = failures.borrow();
-            let reasons: Vec<_> = failures.iter().map(|error| error.code.as_str()).collect();
-            assert_eq!(reasons, [DEADLINE, BUSY, BUSY, BUSY]);
-        });
+        assert_eq!(recorded_failure_codes(), [DEADLINE, BUSY, BUSY, BUSY]);
         assert!(health(&rig)[BUSY].as_u64().unwrap() >= before + 3);
         drop(release);
     };
-    RECORDED_FAILURES
-        .scope(Default::default(), async {
-            tokio::select! {
-                () = bus.run(&consumer) => panic!("the marker watch exited"),
-                () = work => {}
-            }
-        })
-        .await;
+    capture_failures(async {
+        tokio::select! {
+            () = bus.run(&consumer) => panic!("the marker watch exited"),
+            () = work => {}
+        }
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -814,7 +825,7 @@ async fn recovered_watch_retry(fail_first: Option<FailurePoint>) {
     let (bus, mut driver) = FakeBus::new(true);
     let (started, running) = oneshot::channel();
     let (release, hold) = std::sync::mpsc::channel::<()>();
-    rig.install.copies.before_prefetched_read(move || {
+    copy_store(&rig.install).before_prefetched_read(move || {
         let _ = started.send(());
         let _ = hold.recv_timeout(crate::test_support::HANG_GUARD);
     });
@@ -826,19 +837,17 @@ async fn recovered_watch_retry(fail_first: Option<FailurePoint>) {
         let stream = next_open(&mut driver).await.expect("watch reopened");
         assert_eq!(health(&rig)["ability_install_fallback_active"], false);
 
-        let before = RECORDED_FAILURES.with(|failures| failures.borrow().len());
+        let before = recorded_failure_count();
         stream.put(INSTALL_KEY, "replayed");
         for _ in 0..8 {
-            if RECORDED_FAILURES.with(|failures| failures.borrow().len()) > before {
+            if recorded_failure_count() > before {
                 break;
             }
             tokio::time::advance(Duration::from_secs(1)).await;
         }
-        RECORDED_FAILURES.with(|failures| {
-            let failures = failures.borrow();
-            assert_eq!(failures.len(), before + 1);
-            assert_eq!(failures[before].code, "ability_install_copy_worker_busy");
-        });
+        let failures = recorded_failure_codes();
+        assert_eq!(failures.len(), before + 1);
+        assert_eq!(failures[before], "ability_install_copy_worker_busy");
         assert_eq!(rig.methods(ACK), 0);
         let reads = rig.methods(INSTALL);
 
@@ -884,14 +893,13 @@ async fn recovered_watch_retry(fail_first: Option<FailurePoint>) {
             "a healthy watch must not poll"
         );
     };
-    RECORDED_FAILURES
-        .scope(Default::default(), async {
-            tokio::select! {
-                () = bus.run(&consumer) => panic!("the marker watch exited"),
-                () = work => {}
-            }
-        })
-        .await;
+    capture_failures(async {
+        tokio::select! {
+            () = bus.run(&consumer) => panic!("the marker watch exited"),
+            () = work => {}
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -936,16 +944,19 @@ async fn refused_watch_first_flow_use_applies_before_lookup_but_needs_grant() {
     watching_with_paused_deadline(rig.consumer.clone(), bus, &SLOT, async {
         refused(&mut driver, &rig, before).await;
         let flow = rig.flow().await;
-        assert_eq!(flow["outcome"], "ability_grant_required", "{flow}");
+        let expected = if cfg!(ability_package_host_reviewed) {
+            "ability_grant_required"
+        } else {
+            "ability_host_unavailable"
+        };
+        assert_eq!(flow["outcome"], expected, "{flow}");
         assert!(flow.get("result").is_none());
-        assert!(rig
-            .install
-            .grants
+        assert!(grant_store(&rig.install)
             .snapshot(AGENT, ROOT)
             .unwrap()
             .row
             .is_none());
-        assert!(rig.install.reports.queued().is_empty());
+        assert_eq!(reports_queued(&rig.install), 0);
         rig.assert_applied();
     })
     .await;
@@ -1028,7 +1039,7 @@ async fn settings_waits_for_the_watch_reconcile_and_uses_its_applied_snapshot() 
         let release = Arc::new(Notify::new());
         rig.read(Read::Hold(
             release.clone(),
-            rig.script.route.generation.clone(),
+            rig.script.route.generation().clone(),
         ));
         stream.put(INSTALL_KEY, "one");
         rig.saw_read().await;
@@ -1114,7 +1125,9 @@ async fn duplicate_after_apply_is_ignored_but_the_other_marker_key_still_reconci
             tokio::task::yield_now().await;
         }
         seed(&rig.install, row(&rig.install, AGENT).0);
-        let mut status = active(1, "next", std::slice::from_ref(&rig.pin), vec![]).generation;
+        let mut status = active(1, "next", std::slice::from_ref(&rig.pin), vec![])
+            .generation()
+            .clone();
         status["active"]["pinned_status"] =
             json!([{"state":"revoked","name":ROOT,"version":"1.0.0"}]);
         rig.read(Read::Reply(status));
@@ -1143,8 +1156,7 @@ async fn duplicate_after_apply_is_ignored_but_the_other_marker_key_still_reconci
     } = rig;
     drop((install, consumer, planes));
     let restarted = home.load();
-    assert!(restarted
-        .grants
+    assert!(grant_store(&restarted)
         .snapshot(AGENT, ROOT)
         .unwrap()
         .row
@@ -1246,7 +1258,7 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
             rig.saw_read().await;
             rig.assert_applied();
             assert!(!terminal.guest_started_for_test());
-            assert!(rig.install.grants.snapshot(AGENT, ROOT).unwrap().row.is_none());
+            assert!(grant_store(&rig.install).snapshot(AGENT, ROOT).unwrap().row.is_none());
 
             // Hold the reconcile lock while the card settles and the next
             // covered call runs. The catalog I/O never takes the commit lock.
@@ -1263,8 +1275,8 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
         let expected = json!({"ability":ROOT,"version":"1.0.0","action":"sample.read","result":{}});
         assert_eq!(attended, expected);
         assert!(terminal.guest_started_for_test());
-        assert!(rig.install.grants.snapshot(AGENT, ROOT).unwrap().row.is_some());
-        assert!(!rig.install.reports.queued().is_empty(), "the catalog report is queued, not sent by settlement");
+        assert!(grant_store(&rig.install).snapshot(AGENT, ROOT).unwrap().row.is_some());
+        assert!(reports_queued(&rig.install) > 0, "the catalog report is queued, not sent by settlement");
         assert_eq!(rig.flow().await, expected);
         assert_eq!(rig.methods(INSTALL), 3, "the stalled read still held the reconcile lock");
     }).await;
@@ -1322,13 +1334,13 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     // aren't independent task loops. Pin those sites and the sleeps for startup,
     // fallback, watch retry, empty-catalog confirmation, deferred copy retry and detached commit.
     for (source, spawns, blocking, sleeps, sleeps_until) in [
-        (include_str!("../../marker_watch.rs"), 1, 0, 2, 1),
-        (include_str!("../../mod.rs"), 0, 0, 0, 0),
-        (include_str!("../mod.rs"), 0, 0, 0, 1),
-        (include_str!("../commit.rs"), 1, 1, 1, 0),
-        (include_str!("../stage.rs"), 0, 1, 0, 1),
-        (include_str!("../../prefetch.rs"), 0, 2, 0, 0),
-        (include_str!("../../module_load.rs"), 0, 1, 0, 0),
+        (include_str!("../marker_watch.rs"), 1, 0, 2, 1),
+        (include_str!("../mod.rs"), 0, 0, 0, 0),
+        (include_str!("../reconcile/mod.rs"), 0, 0, 0, 1),
+        (include_str!("../reconcile/commit.rs"), 1, 1, 1, 0),
+        (include_str!("../reconcile/stage.rs"), 0, 1, 0, 1),
+        (include_str!("../prefetch.rs"), 0, 2, 0, 0),
+        (include_str!("../module_load.rs"), 0, 1, 0, 0),
     ] {
         let code: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(code.matches("spawn(").count(), spawns);
@@ -1345,6 +1357,6 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
             assert!(!code.contains(extra), "unexpected scheduling: {extra}");
         }
     }
-    let startup = include_str!("../../../module_runtime.rs");
+    let startup = include_str!("../../module_runtime.rs");
     assert_eq!(startup.matches("marker_watch::start(").count(), 1);
 }

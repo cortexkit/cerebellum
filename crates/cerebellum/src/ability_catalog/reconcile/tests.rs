@@ -1,19 +1,17 @@
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, future::Future, path::PathBuf, time::Duration};
 
 use cortexkit_test_support::ScratchDir;
 
 pub(crate) mod fixture_io;
-mod grant_effects;
+pub(in crate::ability_catalog) mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
 mod lookup;
-mod pin_status;
+pub(in crate::ability_catalog) mod pin_status;
 mod records;
 mod removal_consumers;
 mod saved_permissions;
 mod stop_use;
-mod use_reports;
-mod watch_triggers;
 
 use super::{
     records::{APPLIED_FILE, PENDING_FILE},
@@ -26,13 +24,37 @@ use crate::ability_catalog::{
 use fixture_io::catalog_io;
 
 pub(crate) const ROOT: &str = "@acme/ability-sample";
-const DEP: &str = "@acme/ability-dependency";
+pub(in crate::ability_catalog) const DEP: &str = "@acme/ability-dependency";
 pub(crate) const INSTALL: &str = "catalog.install_generation";
 pub(crate) const ACK: &str = "catalog.ack_activation";
 
 tokio::task_local! {
     // Capture failures from just this reconcile, not from concurrent tests.
     pub(super) static RECORDED_FAILURES: std::cell::RefCell<Vec<Failure>>;
+}
+
+pub(in crate::ability_catalog) fn capture_failures<F: Future>(
+    trial: F,
+) -> impl Future<Output = F::Output> {
+    RECORDED_FAILURES.scope(Default::default(), trial)
+}
+
+pub(in crate::ability_catalog) fn recorded_failure_count() -> usize {
+    RECORDED_FAILURES.with(|failures| failures.borrow().len())
+}
+
+pub(in crate::ability_catalog) fn recorded_failure_codes() -> Vec<String> {
+    RECORDED_FAILURES.with(|failures| {
+        failures
+            .borrow()
+            .iter()
+            .map(|failure| failure.code.clone())
+            .collect()
+    })
+}
+
+pub(in crate::ability_catalog) fn failure_code(failure: &Failure) -> &str {
+    &failure.code
 }
 
 #[derive(Clone)]
@@ -62,6 +84,22 @@ impl Route {
             .iter()
             .map(|(method, _)| *method)
             .collect()
+    }
+
+    pub(in crate::ability_catalog) fn generation(&self) -> &Value {
+        &self.generation
+    }
+
+    pub(in crate::ability_catalog) fn refuse_ack(&mut self, error: CallError) {
+        self.ack = Err(error);
+    }
+
+    pub(in crate::ability_catalog) fn record_call(&self, method: &'static str, params: Value) {
+        self.calls.lock().unwrap().push((method, params));
+    }
+
+    pub(in crate::ability_catalog) fn recorded_calls(&self) -> Vec<(&'static str, Value)> {
+        self.calls.lock().unwrap().clone()
     }
 }
 
@@ -170,7 +208,7 @@ impl<Q: NoticeQueue> TestHome<Q> {
         self.try_load_with_opener(platform, empty_route())
     }
 
-    fn try_load_with_opener(
+    pub(in crate::ability_catalog) fn try_load_with_opener(
         &self,
         platform: cerebellum_ability::Platform,
         opener: Arc<dyn CatalogOpener>,
@@ -187,6 +225,14 @@ impl<Q: NoticeQueue> TestHome<Q> {
 
     pub(crate) fn load_for(&self, grants: Arc<AbilityGrants>) -> Installation<Q> {
         self.load_store(grants, empty_route()).unwrap()
+    }
+
+    pub(in crate::ability_catalog) fn load_in_memory_with_opener(
+        &self,
+        opener: Arc<dyn CatalogOpener>,
+    ) -> Installation<Q> {
+        self.load_store(Arc::new(AbilityGrants::in_memory()), opener)
+            .unwrap()
     }
 
     fn load_store(
@@ -243,7 +289,7 @@ fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Publis
     publish_fixture(Fixture::new(), name, version, incarnation, root)
 }
 
-pub(crate) fn publish_fixture(
+pub(in crate::ability_catalog) fn publish_fixture(
     mut fixture: Fixture,
     name: &str,
     version: &str,
@@ -262,7 +308,7 @@ pub(crate) fn publish_fixture(
 }
 
 // Every platform can check the same calendar pick; no native app is opened.
-fn calendar_fixture() -> Fixture {
+pub(in crate::ability_catalog) fn calendar_fixture() -> Fixture {
     let mut fixture = Fixture::new();
     fixture.ability["platforms"] = json!(["linux", "macos", "windows"]);
     fixture.ck["body"]["ability"]["platforms"] = fixture.ability["platforms"].clone();
@@ -356,11 +402,16 @@ pub(crate) fn before_next_commit_lock(
     *install.before_commit_lock.lock().unwrap() = Some(Box::new(probe));
 }
 
-fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
+pub(in crate::ability_catalog) fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
     json!({"generation_id": id, "state": state, "closure": closure})
 }
 
-fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Value {
+pub(in crate::ability_catalog) fn view(
+    revision: u64,
+    active: Value,
+    ready: Vec<Value>,
+    locked: &[Value],
+) -> Value {
     let locked: Vec<_> = locked
         .iter()
         .map(|pin| {
@@ -372,7 +423,11 @@ fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Va
     json!({"generation": revision, "active": active, "ready": ready, "locked": locked})
 }
 
-pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(in crate::ability_catalog) fn next(
+    revision: u64,
+    pins: &[Value],
+    bytes: Vec<Published>,
+) -> Route {
     Route::new(
         view(
             revision,
@@ -384,7 +439,12 @@ pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Rout
     )
 }
 
-pub(crate) fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(in crate::ability_catalog) fn active(
+    revision: u64,
+    id: &str,
+    pins: &[Value],
+    bytes: Vec<Published>,
+) -> Route {
     Route::new(
         view(revision, generation(id, "active", pins), vec![], pins),
         bytes,
@@ -413,7 +473,7 @@ pub(crate) async fn run(
         .await
 }
 
-fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {
+pub(in crate::ability_catalog) fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {
     assert!(
         !home.file(PENDING_FILE).exists(),
         "unexpected pending record"

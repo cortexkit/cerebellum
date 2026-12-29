@@ -18,7 +18,10 @@ use crate::test_support::{cause_samples, live_call::inbound_call};
 use cerebellum_ability::{page::ScopeChoice, Platform, Token};
 use subc_protocol::FrameType;
 
-pub(super) fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersion) {
+pub(in crate::ability_catalog) fn row(
+    install: &Reconciler,
+    agent: &str,
+) -> (GrantRow, AbilityVersion) {
     let applied = install.applied.get();
     let copy = install.copies.load(&applied.packages[ROOT].copy).unwrap();
     let version = AbilityVersion::from_package(&copy.package);
@@ -52,7 +55,7 @@ pub(super) fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersio
     )
 }
 
-pub(super) fn seed(install: &Reconciler, row: GrantRow) {
+pub(in crate::ability_catalog) fn seed(install: &Reconciler, row: GrantRow) {
     let stamp = install
         .grants
         .snapshot(&row.agent_id, &row.ability)

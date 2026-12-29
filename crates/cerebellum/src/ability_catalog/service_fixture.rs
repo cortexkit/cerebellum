@@ -4,6 +4,8 @@ pub(super) mod calls;
 #[cfg(ability_package_host_reviewed)]
 mod packed_install;
 mod replaces;
+mod use_reports;
+mod watch_triggers;
 
 #[cfg(ability_package_host_reviewed)]
 pub(crate) use packed_install::install_and_grant;
