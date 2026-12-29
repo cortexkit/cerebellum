@@ -178,16 +178,29 @@ pub(crate) fn resolve_in_inventory(
     let named_for_refusal = |name: &str| {
         program_matches(name, target) || (!has_exact_match && names_in_part(name, target))
     };
-    if inventory.blocked.iter().any(|name| named_for_refusal(name))
+    if inventory
+        .blocked
+        .iter()
+        .any(|name| program_matches(name, target))
         || matches.iter().any(|app| blocked(&app.identity))
-        || (!has_exact_match
-            && inventory.apps.iter().any(|app| {
-                names_in_part(&app.identity.display_name, target) && blocked(&app.identity)
-            }))
     {
         return Err(operator_apps::refusal());
     }
     if !has_exact_match {
+        if inventory
+            .blocked
+            .iter()
+            .any(|name| names_in_part(name, target))
+            || inventory.apps.iter().any(|app| {
+                names_in_part(&app.identity.display_name, target) && blocked(&app.identity)
+            })
+        {
+            // “Settings” in “Alfonso - Settings” does not mean that Windows
+            // Settings itself is blocked.
+            let mut reply = operator_apps::refusal();
+            reply["remedy"] = json!("No exact match was found. Part of a protected app’s name or window title matched. Use list_apps to find the full name or ID of the app you meant.");
+            return Err(reply);
+        }
         if let Some(refusal) = refused_package(target, inventory) {
             return Err(refusal);
         }
@@ -740,11 +753,15 @@ mod tests {
             ("Settings", &inventory),
             ("Settings", &alone),
         ] {
-            assert_eq!(
-                resolve_in_inventory(target, inventory).unwrap_err()["reason"],
-                "operator_app_blocked",
-                "{target}"
-            );
+            let refusal = resolve_in_inventory(target, inventory).unwrap_err();
+            assert_eq!(refusal["reason"], "operator_app_blocked", "{target}");
+            if matches!(target, "Workspace" | "Settings") {
+                let remedy = refusal["remedy"].as_str().unwrap();
+                assert!(remedy.contains("No exact match"), "{refusal}");
+                assert!(remedy.contains("list_apps"), "{refusal}");
+            } else {
+                assert_eq!(refusal, operator_apps::refusal(), "{target}");
+            }
         }
         assert!(matches!(
             resolve_in_inventory("Notepad", &alone),
