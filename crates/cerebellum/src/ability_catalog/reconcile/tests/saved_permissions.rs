@@ -368,13 +368,6 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
     }
 }
 
-/// The installed abilities are now none, and this module's part is confirmed.
-fn everything_uninstalled(revision: u64) -> Route {
-    let mut route = active(revision, "empty", &[], vec![]);
-    route.generation["active"]["consumers"] = json!(["cerebellum"]);
-    route
-}
-
 #[tokio::test]
 async fn the_first_empty_catalog_waits_before_calls_can_remove_restored_permissions() {
     let world = World::new(Known::NeverRefreshed).await;

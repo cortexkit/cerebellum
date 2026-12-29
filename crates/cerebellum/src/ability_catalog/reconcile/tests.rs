@@ -262,6 +262,28 @@ pub(crate) fn grant_store(install: &Reconciler) -> &Arc<AbilityGrants> {
     &install.grants
 }
 
+/// Apply an installation and then its removal. Seeding permissions afterwards
+/// models an older backup coming back without its installed packages.
+pub(crate) async fn after_uninstall(home: &Home) -> Arc<Reconciler> {
+    let install = home.load();
+    fixture_io::catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
+    assert!(install.installed(ROOT));
+    run(&install, &everything_uninstalled(2), "empty")
+        .await
+        .unwrap();
+    assert!(!install.installed(ROOT));
+    assert_eq!(install.applied_snapshot().revision, 2);
+    install
+}
+
+/// No abilities remain installed. The catalog names this module as a consumer
+/// so the empty set applies to it, too.
+fn everything_uninstalled(revision: u64) -> Route {
+    let mut route = active(revision, "empty", &[], vec![]);
+    route.generation["active"]["consumers"] = json!(["cerebellum"]);
+    route
+}
+
 pub(crate) fn reports_queued(install: &Reconciler) -> usize {
     install.reports.queued().len()
 }

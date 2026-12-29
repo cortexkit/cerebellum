@@ -13,6 +13,26 @@ fn resolve_folder(folder: &Path, ability: &str) -> Lookup<(), ()> {
 }
 
 #[test]
+fn removing_a_different_package_cannot_invalidate_a_grant_or_offer() {
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    let mut granted = row();
+    granted.ability = "@example/ability-reader".into();
+    save(&store, granted.clone());
+    let before = store.snapshot(AGENT, &granted.ability).unwrap();
+    assert!(before.row.is_some());
+    let result: Result<Resolution, _> = store.resolve_named(
+        AGENT,
+        &granted.ability,
+        || Lookup::Absent(Absent::for_test("@example/ability-other")),
+        |_| panic!("a mismatch cannot retire an offer"),
+        |_| panic!("a mismatch cannot publish a removal"),
+    );
+    assert!(matches!(result, Err(StoreError::DataHomeUnavailable)));
+    assert_eq!(store.snapshot(AGENT, &granted.ability).unwrap(), before);
+}
+
+#[test]
 fn deletion_reports_not_installed_once_and_restoration_has_no_grant() {
     let home = DataHome::new();
     let folder = home.0.join("@example/ability-reader");

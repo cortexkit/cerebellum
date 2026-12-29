@@ -1,7 +1,10 @@
 use cortexkit_test_support::ScratchDir;
 
-use crate::ability_catalog::lookup::{Absent, Lookup};
-use crate::ability_grants::{AbilityGrants, AccessState, GrantRow, Picks, Reach, STORE_FILE};
+use crate::ability_catalog::reconcile::{
+    resolve::ReadOffers,
+    tests::{after_uninstall, grant_store, Home, ROOT},
+};
+use crate::ability_grants::{AbilityGrants, GrantRow, Picks, Reach, STORE_FILE};
 
 use super::*;
 
@@ -58,26 +61,29 @@ fn masked_message_id(id: &str) -> String {
 #[tokio::test]
 async fn first_revoke_after_removal_publishes_only_the_dropped_rows() {
     for agents in [&[AGENT, "other-agent"][..], &[][..]] {
-        let home = ScratchDir::new("cerebellum-access-event-removal");
-        let store = AbilityGrants::at_data_home(home.path(), Some("machine".into()));
+        let home = Home::new();
+        let install = after_uninstall(&home).await;
+        let store = grant_store(&install);
         for agent in agents {
-            let stamp = store.snapshot(agent, ABILITY).unwrap().stamp;
-            assert!(store
-                .compare_and_write(grant_row(agent), stamp)
-                .unwrap()
-                .is_some());
+            let stamp = store.snapshot(agent, ROOT).unwrap().stamp;
+            let mut row = grant_row(agent);
+            row.ability = ROOT.into();
+            assert!(store.compare_and_write(row, stamp).unwrap().is_some());
+            assert!(store.snapshot(agent, ROOT).unwrap().row.is_some());
         }
         let (publisher, fake) = publisher();
-        let state = store
-            .revoke_named(
+        let (owed, removed, package) = store
+            .revoke_named_read(
                 AGENT,
-                ABILITY,
-                || Lookup::<(), ()>::Absent(Absent::for_test(ABILITY)),
-                |_| Default::default(),
+                ROOT,
+                Some(&install.serving().unwrap()),
+                ReadOffers::new(&[], crate::ability::platform()),
                 |change| publisher.ability_access_changed(change),
+                |removed| removed,
             )
             .unwrap();
-        assert_eq!(state, AccessState::None);
+        assert!(owed.is_none() && !removed && package.is_none());
+        assert!(store.snapshot(AGENT, ROOT).unwrap().row.is_none());
         settle().await;
         let writes = fake.writes.lock().unwrap();
         assert_eq!(writes.len(), agents.len());
@@ -85,17 +91,17 @@ async fn first_revoke_after_removal_publishes_only_the_dropped_rows() {
             let body = serde_json::from_slice::<Value>(&write.bytes).unwrap();
             assert_eq!(
                 body,
-                json!({"agent_id": agent, "ability": ABILITY, "state": "none"})
+                json!({"agent_id": agent, "ability": ROOT, "state": "none"})
             );
             assert_eq!(
                 write.kind,
                 Kind::AbilityAccessChanged {
                     agent_id: (*agent).into(),
-                    ability: ABILITY.into(),
+                    ability: ROOT.into(),
                 }
             );
             assert_eq!(write.kind.publish_parts().2, None);
-            assert!(store.snapshot(agent, ABILITY).unwrap().row.is_none());
+            assert!(store.snapshot(agent, ROOT).unwrap().row.is_none());
         }
     }
 }
