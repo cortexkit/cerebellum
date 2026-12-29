@@ -952,6 +952,55 @@ async fn grant_wire_request_has_300_seconds_and_never_grants_without_a_check() {
 }
 
 #[tokio::test]
+async fn fixture_miss_before_first_refresh_keeps_both_agents_saved_grants() {
+    use crate::ability_catalog::service_fixture;
+
+    const OTHER: &str = "other-agent";
+    let home = service_fixture::Home::new();
+    let mut f = Fixture::new();
+    let abilities = &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities;
+    let catalog = home.load_for(Arc::clone(abilities.ability_grants.as_ref().unwrap()));
+    assert!(catalog.never_refreshed());
+    let misses = Arc::new(AtomicUsize::new(0));
+    abilities.ability_access_fixture.resolve = Some(Box::new({
+        let misses = Arc::clone(&misses);
+        move |name| {
+            assert_eq!(name, UNKNOWN);
+            misses.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }));
+    f.planes.catalog = Some(service_fixture::consumer(&catalog));
+
+    f.seed_named(UNKNOWN, true, &["live"]);
+    let first = f.store().snapshot(AGENT, UNKNOWN).unwrap().row.unwrap();
+    let mut second = first.clone();
+    second.agent_id = OTHER.into();
+    let stamp = f.store().snapshot(OTHER, UNKNOWN).unwrap().stamp;
+    f.store().compare_and_write(second, stamp).unwrap().unwrap();
+    let second = f.store().snapshot(OTHER, UNKNOWN).unwrap().row.unwrap();
+
+    assert_eq!(
+        call(&f.planes, GET, json!({"agent_id":AGENT,"ability":UNKNOWN})).await,
+        refusal("ability_unknown")
+    );
+    assert!(misses.load(Ordering::Relaxed) > 0);
+    for (agent, saved) in [(AGENT, first), (OTHER, second)] {
+        assert_eq!(
+            f.store().snapshot(agent, UNKNOWN).unwrap().row,
+            Some(saved),
+            "the fixture miss must not remove the saved row for {agent}"
+        );
+    }
+    assert!(f
+        .planes
+        .calls
+        .events
+        .drain_queued_access_changes()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn retired_names_are_unknown() {
     let fixture = Fixture::new();
     for method in [

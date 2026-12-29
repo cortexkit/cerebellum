@@ -4,7 +4,7 @@ use crate::{ability::AbilityPlane, ability_access::managed::Abilities};
 use cerebellum_ability::package::Package;
 
 pub(crate) use super::reconcile::resolve::{ability_name_parts, ResolutionError, ResolvedPackage};
-use super::reconcile::resolve::{offered_builtins, read_installed, ReadOffers};
+use super::reconcile::resolve::{offered_builtins, read_available, ReadOffers};
 
 /// Resolve a package for a module caller without changing the grant store.
 pub(crate) fn find(
@@ -13,7 +13,7 @@ pub(crate) fn find(
     name: &str,
 ) -> Option<ResolvedPackage> {
     let catalog = super::catalog(consumer, name).ok()?;
-    read_installed(catalog, abilities.read_offers(), name, true).available()
+    read_available(catalog, abilities.read_offers(), name)
 }
 
 /// The built-in abilities that this build offers here.

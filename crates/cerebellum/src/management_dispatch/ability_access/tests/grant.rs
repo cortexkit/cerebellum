@@ -499,9 +499,24 @@ async fn revoke_invalidates_the_old_invocation_before_confirmation_and_regrant()
 
 #[tokio::test]
 async fn reach_acts_and_removal_epoch_each_invalidate_a_waiting_grant() {
+    use crate::ability_catalog::{reconcile::tests::install_then_remove, service_fixture};
+
     for kind in ["reach", "acts", "removal"] {
+        let home = (kind == "removal").then(service_fixture::Home::new);
         let mut f = Fixture::new();
         let manifest = example(&mut f);
+        if let Some(home) = &home {
+            let grants = f
+                .planes
+                .management
+                .abilities
+                .ability_grants
+                .as_ref()
+                .unwrap();
+            let catalog = home.load_for(Arc::clone(grants));
+            install_then_remove(&catalog, EXAMPLE).await;
+            f.planes.catalog = Some(service_fixture::consumer(&catalog));
+        }
         let offer = choices(&f, EXAMPLE).await;
         let (writer, mut outgoing) = mpsc::channel(8);
         start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
