@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ability_catalog::{check_tests, reconcile::records::Unsupported, CHECK, PREFETCH, SERVICE},
+    ability_catalog::{check_tests, reconcile::tests::Unsupported, CHECK, PREFETCH, SERVICE},
     ability_grants::turn_on::AbilityVersion,
     cingulate_client::{desk::ConsentDesk, ScriptedCingulate},
 };
@@ -61,12 +61,12 @@ async fn installed_ability_across_host_change() {
             if state == "given" {
                 seed(&install, row(&install, AGENT).0);
             } else if state == "withdrawn" {
-                mark_withdrawn(&install, AGENT);
+                crate::ability_catalog::reconcile::tests::mark_withdrawn(&install, AGENT);
             }
         }
         assert!(install.installed(ROOT));
         let check_grant = || {
-            let saved = install.grants.snapshot(AGENT, ROOT).unwrap().row;
+            let saved = grant_store(&install).snapshot(AGENT, ROOT).unwrap().row;
             assert_eq!(saved.is_some(), state == "given");
             assert_eq!(
                 install.withdrawn(AGENT, ROOT).unwrap(),
@@ -134,7 +134,7 @@ async fn package_host_release_key_isolated() {
     let route = next(1, &pins, vec![supported, unsupported]);
     let consumer = Arc::new(crate::ability_catalog::Consumer {
         opener: Arc::new(route.clone()),
-        copies: Some(install.copies.clone()),
+        copies: Some(copy_store(&install)),
         installations: Some(install.clone()),
         triggers: Arc::default(),
     });
@@ -169,7 +169,7 @@ async fn package_host_release_key_isolated() {
         Some("next")
     );
     assert_eq!(install.applied_snapshot().packages.len(), 2);
-    assert_eq!(install.copies.prefetched_reads.load(Relaxed), 2);
+    assert_eq!(copy_store(&install).prefetched_reads.load(Relaxed), 2);
 
     let mut status = active(1, "next", &pins, vec![]);
     status.generation["active"]["state"] = json!("degraded");
@@ -241,10 +241,14 @@ async fn package_host_release_key_isolated() {
             incarnation: entry.incarnation.clone(),
         };
         assert_eq!(install.verify_offer(&offered).unwrap_err().code(), KEYLESS);
-        assert!(install.grants.snapshot(AGENT, name).unwrap().row.is_none());
+        assert!(grant_store(&install)
+            .snapshot(AGENT, name)
+            .unwrap()
+            .row
+            .is_none());
     }
     // The two prefetch-copy reads above were install verification, not use-time loads.
-    assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
+    assert_eq!(copy_store(&install).applied_loads.load(Relaxed), 0);
     assert_eq!(consent.opens(), 0);
-    assert!(install.reports.queued().is_empty());
+    assert!(reports_queued(&install) == 0);
 }

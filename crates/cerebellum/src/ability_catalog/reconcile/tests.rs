@@ -6,7 +6,8 @@ pub(crate) mod fixture_io;
 pub(crate) mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
-pub(crate) mod lookup;
+pub(in crate::ability_catalog) use super::records::Unsupported;
+pub(in crate::ability_catalog) use crate::ability_catalog::service_fixture::lookup;
 mod pin_status;
 mod records;
 mod removal_consumers;
@@ -26,7 +27,7 @@ use crate::ability_catalog::{
 use fixture_io::catalog_io;
 
 pub(crate) const ROOT: &str = "@acme/ability-sample";
-const DEP: &str = "@acme/ability-dependency";
+pub(in crate::ability_catalog) const DEP: &str = "@acme/ability-dependency";
 pub(crate) const INSTALL: &str = "catalog.install_generation";
 pub(crate) const ACK: &str = "catalog.ack_activation";
 
@@ -37,15 +38,15 @@ tokio::task_local! {
 
 #[derive(Clone)]
 pub(crate) struct Route {
-    generation: Value,
-    ack: Result<Value, CallError>,
+    pub(in crate::ability_catalog) generation: Value,
+    pub(in crate::ability_catalog) ack: Result<Value, CallError>,
     bytes: Catalog,
     calls: Arc<Mutex<Vec<(&'static str, Value)>>>,
     pub(crate) before_ack: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Route {
-    fn new(generation: Value, bytes: Vec<Published>) -> Self {
+    pub(in crate::ability_catalog) fn new(generation: Value, bytes: Vec<Published>) -> Self {
         Self {
             generation,
             ack: Ok(ack("next", "active")),
@@ -141,7 +142,7 @@ impl<Q> std::ops::Deref for Installation<Q> {
 
 pub(crate) struct TestHome<Q> {
     _scratch: ScratchDir,
-    path: PathBuf,
+    pub(in crate::ability_catalog) path: PathBuf,
     queue: std::marker::PhantomData<Q>,
 }
 
@@ -205,11 +206,16 @@ impl<Q: NoticeQueue> TestHome<Q> {
         Ok(Installation { install, events })
     }
 
+    pub(in crate::ability_catalog) fn saved(&self) -> Saved {
+        let (applied, pending) = self.records().load().unwrap();
+        Saved { applied, pending }
+    }
+
     fn records(&self) -> Records {
         Records::at_data_home(&self.path, resolve::platform())
     }
 
-    fn file(&self, name: &str) -> PathBuf {
+    pub(in crate::ability_catalog) fn file(&self, name: &str) -> PathBuf {
         self.path.join("cortexkit/cerebellum/abilities").join(name)
     }
 
@@ -235,11 +241,50 @@ impl<Q: NoticeQueue> TestHome<Q> {
     }
 }
 
+/// Compare the complete records across a restart, including any pending effects.
+#[derive(Debug, PartialEq)]
+pub(in crate::ability_catalog) struct Saved {
+    pub(in crate::ability_catalog) applied: AppliedSnapshot,
+    pending: Option<Pending>,
+}
+
+impl Saved {
+    pub(in crate::ability_catalog) fn target(&self) -> Option<&AppliedSnapshot> {
+        self.pending.as_ref().map(|pending| &pending.target)
+    }
+}
+
+pub(in crate::ability_catalog) fn save_without_operations(install: &Reconciler) {
+    let mut applied = (*install.applied_snapshot()).clone();
+    applied.packages.get_mut(ROOT).unwrap().operations = None;
+    install.records.write_applied(&applied).unwrap();
+}
+
+pub(in crate::ability_catalog) fn assert_cleared(
+    install: &Reconciler,
+    agent: &str,
+    incarnation: &str,
+) {
+    let reports = install.reports.queued();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].kind,
+        crate::ability_catalog::report_intent::Kind::Clear
+    );
+    assert_eq!(reports[0].incarnation, incarnation);
+    assert_eq!(reports[0].agent_id, agent);
+}
+
 fn ack(id: &str, state: &str) -> Value {
     json!({"generation": {"generation_id": id, "state": state}})
 }
 
-fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Published, Value) {
+pub(in crate::ability_catalog) fn packages(
+    name: &str,
+    version: &str,
+    incarnation: &str,
+    root: bool,
+) -> (Published, Value) {
     publish_fixture(Fixture::new(), name, version, incarnation, root)
 }
 
@@ -262,7 +307,7 @@ pub(in crate::ability_catalog) fn publish_fixture(
 }
 
 // Every platform can check the same calendar pick; no native app is opened.
-fn calendar_fixture() -> Fixture {
+pub(in crate::ability_catalog) fn calendar_fixture() -> Fixture {
     let mut fixture = Fixture::new();
     fixture.ability["platforms"] = json!(["linux", "macos", "windows"]);
     fixture.ck["body"]["ability"]["platforms"] = fixture.ability["platforms"].clone();
@@ -278,6 +323,17 @@ pub(crate) async fn apply_card_version(
     revoked: bool,
 ) {
     install.set_host_reviewed(true);
+    install_card_version(install, revision, version, incarnation, revoked).await;
+}
+
+/// Service tests exercise the host support this build actually has.
+pub(crate) async fn install_card_version(
+    install: &Arc<Reconciler>,
+    revision: u64,
+    version: &str,
+    incarnation: &str,
+    revoked: bool,
+) {
     let (bytes, entry) = publish_fixture(calendar_fixture(), ROOT, version, incarnation, true);
     let id = format!("generation-{revision}");
     let mut route = active(revision, &id, &[entry], vec![bytes]);
@@ -356,11 +412,16 @@ pub(crate) fn before_next_commit_lock(
     *install.before_commit_lock.lock().unwrap() = Some(Box::new(probe));
 }
 
-fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
+pub(in crate::ability_catalog) fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
     json!({"generation_id": id, "state": state, "closure": closure})
 }
 
-fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Value {
+pub(in crate::ability_catalog) fn view(
+    revision: u64,
+    active: Value,
+    ready: Vec<Value>,
+    locked: &[Value],
+) -> Value {
     let locked: Vec<_> = locked
         .iter()
         .map(|pin| {

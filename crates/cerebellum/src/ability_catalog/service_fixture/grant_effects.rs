@@ -32,7 +32,7 @@ async fn an_install_without_its_old_record_asks_again_before_it_can_act() {
             install.events.drain_queued_access_changes(),
             ["agent", "other"].map(|agent| json!({"agent_id":agent,"ability":ROOT,"state":"none"}))
         );
-        let planes = crate::ability_catalog::reconcile::tests::lookup::planes(&install);
+        let planes = super::lookup::planes(&install);
         let answer =
             reply(&invoke_with_args(&planes, ROOT, "sample.delete", json!({}), true).await);
         if !cfg!(ability_package_host_reviewed) {

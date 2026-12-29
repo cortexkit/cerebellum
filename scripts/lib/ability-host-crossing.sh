@@ -6,11 +6,15 @@ source "$(dirname "${BASH_SOURCE[0]}")/fail-closed-exit.sh"
 root=$(mktemp -d)
 root=$(cd "$root" && pwd -P)
 trap 'fail_closed_exit rm -rf -- "$root"' EXIT
-case_name=ability_catalog::reconcile::tests::lookup::key_isolation::installed_ability_across_host_change
+case_name=ability_catalog::service_fixture::lookup::key_isolation::installed_ability_across_host_change
 # These run in both programs, and each expects what its own program supports.
 own_build_tests=(
-    ability_catalog::reconcile::tests::lookup::list_and_unknown_show_only_committed_root_metadata_without_copy_reads
-    ability_catalog::reconcile::tests::lookup::key_then_revocation_then_platform_refuse_without_loading_package_bytes
+    ability_catalog::service_fixture::lookup::list_and_unknown_show_only_committed_root_metadata_without_copy_reads
+    ability_catalog::service_fixture::lookup::key_then_revocation_then_platform_refuse_without_loading_package_bytes
+    ability_catalog::service_fixture::lookup::unavailable_installed_rows_match_the_recorded_list_sample
+    ability_catalog::service_fixture::lookup::host_unreviewed_list_row_matches_the_recorded_sample
+    ability_catalog::service_fixture::lookup::codemode_sample::automations_and_guides_match_the_recorded_sample
+    ability_catalog::service_fixture::lookup::codemode_sample::codemode_lists_its_own_agent_and_matches_the_recorded_sample
 )
 
 build() {

@@ -162,7 +162,6 @@ async fn send(planes: &Planes, facts: AcceptedBindFacts, body: Value) -> (Vec<u8
 
 async fn sample_planes(home: &Home) -> (std::sync::Arc<Reconciler>, Planes) {
     let install = home.load();
-    install.set_host_reviewed(true);
     let mut planner = calendar_fixture();
     planner.ck["body"]["ability"]["namespace"] = json!("calendar");
     let (planner_bytes, planner_pin) =
@@ -186,8 +185,7 @@ async fn sample_planes(home: &Home) -> (std::sync::Arc<Reconciler>, Planes) {
     let calendar = parse_builtin(builtin_manifest(cerebellum_ability::Token::Calendar)).unwrap();
     seed(&install, grant(AGENT, &calendar));
     let applied = install.applied_snapshot();
-    let planner = install
-        .copies
+    let planner = super::copy_store(&install)
         .load(&applied.packages[PLANNER].copy)
         .unwrap();
     seed(&install, grant(AGENT, &planner.package));
@@ -203,6 +201,38 @@ fn frame_json(bytes: &[u8]) -> Vec<u8> {
 
 fn write_or_compare(name: &str, bytes: &[u8], write: bool) {
     let path = vectors_dir().join(format!("management/{name}.json"));
+    if !cfg!(ability_package_host_reviewed)
+        && matches!(
+            name,
+            "list.automation.reply" | "list.codemode.reply" | "guides.reply"
+        )
+    {
+        // The published examples have installed abilities enabled. Without that
+        // support only the installed rows and the planner guide can differ.
+        assert!(
+            !write,
+            "record the published samples with installed abilities enabled"
+        );
+        let mut expected: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if name == "guides.reply" {
+            expected["result"]["guides"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|row| row["ability"] != PLANNER);
+        } else {
+            for row in expected["result"]["abilities"].as_array_mut().unwrap() {
+                if matches!(row["ability"].as_str(), Some(PLANNER | BROWSER_NOTES)) {
+                    row["unavailable"] = json!(super::KEYLESS);
+                }
+            }
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(bytes).unwrap(),
+            expected,
+            "{name}"
+        );
+        return;
+    }
     if write {
         std::fs::write(&path, bytes).unwrap();
         return;
@@ -280,15 +310,21 @@ async fn automations_and_guides_match_the_recorded_sample() {
     assert_eq!(frame.header.ty, FrameType::Response);
     let guides: Value = serde_json::from_slice(&frame.body).unwrap();
     let rows = guides["result"]["guides"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{guides}");
-    assert_eq!(rows[0]["ability"], PLANNER);
-    assert_eq!(rows[0]["guide"]["path"], "GUIDE.md");
-    assert!(rows[0]["guide"]["sha256"]
-        .as_str()
-        .is_some_and(crate::ability_catalog::verify::is_sha256));
-    assert_eq!(rows[1]["ability"], CALENDAR);
+    let calendar = if cfg!(ability_package_host_reviewed) {
+        assert_eq!(rows.len(), 2, "{guides}");
+        assert_eq!(rows[0]["ability"], PLANNER);
+        assert_eq!(rows[0]["guide"]["path"], "GUIDE.md");
+        assert!(rows[0]["guide"]["sha256"]
+            .as_str()
+            .is_some_and(crate::ability_catalog::verify::is_sha256));
+        &rows[1]
+    } else {
+        assert_eq!(rows.len(), 1, "{guides}");
+        &rows[0]
+    };
+    assert_eq!(calendar["ability"], CALENDAR);
     assert_eq!(
-        rows[1]["guide"]["text"],
+        calendar["guide"]["text"],
         cerebellum_ability::package::builtin_guide(cerebellum_ability::Token::Calendar)
     );
     let request = serde_json::to_vec(

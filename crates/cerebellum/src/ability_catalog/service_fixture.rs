@@ -2,6 +2,7 @@
 
 pub(super) mod calls;
 mod grant_effects;
+pub(in crate::ability_catalog) mod lookup;
 #[cfg(ability_package_host_reviewed)]
 mod packed_install;
 mod replaces;
