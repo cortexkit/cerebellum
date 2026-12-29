@@ -8,9 +8,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use cerebellum_core::config::AppUse;
 
+use crate::agent_grants::app_use_approval::Approval;
 use crate::settings::LiveSettings;
-
-use super::app_use_approval::Approval;
 
 pub(super) const SUMMARY: &str = "Let Fonsos bring apps to the front and type into them";
 

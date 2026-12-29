@@ -102,7 +102,6 @@ use wait::WAIT_REQUEST_FIELDS;
 use wait_reply::*;
 pub(crate) mod ability_reach;
 mod app_use;
-pub(crate) mod app_use_approval;
 pub mod apps;
 pub mod cursor;
 mod element_actions;
