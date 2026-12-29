@@ -7520,7 +7520,7 @@ async fn scoped_browser(planes: &Planes) -> String {
         .management
         .websites
         .browser_grant_question_for_test(
-            "test-session",
+            &planes.routes.accepted_bind_for_test(12, 3).unwrap(),
             vec!["https://other.example".to_string()],
             Vec::new(),
         )
@@ -7888,7 +7888,7 @@ async fn an_open_epoch_1_question_answered_after_the_epoch_2_bind_grants_nothing
         .management
         .websites
         .browser_grant_question_for_test(
-            "test-session",
+            &planes.routes.accepted_bind_for_test(12, 3).unwrap(),
             vec!["https://asked.example".to_string()],
             Vec::new(),
         )

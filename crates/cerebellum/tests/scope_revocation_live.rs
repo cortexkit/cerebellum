@@ -491,13 +491,20 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
     // This fixture's scope names no admitted agent. Answering its helper
     // question cannot mint a row, but scope teardown must still close its
     // browser and any pending questions.
+    let facts = AcceptedBindFacts::from_bind(
+        &BindIdentity::new("scope-live", CONVERSATION),
+        Some(Principal::Reserved {
+            module_id: OWNER.into(),
+        }),
+        None,
+        None,
+        &RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+    );
     let granted = management
         .websites
-        .browser_grant_question_for_test(
-            CONVERSATION,
-            vec!["https://granted.example".into()],
-            Vec::new(),
-        )
+        .browser_grant_question_for_test(&facts, vec!["https://granted.example".into()], Vec::new())
         .await;
     assert_eq!(
         management
@@ -519,11 +526,7 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
         .is_empty());
     let open = management
         .websites
-        .browser_grant_question_for_test(
-            CONVERSATION,
-            vec!["https://asked.example".into()],
-            Vec::new(),
-        )
+        .browser_grant_question_for_test(&facts, vec!["https://asked.example".into()], Vec::new())
         .await;
     let key = ScopeKey {
         owner: Principal::Reserved {
