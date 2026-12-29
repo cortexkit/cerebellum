@@ -48,7 +48,7 @@ release key. Their values here are only for tests:
     CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
     CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci \
       cargo test --locked -p cerebellum --lib -- ability_access permissions:: \
-      fleet_permissions::tests reconcile::tests
+      fleet_permissions::tests fleet_permissions_wire_tests:: reconcile::tests
 
 To record, also set `CEREBELLUM_RECORD_CAUSES` to the absolute path of a folder. The tests
 then write the files there instead. Three of them need Linux: `reach_unenforceable`, and
