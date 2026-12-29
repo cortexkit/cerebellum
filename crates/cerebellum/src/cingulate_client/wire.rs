@@ -21,6 +21,7 @@ pub const CONSENT_WITHDRAW: &str = "consent.withdraw";
 pub const CONSENT_REPORT_EXECUTION: &str = "consent.report_execution";
 pub const CONSENT_DETACH: &str = "consent.detach";
 pub(crate) const PERMISSIONS_REPORT_REMOVED: &str = "permissions.report_removed";
+pub(crate) const PERMISSIONS_REPORT_GIVEN: &str = "permissions.report_given";
 
 /// The longest single `consent.await` Cingulate honours; a longer timeout is
 /// capped to this, so asking for more only hides how long the wait really is.

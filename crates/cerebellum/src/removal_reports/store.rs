@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{new_id, Report};
 
-const MAX_REPORTS: usize = 200;
-const MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_REPORTS: usize = 200;
+pub(super) const MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+pub(super) const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const FORMAT: u32 = 1;
 
 #[derive(Deserialize)]
