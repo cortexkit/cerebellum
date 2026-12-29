@@ -575,7 +575,7 @@ async fn a_request_carried_out_during_the_read_clears_its_due_confirmation_befor
             &["publish", "published", "ack"]
         };
         assert_eq!(bus.calls(), prior_calls);
-        assert_eq!(bus.confirms(), [expected.clone()]);
+        assert_eq!(bus.confirms(), std::slice::from_ref(&expected));
         assert!(desk.grants.unconfirmed_removal().is_none());
         assert!(desk.grants.revoke_drain.draining());
 
