@@ -1171,8 +1171,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn removals_that_come_in_leave_the_answer_for_later() {
+    #[tokio::test]
+    async fn removals_that_come_in_leave_the_answer_for_later() {
         let mut offered = card("el_always", "a", "https://app.example.com", &[ALWAYS]);
         let intent = offered.lifecycle.user_browser_grant.as_mut().unwrap();
         intent.first_insert_choices = vec![ALWAYS.into()];
@@ -1197,7 +1197,7 @@ mod tests {
             .unwrap_err();
         assert!(registry.came.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(desk.raised("el_always"), Some(offered.clone()));
-        store.revoke_drain.finish_for_test();
+        crate::grant_revokes::tests::read_empty_queue(&store).await;
         assert!(desk
             .settle_website(&offered, &record, &store, true)
             .unwrap());

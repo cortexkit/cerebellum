@@ -1183,7 +1183,7 @@ async fn detached_all_sites_answer_cannot_renew_or_restore_a_revoked_row() {
             );
         }
         clock.advance_ms(11);
-        let bus = crate::grant_revokes::tests::offline(&fixture.planes);
+        let bus = crate::module_runtime::revokes::test_feed::offline(&fixture.planes);
         script
             .then(
                 wire::CONSENT_REQUEST,
@@ -1692,9 +1692,9 @@ async fn user_browser_snapshot_waits_for_drain_and_saves_no_answer_before_it() {
         assert_eq!(first["outcome"], "ok", "{first}");
         assert_eq!(cards.len(), 1);
         let reader = if recover {
-            crate::grant_revokes::tests::recovering(&fixture.planes)
+            crate::module_runtime::revokes::test_feed::recovering(&fixture.planes)
         } else {
-            crate::grant_revokes::tests::offline(&fixture.planes)
+            crate::module_runtime::revokes::test_feed::offline(&fixture.planes)
         };
         let start = tokio::time::Instant::now();
         let (second, cards) = fixture.snapshot(1, &tab, "allow_30m").await;
@@ -1711,7 +1711,7 @@ async fn user_browser_snapshot_waits_for_drain_and_saves_no_answer_before_it() {
             assert!(open[0].lifecycle.program_waits, "it survives a restart");
             // The next call after the queue was read takes that answer.
             let store = fixture.planes.management.agent_grants();
-            store.revoke_drain.queue_was_read();
+            crate::grant_revokes::tests::read_empty_queue(store).await;
             let id = open[0].elicitation_id.clone();
             let given = super::website_reader::answer_accepted(
                 store,

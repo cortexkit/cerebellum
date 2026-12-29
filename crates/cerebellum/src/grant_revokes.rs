@@ -10,23 +10,25 @@ use std::{
     time::Duration,
 };
 
+use cerebellum_core::clock::SystemClock;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::Instant};
 
 use crate::{
+    agent_grants::AgentGrants,
+    computer_grants::ComputerGrants,
     email_rules,
     fleet_permissions::{sentence_of, EverywhereRequest, Problem, RemovalRecord},
     health_sentences::Sentence,
-    mail_handoffs::{Drain, Settlement},
+    mail_handoffs::{Drain, Registry, Settlement},
     permission_revoke::{revoke, RevokeOutcome, StoreError},
-    Planes,
 };
 
 mod mark;
 mod transport;
 pub(crate) use mark::FORMAT as UNREAD_FORMAT;
 #[cfg(not(test))]
-pub(crate) use transport::start;
+pub(crate) use transport::run_bus;
 #[cfg(all(test, app_commands_reviewed))]
 pub(crate) mod mail_test_feed;
 #[cfg(test)]
@@ -175,12 +177,6 @@ impl FirstDrain {
         let _ = state.wait_for(|state| *state == DrainState::Ready).await;
     }
 
-    /// As if the queue had been read to its end.
-    #[cfg(test)]
-    pub(crate) fn finish_for_test(&self) {
-        self.finish();
-    }
-
     pub(crate) fn draining(&self) -> bool {
         matches!(*self.state.borrow(), DrainState::Draining(_))
     }
@@ -188,12 +184,6 @@ impl FirstDrain {
     fn finish(&self) {
         self.state.send_replace(DrainState::Ready);
         *self.held_by() = None;
-    }
-
-    /// As if the reader had found the queue empty.
-    #[cfg(test)]
-    pub(crate) fn queue_was_read(&self) {
-        self.finish();
     }
 
     fn marks(&self) -> std::sync::MutexGuard<'_, mark::Marks> {
@@ -460,8 +450,16 @@ async fn bounded<T>(future: impl Future<Output = BusResult<T>>) -> BusResult<T> 
         .map_err(|_| ())?
 }
 
-async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
-    let drain = &planes.management.agent_grants().revoke_drain;
+#[derive(Clone, Copy)]
+pub(crate) struct Stores<'a> {
+    pub(crate) agents: &'a AgentGrants,
+    pub(crate) mail: &'a email_rules::Store,
+    pub(crate) computers: &'a ComputerGrants,
+    pub(crate) lease_clock: &'a SystemClock,
+}
+
+async fn run(transport: impl Transport, stores: Stores<'_>, gauges: &Gauges) {
+    let drain = &stores.agents.revoke_drain;
     let mut backoff = INITIAL_BACKOFF;
     let mut reader = None;
     loop {
@@ -470,7 +468,7 @@ async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
                 reader = Some(transport.open(Instant::now() + BUS_DEADLINE).await?);
             }
             let reader = reader.as_mut().expect("opened").as_mut();
-            read_one(reader, &planes, gauges)
+            read_one(reader, stores, gauges)
                 .await
                 .map_err(|error| match error {
                     ReadError::Transport => reader.failure(),
@@ -508,18 +506,18 @@ async fn settled(drain: Drain) -> BusResult<()> {
     }
 }
 
-async fn read_one(
+async fn read_queue(
     reader: &mut dyn Reader,
-    planes: &Planes,
+    drain: &FirstDrain,
+    handoffs: &Registry,
+    now_ms: impl Fn() -> u64,
     gauges: &Gauges,
 ) -> Result<(), ReadError> {
-    let store = planes.management.agent_grants();
-    let handoffs = &planes.management.abilities.email_rules.handoffs;
     // An empty server count is stronger than a local read timeout: a revoke
     // awaiting redelivery is still outstanding even when none arrives now.
-    let empty = if store.revoke_drain.check_queue(store.now_ms()) {
+    let empty = if drain.check_queue(now_ms()) {
         let empty = bounded(reader.empty()).await?;
-        store.revoke_drain.queue_unavailable.store(false, Relaxed);
+        drain.queue_unavailable.store(false, Relaxed);
         empty
     } else {
         false
@@ -531,14 +529,31 @@ async fn read_one(
         settled(handoffs.covered())
             .await
             .map_err(|_| ReadError::Application)?;
-        if store
-            .revoke_drain
-            .finish_reading(store.now_ms())
+        if drain
+            .finish_reading(now_ms())
             .map_err(|_| ReadError::Application)?
         {
             gauges.drained.fetch_add(1, Relaxed);
         }
     }
+    Ok(())
+}
+
+async fn read_one(
+    reader: &mut dyn Reader,
+    stores: Stores<'_>,
+    gauges: &Gauges,
+) -> Result<(), ReadError> {
+    let store = stores.agents;
+    let handoffs = &stores.mail.handoffs;
+    read_queue(
+        reader,
+        &store.revoke_drain,
+        handoffs,
+        || store.now_ms(),
+        gauges,
+    )
+    .await?;
     if let Some(done) = store.unconfirmed_removal() {
         // As for a request that is answered at once: nobody hears that the permission is
         // gone while Mail still has an email that it let go.
@@ -641,9 +656,9 @@ async fn read_one(
         None => {
             let revoked = revoke(
                 store,
-                &planes.management.abilities.email_rules,
-                planes.management.apps.computer_grants(),
-                planes.lease_clock.as_ref(),
+                stores.mail,
+                stores.computers,
+                stores.lease_clock,
                 &event.grant_id,
                 Some(event.requested_at_ms),
                 event.check,

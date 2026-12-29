@@ -297,7 +297,7 @@ mod outstanding {
     /// event, and either can arrive first.
     #[tokio::test(start_paused = true)]
     async fn a_direct_revoke_and_its_feed_event_give_one_confirmation_once_the_call_has_ended() {
-        use crate::grant_revokes::mail_test_feed::deliver;
+        use crate::module_runtime::revokes::mail_test_feed::deliver;
 
         for direct_first in [true, false] {
             let f = Setup::new();

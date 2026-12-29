@@ -481,7 +481,7 @@ async fn first_live_pass_waits_for_removals_or_uses_the_installed_gate_at_the_li
         }
         assert_eq!(script.opens(), 0);
         if finish_early {
-            removals.finish_for_test();
+            crate::grant_revokes::tests::read_empty_queue(planes.management.agent_grants()).await;
         } else {
             tokio::time::advance(Duration::from_millis(1)).await;
         }

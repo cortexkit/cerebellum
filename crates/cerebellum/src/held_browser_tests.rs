@@ -1028,7 +1028,7 @@ async fn held_navigation_uses_its_answer_only_after_the_revoke_drain() {
     assert_eq!(early["entries"], json!([]), "{early}");
     assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
     assert!(!planes.consent.raised("browser-card").unwrap().applied);
-    drain.queue_was_read();
+    crate::grant_revokes::tests::read_empty_queue(planes.management.agent_grants()).await;
     consent.feed(json!([record]));
     let reply = late_key(&planes, 9, "held-navigation").await;
     assert_eq!(
@@ -1608,9 +1608,9 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
             Some((entered, send))
         };
         let reader = if recover {
-            crate::grant_revokes::tests::recovering(&planes)
+            crate::module_runtime::revokes::test_feed::recovering(&planes)
         } else {
-            crate::grant_revokes::tests::offline(&planes)
+            crate::module_runtime::revokes::test_feed::offline(&planes)
         };
         let start = tokio::time::Instant::now();
         let mut request = navigate_request();
@@ -1656,7 +1656,7 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
             assert_eq!(reply["detail"]["decision"], "unavailable", "{reply}");
             assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
             assert!(!planes.consent.raised("browser-card").unwrap().applied);
-            store.revoke_drain.queue_was_read();
+            crate::grant_revokes::tests::read_empty_queue(store).await;
             consent.feed(json!([record]));
             reply = decode(exchange(&planes, 8, 3, request).await);
             assert!(planes.consent.raised("browser-card").unwrap().applied);

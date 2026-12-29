@@ -548,8 +548,7 @@ async fn a_store_that_says_not_yet_leaves_the_answer_for_later() {
         assert_eq!(computer.approvals.unacknowledged(), ["el_1"]);
         assert!(computer.approvals.record("el_1")["execution"].is_null());
 
-        let removals = &planes.management.agent_grants().revoke_drain;
-        removals.finish_for_test();
+        crate::grant_revokes::tests::read_empty_queue(planes.management.agent_grants()).await;
         all_acknowledged(&computer.approvals).await;
         let expected = if website { site() } else { editor() };
         assert_eq!(allowed(&planes), [expected]);

@@ -2,8 +2,6 @@
 use std::sync::Arc;
 
 #[cfg(not(test))]
-use crate::module_runtime::shared_bus::SharedBus;
-#[cfg(not(test))]
 use cortexkit_bus_client::{BusClient, ConnectionState, EventDelivery, EventItem, EventReader};
 use cortexkit_bus_naming::EventSubject;
 use sha2::{Digest, Sha256};
@@ -19,29 +17,25 @@ const IN_EVENT: &str = "grant_revoke";
 const OUT_EVENT: &str = "grant_revoke_applied";
 
 #[cfg(not(test))]
-pub(crate) struct Running(tokio::task::JoinHandle<()>);
-
-#[cfg(not(test))]
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+pub(crate) async fn run_bus<F>(acquire: impl Fn() -> F + Send + Sync, stores: Stores<'_>)
+where
+    F: Future<Output = Result<Arc<BusClient>, ()>> + Send,
+{
+    run(Bus(acquire), stores, &GAUGES).await;
 }
 
 #[cfg(not(test))]
-pub(crate) fn start(bus: Arc<SharedBus>, planes: Planes) -> Running {
-    planes.management.agent_grants().revoke_drain.begin();
-    Running(tokio::spawn(run(Bus(bus), planes, &GAUGES)))
-}
+struct Bus<A>(A);
 
 #[cfg(not(test))]
-struct Bus(Arc<SharedBus>);
-
-#[cfg(not(test))]
-impl Transport for Bus {
+impl<A, F> Transport for Bus<A>
+where
+    A: Fn() -> F + Send + Sync,
+    F: Future<Output = Result<Arc<BusClient>, ()>> + Send,
+{
     fn open(&self, deadline: Instant) -> OpenReader<'_> {
         Box::pin(async move {
-            let client = tokio::time::timeout_at(deadline, self.0.acquire())
+            let client = tokio::time::timeout_at(deadline, (self.0)())
                 .await
                 .map_err(|_| Failure::Connection)?
                 .map_err(|()| Failure::Connection)?;

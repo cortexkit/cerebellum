@@ -335,8 +335,12 @@ async fn only_a_lift_ends_a_shared_no_and_every_removal_is_refused() {
     let row_key = format!("agent:{CEDAR}|ability:apple-mail|email:{ACME}");
     let everywhere = json!({"scope": "all_computers", "grant_id": id(9), "row_key": row_key});
     for fleet in [None, Some(everywhere)] {
-        let confirmed =
-            crate::grant_revokes::tests::confirmed(&planes, &row_id(9, 0), fleet.clone()).await;
+        let confirmed = crate::module_runtime::revokes::test_feed::confirmed(
+            &planes,
+            &row_id(9, 0),
+            fleet.clone(),
+        )
+        .await;
         assert_eq!(confirmed["outcome"], "check_required", "{fleet:?}");
         assert_eq!(confirmed.get("fleet_revoke"), None);
     }
@@ -356,7 +360,7 @@ async fn only_a_lift_ends_a_shared_no_and_every_removal_is_refused() {
 /// only a signature ends it, whoever of the person's devices signed it.
 #[tokio::test]
 async fn a_no_of_another_group_needs_a_signature_as_well() {
-    use crate::grant_revokes::tests::confirmed;
+    use crate::module_runtime::revokes::test_feed::confirmed;
     let boss = no(9, one(CEDAR), Some(ACME));
     let two = "fleet-two";
     for group in [Value::Null, json!(two)] {
@@ -425,8 +429,12 @@ async fn a_shared_permission_for_emails_is_removed_here_or_on_every_computer() {
     );
 
     let everywhere = json!({"scope": "all_computers", "grant_id": id(1), "row_key": row_key});
-    let confirmed =
-        crate::grant_revokes::tests::confirmed(&planes, &row_id(1, 0), Some(everywhere)).await;
+    let confirmed = crate::module_runtime::revokes::test_feed::confirmed(
+        &planes,
+        &row_id(1, 0),
+        Some(everywhere),
+    )
+    .await;
     assert_eq!(confirmed["outcome"], "revoked");
     assert!(list(&planes, json!({})).await.is_empty());
     desk.outbox(false).await;

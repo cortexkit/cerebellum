@@ -10,9 +10,12 @@ const SAMPLE: &[u8] = br#"{"revoke_id": "rvk_42", "module": "cerebellum", "grant
  "granted_at_ms": 1000000, "requested_at_ms": 1500000}"#;
 const SAMPLE_CONFIRMATION: &[u8] = br#"{"revoke_id": "rvk_42", "grant_id": "grt_02", "outcome": "revoked", "applied_at_ms": 1500200}"#;
 
+type ObserveConfirmation = Box<dyn Fn(&Confirmation) + Send + Sync>;
+
 #[derive(Default)]
 struct BusState {
     reject_body: bool,
+    timeout_empty: bool,
     body: Option<Vec<u8>>,
     offline: bool,
     attach_refused: bool,
@@ -20,6 +23,7 @@ struct BusState {
     fail_ack: bool,
     stale_after_ack: bool,
     stale_counts: usize,
+    before_confirm: Option<ObserveConfirmation>,
     calls: Vec<&'static str>,
     confirms: Vec<Value>,
 }
@@ -28,7 +32,7 @@ struct BusState {
 pub(crate) struct FakeBus(Arc<Mutex<BusState>>, Arc<tokio::sync::Notify>);
 
 impl FakeBus {
-    fn set_offline(&self, offline: bool) {
+    pub(crate) fn set_offline(&self, offline: bool) {
         self.0.lock().unwrap().offline = offline;
         self.1.notify_one();
     }
@@ -46,6 +50,33 @@ impl FakeBus {
 
     pub(crate) fn confirms(&self) -> Vec<Value> {
         self.0.lock().unwrap().confirms.clone()
+    }
+
+    pub(crate) fn calls(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().calls.clone()
+    }
+
+    pub(crate) fn report_outstanding_once(&self) {
+        self.0.lock().unwrap().stale_counts = 1;
+    }
+
+    pub(crate) fn fail_confirmation(&self, fail: bool) {
+        self.0.lock().unwrap().fail_confirm = fail;
+    }
+
+    pub(crate) fn fail_acknowledgement(&self, fail: bool) {
+        self.0.lock().unwrap().fail_ack = fail;
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn reject_body(&self, reject: bool) {
+        self.0.lock().unwrap().reject_body = reject;
+    }
+
+    pub(crate) async fn step(&self, stores: Stores<'_>) -> bool {
+        read_one(&mut self.clone(), stores, &Gauges::default())
+            .await
+            .is_ok()
     }
 }
 
@@ -67,6 +98,10 @@ impl Transport for FakeBus {
 impl Reader for FakeBus {
     fn empty(&mut self) -> BusFuture<'_, bool> {
         Box::pin(async {
+            let timeout = self.0.lock().unwrap().timeout_empty;
+            if timeout {
+                std::future::pending::<()>().await;
+            }
             let mut state = self.0.lock().unwrap();
             if state.stale_counts > 0 {
                 state.stale_counts -= 1;
@@ -96,6 +131,9 @@ impl Reader for FakeBus {
     fn confirm<'a>(&'a mut self, confirmation: &'a Confirmation) -> BusFuture<'a, ()> {
         Box::pin(async move {
             let mut state = self.0.lock().unwrap();
+            if let Some(observe) = &state.before_confirm {
+                observe(confirmation);
+            }
             state.calls.push("publish");
             if state.fail_confirm {
                 return Err(());
@@ -146,9 +184,43 @@ impl Delivery for Message {
     }
 }
 
-fn planes_with_takeover() -> (Planes, GrantHolder, String) {
-    let planes = Planes::new(Arc::new(crate::HealthState::default()));
-    let store = planes.management.agent_grants();
+struct Fixture {
+    agents: Arc<AgentGrants>,
+    mail: email_rules::Store,
+    computers: ComputerGrants,
+    lease_clock: Arc<SystemClock>,
+}
+
+impl Fixture {
+    fn with_agents(agents: AgentGrants, mail: email_rules::Store) -> Arc<Self> {
+        let lease_clock = Arc::new(SystemClock::new());
+        let agents = Arc::new(agents.with_lease_clock(lease_clock.clone()));
+        agents.fleet.publish_mail_to(&mail);
+        Arc::new(Self {
+            computers: ComputerGrants::in_memory().with_agent_grants(Arc::clone(&agents)),
+            agents,
+            mail,
+            lease_clock,
+        })
+    }
+
+    fn stores(&self) -> Stores<'_> {
+        Stores {
+            agents: &self.agents,
+            mail: &self.mail,
+            computers: &self.computers,
+            lease_clock: &self.lease_clock,
+        }
+    }
+}
+
+fn fixture_with_takeover() -> (Arc<Fixture>, GrantHolder, String) {
+    let planes = fixture_with_email_store(email_rules::Store::default());
+    let (holder, id) = allow_takeover(&planes.agents);
+    (planes, holder, id)
+}
+
+fn allow_takeover(store: &AgentGrants) -> (GrantHolder, String) {
     let holder = GrantHolder::Head {
         agent_id: "agent".into(),
     };
@@ -171,7 +243,7 @@ fn planes_with_takeover() -> (Planes, GrantHolder, String) {
             store.now_ms(),
         )
         .unwrap();
-    (planes, holder, id)
+    (holder, id)
 }
 
 #[test]
@@ -249,17 +321,10 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
     use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount, Store};
     let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-email-rule-revoke");
     let path = scratch.join("journal").join("email-rules.json");
-    let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
-    let mut management = crate::management::ManagementPlane::new(Arc::new(
-        crate::computer_capability::apps::PlatformResolver::new(),
-    ));
-    management.abilities.email_rules = Store::isolated_disk(path.clone());
-    planes.management = Arc::new(management);
+    let planes = fixture_with_email_store(Store::isolated_disk(path.clone()));
     let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
     let rule = planes
-        .management
-        .abilities
-        .email_rules
+        .mail
         .add(
             Add {
                 agent_id: "agent",
@@ -277,14 +342,12 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
         .unwrap()
         .pop()
         .unwrap();
-    let drain = &planes.management.agent_grants().revoke_drain;
+    let drain = &planes.agents.revoke_drain;
     drain.unapplied(None, 0).unwrap();
     let device_reads = std::cell::Cell::new(0);
     let to = ["Reader@example.org".into()];
     let evaluation = planes
-        .management
-        .abilities
-        .email_rules
+        .mail
         .evaluate(
             SendScope {
                 agent_id: "agent",
@@ -309,12 +372,7 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
         1,
         "an unapplied delivery cannot finish draining"
     );
-    planes
-        .management
-        .abilities
-        .email_rules
-        .remove_review(&review)
-        .await;
+    planes.mail.remove_review(&review).await;
 
     let delivery = serde_json::to_vec(&json!({
         "revoke_id":"mail-revoke","module":"cerebellum","grant_id":rule.rule_id,
@@ -327,24 +385,19 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
     let saved = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert_eq!(
-        read_one(&mut bus, &planes, &gauges).await,
+        read_one(&mut bus, planes.stores(), &gauges).await,
         Err(ReadError::Application)
     );
+    assert_eq!(drain.held_by().as_ref().unwrap().revoke_id, "mail-revoke");
     {
         let state = bus.0.lock().unwrap();
         assert!(state.calls.is_empty());
         assert_eq!(state.body.as_ref(), Some(&delivery));
     }
     std::fs::write(&path, saved).unwrap();
-    read_one(&mut bus, &planes, &gauges).await.unwrap();
-    assert!(planes
-        .management
-        .abilities
-        .email_rules
-        .list(None)
-        .await
-        .unwrap()
-        .is_empty());
+    read_one(&mut bus, planes.stores(), &gauges).await.unwrap();
+    assert!(drain.held_by().is_none());
+    assert!(planes.mail.list(None).await.unwrap().is_empty());
     {
         let state = bus.0.lock().unwrap();
         assert_eq!(state.calls, ["publish", "published", "ack"]);
@@ -352,7 +405,7 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
         assert!(state.body.is_none());
     }
     bus.0.lock().unwrap().body = Some(delivery);
-    read_one(&mut bus, &planes, &gauges).await.unwrap();
+    read_one(&mut bus, planes.stores(), &gauges).await.unwrap();
     assert_eq!(bus.0.lock().unwrap().confirms[1]["outcome"], "not_found");
 }
 
@@ -367,27 +420,19 @@ const UNCHECKED_EVENT: &[u8] =
 // carried no device check (case `guard-confirms-check-required`).
 const CHECK_REQUIRED_CONFIRMATION: &[u8] = br#"{"applied_at_ms":1060000,"grant_id":"plxr_deny","outcome":"check_required","revoke_id":"rvk_older"}"#;
 
-fn planes_with_email_store(store: crate::email_rules::Store) -> Planes {
-    let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
-    let mut management = crate::management::ManagementPlane::new(Arc::new(
-        crate::computer_capability::apps::PlatformResolver::new(),
-    ));
-    management.abilities.email_rules = store;
-    planes.management = Arc::new(management);
-    planes
+fn fixture_with_email_store(store: email_rules::Store) -> Arc<Fixture> {
+    Fixture::with_agents(AgentGrants::in_memory(Some("isolated-plane".into())), store)
 }
 
-async fn planes_with_email_rule(
+async fn fixture_with_email_rule(
     effect: crate::email_rules::Effect,
     store: crate::email_rules::Store,
-) -> (Planes, crate::email_rules::Rule) {
+) -> (Arc<Fixture>, crate::email_rules::Rule) {
     use crate::email_rules::{Add, ComputerId, RecipientScope, ReviewedAccount};
-    let planes = planes_with_email_store(store);
+    let planes = fixture_with_email_store(store);
     let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
     let rule = planes
-        .management
-        .abilities
-        .email_rules
+        .mail
         .add(
             Add {
                 agent_id: "agent",
@@ -413,32 +458,51 @@ async fn planes_with_email_rule(
 async fn an_outstanding_covered_send_keeps_the_startup_drain_and_a_malformed_delivery_open() {
     use crate::{email_rules::matching::SendHandoff, mail_handoffs::Signal};
 
-    for malformed in [false, true] {
+    for (malformed, readable) in [(false, false), (true, false), (true, true)] {
         let (planes, rule) =
-            planes_with_email_rule(crate::email_rules::Effect::Allow, Default::default()).await;
-        let handoffs = &planes.management.abilities.email_rules.handoffs;
+            fixture_with_email_rule(crate::email_rules::Effect::Allow, Default::default()).await;
+        let store = &planes.agents;
+        let (holder, _) = allow_takeover(store);
+        let admitted = || store.authorize(&holder, GrantDemand::Takeover).is_some();
+        let handoffs = &planes.mail.handoffs;
         let outstanding = handoffs.register(
             "agent",
             Signal::default(),
             Some(SendHandoff::for_test(&rule, &[&rule.rule_id])),
         );
-        let drain = &planes.management.agent_grants().revoke_drain;
+        let drain = &planes.agents.revoke_drain;
         let mut bus = FakeBus::default();
         let gauges = Gauges::default();
         if malformed {
-            bus.0.lock().unwrap().body = Some(b"{not a revoke".to_vec());
+            let mut state = bus.0.lock().unwrap();
+            state.body = Some(if readable {
+                SAMPLE.to_vec()
+            } else {
+                b"{not a revoke".to_vec()
+            });
+            state.reject_body = true;
         } else {
             drain.begin();
+            assert!(!admitted());
+            bus.0.lock().unwrap().timeout_empty = true;
+            assert_eq!(
+                read_one(&mut bus, planes.stores(), &gauges).await,
+                Err(ReadError::Transport)
+            );
+            assert!(!admitted(), "a count timeout is not an empty queue");
+            bus.0.lock().unwrap().timeout_empty = false;
         }
         // Every pass waits again; none may treat its cutoff as settled.
         for _ in 0..2 {
-            let pass = read_one(&mut bus, &planes, &gauges);
+            let pass = read_one(&mut bus, planes.stores(), &gauges);
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(1), pass).await,
                 Ok(Err(ReadError::Application)),
                 "the feed went on over an outstanding Send"
             );
             assert!(!drain.ready());
+            assert!(!admitted());
+            assert_eq!(drain.marks().blocking(), malformed);
             assert_eq!(gauges.drained.load(Relaxed), 0);
             let state = bus.0.lock().unwrap();
             assert!(state.calls.is_empty());
@@ -446,20 +510,28 @@ async fn an_outstanding_covered_send_keeps_the_startup_drain_and_a_malformed_del
         }
         drop(outstanding);
         if malformed {
-            read_one(&mut bus, &planes, &gauges).await.unwrap();
-            assert_eq!(bus.0.lock().unwrap().calls, ["term"]);
+            read_one(&mut bus, planes.stores(), &gauges).await.unwrap();
+            let state = bus.0.lock().unwrap();
+            if readable {
+                assert!(state.calls.is_empty());
+                assert_eq!(state.body.as_deref(), Some(SAMPLE));
+            } else {
+                assert_eq!(state.calls, ["term"]);
+            }
             assert!(
                 !drain.ready(),
                 "a malformed revoke keeps covered sends shut"
             );
+            assert!(!admitted());
         } else {
             // The feed then waits for the next event, which never comes.
-            let next = read_one(&mut bus, &planes, &gauges);
+            let next = read_one(&mut bus, planes.stores(), &gauges);
             assert!(tokio::time::timeout(Duration::from_secs(1), next)
                 .await
                 .is_err());
             assert!(drain.ready());
             assert_eq!(gauges.drained.load(Relaxed), 1);
+            assert!(admitted());
         }
     }
 }
@@ -479,10 +551,10 @@ fn revoke_event(sample: &[u8], grant_id: &str, check: Option<Value>) -> Vec<u8> 
     serde_json::to_vec(&event).unwrap()
 }
 
-async fn apply(planes: &Planes, body: Vec<u8>) -> Value {
+async fn apply(stores: Stores<'_>, body: Vec<u8>) -> Value {
     let mut bus = FakeBus::default();
     bus.0.lock().unwrap().body = Some(body);
-    read_one(&mut bus, planes, &Gauges::default())
+    read_one(&mut bus, stores, &Gauges::default())
         .await
         .unwrap();
     let state = bus.0.lock().unwrap();
@@ -516,9 +588,9 @@ async fn a_block_rule_revoke_without_the_device_check_keeps_the_rule_and_confirm
         Some(json!(true)),
         Some(Value::Null),
     ] {
-        let (planes, rule) = planes_with_email_rule(Effect::Block, Store::default()).await;
+        let (planes, rule) = fixture_with_email_rule(Effect::Block, Store::default()).await;
         let body = revoke_event(CHECKED_DENY_EVENT, &rule.rule_id, check.clone());
-        let confirmation = apply(&planes, body).await;
+        let confirmation = apply(planes.stores(), body).await;
         assert_eq!(
             confirmation,
             json!({
@@ -528,13 +600,7 @@ async fn a_block_rule_revoke_without_the_device_check_keeps_the_rule_and_confirm
             "check {check:?}"
         );
         assert_eq!(
-            planes
-                .management
-                .abilities
-                .email_rules
-                .list(None)
-                .await
-                .unwrap(),
+            planes.mail.list(None).await.unwrap(),
             [rule],
             "check {check:?}"
         );
@@ -547,7 +613,7 @@ async fn a_block_rule_revoke_with_the_device_check_removes_it_once_the_store_is_
     let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-email-block-revoke");
     let path = scratch.join("journal").join("email-rules.json");
     let (planes, rule) =
-        planes_with_email_rule(Effect::Block, Store::isolated_disk(path.clone())).await;
+        fixture_with_email_rule(Effect::Block, Store::isolated_disk(path.clone())).await;
     let body = revoke_event(CHECKED_DENY_EVENT, &rule.rule_id, Some(json!("device")));
 
     // An unreadable store neither confirms nor acknowledges the revoke.
@@ -556,23 +622,16 @@ async fn a_block_rule_revoke_with_the_device_check_removes_it_once_the_store_is_
     let mut bus = FakeBus::default();
     bus.0.lock().unwrap().body = Some(body.clone());
     assert_eq!(
-        read_one(&mut bus, &planes, &Gauges::default()).await,
+        read_one(&mut bus, planes.stores(), &Gauges::default()).await,
         Err(ReadError::Application)
     );
     assert!(bus.0.lock().unwrap().calls.is_empty());
     std::fs::write(&path, saved).unwrap();
 
-    let confirmation = apply(&planes, body).await;
+    let confirmation = apply(planes.stores(), body).await;
     assert_eq!(confirmation["outcome"], "revoked");
     assert_eq!(confirmation["grant_id"], json!(rule.rule_id));
-    assert!(planes
-        .management
-        .abilities
-        .email_rules
-        .list(None)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(planes.mail.list(None).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -584,19 +643,12 @@ async fn an_allow_rule_revoke_applies_with_or_without_the_device_check() {
         Some(json!("Device")),
         Some(json!(true)),
     ] {
-        let (planes, rule) = planes_with_email_rule(Effect::Allow, Store::default()).await;
+        let (planes, rule) = fixture_with_email_rule(Effect::Allow, Store::default()).await;
         let body = revoke_event(UNCHECKED_EVENT, &rule.rule_id, check.clone());
-        let confirmation = apply(&planes, body).await;
+        let confirmation = apply(planes.stores(), body).await;
         assert_eq!(confirmation["outcome"], "revoked", "check {check:?}");
         assert!(
-            planes
-                .management
-                .abilities
-                .email_rules
-                .list(None)
-                .await
-                .unwrap()
-                .is_empty(),
+            planes.mail.list(None).await.unwrap().is_empty(),
             "check {check:?}"
         );
     }
@@ -611,8 +663,8 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
     let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-mail-revoke-sync");
     let path = scratch.join("journal").join("email-rules.json");
     let (planes, rule) =
-        planes_with_email_rule(Effect::Allow, Store::isolated_disk(path.clone())).await;
-    let rules = &planes.management.abilities.email_rules;
+        fixture_with_email_rule(Effect::Allow, Store::isolated_disk(path.clone())).await;
+    let rules = &planes.mail;
     let drain = FirstDrain::default();
     let to = ["Reader@example.org".into()];
     let scope = SendScope {
@@ -648,7 +700,7 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
     };
     fail_next_directory_sync(&path);
     assert_eq!(
-        read_one(&mut bus, &planes, &gauges).await,
+        read_one(&mut bus, planes.stores(), &gauges).await,
         Err(ReadError::Application),
         "confirmed a visible Mail withdrawal before syncing its directory"
     );
@@ -666,19 +718,21 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
     );
     drop(planes);
 
-    let reopened = planes_with_email_store(Store::isolated_disk(path.clone()));
-    let rules = &reopened.management.abilities.email_rules;
+    let reopened = fixture_with_email_store(Store::isolated_disk(path.clone()));
+    let rules = &reopened.mail;
     assert!(rules.list(None).await.unwrap().is_empty());
     for _ in 0..2 {
         fail_next_directory_sync(&path);
         assert_eq!(
-            read_one(&mut bus, &reopened, &gauges).await,
+            read_one(&mut bus, reopened.stores(), &gauges).await,
             Err(ReadError::Application),
             "confirmed NotFound before syncing the reopened store's directory"
         );
         assert_unconfirmed(&bus);
     }
-    read_one(&mut bus, &reopened, &gauges).await.unwrap();
+    read_one(&mut bus, reopened.stores(), &gauges)
+        .await
+        .unwrap();
     {
         let state = bus.0.lock().unwrap();
         assert_eq!(state.calls, ["publish", "published", "ack"]);
@@ -705,8 +759,8 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
 
 #[tokio::test(start_paused = true)]
 async fn timestamped_revoke_confirms_removal_even_when_the_request_stamp_is_earlier() {
-    let (planes, holder, id) = planes_with_takeover();
-    let store = planes.management.agent_grants();
+    let (planes, holder, id) = fixture_with_takeover();
+    let store = &planes.agents;
     assert!(store.authorize(&holder, GrantDemand::Takeover).is_some());
     let bus = FakeBus::default();
     bus.0.lock().unwrap().body = Some(
@@ -715,13 +769,122 @@ async fn timestamped_revoke_confirms_removal_even_when_the_request_stamp_is_earl
         .unwrap(),
     );
     let gauges = Gauges::default();
-    read_one(&mut bus.clone(), &planes, &gauges).await.unwrap();
+    read_one(&mut bus.clone(), planes.stores(), &gauges)
+        .await
+        .unwrap();
 
     let state = bus.0.lock().unwrap();
     assert_eq!(state.calls, ["publish", "published", "ack"]);
     assert_eq!(state.confirms[0]["grant_id"], id);
     assert_eq!(state.confirms[0]["outcome"], "revoked");
     assert!(store.authorize(&holder, GrantDemand::Takeover).is_none());
+}
+
+#[tokio::test]
+async fn delivered_revoke_stops_the_grant_use_without_adding_to_the_confirmation() {
+    const NOW: u64 = 1_500_200;
+    let agents = AgentGrants::in_memory(Some("machine".into())).with_clock(Arc::new(
+        crate::browser_standing_grants::ManualWallClock::at(NOW),
+    ));
+    let fixture = Fixture::with_agents(agents, email_rules::Store::default());
+    let (holder, id) = allow_takeover(&fixture.agents);
+    let used = fixture
+        .agents
+        .authorize(&holder, GrantDemand::Takeover)
+        .unwrap();
+    let cancel = crate::cancel_handle::CancelHandle::pending();
+    let active = tokio::sync::Notify::new();
+    let call = crate::grant_enforcement::scope(cancel.clone(), async {
+        crate::grant_enforcement::track(&used);
+        assert!(fixture.agents.is_in_use(&id));
+        assert!(!cancel.is_cancelled());
+        active.notify_one();
+        cancel.cancelled().await;
+        assert!(!crate::grant_enforcement::commit_current());
+        assert!(!used.is_live());
+    });
+    let delivery = async {
+        active.notified().await;
+        let body = revoke_event(SAMPLE, &id, None);
+        let confirmation = apply(fixture.stores(), body).await;
+        assert_eq!(
+            confirmation,
+            json!({
+                "revoke_id": "rvk_42", "grant_id": id, "outcome": "revoked", "applied_at_ms": NOW,
+            })
+        );
+    };
+    tokio::time::timeout(BUS_DEADLINE, async { tokio::join!(call, delivery) })
+        .await
+        .expect("the delivered revoke stops the active grant use");
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmation_failure_leaves_only_check_required_marked_unread() {
+    for (first, replay) in [
+        (RevokeOutcome::Revoked, RevokeOutcome::NotFound),
+        (RevokeOutcome::NotFound, RevokeOutcome::NotFound),
+        (RevokeOutcome::CheckRequired, RevokeOutcome::CheckRequired),
+    ] {
+        let (fixture, rule) =
+            fixture_with_email_rule(email_rules::Effect::Block, Default::default()).await;
+        let check_required = first == RevokeOutcome::CheckRequired;
+        let grant = match first {
+            RevokeOutcome::Revoked => allow_takeover(&fixture.agents).1,
+            RevokeOutcome::NotFound => "missing-grant".into(),
+            RevokeOutcome::CheckRequired => rule.rule_id.clone(),
+        };
+        let body = revoke_event(SAMPLE, &grant, None);
+        let mut bus = FakeBus::default();
+        bus.0.lock().unwrap().body = Some(body.clone());
+        bus.0.lock().unwrap().reject_body = true;
+        let gauges = Gauges::default();
+        read_one(&mut bus, fixture.stores(), &gauges).await.unwrap();
+        let drain = &fixture.agents.revoke_drain;
+        assert!(drain.marks().blocking());
+        drain.unfinished("rvk_42", Why::NotSaved);
+
+        {
+            let mut state = bus.0.lock().unwrap();
+            state.reject_body = false;
+            state.fail_confirm = true;
+            state.before_confirm = Some(Box::new({
+                let fixture = fixture.clone();
+                move |confirmation| {
+                    let drain = &fixture.agents.revoke_drain;
+                    assert_eq!(confirmation.outcome, first);
+                    assert_eq!(drain.marks().blocking(), check_required);
+                    assert!(drain.held_by().is_none());
+                    assert!(fixture
+                        .agents
+                        .live_rows(None, fixture.agents.now_ms())
+                        .unwrap()
+                        .is_empty());
+                }
+            }));
+        }
+        assert_eq!(
+            read_one(&mut bus, fixture.stores(), &gauges).await,
+            Err(ReadError::Transport)
+        );
+        assert_eq!(drain.marks().blocking(), check_required);
+        {
+            let mut state = bus.0.lock().unwrap();
+            assert_eq!(state.body.as_ref(), Some(&body));
+            assert_eq!(state.calls, ["publish"]);
+            state.before_confirm = None;
+            state.fail_confirm = false;
+        }
+        read_one(&mut bus, fixture.stores(), &gauges).await.unwrap();
+        let state = bus.0.lock().unwrap();
+        assert_eq!(state.calls, ["publish", "publish", "published", "ack"]);
+        assert_eq!(
+            state.confirms[0]["outcome"],
+            serde_json::to_value(replay).unwrap()
+        );
+        assert!(state.body.is_none());
+        assert_eq!(drain.marks().blocking(), check_required);
+    }
 }
 
 #[cfg(unix)]
@@ -776,23 +939,14 @@ impl DiskRevoke {
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated())
     }
 
-    fn open(&self) -> Planes {
+    fn open(&self) -> Arc<Fixture> {
         self.open_with_drain(FirstDrain::default())
     }
 
-    fn open_with_drain(&self, drain: FirstDrain) -> Planes {
-        use crate::agent_grants::AgentGrants;
-        use crate::computer_capability::apps::PlatformResolver;
-        use crate::management::ManagementPlane;
-
+    fn open_with_drain(&self, drain: FirstDrain) -> Arc<Fixture> {
         let mut store = AgentGrants::open_filesystem(self.storage(), Some("machine".into()));
         store.revoke_drain = drain;
-        let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
-        planes.management = Arc::new(
-            ManagementPlane::new(Arc::new(PlatformResolver::new()))
-                .with_agent_grants(Arc::new(store)),
-        );
-        planes
+        Fixture::with_agents(store, email_rules::Store::default())
     }
 
     fn assert_pending(&self) {
@@ -820,18 +974,18 @@ async fn an_identified_unread_removal_is_applied_by_the_next_build() {
     let for_build =
         |revision| FirstDrain::with_marks(mark::Marks::for_test(mark_path.clone(), revision));
     let old = fixture.open_with_drain(for_build("first-reader"));
-    let old_drain = &old.management.agent_grants().revoke_drain;
+    let old_drain = &old.agents.revoke_drain;
     old_drain.begin();
     fixture.bus.0.lock().unwrap().reject_body = true;
     let gauges = Gauges::default();
 
-    read_one(&mut fixture.bus.clone(), &old, &gauges)
+    read_one(&mut fixture.bus.clone(), old.stores(), &gauges)
         .await
         .unwrap();
     fixture.assert_pending();
     let mark = std::fs::read(&mark_path).unwrap();
     tokio::time::advance(HEALTH_WAIT + Duration::from_secs(1)).await;
-    read_one(&mut fixture.bus.clone(), &old, &gauges)
+    read_one(&mut fixture.bus.clone(), old.stores(), &gauges)
         .await
         .unwrap();
     fixture.assert_pending();
@@ -841,14 +995,14 @@ async fn an_identified_unread_removal_is_applied_by_the_next_build() {
     drop(old);
 
     let updated = fixture.open_with_drain(for_build("updated-reader"));
-    let store = updated.management.agent_grants();
+    let store = &updated.agents;
     assert!(!store.revoke_drain.ready());
     assert_eq!(
         store.live_rows(None, store.now_ms()).unwrap()[0].id,
         "grt_02"
     );
     fixture.bus.0.lock().unwrap().reject_body = false;
-    read_one(&mut fixture.bus.clone(), &updated, &gauges)
+    read_one(&mut fixture.bus.clone(), updated.stores(), &gauges)
         .await
         .unwrap();
     fixture.assert_confirmed("revoked");
@@ -865,20 +1019,59 @@ impl Drop for DiskRevoke {
 }
 
 #[cfg(unix)]
+pub(crate) fn isolated_disk_drain(path: std::path::PathBuf) -> FirstDrain {
+    FirstDrain::with_marks(mark::Marks::for_test(path, "fixture-reader"))
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn ordinary_revoke_cannot_finish_until_its_unread_mark_is_cleared() {
+    let fixture = DiskRevoke::new();
+    let mark_path = fixture.root.join("grant-revokes-unread.json");
+    let stores = fixture.open_with_drain(isolated_disk_drain(mark_path.clone()));
+    let drain = &stores.agents.revoke_drain;
+    let bus = &fixture.bus;
+    bus.reject_body(true);
+    assert!(bus.step(stores.stores()).await);
+    drain.unfinished("rvk_42", Why::NotSaved);
+    let saved_path = mark_path.with_extension("saved");
+    std::fs::rename(&mark_path, &saved_path).unwrap();
+    cerebellum_core::private_fs::create_dir(&mark_path).unwrap();
+
+    bus.reject_body(false);
+    assert!(!bus.step(stores.stores()).await);
+    fixture.assert_pending();
+    assert!(stores
+        .agents
+        .live_rows(None, stores.agents.now_ms())
+        .unwrap()
+        .is_empty());
+    assert!(drain.marks().blocking());
+    assert_eq!(drain.held_by().as_ref().unwrap().revoke_id, "rvk_42");
+
+    std::fs::remove_dir(&mark_path).unwrap();
+    std::fs::rename(&saved_path, &mark_path).unwrap();
+    assert!(bus.step(stores.stores()).await);
+    assert!(!mark_path.exists());
+    assert!(drain.held_by().is_none());
+    fixture.assert_confirmed("not_found");
+}
+
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn grant_directory_sync_failure_leaves_revoke_unconfirmed_and_unacked() {
     use crate::agent_grants::fail_next_grant_directory_sync;
 
     let fixture = DiskRevoke::new();
     let planes = fixture.open();
-    let store = planes.management.agent_grants();
+    let store = &planes.agents;
     assert_eq!(
         store.live_rows(None, store.now_ms()).unwrap()[0].id,
         "grt_02"
     );
     let gauges = Gauges::default();
     fail_next_grant_directory_sync();
-    let result = read_one(&mut fixture.bus.clone(), &planes, &gauges).await;
+    let result = read_one(&mut fixture.bus.clone(), planes.stores(), &gauges).await;
     assert_eq!(
         result,
         Err(ReadError::Application),
@@ -886,7 +1079,7 @@ async fn grant_directory_sync_failure_leaves_revoke_unconfirmed_and_unacked() {
     );
     fixture.assert_pending();
     assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
-    read_one(&mut fixture.bus.clone(), &planes, &gauges)
+    read_one(&mut fixture.bus.clone(), planes.stores(), &gauges)
         .await
         .unwrap();
     fixture.assert_confirmed("not_found");
@@ -901,12 +1094,12 @@ async fn an_unfinished_removal_closes_a_previously_read_queue_to_new_answers() {
 
     let fixture = DiskRevoke::new();
     let planes = fixture.open();
-    let store = planes.management.agent_grants();
+    let store = &planes.agents;
     let mut reader = fixture.bus.clone();
     let gauges = Gauges::default();
     let queued = reader.0.lock().unwrap().body.take();
     store.revoke_drain.begin();
-    let read = read_one(&mut reader, &planes, &gauges);
+    let read = read_one(&mut reader, planes.stores(), &gauges);
     assert!(tokio::time::timeout(STARTUP_READ_WINDOW * 2, read)
         .await
         .is_err());
@@ -931,15 +1124,17 @@ async fn an_unfinished_removal_closes_a_previously_read_queue_to_new_answers() {
     reader.0.lock().unwrap().body = queued;
     fail_next_grant_directory_sync();
     assert_eq!(
-        read_one(&mut reader, &planes, &gauges).await,
+        read_one(&mut reader, planes.stores(), &gauges).await,
         Err(ReadError::Application)
     );
     fixture.assert_pending();
     assert_eq!(answer(), Err(AgentGrantStoreError::RemovalsUnread));
 
-    read_one(&mut reader, &planes, &gauges).await.unwrap();
+    read_one(&mut reader, planes.stores(), &gauges)
+        .await
+        .unwrap();
     fixture.assert_confirmed("not_found");
-    let read = read_one(&mut reader, &planes, &gauges);
+    let read = read_one(&mut reader, planes.stores(), &gauges);
     assert!(tokio::time::timeout(STARTUP_READ_WINDOW * 2, read)
         .await
         .is_err());
@@ -959,24 +1154,34 @@ async fn grant_directory_sync_failure_leaves_revoke_unacked_after_reopening_repl
     let fixture = DiskRevoke::new();
     let original = fixture.open();
     fail_next_grant_directory_sync();
-    let first = crate::permissions::revoke_without_device_check(&original, "grt_02", None).await;
+    let stores = original.stores();
+    let first = revoke(
+        stores.agents,
+        stores.mail,
+        stores.computers,
+        stores.lease_clock,
+        "grt_02",
+        None,
+        email_rules::DenialCheck::Absent,
+    )
+    .await;
     drop(original);
     // Narrowing recovery keeps the withdrawal without confirming the failed
     // save. Reopen the store and redeliver the exact same ID.
     let reopened = fixture.open();
-    let store = reopened.management.agent_grants();
+    let store = &reopened.agents;
     assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
     let gauges = Gauges::default();
     fail_next_grant_directory_sync();
     assert_eq!(
-        read_one(&mut fixture.bus.clone(), &reopened, &gauges).await,
+        read_one(&mut fixture.bus.clone(), reopened.stores(), &gauges).await,
         Err(ReadError::Application),
         "NotFound was confirmed without a durable save",
     );
     assert!(first.is_err(), "the original save reported success");
     fixture.assert_pending();
 
-    read_one(&mut fixture.bus.clone(), &reopened, &gauges)
+    read_one(&mut fixture.bus.clone(), reopened.stores(), &gauges)
         .await
         .unwrap();
     fixture.assert_confirmed("not_found");
@@ -984,8 +1189,8 @@ async fn grant_directory_sync_failure_leaves_revoke_unacked_after_reopening_repl
 
 #[tokio::test(start_paused = true)]
 async fn publish_failure_leaves_the_revoke_unacked_then_redelivery_drains() {
-    let (planes, holder, id) = planes_with_takeover();
-    let store = planes.management.agent_grants();
+    let (planes, holder, id) = fixture_with_takeover();
+    let store = &planes.agents;
     store.revoke_drain.begin();
     let mut body: Value = serde_json::from_slice(SAMPLE).unwrap();
     body["grant_id"] = json!(id);
@@ -998,7 +1203,7 @@ async fn publish_failure_leaves_the_revoke_unacked_then_redelivery_drains() {
     let gauges = Arc::new(Gauges::default());
     let reader = tokio::spawn({
         let (bus, planes, gauges) = (bus.clone(), planes.clone(), gauges.clone());
-        async move { run(bus, planes, &gauges).await }
+        async move { run(bus, planes.stores(), &gauges).await }
     });
     tokio::task::yield_now().await;
     {
@@ -1027,17 +1232,17 @@ async fn a_removal_that_cannot_be_saved_leaves_the_reader_open_for_the_next_remo
     let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-removals-continue");
     let path = scratch.join("journal").join("email-rules.json");
     let (planes, rule) =
-        planes_with_email_rule(Effect::Allow, Store::isolated_disk(path.clone())).await;
+        fixture_with_email_rule(Effect::Allow, Store::isolated_disk(path.clone())).await;
     std::fs::remove_file(path).unwrap();
     let first = revoke_event(UNCHECKED_EVENT, &rule.rule_id, None);
-    let drain = &planes.management.agent_grants().revoke_drain;
+    let drain = &planes.agents.revoke_drain;
     drain.begin();
     let bus = FakeBus::default();
     bus.0.lock().unwrap().body = Some(first.clone());
     let gauges = Arc::new(Gauges::default());
     let reader = tokio::spawn({
         let (bus, planes, gauges) = (bus.clone(), planes.clone(), gauges.clone());
-        async move { run(bus, planes, &gauges).await }
+        async move { run(bus, planes.stores(), &gauges).await }
     });
     tokio::task::yield_now().await;
     assert_eq!(gauges.failures.load(Relaxed), 1);
@@ -1082,15 +1287,15 @@ async fn a_long_startup_drain_names_each_reason_earlier_approvals_cannot_count()
 
 #[tokio::test(start_paused = true)]
 async fn malformed_revoke_never_makes_the_startup_drain_clean() {
-    let (planes, holder, _) = planes_with_takeover();
-    let store = planes.management.agent_grants();
+    let (planes, holder, _) = fixture_with_takeover();
+    let store = &planes.agents;
     store.revoke_drain.begin();
     let bus = FakeBus::default();
     bus.0.lock().unwrap().body = Some(b"{corrupt revoke".to_vec());
     let gauges = Arc::new(Gauges::default());
     let reader = tokio::spawn({
         let (bus, planes, gauges) = (bus.clone(), planes.clone(), gauges.clone());
-        async move { run(bus, planes, &gauges).await }
+        async move { run(bus, planes.stores(), &gauges).await }
     });
     tokio::time::sleep(STARTUP_WAIT * 2).await;
     assert_eq!(bus.0.lock().unwrap().calls, ["term"]);
@@ -1111,8 +1316,8 @@ async fn malformed_revoke_never_makes_the_startup_drain_clean() {
 
 #[tokio::test(start_paused = true)]
 async fn last_revoke_acked_while_counts_settle_opens_the_drain_without_a_new_delivery() {
-    let (planes, holder, _) = planes_with_takeover();
-    let store = planes.management.agent_grants();
+    let (planes, holder, _) = fixture_with_takeover();
+    let store = &planes.agents;
     store.revoke_drain.begin();
     let bus = FakeBus::default();
     {
@@ -1123,7 +1328,7 @@ async fn last_revoke_acked_while_counts_settle_opens_the_drain_without_a_new_del
     }
     let reader = tokio::spawn({
         let (bus, planes) = (bus.clone(), planes.clone());
-        async move { run(bus, planes, &Gauges::default()).await }
+        async move { run(bus, planes.stores(), &Gauges::default()).await }
     });
     tokio::task::yield_now().await;
     assert_eq!(bus.0.lock().unwrap().calls, ["publish", "published", "ack"]);
@@ -1138,8 +1343,8 @@ async fn last_revoke_acked_while_counts_settle_opens_the_drain_without_a_new_del
 
 #[tokio::test(start_paused = true)]
 async fn ack_failure_retries_a_published_confirmation_and_keeps_startup_gated() {
-    let (planes, _, id) = planes_with_takeover();
-    let store = planes.management.agent_grants();
+    let (planes, _, id) = fixture_with_takeover();
+    let store = &planes.agents;
     store.revoke_drain.begin();
     let mut body: Value = serde_json::from_slice(SAMPLE).unwrap();
     body["grant_id"] = json!(id);
@@ -1151,7 +1356,7 @@ async fn ack_failure_retries_a_published_confirmation_and_keeps_startup_gated() 
     }
     let reader = tokio::spawn({
         let (bus, planes) = (bus.clone(), planes.clone());
-        async move { run(bus, planes, &Gauges::default()).await }
+        async move { run(bus, planes.stores(), &Gauges::default()).await }
     });
     tokio::task::yield_now().await;
     assert!(!store.revoke_drain.ready());
@@ -1173,18 +1378,10 @@ async fn ack_failure_retries_a_published_confirmation_and_keeps_startup_gated() 
     reader.abort();
 }
 
-pub(crate) fn offline(planes: &Planes) -> tokio::task::JoinHandle<()> {
-    startup_bus(planes, false)
-}
-
-pub(crate) fn recovering(planes: &Planes) -> tokio::task::JoinHandle<()> {
-    startup_bus(planes, true)
-}
-
 #[tokio::test(start_paused = true)]
 async fn counts_durable_attach_refusals_but_not_shared_connection_failures() {
-    let (planes, _, _) = planes_with_takeover();
-    let store = planes.management.agent_grants();
+    let (planes, _, _) = fixture_with_takeover();
+    let store = &planes.agents;
     store.revoke_drain.begin();
     let bus = FakeBus::default();
     bus.set_offline(true);
@@ -1192,7 +1389,7 @@ async fn counts_durable_attach_refusals_but_not_shared_connection_failures() {
     let gauges = Arc::new(Gauges::default());
     let reader = tokio::spawn({
         let (bus, planes, gauges) = (bus.clone(), planes.clone(), gauges.clone());
-        async move { run(bus, planes, &gauges).await }
+        async move { run(bus, planes.stores(), &gauges).await }
     });
     tokio::time::sleep(INITIAL_BACKOFF / 2).await;
     assert_eq!(gauges.failures.load(Relaxed), 0);
@@ -1208,27 +1405,21 @@ async fn counts_durable_attach_refusals_but_not_shared_connection_failures() {
     reader.abort();
 }
 
-fn startup_bus(planes: &Planes, recover: bool) -> tokio::task::JoinHandle<()> {
-    let bus = FakeBus::default();
-    bus.set_offline(true);
-    planes.management.agent_grants().revoke_drain.begin();
-    let planes = planes.clone();
-    tokio::spawn(async move {
-        let reconnect = async {
-            if recover {
-                tokio::time::sleep(INITIAL_BACKOFF / 2).await;
-                bus.set_offline(false);
-            }
-        };
-        let gauges = Gauges::default();
-        tokio::join!(run(bus.clone(), planes, &gauges), reconnect);
-    })
+pub(crate) async fn run_fake(bus: FakeBus, stores: Stores<'_>, recover: bool) {
+    let reconnect = async {
+        if recover {
+            tokio::time::sleep(INITIAL_BACKOFF / 2).await;
+            bus.set_offline(false);
+        }
+    };
+    let gauges = Gauges::default();
+    tokio::join!(run(bus.clone(), stores, &gauges), reconnect);
 }
 
 #[tokio::test(start_paused = true)]
 async fn completing_first_drain_unblocks_the_waiter_and_keeps_grants_available() {
-    let (planes, holder, _) = planes_with_takeover();
-    let store = planes.management.agent_grants();
+    let (planes, holder, _) = fixture_with_takeover();
+    let store = &planes.agents;
     let bus = FakeBus::default();
     bus.set_offline(true);
     store.revoke_drain.begin();
@@ -1236,7 +1427,7 @@ async fn completing_first_drain_unblocks_the_waiter_and_keeps_grants_available()
     let gauges = Arc::new(Gauges::default());
     let reader = tokio::spawn({
         let (bus, planes, gauges) = (bus.clone(), planes.clone(), gauges.clone());
-        async move { run(bus, planes, &gauges).await }
+        async move { run(bus, planes.stores(), &gauges).await }
     });
     tokio::task::yield_now().await;
     let started = tokio::time::Instant::now();
@@ -1256,9 +1447,9 @@ async fn completing_first_drain_unblocks_the_waiter_and_keeps_grants_available()
 
 /// Take one removal through the feed until it's confirmed, and return what was
 /// confirmed. `fleet` asks for a removal on all computers.
-pub(crate) async fn confirmed(planes: &Planes, grant_id: &str, fleet: Option<Value>) -> Value {
+pub(crate) async fn confirmed(stores: Stores<'_>, grant_id: &str, fleet: Option<Value>) -> Value {
     let bus = asking_for(grant_id, fleet);
-    read_one(&mut bus.clone(), planes, &Gauges::default())
+    read_one(&mut bus.clone(), stores, &Gauges::default())
         .await
         .unwrap();
     let mut state = bus.0.lock().unwrap();
@@ -1268,9 +1459,9 @@ pub(crate) async fn confirmed(planes: &Planes, grant_id: &str, fleet: Option<Val
 
 /// The same removal while it can't be carried out: nobody is told anything, and it
 /// comes again.
-pub(crate) async fn comes_again(planes: &Planes, grant_id: &str, fleet: Option<Value>) {
+pub(crate) async fn comes_again(stores: Stores<'_>, grant_id: &str, fleet: Option<Value>) {
     let bus = asking_for(grant_id, fleet);
-    let read = read_one(&mut bus.clone(), planes, &Gauges::default()).await;
+    let read = read_one(&mut bus.clone(), stores, &Gauges::default()).await;
     assert_eq!(read, Err(ReadError::Application));
     let state = bus.0.lock().unwrap();
     assert!(state.calls.is_empty() && state.confirms.is_empty() && state.body.is_some());
@@ -1278,9 +1469,9 @@ pub(crate) async fn comes_again(planes: &Planes, grant_id: &str, fleet: Option<V
 
 /// The same removal while this computer isn't in the group of the permission: it's taken from
 /// the queue, and nobody is told anything.
-pub(crate) async fn put_aside(planes: &Planes, grant_id: &str, fleet: Option<Value>) {
+pub(crate) async fn put_aside(stores: Stores<'_>, grant_id: &str, fleet: Option<Value>) {
     let bus = asking_for(grant_id, fleet);
-    read_one(&mut bus.clone(), planes, &Gauges::default())
+    read_one(&mut bus.clone(), stores, &Gauges::default())
         .await
         .unwrap();
     let state = bus.0.lock().unwrap();
@@ -1289,11 +1480,11 @@ pub(crate) async fn put_aside(planes: &Planes, grant_id: &str, fleet: Option<Val
 }
 
 /// What the reader confirms while nothing is in the queue.
-pub(crate) async fn confirmed_by_itself(planes: &Planes) -> Vec<Value> {
+pub(crate) async fn confirmed_by_itself(stores: Stores<'_>) -> Vec<Value> {
     let bus = FakeBus::default();
     let reading = async {
         loop {
-            read_one(&mut bus.clone(), planes, &Gauges::default())
+            read_one(&mut bus.clone(), stores, &Gauges::default())
                 .await
                 .unwrap();
         }
@@ -1302,13 +1493,18 @@ pub(crate) async fn confirmed_by_itself(planes: &Planes) -> Vec<Value> {
     bus.confirms()
 }
 
-/// The reader as it runs in the module, from its start on.
-pub(crate) fn running(planes: &Planes) -> (FakeBus, tokio::task::JoinHandle<()>) {
-    planes.management.agent_grants().revoke_drain.begin();
-    let bus = FakeBus::default();
-    let (reads, planes) = (bus.clone(), planes.clone());
-    let reader = tokio::spawn(async move { run(reads, planes, &Gauges::default()).await });
-    (bus, reader)
+/// Report an empty queue with no outstanding sends in an isolated consent fixture.
+pub(crate) async fn read_empty_queue(store: &AgentGrants) {
+    read_queue(
+        &mut FakeBus::default(),
+        &store.revoke_drain,
+        &Registry::default(),
+        || store.now_ms(),
+        &Gauges::default(),
+    )
+    .await
+    .unwrap();
+    assert!(store.revoke_drain.ready());
 }
 
 fn asking_for(grant_id: &str, fleet: Option<Value>) -> FakeBus {
@@ -1334,8 +1530,8 @@ fn event_for(grant_id: &str, fleet: Option<Value>) -> Vec<u8> {
 /// it, and the app that the same Fonso may use goes as well.
 #[tokio::test]
 async fn a_removal_from_the_queue_takes_an_overlapping_row_that_cant_be_ordered() {
-    let (planes, holder, whole) = planes_with_takeover();
-    let store = planes.management.agent_grants();
+    let (planes, holder, whole) = fixture_with_takeover();
+    let store = &planes.agents;
     let app = AgentGrant {
         id: String::new(),
         holder,
@@ -1351,7 +1547,7 @@ async fn a_removal_from_the_queue_takes_an_overlapping_row_that_cant_be_ordered(
         designated_requirement: Some("signed requirement".into()),
     };
     store.upsert(app, store.now_ms()).unwrap();
-    let confirmed = confirmed(&planes, &whole, None).await;
+    let confirmed = confirmed(planes.stores(), &whole, None).await;
     assert_eq!(confirmed["outcome"], "revoked");
     assert_eq!(confirmed["grant_id"], whole);
     assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), []);

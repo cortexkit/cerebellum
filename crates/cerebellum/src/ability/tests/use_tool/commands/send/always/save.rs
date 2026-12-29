@@ -273,7 +273,8 @@ async fn the_rule_is_listed_and_withdrawn_like_one_from_the_permissions_page() {
 
     let store = &f.planes.management.abilities.email_rules;
     assert!(store.revoke(&from_page).await.unwrap());
-    let revoked = crate::grant_revokes::mail_test_feed::revoke(&f.planes, &from_card.rule_id).await;
+    let revoked =
+        crate::module_runtime::revokes::mail_test_feed::revoke(&f.planes, &from_card.rule_id).await;
     assert_eq!(revoked["outcome"], "revoked");
     assert!(listed(&f).await.is_empty());
     f.service.report_features(None);

@@ -87,7 +87,11 @@ impl Default for Marks {
 impl Marks {
     pub(super) fn production() -> Self {
         match cerebellum_core::journal::journal_data_path(FILE) {
-            Ok(path) => Self::open(path, Build::current(), crate::wall_clock_ms()),
+            Ok(path) => Self::open(
+                path,
+                Build::current(),
+                cerebellum_core::runtime::clock::wall_clock_ms(),
+            ),
             Err(_) => Self {
                 unread: None,
                 ..Self::default()
@@ -151,7 +155,7 @@ impl Marks {
                 revision: revision.to_owned(),
                 ..Build::current()
             },
-            crate::wall_clock_ms(),
+            cerebellum_core::runtime::clock::wall_clock_ms(),
         )
     }
 

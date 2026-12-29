@@ -6,7 +6,7 @@ use super::mail_page::{ask, list, page, row_id};
 use super::*;
 use crate::authorization::COMPOSE;
 use crate::browser_standing_grants::RevokeTarget;
-use crate::grant_revokes::tests::{
+use crate::module_runtime::revokes::test_feed::{
     comes_again, confirmed, confirmed_by_itself, put_aside, running,
 };
 use crate::permissions::REVOKE;
@@ -514,6 +514,199 @@ async fn a_removal_on_all_computers_outside_the_group_is_confirmed_after_the_ret
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_carried_out_during_the_read_clears_its_due_confirmation_before_ack() {
+    use crate::grant_revokes::tests::FakeBus;
+    use crate::module_runtime::revokes::stores;
+
+    for fail_confirmation in [true, false] {
+        let desk = Desk::ready().await;
+        desk.deliver(&permission(1, &[EXAMPLE]).sign())
+            .await
+            .unwrap();
+        moves_to(&desk, &Value::Null).await;
+        let planes = page(&desk, true);
+        let stores = stores(&planes.management, &planes.lease_clock);
+        let row = row_id(1, 0);
+        put_aside(&planes, &row, everywhere()).await;
+        assert!(desk.grants.unconfirmed_removal().is_none());
+
+        desk.grants.revoke_drain.begin();
+        let bus = FakeBus::default();
+        bus.report_outstanding_once();
+        bus.fail_confirmation(fail_confirmation);
+        bus.fail_acknowledgement(true);
+        let reading = bus.step(stores);
+        tokio::pin!(reading);
+        tokio::select! {
+            biased;
+            _ = &mut reading => panic!("the feed must first wait for the request"),
+            () = std::future::ready(()) => {}
+        }
+        // The store carries out the saved request after the reader checked for
+        // due confirmations, but before the delivery reaches it.
+        moves_to(&desk, &json!(FLEET)).await;
+        let done = desk.grants.unconfirmed_removal().unwrap();
+        bus.ask(&row, everywhere());
+        assert!(!reading.await);
+        assert!(!bus.is_empty());
+        if fail_confirmation {
+            assert_eq!(bus.calls(), ["publish"]);
+            assert!(bus.confirms().is_empty());
+            assert_eq!(
+                desk.grants.unconfirmed_removal().unwrap().revoke_id,
+                done.revoke_id
+            );
+            bus.fail_confirmation(false);
+            // An empty feed can now send the due store confirmation without
+            // touching the outstanding delivery.
+            let empty = FakeBus::default();
+            assert!(empty.step(stores).await);
+            assert_eq!(empty.calls(), ["publish", "published"]);
+            assert_eq!(empty.confirms()[0]["fleet_revoke"], json!(done.record));
+        } else {
+            assert_eq!(bus.calls(), ["publish", "published", "ack"]);
+            assert_eq!(bus.confirms()[0]["fleet_revoke"], json!(done.record));
+        }
+        assert!(desk.grants.unconfirmed_removal().is_none());
+        bus.fail_acknowledgement(false);
+        assert!(bus.step(stores).await);
+        let confirmation = bus.confirms().pop().unwrap();
+        assert_eq!(confirmation["outcome"], "revoked");
+        assert_eq!(confirmation["fleet_revoke"], json!(done.record));
+        assert!(bus.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_shared_wish_saved_before_mark_clear_fails_comes_again_without_confirmation() {
+    use crate::grant_revokes::tests::{isolated_disk_drain, FakeBus};
+    use crate::module_runtime::revokes::stores;
+
+    let mut desk = Desk::new();
+    let mark_path = desk.module.join("journal").join("unread-revokes.json");
+    Arc::get_mut(&mut desk.grants).unwrap().revoke_drain = isolated_disk_drain(mark_path.clone());
+    desk.caught_up().await;
+    desk.deliver(&permission(1, &[EXAMPLE]).sign())
+        .await
+        .unwrap();
+    moves_to(&desk, &Value::Null).await;
+    let planes = page(&desk, true);
+    let stores = stores(&planes.management, &planes.lease_clock);
+    let bus = FakeBus::default();
+    bus.ask(&row_id(1, 0), everywhere());
+    bus.reject_body(true);
+    assert!(bus.step(stores).await);
+    let saved_path = mark_path.with_extension("saved");
+    std::fs::rename(&mark_path, &saved_path).unwrap();
+    cerebellum_core::private_fs::create_dir(&mark_path).unwrap();
+
+    bus.reject_body(false);
+    assert!(!bus.step(stores).await);
+    let wishes = saved(&desk)["wished_removals"].clone();
+    assert_eq!(wishes.as_array().unwrap().len(), 1);
+    assert!(!desk.grants.revoke_drain.ready());
+    assert!(!bus.is_empty());
+    assert!(bus.calls().is_empty());
+
+    std::fs::remove_dir(&mark_path).unwrap();
+    std::fs::rename(&saved_path, &mark_path).unwrap();
+    assert!(bus.step(stores).await);
+    assert_eq!(saved(&desk)["wished_removals"], wishes);
+    assert!(!mark_path.exists());
+    assert_eq!(bus.calls(), ["ack"]);
+    assert!(bus.is_empty());
+    assert!(desk.grants.unconfirmed_removal().is_none());
+}
+
+#[cfg(app_commands_reviewed)]
+#[tokio::test(start_paused = true)]
+async fn the_store_retries_delayed_confirmation_only_after_withdrawn_mail_returns() {
+    use super::mail::{cutoff, here, scope, ACME, ADA};
+    use super::signed_mail::sending;
+    use crate::email_rules::matching::Path;
+    use crate::grant_revokes::tests::FakeBus;
+    use crate::mail_handoffs::Signal;
+    use crate::module_runtime::revokes::stores;
+    use crate::permission_revoke::StoreError;
+
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1, &[EXAMPLE]).sign())
+        .await
+        .unwrap();
+    desk.deliver(&Permission::new(2, vec![sending(CEDAR, ADA, ACME)]).sign())
+        .await
+        .unwrap();
+    let rule_id = row_id(2, 0);
+    let drain = &desk.grants.revoke_drain;
+    let to = ["reader@acme.com".to_owned()];
+    let scope = scope(CEDAR, ADA, &to);
+    let computer = here();
+    let evaluated = desk
+        .rules
+        .evaluate(
+            scope,
+            || std::future::ready(Some(computer.clone())),
+            drain,
+            cutoff(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&evaluated.path, Path::Covered(allows) if allows == std::slice::from_ref(&rule_id))
+    );
+    let handoff = desk
+        .rules
+        .with_commit_rules(cutoff(), |rules| {
+            let marked = rules
+                .authorize(scope, &evaluated, Some(&computer), drain)
+                .unwrap();
+            rules
+                .authorize_issue(scope, &marked, Some(&computer))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    let outstanding = desk
+        .rules
+        .handoffs
+        .register(CEDAR, Signal::default(), Some(handoff));
+    let planes = page(&desk, true);
+    let stores = stores(&planes.management, &planes.lease_clock);
+    assert!(matches!(
+        crate::permissions::revoke_without_device_check(&planes, &rule_id, None).await,
+        Err(StoreError::HandoffOutstanding)
+    ));
+
+    moves_to(&desk, &Value::Null).await;
+    put_aside(&planes, &row_id(1, 0), everywhere()).await;
+    moves_to(&desk, &json!(FLEET)).await;
+    let done = desk.grants.unconfirmed_removal().unwrap();
+    assert!(desk.grants.revoke_drain.ready());
+
+    let empty = FakeBus::default();
+    empty.fail_confirmation(true);
+    assert!(!empty.step(stores).await);
+    assert!(
+        empty.calls().is_empty(),
+        "published before the withdrawn Send returned"
+    );
+    drop(outstanding);
+    assert!(!empty.step(stores).await);
+    assert_eq!(empty.calls(), ["publish"]);
+    assert_eq!(
+        desk.grants.unconfirmed_removal().unwrap().revoke_id,
+        done.revoke_id
+    );
+
+    empty.fail_confirmation(false);
+    assert!(empty.step(stores).await);
+    assert_eq!(empty.calls(), ["publish", "publish", "published"]);
+    assert_eq!(empty.confirms()[0]["fleet_revoke"], json!(done.record));
+    assert!(desk.grants.unconfirmed_removal().is_none());
+}
+
 /// The reader as the module runs it: after a start, what a person allowed on a card counts
 /// only once the queue is empty.
 #[tokio::test]
@@ -620,11 +813,13 @@ async fn the_same_row_from_two_groups_is_confirmed_with_the_removal_for_the_revi
 async fn a_removal_that_cant_be_written_is_confirmed_without_one() {
     let desk = Desk::ready().await;
     moves_to(&desk, &Value::Null).await;
-    let reply = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
-    assert_eq!(reply["outcome"], "not_found");
-    assert_eq!(reply.get("fleet_revoke"), None);
-    assert_eq!(reply.get("fleet_error"), None);
-    assert_eq!(saved(&desk).get("wished_removals"), None);
+    for _ in 0..2 {
+        let reply = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
+        assert_eq!(reply["outcome"], "not_found");
+        assert_eq!(reply.get("fleet_revoke"), None);
+        assert_eq!(reply.get("fleet_error"), None);
+        assert_eq!(saved(&desk).get("wished_removals"), None);
+    }
 }
 
 /// The person asks for a removal on all computers, and the permission is already gone here.

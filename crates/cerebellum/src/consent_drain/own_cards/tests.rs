@@ -478,7 +478,7 @@ async fn a_yes_waits_until_the_removals_are_read_and_a_no_doesnt() {
 
     tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
     assert_eq!(computer.approvals.opened(Caller::Module), looks);
-    removals.finish_for_test();
+    crate::grant_revokes::tests::read_empty_queue(planes.management.agent_grants()).await;
     all_acknowledged(&computer.approvals).await;
     assert_eq!(saves.saved(), ["el_1"]);
 }
@@ -510,7 +510,7 @@ async fn a_removal_that_comes_after_an_older_yes_was_read_wins() {
 
     computer.pass(MINUTE);
     grants.revoke_matching(grants.now_ms(), |_| true).unwrap();
-    grants.revoke_drain.finish_for_test();
+    crate::grant_revokes::tests::read_empty_queue(grants).await;
     all_acknowledged(&computer.approvals).await;
     assert_eq!(allowed(&planes), []);
     assert!(!computer.saved_grants().contains(EDITOR));

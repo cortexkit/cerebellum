@@ -252,7 +252,7 @@ async fn a_removal_on_the_page_during_the_handover_is_unconfirmed_until_mail_has
         // It allows nothing more.
         let rules = f.planes.management.abilities.email_rules.shared_rules();
         assert!(rules.allows().await.is_empty(), "{time}");
-        let feed = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &id);
+        let feed = crate::module_runtime::revokes::mail_test_feed::deliver(&f.planes, &id);
         assert!(feed.await.is_none(), "{time}: confirmed during the send");
         let everywhere = everywhere(&f).await;
         assert!(
@@ -276,7 +276,7 @@ async fn a_removal_on_the_page_during_the_handover_is_unconfirmed_until_mail_has
     let (_, removal) = everywhere(&f).await.unwrap();
     assert!(removal.is_some());
     // The feed hears what the request did, as for a rule of this computer.
-    let confirmation = crate::grant_revokes::mail_test_feed::revoke(&f.planes, &id).await;
+    let confirmation = crate::module_runtime::revokes::mail_test_feed::revoke(&f.planes, &id).await;
     assert_eq!(confirmation["outcome"], "revoked");
     assert_eq!(revoke(&f, &id).await, json!({"outcome": "not_found"}));
 }
@@ -293,7 +293,7 @@ async fn health_says_that_a_removal_waits_for_mail_and_only_as_long_as_it_does()
     reached(&paused).await;
     let drain = &f.planes.management.agent_grants().revoke_drain;
     drain.begin();
-    let deliver = || crate::grant_revokes::mail_test_feed::deliver(&f.planes, &id);
+    let deliver = || crate::module_runtime::revokes::mail_test_feed::deliver(&f.planes, &id);
     assert!(deliver().await.is_none());
     let (said, sentence) = drain.health_message().unwrap();
     assert_eq!(sentence, Sentence::EmailStillHandedOver);

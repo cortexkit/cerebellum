@@ -406,8 +406,8 @@ fn is_unread(store: &AgentGrants, row: AgentGrant, at: Moment) -> bool {
 }
 
 /// Every kind of answer that lasts, whoever applies it.
-#[test]
-fn while_removals_wait_in_the_queue_no_answer_writes_a_row() {
+#[tokio::test]
+async fn while_removals_wait_in_the_queue_no_answer_writes_a_row() {
     let computer = Computer::new();
     let store = computer.start();
     let at = computer.next();
@@ -432,7 +432,7 @@ fn while_removals_wait_in_the_queue_no_answer_writes_a_row() {
             assert!(is_unread(&store, timed, at), "{subject:?}");
         }
         assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), []);
-        store.revoke_drain.queue_was_read();
+        crate::grant_revokes::tests::read_empty_queue(&store).await;
         let raised = Raised::AfterRemovals(0);
         assert!(answer(&store, row, at, raised), "{subject:?}");
         store.revoke_matching(store.now_ms(), |_| true).unwrap();

@@ -604,7 +604,8 @@ async fn a_withdrawal_removes_the_text_and_is_answered_before_that() {
                     .unwrap();
             }
             _ => {
-                let confirmed = crate::grant_revokes::mail_test_feed::revoke(&f.planes, &rule);
+                let confirmed =
+                    crate::module_runtime::revokes::mail_test_feed::revoke(&f.planes, &rule);
                 assert_eq!(confirmed.await["outcome"], "revoked");
             }
         }

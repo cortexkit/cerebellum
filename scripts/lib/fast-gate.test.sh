@@ -248,7 +248,10 @@ crates/cerebellum/src/email_rules.rs browser_own_golden browser_session_wire con
 crates/cerebellum/src/fleet_permissions/budgets.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/fleet_permissions/operations.rs conformance it
 crates/cerebellum/src/fleet_permissions/route.rs conformance it
+crates/cerebellum/src/grant_revokes/tests.rs conformance it
+crates/cerebellum/src/grant_revokes/transport.rs conformance it
 crates/cerebellum/src/health_sentences.rs conformance it
+crates/cerebellum/src/module_runtime/revokes.rs conformance it
 crates/cerebellum/src/permission_scope/dispatch.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/permission_scope/key.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
 crates/cerebellum/src/permissions/revoke.rs browser_own_golden browser_session_wire conformance flow_live it

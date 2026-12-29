@@ -1298,7 +1298,7 @@ mod tests {
             let fixture = Fixture::new(false);
             fixture.grant(subject, None);
             fixture.raised("el_drain_pending");
-            let bus = crate::grant_revokes::tests::offline(&fixture.planes);
+            let bus = crate::module_runtime::revokes::test_feed::offline(&fixture.planes);
             let start = tokio::time::Instant::now();
             let reply = fixture.open().await;
             assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));

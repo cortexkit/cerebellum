@@ -173,7 +173,7 @@ async fn while_removals_wait_a_signed_answer_leaves_no_row_for_30_minutes() {
     assert_eq!(desk.grants.shared_rows().len(), 1);
     assert!(!module.planes.consent.raised(CARD).unwrap().applied);
 
-    desk.grants.revoke_drain.queue_was_read();
+    crate::grant_revokes::tests::read_empty_queue(&desk.grants).await;
     module.consent.feed(json!([given]));
     module.opens_without_a_card(SITE).await;
     assert!(desk.rows_of_this_computer().is_empty());

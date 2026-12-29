@@ -13,6 +13,7 @@ use crate::agent_grants::AppApproval;
 use crate::health_sentences::{Report, Sentence};
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
+pub(crate) mod revokes;
 pub(crate) mod shared_bus;
 
 const STARTUP_WAIT: Duration = Duration::from_secs(5);
@@ -212,9 +213,7 @@ pub(super) async fn run(
         let _shared_permissions = real_module
             .then(|| crate::fleet_permissions::start(Arc::clone(planes.management.agent_grants())));
         #[cfg(not(test))]
-        let _grant_revokes = bus
-            .as_ref()
-            .map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));
+        let _grant_revokes = bus.as_ref().map(|bus| revokes::start(bus.clone(), &planes));
         #[cfg(not(test))]
         let _answers = real_module.then(|| {
             use crate::consent_drain::{arrivals, own_cards};

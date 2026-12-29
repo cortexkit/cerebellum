@@ -27,7 +27,8 @@ async fn withdraw(f: &Fixture, writer: &mpsc::Sender<Frame>, what: &str) {
         "the rule" => {
             let saved = rules(f).await.pop().unwrap();
             let revoked =
-                crate::grant_revokes::mail_test_feed::revoke(&f.planes, &saved.rule_id).await;
+                crate::module_runtime::revokes::mail_test_feed::revoke(&f.planes, &saved.rule_id)
+                    .await;
             assert_eq!(revoked["outcome"], "revoked");
         }
         _ => unreachable!("{what}"),

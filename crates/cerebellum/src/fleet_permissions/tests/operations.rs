@@ -454,8 +454,8 @@ const TROUBLES: [(&str, Trouble); 4] = [
 #[tokio::test]
 async fn a_removal_isnt_answered_while_nobody_can_tell_what_is_there() {
     use crate::browser_standing_grants::RevokeTarget;
-    use crate::grant_revokes::tests::{comes_again, confirmed};
     use crate::management::retained_browser_ops::revoke_rows;
+    use crate::module_runtime::revokes::test_feed::{comes_again, confirmed};
     use crate::permissions::{LIST, RECORD, REVOKE};
     let email = Permission::new(
         2,
@@ -556,7 +556,7 @@ pub(super) fn health(planes: &Planes) -> String {
 /// the person has to learn why their answers don't count.
 #[tokio::test]
 async fn health_says_that_permissions_from_cards_wait_and_why() {
-    use crate::grant_revokes::tests::comes_again;
+    use crate::module_runtime::revokes::test_feed::comes_again;
     const WAITS: &str = "What you allowed on cards doesn't count yet";
     for everywhere in [true, false] {
         let mut desk = Desk::ready().await;
@@ -587,7 +587,7 @@ async fn health_says_that_permissions_from_cards_wait_and_why() {
 /// permission still counts.
 #[tokio::test]
 async fn health_says_when_a_removal_from_the_queue_couldnt_be_saved() {
-    use crate::grant_revokes::tests::{comes_again, confirmed};
+    use crate::module_runtime::revokes::test_feed::{comes_again, confirmed};
     let desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     let planes = planes(&desk);

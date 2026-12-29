@@ -97,7 +97,8 @@ async fn a_block_applied_during_final_read_back_prevents_send_but_keeps_the_mark
 }
 
 async fn revoke_allow_from_feed(f: &Fixture, allow: &str) {
-    let confirmation = crate::grant_revokes::mail_test_feed::revoke(&f.planes, allow).await;
+    let confirmation =
+        crate::module_runtime::revokes::mail_test_feed::revoke(&f.planes, allow).await;
     assert_eq!(confirmation["revoke_id"], "mail-fixture-revoke");
     assert_eq!(confirmation["grant_id"], allow);
     assert_eq!(confirmation["outcome"], "revoked");
@@ -196,7 +197,7 @@ async fn an_unsettled_send_is_reported_uncertain_but_never_confirms_the_revoke()
         // The second delivery finds the rule already gone, and still has to
         // wait for the same outstanding call.
         for delivery in ["first", "second"] {
-            let revoke = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &allow);
+            let revoke = crate::module_runtime::revokes::mail_test_feed::deliver(&f.planes, &allow);
             tokio::pin!(revoke);
             assert!(poll_once(revoke.as_mut()).await.is_pending(), "{delivery}");
             tokio::time::advance(Duration::from_millis(600)).await;
@@ -319,7 +320,7 @@ async fn a_feed_revoke_that_waited_on_a_timed_out_send_is_confirmed_on_the_next_
     tokio::time::timeout(HANG_GUARD, entered.notified())
         .await
         .unwrap();
-    let first = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &allow);
+    let first = crate::module_runtime::revokes::mail_test_feed::deliver(&f.planes, &allow);
     tokio::pin!(first);
     assert!(poll_once(first.as_mut()).await.is_pending());
     release.send(()).unwrap();
@@ -343,7 +344,7 @@ async fn a_rule_removed_by_the_feed_stays_listed_but_covers_no_new_send() {
     tokio::time::timeout(HANG_GUARD, entered.notified())
         .await
         .unwrap();
-    let first = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &allow).await;
+    let first = crate::module_runtime::revokes::mail_test_feed::deliver(&f.planes, &allow).await;
     assert_eq!(first, None);
     assert_eq!(
         rules.list_for_permissions(Some(AGENT)).await.unwrap(),

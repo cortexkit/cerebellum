@@ -229,7 +229,7 @@ async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting(
         Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
         grants.clone(),
     ));
-    let bus = crate::grant_revokes::tests::offline(&planes);
+    let bus = crate::module_runtime::revokes::test_feed::offline(&planes);
     let started = tokio::time::Instant::now();
     assert!(grants
         .require(&from_setting, &consent, &cancel)
@@ -304,7 +304,7 @@ async fn whole_computer_takeover_reasks_while_the_revoke_drain_is_pending() {
         Arc::new(crate::computer_capability::apps::PlatformResolver::new()),
         grants.clone(),
     ));
-    let reader = crate::grant_revokes::tests::offline(&planes);
+    let reader = crate::module_runtime::revokes::test_feed::offline(&planes);
     let start = tokio::time::Instant::now();
     let cancel = CancelHandle::pending();
     let answer = async {
