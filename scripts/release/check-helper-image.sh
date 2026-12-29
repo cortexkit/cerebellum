@@ -50,17 +50,17 @@ def exact_allowlist(pin, observed, where):
         raise Refusal(f"{where}: does not match {pin.name}\n{diff}")
 
 
-def check_cargo_tree(role):
+def check_cargo_tree(role, target):
     packages = output("cargo", "tree", "--locked", "-p", f"cerebellum-ability-{role}",
-                      "--target", "aarch64-apple-darwin", "-e", "normal", "--prefix", "none",
+                      "--target", target, "-e", "normal", "--prefix", "none",
                       "--format", "{p}", "--color", "never").decode().splitlines()
     # Keep names, versions and non-workspace origins. Strip only Cargo's
     # repeated-edge marker, and from this repository's own packages the absolute part
     # of the path and the version, which changes with every release.
     own = re.compile(r"^(\S+) v\S+ \(" + re.escape(f"{ROOT}/"))
     observed = sorted({own.sub(r"\1 (", line.removesuffix(" (*)")) for line in packages})
-    exact_allowlist(HERE / f"helper-cargo-tree-{role}.txt", observed, "Darwin Cargo tree")
-    print(f"helper Cargo tree: {role} matches the Darwin allowlist")
+    exact_allowlist(HERE / f"helper-cargo-tree-{role}.txt", observed, f"{target} Cargo tree")
+    print(f"helper Cargo tree: {role} for {target} matches the Darwin allowlist")
 
 
 class UniqueKeys(dict):
@@ -164,7 +164,8 @@ def check_image(binary, role, signed):
 
 def main(args):
     if len(args) == 2 and args[0] == "--cargo-tree" and args[1] in ROLES:
-        check_cargo_tree(args[1])
+        for target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
+            check_cargo_tree(args[1], target)
         return 0
     signed = args[:1] != ["--unsigned"]
     if not signed:

@@ -143,6 +143,7 @@ PY
     # Both workflows use this mapping, including for cross-architecture trailer checks.
     jq -nc '{include: [
       {platform:"darwin-arm64", os:"darwin", runner:"macos-latest", target:"aarch64-apple-darwin"},
+      {platform:"darwin-x64", os:"darwin", runner:"macos-15-intel", target:"x86_64-apple-darwin"},
       {platform:"linux-x64", os:"linux", runner:"ubuntu-24.04", target:"x86_64-unknown-linux-gnu"},
       {platform:"linux-arm64", os:"linux", runner:"ubuntu-24.04-arm", target:"aarch64-unknown-linux-gnu"},
       {platform:"windows-x64", os:"windows", runner:"windows-latest", target:"x86_64-pc-windows-msvc"},
