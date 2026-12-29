@@ -879,7 +879,10 @@ fn the_live_store_reservation_survives_until_the_last_owner_drops() {
 #[test]
 fn a_catalog_owner_cannot_be_substituted_after_startup() {
     use crate::ability_catalog::reconcile::resolve::ReadOffers;
-    use crate::ability_catalog::reconcile::{tests::Home, ProductionCatalog};
+    use crate::ability_catalog::reconcile::{
+        tests::{Home, ROOT},
+        ProductionCatalog,
+    };
 
     static SLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let grants = Arc::new(AbilityGrants {
@@ -890,10 +893,10 @@ fn a_catalog_owner_cannot_be_substituted_after_startup() {
     let wrong_home = Home::new();
     let wrong = wrong_home.load();
     let right = home.load_for(Arc::clone(&grants));
-    let lookup = |serving| {
+    let lookup = |serving: Option<&crate::ability_catalog::reconcile::Serving<'_>>| {
         grants.resolve_named_read(
             AGENT,
-            ABILITY,
+            ROOT,
             serving,
             ReadOffers::new(&[], grants.platform()),
             |_| panic!("a lookup without proof must not publish a removal"),
