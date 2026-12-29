@@ -181,9 +181,6 @@ impl AgentGrants {
             if waiting && !records.book.awaits_first_book() {
                 self.fleet.first_book.notify_waiters();
             }
-            if waiting && !records.book.awaits_first_book() {
-                self.fleet.first_book.notify_waiters();
-            }
             self.fleet.show_health(&records);
         });
         drop(mail);

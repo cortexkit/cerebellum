@@ -184,6 +184,13 @@ async fn recovery_inventory_is_only_for_the_carrier_and_the_current_hold_and_fle
         )
     );
 
+    desk.devices.go_silent();
+    desk.hear().await;
+    refused(ask(route("callosum"), HOLD, FLEET).await, "hold_unknown");
+    desk.devices.say(|book| book["hold"] = json!(HOLD));
+    desk.hear().await;
+    assert_eq!(ask(route("callosum"), HOLD, FLEET).await.1, reply);
+
     // A book that omits the fleet leaves the last known hold intact, but isn't
     // authoritative for handing the inventory to that fleet.
     desk.devices.say(|book| {
