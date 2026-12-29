@@ -7,11 +7,11 @@ use cerebellum_core::identity::PairedDevice;
 
 use crate::{
     ability_grants::{
-        card_picks::{OfferedPicks, Target},
+        card_picks::{OfferedPicks, PickOption, Target},
         card_text::{SectionKind, ALL_CHATS},
-        GrantRow, Picks,
+        GrantRow, Picks, Reach,
     },
-    removal_reports::{By, Place, Pressed, Report},
+    removal_reports::{By, Place, Pressed, Report, SavePress, SavePressed, SaveRows},
     AcceptedBindFacts, Planes,
 };
 
@@ -148,16 +148,223 @@ fn bounded(title: &str, names: &[String], unnamed: usize, keep_first: bool) -> O
     Some(format!("{title}: {fallback}"))
 }
 
-/// Compare against the row that the checked save would replace. The offer is
-/// only a source of labels; a missing option still counts as a removed pick.
-/// Messages labels can name people, so use only the saved and retained picks.
-pub(super) fn reduction(
+#[derive(Default)]
+struct Counts {
+    groups: Vec<(&'static str, usize)>,
+    all_chats: bool,
+}
+
+impl Counts {
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty() && !self.all_chats
+    }
+
+    fn add(&mut self, noun: &'static str) {
+        if let Some((_, count)) = self.groups.iter_mut().find(|(kind, _)| *kind == noun) {
+            *count += 1;
+        } else {
+            self.groups.push((noun, 1));
+        }
+    }
+
+    fn line(self, title: &str) -> Option<String> {
+        let mut pieces: Vec<_> = self
+            .all_chats
+            .then(|| ALL_CHATS.to_owned())
+            .into_iter()
+            .collect();
+        pieces.extend(
+            self.groups
+                .into_iter()
+                .map(|(noun, n)| super::chosen::number(noun, n)),
+        );
+        if pieces.is_empty() {
+            return None;
+        }
+        let title = clean(title).unwrap_or_else(|| "Ability".into());
+        let counts = super::chosen::listed(pieces);
+        let counts = truncate(&counts, SCOPE_LABEL_BYTES - 2 - "…".len());
+        let title = truncate(&title, SCOPE_LABEL_BYTES - 2 - counts.len());
+        Some(format!("{title}: {counts}"))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    picks: &'a Picks,
+    reach: &'a Reach,
+    acts: bool,
+}
+
+type FindOption<'a> =
+    dyn Fn(&Target) -> Option<(&'a OfferedPicks, &'static str, &'a PickOption)> + 'a;
+
+fn missing<'a, 'b>(
+    source: &'a [String],
+    other: &'b [String],
+) -> impl Iterator<Item = &'a String> + use<'a, 'b> {
+    source
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, id)| (!other.contains(id) && !source[..i].contains(id)).then_some(id))
+}
+
+/// Compare both directions using the same effective coverage. An option that
+/// disappeared from the offer still counts; it just has no label or known parent.
+fn difference(
+    source: Scope<'_>,
+    other: Option<Scope<'_>>,
+    option: &FindOption<'_>,
+    mut legacy: Option<&mut Removed>,
+) -> Counts {
+    let label =
+        |target: &Target| option(target).and_then(|(_, _, item)| clean(item.label.english()));
+    let mut counts = Counts::default();
+    for (from, to, noun, target) in [
+        (
+            &source.picks.apps,
+            other.map_or(&[][..], |scope| scope.picks.apps.as_slice()),
+            "app",
+            Target::App as fn(String) -> Target,
+        ),
+        (
+            &source.picks.sites,
+            other.map_or(&[][..], |scope| scope.picks.sites.as_slice()),
+            "site",
+            Target::Site,
+        ),
+    ] {
+        for id in missing(from, to) {
+            counts.add(noun);
+            if let Some(removed) = &mut legacy {
+                removed.add(label(&target(id.clone())), noun);
+            }
+        }
+    }
+    for (key, from) in &source.picks.stores {
+        let to = other
+            .and_then(|scope| scope.picks.stores.get(key))
+            .map_or(&[][..], Vec::as_slice);
+        let Some(token) = Token::parse(key) else {
+            for _ in missing(from, to) {
+                counts.add("choice");
+                if let Some(removed) = &mut legacy {
+                    removed.add(None, "choice");
+                }
+            }
+            continue;
+        };
+        let covering = token.info().scope_check.covering_id();
+        if covering.is_some_and(|all| to.iter().any(|id| id == all)) {
+            continue;
+        }
+        if token == Token::Messages {
+            counts.all_chats = covering.is_some_and(|all| from.iter().any(|id| id == all));
+            let count = if counts.all_chats {
+                0
+            } else {
+                missing(from, to).count()
+            };
+            for _ in 0..count {
+                counts.add("chat");
+            }
+            if let Some(removed) = &mut legacy {
+                removed.chats = if counts.all_chats {
+                    Some(ALL_CHATS.into())
+                } else {
+                    (count > 0).then(|| super::chosen::number("chat", count))
+                };
+            }
+            continue;
+        }
+        for id in missing(from, to) {
+            let target = Target::Store {
+                token,
+                id: id.clone(),
+            };
+            let parent = option(&target).and_then(|(offer, section, item)| {
+                let parent = offer.covered_by(section, &item.id)?;
+                match offer.target(section, parent) {
+                    Some(Target::Store { id, .. }) => Some(id),
+                    _ => None,
+                }
+            });
+            if parent.is_some_and(|id| from.contains(id) || to.contains(id)) {
+                continue;
+            }
+            counts.add(match token {
+                Token::Calendar => "calendar",
+                Token::Reminders => "reminder list",
+                Token::Contacts => "contact group",
+                Token::Mail if cerebellum_ability::mailboxes::is_account_id(id) => "mail account",
+                Token::Mail => "mailbox",
+                Token::Messages => unreachable!("chats are counted separately"),
+            });
+            if let Some(removed) = &mut legacy {
+                removed.add(
+                    label(&target),
+                    &SectionKind::Store(token).text().item_noun.english(),
+                );
+            }
+        }
+    }
+    if source.picks.mail_address.as_ref().is_some_and(|address| {
+        !other
+            .and_then(|scope| scope.picks.mail_address.as_ref())
+            .is_some_and(|after| address.eq_ignore_ascii_case(after))
+    }) {
+        counts.add("email address");
+        if let Some(removed) = &mut legacy {
+            removed.add(None, "email address");
+        }
+    }
+    let mut commands_removed = false;
+    for command in source.reach.app_commands.iter().filter(|_| source.acts) {
+        if !other.is_some_and(|scope| scope.acts && scope.reach.app_commands.contains(command)) {
+            commands_removed = true;
+            counts.add("mail command");
+            if let Some(removed) = &mut legacy {
+                let label = if command.matches(AppCommand::MailSend) {
+                    Some("Send email".into())
+                } else if command.matches(AppCommand::MailCreateDraft) {
+                    Some("Create email drafts".into())
+                } else {
+                    None
+                };
+                removed.add(label, &SectionKind::AppCommands.text().item_noun.english());
+            }
+        }
+    }
+    // Command and watched-address abilities describe their scope in those
+    // units; the general action flag is for other abilities that can act.
+    let general_actions = |scope: Scope<'_>| {
+        scope.acts && scope.reach.app_commands.is_empty() && scope.picks.mail_address.is_none()
+    };
+    if general_actions(source) && !other.is_some_and(general_actions) {
+        counts.add("action");
+    }
+    if source.acts && !other.is_some_and(|scope| scope.acts) && !commands_removed {
+        if let Some(removed) = &mut legacy {
+            removed.add(Some("Press, fill and type".into()), "action");
+        }
+    }
+    counts
+}
+
+pub(super) struct Change {
+    new: bool,
+    given: Option<String>,
+    removed: Option<String>,
+    reduction: Option<String>,
+}
+
+pub(super) fn change(
     title: &str,
-    saved: &GrantRow,
+    saved: Option<&GrantRow>,
     next: &super::AbilityVersion,
     picks: &Picks,
     offer: Option<&OfferedPicks>,
-) -> Option<String> {
+) -> Change {
     let options = offer.map_or_else(Vec::new, OfferedPicks::choice_sections);
     let option = |target: &Target| {
         let offer = offer?;
@@ -169,102 +376,90 @@ pub(super) fn reduction(
                 .map(|option| (offer, section.key, option))
         })
     };
-    let label =
-        |target: &Target| option(target).and_then(|(_, _, item)| clean(item.label.english()));
-    let mut removed = Removed::default();
-    for (before, after, range, target) in [
-        (
-            &saved.picks.apps,
-            &picks.apps,
-            SectionKind::Apps,
-            Target::App as fn(String) -> Target,
-        ),
-        (
-            &saved.picks.sites,
-            &picks.sites,
-            SectionKind::Sites,
-            Target::Site,
-        ),
-    ] {
-        for id in before.iter().filter(|id| !after.contains(id)) {
-            removed.add(
-                label(&target(id.clone())),
-                &range.text().item_noun.english(),
-            );
-        }
+    let before = saved.map(|row| Scope {
+        picks: &row.picks,
+        reach: &row.reach,
+        acts: row.acts_allowed,
+    });
+    let after = Scope {
+        picks,
+        reach: &next.reach,
+        acts: next.acts,
+    };
+    let widened = !difference(after, before, &option, None).is_empty();
+    // History describes the whole saved scope, not just the new picks.
+    let given = widened
+        .then(|| difference(after, None, &option, None).line(title))
+        .flatten();
+    let mut legacy = Removed::default();
+    let removed = before
+        .and_then(|before| difference(before, Some(after), &option, Some(&mut legacy)).line(title));
+    Change {
+        new: saved.is_none(),
+        given,
+        removed,
+        reduction: legacy.line(title),
     }
-    for (key, before) in &saved.picks.stores {
-        let after = picks.stores.get(key).map_or(&[][..], Vec::as_slice);
-        let Some(token) = Token::parse(key) else {
-            for _ in before.iter().filter(|id| !after.contains(id)) {
-                removed.add(None, "choice");
-            }
-            continue;
+}
+
+pub(super) fn report_save<'a>(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    agent_id: &str,
+    changes: impl IntoIterator<Item = (&'a str, Change)>,
+    pressed_at: u64,
+) {
+    let changes: Vec<_> = changes.into_iter().collect();
+    let has_given = changes.iter().any(|(_, change)| change.given.is_some());
+    let mut rows = SaveRows::default();
+    let mut new = false;
+    for (ability, change) in changes {
+        if let Some(label) = change.given {
+            rows.given.push((ability.into(), label));
+            new |= change.new;
+        }
+        // Decide privacy for the whole press before writing either half. An
+        // acknowledgement or an older peer can't make names reappear later.
+        let removed = if has_given {
+            change.removed
+        } else {
+            change.reduction
         };
-        let covering = token.info().scope_check.covering_id();
-        if covering.is_some_and(|all| after.iter().any(|id| id == all)) {
-            continue;
-        }
-        if token == Token::Messages {
-            removed.chats = if covering.is_some_and(|all| before.iter().any(|id| id == all)) {
-                Some(ALL_CHATS.into())
-            } else {
-                let count = before.iter().filter(|id| !after.contains(id)).count();
-                (count > 0).then(|| super::chosen::number("chat", count))
-            };
-            continue;
-        }
-        for id in before.iter().filter(|id| !after.contains(id)) {
-            let target = Target::Store {
-                token,
-                id: id.clone(),
-            };
-            let covered = option(&target).is_some_and(|(offer, section, item)| {
-                offer.covered_by(section, &item.id).is_some_and(|parent| {
-                    matches!(offer.target(section, parent), Some(Target::Store { id, .. }) if after.contains(id))
-                })
-            });
-            if !covered {
-                removed.add(
-                    label(&target),
-                    &SectionKind::Store(token).text().item_noun.english(),
-                );
-            }
+        if let Some(label) = removed {
+            rows.removed.push((ability.into(), label));
         }
     }
-    if let Some(address) = &saved.picks.mail_address {
-        if !picks
-            .mail_address
-            .as_ref()
-            .is_some_and(|after| address.eq_ignore_ascii_case(after))
-        {
-            removed.add(None, "email address");
-        }
-    }
-    let mut commands_removed = false;
-    for command in &saved.reach.app_commands {
-        if !next.acts || !next.reach.app_commands.contains(command) {
-            commands_removed = true;
-            let label = if command.matches(AppCommand::MailSend) {
-                Some("Send email".into())
-            } else if command.matches(AppCommand::MailCreateDraft) {
-                Some("Create email drafts".into())
-            } else {
-                None
-            };
-            removed.add(label, &SectionKind::AppCommands.text().item_noun.english());
-        }
-    }
-    if saved.acts_allowed && !next.acts && !commands_removed {
-        removed.add(Some("Press, fill and type".into()), "action");
-    }
-    removed.line(title)
+    let pressed = match (rows.given.len(), rows.removed.len()) {
+        (0, 0) => return,
+        (0, _) => SavePressed::Reduced,
+        (1, 0) if new => SavePressed::On,
+        (1, 0) => SavePressed::Widened,
+        _ => SavePressed::Changed,
+    };
+    planes.consent_drain.history.append_save(SavePress::new(
+        agent_id,
+        pressed,
+        by(facts, true),
+        pressed_at,
+        rows,
+    ));
+}
+
+#[cfg(test)]
+fn reduction(
+    title: &str,
+    saved: &GrantRow,
+    next: &super::AbilityVersion,
+    picks: &Picks,
+    offer: Option<&OfferedPicks>,
+) -> Option<String> {
+    change(title, Some(saved), next, picks, offer).reduction
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ability_grants::{card_picks, Reach};
+    use crate::ability_grants::{card_picks, AppCommandReach};
     use cerebellum_ability::{page::ScopeChoice, Platform};
 
     #[test]
@@ -304,6 +499,33 @@ mod tests {
             reduction("Mail to one address", &saved, &next, &picks, None).as_deref(),
             Some("Mail to one address: 1 email address")
         );
+    }
+
+    #[test]
+    fn new_action_and_command_scope_uses_units_not_operation_or_choice_names() {
+        let mut saved = GrantRow::for_mail_address("test-agent", "old@example.invalid", "machine");
+        saved.picks.mail_address = None;
+        saved.reach.mail_address = false;
+        saved.picks.apps.push("Synthetic Editor".into());
+        let mut next = super::super::AbilityVersion {
+            ability: saved.ability,
+            reach: saved.reach.clone(),
+            reach_digest: saved.reach_digest,
+            acts: true,
+        };
+        let action = change("Notes", None, &next, &saved.picks, None);
+        assert_eq!(action.given.as_deref(), Some("Notes: 1 app and 1 action"));
+        saved.picks.apps.clear();
+        let spec = AppCommand::MailSend.spec();
+        next.reach.app_commands.push(AppCommandReach {
+            platform: spec.platform.into(),
+            app: spec.app.into(),
+            command: spec.command.into(),
+            operation: "synthetic_operation".into(),
+            outside: spec.outside,
+        });
+        let command = change("Mail", None, &next, &saved.picks, None);
+        assert_eq!(command.given.as_deref(), Some("Mail: 1 mail command"));
     }
 
     #[tokio::test]
@@ -377,5 +599,26 @@ mod tests {
         let bounded = reduction(&long_title, &saved, &next, &picks, Some(&offer)).unwrap();
         assert!(bounded.contains(": 2 chats"), "{bounded}");
         assert!(bounded.len() <= SCOPE_LABEL_BYTES, "{bounded}");
+
+        picks
+            .stores
+            .insert(calendar.into(), vec!["new-calendar".into()]);
+        picks.stores.insert(messages.into(), vec!["all".into()]);
+        let swap = change("Unified Inbox", Some(&saved), &next, &picks, Some(&offer));
+        assert_eq!(
+            swap.given.as_deref(),
+            Some("Unified Inbox: All chats and 1 calendar")
+        );
+        assert_eq!(swap.removed.as_deref(), Some("Unified Inbox: 1 calendar"));
+        let add = change("Unified Inbox", None, &next, &saved.picks, Some(&offer));
+        assert_eq!(
+            add.given.as_deref(),
+            Some("Unified Inbox: 1 calendar and 2 chats")
+        );
+        assert!(add.removed.is_none());
+        let add = change(&"夏".repeat(200), None, &next, &saved.picks, Some(&offer));
+        let label = add.given.unwrap();
+        assert!(label.ends_with(": 1 calendar and 2 chats"));
+        assert!(label.len() <= SCOPE_LABEL_BYTES);
     }
 }

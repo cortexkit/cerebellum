@@ -156,6 +156,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     option_grant: false,
                     own_cards: false,
                     history_removals: Some(false),
+                    history_given: Some(false),
                     card_words: false,
                 }),
                 "answer-uptime-only" => test_answer_uptime(),
@@ -194,6 +195,8 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
             .map(|expected: CingulateFeatures| CingulateFeatures {
                 // Only an entry of Approvals can say no to it.
                 history_removals: (!matches!(mode, "no-cingulate-entry" | "other-module"))
+                    .then_some(false),
+                history_given: (!matches!(mode, "no-cingulate-entry" | "other-module"))
                     .then_some(false),
                 ..expected
             }),
@@ -341,6 +344,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             option_grant: false,
             own_cards: false,
             history_removals: Some(false),
+            history_given: Some(false),
             card_words: false,
         }),
         false,
@@ -368,6 +372,7 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             option_grant: false,
             own_cards: false,
             history_removals: Some(false),
+            history_given: Some(false),
             card_words: false,
         }),
         true,

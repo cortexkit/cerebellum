@@ -140,6 +140,7 @@ impl ScriptedCingulate {
             option_grant: false,
             own_cards: false,
             history_removals: Some(false),
+            history_given: Some(false),
             card_words: false,
         }));
         service

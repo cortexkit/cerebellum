@@ -139,6 +139,17 @@ async fn mail_layers_settings_grants_match_the_wire_samples() {
         } else {
             assert_eq!(reply, json!({"result":{"state":"granted"}}));
             assert_eq!(row.unwrap().picks.stores[Token::Mail.as_str()], stored);
+            let history = f.planes.consent_drain.history.pending_for_test();
+            let [given] = history.as_slice() else {
+                panic!("expected one on report")
+            };
+            let label = match case {
+                "grant-account-and-junk" => "Mail: 1 mail account and 1 mailbox",
+                "grant-one-box" => "Mail: 1 mailbox",
+                _ => "Mail: 1 mail account",
+            };
+            assert_eq!(given["pressed"], "ability_on");
+            assert_eq!(given["rows"][0]["scope_label"], label);
         }
     }
     f.set_earlier_macos_grant(Token::Mail, &[INBOX, GOOGLE_INBOX]);
@@ -146,6 +157,45 @@ async fn mail_layers_settings_grants_match_the_wire_samples() {
     let old = choices(&f, "choices-earlier-grant").await;
     assert_eq!(old["picks"]["mailbox"], json!([google, inbox]));
     assert_eq!(fs::read(f.journal().join(STORE_FILE)).unwrap(), before);
+}
+
+#[tokio::test]
+async fn history_uses_account_units_and_treats_an_excluded_mailbox_as_separate() {
+    for (before, removed) in [(&[INBOX][..], false), (&[INBOX, JUNK][..], true)] {
+        let f = Fixture::on(Platform::MacOs, listing());
+        let offer = choices(&f, "choices").await;
+        f.set_earlier_macos_grant(Token::Mail, before);
+        let account = option(&offer, "iCloud · all mailboxes except Junk, Spam and Trash");
+        let picks = json!({"ability":MAIL,"reach_digest":offer["reach_digest"], "picks":{"mailbox":[account]}});
+        assert_eq!(
+            super::history_reports::grant(&f, 20, picks).await["result"]["state"],
+            "granted"
+        );
+        let history = f.planes.consent_drain.history.pending_for_test();
+        assert_eq!(history.len(), if removed { 2 } else { 1 });
+        assert_eq!(history[0]["rows"][0]["scope_label"], "Mail: 1 mail account");
+        if removed {
+            assert_eq!(history[0]["pressed"], "ability_changed");
+            assert_eq!(history[1]["pressed"], "ability_changed");
+            assert_eq!(history[1]["rows"][0]["scope_label"], "Mail: 1 mailbox");
+        } else {
+            assert_eq!(history[0]["pressed"], "ability_widened");
+        }
+        let bytes =
+            fs::read_to_string(f.home.path().join("removal-reports/save-presses.json")).unwrap();
+        for secret in [
+            INBOX,
+            JUNK,
+            ICLOUD,
+            account,
+            "Junk",
+            "iCloud",
+            "ada@icloud.test",
+        ] {
+            assert!(!bytes.contains(secret));
+            assert!(!history.iter().any(|half| half.to_string().contains(secret)));
+        }
+    }
 }
 
 fn large_listing() -> Vec<ScopeChoice> {

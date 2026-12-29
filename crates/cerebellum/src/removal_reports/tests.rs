@@ -5,6 +5,8 @@ use std::{fs, sync::Arc};
 use super::*;
 use crate::cingulate_client::{features::CingulateFeatures, Reply, ScriptedCingulate};
 
+mod saves;
+
 const NOW: u64 = 1798355500000;
 const AGE: u64 = 30 * 24 * 60 * 60 * 1000;
 const FILE: &str = "removal-reports/removal-reports.json";

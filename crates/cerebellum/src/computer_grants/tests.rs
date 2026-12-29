@@ -248,6 +248,7 @@ impl CingulateRoute for ServiceRoute {
             option_grant: false,
             own_cards: false,
             history_removals: None,
+            history_given: None,
             card_words: false,
         })
     }

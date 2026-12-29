@@ -43,6 +43,8 @@ pub struct CingulateFeatures {
     pub own_cards: bool,
     /// `None` when Approvals has no entry, not when it has an older entry.
     pub history_removals: Option<bool>,
+    /// `None` when Approvals' declaration is unavailable; keep pending reports.
+    pub history_given: Option<bool>,
     /// A card can carry the facts of its texts beside the English, from which the
     /// apps make the sentences in the person's language.
     pub card_words: bool,
@@ -68,6 +70,7 @@ pub(crate) fn test_answer_uptime() -> Option<CingulateFeatures> {
     Some(CingulateFeatures {
         answer_uptime: true,
         history_removals: Some(false),
+        history_given: Some(false),
         ..Default::default()
     })
 }
@@ -79,6 +82,12 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         return None;
     };
     let provides = |capability: &str| provides(&modules, "cingulate", capability);
+    let history = |capability| {
+        modules
+            .iter()
+            .any(|entry| entry.module_id == "cingulate")
+            .then(|| provides(capability))
+    };
     Some(CingulateFeatures {
         option_group: provides("consent-option-group/v1"),
         single_use: provides("consent-single-use/v1"),
@@ -95,10 +104,8 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         permissions_sign: provides("permissions-sign/v1"),
         option_grant: provides("option-grant/v1"),
         own_cards: provides("consent-own-cards/v1"),
-        history_removals: modules
-            .iter()
-            .any(|entry| entry.module_id == "cingulate")
-            .then(|| provides("history-removals/v1")),
+        history_removals: history("history-removals/v1"),
+        history_given: history("history-given/v1"),
         card_words: provides("card-words/v1"),
     })
 }
@@ -269,6 +276,19 @@ mod tests {
         assert_eq!(read("cingulate", &["history-removals/v10"]), Some(false));
         assert_eq!(read("cingulate", &[]), Some(false));
         assert_eq!(read("unrelated", &["history-removals/v1"]), None);
+    }
+
+    #[test]
+    fn history_given_requires_its_own_exact_approvals_declaration() {
+        let read = |module, names: &[&str]| from_catalog(&catalog(module, names)).unwrap();
+        let given = read("cingulate", &["history-given/v1"]);
+        assert_eq!(given.history_given, Some(true));
+        assert_eq!(given.history_removals, Some(false));
+        let old = read("cingulate", &["history-removals/v1", "history-given/v10"]);
+        assert_eq!(old.history_given, Some(false));
+        assert_eq!(old.history_removals, Some(true));
+        assert_eq!(read("unrelated", &["history-given/v1"]).history_given, None);
+        assert!(from_catalog(b"no reply").is_none());
     }
 
     #[test]

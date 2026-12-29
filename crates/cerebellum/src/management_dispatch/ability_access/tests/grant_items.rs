@@ -247,6 +247,7 @@ fn assert_nothing_saved(f: &Fixture, abilities: &[&str]) {
     assert_eq!(rows(f, abilities), vec![false; abilities.len()]);
     assert_eq!(f.store().save_count(), 0);
     assert!(notices(f).is_empty());
+    assert!(f.planes.consent_drain.history.pending_for_test().is_empty());
 }
 
 #[tokio::test]

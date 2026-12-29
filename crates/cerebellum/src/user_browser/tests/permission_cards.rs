@@ -1365,6 +1365,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         option_grant: false,
         own_cards: false,
         history_removals: None,
+        history_given: None,
         card_words: false,
     }));
     fixture
