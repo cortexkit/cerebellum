@@ -66,7 +66,7 @@ impl Known {
 
 struct World {
     _home: Home,
-    install: Arc<Reconciler>,
+    install: Loaded,
     planes: Planes,
     name: &'static str,
 }
@@ -170,7 +170,7 @@ fn saved(install: &Reconciler, name: &str) -> [bool; 2] {
 }
 
 /// Check that each lost permission, and no other, was announced as off.
-fn assert_announced(install: &Reconciler, name: &str, still_saved: [bool; 2]) {
+fn assert_announced(install: &Loaded, name: &str, still_saved: [bool; 2]) {
     let off: Vec<_> = [AGENT, OTHER]
         .into_iter()
         .zip(still_saved)

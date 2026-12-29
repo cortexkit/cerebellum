@@ -218,7 +218,7 @@ impl Rig {
         install.set_host_reviewed(true);
         Self {
             home,
-            install,
+            install: install.install,
             peer,
             sent,
         }
@@ -369,7 +369,8 @@ async fn lost_set_reply_and_restart() {
     rig.install = rig
         .home
         .try_load_with_opener(crate::ability::platform(), Arc::new(rig.peer.clone()))
-        .unwrap();
+        .unwrap()
+        .install;
     let (task, _bus) = rig.start_isolated_watch("after restart").await;
     let sync = rig.report(SYNC).await;
     assert_eq!(sync["users"], json!([{"kind":"agent","id":agent}]));

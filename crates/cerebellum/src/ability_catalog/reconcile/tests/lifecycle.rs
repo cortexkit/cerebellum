@@ -37,7 +37,7 @@ impl CatalogOpener for Offline {
 
 struct Rig {
     planes: Planes,
-    install: Arc<Reconciler>,
+    install: Loaded,
     offline_attempts: Arc<AtomicU64>,
     consent: Arc<ScriptedCingulate>,
 }

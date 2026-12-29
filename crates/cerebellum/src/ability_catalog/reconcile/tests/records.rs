@@ -66,7 +66,7 @@ async fn replay_interrupted(home: &Home, stores: &str) -> Arc<Reconciler> {
 
     let reopened = home.try_load_on(Platform::MacOs).unwrap();
     assert_no_pending(home);
-    reopened
+    reopened.install
 }
 
 /// The row an interrupted update left, whether it reads Messages, and the name

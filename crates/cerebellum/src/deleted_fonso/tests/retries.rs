@@ -35,7 +35,7 @@ async fn while_running(
 
 /// A start of the module with installed abilities.
 fn start_with_abilities(home: &Home, abilities: &Abilities) -> (Planes, Arc<Reconciler>) {
-    let install = abilities.load();
+    let install = abilities.load().install;
     let mut planes = home.start();
     planes.catalog = Some(abilities.consumer(&install));
     (planes, install)
