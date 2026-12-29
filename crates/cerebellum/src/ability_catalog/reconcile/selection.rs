@@ -155,7 +155,7 @@ impl Reconciler {
         if let Some(reviewed) = *self.host_review_override.lock().unwrap() {
             return reviewed;
         }
-        crate::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some()
+        super::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some()
     }
 
     #[cfg(test)]

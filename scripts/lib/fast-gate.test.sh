@@ -239,7 +239,7 @@ crates/cerebellum-core/src/wall_time.rs browser_own_golden browser_session_wire 
 crates/cerebellum/src/cingulate_daemon.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
 crates/cerebellum/src/ability/choices.rs conformance it mail_privacy
 crates/cerebellum/src/ability_catalog/reader.rs conformance it
-crates/cerebellum/src/ability_catalog/reconcile/mod.rs conformance it
+crates/cerebellum/src/ability_catalog/reconcile/mod.rs browser_own_golden browser_session_wire conformance flow_live it manifest_flag scope_revocation_live shutdown_endings
 crates/cerebellum/src/ability_catalog/reconcile/resolve.rs conformance it
 crates/cerebellum/src/ability_catalog/reconcile/resolve/packaged.rs conformance it
 crates/cerebellum/src/ability_grants/invocation/commit.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy

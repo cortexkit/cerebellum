@@ -14,8 +14,7 @@ use super::{
 };
 use crate::ability_catalog::{
     module_load::read_loadable_package,
-    reader::{CatalogReadRoute, CatalogReader, ReadError},
-    remaining,
+    reader::{remaining, CatalogReadRoute, CatalogReader, ReadError},
     verify::VerifyError,
 };
 

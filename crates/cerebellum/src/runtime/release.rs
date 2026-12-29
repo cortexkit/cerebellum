@@ -3,13 +3,7 @@
 use crate::computer;
 pub use crate::computer::platform::ImmutableReleaseInputs as ComputerReleaseInputs;
 
-/// The revision identifier supplied to this build when compiling the installed ability host.
-pub const ABILITY_PACKAGE_HOST_REVIEW_REVISION: Option<&str> =
-    if cfg!(ability_package_host_reviewed) {
-        option_env!("CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION")
-    } else {
-        None
-    };
+pub use crate::ability_catalog::reconcile::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
 
 /// Collect the release attestations supplied to the compiler and derive the
 /// vocabulary mirrors from their independent checked-in sources.

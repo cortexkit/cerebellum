@@ -321,7 +321,10 @@ async fn catalog_refresh_waits_for_the_card_grant_and_withdrawn_marker_clear() {
 
     let settle = TurnOnSettlement {
         grants: store,
-        resolve: OfferLookup::Live(ReadOffers::new(&[], crate::ability::platform())),
+        resolve: OfferLookup::Live(ReadOffers::new(
+            &[],
+            crate::ability_catalog::reconcile::resolve::platform(),
+        )),
         choices: &sources(&["a"]),
         publish: &|change| {
             assert_eq!(change.agent_id, AGENT);

@@ -27,7 +27,7 @@ impl PackageHealth {
             package: pin.name.clone(),
             version: pin.version.clone(),
             reason,
-            unix_ms: crate::event_publish::unix_now_ms(),
+            unix_ms: cerebellum_core::runtime::clock::wall_clock_ms(),
             diagnostic,
         });
     }

@@ -47,6 +47,15 @@ pub(in crate::ability_catalog) use removal::LEGACY_REMOVAL_GRACE;
 use removal::{DeferredRemovals, LegacyOmissions, UNACKED_REMOVALS};
 use snapshot::PublishedSnapshot;
 
+/// Identifies the review that allows this build to run installed abilities.
+/// Without it, the host refuses to run them.
+pub const ABILITY_PACKAGE_HOST_REVIEW_REVISION: Option<&str> =
+    if cfg!(ability_package_host_reviewed) {
+        option_env!("CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION")
+    } else {
+        None
+    };
+
 const MALFORMED: &str = "ability_install_generation_malformed";
 const BLOCKED: &str = "activation_blocked";
 const UNAVAILABLE: &str = "unavailable";
