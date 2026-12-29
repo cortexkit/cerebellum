@@ -103,7 +103,7 @@ impl Store {
                 reports,
             })
             .expect("queued reports always serialize");
-            let _ = crate::private_content::write_atomically(path, &bytes);
+            let _ = cerebellum_core::file_replace::write_atomically(path, &bytes);
         }
     }
 }

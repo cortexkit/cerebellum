@@ -353,6 +353,7 @@ permission_source_origins = {
     "fleet_permissions/route.rs": ("fleet_permissions/operations.rs",),
     "health_sentences.rs": ("deleted_fonso.rs",),
     "management.rs": ("browser_consent.rs",),
+    "permission_cards.rs": ("user_browser.rs",),
     "permission_scope/dispatch.rs": ("permission_scope.rs",),
     "permission_scope/key.rs": ("scope_watch.rs",),
     "permission_scope/correlations.rs": ("scope_watch.rs", "wire.rs"),

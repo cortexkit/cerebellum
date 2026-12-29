@@ -267,6 +267,7 @@ crates/cerebellum/src/fleet_permissions/operations.rs conformance it
 crates/cerebellum/src/fleet_permissions/route.rs conformance it
 crates/cerebellum/src/grant_revokes.rs conformance flow_live it
 crates/cerebellum/src/grant_revokes/tests.rs conformance flow_live it
+crates/cerebellum/src/permission_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/grant_revokes/transport.rs conformance flow_live it
 crates/cerebellum/src/health_sentences.rs conformance it
 crates/cerebellum/src/management.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live

@@ -158,7 +158,7 @@ impl EndedFile {
                 agents,
             };
             let bytes = serde_json::to_vec_pretty(&saved)?;
-            crate::private_content::write_atomically(path, &bytes)?;
+            cerebellum_core::file_replace::write_atomically(path, &bytes)?;
             agents = saved.agents;
         }
         self.settled = agents;
