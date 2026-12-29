@@ -134,22 +134,22 @@ impl FleetIdentity {
     /// Agents and Projects that knows only this Fonso, for the tests of sending email.
     #[cfg(all(test, app_commands_reviewed))]
     pub(crate) fn naming(agent_id: &str, name: &str) -> Self {
-        use crate::login_capture::vault::{BoxFuture, VaultReachError, VaultRoute};
+        use cerebellum_core::peer_route::{BoxFuture, ReachError, Route};
 
         #[derive(Clone)]
         struct Fleet(Vec<u8>);
 
         impl Opener for Fleet {
-            fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
-                Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn VaultRoute>) })
+            fn open(&self) -> BoxFuture<'_, Result<Box<dyn Route>, ReachError>> {
+                Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn Route>) })
             }
         }
 
-        impl VaultRoute for Fleet {
+        impl Route for Fleet {
             fn call<'a>(
                 &'a mut self,
                 _request: &'a [u8],
-            ) -> BoxFuture<'a, Result<Vec<u8>, VaultReachError>> {
+            ) -> BoxFuture<'a, Result<Vec<u8>, ReachError>> {
                 Box::pin(async { Ok(self.0.clone()) })
             }
         }

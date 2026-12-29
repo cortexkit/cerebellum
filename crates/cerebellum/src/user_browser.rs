@@ -1107,11 +1107,6 @@ fn invalid(field: &str, reason: &str) -> Value {
 /// An unanswered user-browser site card chooses `deny`.
 const SITE_DENY: &str = "deny";
 
-/// A legacy card offered reversible changes even when a read raised the card.
-pub(crate) fn site_grant_tier(tier: u8) -> u8 {
-    tier.max(authorization::MUTATE_REVERSIBLE)
-}
-
 /// The refusal when the site card ended without an answer, or could not be
 /// raised. The reason stays `consent_unavailable` whatever the ending; when no
 /// card could be raised at all, `detail.reason` names why, as the other

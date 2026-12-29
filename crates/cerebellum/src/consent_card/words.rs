@@ -417,7 +417,7 @@ fn moment(at: &SystemTime) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let full = crate::browser_session::render_rfc3339_millis(*at);
+    let full = cerebellum_core::wall_time::render_rfc3339_millis(*at);
     let written = || {
         let (day, time) = full.split_once('T')?;
         let mut parts = day.split('-');

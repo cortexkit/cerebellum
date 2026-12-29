@@ -408,7 +408,7 @@ pub fn this_machine_uuid() -> Option<String> {
 /// the computer. Changing this ends every saved permission.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn installation_identity(system_id: &str) -> String {
-    crate::custody::sha256_hex(
+    cerebellum_core::artifact_bytes::sha256_hex(
         format!("cortexkit cerebellum permissions/v1\0{system_id}").as_bytes(),
     )
 }

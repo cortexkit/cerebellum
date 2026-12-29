@@ -223,14 +223,13 @@ impl From<StoreError> for SettleError {
 impl TurnOnSettlement<'_> {
     /// Drain from the raising session before an attended call looks up its
     /// grant. Other calls use the ordinary drain without an ability adapter.
-    pub async fn drain_before_lookup(
+    pub(crate) async fn drain_before_lookup(
         &self,
         drain: &ConsentDrain,
         desk: &ConsentDesk,
         live: &LiveCall,
-        calls: Option<&crate::journal::call_records::CallRecords>,
+        calls: Option<&dyn crate::cingulate_client::desk::CardRecords>,
     ) -> Result<DrainReport, Ending> {
-        let calls = calls.map(|calls| calls as &dyn crate::cingulate_client::desk::CardRecords);
         drain.run_with_ability(desk, live, calls, Some(self)).await
     }
 

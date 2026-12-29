@@ -512,7 +512,7 @@ impl Call<'_, '_> {
                     self.planes.consent_drain,
                     self.planes.consent,
                     live,
-                    Some(self.planes.calls),
+                    Some(self.planes.calls.as_ref()),
                 )
                 .await
                 .map_err(desk_failure)?;

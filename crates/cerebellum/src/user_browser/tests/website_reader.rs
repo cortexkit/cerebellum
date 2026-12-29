@@ -95,7 +95,7 @@ pub(super) fn legacy_card(
     .unwrap();
     let intent = card.lifecycle.user_browser_grant.as_mut().unwrap();
     intent.severity = Severity::new(
-        site_grant_tier(demand.tier),
+        crate::permission_cards::site_grant_tier(demand.tier),
         demand.credential,
         demand.financial,
     );

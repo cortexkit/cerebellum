@@ -5,6 +5,11 @@ use crate::authorization::{HazardClass, Severity};
 use crate::website_grants::{offered_browser_grant_choices, BrowserGrantChoice};
 use std::collections::BTreeSet;
 
+/// Older Chrome cards offered reversible changes even for a request to read a page.
+pub(crate) fn site_grant_tier(tier: u8) -> u8 {
+    tier.max(crate::authorization::MUTATE_REVERSIBLE)
+}
+
 /// Strip grant details from every reply while the store is fenced. Only replies
 /// with structural grant or consent markers get the shared recovery remedy.
 /// Returns whether the recovery remedy was applied.
@@ -359,7 +364,7 @@ pub(crate) mod website_subject {
             {
                 return Err(InvalidFrozenWebsiteOffer);
             }
-            severity.tier = crate::user_browser::site_grant_tier(severity.tier);
+            severity.tier = site_grant_tier(severity.tier);
             if severity != retained_site.severity || hazards != retained_site.hazards {
                 return Err(InvalidFrozenWebsiteOffer);
             }
