@@ -249,7 +249,7 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 - **Sites that aren't on the public internet**, such as addresses on your local network, which always need an approval for that exact site. In the Fonso's own browser there is one exception: a page shown inside another page comes with the site you allowed on this computer. An approval for `example.com`, also one you gave earlier, lets the Fonso see what `example.com` shows from your own network. If the Fonso asks because of such a page, the card says so. Without such an approval, that page is left out of the text the Fonso reads, and no picture is taken. An approval for all public sites, or one you gave on another computer, isn't enough.
   - Pictures and videos from your own network inside a public page aren't recognized, so they can be in a picture the Fonso takes.
   - A page with a public name that leads into your own network isn't always recognized inside another page.
-- **Each app**, for reading and acting inside it. A terminal is approved for 30 minutes at most: **Always allow the whole computer** doesn't cover it, **Use the whole computer for 30 minutes** does.
+- **Each app**, for reading and acting inside it. A Fonso can search by part of a name, but it needs the full name or app ID to choose an app. On Windows, the exact program name of a running app also works, with or without `.exe`. A terminal is approved for 30 minutes at most: **Always allow the whole computer** doesn't cover it, **Use the whole computer for 30 minutes** does.
 - **Each ability**, for one Fonso and what you chose for it, such as two calendars.
 - **Each email** that a Fonso sends from Apple Mail, with its recipients, subject and text, unless you always allow emails to that address. Every reply is asked about.
 - **Mouse takeover**: moving, clicking, dragging and scrolling your real pointer. You approve 30 minutes in one app, or each action (see `/computer_use/takeover_approval`).
@@ -283,6 +283,8 @@ Programs running under your own account are a different matter. They can't be ke
 **Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If a Tab hasn't left a field with one line by then, it types nothing more. If an app takes longer after a new line, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
 
 **Password fields in apps on Windows.** A Fonso looks at the field before it types, after every Tab and new line, and at least every 32 characters, and stops at a password field. If an app moves to a password field by itself while ordinary letters are typed, up to 31 characters can still land there. Some programs draw their own fields and tell Windows nothing about them, as many Java programs, Tk programs and games do. In those a Fonso can't type at all.
+
+**Longer text on Windows.** Typing can stop partway through if the Fonso can't confirm that the text arrived. Check the field before trying again, so you don't enter the same text twice.
 
 **Clicks on a page that moves.** A Fonso looks at the page right before it clicks. If the page moves in the milliseconds after that, whatever is then in that place gets the click, and that can also be a page of another site shown inside this one.
 
