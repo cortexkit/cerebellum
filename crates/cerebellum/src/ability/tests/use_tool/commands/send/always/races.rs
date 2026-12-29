@@ -14,16 +14,12 @@ async fn withdraw(f: &Fixture, writer: &mpsc::Sender<Frame>, what: &str) {
         }
         "drain" => f.planes.management.agent_grants().revoke_drain.begin(),
         "cancel" => cancel(f, writer).await,
-        "other computer" => {
-            let other = ComputerId::from_connected_devices_self("0".repeat(32)).unwrap();
-            *f.planes
-                .management
-                .abilities
-                .email_computer
-                .fixture
-                .self_now
-                .lock()
-                .unwrap() = Some(Some(other));
+        "other computer" | "no computer" => {
+            let fixture = &f.planes.management.abilities.email_computer.fixture;
+            assert!(fixture.self_id.is_some());
+            let current = (what == "other computer")
+                .then(|| ComputerId::from_connected_devices_self("0".repeat(32)).unwrap());
+            *fixture.self_now.lock().unwrap() = Some(current);
         }
         "the rule" => {
             let saved = rules(f).await.pop().unwrap();
@@ -40,6 +36,7 @@ fn outcome(what: &str) -> &'static str {
     match what {
         "block" => "blocked_by_rule",
         "cancel" => "cancelled",
+        "no computer" => "consent_unavailable",
         _ => "withdrawn",
     }
 }
@@ -57,7 +54,10 @@ async fn paused(entering: &tokio::sync::Notify) {
 
 #[tokio::test]
 async fn a_withdrawal_between_the_answer_and_the_save_prevents_both() {
-    for what in WITHDRAWALS.into_iter().chain(["other computer"]) {
+    for what in WITHDRAWALS
+        .into_iter()
+        .chain(["other computer", "no computer"])
+    {
         let (fake, entering, release) = pause_at_pass(ReReadAccounts, 1);
         let f = rig_with(&fake);
         let asked = ask(&f, TO_ZOE).await;
