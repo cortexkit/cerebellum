@@ -1273,7 +1273,9 @@ impl ManagementPlane {
                 if self.resolves_windows_names()
                     && bundle_identity.trim().parse::<WindowsPrincipal>().is_err() =>
             {
-                Err(crate::computer_capability::not_named(bundle_identity.trim()))
+                Err(crate::computer_capability::not_named(
+                    bundle_identity.trim(),
+                ))
             }
             TargetResolution::NotRunning => Err(json!({
                 "outcome": "not_running",
