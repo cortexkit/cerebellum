@@ -530,6 +530,23 @@ impl Fixture {
         eprintln!("daemon catalog computer tools: {computer_tools:?}");
         if let Some((_, bus)) = &bus {
             bus.wait_for_drain(STARTUP).await;
+            // A reader that skipped the initial count of pending removals could
+            // still pull events and let the standing grant through. Check both.
+            let mut probe = connect(&connection).await;
+            let request = ClientControlRequest::SupervisorHealthProbe {
+                module_id: "cerebellum".into(),
+            };
+            let reply = control_response(client_request(&mut probe, 4, request).await).unwrap();
+            let ClientControlResponse::SupervisorHealthProbe {
+                module_id,
+                metrics: Some(metrics),
+                ..
+            } = reply
+            else {
+                panic!("expected module health with first-drain metrics");
+            };
+            assert_eq!(module_id, "cerebellum");
+            assert_eq!(metrics["grantRevokesFirstDrainCompleted"], 1);
         }
         Self {
             directory,

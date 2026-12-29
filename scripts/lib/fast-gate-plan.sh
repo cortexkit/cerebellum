@@ -233,6 +233,9 @@ standalone_sources = {
     "flow_live": browser_sources + dispatch_sources + management_sources + (
         "main.rs", "computer*", "scope_watch.rs",
         "launch_nonce.rs", "launch_recovery.rs", "content_named_fixture.rs",
+        # A standing grant in the live module needs a real first queue read.
+        "module_runtime.rs", "module_runtime/revokes.rs", "module_runtime/shared_bus.rs",
+        "grant_revokes*",
     ),
     # Linux already runs format_floor unconditionally. Selecting its source
     # areas also exercises the platform-gated store tests in the Mac half.
