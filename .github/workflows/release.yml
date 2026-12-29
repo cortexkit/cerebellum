@@ -586,7 +586,7 @@ jobs:
 
       - name: Pack the module as a macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b # untagged, 29 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           module-id: cerebellum
           program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum
@@ -601,7 +601,7 @@ jobs:
 
       - name: Pack the PIM reader as a macOS app
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b # untagged, 29 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           module-id: cerebellum-pim
           program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum-pim
@@ -616,7 +616,7 @@ jobs:
 
       - name: Pack the FDA reader as a macOS app
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b # untagged, 29 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           module-id: cerebellum-fda
           program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum-fda
@@ -776,7 +776,7 @@ jobs:
 
       - name: Check the module's macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b # untagged, 29 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           mode: check
           module-id: cerebellum
@@ -789,7 +789,7 @@ jobs:
 
       - name: Check the PIM reader's macOS app
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b # untagged, 29 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           mode: check
           module-id: cerebellum-pim
@@ -802,7 +802,7 @@ jobs:
 
       - name: Check the FDA reader's macOS app
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b # untagged, 29 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15 # untagged, 29 Dec 2026
         with:
           mode: check
           module-id: cerebellum-fda
@@ -954,7 +954,7 @@ jobs:
 
   build-signed:
     name: Build and sign ${{ matrix.platform }}
-    needs: [verify, preflight, signing-preflight]
+    needs: [verify, preflight, signing-preflight, intel-notices]
     if: needs.preflight.outputs.signing_required == 'true'
     environment: release-signing
     runs-on: ${{ matrix.runner }}
