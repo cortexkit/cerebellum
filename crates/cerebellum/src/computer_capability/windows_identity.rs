@@ -1183,7 +1183,11 @@ mod tests {
             apps: vec![app],
             ..Default::default()
         };
-        let grant = match resolve_in_inventory("Calculator", &inventory) {
+        assert!(matches!(
+            resolve_in_inventory("Calculator", &inventory),
+            Ok(TargetResolution::NotRunning)
+        ));
+        let grant = match resolve_in_inventory("Windows Calculator", &inventory) {
             Ok(TargetResolution::Resolved(grant)) => grant,
             other => panic!("a verified package must resolve: {other:?}"),
         };
