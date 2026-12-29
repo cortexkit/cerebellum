@@ -1551,6 +1551,7 @@ fn reference(reply: &Value, name: &str) -> String {
 }
 
 mod action_replies;
+mod editor_snapshot;
 mod image_frames;
 mod navigation_guard;
 

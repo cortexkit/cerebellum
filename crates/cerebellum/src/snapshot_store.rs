@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::browser::state_text::{
-    is_actionable, is_text_field, one_line, printable_value, NodeFacts,
+    has_field_content, is_actionable, one_line, printable_value, NodeFacts,
 };
 use crate::coordinate::ScreenshotSnapshot;
 
@@ -806,7 +806,8 @@ pub struct AxText {
 /// ```
 ///
 /// Each line is indented two spaces per printed ancestor. A node without a
-/// ref prints without one, and the role is Chrome's own accessibility role.
+/// ref prints without one. A DOM-proven editing host may use a presentation
+/// role instead of Chrome's generic accessibility role.
 /// Unlike the default snapshot nothing is folded into an outline: every node
 /// prints except the ones that repeat text already shown (see below).
 ///
@@ -854,9 +855,13 @@ pub fn render_ax_text(
                     !record.name.is_empty() && parent.record.name == record.name
                 }));
         let withheld = parent.is_some_and(|parent| parent.in_field) && !is_actionable(&record.role);
+        let facts = record
+            .reference
+            .as_deref()
+            .and_then(|reference| facts.get(reference));
         ancestors.push(Seen {
             record,
-            in_field: is_text_field(&record.role) || withheld,
+            in_field: has_field_content(&record.role, facts) || withheld,
         });
         if folded || withheld {
             continue;
@@ -872,7 +877,9 @@ pub fn render_ax_text(
             line.push(' ');
             line.push_str(&name);
         }
-        if let Some(value) = ax_shown_value(record, facts).filter(|value| !value.is_empty()) {
+        if let Some(value) = printable_value(&record.role, record.value.as_deref(), facts)
+            .filter(|value| !value.is_empty())
+        {
             line.push_str(", Value: ");
             line.push_str(&value);
         }
@@ -911,14 +918,6 @@ pub fn render_ax_text(
     rendered.cut_bytes = total - used;
     rendered.cut_lines = lines.len() - kept;
     Ok(rendered)
-}
-
-fn ax_shown_value(record: &AxRecord, facts: &HashMap<String, NodeFacts>) -> Option<String> {
-    let facts = record
-        .reference
-        .as_deref()
-        .and_then(|reference| facts.get(reference));
-    printable_value(&record.role, record.value.as_deref(), facts)
 }
 
 pub fn encode_dom_text(content: &str, max_bytes: usize) -> (String, bool) {
