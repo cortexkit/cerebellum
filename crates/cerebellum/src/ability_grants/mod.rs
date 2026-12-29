@@ -266,7 +266,7 @@ impl AbilityGrants {
     }
 
     /// Keep a reader failure final for this owner. A later call cannot replace
-    /// the peer, and an unavailable catalog is never an empty catalog.
+    /// the catalog opener, and an unavailable catalog is never an empty catalog.
     pub(crate) fn bind_production_catalog(
         self: &Arc<Self>,
         opener: Arc<dyn crate::ability_catalog::reader::CatalogOpener>,

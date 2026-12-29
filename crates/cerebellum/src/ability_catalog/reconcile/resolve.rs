@@ -25,7 +25,7 @@ pub(crate) enum Lookup<T, E> {
     NotOffered,
     /// No such package is installed.
     Absent(Absent),
-    /// It can't be told, or the package that is there can't be used.
+    /// The installed set couldn't be checked, or the selected package can't be used.
     Failed(E),
 }
 

@@ -65,7 +65,7 @@ impl Correlations {
     }
 }
 
-/// Control-channel flags: not binary, passive priority, not last.
+/// No control frame carries a binary payload or ends the route.
 pub fn control_flags() -> Flags {
     Flags::new(false, Priority::Passive, false)
 }
