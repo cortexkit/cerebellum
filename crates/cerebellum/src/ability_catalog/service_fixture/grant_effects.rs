@@ -178,7 +178,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     } else {
         let error = install.select(ROOT).err().expect("host is disabled");
         assert_eq!(error.code(), "ability_host_unavailable");
-        copy_store(&install).load(&installed.copy).unwrap()
+        Arc::new(copy_store(&install).load(&installed.copy).unwrap())
     };
     let version = AbilityVersion::from_package(&copy.package);
     let offer = card_picks::build(
@@ -203,13 +203,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
         Reply::Result(json!({"elicitation_id":"el_busy"})),
     );
     let filing = grant_store(&install)
-        .file_turn_on_with_identity(
-            &mut session,
-            &copy.package,
-            offer,
-            None,
-            Some(&identity),
-        )
+        .file_turn_on_with_identity(&mut session, &copy.package, offer, None, Some(&identity))
         .await
         .unwrap();
 

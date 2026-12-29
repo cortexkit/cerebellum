@@ -16,8 +16,8 @@ use subc_protocol::FrameType;
 use crate::ability_catalog::reconcile::{
     tests::{
         confirm_empty_at, copy_store, empty_read, empty_route, everything_uninstalled,
-        fixture_io::catalog_io, grant_effects::seed, grant_store, install_card_version,
-        run, save_under_builtin_name, unreadable_read, ROOT,
+        fixture_io::catalog_io, grant_effects::seed, grant_store, install_card_version, run,
+        save_under_builtin_name, unreadable_read, ROOT,
     },
     Reconciler,
 };
