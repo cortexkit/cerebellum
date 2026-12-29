@@ -82,6 +82,10 @@ pub(super) struct AbilityPin {
 
 impl GenerationRead {
     pub(super) fn parse(reply: Value) -> Option<Self> {
+        // The catalog sends `active: null` when nothing is installed. Serde
+        // also accepts a missing Option or a positional array. Neither is
+        // evidence that an installation (and its saved permissions) is gone.
+        reply.get("active")?;
         let mut read: Self = serde_json::from_value(reply).ok()?;
         if read.ready.len() > 1
             || read

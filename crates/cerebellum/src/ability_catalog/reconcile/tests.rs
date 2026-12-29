@@ -443,6 +443,15 @@ async fn two_ready_is_malformed_without_effects() {
 }
 
 #[tokio::test]
+async fn incomplete_or_positional_installations_cannot_change_a_pending_update() {
+    assert_malformed(|read| {
+        assert!(read.as_object_mut().unwrap().remove("active").is_some());
+    })
+    .await;
+    assert_malformed(|read| *read = json!([3, null, [], [], null])).await;
+}
+
+#[tokio::test]
 async fn missing_locked_is_malformed_without_effects() {
     assert_malformed(|read| {
         read.as_object_mut().unwrap().remove("locked");
