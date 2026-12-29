@@ -4,11 +4,12 @@ use std::sync::{atomic::Ordering::Relaxed, Arc};
 
 use super::{
     calls::{invoke, reply},
+    lookup::grant,
     planes, Home, Loaded,
 };
 use crate::ability_catalog::{
     reader::{CallError, CatalogOpener, OpenedRoute},
-    reconcile::tests::{copy_store, grant_store, lookup::grant, pin_status, reports_queued, ROOT},
+    reconcile::tests::{copy_store, grant_store, pin_status, reports_queued, ROOT},
 };
 
 const AGENT: &str = "agent";

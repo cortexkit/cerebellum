@@ -1,16 +1,33 @@
 use super::{
-    fixture_io::catalog_io,
-    grant_effects::{row, seed},
-    *,
+    calls::{invoke, invoke_with_args, reply, settings},
+    planes, Home, Loaded,
 };
-use crate::ability_catalog::service_fixture::calls::{invoke, invoke_with_args, reply, settings};
-use crate::ability_catalog::service_fixture::planes;
-use crate::ability_catalog::service_fixture::{Home, Loaded};
+use crate::ability_catalog::{
+    reader::CallError,
+    reconcile::{
+        tests::{
+            active, assert_cleared, calendar_fixture, copy_store,
+            fixture_io::catalog_io,
+            generation,
+            grant_effects::{row, seed},
+            grant_store, install_card_version, next, packages, publish_fixture, reports_queued,
+            run, save_without_operations, untimed_deadline, view, Route, ACK, DEP, ROOT,
+        },
+        CatalogIdentity, Reconciler,
+    },
+    test_packages::Published,
+};
+#[cfg(ability_package_host_reviewed)]
+use crate::ability_catalog::{reader::CatalogOpener, test_packages::Catalog};
 #[cfg(target_os = "linux")]
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
+use crate::{test_support::cause_samples, Planes};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    sync::{atomic::Ordering::Relaxed, Arc},
+};
 use subc_protocol::FrameType;
-
-use crate::{ability_catalog::report_intent::Kind, test_support::cause_samples, Planes};
 
 mod codemode_sample;
 mod host_states;
@@ -23,10 +40,18 @@ const STAGED: &str = "@acme/ability-staged";
 const PREFETCHED: &str = "@acme/ability-prefetched";
 const KEYLESS: &str = "ability_host_unavailable";
 
+fn host_outcome(enabled: &'static str) -> &'static str {
+    if cfg!(ability_package_host_reviewed) {
+        enabled
+    } else {
+        KEYLESS
+    }
+}
+
 async fn prefetch(install: &Arc<Reconciler>, bytes: Published, pin: &Value) {
     let consumer = crate::ability_catalog::Consumer {
         opener: Arc::new(Route::new(Value::Null, vec![bytes])),
-        copies: Some(install.copies.clone()),
+        copies: Some(copy_store(install)),
         installations: Some(install.clone()),
         triggers: Arc::default(),
     };
@@ -96,10 +121,8 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
 async fn unknown_keeps_a_legacy_applied_entry_without_inventing_operation_names() {
     let home = Home::new();
     let install = home.load();
-    catalog_io!(apply_card_version(&install, 1, "1.0.0", "legacy", false)).await;
-    let mut applied = (*install.applied_snapshot()).clone();
-    applied.packages.get_mut(ROOT).unwrap().operations = None;
-    install.records.write_applied(&applied).unwrap();
+    catalog_io!(install_card_version(&install, 1, "1.0.0", "legacy", false)).await;
+    save_without_operations(&install);
     let install = home.load();
     let planes = planes(&install);
 
@@ -108,14 +131,14 @@ async fn unknown_keeps_a_legacy_applied_entry_without_inventing_operation_names(
     let entry = entries.iter().find(|row| row["ability"] == ROOT).unwrap();
     assert_eq!(entry["title"], "Package sample");
     assert!(entry.get("operations").is_none());
-    assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
+    assert_eq!(copy_store(&install).applied_loads.load(Relaxed), 0);
 }
 
 #[tokio::test]
 async fn unknown_off_platform_builtin_still_suggests_applied_roots() {
     let home = Home::new();
     let install = home.load();
-    catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
+    catalog_io!(install_card_version(&install, 1, "1.0.0", "inc", false)).await;
     let mut planes = planes(&install);
     Arc::get_mut(&mut planes.management)
         .unwrap()
@@ -132,7 +155,6 @@ async fn unknown_off_platform_builtin_still_suggests_applied_roots() {
 async fn prefetched_copy_is_neither_selectable_nor_listed() {
     let home = Home::new();
     let install = home.load();
-    install.set_host_reviewed(true);
     let (bytes, pin) = publish_fixture(calendar_fixture(), FIRST_PARTY, "1.0.0", "waiting", true);
     // Hold a stand-in for the shared slot without stalling any other test.
     static BUSY_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -149,7 +171,7 @@ async fn prefetched_copy_is_neither_selectable_nor_listed() {
         grant(&planes, AGENT, FIRST_PARTY, "unused").await["outcome"],
         "ability_unknown"
     );
-    assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
+    assert_eq!(copy_store(&install).applied_loads.load(Relaxed), 0);
 }
 
 #[tokio::test]
@@ -169,9 +191,8 @@ async fn linux_app_reach_is_listed_but_unenforceable_without_loading_the_copy() 
     run(&install, &active(1, "current", &[pin], vec![bytes]), "1")
         .await
         .unwrap();
-    install.set_host_reviewed(true);
     let planes = planes(&install);
-    let code = "reach_unenforceable";
+    let code = host_outcome("reach_unenforceable");
     assert_eq!(reply(&invoke(&planes, ROOT, true).await)["outcome"], code);
     let refused = grant(&planes, AGENT, ROOT, "unused").await;
     let sample = format!("ability_access.grant.{code}");
@@ -185,11 +206,11 @@ async fn linux_app_reach_is_listed_but_unenforceable_without_loading_the_copy() 
             .unwrap()["unavailable"],
         code
     );
-    assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
+    assert_eq!(copy_store(&install).applied_loads.load(Relaxed), 0);
 }
 
 async fn turn_off(planes: &Planes, install: &Loaded) {
-    let before = install.copies.applied_loads.load(Relaxed);
+    let before = copy_store(install).applied_loads.load(Relaxed);
     assert_eq!(
         reply(
             &settings(
@@ -201,10 +222,13 @@ async fn turn_off(planes: &Planes, install: &Loaded) {
         ),
         json!({"result":{"state":"none"}})
     );
-    assert_eq!(install.copies.applied_loads.load(Relaxed), before);
-    assert!(install.grants.snapshot(AGENT, ROOT).unwrap().row.is_none());
-    assert!(install
-        .grants
+    assert_eq!(copy_store(install).applied_loads.load(Relaxed), before);
+    assert!(grant_store(install)
+        .snapshot(AGENT, ROOT)
+        .unwrap()
+        .row
+        .is_none());
+    assert!(grant_store(install)
         .snapshot("other", ROOT)
         .unwrap()
         .row
@@ -213,11 +237,7 @@ async fn turn_off(planes: &Planes, install: &Loaded) {
         install.events.drain_queued_access_changes(),
         [json!({"agent_id":AGENT,"ability":ROOT,"state":"none"})]
     );
-    let reports = install.reports.queued();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].kind, Kind::Clear);
-    assert_eq!(reports[0].incarnation, "inc");
-    assert_eq!(reports[0].agent_id, AGENT);
+    assert_cleared(install, AGENT, "inc");
 }
 
 #[tokio::test]
@@ -238,26 +258,31 @@ async fn offline_alteration_refuses_use_and_turn_on_but_allows_turn_off() {
     drop(install);
     fs::write(home.copy(&pin).join("module.wasm"), b"altered offline").unwrap();
     let reopened = home.load();
-    reopened.set_host_reviewed(true);
     let planes = planes(&reopened);
-    let before = reopened.grants.snapshot(AGENT, ROOT).unwrap();
+    let before = grant_store(&reopened).snapshot(AGENT, ROOT).unwrap();
     let invalid_before = crate::ability_catalog::copy_store::health_counts().0;
-    let code = "ability_copy_invalid";
+    let code = host_outcome("ability_copy_invalid");
     assert_eq!(reply(&invoke(&planes, ROOT, true).await)["outcome"], code);
     assert_eq!(
         grant(&planes, "never-granted", ROOT, &version.reach_digest).await["outcome"],
         code
     );
-    assert!(crate::ability_catalog::copy_store::health_counts().0 >= invalid_before + 2);
-    assert_eq!(reopened.grants.snapshot(AGENT, ROOT).unwrap(), before);
-    assert!(reopened
-        .grants
+    if cfg!(ability_package_host_reviewed) {
+        assert!(crate::ability_catalog::copy_store::health_counts().0 >= invalid_before + 2);
+    } else {
+        assert_eq!(copy_store(&reopened).applied_loads.load(Relaxed), 0);
+    }
+    assert_eq!(
+        grant_store(&reopened).snapshot(AGENT, ROOT).unwrap(),
+        before
+    );
+    assert!(grant_store(&reopened)
         .snapshot("never-granted", ROOT)
         .unwrap()
         .row
         .is_none());
     assert!(reopened.events.drain_queued_access_changes().is_empty());
-    assert!(reopened.reports.queued().is_empty());
+    assert_eq!(reports_queued(&reopened), 0);
     turn_off(&planes, &reopened).await;
 }
 
@@ -265,26 +290,29 @@ async fn offline_alteration_refuses_use_and_turn_on_but_allows_turn_off() {
 async fn publisher_revocation_keeps_the_row_until_turn_off_publishes_the_clear() {
     let home = Home::new();
     let install = home.load();
-    catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
+    catalog_io!(install_card_version(&install, 1, "1.0.0", "inc", false)).await;
     seed(&install, row(&install, AGENT).0);
     seed(&install, row(&install, "other").0);
-    catalog_io!(apply_card_version(&install, 2, "1.0.0", "inc", true)).await;
+    catalog_io!(install_card_version(&install, 2, "1.0.0", "inc", true)).await;
     let planes = planes(&install);
-    let before = install.grants.snapshot(AGENT, ROOT).unwrap();
-    let reads = install.copies.applied_loads.load(Relaxed);
+    let before = grant_store(&install).snapshot(AGENT, ROOT).unwrap();
+    let reads = copy_store(&install).applied_loads.load(Relaxed);
     assert_eq!(
         reply(&invoke(&planes, ROOT, true).await)["outcome"],
-        "ability_version_revoked"
+        host_outcome("ability_version_revoked")
     );
-    assert_eq!(install.copies.applied_loads.load(Relaxed), reads);
-    assert_eq!(install.grants.snapshot(AGENT, ROOT).unwrap(), before);
+    assert_eq!(copy_store(&install).applied_loads.load(Relaxed), reads);
+    assert_eq!(grant_store(&install).snapshot(AGENT, ROOT).unwrap(), before);
     let entries = list(&planes).await;
     let entry = entries.iter().find(|row| row["ability"] == ROOT).unwrap();
     assert_eq!(entry["state"], "granted");
     assert_eq!(entry["durable"], true);
-    assert_eq!(entry["unavailable"], "ability_version_revoked");
+    assert_eq!(
+        entry["unavailable"],
+        host_outcome("ability_version_revoked")
+    );
     assert!(install.events.drain_queued_access_changes().is_empty());
-    assert!(install.reports.queued().is_empty());
+    assert!(reports_queued(&install) == 0);
     turn_off(&planes, &install).await;
 }
 
@@ -307,7 +335,7 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     )
     .await
     .unwrap();
-    let _hold = Arc::clone(&install.copies)
+    let _hold = copy_store(&install)
         .stage(verified)
         .unwrap()
         .publish()
@@ -315,7 +343,6 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     run(&install, &active(1, "current", &[pin], vec![]), "1")
         .await
         .unwrap();
-    install.set_host_reviewed(true);
     seed(&install, row(&install, AGENT).0);
     let planes = planes(&install);
     let count = || {
@@ -329,14 +356,14 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
         };
         metrics["ability_module_invalid"].as_u64().unwrap()
     };
-    let before = install.grants.snapshot(AGENT, ROOT).unwrap();
+    let before = grant_store(&install).snapshot(AGENT, ROOT).unwrap();
     let invalid_before = count();
     let response = invoke_with_args(&planes, ROOT, "sample.read", json!({}), true).await;
     assert_eq!(reply(&response)["outcome"], "ability_module_invalid");
     assert!(count() > invalid_before);
-    assert_eq!(install.grants.snapshot(AGENT, ROOT).unwrap(), before);
+    assert_eq!(grant_store(&install).snapshot(AGENT, ROOT).unwrap(), before);
     assert!(install.events.drain_queued_access_changes().is_empty());
-    assert!(install.reports.queued().is_empty());
+    assert!(reports_queued(&install) == 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -389,8 +416,10 @@ fn linux_list_planes(install: &Loaded) -> Planes {
 // Linux-recorded sample uses it.
 #[cfg(target_os = "linux")]
 fn covering_grant(install: &std::sync::Arc<Reconciler>, agent: &str, name: &str) -> GrantRow {
-    let applied = install.applied.get();
-    let copy = install.copies.load(&applied.packages[name].copy).unwrap();
+    let applied = install.applied_snapshot();
+    let copy = copy_store(install)
+        .load(&applied.packages[name].copy)
+        .unwrap();
     let version = AbilityVersion::from_package(&copy.package);
     GrantRow {
         agent_id: agent.into(),
@@ -438,7 +467,6 @@ async fn recorded_list_frame(planes: &Planes) -> subc_protocol::Frame {
 async fn unavailable_installed_rows_match_the_recorded_list_sample() {
     let home = Home::new();
     let install = home.load();
-    install.set_host_reviewed(true);
     let (changed_bytes, changed_pin) = publish_fixture(
         calendar_fixture(),
         SAMPLE_CHANGED,
@@ -490,7 +518,24 @@ async fn unavailable_installed_rows_match_the_recorded_list_sample() {
 
     let planes = linux_list_planes(&install);
     let frame = recorded_list_frame(&planes).await;
-    assert_eq!(frame.body, recorded_list_reply("list.unavailable"));
+    let recorded = recorded_list_reply("list.unavailable");
+    if cfg!(ability_package_host_reviewed) {
+        assert_eq!(frame.body, recorded);
+    } else {
+        let mut expected: Value = serde_json::from_slice(&recorded).unwrap();
+        for row in expected["result"]["abilities"].as_array_mut().unwrap() {
+            if matches!(
+                row["ability"].as_str(),
+                Some(SAMPLE_REVOKED | SAMPLE_UNLISTED | SAMPLE_UNENFORCEABLE)
+            ) {
+                row["unavailable"] = json!(KEYLESS);
+            }
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            expected
+        );
+    }
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     let abilities = reply["result"]["abilities"].as_array().unwrap();
     assert_eq!(abilities.len(), 7, "{reply}");
@@ -504,6 +549,11 @@ async fn unavailable_installed_rows_match_the_recorded_list_sample() {
             .iter()
             .find(|row| row["ability"] == name)
             .unwrap_or_else(|| panic!("{name} is not listed: {reply}"));
+        let code = if name == SAMPLE_CHANGED {
+            code
+        } else {
+            host_outcome(code)
+        };
         assert_eq!(row["unavailable"], code, "{name}: {row}");
         assert_eq!(row["state"], state, "{name}: {row}");
         assert_eq!(row["durable"], durable, "{name}: {row}");
@@ -527,11 +577,29 @@ async fn host_unreviewed_list_row_matches_the_recorded_sample() {
     run(&install, &active(1, "current", &[pin], vec![bytes]), "1")
         .await
         .unwrap();
-    install.set_host_reviewed(false);
 
     let planes = linux_list_planes(&install);
     let frame = recorded_list_frame(&planes).await;
-    assert_eq!(frame.body, recorded_list_reply("list.unavailable-host"));
+    let recorded = recorded_list_reply("list.unavailable-host");
+    if cfg!(ability_package_host_reviewed) {
+        let mut expected: Value = serde_json::from_slice(&recorded).unwrap();
+        let host = expected["result"]["abilities"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["ability"] == SAMPLE_HOST)
+            .unwrap();
+        assert_eq!(
+            host.as_object_mut().unwrap().remove("unavailable"),
+            Some(json!(KEYLESS))
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            expected
+        );
+    } else {
+        assert_eq!(frame.body, recorded);
+    }
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     let abilities = reply["result"]["abilities"].as_array().unwrap();
     assert_eq!(abilities.len(), 4, "{reply}");
@@ -539,5 +607,6 @@ async fn host_unreviewed_list_row_matches_the_recorded_sample() {
         .iter()
         .find(|row| row["ability"] == SAMPLE_HOST)
         .unwrap_or_else(|| panic!("{SAMPLE_HOST} is not listed: {reply}"));
-    assert_eq!(row["unavailable"], "ability_host_unavailable", "{row}");
+    let expected = (!cfg!(ability_package_host_reviewed)).then_some(json!(KEYLESS));
+    assert_eq!(row.get("unavailable"), expected.as_ref(), "{row}");
 }

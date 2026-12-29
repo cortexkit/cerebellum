@@ -4,6 +4,7 @@ pub(super) mod calls;
 mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
+mod lookup;
 #[cfg(ability_package_host_reviewed)]
 mod packed_install;
 pub(in crate::ability_catalog) mod pin_status;

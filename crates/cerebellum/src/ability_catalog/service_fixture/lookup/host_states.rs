@@ -3,7 +3,7 @@
 //! Nothing here switches installed-ability support on or off while it runs.
 
 use super::*;
-use crate::ability_catalog::reconcile::records::Unsupported;
+use crate::ability_catalog::reconcile::tests::Unsupported;
 
 const HOST_REVIEWED: bool = cfg!(ability_package_host_reviewed);
 
@@ -46,15 +46,7 @@ pub(super) async fn prepare_list(home: &Home, install: &Loaded) -> Value {
     let mut route = next(3, &next_pins, vec![staged]);
     route.ack = Err(CallError::Transport);
     catalog_io!(run(install, &route, "3")).await.unwrap_err();
-    assert!(home
-        .records()
-        .load()
-        .unwrap()
-        .1
-        .unwrap()
-        .target
-        .packages
-        .contains_key(STAGED));
+    assert!(home.saved().target().unwrap().packages.contains_key(STAGED));
     assert!(home.copy(&staged_pin).is_dir());
 
     catalog_io!(prefetch(install, unapplied, &unapplied_pin)).await;
@@ -109,7 +101,7 @@ pub(super) async fn check_list(install: &Loaded, planes: &Planes, before: &Built
         assert_eq!(kept, *builtins);
         assert_eq!(added, [installed]);
     }
-    assert_eq!(install.copies.applied_loads.load(Relaxed), 0);
+    assert_eq!(copy_store(install).applied_loads.load(Relaxed), 0);
 }
 
 /// Turning the damaged ability on fails in both builds, for different reasons:
@@ -124,7 +116,7 @@ pub(super) async fn check_damaged_copy(install: &Loaded, planes: &Planes) {
     };
     assert_eq!(refused["outcome"], code, "{refused}");
     assert_eq!(
-        install.copies.applied_loads.load(Relaxed) > 0,
+        copy_store(install).applied_loads.load(Relaxed) > 0,
         HOST_REVIEWED
     );
 }
@@ -160,7 +152,7 @@ pub(super) async fn prepare_refusals(home: &Home, install: &Loaded) {
 }
 
 pub(super) async fn check_refusals(install: &Loaded, planes: &Planes) {
-    let loads = install.copies.applied_loads.load(Relaxed);
+    let loads = copy_store(install).applied_loads.load(Relaxed);
     // Every later reason to refuse is present too, so each reply shows which one comes first.
     let applied = install.applied_snapshot();
     for (name, revoked) in [(FIRST_PARTY, true), (ROOT, false)] {
@@ -181,7 +173,7 @@ pub(super) async fn check_refusals(install: &Loaded, planes: &Planes) {
         [(FIRST_PARTY, KEYLESS), (ROOT, KEYLESS)]
     };
     for (name, code) in cases {
-        let before = install.grants.snapshot(AGENT, name).unwrap();
+        let before = grant_store(install).snapshot(AGENT, name).unwrap();
         let saved = before.row.as_ref().expect("the ability is turned on");
         assert_eq!(
             saved.picks.stores,
@@ -192,7 +184,7 @@ pub(super) async fn check_refusals(install: &Loaded, planes: &Planes) {
         let sample = format!("ability_access.grant.{code}");
         cause_samples::sample(&sample, FrameType::Response, &refused);
         assert_eq!(refused["outcome"], code);
-        assert_eq!(install.grants.snapshot(AGENT, name).unwrap(), before);
+        assert_eq!(grant_store(install).snapshot(AGENT, name).unwrap(), before);
         let listing = list(planes).await;
         assert_eq!(
             listing.iter().find(|row| row["ability"] == name).unwrap()["unavailable"],
@@ -206,9 +198,9 @@ pub(super) async fn check_refusals(install: &Loaded, planes: &Planes) {
         let _commit = install.serving().unwrap();
         assert_eq!(install.verify_offer(&identity).unwrap_err().code(), code);
     }
-    assert_eq!(install.copies.applied_loads.load(Relaxed), loads);
+    assert_eq!(copy_store(install).applied_loads.load(Relaxed), loads);
     assert!(install.events.drain_queued_access_changes().is_empty());
-    assert!(install.reports.queued().is_empty());
+    assert!(reports_queued(install) == 0);
 }
 
 /// One program prepares both installations. Each build then opens its own copy
@@ -263,15 +255,15 @@ pub(super) mod crossing {
             fs::read(home.copy(installed).join("module.wasm")).unwrap(),
             b"corrupt"
         );
-        let saved = home.records().load().unwrap();
-        assert_eq!(saved.0.generation_id.as_deref(), Some("current"));
+        let saved = home.saved();
+        assert_eq!(saved.applied.generation_id.as_deref(), Some("current"));
         assert_eq!(
-            saved.0.packages.keys().collect::<Vec<_>>(),
+            saved.applied.packages.keys().collect::<Vec<_>>(),
             [DEP, FIRST_PARTY]
         );
-        let pending = saved.1.as_ref().unwrap();
+        let pending = saved.target().unwrap();
         assert_eq!(
-            pending.target.packages.keys().collect::<Vec<_>>(),
+            pending.packages.keys().collect::<Vec<_>>(),
             [DEP, STAGED, FIRST_PARTY]
         );
 
@@ -281,8 +273,8 @@ pub(super) mod crossing {
         let install = home.load();
         assert!(!home.copy(downloaded).exists());
         assert_eq!(saved_copies(home), copy_names(&pins[..3]));
-        assert_eq!(home.records().load().unwrap(), saved);
-        assert_eq!(*install.applied_snapshot(), saved.0);
+        assert_eq!(home.saved(), saved);
+        assert_eq!(*install.applied_snapshot(), saved.applied);
 
         let empty_home = Home::new();
         let empty = empty_home.load();
@@ -300,13 +292,13 @@ pub(super) mod crossing {
             fs::read(home.copy(&pins[0]).join("module.wasm")).unwrap(),
             b"corrupt"
         );
-        let saved = home.records().load().unwrap();
-        assert!(saved.1.is_none());
+        let saved = home.saved();
+        assert!(saved.target().is_none());
 
         let install = home.load();
         assert_eq!(saved_copies(home), copies);
-        assert_eq!(home.records().load().unwrap(), saved);
-        assert_eq!(*install.applied_snapshot(), saved.0);
+        assert_eq!(home.saved(), saved);
+        assert_eq!(*install.applied_snapshot(), saved.applied);
         check_refusals(&install, &planes(&install)).await;
     }
 }

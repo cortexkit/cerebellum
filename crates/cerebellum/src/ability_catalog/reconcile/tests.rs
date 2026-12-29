@@ -4,7 +4,6 @@ use cortexkit_test_support::ScratchDir;
 
 pub(crate) mod fixture_io;
 pub(crate) mod grant_effects;
-pub(in crate::ability_catalog) mod lookup;
 pub(in crate::ability_catalog) mod pin_status;
 mod records;
 mod removal_consumers;
@@ -12,8 +11,7 @@ mod stop_use;
 mod use_reports;
 mod watch_triggers;
 
-#[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
-pub(crate) use super::records::Unsupported;
+pub(in crate::ability_catalog) use super::records::Unsupported;
 use super::{
     records::{APPLIED_FILE, PENDING_FILE},
     *,
@@ -25,7 +23,7 @@ use crate::ability_catalog::{
 use fixture_io::catalog_io;
 
 pub(crate) const ROOT: &str = "@acme/ability-sample";
-const DEP: &str = "@acme/ability-dependency";
+pub(in crate::ability_catalog) const DEP: &str = "@acme/ability-dependency";
 pub(crate) const INSTALL: &str = "catalog.install_generation";
 pub(crate) const ACK: &str = "catalog.ack_activation";
 
@@ -36,8 +34,8 @@ tokio::task_local! {
 
 #[derive(Clone)]
 pub(crate) struct Route {
-    pub(crate) generation: Value,
-    pub(crate) ack: Result<Value, CallError>,
+    pub(in crate::ability_catalog) generation: Value,
+    pub(in crate::ability_catalog) ack: Result<Value, CallError>,
     bytes: Catalog,
     pub(crate) calls: Arc<Mutex<Vec<(&'static str, Value)>>>,
     pub(crate) before_ack: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -140,7 +138,7 @@ impl<Q> std::ops::Deref for Installation<Q> {
 
 pub(crate) struct TestHome<Q> {
     _scratch: ScratchDir,
-    path: PathBuf,
+    pub(in crate::ability_catalog) path: PathBuf,
     queue: std::marker::PhantomData<Q>,
 }
 
@@ -204,11 +202,16 @@ impl<Q: NoticeQueue> TestHome<Q> {
         Ok(Installation { install, events })
     }
 
+    pub(in crate::ability_catalog) fn saved(&self) -> Saved {
+        let (applied, pending) = self.records().load().unwrap();
+        Saved { applied, pending }
+    }
+
     fn records(&self) -> Records {
         Records::at_data_home(&self.path, resolve::platform())
     }
 
-    fn file(&self, name: &str) -> PathBuf {
+    pub(in crate::ability_catalog) fn file(&self, name: &str) -> PathBuf {
         self.path.join("cortexkit/cerebellum/abilities").join(name)
     }
 
@@ -239,11 +242,50 @@ impl<Q: NoticeQueue> TestHome<Q> {
     }
 }
 
+/// Compare the complete records across a restart, including any pending effects.
+#[derive(Debug, PartialEq)]
+pub(in crate::ability_catalog) struct Saved {
+    pub(in crate::ability_catalog) applied: AppliedSnapshot,
+    pending: Option<Pending>,
+}
+
+impl Saved {
+    pub(in crate::ability_catalog) fn target(&self) -> Option<&AppliedSnapshot> {
+        self.pending.as_ref().map(|pending| &pending.target)
+    }
+}
+
+pub(in crate::ability_catalog) fn save_without_operations(install: &Reconciler) {
+    let mut applied = (*install.applied_snapshot()).clone();
+    applied.packages.get_mut(ROOT).unwrap().operations = None;
+    install.records.write_applied(&applied).unwrap();
+}
+
+pub(in crate::ability_catalog) fn assert_cleared(
+    install: &Reconciler,
+    agent: &str,
+    incarnation: &str,
+) {
+    let reports = install.reports.queued();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].kind,
+        crate::ability_catalog::report_intent::Kind::Clear
+    );
+    assert_eq!(reports[0].incarnation, incarnation);
+    assert_eq!(reports[0].agent_id, agent);
+}
+
 pub(crate) fn ack(id: &str, state: &str) -> Value {
     json!({"generation": {"generation_id": id, "state": state}})
 }
 
-fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Published, Value) {
+pub(in crate::ability_catalog) fn packages(
+    name: &str,
+    version: &str,
+    incarnation: &str,
+    root: bool,
+) -> (Published, Value) {
     publish_fixture(Fixture::new(), name, version, incarnation, root)
 }
 
@@ -402,11 +444,16 @@ pub(crate) fn before_next_commit_lock(
     *install.before_commit_lock.lock().unwrap() = Some(Box::new(probe));
 }
 
-pub(crate) fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
+pub(in crate::ability_catalog) fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
     json!({"generation_id": id, "state": state, "closure": closure})
 }
 
-pub(crate) fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Value {
+pub(in crate::ability_catalog) fn view(
+    revision: u64,
+    active: Value,
+    ready: Vec<Value>,
+    locked: &[Value],
+) -> Value {
     let locked: Vec<_> = locked
         .iter()
         .map(|pin| {
