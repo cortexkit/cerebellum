@@ -1,4 +1,7 @@
 use super::*;
+use crate::computer_grants::tests::cards::{
+    approve_app_for_other_fonso, approve_whole_computer_for_test_project,
+};
 use crate::test_support::HANG_GUARD;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, RawAppState, ReadBounds,
@@ -262,13 +265,13 @@ async fn flow_persistent_app_grant_reads_and_missing_grant_never_reads() {
                 Some("machine".into()),
             )),
         ));
-        // A grant given in this conversation must not authorize the flow;
-        // only the owner's persistent app grant may.
-        planes
-            .management
-            .apps
-            .computer_grants()
-            .seed_conversation_app_for_test("test-session", APP);
+        // Another Fonso's grant in the same conversation cannot authorize this flow.
+        approve_app_for_other_fonso(
+            planes.management.apps.computer_grants(),
+            "test-session",
+            APP,
+        )
+        .await;
         planes.computer_admitted =
             Arc::new(["computer.read_state".into(), "computer.keys".into()].into());
         let (tx, mut rx) = mpsc::channel(8);
@@ -403,11 +406,7 @@ async fn flow_persistent_app_grant_reads_and_missing_grant_never_reads() {
         assert_no_card_raised(&planes);
         assert!(rx.try_recv().is_err());
         if granted {
-            planes
-                .management
-                .apps
-                .computer_grants()
-                .seed_takeover_for_test("test-project");
+            approve_whole_computer_for_test_project(planes.management.apps.computer_grants()).await;
             let keys = json!({"name":"computer_use","arguments":{"action":"keys","target":APP,"keys":["command","s"]}});
             handle_frame(
                 Frame::build(
@@ -457,11 +456,7 @@ async fn flow_takeover_refuses_even_with_existing_takeover_grant() {
     );
     let (tx, mut rx) = mpsc::channel(8);
     bind_basal_flow(&planes, &tx, &mut rx).await;
-    planes
-        .management
-        .apps
-        .computer_grants()
-        .seed_takeover_for_test("test-project");
+    approve_whole_computer_for_test_project(planes.management.apps.computer_grants()).await;
     let image_id = planes.management.apps.app_state_sessions().register_image(
         "test-session",
         cerebellum_computer::app_state::session::RegisteredImage {
