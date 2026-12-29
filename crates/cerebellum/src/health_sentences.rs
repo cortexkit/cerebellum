@@ -219,11 +219,6 @@ impl Report {
             .expect("a report is made of a health report");
         HealthAnswer::new(report).with_causes(self.causes())
     }
-
-    #[cfg(test)]
-    pub(crate) fn into_response(self) -> ModuleControlResponse {
-        self.response
-    }
 }
 
 /// `reason` is for operators. `sentence` is what the person reads if no other reason matters

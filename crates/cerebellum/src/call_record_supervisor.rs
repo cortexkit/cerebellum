@@ -1113,7 +1113,7 @@ mod call_record_deadline_tests {
             metrics,
             summary,
             ..
-        } = report.into_response()
+        } = report.response
         else {
             panic!()
         };
