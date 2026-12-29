@@ -3,9 +3,7 @@ use std::{fs, path::PathBuf, time::Duration};
 use cortexkit_test_support::ScratchDir;
 
 pub(crate) mod fixture_io;
-mod grant_effects;
-#[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
-mod lifecycle;
+pub(crate) mod grant_effects;
 mod lookup;
 mod pin_status;
 mod records;
@@ -15,6 +13,8 @@ mod stop_use;
 mod use_reports;
 mod watch_triggers;
 
+#[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
+pub(crate) use super::records::Unsupported;
 use super::{
     records::{APPLIED_FILE, PENDING_FILE},
     *,
@@ -37,15 +37,15 @@ tokio::task_local! {
 
 #[derive(Clone)]
 pub(crate) struct Route {
-    generation: Value,
-    ack: Result<Value, CallError>,
+    pub(crate) generation: Value,
+    pub(crate) ack: Result<Value, CallError>,
     bytes: Catalog,
-    calls: Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pub(crate) calls: Arc<Mutex<Vec<(&'static str, Value)>>>,
     before_ack: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Route {
-    fn new(generation: Value, bytes: Vec<Published>) -> Self {
+    pub(in crate::ability_catalog) fn new(generation: Value, bytes: Vec<Published>) -> Self {
         Self {
             generation,
             ack: Ok(ack("next", "active")),
@@ -235,7 +235,7 @@ impl<Q: NoticeQueue> TestHome<Q> {
     }
 }
 
-fn ack(id: &str, state: &str) -> Value {
+pub(crate) fn ack(id: &str, state: &str) -> Value {
     json!({"generation": {"generation_id": id, "state": state}})
 }
 
@@ -243,7 +243,7 @@ fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Publis
     publish_fixture(Fixture::new(), name, version, incarnation, root)
 }
 
-pub(crate) fn publish_fixture(
+pub(in crate::ability_catalog) fn publish_fixture(
     mut fixture: Fixture,
     name: &str,
     version: &str,
@@ -262,7 +262,7 @@ pub(crate) fn publish_fixture(
 }
 
 // Every platform can check the same calendar pick; no native app is opened.
-fn calendar_fixture() -> Fixture {
+pub(in crate::ability_catalog) fn calendar_fixture() -> Fixture {
     let mut fixture = Fixture::new();
     fixture.ability["platforms"] = json!(["linux", "macos", "windows"]);
     fixture.ck["body"]["ability"]["platforms"] = fixture.ability["platforms"].clone();
@@ -328,6 +328,16 @@ pub(crate) fn reports_queued(install: &Reconciler) -> usize {
     install.reports.queued().len()
 }
 
+#[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
+pub(crate) fn queued_report_incarnations(install: &Reconciler) -> Vec<String> {
+    install
+        .reports
+        .queued()
+        .into_iter()
+        .map(|report| report.incarnation)
+        .collect()
+}
+
 pub(crate) fn mark_withdrawn(install: &Reconciler, agent: &str) {
     let mut markers = install.records.withdrawn().unwrap();
     markers.insert(crate::ability_grants::GrantPair::new(agent, ROOT));
@@ -356,11 +366,11 @@ pub(crate) fn before_next_commit_lock(
     *install.before_commit_lock.lock().unwrap() = Some(Box::new(probe));
 }
 
-fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
+pub(crate) fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
     json!({"generation_id": id, "state": state, "closure": closure})
 }
 
-fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Value {
+pub(crate) fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Value {
     let locked: Vec<_> = locked
         .iter()
         .map(|pin| {
@@ -372,7 +382,11 @@ fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Va
     json!({"generation": revision, "active": active, "ready": ready, "locked": locked})
 }
 
-pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(in crate::ability_catalog) fn next(
+    revision: u64,
+    pins: &[Value],
+    bytes: Vec<Published>,
+) -> Route {
     Route::new(
         view(
             revision,
@@ -384,7 +398,12 @@ pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Rout
     )
 }
 
-pub(crate) fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(in crate::ability_catalog) fn active(
+    revision: u64,
+    id: &str,
+    pins: &[Value],
+    bytes: Vec<Published>,
+) -> Route {
     Route::new(
         view(revision, generation(id, "active", pins), vec![], pins),
         bytes,
@@ -413,7 +432,12 @@ pub(crate) async fn run(
         .await
 }
 
-fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {
+#[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
+pub(crate) fn failure_code(failure: &Failure) -> &str {
+    &failure.code
+}
+
+pub(crate) fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {
     assert!(
         !home.file(PENDING_FILE).exists(),
         "unexpected pending record"

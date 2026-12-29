@@ -1,6 +1,8 @@
 //! Join a test installation to the same notification queue as the service.
 
 pub(super) mod calls;
+#[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
+mod lifecycle;
 #[cfg(ability_package_host_reviewed)]
 mod packed_install;
 mod replaces;
@@ -13,7 +15,7 @@ use super::reconcile::{
     PublishBatch, Reconciler,
 };
 use super::Consumer;
-use crate::event_publish::Publisher;
+use crate::{event_publish::Publisher, HealthState, Planes};
 use std::sync::Arc;
 
 pub(crate) type Home = tests::TestHome<Publisher>;
@@ -35,4 +37,17 @@ pub(crate) fn consumer(install: &Arc<Reconciler>) -> Arc<Consumer> {
         installations: Some(Arc::clone(install)),
         triggers: Arc::default(),
     })
+}
+
+pub(crate) fn planes(install: &Loaded) -> Planes {
+    let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
+    planes.catalog = Some(consumer(install));
+    Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .ability_grants = Some(Arc::clone(tests::grant_store(install)));
+    let mut calls = crate::journal::call_records::CallRecords::in_memory();
+    calls.events = install.events.clone();
+    planes.calls = Arc::new(calls);
+    planes
 }

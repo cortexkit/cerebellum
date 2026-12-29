@@ -39,9 +39,7 @@ async fn growth_refuses_both_modes_settings_and_card_clear_markers_and_regrowth_
 
     rig.publish(calendar_fixture(), "3.0.0", "first", 3).await;
     for agent in [ALICE, BOB] {
-        let row = rig
-            .install
-            .grants
+        let row = grant_store(&rig.install)
             .snapshot(agent, PACKAGE)
             .unwrap()
             .row
@@ -76,9 +74,7 @@ async fn assert_withdrawn(rig: &Rig) {
     let opens = rig.consent.opens();
     for agent in [ALICE, BOB] {
         assert!(rig.install.withdrawn(agent, PACKAGE).unwrap());
-        assert!(rig
-            .install
-            .grants
+        assert!(grant_store(&rig.install)
             .snapshot(agent, PACKAGE)
             .unwrap()
             .row
@@ -127,9 +123,7 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
         wire::CONSENT_REQUEST,
         Reply::Result(json!({"elicitation_id":id})),
     );
-    let filing = rig
-        .install
-        .grants
+    let filing = grant_store(&rig.install)
         .file_turn_on_with_identity(
             &mut session,
             package,
@@ -149,7 +143,7 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
     assert!(rig.install.withdrawn(agent, PACKAGE).unwrap());
     let choices = rig.planes.ability_pick_source().for_call(&facts, gate);
     let settlement = TurnOnSettlement {
-        grants: &rig.install.grants,
+        grants: grant_store(&rig.install),
         resolve: crate::ability_grants::turn_on::OfferLookup::Live(
             rig.planes.management.abilities.read_offers(),
         ),

@@ -52,7 +52,7 @@ pub(super) fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersio
     )
 }
 
-pub(super) fn seed(install: &Reconciler, row: GrantRow) {
+pub(crate) fn seed(install: &Reconciler, row: GrantRow) {
     let stamp = install
         .grants
         .snapshot(&row.agent_id, &row.ability)

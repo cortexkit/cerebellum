@@ -4,14 +4,13 @@ use super::{
     *,
 };
 use crate::ability_catalog::service_fixture::calls::{invoke, invoke_with_args, reply, settings};
+pub(super) use crate::ability_catalog::service_fixture::planes;
 use crate::ability_catalog::service_fixture::{Home, Loaded};
 #[cfg(target_os = "linux")]
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 use subc_protocol::FrameType;
 
-use crate::{
-    ability_catalog::report_intent::Kind, test_support::cause_samples, HealthState, Planes,
-};
+use crate::{ability_catalog::report_intent::Kind, test_support::cause_samples, Planes};
 
 mod codemode_sample;
 mod key_isolation;
@@ -21,19 +20,6 @@ const FIRST_PARTY: &str = "@cortexkit/ability-catalog-sample";
 const REMOVED: &str = "@acme/ability-removed";
 const STAGED: &str = "@acme/ability-staged";
 const PREFETCHED: &str = "@acme/ability-prefetched";
-
-pub(super) fn planes(install: &Loaded) -> Planes {
-    let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
-    planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(install));
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .ability_grants = Some(install.grants.clone());
-    let mut calls = crate::journal::call_records::CallRecords::in_memory();
-    calls.events = install.events.clone();
-    planes.calls = Arc::new(calls);
-    planes
-}
 
 async fn prefetch(install: &Arc<Reconciler>, bytes: Published, pin: &Value) {
     let consumer = crate::ability_catalog::Consumer {
