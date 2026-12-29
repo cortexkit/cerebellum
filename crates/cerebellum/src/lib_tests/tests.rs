@@ -1535,20 +1535,16 @@ async fn reaching_a_person_retires_the_earlier_unreached_browser_grant_report() 
 /// The refusal names the exact target fact absent from the human disclosure.
 #[tokio::test]
 async fn a_wire_built_plane_names_the_undisclosed_target_hazard() {
-    let management = ManagementPlane::new(Arc::new(NothingRunning));
-    let question = management
-        .websites
-        .browser_grant_question_for_test(
-            "conversation",
-            vec!["https://login.example".to_string()],
-            vec![crate::authorization::HazardClass::FinancialFormSubmit],
-        )
+    let sites = frame_management_fixture::conversation_sites(
+        "https://login.example",
+        crate::authorization::HazardClass::FinancialFormSubmit,
+    )
+    .await;
+    let held = sites
+        .holds_conversation_browser_grant_for_test("conversation")
         .await;
-    management
-        .websites
-        .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "allow_30m"})))
-        .await;
-    let browser = browser_plane_with_shared_grants_for_test(management.websites.browser_grants());
+    assert!(held);
+    let browser = browser_plane_with_shared_grants_for_test(sites.browser_grants());
     let route = RouteIdentity {
         conversation_key: "conversation".to_string(),
         ..RouteIdentity::from_accepted_bind(

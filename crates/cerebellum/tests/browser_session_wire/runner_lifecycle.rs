@@ -59,11 +59,18 @@ fn tools() -> RouteTarget {
 }
 
 async fn runner_browser() -> Planes {
-    let mut planes = permission_support::planes(
+    launch_runner(runner_planes()).await
+}
+
+fn runner_planes() -> Planes {
+    permission_support::planes(
         Arc::new(HealthState::new()),
         Some(config()),
         cerebellum::JournalPersistence::Isolated,
-    );
+    )
+}
+
+async fn launch_runner(mut planes: Planes) -> Planes {
     planes.launch_service = Some(Arc::new(RecordingLauncher::default()));
     planes.scopes = Arc::new(cerebellum::scope_watch::ScopeRevocation::with_intervals(
         Duration::from_millis(25),
@@ -624,35 +631,75 @@ async fn live_head_watch_continues_while_a_closed_runner_key_has_images() {
     assert_eq!(planes.image_handle_store().held(), 0);
 }
 
+// Keep the browser's agent permissions. For cleanup we also need a grant
+// that ends with the conversation. ManagementPlane::new records that kind
+// of grant, while with_agent_grants records answers for the whole agent.
+fn use_conversation_questions(planes: &mut Planes) {
+    use cerebellum::browser_standing_grants::{
+        InMemoryStandingGrantStorage, StandingBrowserGrants,
+    };
+    let resolver = cerebellum::computer_capability::apps::PlatformResolver::new();
+    let standing = StandingBrowserGrants::open(
+        Arc::new(InMemoryStandingGrantStorage::new()),
+        Some("test-machine".into()),
+    );
+    Arc::get_mut(&mut planes.management).unwrap().websites =
+        cerebellum::management::ManagementPlane::new(Arc::new(resolver))
+            .websites
+            .with_standing_browser_grants(Arc::new(standing));
+}
+
+async fn allow_site(planes: &Planes, conversation: &str) {
+    use cerebellum::cingulate_client::desk::Ending;
+    use cerebellum::website_grants::{BrowserGrantChoice, BrowserGrantSettlement};
+    // This models the earlier interactive answer, not the unattended flow
+    // whose cleanup is about to be exercised.
+    let facts = cerebellum_core::identity::AcceptedBindFacts::from_bind(
+        &BindIdentity::new("test", conversation),
+        Some(reserved("prefrontal")),
+        Some(&json!({"agentProjectId":"test-project","sessionKind":"primary"})),
+        None,
+        &management(),
+    );
+    let sites = &planes.management.websites;
+    let question = sites
+        .browser_grant_question_for_test(&facts, vec!["https://granted.example".into()], vec![])
+        .await;
+    let choice = BrowserGrantChoice::SiteThirtyMinutes;
+    let answer = Ending::Granted {
+        choice_id: choice.option_id().into(),
+    };
+    assert_eq!(
+        sites
+            .settle_browser_grant_outcome(&question.ask_id, Some(&answer))
+            .await,
+        BrowserGrantSettlement::Granted(choice)
+    );
+    assert!(
+        sites
+            .holds_conversation_browser_grant_for_test(conversation)
+            .await
+    );
+}
+
 #[tokio::test]
 async fn definitive_head_end_purges_images_for_a_key_the_watch_had_forgotten() {
-    let planes = runner_browser().await;
+    let mut planes = runner_planes();
+    use_conversation_questions(&mut planes);
+    let planes = launch_runner(planes).await;
     bind_mixed_head(&planes).await;
     // The runner's chat holds a browser, a live browser grant and an open grant
     // question; none may outlive the scope's end just because its own watcher
     // stopped early.
-    planes
-        .management
-        .websites
-        .install_conversation_browser_grant_for_test(ActionGrant::new(
-            "runner-chat-grant",
-            1,
-            CHAT,
-            Severity::new(OBSERVE, false, false),
-            ["https://granted.example"],
-        ))
-        .await;
-    assert!(
-        planes
-            .management
-            .websites
-            .holds_conversation_browser_grant_for_test(CHAT)
-            .await
-    );
+    allow_site(&planes, CHAT).await;
     let question = planes
         .management
         .websites
-        .browser_grant_question_for_test(CHAT, vec!["https://example.com".into()], vec![])
+        .browser_grant_question_for_test(
+            &planes.routes.accepted_bind_for_test(HEAD, 3).unwrap(),
+            vec!["https://example.com".into()],
+            vec![],
+        )
         .await;
     let (writer, mut output) = mpsc::channel(8);
     cerebellum::handle_frame_for_test(goodbye(HEAD), &writer, &planes)
@@ -1199,7 +1246,8 @@ async fn conversation_answers_held(
 #[tokio::test]
 async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
     const OTHER_AGENT: &str = "ag_other";
-    let (planes, launcher) = flow_planes();
+    let (mut planes, launcher) = flow_planes();
+    use_conversation_questions(&mut planes);
     seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
     seed_standing_grant_for(&planes, OTHER_AGENT);
     let first = installed_flow_stamp("basal", false);
@@ -1235,17 +1283,7 @@ async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
     // conversation: a browser grant for a site, and a "deny for this
     // conversation" answer for an app.
     const DENIED_APP: &str = "com.example.denied";
-    planes
-        .management
-        .websites
-        .install_conversation_browser_grant_for_test(ActionGrant::new(
-            "previous-agent-flow-grant",
-            1,
-            &previous,
-            Severity::new(OBSERVE, false, false),
-            ["https://granted.example"],
-        ))
-        .await;
+    allow_site(&planes, &previous).await;
     planes
         .management
         .apps
@@ -1352,7 +1390,8 @@ async fn assert_refused_flow_switch_preserves_previous_conversation(
     const CARD: &str = "el_previous_flow";
     const DENIED_APP: &str = "com.example.denied";
     let scratch = cortexkit_test_support::ScratchDir::new("refused-flow-switch");
-    let (planes, launcher) = flow_planes();
+    let (mut planes, launcher) = flow_planes();
+    use_conversation_questions(&mut planes);
     let first = installed_flow_stamp("basal", false);
     let mut second = first.clone();
     second.attributes.agent_id = Some("ag_other".into());
@@ -1393,17 +1432,7 @@ async fn assert_refused_flow_switch_preserves_previous_conversation(
         .unwrap()
         .identity
         .conversation_key;
-    planes
-        .management
-        .websites
-        .install_conversation_browser_grant_for_test(ActionGrant::new(
-            "previous-agent-flow-grant",
-            1,
-            &previous,
-            Severity::new(OBSERVE, false, false),
-            ["https://granted.example"],
-        ))
-        .await;
+    allow_site(&planes, &previous).await;
     let computer_grants = planes.management.apps.computer_grants();
     computer_grants.remember_conversation_app_deny_for_test(&previous, DENIED_APP);
     assert!(planes.consent.raised(CARD).is_some());

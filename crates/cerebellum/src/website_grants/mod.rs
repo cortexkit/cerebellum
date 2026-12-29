@@ -835,12 +835,12 @@ impl Websites {
 
     pub async fn browser_grant_question_for_test(
         &self,
-        conversation_key: &str,
+        facts: &AcceptedBindFacts,
         origins: Vec<String>,
         hazards: Vec<HazardClass>,
     ) -> BrowserQuestion {
         let (_, question) = self
-            .open_browser_grant(conversation_key, origins, hazards, true)
+            .open_browser_grant_on(facts, origins, hazards, None, true)
             .await
             .expect("test browser grant scope is valid");
         let question = question.expect("an elicitable browser grant produces a question");
@@ -896,16 +896,6 @@ impl Websites {
 
     pub async fn browser_grant_count(&self) -> usize {
         self.browser_grants.lock().await.current_grants().count()
-    }
-
-    /// Install a conversation's browser grant directly, as a person's earlier
-    /// "this site for 30 minutes" answer would have. For test fixtures.
-    #[doc(hidden)]
-    pub async fn install_conversation_browser_grant_for_test(&self, grant: ActionGrant) {
-        assert!(
-            self.browser_grants.lock().await.replace(grant).is_ok(),
-            "the fixture grant installs"
-        );
     }
 
     /// Whether `conversation_key` holds a current browser grant. For tests.
