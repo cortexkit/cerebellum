@@ -14,6 +14,89 @@ const CALENDAR: &str = "@cortexkit/ability-calendar";
 const REVOKED: &str = "@acme/ability-revoked";
 const KEYLESS: &str = "ability_host_unavailable";
 
+/// A separate process writes each set of files and another build reads a copy.
+/// `scripts/lib/ability-host-crossing.sh` runs both the update and the undo.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "ci: runs with the other build of the installed-ability host"]
+async fn installed_ability_across_host_change() {
+    let phase = std::env::var("CEREBELLUM_CROSSING_PHASE").unwrap();
+    let (step, key) = phase.split_once('-').unwrap();
+    assert!(matches!(step, "write" | "read"));
+    assert!(matches!(key, "with" | "without"));
+    let reviewed = cfg!(ability_package_host_reviewed);
+    assert_eq!(reviewed, key == "with");
+    assert_eq!(
+        reviewed,
+        crate::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some()
+    );
+
+    // The test runner supplies a private, disposable working directory. Never
+    // pass a caller's directory to the store or load a real installation.
+    let root = std::env::current_dir().unwrap();
+    assert_eq!(
+        fs::read(root.join("crossing-fixture")).unwrap(),
+        b"catalog\n"
+    );
+    for state in ["given", "never", "withdrawn"] {
+        let mut home = Home::new();
+        home.path = root.join(state);
+        if step == "write" {
+            fs::create_dir(&home.path).unwrap();
+        } else {
+            assert!(home.path.symlink_metadata().unwrap().is_dir());
+        }
+        let install = home.load();
+        if step == "write" {
+            let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
+            run(&install, &active(1, "current", &[pin], vec![bytes]), "1")
+                .await
+                .unwrap();
+            if state == "given" {
+                seed(&install, row(&install, AGENT).0);
+            } else if state == "withdrawn" {
+                mark_withdrawn(&install, AGENT);
+            }
+        }
+        assert!(install.installed(ROOT));
+        let check_grant = || {
+            let saved = install.grants.snapshot(AGENT, ROOT).unwrap().row;
+            assert_eq!(saved.is_some(), state == "given");
+            assert_eq!(
+                install.withdrawn(AGENT, ROOT).unwrap(),
+                state == "withdrawn"
+            );
+            saved
+        };
+        let before = check_grant();
+        let planes = planes(&home, &install);
+        let entry = list(&planes)
+            .await
+            .into_iter()
+            .find(|entry| entry["ability"] == ROOT)
+            .unwrap();
+        let reply = reply(
+            &grant_effects::invoke_with_args(&planes, ROOT, "sample.read", json!({}), true).await,
+        );
+        if !reviewed {
+            assert_eq!(entry["unavailable"], KEYLESS);
+            assert_eq!(reply["outcome"], KEYLESS);
+        } else {
+            assert!(entry.get("unavailable").is_none(), "{entry}");
+            match state {
+                "given" => assert_eq!(
+                    reply,
+                    json!({"ability":ROOT,"version":"1.0.0","action":"sample.read","result":{}})
+                ),
+                "never" => assert_eq!(reply["outcome"], "ability_grant_required", "{reply}"),
+                "withdrawn" => assert_eq!(reply["outcome"], "ability_off", "{reply}"),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(check_grant(), before);
+    }
+}
+
 #[tokio::test]
 async fn package_host_release_key_isolated() {
     let revision = option_env!("CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION")

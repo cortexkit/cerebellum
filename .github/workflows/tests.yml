@@ -163,6 +163,9 @@ jobs:
         run: |
           cargo test --locked -p cerebellum --lib -- permission_notice permission_windows settings:: module_runtime lifecycle
 
+      - name: Installed abilities across updates and undo
+        run: bash scripts/lib/ability-host-crossing.sh
+
       # Installed-ability code compiles only with its review key, so the gate's
       # unkeyed build never runs it. The `-ci` value is refused by release builds.
       - name: Installed-ability tests (review key bound)
