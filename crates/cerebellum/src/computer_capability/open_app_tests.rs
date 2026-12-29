@@ -1170,6 +1170,55 @@ mod daemon_calls {
     }
 
     #[tokio::test]
+    async fn windows_open_app_rejects_partial_names_before_consent_or_launch() {
+        let (planes, desk, _) = rig();
+        let mut app = installed_launch_fixture();
+        app.name = "Registry Editor".into();
+        desk.state().installed.apps = vec![app.clone()];
+        let plane = planes.computer.as_ref().unwrap();
+        plane.install_launch_route(crate::registration::LaunchRoute::Refused);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let arm = || {
+            let launches = launches.clone();
+            *plane.launch_script.lock().unwrap() = Some(Box::new(move |_, _| {
+                launches.fetch_add(1, Ordering::SeqCst);
+                Err(OpenAppError::Failed)
+            }));
+        };
+
+        for approved in [false, true] {
+            if approved {
+                for (target, expected_questions) in [
+                    (app.bundle_identity.as_str(), 1),
+                    (" rEGISTRY eDITOR ", 0),
+                    ("FIXTURE-EDITOR.EXE", 0),
+                ] {
+                    arm();
+                    let before = launches.load(Ordering::SeqCst);
+                    let (reply, questions) =
+                        wire(&planes, "open_app", json!({"target":target})).await;
+                    assert_eq!(questions, expected_questions, "{target}: {reply}");
+                    assert_eq!(reply["outcome"], "launch_failed", "{target}: {reply}");
+                    assert_eq!(launches.load(Ordering::SeqCst), before + 1, "{target}");
+                }
+            }
+            for target in ["Editor", "Regist", "fixture-ed"] {
+                arm();
+                let before = launches.load(Ordering::SeqCst);
+                let (reply, questions) = wire(&planes, "open_app", json!({"target":target})).await;
+                assert_eq!(
+                    reply["outcome"], "no_installed_app_named",
+                    "{target}: {reply}"
+                );
+                assert_eq!(reply["installed_list"], "complete", "{reply}");
+                assert_eq!(questions, 0, "{target}: {reply}");
+                assert_eq!(launches.load(Ordering::SeqCst), before, "{target}");
+                assert!(desk.state().opens.is_empty(), "{target}: {reply}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn denied_and_incomplete_daemon_launches_do_not_start_the_fake_target() {
         for (decision, expected) in [("deny", "consent_denied"), ("allow_30m", "launch_failed")] {
             let (planes, desk, _) = rig();
