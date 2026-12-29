@@ -575,12 +575,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                     .iter()
                     .any(|option| option["id"].as_str().unwrap().contains("always")));
             }
-            let hold = Arc::new(TestHold(AtomicBool::new(true)));
-            let live = LiveCall::with_hold_for_test(
-                Some(&stamp("worker-golden", Some(identity.agent_id()))),
-                hold,
-            )
-            .unwrap();
+            let (live, _) = live_call_for_stamp(&stamp("worker-golden", Some(identity.agent_id())));
             let service = ScriptedCingulate::new();
             service.then(
                 "consent.request",
@@ -724,11 +719,7 @@ async fn an_in_call_reply_keeps_the_elapsed_reading_of_its_arrival() {
         if clocked {
             desk = desk.with_receipt_clock(Some(uptime.clone()));
         }
-        let live = LiveCall::with_hold_for_test(
-            Some(&stamp("worker-golden", Some("agent-golden"))),
-            Arc::new(TestHold(AtomicBool::new(true))),
-        )
-        .unwrap();
+        let (live, _) = live_call_for_stamp(&stamp("worker-golden", Some("agent-golden")));
         let mut session = desk.session(&live).await.unwrap();
         uptime.set_ms(7);
         let record = session.get("el_read").await.unwrap();
