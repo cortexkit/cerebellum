@@ -52,6 +52,30 @@ pub(super) enum Verdict {
 }
 use Verdict::*;
 
+#[tokio::test(start_paused = true)]
+async fn only_matching_mail_waits_for_the_first_book_and_is_checked_again() {
+    let mut desk = Desk::ready().await;
+    let to = strings(&[BOSS]);
+    let send = scope(CEDAR, ADA, &to);
+    let allows = Permission::new(1, vec![sending(CEDAR, ADA, "anyone")]);
+    desk.deliver(&allows.sign()).await.unwrap();
+    assert_eq!(verdict(&desk, send, true).await, Goes);
+    desk.restart();
+    let started = Instant::now();
+    desk.grants
+        .fleet
+        .wait_for_shared_mail(scope(MARBLE, ADA, &to))
+        .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    tokio::join!(desk.grants.fleet.wait_for_shared_mail(send), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        desk.devices.say(|book| book["hold"] = json!("in-recovery"));
+        desk.hear().await;
+    });
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert_eq!(verdict(&desk, send, true).await, Asks);
+}
+
 async fn verdict(desk: &Desk, scope: SendScope<'_>, allows_count: bool) -> Verdict {
     let drain = FirstDrain::default();
     let computer = || ready(Some(here()));

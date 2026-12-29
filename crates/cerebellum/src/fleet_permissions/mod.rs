@@ -139,6 +139,9 @@ pub(crate) struct Fleet {
     approvals: OnceLock<Arc<dyn Approvals>>,
     /// Wakes the task that talks to Connected Devices.
     work: tokio::sync::Notify,
+    /// A caller that would have to ask only because this start hasn't heard
+    /// which group it belongs to waits briefly for the first answer.
+    first_book: tokio::sync::Notify,
     /// The folder of the mark. `None` for records in memory.
     mark_folder: Option<Arc<MarkFolder>>,
     /// Wakes the task that proves that the folder stays out of backups, because a mark
