@@ -171,8 +171,8 @@ async fn agent_native_multiline_enter_needs_edit() {
 #[tokio::test]
 async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
     use crate::cingulate_client::live_call::{CallHold, LiveCall};
+    use crate::website_access::WebsiteAccessMode;
     use crate::website_access::WebsiteAccessOffer::{Browse, Edit};
-    use crate::website_grants::BrowserGrantChoice::SiteThirtyMinutes;
     // The browser permits ordinary interaction without a grant on public
     // sites, but not on non-default ports. Both calls must use a site row here.
     const ORIGIN: &str = "https://example.com:8443";
@@ -215,12 +215,27 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
         let (_, question) = planes
             .management
             .websites
-            .open_in_call_browser_grant(&head, vec![ORIGIN.into()], vec![], Some(2))
+            .open_in_call_browser_grant(
+                &head,
+                vec![ORIGIN.into()],
+                vec![],
+                Some(offer.severity().tier),
+            )
             .await
             .unwrap();
         let mut question = crate::management::Question::from(question.unwrap());
         question.bind_for_website_approval(&head).unwrap();
-        question.freeze_browser_fixture(offer, vec![SiteThirtyMinutes]);
+        let mut approvals = planes.approval_settings();
+        approvals.website_access = WebsiteAccessMode::ByLevel;
+        planes
+            .management
+            .freeze_browser_offer(
+                &mut question,
+                &session,
+                browser_consent::WebsiteTiming::InAdvance,
+                approvals,
+            )
+            .unwrap();
         let (actual, _) = browser_consent::raise(
             &planes.management,
             &planes.consent,
