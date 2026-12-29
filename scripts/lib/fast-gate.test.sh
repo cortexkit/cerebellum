@@ -253,6 +253,12 @@ crates/cerebellum/src/agent_grants/app_use_approval/operator_confirm/tests.rs br
 crates/cerebellum/src/authorization/address_policy.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/authorization/declined_sites.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/authorization/keys.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum/src/card_recordings.rs conformance it
+crates/cerebellum/src/card_recordings/every_card_kind.rs conformance it
+crates/cerebellum/src/card_recordings/samples.rs conformance it
+crates/cerebellum/src/card_recordings/samples/abilities.rs conformance it
+crates/cerebellum/src/card_recordings/samples/websites.rs conformance it
+crates/cerebellum/src/card_recordings/words.rs conformance it
 crates/cerebellum/src/cingulate_client/desk/website/effect.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
 crates/cerebellum/src/cingulate_client/live_call.rs ability_helper_signing bridge_peer_ci browser_own_golden browser_session_wire computer_grant_store_health conformance doctor doctor_windows durable_permissions flow_live format_floor hardware_observer_health it mail_privacy manifest_flag registration_live scope_revocation_live shutdown_endings vault_deposit_live windows_chrome_devtools_pipe
 crates/cerebellum/src/computer_grants/approval_settings.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
