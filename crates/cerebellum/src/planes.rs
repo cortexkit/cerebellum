@@ -22,6 +22,7 @@ pub(crate) fn assemble_fleet(
 #[test]
 fn module_assembly_requires_backup_exclusion_for_the_mark_only_on_macos() {
     use cerebellum_core::backup_exclusion::{BackupExclusion, ToolError};
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);

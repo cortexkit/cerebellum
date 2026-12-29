@@ -5,6 +5,7 @@ use cerebellum_ability::package::mail_address_texts::{NO_MORE_ANSWERS, NO_MORE_E
 use serde_json::{json, Value};
 
 /// The commands refuse from this number on.
+#[cfg(all(target_os = "macos", mail_address_reviewed))]
 pub const NEARLY: u32 = 48;
 /// Below this number the kit's scripts keep Mail by starting it again.
 const KIT: u32 = 40;

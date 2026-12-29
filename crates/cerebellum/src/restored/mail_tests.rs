@@ -3,7 +3,7 @@
 use std::future::ready;
 use std::path::PathBuf;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::email_rules::{matching::Path as Way, Effect, RecipientScope};
 use crate::fleet_permissions::tests::{
