@@ -1,4 +1,4 @@
-use super::app_use::{resolve, SUMMARY};
+use super::app_use::resolve;
 use super::app_use_approval::Approval;
 use crate::agent_grants::app_use_approval::operator_confirm::{scope, Call};
 use cerebellum_core::config::AppUse;
@@ -145,7 +145,7 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
 mod daemon {
     use super::*;
     use crate::agent_grants::app_use_approval::operator_confirm::{confirm, Cause, Wire};
-    use crate::computer_capability::app_use::LiveAppUse;
+    use crate::computer_capability::app_use::{LiveAppUse, SUMMARY};
     use crate::settings::LiveSettings;
     use cerebellum_core::config::AppUse;
     use cortexkit_test_support::ScratchDir;
