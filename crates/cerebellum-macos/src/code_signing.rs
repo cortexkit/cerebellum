@@ -858,16 +858,10 @@ mod tests {
         ));
     }
 
-    /// The linker signs ad hoc on Apple silicon. On Intel the test signs a
-    /// copy instead. Neither has a team, and both must name this exact build.
+    /// An ad hoc signature has no team. A grant identifies the exact build
+    /// by its code directory hash (cdhash) on both Mac architectures.
     #[test]
-    fn a_test_binary_reads_as_ad_hoc_bound_to_its_cdhash() {
-        #[cfg(target_arch = "x86_64")]
-        if crate::pinned_executable::run_in_signed_copy(
-            "code_signing::tests::a_test_binary_reads_as_ad_hoc_bound_to_its_cdhash",
-        ) {
-            return;
-        }
+    fn a_linker_signed_test_binary_reads_as_ad_hoc_bound_to_its_cdhash() {
         let identity = code_signing_identity(std::process::id(), BOUND)
             .expect("this binary's signature reads");
         assert!(identity.signed);

@@ -562,7 +562,8 @@ address_build
 # Git looks at a clean copy here, while Cargo would compile the new file.
 git checkout-index --all --prefix="$scratch/elsewhere/"
 git config core.worktree "$scratch/elsewhere"
-new_build_script=crates/cerebellum-macos/build.rs
+new_build_script=crates/cerebellum-ability-host/build.rs
+test ! -e "$new_build_script"
 printf 'fn main() {}\n' > "$new_build_script"
 expect_hidden_from_status 'core.worktree'
 expect_refused 'a new build script that core.worktree hides' \
