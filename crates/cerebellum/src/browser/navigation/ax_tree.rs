@@ -14,6 +14,8 @@ pub(super) struct RawAxNode {
     pub(super) frame_id: Option<String>,
     /// Printable states from the node's `properties`, in [`AX_STATES`] order.
     pub(super) states: Vec<String>,
+    /// Chrome's text-editable property on this node, not a settable-value hint.
+    editable: bool,
     /// A link's absolute URL, from its `url` property.
     pub(super) url: Option<String>,
 }
@@ -98,17 +100,32 @@ impl RawAxNode {
                     .to_string(),
             ),
         };
+        let role = ax_value_text(object.get("role")).unwrap_or_default();
         let (states, url) = ax_states_and_url(object.get("properties"));
+        let editable = role == "generic"
+            && object
+                .get("properties")
+                .and_then(Value::as_array)
+                .is_some_and(|properties| {
+                    properties.iter().any(|property| {
+                        property["name"] == "editable"
+                            && matches!(
+                                property["value"]["value"].as_str(),
+                                Some("richtext" | "plaintext")
+                            )
+                    })
+                });
         Ok(Self {
             node_id,
             ignored,
-            role: ax_value_text(object.get("role")).unwrap_or_default(),
+            role,
             name: ax_value_text(object.get("name")).unwrap_or_default(),
             value: ax_value_text(object.get("value")),
             child_ids,
             backend_node_id,
             frame_id,
             states,
+            editable,
             url,
         })
     }
@@ -288,6 +305,8 @@ where
                     *nth = nth.saturating_add(1);
                     if !node.states.is_empty()
                         || node.url.is_some()
+                        || node.editable
+                        || value_truncated
                         || !pending.ignored_ancestors.is_empty()
                     {
                         facts.insert(
@@ -295,6 +314,8 @@ where
                             NodeFacts {
                                 states: node.states.clone(),
                                 url: node.url.clone(),
+                                ax_editable: node.editable,
+                                value_truncated,
                                 ignored_ancestors: pending.ignored_ancestors.clone(),
                                 ..NodeFacts::default()
                             },

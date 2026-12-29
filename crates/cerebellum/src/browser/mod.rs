@@ -1814,7 +1814,7 @@ impl BrowserPlane {
                 refs.retain(|record| rendered.printed_refs.contains(&record.captured.reference));
                 (
                     rendered.text,
-                    rendered.cut_lines > 0,
+                    rendered.cut_bytes > 0 || rendered.cut_lines > 0,
                     snapshot_store::STATE_TEXT_SCHEMA,
                     (rendered.cut_bytes, rendered.cut_lines),
                 )

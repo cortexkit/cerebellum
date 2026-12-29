@@ -161,6 +161,8 @@ const TEXTS: &[(&str, &str)] = &[
     ("invalid_coordinates", "This point couldn't be matched to a place on the page. Take a new screenshot and choose a point inside it."),
     ("type_focus_not_ready", FIELD_NOT_READY),
     ("type_not_ready", FIELD_NOT_READY),
+    ("type_field_limit", "The requested text was not sent. The result would exceed the field's length limit. Use shorter text."),
+    ("type_field_not_writable", "The requested text was not sent. The field is disabled or read-only."),
     ("type_clear_not_ready", "It couldn't be confirmed that the field was cleared, so the text wasn't typed. Take a snapshot to see what the field holds. Ask the person to clear it, then type without clear_first."),
     ("runtime_exception", "The page raised an error while the element was being changed. Take a snapshot to see what changed before you do anything else."),
     ("input_release_unconfirmed", "It couldn't be confirmed that the mouse button or key was let go. The action may have run, so don't repeat it. Take a snapshot to see the page. If the page behaves strangely, tell the person."),

@@ -172,7 +172,7 @@ pub(crate) fn render(
                         max_bytes: cap,
                         ..*input
                     };
-                    let mut rendered = render_with_presentation(&bounded, incomplete, false);
+                    let mut rendered = render_with_presentation(&bounded, incomplete, false, false);
                     rendered.text.insert_str(0, prefix);
                     rendered
                 }

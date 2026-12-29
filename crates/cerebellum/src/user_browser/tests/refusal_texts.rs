@@ -32,7 +32,7 @@ fn refused(mut detail: Value, input_dispatched: bool) -> Value {
     reply
 }
 
-fn told(reply: &Value) -> String {
+pub(super) fn told(reply: &Value) -> String {
     let result: Value =
         serde_json::from_slice(&crate::tool_result::encode(reply.clone()).unwrap()).unwrap();
     result["content"][0]["text"].as_str().unwrap().to_owned()
