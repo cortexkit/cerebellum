@@ -196,6 +196,27 @@ impl Fixture {
             .unwrap()
     }
 
+    /// Apply both catalog revisions before restoring a stale grant. Without a
+    /// confirmed uninstall, a lookup must leave the saved permission alone.
+    async fn after_uninstall(home: &crate::ability_catalog::service_fixture::Home) -> Self {
+        use crate::ability_catalog::{reconcile::tests::install_then_remove, service_fixture};
+
+        let mut f = Self::new();
+        let grants = f
+            .planes
+            .management
+            .abilities
+            .ability_grants
+            .as_ref()
+            .unwrap();
+        let catalog = home.load_for(Arc::clone(grants));
+        install_then_remove(&catalog, UNKNOWN).await;
+        f.planes.catalog = Some(service_fixture::consumer(&catalog));
+        f.seed_named(UNKNOWN, true, &["live"]);
+        assert!(f.store().snapshot(AGENT, UNKNOWN).unwrap().row.is_some());
+        f
+    }
+
     fn set_bytes(&self, bytes: &[u8]) {
         let dir = self.journal();
         fs::create_dir_all(&dir).unwrap();

@@ -205,8 +205,8 @@ async fn a_batch_sends_one_report_for_each_narrowed_ability_in_request_order() {
 
 #[tokio::test]
 async fn package_and_deleted_fonso_cleanup_do_not_report_a_press() {
-    let f = Fixture::new();
-    f.seed_named(UNKNOWN, true, &["live"]);
+    let home = crate::ability_catalog::service_fixture::Home::new();
+    let f = Fixture::after_uninstall(&home).await;
     assert_eq!(
         call(
             &f.planes,

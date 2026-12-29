@@ -303,14 +303,23 @@ pub(crate) fn grant_store(install: &Reconciler) -> &Arc<AbilityGrants> {
 /// models an older backup coming back without its installed packages.
 pub(crate) async fn after_uninstall(home: &Home) -> Arc<Reconciler> {
     let install = home.load();
-    fixture_io::catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
-    assert!(install.installed(ROOT));
-    run(&install, &everything_uninstalled(2), "empty")
+    install_then_remove(&install, ROOT).await;
+    install.install
+}
+
+pub(crate) async fn install_then_remove(install: &Arc<Reconciler>, name: &str) {
+    let (bytes, entry) = publish_fixture(calendar_fixture(), name, "1.0.0", "inc", true);
+    let mut route = active(1, "installed", &[entry], vec![bytes]);
+    route.generation["active"]["consumers"] = json!(["cerebellum"]);
+    catalog_io!(run(install, &route, "installed"))
         .await
         .unwrap();
-    assert!(!install.installed(ROOT));
+    assert!(install.installed(name));
+    run(install, &everything_uninstalled(2), "empty")
+        .await
+        .unwrap();
+    assert!(!install.installed(name));
     assert_eq!(install.applied_snapshot().revision, 2);
-    install.install
 }
 
 /// No abilities remain installed. The catalog names this module as a consumer

@@ -219,7 +219,19 @@ async fn authority_store_and_resolution_refusals_match_the_wire_samples() {
     f.planes.routes.insert(CHANNEL, EPOCH, desktop());
     sample(&f, "missing_ability", "ability_unknown").await;
     f.seed_named(UNKNOWN, true, &["live"]);
-    sample(&f, "missing_ability", "ability_not_installed").await;
+    sample(&f, "missing_ability", "ability_unknown").await;
+    assert!(f.store().snapshot(AGENT, UNKNOWN).unwrap().row.is_some());
+
+    let home = crate::ability_catalog::service_fixture::Home::new();
+    let removed = Fixture::after_uninstall(&home).await;
+    sample(&removed, "missing_ability", "ability_not_installed").await;
+    assert!(removed
+        .store()
+        .snapshot(AGENT, UNKNOWN)
+        .unwrap()
+        .row
+        .is_none());
+
     f.set_bytes(b"not JSON");
     sample(&f, "list", "ability_grants_unavailable").await;
 
