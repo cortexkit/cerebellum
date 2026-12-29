@@ -525,7 +525,7 @@ mod computer {
                         request(
                             1,
                             flat_tools::COMPUTER_USE,
-                            json!({"action": "read_state", "target": "Magic Context"}),
+                            json!({"action": "read_state", "target": "Magic Context Dashboard"}),
                         ),
                         &tx,
                         &planes,
@@ -572,21 +572,27 @@ mod computer {
         };
 
         let (id, arguments) = next(json!({"action": "read_state", "target": "Magic Context"}));
+        let refused = views.check(
+            "read_state",
+            "read_state by partial name with a grant for the only match",
+            &call(&planes, id, arguments).await,
+        );
+        assert_eq!(
+            refused["structuredContent"]["outcome"], "no_running_app_named",
+            "{refused}"
+        );
+        assert!(!texts(&refused).contains(" cell Memory 0"));
+        assert!(refused["structuredContent"].get("matched_app").is_none());
+
+        let (id, arguments) =
+            next(json!({"action": "read_state", "target": "Magic Context Dashboard"}));
         let read = views.check(
             "read_state",
-            "read_state by partial name",
+            "read_state by full name",
             &call(&planes, id, arguments).await,
         );
         assert_eq!(read["structuredContent"]["outcome"], "completed", "{read}");
-        assert_eq!(
-            read["structuredContent"]["matched_app"],
-            "Magic Context Dashboard"
-        );
         let read_text = texts(&read);
-        assert!(
-            read_text.contains("Using the running app Magic Context Dashboard."),
-            "{read_text}"
-        );
         assert!(read_text.contains(" cell Memory 0"), "{read_text}");
         let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
         let scope = facts

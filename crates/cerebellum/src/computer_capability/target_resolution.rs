@@ -107,19 +107,7 @@ where
         .unwrap_or(Err(AppStateReadError::Unreadable));
         match listed {
             Ok(apps) => match_target_name(syntax, target, &apps.apps)
-                .map(|matched| {
-                    crate::tool_display::app(&matched.bundle_identity);
-                    // `serve` writes this name on the reply as matched_app, so the
-                    // caller learns which application a partial name was taken to
-                    // mean. The queueing step that resolves a target before
-                    // `serve` runs has no MATCHED_APP slot, so it records nothing.
-                    if let Some(name) = matched.partial_name {
-                        let _ = MATCHED_APP.try_with(|slot| {
-                            *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(name);
-                        });
-                    }
-                    matched.bundle_identity
-                })
+                .inspect(|identity| crate::tool_display::app(identity))
                 .map_err(|mut refusal| {
                     if !apps.complete && refusal["outcome"] == "no_running_app_named" {
                         refusal["remedy"] = json!(INCOMPLETE_APP_LIST_REMEDY);
@@ -160,25 +148,8 @@ impl TargetSyntax {
     }
 }
 
-/// A target name resolved to a running application.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MatchedTarget {
-    pub(super) bundle_identity: String,
-    /// The application's full name when the target named it only in part
-    /// (a prefix or whole words of its name); `None` for an exact match.
-    partial_name: Option<String>,
-}
-
-tokio::task_local! {
-    /// Where name resolution leaves the full name of an application a call's
-    /// target matched only in part, for `serve` to say on the reply.
-    pub(super) static MATCHED_APP: Arc<std::sync::Mutex<Option<String>>>;
-}
-
-/// Whether `wanted` names `name` in part: the name starts with it, or it is
-/// one or more whole words of the name in order ("Context Dashboard" in
-/// "Magic Context Dashboard"). Case is ignored. An empty `wanted` names
-/// nothing, so it can never match every application at once.
+/// A prefix or consecutive whole words, for refusals and suggestions only.
+/// Even a unique match can be the wrong app: "Editor" fits "Registry Editor".
 pub(super) fn names_in_part(name: &str, wanted: &str) -> bool {
     let name = name.trim().to_lowercase();
     let wanted = wanted.trim().to_lowercase();
@@ -235,18 +206,13 @@ fn target_matches<'a>(syntax: TargetSyntax, apps: &[&'a RunningApp]) -> Vec<&'a 
 /// applications: the one bundle identity carrying that name, or the refusal
 /// that says why there is not exactly one.
 ///
-/// A name is matched whole and without regard to case first. Only when no
-/// application has exactly that name is it matched in part (see
-/// [`names_in_part`]), so a model that shortens "Magic Context Dashboard"
-/// to "Magic Context" still reaches it; the reply then names the application
-/// it picked. A partial name fitting several applications is refused with
-/// all of them listed, never guessed between. macOS and Windows match the
-/// identity here and defer instance ambiguity to process resolution.
+/// Only a full name or identity selects an app. A grant can cover the
+/// wrong app too, so checking permissions later can't correct a guess here.
 pub(super) fn match_target_name(
     syntax: TargetSyntax,
     target: &str,
     apps: &[RunningApp],
-) -> Result<MatchedTarget, Value> {
+) -> Result<String, Value> {
     let wanted = target.trim();
     #[cfg(target_os = "linux")]
     if matches!(syntax, TargetSyntax::LinuxSubject) && syntax.is_identity(wanted) {
@@ -255,10 +221,7 @@ pub(super) fn match_target_name(
             .filter(|app| app.bundle_identity == wanted)
             .collect();
         return match target_matches(syntax, &matching).as_slice() {
-            [only] => Ok(MatchedTarget {
-                bundle_identity: (*only).to_owned(),
-                partial_name: None,
-            }),
+            [only] => Ok((*only).to_owned()),
             [] => Err(not_named(wanted)),
             _ => Err(json!({
                 "outcome": "ambiguous_app",
@@ -272,22 +235,14 @@ pub(super) fn match_target_name(
         .iter()
         .find(|app| syntax.matches_identity(wanted, &app.bundle_identity))
     {
-        return Ok(MatchedTarget {
-            bundle_identity: app.bundle_identity.clone(),
-            partial_name: None,
-        });
+        return Ok(app.bundle_identity.clone());
     }
     let named: Vec<&RunningApp> = apps
         .iter()
         .filter(|app| app.name.trim().eq_ignore_ascii_case(wanted))
         .collect();
     match target_matches(syntax, &named).as_slice() {
-        [only] => {
-            return Ok(MatchedTarget {
-                bundle_identity: (*only).to_string(),
-                partial_name: None,
-            })
-        }
+        [only] => return Ok((*only).to_owned()),
         [] => {}
         _ => {
             return Err(json!({
@@ -305,23 +260,16 @@ pub(super) fn match_target_name(
         .iter()
         .filter(|app| names_in_part(&app.name, wanted))
         .collect();
-    match target_matches(syntax, &partly).as_slice() {
-        [only] => Ok(MatchedTarget {
-            bundle_identity: (*only).to_string(),
-            partial_name: partly
-                .iter()
-                .find(|app| app.bundle_identity == *only)
-                .map(|app| app.name.trim().to_string()),
-        }),
-        [] => Err(not_named(wanted)),
-        _ => Err(json!({
+    if target_matches(syntax, &partly).len() > 1 {
+        return Err(json!({
             "outcome": "ambiguous_app",
             "target": wanted,
             "candidates": candidate_list(&partly),
             "remedy": "this name fits several running applications; retry with the full name or \
                        the app identity (a bundle id on macOS) of the one you mean",
-        })),
+        }));
     }
+    Err(not_named(wanted))
 }
 
 pub(crate) fn not_named(wanted: &str) -> Value {
@@ -368,9 +316,7 @@ mod name_match_tests {
         let first = app("org.example.Fixture", "dpkg:fixture", 17);
         let repeated = [first.clone(), first.clone()];
         assert_eq!(
-            match_target_name(syntax, "org.example.Fixture", &repeated)
-                .unwrap()
-                .bundle_identity,
+            match_target_name(syntax, "org.example.Fixture", &repeated).unwrap(),
             "dpkg:fixture"
         );
         let distinct = [first, app("org.example.Fixture", "dpkg:fixture", 42)];
@@ -387,15 +333,13 @@ mod name_match_tests {
         assert!(syntax.is_identity("com.apple.Mail"));
         assert!(!syntax.is_identity("dpkg:mail"));
         assert_eq!(
-            match_target_name(syntax, "com.apple.MAIL", &desk())
-                .unwrap()
-                .bundle_identity,
+            match_target_name(syntax, "com.apple.MAIL", &desk()).unwrap(),
             "com.apple.mail"
         );
     }
 
     #[test]
-    fn a_partial_name_fitting_one_app_resolves_and_names_it() {
+    fn a_partial_name_never_selects_an_app_even_if_it_only_fits_one() {
         for wanted in [
             "Magic Context",
             "magic context dash",
@@ -403,24 +347,23 @@ mod name_match_tests {
             "dashboard",
         ] {
             assert_eq!(
-                match_target_name(TargetSyntax::Bundle, wanted, &desk()).unwrap(),
-                MatchedTarget {
-                    bundle_identity: "com.example.dashboard".into(),
-                    partial_name: Some("Magic Context Dashboard".into()),
-                },
+                match_target_name(TargetSyntax::Bundle, wanted, &desk()).unwrap_err()["outcome"],
+                "no_running_app_named",
                 "{wanted}"
             );
         }
+        let apps = [app("Registry Editor", "com.example.registry", 5)];
+        let refusal = match_target_name(TargetSyntax::Bundle, "Editor", &apps).unwrap_err();
+        assert_eq!(refusal["outcome"], "no_running_app_named");
+        assert_eq!(refusal["target"], "Editor");
+        assert!(refusal["remedy"].as_str().unwrap().contains("list_apps"));
     }
 
     #[test]
     fn an_exact_name_wins_over_a_longer_one_it_prefixes() {
         assert_eq!(
             match_target_name(TargetSyntax::Bundle, "mail", &desk()).unwrap(),
-            MatchedTarget {
-                bundle_identity: "com.apple.mail".into(),
-                partial_name: None,
-            }
+            "com.apple.mail"
         );
     }
 

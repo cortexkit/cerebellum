@@ -461,7 +461,7 @@ fn running_target(
     }
     let running = source.running_apps().map_err(|_| ())?;
     match target_resolution::match_target_name(syntax, target, &running) {
-        Ok(matched) => unique_process(resolver.resolve(&matched.bundle_identity)),
+        Ok(matched) => unique_process(resolver.resolve(&matched)),
         Err(reply) if reply["outcome"] == "no_running_app_named" => Ok(None),
         Err(_) => Err(()),
     }
