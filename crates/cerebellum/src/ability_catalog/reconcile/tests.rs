@@ -284,6 +284,16 @@ pub(crate) fn fail_marker_writes(install: &Reconciler) {
     install.marker_writes_fail.store(true, Relaxed);
 }
 
+pub(super) type CommitLockProbe = Box<dyn FnOnce(&Mutex<()>) + Send>;
+
+/// Observe the next commit-lock acquisition on the thread that attempts it.
+pub(crate) fn before_next_commit_lock(
+    install: &Reconciler,
+    probe: impl FnOnce(&Mutex<()>) + Send + 'static,
+) {
+    *install.before_commit_lock.lock().unwrap() = Some(Box::new(probe));
+}
+
 fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
     json!({"generation_id": id, "state": state, "closure": closure})
 }

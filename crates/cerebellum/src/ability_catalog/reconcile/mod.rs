@@ -185,6 +185,8 @@ pub(crate) struct Reconciler {
     replay_stop: Mutex<Option<commit::ReplayStop>>,
     #[cfg(test)]
     marker_writes_fail: AtomicBool,
+    #[cfg(test)]
+    before_commit_lock: Mutex<Option<tests::CommitLockProbe>>,
 }
 
 pub(crate) type PublishBatch = dyn Fn(&[CommittedChange]) -> bool + Send + Sync;
@@ -304,6 +306,8 @@ impl Reconciler {
             replay_stop: Mutex::new(None),
             #[cfg(test)]
             marker_writes_fail: AtomicBool::new(false),
+            #[cfg(test)]
+            before_commit_lock: Mutex::new(None),
         });
         if let Some(mut pending) = recovery {
             if let Err(error) = this.commit_attempt(&mut pending, true) {
@@ -322,6 +326,13 @@ impl Reconciler {
     }
 
     fn lock_commit(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        {
+            let probe = self.before_commit_lock.lock().unwrap().take();
+            if let Some(probe) = probe {
+                probe(&self.commit_lock);
+            }
+        }
         self.commit_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
