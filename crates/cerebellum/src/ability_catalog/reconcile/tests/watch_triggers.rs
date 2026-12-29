@@ -134,8 +134,6 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let home = Home::new();
-        let install = home.load();
-        install.set_host_reviewed(true);
         let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
         let (started, read_started) = mpsc::unbounded_channel();
         let script = Script {
@@ -145,8 +143,13 @@ impl Rig {
             fail_next: Default::default(),
             route: next(1, std::slice::from_ref(&pin), vec![bytes]),
         };
+        let opener = Arc::new(script.clone());
+        let install = home
+            .try_load_with_opener(crate::ability::platform(), opener.clone())
+            .unwrap();
+        install.set_host_reviewed(true);
         let consumer = Arc::new(Consumer {
-            opener: Arc::new(script.clone()),
+            opener,
             copies: Some(install.copies.clone()),
             installations: Some(install.clone()),
             triggers: Arc::default(),

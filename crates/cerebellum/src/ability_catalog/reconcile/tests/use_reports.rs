@@ -182,6 +182,10 @@ struct Rig {
 
 impl Rig {
     fn new(second: bool, persistent: bool) -> Self {
+        Self::with_ack_failure(second, persistent, None)
+    }
+
+    fn with_ack_failure(second: bool, persistent: bool, ack: Option<CallError>) -> Self {
         let home = Home::new();
         let (root, root_pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
         let (mut bytes, mut pins) = (vec![root], vec![root_pin]);
@@ -191,7 +195,10 @@ impl Rig {
             bytes.push(dep);
             pins.push(dep_pin);
         }
-        let route = active(1, "old", &pins, bytes);
+        let mut route = active(1, "old", &pins, bytes);
+        if let Some(error) = ack {
+            route.ack = Err(error);
+        }
         let (send, sent) = mpsc::unbounded_channel();
         let peer = Peer {
             index: Arc::default(),
@@ -359,7 +366,10 @@ async fn lost_set_reply_and_restart() {
     rig.report(SYNC).await;
     assert_eq!(rig.index().len(), 1);
     stop(task).await;
-    rig.install = rig.home.load();
+    rig.install = rig
+        .home
+        .try_load_with_opener(crate::ability::platform(), Arc::new(rig.peer.clone()))
+        .unwrap();
     let (task, _bus) = rig.start_isolated_watch("after restart").await;
     let sync = rig.report(SYNC).await;
     assert_eq!(sync["users"], json!([{"kind":"agent","id":agent}]));
@@ -487,8 +497,8 @@ async fn missing_user_is_dropped_and_live_users_converge_without_reconnect() {
 async fn stale_clear_does_not_report_blocked_ready_reinstall() {
     static BUSY_COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-    let mut rig = Rig::new(false, true);
-    rig.peer.route.ack = Err(CallError::Refused(BLOCKED.into(), None));
+    let mut rig =
+        Rig::with_ack_failure(false, true, Some(CallError::Refused(BLOCKED.into(), None)));
     // Model another compile holding the slot past the short report deadline,
     // without depending on work or timing in another test.
     let busy = BUSY_COMPILE_SLOT.try_acquire().unwrap();

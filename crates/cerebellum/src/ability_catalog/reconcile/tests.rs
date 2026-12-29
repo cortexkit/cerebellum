@@ -120,13 +120,21 @@ impl Home {
     /// `try_load` with the saved names `platform` uses in the grant file and
     /// the pending record, whichever system runs the test.
     fn try_load_on(&self, platform: cerebellum_ability::Platform) -> io::Result<Arc<Reconciler>> {
+        self.try_load_with_opener(platform, Arc::new(Route::new(Value::Null, vec![])))
+    }
+
+    fn try_load_with_opener(
+        &self,
+        platform: cerebellum_ability::Platform,
+        opener: Arc<dyn CatalogOpener>,
+    ) -> io::Result<Arc<Reconciler>> {
         self.load_store(
             Arc::new(AbilityGrants::at_data_home_on(
                 &self.path,
                 Some("test-computer".into()),
                 platform,
             )),
-            Arc::new(Route::new(Value::Null, vec![])),
+            opener,
         )
     }
 
