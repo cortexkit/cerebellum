@@ -28,7 +28,9 @@ use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::net::TcpStream;
 
-use crate::cingulate_client::features::{self, CingulateFeatures};
+use crate::cingulate_client::features::{
+    from_catalog, module_provides_from_catalog, CingulateFeatures,
+};
 use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use crate::cingulate_client::wire::{self, Refusal};
@@ -36,6 +38,8 @@ use crate::cingulate_client::wire::{self, Refusal};
 /// The handshake's own bound: the same five seconds the module connection
 /// gives it.
 const AUTH_DEADLINE: Duration = Duration::from_secs(5);
+
+pub(crate) const CATALOG_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long one request may wait for its reply. A `consent.await` waits up
 /// to [`wire::AWAIT_CAP_MS`] on Cingulate's side, so this is that plus room
@@ -185,7 +189,7 @@ impl DaemonCingulate {
                 }
                 let opened: Opened =
                     serde_json::from_slice(&reply.body).map_err(|_| unreachable())?;
-                let features = features::discover(&mut stream).await;
+                let features = discover(&mut stream).await;
                 Ok(DaemonRoute {
                     features,
                     stream,
@@ -208,7 +212,7 @@ impl DaemonCingulate {
 /// A connection for one read of the catalog. The daemon serves `catalog.list` to
 /// any authenticated client, so this connection presents no claim and must open
 /// no route.
-pub(crate) async fn connect_for_catalog(connection_file: &std::path::Path) -> Option<TcpStream> {
+async fn connect_for_catalog(connection_file: &std::path::Path) -> Option<TcpStream> {
     let connection = connection_file::read(connection_file).ok()?;
     let endpoint = connection.endpoints.first()?;
     let mut stream = TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port))
@@ -219,6 +223,63 @@ pub(crate) async fn connect_for_catalog(connection_file: &std::path::Path) -> Op
         .await
         .ok()?;
     Some(stream)
+}
+
+async fn discover(stream: &mut TcpStream) -> Option<CingulateFeatures> {
+    // Each route opening reads Cingulate's catalog on its connection.
+    // A missing declaration or an error is not cached across routes.
+    from_catalog(&read_entry(stream, "cingulate").await?)
+}
+
+/// Read this running module's declaration once for all the requested capabilities.
+/// If the entry can't be read, none of them count as advertised.
+pub(crate) async fn module_provides<const N: usize>(
+    connection_file: &std::path::Path,
+    module_id: &str,
+    capabilities: [&str; N],
+) -> [bool; N] {
+    read_module_provides(connection_file, module_id, capabilities)
+        .await
+        .unwrap_or([false; N])
+}
+
+/// Distinguish an unavailable declaration from one that lacks a capability.
+pub(crate) async fn read_module_provides<const N: usize>(
+    connection_file: &std::path::Path,
+    module_id: &str,
+    capabilities: [&str; N],
+) -> Option<[bool; N]> {
+    let mut stream = connect_for_catalog(connection_file).await?;
+    let body = read_entry(&mut stream, module_id).await?;
+    module_provides_from_catalog(&body, module_id, capabilities)
+}
+
+/// The body of the daemon's answer to `catalog.list` for one module.
+async fn read_entry(stream: &mut TcpStream, module_id: &str) -> Option<Vec<u8>> {
+    tokio::time::timeout(CATALOG_DEADLINE, async {
+        let request = subc_control::ClientControlRequest::CatalogList {
+            module_id: Some(module_id.into()),
+        };
+        let frame = Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            0,
+            0,
+            2,
+            serde_json::to_vec(&request).ok()?,
+        )
+        .ok()?;
+        write_frame(stream, &frame).await.ok()?;
+        loop {
+            let reply = read_frame(stream).await.ok()??;
+            if reply.header.channel == 0 && reply.header.corr == 2 {
+                return (reply.header.ty == FrameType::Response).then_some(reply.body);
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 impl CingulateOpener for DaemonCingulate {
@@ -247,7 +308,7 @@ impl CingulateOpener for DaemonCingulate {
     fn features(&self) -> BoxFuture<'_, Option<CingulateFeatures>> {
         Box::pin(async move {
             let mut stream = connect_for_catalog(&self.connection_file).await?;
-            features::discover(&mut stream).await
+            discover(&mut stream).await
         })
     }
 }
@@ -319,7 +380,8 @@ impl CingulateRoute for DaemonRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subc_protocol::Principal;
+    use crate::cingulate_client::features::test_answer_uptime;
+    use subc_protocol::{manifest::CapabilityDeclarations, Principal};
 
     /// The route asks to be admitted under the inbound call's own scope, at
     /// Cingulate's management surface, and presents the launch nonce so the
@@ -383,5 +445,207 @@ mod tests {
         );
         let debug = format!("{cingulate:?}");
         assert!(!debug.contains("planted-nonce-77"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_present_peers()
+    {
+        use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
+        use subc_transport::{read_frame, write_frame};
+        for mode in [
+            "answer-uptime-only",
+            "no-catalog-reply",
+            "absent",
+            "error",
+            "no-cingulate-entry",
+            "undeclared",
+            "present",
+            "single-use-only",
+            "no-expiry-only",
+            "secret-use-only",
+            "picks-only",
+            "presence-only",
+            "preview-only",
+            "preview-once-only",
+            "option-presence-only",
+            "other-module",
+            "unknown",
+            "malformed",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let peer = tokio::spawn(async move {
+                let frame = read_frame(&mut server).await.unwrap().unwrap();
+                assert_eq!((frame.header.channel, frame.header.epoch), (0, 0));
+                let request: ClientControlRequest = serde_json::from_slice(&frame.body).unwrap();
+                assert_eq!(
+                    request,
+                    ClientControlRequest::CatalogList {
+                        module_id: Some("cingulate".into())
+                    }
+                );
+                if mode == "no-catalog-reply" {
+                    return;
+                }
+                let mut entry = CatalogEntry::new(
+                    if mode == "other-module" {
+                        "unrelated"
+                    } else {
+                        "cingulate"
+                    },
+                    vec![],
+                    vec![],
+                )
+                .with_capabilities(Some(CapabilityDeclarations {
+                    provides: match mode {
+                        // A capability list on an error frame is not an advertisement.
+                        "present" | "error" => vec![
+                            "consent-option-group/v1".into(),
+                            "consent-single-use/v1".into(),
+                            "consent-no-expiry/v1".into(),
+                            "secret-use-approval/v1".into(),
+                            "consent-card-picks/v1".into(),
+                            "card-presence/v1".into(),
+                            "answer-uptime/v1".into(),
+                        ],
+                        "answer-uptime-only" => vec!["answer-uptime/v1".into()],
+                        "single-use-only" => vec!["consent-single-use/v1".into()],
+                        "no-expiry-only" => vec!["consent-no-expiry/v1".into()],
+                        "secret-use-only" => vec!["secret-use-approval/v1".into()],
+                        "picks-only" => vec!["consent-card-picks/v1".into()],
+                        "presence-only" => vec!["card-presence/v1".into()],
+                        "preview-only" => vec!["transient-preview/v1".into()],
+                        "preview-once-only" => vec!["transient-preview-once/v1".into()],
+                        "option-presence-only" => vec!["option-presence/v1".into()],
+                        "unknown" => vec![
+                            "consent-single-use/v10".into(),
+                            "consent-no-expiry/v10".into(),
+                            "secret-use-approval/v10".into(),
+                            "consent-card-picks/v10".into(),
+                            "card-presence/v10".into(),
+                            "transient-preview-once/v10".into(),
+                            "option-presence/v10".into(),
+                            "option-presence".into(),
+                            "answer-uptime/v10".into(),
+                            "answer-uptime/v1-extra".into(),
+                            "Answer-uptime/v1".into(),
+                        ],
+                        "other-module" => vec![
+                            "consent-option-group/v1".into(),
+                            "consent-single-use/v1".into(),
+                            "consent-no-expiry/v1".into(),
+                            "secret-use-approval/v1".into(),
+                            "consent-card-picks/v1".into(),
+                            "card-presence/v1".into(),
+                            "transient-preview-once/v1".into(),
+                            "option-presence/v1".into(),
+                            "answer-uptime/v1".into(),
+                        ],
+                        _ => vec![],
+                    },
+                    requires: vec![],
+                    must_never_reach: vec![],
+                }));
+                if mode == "undeclared" {
+                    entry = entry.with_capabilities(None);
+                }
+                let response = ClientControlResponse::CatalogList {
+                    generation: 1,
+                    modules: if mode == "no-cingulate-entry" {
+                        vec![]
+                    } else {
+                        vec![entry]
+                    },
+                    subc_ops: vec![],
+                };
+                let body = if mode == "malformed" {
+                    b"{}".to_vec()
+                } else {
+                    serde_json::to_vec(&response).unwrap()
+                };
+                let reply = subc_protocol::Frame::build(
+                    if mode == "error" {
+                        subc_protocol::FrameType::Error
+                    } else {
+                        subc_protocol::FrameType::Response
+                    },
+                    crate::control_flags(),
+                    0,
+                    0,
+                    frame.header.corr,
+                    body,
+                )
+                .unwrap();
+                write_frame(&mut server, &reply).await.unwrap();
+            });
+            let features = discover(&mut client).await;
+            assert_eq!(
+                features,
+                match mode {
+                    "present" => Some(CingulateFeatures {
+                        option_group: true,
+                        single_use: true,
+                        no_expiry: true,
+                        secret_use_approval: true,
+                        card_picks: true,
+                        card_pick_layers: false,
+                        card_presence: true,
+                        transient_preview_once: false,
+                        option_presence: false,
+                        deny_revoke_check: false,
+                        answer_uptime: true,
+                        card_check_setting: false,
+                        permissions_sign: false,
+                        option_grant: false,
+                        own_cards: false,
+                        history_removals: Some(false),
+                        card_words: false,
+                    }),
+                    "answer-uptime-only" => test_answer_uptime(),
+                    "single-use-only" => Some(CingulateFeatures {
+                        single_use: true,
+                        ..Default::default()
+                    }),
+                    "no-expiry-only" => Some(CingulateFeatures {
+                        no_expiry: true,
+                        ..Default::default()
+                    }),
+                    "secret-use-only" => Some(CingulateFeatures {
+                        secret_use_approval: true,
+                        ..Default::default()
+                    }),
+                    "picks-only" => Some(CingulateFeatures {
+                        card_picks: true,
+                        ..Default::default()
+                    }),
+                    "presence-only" => Some(CingulateFeatures {
+                        card_presence: true,
+                        ..Default::default()
+                    }),
+                    "preview-once-only" => Some(CingulateFeatures {
+                        transient_preview_once: true,
+                        ..Default::default()
+                    }),
+                    "option-presence-only" => Some(CingulateFeatures {
+                        option_presence: true,
+                        ..Default::default()
+                    }),
+                    "absent" | "preview-only" | "no-cingulate-entry" | "undeclared"
+                    | "other-module" | "unknown" => Some(CingulateFeatures::default()),
+                    _ => None,
+                }
+                .map(|expected: CingulateFeatures| CingulateFeatures {
+                    // Only an entry of Approvals can say no to it.
+                    history_removals: (!matches!(mode, "no-cingulate-entry" | "other-module"))
+                        .then_some(false),
+                    ..expected
+                }),
+                "{mode}"
+            );
+            peer.await.unwrap();
+        }
     }
 }

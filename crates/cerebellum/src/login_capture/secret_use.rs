@@ -20,7 +20,7 @@ use crate::browser::fill::{
     PendingLimitReason, SecretUseAnswer, SecretUseRefusalReason, SecretUseRequest, SourceFuture,
     SourceUnavailable, VaultCard,
 };
-use crate::cingulate_client::features::{module_provides, read_module_provides, CATALOG_DEADLINE};
+use crate::cingulate_daemon::{module_provides, read_module_provides, CATALOG_DEADLINE};
 
 /// Includes connection, authentication, route opening, and the single reply.
 pub const SECRET_USE_DEADLINE: Duration = Duration::from_secs(15);

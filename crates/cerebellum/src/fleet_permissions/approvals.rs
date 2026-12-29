@@ -4,7 +4,6 @@
 //! The person decides for each computer whether that is enough, in the settings of
 //! Approvals.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use cortexkit_fleet_guard::Tap;
@@ -12,9 +11,8 @@ use serde_json::Value;
 
 use super::carrier::Later;
 use super::Fleet;
-use crate::login_capture::vault::{ClaustrumVault, CookieVault};
 
-const REQUEST: &[u8] = br#"{"method":"consent.card_check","params":{}}"#;
+pub(crate) const REQUEST: &[u8] = br#"{"method":"consent.card_check","params":{}}"#;
 
 /// A delivery waits for the answer. Without one the permission waits, and Connected
 /// Devices delivers it again.
@@ -26,25 +24,8 @@ pub(crate) trait Approvals: Send + Sync {
     fn card_check(&self) -> Later<'_, Option<Value>>;
 }
 
-pub(crate) struct RunningApprovals(ClaustrumVault);
-
-impl RunningApprovals {
-    pub(crate) fn supervised(connection_file: PathBuf, module_id: String) -> Self {
-        Self(ClaustrumVault::management(
-            connection_file,
-            module_id,
-            "cingulate",
-        ))
-    }
-}
-
-impl Approvals for RunningApprovals {
-    fn card_check(&self) -> Later<'_, Option<Value>> {
-        Box::pin(async move {
-            let mut route = self.0.open().await.ok()?;
-            serde_json::from_slice(&route.call(REQUEST).await.ok()?).ok()
-        })
-    }
+pub(crate) fn decode_reply(body: &[u8]) -> Option<Value> {
+    serde_json::from_slice(body).ok()
 }
 
 impl Fleet {

@@ -8,8 +8,7 @@
 //! vectors are copied under `tests/vectors/consent-requester-v2/`.
 //!
 //! - [`wire`]: request bodies, refusal codes and requester records.
-//! - [`route`]: the route opener ([`route::DaemonCingulate`]) on
-//!   `subc-transport`.
+//! - [`route`]: the route interfaces and the daemon-backed opener.
 //! - [`live_call`]: the proof that a live inbound call is held, without which
 //!   no route is opened.
 //! - [`card`]: the card bodies cerebellum's builders render, as
@@ -30,9 +29,16 @@ pub mod card;
 pub mod desk;
 pub mod features;
 pub mod live_call;
-pub mod route;
+#[path = "route.rs"]
+mod route_rules;
 pub mod subject;
 pub mod wire;
+
+/// Routes the consent rules can open and use.
+pub mod route {
+    pub use super::route_rules::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
+    pub use crate::cingulate_daemon::DaemonCingulate;
+}
 
 #[doc(hidden)]
 pub mod double;

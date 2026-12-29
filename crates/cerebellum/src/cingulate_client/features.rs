@@ -1,7 +1,5 @@
 //! Unknown peer capabilities must never make an older Cingulate reject a card.
 
-pub(crate) const CATALOG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CingulateFeatures {
     pub option_group: bool,
@@ -112,34 +110,14 @@ fn provides(modules: &[subc_control::CatalogEntry], module_id: &str, capability:
         .any(|capabilities| capabilities.provides.iter().any(|name| name == capability))
 }
 
-pub(crate) async fn discover(stream: &mut tokio::net::TcpStream) -> Option<CingulateFeatures> {
-    // Each route opening reads Cingulate's catalog on its connection.
-    // A missing declaration or an error is not cached across routes.
-    from_catalog(&read_entry(stream, "cingulate").await?)
-}
-
-/// Read this running module's declaration once for all the requested capabilities.
-/// If the entry can't be read, none of them count as advertised.
-pub(crate) async fn module_provides<const N: usize>(
-    connection_file: &std::path::Path,
-    module_id: &str,
-    capabilities: [&str; N],
-) -> [bool; N] {
-    read_module_provides(connection_file, module_id, capabilities)
-        .await
-        .unwrap_or([false; N])
-}
-
-/// Distinguish an unavailable declaration from one that lacks a capability.
-pub(crate) async fn read_module_provides<const N: usize>(
-    connection_file: &std::path::Path,
+/// Distinguish a missing or unreadable declaration from one that lacks a capability.
+pub(crate) fn module_provides_from_catalog<const N: usize>(
+    body: &[u8],
     module_id: &str,
     capabilities: [&str; N],
 ) -> Option<[bool; N]> {
-    let mut stream = crate::cingulate_daemon::connect_for_catalog(connection_file).await?;
-    let body = read_entry(&mut stream, module_id).await?;
     let subc_control::ClientControlResponse::CatalogList { modules, .. } =
-        serde_json::from_slice(&body).ok()?
+        serde_json::from_slice(body).ok()?
     else {
         return None;
     };
@@ -147,36 +125,6 @@ pub(crate) async fn read_module_provides<const N: usize>(
         .iter()
         .any(|entry| entry.module_id == module_id)
         .then(|| capabilities.map(|capability| provides(&modules, module_id, capability)))
-}
-
-/// The body of the daemon's answer to `catalog.list` for one module.
-async fn read_entry(stream: &mut tokio::net::TcpStream, module_id: &str) -> Option<Vec<u8>> {
-    use subc_protocol::{Frame, FrameType};
-    use subc_transport::{read_frame, write_frame};
-    tokio::time::timeout(CATALOG_DEADLINE, async {
-        let request = subc_control::ClientControlRequest::CatalogList {
-            module_id: Some(module_id.into()),
-        };
-        let frame = Frame::build(
-            FrameType::Request,
-            crate::control_flags(),
-            0,
-            0,
-            2,
-            serde_json::to_vec(&request).ok()?,
-        )
-        .ok()?;
-        write_frame(stream, &frame).await.ok()?;
-        loop {
-            let reply = read_frame(stream).await.ok()??;
-            if reply.header.channel == 0 && reply.header.corr == 2 {
-                return (reply.header.ty == FrameType::Response).then_some(reply.body);
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 impl super::card::CardDetails {
