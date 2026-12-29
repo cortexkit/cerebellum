@@ -10,6 +10,19 @@
 const DESK_TEST_RUN_SWITCH: &str = "CEREBELLUM_DESK_TESTS";
 const DESK_TEST_DISABLED: &str = "desk test not enabled";
 
+/// A fresh account can have a working keyboard layout without a saved name.
+/// Check the raw preference so a failed name conversion cannot pass as absence.
+#[cfg(target_os = "macos")]
+pub fn has_saved_keyboard_layout() -> bool {
+    use objc2_core_foundation::{CFPreferencesCopyAppValue, CFString};
+
+    CFPreferencesCopyAppValue(
+        &CFString::from_static_str("AppleCurrentKeyboardLayoutInputSourceID"),
+        &CFString::from_static_str("com.apple.HIToolbox"),
+    )
+    .is_some()
+}
+
 /// Report a skip before calling CoreGraphics event constructors from outside
 /// a graphical login session, even when the test never posts those events.
 #[cfg(target_os = "macos")]

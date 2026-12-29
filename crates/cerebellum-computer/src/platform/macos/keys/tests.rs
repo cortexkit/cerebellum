@@ -71,6 +71,31 @@ fn a_shortcut_carries_the_key_code_of_its_letter_and_so_does_a_later_release() {
 }
 
 #[test]
+fn a_layout_without_a_saved_name_uses_the_current_layout_reader() {
+    let french = reader(&[(0x0d, 'z'), (0x06, 'w')]);
+    let current = KeyboardLayoutReader(Arc::new(move |identifier, deadline| {
+        assert!(identifier.is_none(), "do not guess a layout by name");
+        (french.0)(identifier, deadline)
+    }));
+    let reading = LayoutReading::of_layout_in_use(
+        || None,
+        Some(&current),
+        Instant::now() + LAYOUT_READ_TIMEOUT,
+    );
+    assert!(reading.identifier.is_none());
+    assert_eq!(
+        key_code_to_send(
+            reading.layouts.as_ref(),
+            SyntheticKey::Z,
+            COMMAND,
+            position_of(SyntheticKey::Z),
+        )
+        .ok(),
+        Some(0x0d)
+    );
+}
+
+#[test]
 fn a_layout_that_was_switched_during_its_read_is_read_again() {
     let french: &[(u16, char)] = &[(0x0d, 'z'), (0x06, 'w')];
     let us: &[(u16, char)] = &[(0x06, 'z'), (0x0d, 'w')];
