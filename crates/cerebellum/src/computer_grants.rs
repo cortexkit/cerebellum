@@ -1692,11 +1692,6 @@ impl ComputerGrants {
             })
     }
 
-    #[cfg(test)]
-    pub(crate) fn seed_conversation_app_for_test(&self, conversation: &str, bundle: &str) {
-        let _ = (conversation, bundle);
-    }
-
     fn standing(&self, caller: &GrantCaller, need: &GrantNeed, unattended: bool) -> Standing {
         // A deny given in this conversation holds even over an older standing
         // answer: the person said no to this conversation.
@@ -1797,24 +1792,6 @@ impl ComputerGrants {
                 }
             }
         }
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn seed_takeover_for_test(&self, agent: &str) {
-        let open = AnsweredQuestion {
-            process_code: None,
-            holder: Some(crate::agent_grants::GrantHolder::Head {
-                agent_id: agent.into(),
-            }),
-            card_ref: "fixture-takeover".into(),
-            subject: Subject::Takeover {
-                conversation_key: String::new(),
-            },
-            offered: vec![],
-            identity: None,
-            restored: false,
-        };
-        self.write_agent_answer(&open, false).unwrap();
     }
 
     /// Whether the caller holds the grant now, without asking anyone.

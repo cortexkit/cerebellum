@@ -85,6 +85,42 @@ pub(crate) async fn approve_settings_fixture_card(
     params
 }
 
+/// Share only the grants with the later routed call, not its cards or activity.
+pub(crate) async fn approve_app_for_other_fonso(
+    grants: &Arc<ComputerGrants>,
+    conversation: &str,
+    bundle: &str,
+) {
+    let service = CardService::new();
+    let agent = "another-project";
+    let scope = stamp(agent);
+    let mut consent = context(TestCarrier::with_scope(&service, scope.clone()));
+    consent.caller = GrantCaller::new(conversation.into(), agent.into(), true);
+    consent.caller.scope = Some(crate::permission_scope::ScopeKey::from_stamp(&scope));
+    let need = GrantNeed::App {
+        bundle_identity: bundle.into(),
+        display_name: bundle.into(),
+        code: Arc::new(SignedByFixtureTeam),
+    };
+    approve_settings_fixture_card(&service, grants, &need, &consent, ALLOW_30M).await;
+    assert!(grants.holds(&consent.caller, &need));
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn approve_whole_computer_for_test_project(grants: &Arc<ComputerGrants>) {
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    approve_settings_fixture_card(
+        &service,
+        grants,
+        &GrantNeed::Takeover,
+        &consent,
+        COMPUTER_30M,
+    )
+    .await;
+    assert!(grants.holds(&consent.caller, &GrantNeed::Takeover));
+}
+
 async fn assert_fence_on_open_prevents_consent_request(need: GrantNeed) {
     use crate::cingulate_client::{Reply, ScriptedCingulate};
 

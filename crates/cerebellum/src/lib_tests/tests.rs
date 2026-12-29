@@ -737,14 +737,12 @@ mod would_ask_tests {
     #[tokio::test]
     async fn standing_only_and_count_only_audit() {
         let planes = planes();
-        planes
-            .management
-            .apps
-            .computer_grants()
-            .seed_conversation_app_for_test(
-                &planes.routes.get(4, 1).unwrap().identity.conversation_key,
-                "com.example.Session",
-            );
+        computer_grants::tests::cards::approve_app_for_other_fonso(
+            planes.management.apps.computer_grants(),
+            &planes.routes.get(4, 1).unwrap().identity.conversation_key,
+            "com.example.Session",
+        )
+        .await;
         let reply = query(
             &planes,
             json!({"flow_id":"flow:test","agent_id":"owner","items":[
