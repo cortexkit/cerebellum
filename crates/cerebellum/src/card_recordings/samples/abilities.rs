@@ -28,7 +28,7 @@ fn nothing() -> Reach {
     }
 }
 
-/// An ability of another publisher, which needs the sentence about the audit.
+/// A third-party ability whose card says CortexKit has not audited it.
 fn foreign() -> Package {
     let folder = ScratchDir::new("card-samples");
     let path = folder.path().join("@acme/ability-window");
