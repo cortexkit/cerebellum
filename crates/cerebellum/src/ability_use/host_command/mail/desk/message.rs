@@ -327,7 +327,8 @@ pub fn made_by_programs(mail: &MailProcess) -> Result<Made, Duration> {
         let started = std::time::Instant::now();
         // Longer than a reading ever tries.
         let read = mail.worker_threads(started + Duration::from_secs(1));
-        read.map(Threads::from).ok_or_else(|| started.elapsed())
+        read.map(crate::mail_threads::from_native)
+            .ok_or_else(|| started.elapsed())
     };
     let first = read()?;
     std::thread::sleep(BETWEEN_READINGS);

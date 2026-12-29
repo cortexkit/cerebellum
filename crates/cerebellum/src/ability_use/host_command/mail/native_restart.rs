@@ -106,7 +106,7 @@ impl Mail for NativeMail {
     fn threads(&self, mail: &Process) -> Option<Threads> {
         let mail = self.checked(mail)?;
         let read = mail.worker_threads(Instant::now() + FIND_LIMIT);
-        read.map(Threads::from)
+        read.map(crate::mail_threads::from_native)
     }
 
     fn idle(&self) -> Option<Duration> {
