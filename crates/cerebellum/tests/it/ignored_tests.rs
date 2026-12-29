@@ -11,6 +11,7 @@ const HOST_RELEASE_LINUX: &str =
     "crates/cerebellum-native-host/tests/real_browser_ci/release-linux.sh";
 const RUNNERS: &[&str] = &[
     X11_RUNNER,
+    "scripts/lib/ability-host-crossing.sh",
     HOST_LINUX,
     HOST_WINDOWS,
     HOST_RELEASE_LINUX,
