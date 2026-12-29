@@ -84,12 +84,19 @@ async fn the_choice_names_the_fonso_if_there_is_room() {
             .set_ability_fleet_identity(FleetIdentity::naming(AGENT, name));
         let input = json!({"from": "From@example.net", "to": [to],
             "subject": "private-message-marker", "body": "private-body-marker"});
-        let card = ask(&f, &input.to_string()).await.card;
+        let asked = ask(&f, &input.to_string()).await;
+        let card = &asked.card;
         let label = format!("Send, and always allow {said} to email {to}");
         assert_eq!(card["options"][1]["label"], label);
         let facts = card["words"].to_string();
         assert_eq!(facts.contains(AGENT), name == said, "{card}");
         assert_eq!(facts.contains(name), name == said, "{card}");
+        let decline = json!({
+            "elicitation_id":"el_1", "state":"answered", "answered_choice_id":"deny",
+            "requester_ref":card["requester_ref"],
+        });
+        let (_writer, mut outgoing) = asked.answer(decline);
+        assert_eq!(receive(&mut outgoing).await.1["outcome"], "declined");
     }
 }
 

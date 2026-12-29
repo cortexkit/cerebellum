@@ -71,7 +71,12 @@ async fn a_withdrawal_between_the_answer_and_the_save_prevents_both() {
         withdraw(&f, &writer, what).await;
         release.send(()).unwrap();
         let reply = receive(&mut outgoing).await.1;
-        assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
+        let expected = if what == "no computer" {
+            json!({"outcome": "consent_unavailable", "retryable": true})
+        } else {
+            json!({"outcome": outcome(what)})
+        };
+        assert_eq!(reply, expected, "{what}");
         let row = audited(&f).await;
         assert_eq!(row["how"], outcome(what));
         assert!(row.get("rule_id").is_none(), "{what}");
