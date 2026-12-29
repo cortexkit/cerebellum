@@ -16,8 +16,8 @@ use subc_protocol::{
 use tokio::{sync::mpsc, time::Duration};
 
 use super::{
-    calendar_fixture, grant_effects::settings, linux_list_planes, publish_fixture, run, seed,
-    vectors_dir, view, Home, Reconciler, Route, AGENT,
+    calendar_fixture, linux_list_planes, publish_fixture, run, seed, settings, vectors_dir, view,
+    Home, Reconciler, Route, AGENT,
 };
 use crate::{
     ability_grants::{turn_on::AbilityVersion, GrantRow, Picks},

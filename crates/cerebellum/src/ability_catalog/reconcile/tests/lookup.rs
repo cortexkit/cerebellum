@@ -1,8 +1,9 @@
 use super::{
     fixture_io::catalog_io,
-    grant_effects::{invoke, reply, row, seed, settings},
+    grant_effects::{row, seed},
     *,
 };
+use crate::ability_catalog::service_fixture::calls::{invoke, invoke_with_args, reply, settings};
 use crate::ability_catalog::service_fixture::{Home, Loaded};
 #[cfg(target_os = "linux")]
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
@@ -489,8 +490,7 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     };
     let before = install.grants.snapshot(AGENT, ROOT).unwrap();
     let invalid_before = count();
-    let response =
-        grant_effects::invoke_with_args(&planes, ROOT, "sample.read", json!({}), true).await;
+    let response = invoke_with_args(&planes, ROOT, "sample.read", json!({}), true).await;
     assert_eq!(reply(&response)["outcome"], "ability_module_invalid");
     assert!(count() > invalid_before);
     assert_eq!(install.grants.snapshot(AGENT, ROOT).unwrap(), before);

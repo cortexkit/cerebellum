@@ -10,12 +10,8 @@ use cerebellum_ability::{
 
 use subc_protocol::FrameType;
 
-use super::{
-    fixture_io::catalog_io,
-    grant_effects::{invoke, reply, seed, settings, tool_facts},
-    lookup::planes,
-    *,
-};
+use super::{fixture_io::catalog_io, grant_effects::seed, lookup::planes, *};
+use crate::ability_catalog::service_fixture::calls::{invoke, reply, settings, tool_facts};
 use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::{
     ability_catalog::Consumer,

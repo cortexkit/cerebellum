@@ -3,8 +3,8 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
-use super::{active, publish_fixture, run};
-use crate::ability_catalog::service_fixture::Home;
+use super::Home;
+use crate::ability_catalog::reconcile::tests::{active, copy_store, publish_fixture, run, ROOT};
 use crate::{
     ability_catalog::{
         check_tests::{bind, call, entorhinal},
@@ -29,7 +29,7 @@ async fn checked_update(
 ) -> Value {
     let home = Home::new();
     let install = home.load();
-    let (old, old_pin) = publish_fixture(Fixture::new(), super::ROOT, "1.0.0", "old", true);
+    let (old, old_pin) = publish_fixture(Fixture::new(), ROOT, "1.0.0", "old", true);
     run(
         &install,
         &active(1, "old", std::slice::from_ref(&old_pin), vec![old]),
@@ -63,7 +63,7 @@ async fn checked_update(
 
     let consumer = Arc::new(Consumer {
         opener: Arc::new(Catalog::new(vec![package])),
-        copies: Some(Arc::clone(&install.copies)),
+        copies: Some(copy_store(&install)),
         installations: Some(Arc::clone(&install)),
         triggers: Arc::default(),
     });
@@ -81,7 +81,7 @@ fn assert_asks(reply: &Value, expected: bool) {
     assert!(reply.get("facts").is_none(), "{reply}");
     assert_eq!(
         reply["package_asks"],
-        json!([{"package": super::ROOT, "version": NEW_VERSION, "asks": expected}]),
+        json!([{"package": ROOT, "version": NEW_VERSION, "asks": expected}]),
         "{reply}"
     );
 }

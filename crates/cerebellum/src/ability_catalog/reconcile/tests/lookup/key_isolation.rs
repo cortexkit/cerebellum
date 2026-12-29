@@ -75,9 +75,7 @@ async fn installed_ability_across_host_change() {
             .into_iter()
             .find(|entry| entry["ability"] == ROOT)
             .unwrap();
-        let reply = reply(
-            &grant_effects::invoke_with_args(&planes, ROOT, "sample.read", json!({}), true).await,
-        );
+        let reply = reply(&invoke_with_args(&planes, ROOT, "sample.read", json!({}), true).await);
         if !reviewed {
             assert_eq!(entry["unavailable"], KEYLESS);
             assert_eq!(reply["outcome"], KEYLESS);
@@ -201,17 +199,13 @@ async fn package_host_release_key_isolated() {
         },
     );
     assert_eq!(
-        reply(
-            &grant_effects::invoke_with_args(&planes, CALENDAR, "calendars.list", json!({}), true)
-                .await
-        ),
+        reply(&invoke_with_args(&planes, CALENDAR, "calendars.list", json!({}), true).await),
         json!({"ability":CALENDAR,"version":"1.0.0","action":"calendars.list","result":{"items":[]}}),
     );
 
     if revision.is_some() {
         seed(&install, row(&install, AGENT).0);
-        let frame =
-            grant_effects::invoke_with_args(&planes, ROOT, "sample.read", json!({}), true).await;
+        let frame = invoke_with_args(&planes, ROOT, "sample.read", json!({}), true).await;
         assert_eq!(
             reply(&frame),
             json!({"ability":ROOT,"version":"1.0.0","action":"sample.read","result":{}})
@@ -227,9 +221,7 @@ async fn package_host_release_key_isolated() {
             "turn-on: {name}"
         );
         for flow in [false, true] {
-            let frame =
-                grant_effects::invoke_with_args(&planes, name, "sample.read", json!({}), flow)
-                    .await;
+            let frame = invoke_with_args(&planes, name, "sample.read", json!({}), flow).await;
             assert_eq!(
                 reply(&frame)["outcome"],
                 KEYLESS,

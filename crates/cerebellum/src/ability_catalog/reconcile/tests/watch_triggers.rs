@@ -3,10 +3,11 @@ use std::future::{pending, Future};
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
 use super::{
-    grant_effects::{reply, row, seed, settings, tool_facts},
+    grant_effects::{row, seed},
     pin_status::assert_offline_refusal,
     *,
 };
+use crate::ability_catalog::service_fixture::calls::{reply, settings, tool_facts};
 use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::{
     ability_catalog::{

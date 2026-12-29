@@ -1,7 +1,5 @@
-use super::{
-    grant_effects::{reply, settings, tool_facts_for},
-    *,
-};
+use super::*;
+use crate::ability_catalog::service_fixture::calls::{reply, settings, tool_facts_for};
 use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::{
     ability_catalog::{

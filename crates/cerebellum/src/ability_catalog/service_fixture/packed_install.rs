@@ -1,13 +1,17 @@
-use std::path::Path;
+use std::{fs, path::Path, sync::Arc};
 
+use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
 use tokio::sync::mpsc;
 
 use super::{
-    grant_effects::{reply, settings},
-    *,
+    calls::{reply, settings},
+    Home,
 };
-use crate::ability_catalog::service_fixture::Home;
+use crate::ability_catalog::{
+    reconcile::tests::{copy_store, grant_store, next, untimed_deadline, ACK, INSTALL},
+    test_packages::Published,
+};
 use crate::{
     ability_catalog::{check_tests, test_packages, Consumer, CHECK, PREFETCH, SERVICE},
     Planes,
@@ -41,7 +45,7 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     let install = home.load();
     let consumer = Arc::new(Consumer {
         opener: Arc::new(route.clone()),
-        copies: Some(Arc::clone(&install.copies)),
+        copies: Some(copy_store(&install)),
         installations: Some(Arc::clone(&install)),
         triggers: Arc::default(),
     });
@@ -49,7 +53,7 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .ability_grants = Some(Arc::clone(&install.grants));
+        .ability_grants = Some(Arc::clone(grant_store(&install)));
 
     let (kind, body) = check_tests::bind(planes, Some(check_tests::entorhinal()), SERVICE).await;
     assert_eq!(kind, FrameType::Response, "{body}");
@@ -88,7 +92,11 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
         applied.packages[NAME].copy.pin.archive_sha256,
         pin["archive_sha256"]
     );
-    assert!(install.grants.snapshot(agent, NAME).unwrap().row.is_none());
+    assert!(grant_store(&install)
+        .snapshot(agent, NAME)
+        .unwrap()
+        .row
+        .is_none());
 
     let choices = settings(
         planes,
@@ -143,7 +151,11 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
         (FrameType::Response, 19)
     );
     assert_eq!(reply(&granted), json!({"result":{"state":"granted"}}));
-    let row = install.grants.snapshot(agent, NAME).unwrap().row.unwrap();
+    let row = grant_store(&install)
+        .snapshot(agent, NAME)
+        .unwrap()
+        .row
+        .unwrap();
     assert_eq!(row.picks.sites, [site]);
     assert!(!row.acts_allowed);
     home

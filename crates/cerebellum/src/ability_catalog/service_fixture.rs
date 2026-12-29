@@ -1,5 +1,13 @@
 //! Join a test installation to the same notification queue as the service.
 
+pub(super) mod calls;
+#[cfg(ability_package_host_reviewed)]
+mod packed_install;
+mod replaces;
+
+#[cfg(ability_package_host_reviewed)]
+pub(crate) use packed_install::install_and_grant;
+
 use super::reconcile::{
     tests::{self, NoticeQueue},
     PublishBatch, Reconciler,

@@ -1,8 +1,9 @@
 use super::{
-    grant_effects::{invoke, reply, row, seed},
+    grant_effects::{row, seed},
     lookup::{grant, planes},
     *,
 };
+use crate::ability_catalog::service_fixture::calls::{invoke, reply};
 use crate::ability_catalog::service_fixture::{Home, Loaded};
 use crate::ability_grants::{GuardRefusal, InvocationGuard};
 

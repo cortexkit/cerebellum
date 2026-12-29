@@ -7,19 +7,13 @@ mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
 mod lookup;
-#[cfg(ability_package_host_reviewed)]
-mod packed_install;
 mod pin_status;
 mod records;
 mod removal_consumers;
-mod replaces;
 mod saved_permissions;
 mod stop_use;
 mod use_reports;
 mod watch_triggers;
-
-#[cfg(ability_package_host_reviewed)]
-pub(crate) use packed_install::install_and_grant;
 
 use super::{
     records::{APPLIED_FILE, PENDING_FILE},
@@ -33,8 +27,8 @@ use fixture_io::catalog_io;
 
 pub(crate) const ROOT: &str = "@acme/ability-sample";
 const DEP: &str = "@acme/ability-dependency";
-const INSTALL: &str = "catalog.install_generation";
-const ACK: &str = "catalog.ack_activation";
+pub(crate) const INSTALL: &str = "catalog.install_generation";
+pub(crate) const ACK: &str = "catalog.ack_activation";
 
 tokio::task_local! {
     // Capture failures from just this reconcile, not from concurrent tests.
@@ -42,7 +36,7 @@ tokio::task_local! {
 }
 
 #[derive(Clone)]
-struct Route {
+pub(crate) struct Route {
     generation: Value,
     ack: Result<Value, CallError>,
     bytes: Catalog,
@@ -61,7 +55,7 @@ impl Route {
         }
     }
 
-    fn methods(&self) -> Vec<&'static str> {
+    pub(crate) fn methods(&self) -> Vec<&'static str> {
         self.calls
             .lock()
             .unwrap()
@@ -219,7 +213,7 @@ impl<Q: NoticeQueue> TestHome<Q> {
         self.path.join("cortexkit/cerebellum/abilities").join(name)
     }
 
-    fn copy(&self, entry: &Value) -> PathBuf {
+    pub(crate) fn copy(&self, entry: &Value) -> PathBuf {
         self.file("packages")
             .join(entry["archive_sha256"].as_str().unwrap())
     }
@@ -249,7 +243,7 @@ fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Publis
     publish_fixture(Fixture::new(), name, version, incarnation, root)
 }
 
-fn publish_fixture(
+pub(crate) fn publish_fixture(
     mut fixture: Fixture,
     name: &str,
     version: &str,
@@ -378,7 +372,7 @@ fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Va
     json!({"generation": revision, "active": active, "ready": ready, "locked": locked})
 }
 
-fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {
     Route::new(
         view(
             revision,
@@ -390,7 +384,7 @@ fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {
     )
 }
 
-fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(crate) fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Route {
     Route::new(
         view(revision, generation(id, "active", pins), vec![], pins),
         bytes,
@@ -405,11 +399,15 @@ fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Rou
 /// correct run. Like the hang guard, this only catches work that never
 /// finishes. Tests of what happens when a deadline expires keep their own
 /// short deadlines.
-fn untimed_deadline() -> Instant {
+pub(crate) fn untimed_deadline() -> Instant {
     Instant::now() + crate::test_support::HANG_GUARD
 }
 
-async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Result<(), Failure> {
+pub(crate) async fn run(
+    install: &Arc<Reconciler>,
+    route: &Route,
+    marker: &str,
+) -> Result<(), Failure> {
     install
         .reconcile_on(route, Some(marker), untimed_deadline())
         .await
