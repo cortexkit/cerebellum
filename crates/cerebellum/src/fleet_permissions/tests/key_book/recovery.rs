@@ -131,6 +131,33 @@ async fn an_empty_store_acknowledges_after_saving_and_again_on_each_watch() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_an_empty_reply_confirms_the_hold_and_never_resumes_access() {
+    let desk = granted().await;
+    say(&desk, "member", Some(HOLD));
+    for (i, reply) in [
+        json!({"code": "fed_not_ready"}),
+        json!({"code": "fed_not_authorized"}),
+        json!({"queued": true}),
+        json!({"result": {}}),
+        Value::Null,
+        json!({}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *desk.devices.resync.lock().unwrap() = reply;
+        desk.outbox(false).await;
+        let sent = acks(&desk);
+        assert_eq!(sent.len(), i + 1);
+        assert_eq!(sent[i], sent[0]);
+        assert_eq!(counts(&desk).await, (false, 0));
+    }
+    desk.outbox(false).await;
+    assert_eq!(acks(&desk).len(), 6);
+    assert_eq!(counts(&desk).await, (false, 0));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_save_or_mark_cannot_acknowledge_the_hold_or_keep_access() {
     for mark in [false, true] {
         let desk = granted().await;

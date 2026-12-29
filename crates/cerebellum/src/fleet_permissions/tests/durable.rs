@@ -158,8 +158,11 @@ async fn a_removal_that_comes_first_wins_and_a_second_delivery_changes_nothing()
     }
     desk.restart();
     assert!(!desk.allows(SITE, COMPOSE));
+    desk.hear().await;
+    assert!(!desk.allows(SITE, COMPOSE));
 
     desk.deliver(&permission(2)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
     let saved = std::fs::read(desk.file()).unwrap();
     desk.deliver(&permission(2)).await.unwrap();
     assert_eq!(std::fs::read(desk.file()).unwrap(), saved);
@@ -204,6 +207,7 @@ async fn a_stop_between_saving_and_reporting_loses_no_answer() {
     desk.restart();
     assert!(!desk.allows(SITE, COMPOSE));
     desk.outbox(false).await;
+    assert!(!desk.allows(SITE, COMPOSE));
     let mut reported: Vec<_> = desk
         .devices
         .calls_of(carrier::REPORT)
@@ -279,6 +283,8 @@ async fn a_remote_removal_saved_just_before_a_stop_holds_back_an_older_answer() 
         !desk.allows(SITE, COMPOSE),
         "the removed permission came back"
     );
+    desk.hear().await;
+    assert!(!desk.allows(SITE, COMPOSE), "the late answer survived startup");
 }
 
 #[tokio::test]
@@ -373,6 +379,10 @@ async fn a_copy_of_the_whole_folder_pauses_until_every_removal_was_delivered_aga
         desk.restart();
         assert_eq!(desk.grants.shared_rows().len(), 2, "{restored:?}");
         assert!(!desk.allows(SITE, COMPOSE), "{restored:?}");
+        // Confirming membership ends the startup wait, not the restore pause.
+        desk.hear().await;
+        assert!(desk.grants.fleet.records().paused, "{restored:?}");
+        assert!(!desk.allows(SITE, COMPOSE), "{restored:?}");
         if restored != OnAnotherComputer {
             desk.deliver(&removal(20, 1)).await.unwrap();
             desk.deliver(&removal(21, 2)).await.unwrap();
@@ -386,6 +396,12 @@ async fn a_copy_of_the_whole_folder_pauses_until_every_removal_was_delivered_aga
         // One pause is enough.
         desk.restart();
         assert!(!desk.grants.fleet.records().paused, "{restored:?}");
+        desk.hear().await;
+        assert_eq!(
+            desk.allows(SITE, COMPOSE),
+            restored == OnAnotherComputer,
+            "{restored:?}"
+        );
     }
 }
 
