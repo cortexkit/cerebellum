@@ -56,7 +56,7 @@ impl CommitEffects {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ReplayStop {
+pub(crate) enum ReplayStop {
     Rows,
     Applied,
     Notices,

@@ -3,10 +3,10 @@ use std::{fs, path::PathBuf, time::Duration};
 use cortexkit_test_support::ScratchDir;
 
 pub(crate) mod fixture_io;
-mod grant_effects;
+pub(crate) mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
-mod lookup;
+pub(crate) mod lookup;
 mod pin_status;
 mod records;
 mod removal_consumers;
@@ -41,7 +41,7 @@ pub(crate) struct Route {
     ack: Result<Value, CallError>,
     bytes: Catalog,
     calls: Arc<Mutex<Vec<(&'static str, Value)>>>,
-    before_ack: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) before_ack: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Route {
@@ -243,7 +243,7 @@ fn packages(name: &str, version: &str, incarnation: &str, root: bool) -> (Publis
     publish_fixture(Fixture::new(), name, version, incarnation, root)
 }
 
-pub(crate) fn publish_fixture(
+pub(in crate::ability_catalog) fn publish_fixture(
     mut fixture: Fixture,
     name: &str,
     version: &str,
@@ -372,7 +372,11 @@ fn view(revision: u64, active: Value, ready: Vec<Value>, locked: &[Value]) -> Va
     json!({"generation": revision, "active": active, "ready": ready, "locked": locked})
 }
 
-pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(in crate::ability_catalog) fn next(
+    revision: u64,
+    pins: &[Value],
+    bytes: Vec<Published>,
+) -> Route {
     Route::new(
         view(
             revision,
@@ -384,7 +388,12 @@ pub(crate) fn next(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Rout
     )
 }
 
-pub(crate) fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Route {
+pub(in crate::ability_catalog) fn active(
+    revision: u64,
+    id: &str,
+    pins: &[Value],
+    bytes: Vec<Published>,
+) -> Route {
     Route::new(
         view(revision, generation(id, "active", pins), vec![], pins),
         bytes,
@@ -413,7 +422,7 @@ pub(crate) async fn run(
         .await
 }
 
-fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {
+pub(crate) fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {
     assert!(
         !home.file(PENDING_FILE).exists(),
         "unexpected pending record"

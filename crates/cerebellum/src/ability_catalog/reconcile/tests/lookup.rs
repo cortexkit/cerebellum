@@ -22,7 +22,7 @@ const REMOVED: &str = "@acme/ability-removed";
 const STAGED: &str = "@acme/ability-staged";
 const PREFETCHED: &str = "@acme/ability-prefetched";
 
-pub(super) fn planes(install: &Loaded) -> Planes {
+pub(crate) fn planes(install: &Loaded) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(install));
     Arc::get_mut(&mut planes.management)
