@@ -261,8 +261,8 @@ impl Planes {
         }
     }
 
-    pub(crate) fn ability_pick_source(&self) -> ability_grants::card_picks::PickSource<'_> {
-        ability_grants::card_picks::PickSource {
+    pub(crate) fn ability_pick_source(&self) -> crate::ability::choices::PickSource<'_> {
+        crate::ability::choices::PickSource {
             plane: &self.management.abilities.abilities,
             activity: &self.activity,
         }
@@ -568,7 +568,7 @@ impl Planes {
         if let Some(rules) = email_rules {
             management.abilities.email_rules = Arc::new(rules);
             management.abilities.ability_grants =
-                crate::ability_grants::AbilityGrants::production()
+                crate::ability_grants::AbilityGrants::production(crate::ability::REVIEWED_BUILTINS)
                     .ok()
                     .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
         }

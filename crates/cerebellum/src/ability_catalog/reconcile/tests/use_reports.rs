@@ -183,18 +183,6 @@ struct Rig {
 impl Rig {
     fn new(second: bool, persistent: bool) -> Self {
         let home = Home::new();
-        let install = if persistent {
-            home.load()
-        } else {
-            Reconciler::load(
-                &home.path,
-                Arc::new(CopyStore::at_data_home(&home.path)),
-                Arc::new(AbilityGrants::in_memory()),
-                Arc::new(Publisher::in_memory(Arc::default())),
-            )
-            .unwrap()
-        };
-        install.set_host_reviewed(true);
         let (root, root_pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
         let (mut bytes, mut pins) = (vec![root], vec![root_pin]);
         if second {
@@ -212,6 +200,15 @@ impl Rig {
             faults: Arc::default(),
             sent: send,
         };
+        let grants = if persistent {
+            AbilityGrants::at_data_home(&home.path, Some("test-computer".into()))
+        } else {
+            AbilityGrants::in_memory()
+        };
+        let install = home
+            .load_store(Arc::new(grants), Arc::new(peer.clone()))
+            .unwrap();
+        install.set_host_reviewed(true);
         Self {
             home,
             install,

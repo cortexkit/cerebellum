@@ -854,3 +854,97 @@ fn a_settings_batch_is_one_publication_and_keeps_launches_out_while_it_saves() {
         }
     }
 }
+#[test]
+fn the_live_store_reservation_survives_until_the_last_owner_drops() {
+    static SLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let owner = super::ProductionOwner::acquire(&SLOT).unwrap();
+    let store = std::sync::Arc::new(AbilityGrants {
+        _production: Some(owner),
+        ..AbilityGrants::in_memory()
+    });
+    let outstanding_call = std::sync::Arc::clone(&store);
+    assert!(matches!(
+        super::ProductionOwner::acquire(&SLOT),
+        Err(StoreError::AlreadyOpen)
+    ));
+    drop(store);
+    assert!(matches!(
+        super::ProductionOwner::acquire(&SLOT),
+        Err(StoreError::AlreadyOpen)
+    ));
+    drop(outstanding_call);
+    assert!(super::ProductionOwner::acquire(&SLOT).is_ok());
+}
+
+#[test]
+fn a_catalog_owner_cannot_be_substituted_after_startup() {
+    use crate::ability_catalog::reconcile::resolve::ReadOffers;
+    use crate::ability_catalog::reconcile::{tests::Home, ProductionCatalog};
+
+    static SLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let grants = Arc::new(AbilityGrants {
+        _production: Some(super::ProductionOwner::acquire(&SLOT).unwrap()),
+        ..AbilityGrants::in_memory()
+    });
+    let home = Home::new();
+    let wrong_home = Home::new();
+    let wrong = wrong_home.load();
+    let right = home.load_for(Arc::clone(&grants));
+    let lookup = |serving| {
+        grants.resolve_named_read(
+            AGENT,
+            ABILITY,
+            serving,
+            ReadOffers::new(&[], grants.platform()),
+            |_| panic!("a lookup without proof must not publish a removal"),
+        )
+    };
+    assert!(matches!(
+        lookup(Some(&right.serving().unwrap())),
+        Err(StoreError::DataHomeUnavailable)
+    ));
+    grants
+        .initialize_catalog(|| ProductionCatalog {
+            copies: None,
+            installations: Some(Arc::clone(&right)),
+        })
+        .unwrap();
+    let wrong_serving = wrong.serving().unwrap();
+    assert!(matches!(
+        lookup(Some(&wrong_serving)),
+        Err(StoreError::DataHomeUnavailable)
+    ));
+    assert!(matches!(
+        lookup(Some(&right.serving().unwrap())),
+        Ok(NamedResolution::Missing(MissingAbility::Unknown))
+    ));
+    drop(right);
+    assert!(matches!(
+        grants.installed_catalog(),
+        Err(StoreError::DataHomeUnavailable)
+    ));
+    assert!(matches!(
+        grants.initialize_catalog(|| panic!("must not reopen a lost catalog")),
+        Err(StoreError::AlreadyOpen)
+    ));
+}
+
+#[test]
+fn a_failed_catalog_load_is_final_for_its_grant_owner() {
+    use crate::ability_catalog::reconcile::ProductionCatalog;
+    let grants = AbilityGrants::in_memory();
+    grants
+        .initialize_catalog(|| ProductionCatalog {
+            copies: None,
+            installations: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        grants.installed_catalog(),
+        Err(StoreError::DataHomeUnavailable)
+    ));
+    assert!(matches!(
+        grants.initialize_catalog(|| panic!("must not retry a failed load")),
+        Err(StoreError::AlreadyOpen)
+    ));
+}

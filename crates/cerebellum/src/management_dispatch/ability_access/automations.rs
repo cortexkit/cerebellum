@@ -59,8 +59,7 @@ fn read(planes: &Planes) -> Result<(bool, Vec<Value>), StoreError> {
             planes.catalog.as_deref(),
             &planes.management.abilities,
             builtin.name,
-        )
-        .available() else {
+        ) else {
             // The permission stays saved for a build that offers the ability.
             complete &= rows.peek().is_none();
             continue;

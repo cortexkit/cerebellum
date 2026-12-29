@@ -392,7 +392,12 @@ async fn watch_connection(
         let connected = *state.borrow_and_update() == ConnectionState::Connected;
         replacements.borrow_and_update();
         let mut reports = connected
-            .then(|| consumer.installations().map(reporting::Connection::new))
+            .then(|| {
+                consumer
+                    .installations
+                    .as_ref()
+                    .map(reporting::Connection::new)
+            })
             .flatten();
         let mut watch = if connected {
             // The bus was away, so a change may have been missed.
@@ -419,7 +424,7 @@ async fn watch_connection(
                 }
                 () = reporting::Connection::ready(reports.as_ref()) => {
                     if let Some(reports) = &mut reports {
-                        reports.drain(consumer).await;
+                        reports.drain().await;
                     }
                     continue;
                 }

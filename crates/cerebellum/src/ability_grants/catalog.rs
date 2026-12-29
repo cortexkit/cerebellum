@@ -1,7 +1,7 @@
 use cerebellum_ability::Platform;
 use serde::{Deserialize, Serialize};
 
-use crate::private_content::ReplaceError;
+use cerebellum_core::file_replace::ReplaceError;
 
 use super::{scope_keys, turn_on::AbilityVersion, AbilityGrants, GrantRow, Pair, StoreError};
 

@@ -838,11 +838,11 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
                 .unwrap();
                 assert!(matches!(
                     f.store()
-                        .resolve_named(
+                        .resolve_named_read(
                             AGENT,
                             "@cortexkit/ability-mail",
-                            || crate::ability_catalog::lookup::Lookup::<_, ()>::Available(()),
-                            |_| Default::default(),
+                            None,
+                            f.planes.management.abilities.read_offers(),
                             |_| {},
                         )
                         .unwrap(),

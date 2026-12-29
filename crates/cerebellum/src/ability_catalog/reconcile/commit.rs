@@ -323,7 +323,7 @@ impl Reconciler {
         })?;
         #[cfg(test)]
         self.stop_replay_at(ReplayStop::Applied)?;
-        if !self.events.ability_access_batch(&effects.notices) {
+        if !(self.publish_batch)(&effects.notices) {
             return Err(StoreError::Write(std::io::Error::other(
                 "could not enqueue ability access notices",
             )));

@@ -17,7 +17,7 @@ use super::{
     *,
 };
 use crate::{
-    ability_catalog::{lookup, Consumer},
+    ability_catalog::Consumer,
     ability_grants::{
         card_picks::{self, PickError, Surface},
         turn_on::{AbilityVersion, CallAnswer, FreshChoices, Settlement, TurnOnSettlement},
@@ -340,15 +340,9 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
         );
         let settlement = TurnOnSettlement {
             grants: &world.install.grants,
-            resolve: &|name: &str| {
-                lookup::find(
-                    world.planes.catalog.as_deref(),
-                    &world.planes.management.abilities,
-                    name,
-                )
-                .map(|found| AbilityVersion::from_package(found.package()))
-                .map_err(drop)
-            },
+            resolve: crate::ability_grants::turn_on::OfferLookup::Live(
+                world.planes.management.abilities.read_offers(),
+            ),
             choices: &LiveCalendar,
             publish: &|change| world.planes.calls.events.ability_access_changed(change),
             catalog: world

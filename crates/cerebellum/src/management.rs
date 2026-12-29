@@ -144,7 +144,11 @@ impl ManagementPlane {
         Self {
             abilities: Abilities {
                 abilities: crate::ability::AbilityPlane::default(),
-                ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
+                ability_grants: Some(Arc::new(
+                    crate::ability_grants::AbilityGrants::in_memory_with_reviews(
+                        crate::ability::REVIEWED_BUILTINS,
+                    ),
+                )),
                 email_rules: Default::default(),
                 email_computer: Default::default(),
                 #[cfg(feature = "test-support")]

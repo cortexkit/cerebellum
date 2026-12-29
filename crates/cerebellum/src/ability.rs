@@ -36,6 +36,7 @@ pub(crate) fn helper_failure_code(error: crate::ability_helper::Failure) -> &'st
     helper::failure(error).wire().0
 }
 pub(crate) mod activity;
+pub(crate) mod choices;
 mod outlook;
 mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
@@ -50,27 +51,16 @@ pub(crate) fn host_builtin(name: &str) -> Option<&'static HostBuiltin> {
     HOST_BUILTINS.iter().find(|builtin| builtin.name == name)
 }
 
+pub(crate) const REVIEWED_BUILTINS: crate::ability_catalog::reconcile::resolve::ReviewedBuiltins =
+    crate::ability_catalog::reconcile::resolve::ReviewedBuiltins::new(env!(
+        "CEREBELLUM_BOUND_HOST_BUILTINS"
+    ));
+
 pub(crate) fn host_builtin_reviewed(builtin: &HostBuiltin, platform: Platform) -> bool {
-    let platform = match platform {
-        Platform::MacOs => "macos",
-        Platform::Windows => "windows",
-        Platform::Linux => "linux",
-    };
-    builtin.platform == platform
-        && env!("CEREBELLUM_BOUND_HOST_BUILTINS")
-            .split(',')
-            .any(|key| key == builtin.review_key)
+    REVIEWED_BUILTINS.permits(builtin, platform)
 }
 
-pub(crate) const fn platform() -> Platform {
-    if cfg!(target_os = "macos") {
-        Platform::MacOs
-    } else if cfg!(target_os = "windows") {
-        Platform::Windows
-    } else {
-        Platform::Linux
-    }
-}
+pub(crate) use crate::ability_catalog::reconcile::resolve::platform;
 
 /// What this build has a reader for. Windows is to read from Outlook, but that
 /// reader isn't connected yet, and an ability that can never work isn't offered.

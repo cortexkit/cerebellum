@@ -52,6 +52,17 @@ impl MailComputer {
 }
 
 impl Abilities {
+    pub(crate) fn read_offers(&self) -> crate::ability_catalog::reconcile::resolve::ReadOffers<'_> {
+        let offers = crate::ability_catalog::reconcile::resolve::ReadOffers::new(
+            self.abilities.offered(),
+            self.abilities.platform,
+        );
+        #[cfg(test)]
+        let offers = offers.with_fixture(self.ability_access_fixture.resolve.as_deref());
+        #[cfg(feature = "test-support")]
+        let offers = offers.with_folder(self.ability_package_folder.as_deref());
+        offers
+    }
     #[cfg(any(test, app_commands_test_support))]
     pub(crate) fn set_mail_computer_fixture(&mut self, id: Option<crate::email_rules::ComputerId>) {
         Arc::get_mut(&mut self.email_computer)

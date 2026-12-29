@@ -2,9 +2,7 @@
 
 mod settlement;
 
-pub use settlement::{
-    map_picks, CallAnswer, CallChoices, FreshChoices, Settlement, TurnOnSettlement,
-};
+pub use settlement::{map_picks, CallAnswer, FreshChoices, Settlement, TurnOnSettlement};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -230,3 +228,4 @@ impl AbilityGrants {
         Ok(filed)
     }
 }
+pub(crate) use settlement::OfferLookup;

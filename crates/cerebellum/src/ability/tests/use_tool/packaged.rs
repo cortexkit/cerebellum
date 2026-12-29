@@ -58,7 +58,6 @@ fn seed(fixture: &Fixture) {
         &fixture.planes.management.abilities,
         NAME,
     )
-    .available()
     .unwrap();
     let version = AbilityVersion::from_package(found.package());
     let snapshot = fixture.store().snapshot(AGENT, NAME).unwrap();

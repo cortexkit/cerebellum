@@ -44,7 +44,7 @@ impl GrantRow {
     pub(crate) fn for_mail_address(agent_id: &str, address: &str, machine_uuid: &str) -> Self {
         Self {
             agent_id: agent_id.into(),
-            ability: crate::ability::MAIL_ADDRESS.into(),
+            ability: cerebellum_ability::package::MAIL_ADDRESS.into(),
             reach: Reach {
                 apps: vec![],
                 sites: vec![],

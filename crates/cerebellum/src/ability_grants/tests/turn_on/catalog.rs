@@ -73,7 +73,9 @@ async fn offer_then_change(version: &str, incarnation: &str, revoked: bool) {
     let published = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: store,
-        resolve: &|_| Lookup::Available(AbilityVersion::from_package(package)),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            Lookup::Available(AbilityVersion::from_package(package))
+        }),
         choices: &sources(&["a"]),
         publish: &|change| published.lock().unwrap().push(change),
         catalog: Some(&catalog),
@@ -155,7 +157,9 @@ async fn catalog_card_cannot_grant_after_copy_alteration() {
     home.corrupt_applied_module(&catalog);
     let settle = TurnOnSettlement {
         grants: store,
-        resolve: &|_| panic!("the offer has a catalog identity"),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            panic!("the offer has a catalog identity")
+        }),
         choices: &sources(&["a"]),
         publish: &|_| panic!("an altered copy cannot save a grant"),
         catalog: Some(&catalog),
@@ -204,7 +208,9 @@ async fn a_card_grant_whose_marker_write_fails_still_covers_the_call_and_publish
     let published = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: store,
-        resolve: &|_| panic!("the offer has a catalog identity"),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            panic!("the offer has a catalog identity")
+        }),
         choices: &sources(&["a"]),
         publish: &|change| published.lock().unwrap().push(change),
         catalog: Some(&catalog),

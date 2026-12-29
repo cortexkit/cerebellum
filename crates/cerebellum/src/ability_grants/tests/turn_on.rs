@@ -42,6 +42,10 @@ impl CallHold for Held {
 }
 
 fn live(scope: &str) -> LiveCall {
+    live_with_hold(scope, Arc::new(Held))
+}
+
+fn live_with_hold(scope: &str, hold: Arc<dyn CallHold>) -> LiveCall {
     let stamp = ScopeStamp::new(
         Principal::Reserved {
             module_id: "prefrontal".into(),
@@ -52,7 +56,7 @@ fn live(scope: &str) -> LiveCall {
     )
     .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())))
     .with_owner_authorized(true);
-    LiveCall::with_hold_for_test(Some(&stamp), Arc::new(Held)).unwrap()
+    LiveCall::with_hold_for_test(Some(&stamp), hold).unwrap()
 }
 
 #[derive(Default)]
@@ -193,6 +197,100 @@ fn sources(ids: &[&str]) -> Sources {
 }
 
 #[tokio::test]
+async fn cancellation_at_any_edge_of_refresh_does_not_save_an_answered_turn_on() {
+    struct HeldFlag(AtomicBool);
+    impl CallHold for HeldFlag {
+        fn held(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    struct Refresh {
+        held: Arc<HeldFlag>,
+        phase: &'static str,
+        started: Notify,
+        release: Notify,
+    }
+    impl FreshChoices for Refresh {
+        fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
+            assert_eq!(token, Token::Calendar);
+            Box::pin(async move {
+                if self.phase == "before" {
+                    return Err(PickError::Stopped);
+                }
+                if self.phase == "during" {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                let listed = vec![choice("selected")];
+                if self.phase == "after" {
+                    self.held.0.store(false, Ordering::Release);
+                }
+                Ok(listed)
+            })
+        }
+    }
+
+    for phase in ["before", "during", "after"] {
+        let held = Arc::new(HeldFlag(AtomicBool::new(true)));
+        let refresh = Refresh {
+            held: held.clone(),
+            phase,
+            started: Notify::new(),
+            release: Notify::new(),
+        };
+        let peer = cingulate();
+        let desk = ConsentDesk::new(Arc::new(peer.clone()));
+        let live = live_with_hold("calendar", held.clone());
+        let mut session = desk.session(&live).await.unwrap();
+        let store = AbilityGrants::in_memory();
+        let pkg = package();
+        let version = AbilityVersion::from_package(&pkg);
+        let offered = offer(&pkg, &["selected"]).await;
+        peer.then(wire::CONSENT_REQUEST, raised(ASK));
+        let filing = file(&store, &mut session, &pkg, offered.clone()).await;
+        peer.then(
+            wire::CONSENT_AWAIT,
+            Reply::Result(allow(&offered, first(&offered))),
+        );
+        let settle = TurnOnSettlement {
+            grants: &store,
+            resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+                Lookup::Available(version.clone())
+            }),
+            choices: &refresh,
+            publish: &|_| panic!("a cancelled turn-on published a grant"),
+            catalog: None,
+        };
+        let answer = settle.await_filed(&mut session, &filing, PARK, std::future::pending());
+        let cancel_during = async {
+            if phase == "during" {
+                refresh.started.notified().await;
+                held.0.store(false, Ordering::Release);
+                refresh.release.notify_one();
+            }
+        };
+        let (answer, ()) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+            tokio::join!(answer, cancel_during)
+        })
+        .await
+        .expect("turn-on reached its choice refresh");
+        assert!(
+            matches!(answer, CallAnswer::Desk(InCall::Cancelled)),
+            "{phase}"
+        );
+        assert!(
+            store
+                .snapshot(AGENT, &version.ability)
+                .unwrap()
+                .row
+                .is_none(),
+            "{phase}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_card_always_asks_for_the_check_even_if_approvals_decides_on_everyday_cards() {
     let mut requests = Vec::new();
     for approvals_decides in [false, true] {
@@ -265,7 +363,9 @@ async fn joined_turn_on_preserves_registry_and_original_offer() {
     let seen = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Lookup::Available(resolved.clone()),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            Lookup::Available(resolved.clone())
+        }),
         choices: &sources(&["a", "b"]),
         publish: &|change| seen.lock().unwrap().push(change),
         catalog: None,
@@ -330,7 +430,9 @@ async fn filing_is_serialized_and_revoke_while_rpc_is_held_voids_the_offer() {
     };
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Lookup::Available(version.clone()),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            Lookup::Available(version.clone())
+        }),
         choices: &sources(&["a"]),
         publish: &|_| panic!("stale offer published"),
         catalog: None,
@@ -378,7 +480,9 @@ async fn failed_allow_uses_a_grant_written_while_the_card_was_open() {
     save(&store, management_row);
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Lookup::Available(version.clone()),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            Lookup::Available(version.clone())
+        }),
         choices: &Sources::default(),
         publish: &|_| panic!("second grant published"),
         catalog: None,
@@ -461,7 +565,9 @@ async fn invalid_allow_reasons_and_decline_leave_no_row() {
         }
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &|_| Lookup::Available(current.clone()),
+            resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+                Lookup::Available(current.clone())
+            }),
             choices: &fresh,
             publish: &|_| panic!("rejected answer published"),
             catalog: None,
@@ -537,7 +643,9 @@ async fn answers_apply_in_feed_order(own_cards: bool) {
     let publish = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Lookup::Available(version.clone()),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            Lookup::Available(version.clone())
+        }),
         choices: &choices,
         publish: &|change| publish.lock().unwrap().push(change),
         catalog: None,
@@ -660,7 +768,9 @@ async fn late_mark_applied_failure_redelivers_the_result_without_restoring_a_rev
     let publish = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Lookup::Available(version.clone()),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            Lookup::Available(version.clone())
+        }),
         choices: &sources(&["a"]),
         catalog: None,
         publish: &|change| {
@@ -733,7 +843,7 @@ async fn durable_write_failure_refuses_in_call_and_leaves_late_answer_unacknowle
     {
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &resolve,
+            resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&resolve),
             choices: &choices,
             publish: &publish,
             catalog: None,
@@ -760,7 +870,7 @@ async fn durable_write_failure_refuses_in_call_and_leaves_late_answer_unacknowle
     store.grants.storage_mut().fault = None;
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &resolve,
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&resolve),
         choices: &choices,
         publish: &publish,
         catalog: None,
@@ -830,7 +940,9 @@ async fn restart_refuses_rejoin_and_removal_drops_pending_only_offer() {
         ));
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &|_| Lookup::Available(version.clone()),
+            resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+                Lookup::Available(version.clone())
+            }),
             choices: &Sources::default(),
             publish: &|_| panic!("no live offer"),
             catalog: None,
@@ -860,7 +972,9 @@ async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
     let version = AbilityVersion::from_package(&package);
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Lookup::Available(version.clone()),
+        resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+            Lookup::Available(version.clone())
+        }),
         choices: &sources(&["a"]),
         publish: &|_| {},
         catalog: None,
@@ -1053,7 +1167,9 @@ async fn a_messages_card_answer_settles_to_the_settings_grant_of_all_chats() {
         );
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &|_| Lookup::Available(version.clone()),
+            resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+                Lookup::Available(version.clone())
+            }),
             choices: &MessagesReady,
             publish: &|_| {},
             catalog: None,
@@ -1102,7 +1218,9 @@ async fn a_messages_card_refuses_an_answer_made_for_the_settings_offer() {
         );
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &|_| Lookup::Available(version.clone()),
+            resolve: crate::ability_grants::turn_on::OfferLookup::Fixture(&|_| {
+                Lookup::Available(version.clone())
+            }),
             choices: &MessagesReady,
             publish: &|_| panic!("nothing is granted"),
             catalog: None,

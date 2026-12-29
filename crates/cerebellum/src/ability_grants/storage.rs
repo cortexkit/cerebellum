@@ -8,7 +8,7 @@ use cerebellum_ability::{mail_address::same_mail_address, Platform};
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor, FORMAT_FLOOR_FILE};
 use serde::{de::Error as _, Deserialize, Serialize};
 
-use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
+use cerebellum_core::file_replace::{replace_atomically, sync_directory, ReplaceError};
 
 use super::{row, scope_keys, GrantRow, Rows, StoreError};
 
@@ -55,7 +55,7 @@ impl Filesystem {
         Self {
             floor: FormatFloor::at(path.with_file_name(FORMAT_FLOOR_FILE)),
             path: Some(path),
-            platform: crate::ability::platform(),
+            platform: crate::ability_catalog::reconcile::resolve::platform(),
             #[cfg(test)]
             fault: None,
             #[cfg(test)]
@@ -68,7 +68,7 @@ impl Filesystem {
     pub(super) fn in_memory() -> Self {
         Self {
             path: None,
-            platform: crate::ability::platform(),
+            platform: crate::ability_catalog::reconcile::resolve::platform(),
             floor: FormatFloor::isolated(),
             #[cfg(test)]
             fault: None,
@@ -152,7 +152,11 @@ impl Filesystem {
 
     #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
     pub(super) fn validate_snapshot(bytes: &[u8]) -> Result<(), StoreError> {
-        Self::decode(bytes, crate::ability::platform()).map(drop)
+        Self::decode(
+            bytes,
+            crate::ability_catalog::reconcile::resolve::platform(),
+        )
+        .map(drop)
     }
 
     pub(super) fn save(&self, rows: &Rows) -> Result<(), ReplaceError> {
@@ -214,7 +218,9 @@ impl Filesystem {
         }
         #[cfg(test)]
         {
-            use crate::private_content::replacement_faults::{self, Fault as ReplacementFault};
+            use cerebellum_core::file_replace::replacement_faults::{
+                self, Fault as ReplacementFault,
+            };
             let fault = match self.fault {
                 Some(Fault::Write) => Some(ReplacementFault::Write),
                 Some(Fault::Rename) => Some(ReplacementFault::Rename),

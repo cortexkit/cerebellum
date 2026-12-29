@@ -580,9 +580,10 @@ async fn list_and_choices_titles_match_the_turn_on_card_target_label() {
     let fixture = Fixture::new();
     let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
     let offer = OfferedPicks::read(
-        fixture.planes.ability_pick_source(),
-        &desktop(),
-        Arc::new(TerminalArbiter::new(request(json!({})))),
+        fixture.planes.ability_pick_source().for_call(
+            &desktop(),
+            Arc::new(TerminalArbiter::new(request(json!({})))),
+        ),
         &AbilityVersion::from_package(&package).reach,
         PickRequest::DesktopChoices,
         None,
@@ -763,9 +764,10 @@ async fn choices_match_the_card_and_return_only_surviving_granted_ids() {
     let session = desk.session(&live).await.unwrap();
     let card = OfferedPicks::read_attended_miss(
         &session,
-        fixture.planes.ability_pick_source(),
-        &facts(principal("prefrontal")),
-        Arc::new(TerminalArbiter::new(request(json!({})))),
+        fixture.planes.ability_pick_source().for_call(
+            &facts(principal("prefrontal")),
+            Arc::new(TerminalArbiter::new(request(json!({})))),
+        ),
         &version.reach,
         |_| None,
     )
