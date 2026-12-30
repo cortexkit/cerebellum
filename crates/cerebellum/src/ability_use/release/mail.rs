@@ -5,13 +5,29 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::ability_grants::{
-    mail_limit::{hold_cutoff, AdmittedCall, Flight, RecordedMail, SafeReply},
+    mail_limit::{hold_cutoff, AdmittedCall, RecordedMail, ReplayHold, SafeReply},
     AbilityGrants, GuardRefusal, Stamp,
 };
 use crate::{
     ability_runtime::{Failure, Progress},
     journal::call_records::CallRecords,
 };
+
+pub(crate) fn error_frame(
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    error: subc_protocol::ErrorBody,
+) -> Result<crate::Frame, crate::ModuleError> {
+    crate::Frame::build_with_version(
+        ver,
+        subc_protocol::FrameType::Error,
+        crate::control_flags(),
+        channel,
+        epoch,
+        corr,
+        serde_json::to_vec(&error).map_err(crate::ModuleError::Json)?,
+    )
+    .map_err(|error| crate::ModuleError::Message(error.to_string()))
+}
 
 /// Only fixed or typed facts needed to construct a safe reply, not the reply
 /// or the package that happens to be installed now.
@@ -20,6 +36,7 @@ pub(crate) struct Policy {
     progress: Progress,
     command: Option<CommandSummary>,
     notice: bool,
+    notice_timed_out: bool,
     already_refused: Option<GuardRefusal>,
 }
 
@@ -45,6 +62,8 @@ impl Policy {
 
     pub(crate) fn preserves_refusal(mut self, body: &Value) -> Self {
         let code = body["outcome"].as_str().unwrap_or_default();
+        self.notice_timed_out =
+            self.notice && code == "mail_unavailable" && body["reason"] == "timeout";
         self.already_refused = if code == GuardRefusal::MailLimited.code() {
             Some(GuardRefusal::MailLimited)
         } else if GuardRefusal::is_mail_code(code) {
@@ -78,6 +97,12 @@ impl Policy {
         }
         let mut reply = if self.notice && reason == GuardRefusal::GrantChanged {
             json!({"outcome": "mail_address_off"})
+        } else if self.notice_timed_out
+            && reason == (GuardRefusal::MailLimitUnknown { retryable: true })
+        {
+            // The source itself reported a timeout, not a reading that ran
+            // out of time while waiting for permission to leave.
+            crate::mail_address::SourceError::Deadline.reply()
         } else {
             let Failure::Reply(reply) = reason.into() else {
                 unreachable!("grant refusal has a body")
@@ -105,6 +130,7 @@ pub(crate) fn content_v1() -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CommandText {
     pub(crate) sentence: Option<&'static str>,
+    pub(crate) residual_warning: Option<&'static str>,
     pub(crate) signature_may_remain: bool,
 }
 
@@ -142,7 +168,10 @@ impl CommandSummary {
             sentences.push(sentence);
         }
         if full["residual_message"] == true {
-            sentences.push("A draft may be left in Apple Mail.");
+            sentences.push(
+                text.residual_warning
+                    .unwrap_or("A draft may be left in Apple Mail."),
+            );
         }
         if text.signature_may_remain {
             sentences.push(
@@ -178,10 +207,11 @@ pub(crate) struct Delivery {
     pub(crate) policy: Policy,
     pub(crate) cutoff: Instant,
     pub(crate) grant: Option<(String, Stamp)>,
+    pub(crate) grant_precheck: Option<GuardRefusal>,
     pub(crate) record: Option<(Arc<CallRecords>, (String, String))>,
     pub(crate) activity: Option<Activity>,
     pub(crate) admission: Option<Arc<AdmittedCall>>,
-    pub(crate) replay: Option<Flight>,
+    pub(crate) replay: Option<ReplayHold>,
     /// The format is fixed by the request, even when the full frame is an Error.
     pub(crate) content_v1: bool,
 }

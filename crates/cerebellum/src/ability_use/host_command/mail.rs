@@ -233,6 +233,10 @@ impl Refusal {
             _ => None,
         }
     }
+
+    pub(super) fn residual_warning(&self) -> Option<&'static str> {
+        self.residual.map(|command| command.left_behind())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

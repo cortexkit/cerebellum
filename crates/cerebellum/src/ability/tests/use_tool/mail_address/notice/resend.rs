@@ -83,6 +83,57 @@ async fn mail_release_replay_uses_its_own_deadline_long_after_the_first_reply() 
 }
 
 #[tokio::test]
+async fn mail_release_a_retained_error_needs_authority_in_both_encodings() {
+    let Some(rig) = automation().await else {
+        return;
+    };
+    *rig.f
+        .planes
+        .call_record_workers
+        .rewrite_settlement_frame
+        .lock()
+        .unwrap() = Some(Box::new(|mut frame| {
+        frame.header.ty = FrameType::Error;
+        crate::egress::replace_body(
+            &mut frame,
+            serde_json::to_vec(&json!({"code": "test_error", "message": "test private detail"}))
+                .unwrap(),
+        );
+        frame
+    }));
+    let input = rig.cursor_before_two_new_mails().await;
+    let request = json!({"name": NAME, "arguments": input, "call_key": KEY});
+    let (ty, first) = send(&rig.f, FLOW, &request).await;
+    assert_eq!(ty, FrameType::Response);
+    assert_eq!(first["count"], 2);
+    let asked = rig.mail.questions();
+    let (ty, control) = send(&rig.f, FLOW, &request).await;
+    assert_eq!(
+        ty,
+        FrameType::Error,
+        "the permitted reply really has no result"
+    );
+    assert_eq!(control["message"], "test private detail");
+
+    rig.grants()
+        .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+        .unwrap();
+    let limited = crate::ability_grants::GuardRefusal::MailLimited.code();
+    rig.declare_flow_reader();
+    let (ty, enveloped) = send(&rig.f, FLOW, &request).await;
+    assert_eq!(ty, FrameType::Response);
+    assert_eq!(enveloped["structuredContent"], json!({"outcome": limited}));
+    assert_eq!(enveloped["errorCode"], limited);
+    assert!(!enveloped.to_string().contains("test private detail"));
+    rig.declare_plain_flow_reader();
+    assert_eq!(
+        send(&rig.f, FLOW, &request).await,
+        (FrameType::Response, json!({"outcome": limited}))
+    );
+    assert_eq!(rig.mail.questions(), asked);
+}
+
+#[tokio::test]
 async fn a_resend_gets_the_same_count_and_cursor_in_the_declared_format() {
     for declared_first in [false, true] {
         let Some(rig) = automation().await else {

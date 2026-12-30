@@ -26,7 +26,7 @@ use crate::mail_restrictions::wire::{Inventory, Residence};
 pub(crate) use admission::hold_cutoff;
 pub(super) use admission::{left, ReadProof};
 use delivery::DeliveryDecision;
-pub(crate) use delivery::{ReleaseStep, SafeReply};
+pub(crate) use delivery::{ReleaseStep, ReplayHold, SafeReply};
 pub(crate) use drain::Flight;
 use drain::{CommandReservation, Drain};
 
@@ -101,20 +101,14 @@ impl AdmittedCall {
         self.permit().generation.in_flight_for_test()
     }
 
-    #[allow(
-        dead_code,
-        reason = "the reply handoff will keep the chosen safe reply"
-    )]
+    #[cfg(test)]
     pub(crate) fn latch_reply(&self, reply: SafeReply) -> SafeReply {
-        self.recorded.0.decision.choose(reply)
+        self.recorded.choose_reply(reply)
     }
 
-    #[allow(
-        dead_code,
-        reason = "the replay handoff will read the safe reply without the store"
-    )]
+    #[cfg(test)]
     pub(crate) fn safe_reply(&self) -> Option<SafeReply> {
-        self.recorded.0.decision.safe()
+        self.recorded.safe_reply()
     }
 }
 

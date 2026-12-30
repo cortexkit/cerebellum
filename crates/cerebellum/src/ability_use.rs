@@ -138,6 +138,12 @@ impl KeptGrant {
         (&self.ability, self.stamp)
     }
 
+    pub(crate) async fn reconcile_for_replay(&self, lookup: LookupServices<'_>) {
+        if !self.command && !reconcile::builtin(&self.ability) {
+            crate::ability_catalog::reconcile_in_call(lookup.catalog).await;
+        }
+    }
+
     pub(crate) fn new(ability: &str, stamp: Stamp) -> Self {
         Self {
             ability: ability.to_owned(),
@@ -380,8 +386,13 @@ pub(super) async fn handle<'a, 'services>(
     if read {
         result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
     }
+    let mut wire_error = None;
     let mut reply = match result {
         Ok(reply) => reply,
+        Err(Failure::CommitInProgress) if audit.mail.is_some() => {
+            wire_error = Some(reconcile::retryable_error());
+            Value::Null
+        }
         Err(Failure::CommitInProgress) => {
             let h = &frame.header;
             return crate::tool_provider::send_error(
@@ -455,7 +466,10 @@ pub(super) async fn handle<'a, 'services>(
         let grant = kept
             .filter(|grant| !grant.command)
             .map(|grant| (grant.ability, grant.stamp));
-        let reply = crate::tool_response_frame(h.ver, h.channel, h.epoch, h.corr, reply)?;
+        let reply = match wire_error {
+            Some(error) => release::mail::error_frame(address, error)?,
+            None => crate::tool_response_frame(h.ver, h.channel, h.epoch, h.corr, reply)?,
+        };
         return (planes.send_stored)(crate::egress::StoredReply {
             frame: reply,
             check: crate::egress::Disclosure::Mail(Box::new(release::mail::Delivery {
@@ -464,6 +478,7 @@ pub(super) async fn handle<'a, 'services>(
                 cutoff: release::mail::cutoff(ready, call.deadline, policy.is_command()),
                 policy,
                 grant,
+                grant_precheck: None,
                 record,
                 activity: mail_audit,
                 admission: Some(mail),
@@ -718,10 +733,12 @@ impl Call<'_, '_> {
                     mail.recorded(),
                 );
             }
-            if audit.command.is_some() && self.arbitrated {
-                if let Some(terminal) = crate::TerminalArbiter::current() {
-                    terminal.track_mail_command(Arc::clone(&mail));
-                }
+            if let Some((command, terminal)) = audit
+                .command
+                .filter(|_| self.arbitrated)
+                .zip(crate::TerminalArbiter::current())
+            {
+                terminal.track_mail_command(Arc::clone(&mail), command != "create_draft");
             }
             audit.mail = Some(mail);
         }

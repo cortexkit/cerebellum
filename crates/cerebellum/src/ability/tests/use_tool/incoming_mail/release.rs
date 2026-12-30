@@ -1,7 +1,10 @@
 use super::*;
 use crate::{ability_grants::mail_limit::RecordedMail, test_support::HANG_GUARD};
 use std::{num::NonZeroU64, time::Duration};
-use tokio::{sync::oneshot, time::Instant};
+use tokio::{
+    sync::{oneshot, Notify},
+    time::Instant,
+};
 
 fn rig() -> (Arc<AbilityGrants>, IncomingMail) {
     let store = Arc::new(AbilityGrants::in_memory());
@@ -142,6 +145,16 @@ async fn mail_release_after_the_proxy_withholds_on_a_limit_that_wins_after_the_a
             .await;
         assert_eq!(replay, reply);
         assert_eq!(call.source.questions(), questions);
+        let rows = activity_endings(
+            &call.fixture.planes.activity_lines_for_test(),
+            &["messages.list"],
+        );
+        assert_eq!(rows.len(), 1, "replay added no activity row: {rows:?}");
+        assert_eq!(
+            rows[0]["how"],
+            crate::ability_grants::GuardRefusal::MailLimited.code()
+        );
+        assert!(rows[0]["with"].get("items").is_none(), "{rows:?}");
     }
 }
 
@@ -153,6 +166,22 @@ async fn mail_release_cutoff_sends_safe_while_the_grant_lock_is_still_held() {
         "the fixture can read before the race"
     );
     let (answered, resume) = pause_after_answer(&call);
+    let busy = Arc::new(Notify::new());
+    *call
+        .fixture
+        .planes
+        .egress_deadlines
+        .stored_test_barrier
+        .lock()
+        .unwrap() = Some(Arc::new({
+        let busy = busy.clone();
+        move |returning_place| {
+            if returning_place {
+                busy.notify_one();
+            }
+            Box::pin(async {})
+        }
+    }));
     let (writer, mut out) = mpsc::channel(1);
     let work = arbiter(
         &call,
@@ -178,10 +207,12 @@ async fn mail_release_cutoff_sends_safe_while_the_grant_lock_is_still_held() {
     resume.send(()).unwrap();
     // The test can reserve the only place while the grant lock is still busy.
     // Releasing this place lets the eventual safe reply use it at the cutoff.
-    let place = tokio::time::timeout(Duration::from_secs(1), writer.reserve())
+    tokio::time::timeout(Duration::from_secs(1), busy.notified())
         .await
-        .unwrap()
         .unwrap();
+    let place = writer
+        .try_reserve()
+        .expect("a busy grant lock must not hold the queue place");
     drop(place);
     let (ty, reply) = wire(&mut out).await;
     let unknown = crate::ability_grants::GuardRefusal::MailLimitUnknown { retryable: true };

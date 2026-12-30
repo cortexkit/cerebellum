@@ -181,10 +181,15 @@ pub(crate) async fn handle(
         record(planes, facts, &result);
         None
     };
+    let mut wire_error = None;
     let reply = match result {
         Ok(new) => serde_json::to_value(new).map_err(ModuleError::Json)?,
         Err(Failure::Reply(reply)) => reply,
         Err(Failure::Stopped) => return Ok(()),
+        Err(Failure::CommitInProgress) if admission.is_some() => {
+            wire_error = Some(retryable_error());
+            Value::Null
+        }
         Err(Failure::CommitInProgress) => {
             return crate::tool_provider::send_error(
                 retryable_error(),
@@ -217,7 +222,10 @@ pub(crate) async fn handle(
         if let Some((calls, key)) = &record {
             calls.bind_mail_reply_policy(key, &recorded, policy.clone());
         }
-        let frame = crate::tool_response_frame(h.ver, h.channel, h.epoch, h.corr, reply)?;
+        let frame = match wire_error {
+            Some(error) => mail::error_frame(address, error)?,
+            None => crate::tool_response_frame(h.ver, h.channel, h.epoch, h.corr, reply)?,
+        };
         return Box::pin(
             crate::egress::StoredReply {
                 frame,
@@ -229,6 +237,7 @@ pub(crate) async fn handle(
                     grant: permission
                         .as_ref()
                         .map(|guard| (MAIL_ADDRESS.into(), guard.stamp())),
+                    grant_precheck: None,
                     record,
                     activity,
                     admission: Some(mail),

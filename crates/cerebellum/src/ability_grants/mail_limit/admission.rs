@@ -129,7 +129,7 @@ impl Limits {
         Ok(())
     }
 
-    pub(super) fn read_proof(&self, permit: &Permit) -> Result<ReadProof, GuardRefusal> {
+    fn read_proof(&self, permit: &Permit) -> Result<ReadProof, GuardRefusal> {
         self.still_same_call(permit)?;
         let owner = &permit.owner;
         let watch: Option<WatchStamp> = self.watch.as_ref().map(|watch| *watch.borrow());

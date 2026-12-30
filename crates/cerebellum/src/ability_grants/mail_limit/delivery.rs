@@ -55,6 +55,20 @@ pub(crate) enum ReleaseStep<T> {
     Safe,
 }
 
+/// A replay may take this call's payload only after joining the in-flight
+/// count for the Mail decision under which the call ran. A changed decision
+/// closes that count to new holds and may have to wait for old ones to finish.
+pub(crate) struct ReplayHold {
+    call: RecordedMail,
+    _flight: Flight,
+}
+
+impl ReplayHold {
+    pub(crate) fn matches(&self, call: &RecordedMail) -> bool {
+        self.call.same_call(call)
+    }
+}
+
 impl AbilityGrants {
     #[cfg(test)]
     pub(crate) fn try_mail_release<T, R>(
@@ -86,7 +100,7 @@ impl AbilityGrants {
         self: &Arc<Self>,
         call: &RecordedMail,
         cutoff: Instant,
-    ) -> Result<Option<Flight>, GuardRefusal> {
+    ) -> Result<Option<ReplayHold>, GuardRefusal> {
         if call.safe_reply().is_some() {
             return Ok(None);
         }
@@ -98,14 +112,17 @@ impl AbilityGrants {
                 return Err(store.mail_refusal(owner));
             };
             if state.ended(owner) {
-                return Err(GuardRefusal::GrantChanged);
+                return Err(ended_refusal(&state.mail, owner));
             }
             if Instant::now() >= cutoff {
                 return Err(state.mail.refusal(owner));
             }
             state.mail.still_same_call(&replay.0.permit)?;
             Ok(replay.0.decision.enqueue((), |result| {
-                result.ok().map(|()| replay.0.permit.generation.hold())
+                result.ok().map(|()| ReplayHold {
+                    call: replay.clone(),
+                    _flight: replay.0.permit.generation.hold(),
+                })
             }))
         });
         tokio::time::timeout_at(cutoff, pending)
@@ -175,7 +192,7 @@ impl AbilityGrants {
         };
         let owner = call.owner();
         if state.ended(owner) {
-            return Err(GuardRefusal::GrantChanged);
+            return Err(ended_refusal(&state.mail, owner));
         }
         state.mail.check_observation(owner, &call.0.permit)?;
         state.mail.check_observation(owner, fresh)?;
@@ -206,6 +223,14 @@ impl AbilityGrants {
             Ok(()) if Instant::now() >= cutoff => Err(state.mail.refusal(owner)),
             Ok(()) => Ok(ReleaseStep::Sent(enqueue())),
         })
+    }
+}
+
+fn ended_refusal(limits: &super::Limits, owner: &str) -> GuardRefusal {
+    if limits.refusal(owner) == GuardRefusal::MailLimited {
+        GuardRefusal::MailLimited
+    } else {
+        GuardRefusal::GrantChanged
     }
 }
 

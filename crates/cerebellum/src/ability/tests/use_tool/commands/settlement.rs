@@ -1,4 +1,50 @@
 use super::*;
+
+#[cfg(mail_reviewed)]
+#[tokio::test]
+async fn mail_release_an_issued_command_stays_uncertain_and_redacts_on_replay() {
+    let mut f = rig();
+    seed(&f);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let count = invocations.clone();
+    with_adapter(
+        &mut f,
+        Arc::new(move |context, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert!(context.terminal.begin_mutation().is_ok());
+            context.terminal.witness().mark_committed();
+            Box::pin(async {
+                Outcome::TextMayRemain {
+                    outcome: Box::new(Outcome::SendUncertain),
+                    signature: Some("synthetic-private-signature".into()),
+                }
+            })
+        }),
+    );
+    let request = command("send", INPUT, "", Some("uncertain-replay"));
+    let (ty, full) = wire_call(&f, request.clone()).await;
+    assert_eq!(ty, FrameType::Response);
+    assert_eq!(full["result"]["status"], "uncertain");
+    assert!(
+        full.to_string().contains("synthetic-private-signature"),
+        "{full}"
+    );
+    f.store()
+        .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+        .unwrap();
+    let (ty, redacted) = wire_call(&f, request.clone()).await;
+    assert_eq!(ty, FrameType::Response);
+    assert_eq!(redacted["result"], json!({"status": "uncertain"}));
+    assert_eq!(redacted["effect_status"], "effect_indeterminate");
+    assert!(redacted["message"]
+        .as_str()
+        .unwrap()
+        .contains("An email's text may still be in Mail's list of signatures. Tell the person."));
+    assert!(!redacted.to_string().contains("synthetic-private-signature"));
+    assert_eq!(wire_call(&f, request).await.1, redacted);
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(audit(&f).await.len(), 1);
+}
 use crate::journal::call_records::{CallRecords, InMemoryCallRecordStorage};
 use cerebellum_ability::app_command::CommandArgs;
 use std::time::Duration;

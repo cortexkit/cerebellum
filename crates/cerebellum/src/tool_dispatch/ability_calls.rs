@@ -132,7 +132,7 @@ pub(super) async fn send_mail_replay(
             let lookup = key.clone();
             let fetch = tokio::task::spawn_blocking(move || {
                 (
-                    calls.mail_payload(&lookup, &recorded, flight.is_some()),
+                    calls.mail_payload(&lookup, &recorded, flight.as_ref()),
                     flight,
                 )
             });
@@ -179,6 +179,33 @@ pub(super) async fn send_mail_replay(
             let (ability, stamp) = kept.release_stamp();
             (ability.to_owned(), stamp)
         });
+    let grant_precheck = if flight.is_some()
+        && frame.header.ty == subc_protocol::FrameType::Response
+        && !replay.policy.is_command()
+    {
+        if let Some(kept) = replay.kept {
+            let owner = replay.mail.owner().to_owned();
+            let planes = planes.clone();
+            let check = tokio::time::timeout_at(cutoff, async move {
+                kept.reconcile_for_replay(planes.ability_lookup()).await;
+                tokio::task::spawn_blocking(move || {
+                    kept.still_covers(planes.ability_lookup(), &owner)
+                })
+                .await
+            })
+            .await;
+            match check {
+                Ok(Ok(Ok(true))) => None,
+                Ok(Ok(Ok(false))) => Some(GuardRefusal::GrantChanged),
+                Ok(_) => Some(GuardRefusal::StoreUnavailable),
+                Err(_) => Some(store.mail_refusal(replay.mail.owner())),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     crate::egress::StoredReply {
         frame,
         check: crate::egress::Disclosure::Mail(Box::new(mail::Delivery {
@@ -187,6 +214,7 @@ pub(super) async fn send_mail_replay(
             policy: replay.policy,
             cutoff,
             grant,
+            grant_precheck,
             record: Some((Arc::clone(&planes.calls), key)),
             activity: None,
             admission: None,

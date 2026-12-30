@@ -67,7 +67,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType, Principal};
 
-use crate::ability_grants::mail_limit::{RecordedMail, SafeReply};
+use crate::ability_grants::mail_limit::{RecordedMail, ReplayHold, SafeReply};
 use crate::ability_use::release::mail::Policy as MailReplyPolicy;
 use crate::ability_use::KeptGrant;
 #[cfg(test)]
@@ -1115,10 +1115,22 @@ struct Entry {
 
 impl Entry {
     fn snapshot(&self) -> CallSnapshot {
+        // A delivery can withhold the reading after the terminal write. Report
+        // the chosen refusal without rewriting that durable record or changing
+        // an issued command's outcome.
+        let withheld = self
+            .record
+            .settled_at_ms
+            .and(self.mail_admission.as_ref())
+            .and_then(RecordedMail::safe_reply)
+            .and_then(|safe| match safe {
+                SafeReply::Withheld(body) => body["outcome"].as_str().map(str::to_owned),
+                SafeReply::Redacted(_) => None,
+            });
         CallSnapshot {
             scope: self.record.scope.clone(),
             state: self.record.state,
-            outcome: self.record.outcome.clone(),
+            outcome: withheld.or_else(|| self.record.outcome.clone()),
             refusal_reason: self.record.refusal_reason.clone(),
             ask_id: self.ask_id.clone(),
             // Withdraw has its own admission and does not check ability grants.
@@ -1275,7 +1287,12 @@ impl CallRecords {
 
     /// Fetch only after acquiring a replay hold, or when the choice is known
     /// to be safe. Key reuse and reply eviction can happen after lookup.
-    pub(crate) fn mail_payload(&self, key: &Key, mail: &RecordedMail, held: bool) -> MailPayload {
+    pub(crate) fn mail_payload(
+        &self,
+        key: &Key,
+        mail: &RecordedMail,
+        hold: Option<&ReplayHold>,
+    ) -> MailPayload {
         let mut inner = self.lock();
         Self::expire_reply(&mut inner, key);
         let Some(entry) = inner.entries.get(key).filter(|entry| {
@@ -1291,7 +1308,7 @@ impl CallRecords {
                 return MailPayload::Safe(safe);
             }
         }
-        match (&entry.reply, held) {
+        match (&entry.reply, hold.is_some_and(|hold| hold.matches(mail))) {
             (Some(full), true) => MailPayload::Full(full.clone()),
             _ => MailPayload::Missing,
         }

@@ -139,6 +139,7 @@ impl Outcome {
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::MailRefused(refusal) => CommandText {
                 sentence: refusal.disclosure_sentence(),
+                residual_warning: refusal.residual_warning(),
                 ..Default::default()
             },
             _ => CommandText::default(),

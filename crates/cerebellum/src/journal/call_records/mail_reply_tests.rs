@@ -109,7 +109,7 @@ async fn mail_release_settled_or_unsettled_unkept_success_gets_the_same_safe_rep
             panic!("the refusal has a cache place")
         };
         assert!(
-            matches!(calls.mail_payload(&key(), &replay.mail, false), MailPayload::Safe(safe) if safe == narrow_refusal())
+            matches!(calls.mail_payload(&key(), &replay.mail, None), MailPayload::Safe(safe) if safe == narrow_refusal())
         );
         calls.lock().entries.get_mut(&key()).unwrap().cached_at =
             Some(Instant::now() - CACHE_MAX_AGE - Duration::from_secs(1));
@@ -143,7 +143,7 @@ async fn mail_release_old_frame_cannot_change_a_new_call_under_the_same_key() {
         .unwrap()
         .unwrap();
     assert!(matches!(
-        calls.mail_payload(&key(), &replay.mail, true),
+        calls.mail_payload(&key(), &replay.mail, Some(&hold)),
         MailPayload::Full(_)
     ));
     // Evict the key and its associated cache allocation, not the held frame.
@@ -164,12 +164,21 @@ async fn mail_release_old_frame_cannot_change_a_new_call_under_the_same_key() {
     old.choose_reply(narrow_refusal());
     calls.keep_safe_mail_reply(&key(), &old, frame);
     assert!(matches!(
-        calls.mail_payload(&key(), &old, true),
+        calls.mail_payload(&key(), &old, Some(&hold)),
         MailPayload::Missing
     ));
     assert!(new.safe_reply().is_none());
+    assert!(matches!(
+        calls.mail_payload(&key(), &new, Some(&hold)),
+        MailPayload::Missing
+    ));
+    let new_hold = store
+        .hold_mail_replay(&new, tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        matches!(calls.mail_payload(&key(), &new, true), MailPayload::Full(full) if full.result() == Some(json!({"result": "new"})))
+        matches!(calls.mail_payload(&key(), &new, Some(&new_hold)), MailPayload::Full(full) if full.result() == Some(json!({"result": "new"})))
     );
     drop(hold);
 }
@@ -197,7 +206,7 @@ async fn mail_release_limit_between_metadata_and_payload_retires_the_replay() {
         .await
         .unwrap()
         .unwrap();
-    let MailPayload::Full(control) = calls.mail_payload(&key(), &replay.mail, true) else {
+    let MailPayload::Full(control) = calls.mail_payload(&key(), &replay.mail, Some(&first)) else {
         panic!("permitted control")
     };
     assert!(control.result().is_none());
@@ -213,12 +222,12 @@ async fn mail_release_limit_between_metadata_and_payload_retires_the_replay() {
         "only the replay admitted before the limit drains"
     );
     assert!(matches!(
-        calls.mail_payload(&key(), &replay.mail, false),
+        calls.mail_payload(&key(), &replay.mail, None),
         MailPayload::Missing
     ));
     mail.choose_reply(narrow_refusal());
     assert!(matches!(
-        calls.mail_payload(&key(), &replay.mail, true),
+        calls.mail_payload(&key(), &replay.mail, Some(&first)),
         MailPayload::Safe(_)
     ));
     assert!(store

@@ -288,8 +288,7 @@ pub struct TerminalArbiter {
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     pub(crate) route_namespace: std::sync::atomic::AtomicUsize,
     host_command: std::sync::atomic::AtomicBool,
-    admitted_mail_command:
-        std::sync::Mutex<Option<Arc<crate::ability_grants::mail_limit::AdmittedCall>>>,
+    admitted_mail_command: std::sync::Mutex<Option<stored::AdmittedCommand>>,
     /// Whether this call's Mail card saved a rule, which its reply must say.
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) rule_save: crate::mail_rule_save::RuleSave,
@@ -1345,6 +1344,11 @@ pub(crate) async fn run_arbitrated_route(
         } else {
             if disclosure.is_none() {
                 if let Some(admission) = mail_command {
+                    chosen = rebuild_body(chosen, |body| {
+                        if body["effect_status"] == "effect_indeterminate" {
+                            body["result"] = json!({"status": "uncertain"});
+                        }
+                    });
                     disclosure = terminal.stopped_mail_reply(
                         &planes,
                         &chosen,

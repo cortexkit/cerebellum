@@ -65,6 +65,10 @@ impl ConnectionDeadlines {
                     }
                 }
             }
+            if let Some(reason) = mail.grant_precheck {
+                refusal = Some(reason);
+                break;
+            }
             #[cfg(test)]
             if let Some(pause) = {
                 let mut hooks = self.mail_before_queue.lock().unwrap();
@@ -102,7 +106,11 @@ impl ConnectionDeadlines {
                     return result;
                 }
                 Ok(ReleaseStep::Safe) => break,
-                Ok(ReleaseStep::Busy) => mail.store.wait_mail_release_lock(cutoff).await,
+                Ok(ReleaseStep::Busy) => {
+                    #[cfg(test)]
+                    self.stored_test_barrier(true).await;
+                    mail.store.wait_mail_release_lock(cutoff).await;
+                }
                 Ok(ReleaseStep::RefreshWatch) if !mail.policy.is_command() => fresh = None,
                 Ok(ReleaseStep::RefreshWatch) => {
                     refusal = Some(mail.store.mail_refusal(owner));
