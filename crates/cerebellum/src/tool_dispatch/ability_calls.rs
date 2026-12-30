@@ -117,8 +117,14 @@ pub(super) async fn send_mail_replay(
             .await;
     };
     let deadline = crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok();
-    let cutoff = mail::cutoff(replay.found_at, deadline, replay.policy.is_command());
-    let (frame, flight) = match store.hold_mail_replay(&replay.mail, cutoff).await {
+    let command = replay.policy.is_command();
+    let cutoff = mail::cutoff(replay.found_at, deadline, command);
+    let held = tokio::select! {
+        biased;
+        _ = replay.mail.command_reply_invalidated(command) => Err(store.mail_refusal(replay.mail.owner())),
+        held = store.hold_mail_replay(&replay.mail, cutoff) => held,
+    };
+    let (frame, flight) = match held {
         Err(reason) => {
             let safe = replay.mail.choose_reply(replay.policy.safe(reason));
             (
@@ -136,8 +142,13 @@ pub(super) async fn send_mail_replay(
                     flight,
                 )
             });
-            match tokio::time::timeout_at(cutoff, fetch).await {
-                Ok(Ok((MailPayload::Full(reply), flight))) => {
+            let fetched = tokio::select! {
+                biased;
+                _ = replay.mail.command_reply_invalidated(command) => None,
+                fetched = tokio::time::timeout_at(cutoff, fetch) => fetched.ok(),
+            };
+            match fetched {
+                Some(Ok((MailPayload::Full(reply), flight))) => {
                     let frame = if let Some(body) = reply.result() {
                         let mut result = body.get("structuredContent").cloned().unwrap_or(body);
                         crate::permission_cards::finalize_fenced_reply(
@@ -151,11 +162,11 @@ pub(super) async fn send_mail_replay(
                     };
                     (frame, flight)
                 }
-                Ok(Ok((MailPayload::Safe(safe), _))) => (
+                Some(Ok((MailPayload::Safe(safe), _))) => (
                     crate::tool_response_frame(ver, channel, epoch, corr, safe.body().clone())?,
                     None,
                 ),
-                Ok(Ok((MailPayload::Missing, _))) => {
+                Some(Ok((MailPayload::Missing, _))) => {
                     return super::send_not_retained(writer, address, replay.outcome.as_deref())
                         .await;
                 }

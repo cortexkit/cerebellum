@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{admission::left, AbilityGrants, Flight, GuardRefusal, Permit, RecordedMail};
+use super::{
+    admission::left, AbilityGrants, Flight, GuardRefusal, Permit, RecordedMail, WatchStamp,
+};
 use crate::ability_grants::{Pair, Stamp};
 
 /// The reply prepared for use if the original payload is no longer authorized.
@@ -11,6 +13,22 @@ use crate::ability_grants::{Pair, Stamp};
 pub(crate) enum SafeReply {
     Withheld(Value),
     Redacted(Value),
+}
+
+/// A command can accept a newer watch position while it is preparing to act,
+/// but the final event and its reply must use the same position.
+pub(super) struct ReplyWatch {
+    stamp: Option<WatchStamp>,
+    fixed: bool,
+}
+
+impl ReplyWatch {
+    pub(super) fn new(stamp: Option<WatchStamp>) -> Self {
+        Self {
+            stamp,
+            fixed: false,
+        }
+    }
 }
 
 impl SafeReply {
@@ -39,11 +57,31 @@ impl RecordedMail {
         self.0.decision.safe()
     }
 
-    pub(crate) fn saw_new_marker(&self, store: &AbilityGrants) -> bool {
-        store.grants.try_lock().is_some_and(|state| {
-            let watch = state.mail.watch.as_ref().map(|watch| *watch.borrow());
-            self.0.permit.watch != watch
-        })
+    pub(super) fn accept_reply_watch(&self, stamp: Option<WatchStamp>, final_event: bool) {
+        let mut baseline = self.0.reply_watch.lock().unwrap();
+        if !baseline.fixed {
+            baseline.stamp = stamp;
+            baseline.fixed = final_event;
+        }
+    }
+
+    pub(crate) fn freeze_command_reply_watch(&self) {
+        self.0.reply_watch.lock().unwrap().fixed = true;
+    }
+
+    fn reply_watch(&self) -> Option<WatchStamp> {
+        self.0.reply_watch.lock().unwrap().stamp
+    }
+
+    /// A command reply cannot wait for new Mail authority after a marker.
+    /// This wait uses the original watch without waiting for the grant lock.
+    pub(crate) async fn command_reply_invalidated(&self, command: bool) {
+        if let Some(mut watch) = self.0.watch.clone().filter(|_| command) {
+            let baseline = self.reply_watch();
+            let _ = watch.wait_for(|stamp| Some(*stamp) != baseline).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -158,21 +196,10 @@ impl AbilityGrants {
         cutoff: Instant,
         renew_watch: bool,
     ) -> Result<Permit, GuardRefusal> {
-        let answer = self.fresh_mail_answer(call.owner(), cutoff);
-        let Some(mut watch) = (!renew_watch)
-            .then(|| {
-                self.grants
-                    .try_lock()
-                    .and_then(|state| state.mail.watch.clone())
-            })
-            .flatten()
-        else {
-            return answer.await;
-        };
         tokio::select! {
             biased;
-            _ = watch.wait_for(|stamp| Some(*stamp) != call.0.permit.watch) => Err(self.mail_refusal(call.owner())),
-            result = answer => result,
+            _ = call.command_reply_invalidated(!renew_watch) => Err(self.mail_refusal(call.owner())),
+            result = self.fresh_mail_answer(call.owner(), cutoff) => result,
         }
     }
 
@@ -200,7 +227,7 @@ impl AbilityGrants {
         let current = watch.as_deref().copied();
         if call.0.permit.watch.map(|stamp| stamp.hard_end) != current.map(|stamp| stamp.hard_end)
             || current.is_some_and(|stamp| !stamp.open)
-            || (!renew_watch && call.0.permit.watch != current)
+            || (!renew_watch && call.reply_watch() != current)
         {
             return Err(state.mail.refusal(owner));
         }

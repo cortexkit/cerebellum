@@ -6,6 +6,7 @@ use crate::{
 };
 
 const ACTED_REMEDY: &str = "Earlier steps may already have run; check before calling again.";
+const MAIL_ACTED_CAUTION: &str = "Earlier steps may already have run.";
 
 #[derive(Debug)]
 pub(crate) enum Failure {
@@ -55,23 +56,27 @@ pub(crate) struct Progress {
 
 impl Progress {
     pub(crate) fn annotate_mail_failure(&self, reply: &mut Value) {
+        self.annotate_progress(reply);
         if self.acted {
             let body = reply.as_object_mut().expect("typed refusal");
             body.remove("retryable");
-            body.remove("remedy");
+            body.insert("remedy".into(), json!(MAIL_ACTED_CAUTION));
         }
-        self.annotate_failure(reply);
+    }
+
+    fn annotate_progress(&self, reply: &mut Value) {
+        if self.host_calls != 0 {
+            reply["ability_progress"] = json!({"host_calls": self.host_calls, "acted": self.acted});
+        }
     }
 
     pub(crate) fn annotate_failure(&self, reply: &mut Value) {
-        if self.host_calls != 0 {
-            reply["ability_progress"] = json!({"host_calls": self.host_calls, "acted": self.acted});
-            if self.acted {
-                reply["remedy"] = json!(match reply["remedy"].as_str() {
-                    Some(remedy) => format!("{ACTED_REMEDY} {remedy}"),
-                    None => ACTED_REMEDY.into(),
-                });
-            }
+        self.annotate_progress(reply);
+        if self.host_calls != 0 && self.acted {
+            reply["remedy"] = json!(match reply["remedy"].as_str() {
+                Some(remedy) => format!("{ACTED_REMEDY} {remedy}"),
+                None => ACTED_REMEDY.into(),
+            });
         }
     }
 }
@@ -108,3 +113,37 @@ pub(crate) fn guest_failed(code: &str, message: &str) -> Failure {
 
 #[cfg(ability_package_host_reviewed)]
 pub(super) mod packaged;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_command_c8_and_c11_progress_cautions_without_advising_a_retry() {
+        let progress = Progress {
+            host_calls: 2,
+            acted: true,
+        };
+        let unknown = GuardRefusal::MailLimitUnknown { retryable: true };
+        for reason in [unknown, GuardRefusal::Deadline] {
+            let Failure::Reply(mut mail) = reason.into() else {
+                panic!("typed refusal")
+            };
+            progress.annotate_mail_failure(&mut mail);
+            assert_eq!(mail["outcome"], reason.code());
+            assert_eq!(
+                mail["ability_progress"],
+                json!({"host_calls":2,"acted":true})
+            );
+            assert_eq!(mail["remedy"], "Earlier steps may already have run.");
+            assert!(mail.get("retryable").is_none());
+        }
+
+        let Failure::Reply(mut calendar) = GuardRefusal::Deadline.into() else {
+            panic!("typed refusal")
+        };
+        let wording = calendar["remedy"].as_str().unwrap().to_owned();
+        progress.annotate_failure(&mut calendar);
+        assert_eq!(calendar["remedy"], format!("{ACTED_REMEDY} {wording}"));
+    }
+}

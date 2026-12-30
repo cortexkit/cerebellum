@@ -10,6 +10,8 @@ use cerebellum_ability::package::builtin_mail_drafts_manifest;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::Instant;
 
+#[cfg(mail_reviewed)]
+mod disclosure;
 mod draft;
 mod send;
 mod settlement;

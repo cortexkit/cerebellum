@@ -134,6 +134,19 @@ pub(crate) struct CommandText {
     pub(crate) signature_may_remain: bool,
 }
 
+impl CommandText {
+    pub(crate) fn uncertain(sends: bool) -> Self {
+        Self {
+            sentence: Some(if sends {
+                "The email may have gone out from Apple Mail."
+            } else {
+                "A draft may exist in Apple Mail."
+            }),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CommandSummary(Value);
 

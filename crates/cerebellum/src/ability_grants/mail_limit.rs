@@ -80,6 +80,8 @@ pub(crate) struct RecordedMail(Arc<CallFacts>);
 
 struct CallFacts {
     permit: Permit,
+    watch: Option<tokio::sync::watch::Receiver<WatchStamp>>,
+    reply_watch: std::sync::Mutex<delivery::ReplyWatch>,
     decision: DeliveryDecision,
     command: std::sync::Mutex<CommandSettlement>,
 }
@@ -349,7 +351,9 @@ impl Limits {
             _in_flight: state.generation.hold(),
             current: std::sync::Mutex::new(permit.clone()),
             recorded: RecordedMail(Arc::new(CallFacts {
+                reply_watch: std::sync::Mutex::new(delivery::ReplyWatch::new(permit.watch)),
                 permit,
+                watch: self.watch.clone(),
                 decision: DeliveryDecision::default(),
                 command: Default::default(),
             })),

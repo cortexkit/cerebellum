@@ -155,7 +155,12 @@ impl AdmittedCall {
         limits: &Limits,
     ) -> Result<ReadProof, GuardRefusal> {
         limits.still_same_call(self.permit())?;
-        limits.read_proof(&self.current.lock().unwrap())
+        let current = self.current.lock().unwrap();
+        let proof = limits.read_proof(&current)?;
+        if matches!(proof, ReadProof::Current) {
+            self.recorded.accept_reply_watch(current.watch, false);
+        }
+        Ok(proof)
     }
 
     pub(in crate::ability_grants) fn advance(&self, permit: Permit) {
@@ -168,7 +173,10 @@ impl AdmittedCall {
 
     pub(in crate::ability_grants) fn check(&self, limits: &Limits) -> Result<(), GuardRefusal> {
         limits.still_same_call(self.permit())?;
-        limits.check(self.owner(), &self.current.lock().unwrap())
+        let current = self.current.lock().unwrap();
+        limits.check(self.owner(), &current)?;
+        self.recorded.accept_reply_watch(current.watch, false);
+        Ok(())
     }
 
     pub(in crate::ability_grants) fn hold(
@@ -183,9 +191,13 @@ impl AdmittedCall {
     pub(in crate::ability_grants) fn reserve_command(
         &self,
         limits: &Limits,
+        final_event: bool,
     ) -> Result<super::CommandReservation, GuardRefusal> {
         limits.still_same_call(self.permit())?;
-        limits.reserve_command(self.owner(), &self.current.lock().unwrap())
+        let current = self.current.lock().unwrap();
+        let reservation = limits.reserve_command(self.owner(), &current)?;
+        self.recorded.accept_reply_watch(current.watch, final_event);
+        Ok(reservation)
     }
 
     pub(crate) fn refuse_unwired(&self, store: &AbilityGrants) -> Result<(), GuardRefusal> {

@@ -12,6 +12,10 @@ pub(super) struct AdmittedCommand {
 }
 
 impl AdmittedCommand {
+    pub(super) fn freeze_reply_watch(&self) {
+        self.admission.recorded().freeze_command_reply_watch();
+    }
+
     pub(super) fn note_possible_draft(
         &self,
         _state: &super::TerminalState,
@@ -42,7 +46,7 @@ impl TerminalArbiter {
     pub(super) fn stopped_mail_reply(
         &self,
         planes: &crate::Planes,
-        frame: &Frame,
+        frame: &mut Frame,
         command: AdmittedCommand,
         deadline: tokio::time::Instant,
         pending: Option<&crate::tool_dispatch::PendingSettlement>,
@@ -52,34 +56,40 @@ impl TerminalArbiter {
         let store = planes.management.abilities.ability_grants.as_ref()?;
         let call = command.admission.recorded();
         let full = serde_json::from_slice::<serde_json::Value>(&frame.body).ok()?;
-        let full = full.get("structuredContent").unwrap_or(&full);
-        let mut sentence = None;
-        if full["effect_status"] == "effect_indeterminate" {
-            if command.sends {
+        let text = if self.witness.committed() {
+            mail::CommandText::uncertain(command.sends)
+        } else {
+            mail::CommandText {
                 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                {
-                    sentence = Some(crate::mail_rule_save::MAY_HAVE_GONE);
-                }
-            } else {
-                sentence = Some("A draft may exist in Apple Mail.");
+                residual_warning: (full["residual_message"] == true).then(|| {
+                    crate::ability_use::host_command::mail::residual_warning(command.sends)
+                }),
+                ..Default::default()
             }
-        }
-        let text = mail::CommandText {
-            sentence,
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            residual_warning: (full["residual_message"] == true)
-                .then(|| crate::ability_use::host_command::mail::residual_warning(command.sends)),
-            ..Default::default()
         };
-        let summary = mail::CommandSummary::from_typed_reply(full, text, |_safe| {
+        // The worker did not choose this reply. Take one snapshot of the rule
+        // so the safe copy and its flags describe the same state.
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        let rule = self.rule_save.disclosure();
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        let full = {
+            let mut full = full;
+            rule.disclose(&mut full);
+            full
+        };
+        let summary = mail::CommandSummary::from_typed_reply(&full, text, |_safe| {
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            self.rule_save.disclose(_safe);
+            rule.disclose(_safe);
         });
         let policy = mail::Policy::ability(Default::default(), Some(summary));
         let safe =
             policy.safe(crate::ability_grants::GuardRefusal::MailLimitUnknown { retryable: false });
         debug_assert!(matches!(safe, SafeReply::Redacted(_)));
-        call.choose_reply(safe);
+        let safe = call.choose_reply(safe);
+        crate::egress::replace_body(
+            frame,
+            serde_json::to_vec(safe.body()).expect("typed Mail stop reply"),
+        );
         let record = pending
             .and_then(|pending| pending.ticket.as_ref())
             .map(|ticket| {

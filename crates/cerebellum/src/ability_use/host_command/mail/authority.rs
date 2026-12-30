@@ -176,9 +176,13 @@ impl Context {
     ) -> Result<Option<CommandReservation>, Refusal> {
         let mut grant = Some(grant);
         let mut reservation = None;
+        let final_event = matches!(kind, MailReservation::Final);
         self.terminal
             .reserve_mail_event(cutoff, kind, &mut || {
-                reservation = grant.take().expect("one Mail reservation").reserve()?;
+                reservation = grant
+                    .take()
+                    .expect("one Mail reservation")
+                    .reserve(final_event)?;
                 Ok(())
             })
             .map_err(terminal_refusal)?
@@ -436,4 +440,6 @@ pub(crate) struct TestChecks {
     pub(crate) before_mark_check: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) after_mark_check: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) after_mark: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) before_rule_reservation: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) after_rule_reservation: Option<Arc<dyn Fn() + Send + Sync>>,
 }

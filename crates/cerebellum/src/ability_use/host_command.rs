@@ -200,26 +200,31 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    fn disclosure_text(&self) -> crate::ability_use::release::mail::CommandText {
+    fn disclosure_text(&self, sends: bool) -> crate::ability_use::release::mail::CommandText {
         use crate::ability_use::release::mail::CommandText;
         match self {
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::TextMayRemain { outcome, .. } => CommandText {
                 signature_may_remain: true,
-                ..outcome.disclosure_text()
+                ..outcome.disclosure_text(sends)
             },
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            Self::AfterRestart(outcome) | Self::Copied { outcome, .. } => outcome.disclosure_text(),
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            Self::DraftUncertain => CommandText {
-                sentence: Some("A draft may exist in Apple Mail."),
+            Self::AfterRestart(outcome) | Self::Copied { outcome, .. } => {
+                outcome.disclosure_text(sends)
+            }
+            Self::Created => CommandText {
+                sentence: Some("The draft was created."),
                 ..Default::default()
             },
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            Self::SendUncertain => CommandText {
-                sentence: Some(crate::mail_rule_save::MAY_HAVE_GONE),
+            Self::Sent => CommandText {
+                sentence: Some("The email was sent."),
                 ..Default::default()
             },
+            Self::Uncertain => CommandText::uncertain(sends),
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::DraftUncertain => CommandText::uncertain(false),
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::SendUncertain => CommandText::uncertain(true),
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::MailRefused(refusal) => CommandText {
                 sentence: refusal.disclosure_sentence(),
@@ -499,35 +504,22 @@ where
             }
             let _ = terminal;
             activity.finish(WORKER, outcome.code());
-            (outcome.disclosure_text(), outcome.reply())
+            (outcome.disclosure_text(sends), outcome.reply())
         })
         .await;
-    #[allow(unused_mut, reason = "only a build with the Mail worker changes it")]
-    let mut reply = match reply {
+    match reply {
         Ok((text, reply)) => {
             audit.command_text = text;
             reply
         }
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect.
-        Err(_) if call.gate.witness().committed() => Outcome::Uncertain.reply(),
-        Err(_) => Err(refusal("internal_error")),
-    };
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    if let Ok(body) | Err(Failure::Reply(body)) = &mut reply {
-        call.gate.rule_save().disclose(body);
-        if (body["rule_saved"] == true
-            || body["rule_pending"] == true
-            || body["residual_message"] == true)
-            && body.get("outcome").is_some()
-        {
-            if let Some(object) = body.as_object_mut() {
-                object.remove("retryable");
-                object.remove("remedy");
-            }
+        Err(_) if call.gate.witness().committed() => {
+            audit.command_text = Outcome::Uncertain.disclosure_text(sends);
+            Outcome::Uncertain.reply()
         }
+        Err(_) => Err(refusal("internal_error")),
     }
-    reply
 }
 
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {

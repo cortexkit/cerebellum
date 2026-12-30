@@ -39,6 +39,7 @@ impl ConnectionDeadlines {
             };
 
         let owner = mail.call.owner();
+        let command = mail.policy.is_command();
         let mut fresh = None;
         let mut full_frame = Some(full);
         let mut refusal = None;
@@ -46,16 +47,14 @@ impl ConnectionDeadlines {
             if mail.call.safe_reply().is_some() {
                 break;
             }
-            if Instant::now() >= cutoff
-                || (mail.policy.is_command() && mail.call.saw_new_marker(&mail.store))
-            {
+            if Instant::now() >= cutoff {
                 refusal = Some(mail.store.mail_refusal(owner));
                 break;
             }
             if fresh.is_none() {
                 match mail
                     .store
-                    .mail_release_answer(&mail.call, cutoff, !mail.policy.is_command())
+                    .mail_release_answer(&mail.call, cutoff, !command)
                     .await
                 {
                     Ok(answer) => fresh = Some(answer),
@@ -76,7 +75,15 @@ impl ConnectionDeadlines {
             } {
                 pause.await;
             }
-            let place = match tokio::time::timeout_at(cutoff, writer.reserve()).await {
+            let place = tokio::select! {
+                biased;
+                _ = mail.call.command_reply_invalidated(command) => {
+                    refusal = Some(mail.store.mail_refusal(owner));
+                    break;
+                }
+                place = tokio::time::timeout_at(cutoff, writer.reserve()) => place,
+            };
+            let place = match place {
                 Ok(Ok(place)) => place,
                 Ok(Err(_)) => return Err(closed()),
                 Err(_) => {
@@ -94,7 +101,7 @@ impl ConnectionDeadlines {
                     .as_ref()
                     .map(|(ability, stamp)| (ability.as_str(), *stamp)),
                 cutoff,
-                !mail.policy.is_command(),
+                !command,
                 || enqueue(place, full_frame.take().unwrap(), &mut delivery),
             ) {
                 Ok(ReleaseStep::Sent(result)) => {
@@ -109,19 +116,27 @@ impl ConnectionDeadlines {
                 Ok(ReleaseStep::Busy) => {
                     #[cfg(test)]
                     self.stored_test_barrier(true).await;
-                    mail.store.wait_mail_release_lock(cutoff).await;
+                    tokio::select! {
+                        biased;
+                        _ = mail.call.command_reply_invalidated(command) => {
+                            refusal = Some(mail.store.mail_refusal(owner));
+                            break;
+                        }
+                        () = mail.store.wait_mail_release_lock(cutoff) => {}
+                    }
                 }
-                Ok(ReleaseStep::RefreshWatch) if !mail.policy.is_command() => fresh = None,
+                Ok(ReleaseStep::RefreshWatch) if !command => fresh = None,
                 Ok(ReleaseStep::RefreshWatch) => {
                     refusal = Some(mail.store.mail_refusal(owner));
                     break;
                 }
                 Ok(ReleaseStep::RefreshFiles) => {
-                    if let Err(reason) = mail
-                        .store
-                        .renew_release_files(&mail.call, answer, cutoff)
-                        .await
-                    {
+                    let renewed = tokio::select! {
+                        biased;
+                        _ = mail.call.command_reply_invalidated(command) => Err(mail.store.mail_refusal(owner)),
+                        renewed = mail.store.renew_release_files(&mail.call, answer, cutoff) => renewed,
+                    };
+                    if let Err(reason) = renewed {
                         refusal = Some(reason);
                         break;
                     }
