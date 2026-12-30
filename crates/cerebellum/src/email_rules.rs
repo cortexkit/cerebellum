@@ -240,6 +240,9 @@ struct State {
 
 pub(crate) struct Store {
     storage: std::sync::Arc<Storage>,
+    /// Only a disk store opened for fixtures can accept sample rules without a card.
+    #[cfg(any(test, app_commands_test_support))]
+    fixture_disk: bool,
     /// Taken before every lock of the signed records and of the site and app
     /// permissions. `fleet_permissions` has the whole order.
     state: std::sync::Arc<Mutex<State>>,
@@ -280,6 +283,8 @@ impl Store {
         };
         Self {
             storage: std::sync::Arc::new(storage),
+            #[cfg(any(test, app_commands_test_support))]
+            fixture_disk: false,
             state: Default::default(),
             handoffs: Default::default(),
             leftovers: std::sync::Arc::new(leftovers),
@@ -299,7 +304,10 @@ impl Store {
     pub(crate) fn isolated_disk(path: std::path::PathBuf) -> Self {
         use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE};
         let floor = FormatFloor::at(path.with_file_name(FORMAT_FLOOR_FILE));
-        Self::new(Storage::at(path, floor))
+        Self {
+            fixture_disk: true,
+            ..Self::new(Storage::at(path, floor))
+        }
     }
 
     /// The same store once more, for a second owner in a test.
@@ -307,6 +315,7 @@ impl Store {
     pub(crate) fn same(&self) -> Self {
         Self {
             storage: std::sync::Arc::clone(&self.storage),
+            fixture_disk: self.fixture_disk,
             state: std::sync::Arc::clone(&self.state),
             handoffs: std::sync::Arc::clone(&self.handoffs),
             leftovers: std::sync::Arc::clone(&self.leftovers),
@@ -365,6 +374,9 @@ impl Store {
         add: Add<'_>,
         request_live: impl FnOnce() -> bool,
     ) -> Result<Vec<Rule>, Error> {
+        if !self.fixture_disk && !matches!(&*self.storage, Storage::Memory) {
+            return Err(Error::Unavailable);
+        }
         let mut state = self.state.lock().await;
         self.add_locked(&mut state, add, request_live)
             .map_err(AddError::ordinary)

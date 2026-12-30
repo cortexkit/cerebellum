@@ -100,11 +100,35 @@ impl Disk {
     }
 
     fn open(&self) -> Store {
-        Store::new(Storage::at(
-            self.rules.clone(),
-            FormatFloor::at(&self.floor),
-        ))
+        Store::isolated_disk(self.rules.clone())
     }
+}
+
+#[tokio::test]
+async fn sample_rules_require_an_explicitly_isolated_disk_store() {
+    let disk = Disk::new();
+    let ordinary = Store::new(Storage::at(
+        disk.rules.clone(),
+        FormatFloor::at(&disk.floor),
+    ));
+    let computer = computer();
+    let accounts = [account(ACCOUNT, &[SENDER])];
+    let recipients = RecipientScope::Anyone {};
+    for store in [&ordinary, &ordinary.same()] {
+        let result = store
+            .add(edit(&computer, &accounts, &recipients), || true)
+            .await;
+        assert!(matches!(result, Err(Error::Unavailable)));
+        assert!(!disk.rules.exists() && !disk.floor.exists());
+    }
+    let fixture = Store::isolated_disk(disk.rules.clone());
+    let rows = fixture
+        .same()
+        .add(edit(&computer, &accounts, &recipients), || true)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(ordinary.list(None).await.unwrap(), rows);
 }
 
 #[tokio::test]

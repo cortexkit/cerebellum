@@ -527,13 +527,12 @@ pub(crate) struct NotYet {
 
 impl NotYet {
     pub(crate) fn guard(planes: &Planes) {
-        planes.consent_drain.wrap_gate_for_test(|gate| {
-            Arc::new(Self {
-                gate,
-                grants: Arc::clone(planes.management.agent_grants()),
-                came: Default::default(),
-            })
-        });
+        let gate = planes.consent_drain.installed_gate_for_test();
+        planes.consent_drain.install_gate(Arc::new(Self {
+            gate,
+            grants: Arc::clone(planes.management.agent_grants()),
+            came: Default::default(),
+        }));
     }
 }
 

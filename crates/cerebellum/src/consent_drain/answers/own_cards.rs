@@ -25,9 +25,13 @@ impl ConsentDrain {
     }
 
     #[cfg(test)]
-    pub(crate) fn wrap_gate_for_test(&self, wrap: impl FnOnce(Arc<dyn Gate>) -> Arc<dyn Gate>) {
-        let mut gate = self.own.gate.lock().unwrap();
-        *gate = Some(wrap(gate.take().unwrap()));
+    pub(crate) fn installed_gate_for_test(&self) -> Arc<dyn Gate> {
+        self.own
+            .gate
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("installed gate")
     }
 
     /// Read the answers soon. It says nothing about what they are.
