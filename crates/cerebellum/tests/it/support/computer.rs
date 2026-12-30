@@ -705,12 +705,22 @@ pub struct DeskState {
     pub reopen: Option<ReopenScript>,
     pub opened_url_paths: Vec<std::path::PathBuf>,
     pub signature: Option<cerebellum_computer::app_state::source::BundleSignature>,
+    /// Only this thread finds the program without a signature. The watcher of a
+    /// call's permissions reads it on another one.
+    pub signature_lost_on: Option<std::thread::ThreadId>,
     pub opens: Vec<cerebellum_computer::app_state::source::OpenAppBounds>,
     pub url_schemes: Vec<String>,
     pub url_schemes_after_read: Option<Vec<String>>,
     pub opened_urls: Vec<String>,
     pub opened: cerebellum_computer::app_state::source::OpenedApp,
     pub open_error: Option<cerebellum_computer::app_state::source::OpenAppError>,
+}
+
+impl DeskState {
+    fn signature_here(&self) -> Option<&cerebellum_computer::app_state::source::BundleSignature> {
+        let lost = self.signature_lost_on == Some(std::thread::current().id());
+        self.signature.as_ref().filter(|_| !lost)
+    }
 }
 
 /// A fixture application: its tree, its elements' facts and text, its focus,
@@ -809,6 +819,7 @@ impl Desk {
                 apple_anchored: false,
                 publisher: Some("Fixture Publisher".into()),
             }),
+            signature_lost_on: None,
             opens: Vec::new(),
             running_instances: Vec::new(),
             opened_paths: Vec::new(),
@@ -1462,8 +1473,8 @@ impl AppStateSource for Desk {
         _app: &cerebellum_computer::app_state::source::InstalledApp,
     ) -> Result<cerebellum_computer::app_state::source::BundleSignature, AppStateReadError> {
         self.state()
-            .signature
-            .clone()
+            .signature_here()
+            .cloned()
             .ok_or(AppStateReadError::Unreadable)
     }
 
@@ -1472,7 +1483,7 @@ impl AppStateSource for Desk {
         _app: &cerebellum_computer::app_state::source::InstalledApp,
         requirement: &str,
     ) -> bool {
-        self.state().signature.as_ref().is_some_and(|signature| {
+        self.state().signature_here().is_some_and(|signature| {
             signature.signed
                 && !signature.ad_hoc
                 && signature.designated_requirement.as_deref() == Some(requirement)

@@ -1155,7 +1155,9 @@ mod daemon_calls {
             let ((), cleanup) = cleanup.receive(|_| Ok(Some(())))?;
             let gate = open_app::daemon_resume_gate(&cleanup, evidence);
             let finish_cleanup = cleanup.into_cleanup();
-            program.state().signature = None;
+            // Had the watcher of the call's permissions noticed it first, it would
+            // have stopped the call, which is answered as `cancelled`.
+            program.state().signature_lost_on = Some(std::thread::current().id());
             let resumed = gate.resume(&mut || panic!("an unread program was resumed"));
             assert!(resumed.is_none());
             finish_cleanup(true);

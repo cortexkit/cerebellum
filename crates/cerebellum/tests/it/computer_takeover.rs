@@ -1224,8 +1224,34 @@ mod timed {
         consent
     }
 
-    /// The 30 minutes run from the answer, whose time the fixture reads from the
-    /// computer's clock, so these calls run on that clock, too.
+    /// The 30 minutes run from the answer, whose moment the fixture reads from the
+    /// permission store. So these calls measure that time with the store's clock,
+    /// not with the computer's uptime, which can be hours ahead of it.
+    #[derive(Clone)]
+    struct StoreClock {
+        system: SystemClock,
+        grants: Arc<cerebellum::agent_grants::AgentGrants>,
+    }
+
+    impl StoreClock {
+        fn of(rig: &Rig) -> Self {
+            Self {
+                system: SystemClock::new(),
+                grants: Arc::clone(rig.management.apps.computer_grants().agent_grants()),
+            }
+        }
+    }
+
+    impl MonotonicClock for StoreClock {
+        fn now(&self) -> MonoInstant {
+            self.system.now()
+        }
+
+        fn suspend_inclusive_now(&self) -> MonoInstant {
+            self.grants.elapsed_now().unwrap()
+        }
+    }
+
     async fn serve_with(
         rig: &Rig,
         capability: &str,
@@ -1239,7 +1265,7 @@ mod timed {
             arguments,
             consent,
             cancel,
-            &SystemClock::new(),
+            &StoreClock::of(rig),
         )
         .await
     }
@@ -1294,7 +1320,7 @@ mod timed {
 
     #[derive(Clone)]
     struct DispatchClock {
-        clock: Arc<SystemClock>,
+        clock: StoreClock,
         dispatch_setup: Arc<tokio::sync::Notify>,
     }
 
@@ -1319,7 +1345,7 @@ mod timed {
         );
         planes.management = Arc::clone(&rig.management);
         let clock = DispatchClock {
-            clock: planes.lease_clock().clone(),
+            clock: StoreClock::of(&rig),
             dispatch_setup: Arc::new(tokio::sync::Notify::new()),
         };
         let first = serve_with_clock(
