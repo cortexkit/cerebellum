@@ -6,9 +6,10 @@ use cortexkit_role_tool_provider::result::{self, ContentPart, ToolResult};
 use serde_json::{json, Map, Value};
 use subc_protocol::manifest::{ExecutionMode, Tool};
 
+use super::assigned_fields::{is_token, revision, token, MAX_ASSIGNMENT};
+
 pub(super) const NAME: &str = "mail_apple";
 pub(super) const CAPABILITY: &str = "mail.read/v1";
-const MAX_ASSIGNMENT: usize = 64;
 const MAX_REF: usize = 256;
 
 pub(super) fn definition() -> Tool {
@@ -48,16 +49,6 @@ pub(super) enum Action<'a> {
     },
 }
 
-fn is_token(s: &str, limit: usize) -> bool {
-    (1..=limit).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn token(value: &Value, limit: usize) -> Option<&str> {
-    value.as_str().filter(|s| is_token(s, limit))
-}
-
 fn optional<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<Option<&'a str>> {
     // Omitting batch_ref searches all eligible mail. A bad reference from a
     // new-mail notification must not widen a search for just those messages.
@@ -70,14 +61,7 @@ fn optional<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<Option<&'a 
 pub(super) fn parse(value: &Value) -> Option<Request<'_>> {
     let fields = value.as_object()?;
     let assignment_id = token(fields.get("assignment_id")?, MAX_ASSIGNMENT)?;
-    let decimal = fields.get("revision")?.as_str()?;
-    if decimal.len() > 20
-        || !decimal.bytes().all(|b| b.is_ascii_digit())
-        || (decimal.len() > 1 && decimal.starts_with('0'))
-    {
-        return None;
-    }
-    let revision = decimal.parse().ok()?;
+    let revision = revision(fields.get("revision")?)?;
     let action = match fields.get("action")?.as_str()? {
         "list" => {
             let batch_ref = optional(fields, "batch_ref")?;

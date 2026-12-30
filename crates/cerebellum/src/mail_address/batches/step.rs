@@ -254,7 +254,7 @@ impl Progress {
 }
 
 impl Request<'_> {
-    fn validate(&self) -> Result<(), Refusal> {
+    pub(in super::super) fn validate(&self) -> Result<(), Refusal> {
         let mut tokens = self
             .accepted_position
             .into_iter()

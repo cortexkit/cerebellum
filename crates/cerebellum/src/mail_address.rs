@@ -11,6 +11,10 @@
 
 mod apple;
 #[cfg(test)]
+mod assigned_fields;
+#[cfg(test)]
+mod assigned_notice;
+#[cfg(test)]
 mod assigned_tool;
 #[cfg(test)]
 mod batches;
