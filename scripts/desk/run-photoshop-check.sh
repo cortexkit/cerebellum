@@ -5,8 +5,8 @@
 #
 #   CK_DESK_PROBE_APPROVED=1 ./run-photoshop-check.sh
 #
-# A person only clicks "Allow" if macOS asks whether the check may control
-# Photoshop. Ctrl-C ends the check early, and it still closes its documents.
+# Stay nearby. Even with dialogs turned off, Photoshop can show an error window
+# that stops cleanup until it is dismissed. Ctrl-C stops after the current call.
 #
 # With one of the words `busy`, `question` or `refused` it runs that step alone.
 # Each of them needs a person, so none is part of the whole check.
@@ -104,6 +104,7 @@ main() {
     if [[ $step == all ]]; then
         say 'The check takes about five minutes. Keep Photoshop open behind the other windows.'
         say 'If macOS asks whether photoshop_desk_check may control Photoshop, click "Allow".'
+        say 'Stay nearby. If Photoshop shows an export error, dismiss it so the check can clean up.'
         make_small_disk || refuse 'The small disk image could not be made.'
     fi
 

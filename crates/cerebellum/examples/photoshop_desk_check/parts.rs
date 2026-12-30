@@ -45,6 +45,24 @@ fn read_time() -> RequestTime {
     RequestTime::until(Instant::now() + 2 * READ_TIME)
 }
 
+// Photoshop can put up a dialog even with displayDialogs set to never. In
+// particular, 8007 arrives *after* the person dismisses one. Only count a
+// normal result or an understood refusal, not just any numeric status.
+fn check_export(what: &str, ends: &Ends) -> Outcome {
+    match ends.as_slice() {
+        [("export", RecordedEnd::Result(shape))]
+            if shape == "null" || shape == "no result (-1701)" =>
+        {
+            Ok(())
+        }
+        [("export", RecordedEnd::ReplyError(NOT_AVAILABLE | -120))] => Ok(()),
+        _ => end_run(format!(
+            "Export {what} was interrupted ({}). No more exports will be attempted.",
+            describe(ends)
+        )),
+    }
+}
+
 impl Check {
     pub fn none_open(&mut self) -> Outcome {
         let (numbers, ends) = self.ask("the numbers of no document", |app| {
@@ -231,12 +249,15 @@ impl Check {
 
         self.setting_comes_back()?;
 
-        let same = self.state()? == before;
-        self.report.row(
-            same,
-            "no test document is changed or lost the front",
-            if same { "all the same" } else { "not the same" },
-        )?;
+        let after = self.state()?;
+        for (expected, same) in before.comparisons(&after) {
+            self.report.check(same, expected)?;
+        }
+        if before != after {
+            self.report.note(&format!(
+                "Test documents before: {before:?}; after: {after:?}"
+            ))?;
+        }
         self.report.look(format!(
             "are the pictures in {} right, also their transparency and colours?",
             self.scratch.join("home/Pictures/Alfonso").display()
@@ -258,7 +279,7 @@ impl Check {
         }
         self.report.check(
             called.answer["message"].is_null() || outcome != "ok",
-            &format!("{what}: everything in Photoshop is as before"),
+            &format!("{what}: no restoration warning on success"),
         )?;
         if name == SLICES {
             self.report.row(
@@ -315,10 +336,12 @@ impl Check {
             return Ok(false);
         };
         let right = shown.is_of(own);
-        self.report.check(
-            right,
-            &format!("{what}: size, fields and transparency are right"),
-        )?;
+        if right {
+            self.report
+                .check(true, &format!("{what}: size, colours and opacity match"))?;
+        } else {
+            self.report.row(false, &what, &shown.difference(own))?;
+        }
         Ok(right)
     }
 
@@ -494,8 +517,7 @@ impl Check {
         )?)
     }
 
-    /// Which answer a mode gets that save for web may not take. Every one that
-    /// comes without a window is fine.
+    /// Do not try another format after a cancelled or unanswered export.
     pub fn other_mode(&mut self) -> Outcome {
         let document = self.id_of(MULTICHANNEL)?;
         let folder = self.new_folder(&self.scratch, "other-mode")?;
@@ -504,16 +526,13 @@ impl Check {
             (ExportFormat::Jpeg { quality: 80 }, "jpeg"),
         ] {
             let what = format!("{MULTICHANNEL} as {called}");
-            let (answered, ends) = self.export_directly(document, format, &what, &folder)?;
+            let ends = self.export_directly(document, format, &what, &folder)?;
             let size = fs::metadata(folder.join(format.file_name())).map_or(0, |file| file.len());
             self.report.row(
-                answered,
-                &format!("a multichannel document gets an answer without a window ({called})"),
+                true,
+                &format!("a multichannel export finishes without interruption ({called})"),
                 &format!("{}; a file of {size} bytes", describe(&ends)),
             )?;
-            if !answered {
-                return Ok(());
-            }
         }
         Ok(())
     }
@@ -528,26 +547,30 @@ impl Check {
             })
         };
         let (before, _) = front(self)?;
-        let (result, ends) = self.ask("bring a number to the front that isn't open", |app| {
+        let (_, ends) = self.ask("bring a number to the front that isn't open", |app| {
             app.set_current_document(
                 free,
                 RequestTime::until(Instant::now() + UNTRIED_TIME),
                 || true,
             )
         })?;
-        let answered = result.is_ok() || ends.last().and_then(|(_, end)| number(end)).is_some();
+        let answered = matches!(
+            ends.as_slice(),
+            [(_, RecordedEnd::ReplyError(NOT_AVAILABLE))]
+        );
         self.row(
             answered,
-            "bringing a number to the front that isn't open gets an answer without a window",
+            "Photoshop refuses a nonexistent document with error 8800",
             &ends,
         )?;
-        if answered {
-            let (after, _) = front(self)?;
-            self.report.check(
-                before.is_ok() && before == after,
-                "the same document is in front afterwards",
-            )?;
+        if !answered {
+            return end_run("Unexpected document reply. No more exports will be attempted.");
         }
+        let (after, _) = front(self)?;
+        self.report.check(
+            before.is_ok() && before == after,
+            "the same document is in front afterwards",
+        )?;
         Ok(())
     }
 
@@ -588,30 +611,29 @@ impl Check {
     }
 
     /// Only the adapter, with a short time limit and a folder of the check. A
-    /// command always makes its own folder. The first answer is whether Photoshop
-    /// answered at all.
+    /// command always makes its own folder.
     fn export_directly(
         &mut self,
         document: i32,
         format: ExportFormat,
         what: &str,
         folder: &Path,
-    ) -> Outcome<(bool, Ends)> {
+    ) -> Outcome<Ends> {
         self.go_on()?;
         let (own, mut sender) = self.own();
         own.to_front(&mut sender, document).or_else(stop)?;
         let time = RequestTime::until(Instant::now() + UNTRIED_TIME);
-        let (result, ends) = self.ask(&format!("export {what}"), |app| {
+        let (_, ends) = self.ask(&format!("export {what}"), |app| {
             app.export(document, format, folder, time, || true)
         })?;
-        let answered = result.is_ok() || ends.last().and_then(|(_, end)| number(end)).is_some();
-        Ok((answered, ends))
+        check_export(what, &ends)?;
+        Ok(ends)
     }
 
     fn export_into(&mut self, document: i32, place: &str, folder: &Path) -> Outcome {
         let png = ExportFormat::Png;
         let what = format!("into {place}");
-        let (answered, ends) = self.export_directly(document, png, &what, folder)?;
+        let ends = self.export_directly(document, png, &what, folder)?;
         // An answer without an error is fine as long as there is no whole picture.
         // The command looks at the file and refuses it then.
         let whole = Shown::read(&folder.join(png.file_name())).is_ok();
@@ -620,11 +642,12 @@ impl Check {
         } else {
             "no whole picture"
         };
-        Ok(self.report.row(
-            answered && !whole,
-            &format!("{place} is noticed without a window"),
+        self.report.row(
+            !whole,
+            &format!("Photoshop answers without interruption and writes no picture to {place}"),
             &format!("{}; {seen}", describe(&ends)),
-        )?)
+        )?;
+        Ok(())
     }
 
     pub fn id_of(&self, name: &str) -> Outcome<i32> {
@@ -773,6 +796,12 @@ impl Check {
                  close the document without saving and delete the set."
             ));
         }
+        // The files can be compared even when a dialog blocked the cleanup script.
+        let changed = changed_files(&self.documents_folder());
+        self.report.check(
+            changed.is_empty(),
+            &format!("the documents' files are unchanged {}", changed.join(", ")),
+        )?;
         if closed.left.is_none() {
             return Ok(());
         }
@@ -793,11 +822,36 @@ impl Check {
                 &format!("{} before, {} after", before.len(), after.len()),
             )?;
         }
-        let changed = changed_files(&self.documents_folder());
-        self.report.check(
-            changed.is_empty(),
-            &format!("the documents' files are unchanged {}", changed.join(", ")),
-        )
+        Ok(())
+    }
+}
+
+#[test]
+fn interrupted_exports_never_count_as_an_answer_without_a_dialog() {
+    use RecordedEnd::*;
+
+    assert!(check_export("missing", &vec![]).unwrap_err().whole_run);
+    for (end, expected) in [
+        (ReplyError(8007), false),
+        (ReplyError(-1713), false),
+        (ReplyError(1), false),
+        (SendError(8800), false),
+        (Closed, false),
+        (TimedOut, false),
+        (Result("not a readable reply".into()), false),
+        (ReplyError(8800), true),
+        (ReplyError(-120), true),
+        (Result("null".into()), true),
+    ] {
+        let mut ends = vec![("export", end)];
+        let outcome = check_export("test", &ends);
+        assert_eq!(outcome.is_ok(), expected, "{ends:?}");
+        if let Err(stop) = outcome {
+            assert!(stop.whole_run);
+            assert!(stop.why.contains(&describe(&ends)));
+        }
+        ends.push(("export", Result("null".into())));
+        assert!(check_export("repeated", &ends).unwrap_err().whole_run);
     }
 }
 

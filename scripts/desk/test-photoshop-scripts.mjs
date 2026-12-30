@@ -21,6 +21,8 @@ for (const [, name, files] of program.matchAll(/Self::(\w+) => script!\(([^)]*)\
     scripts[name] = unescaped(before) + read("desk/common.js") + parts.join("") + unescaped(after);
 }
 assert.equal(Object.keys(scripts).length, 9);
+const [, cleanup] = program.match(/Self::CleanupStatus => include_str!\("([^"]+)"\)/);
+scripts.CleanupStatus = read(cleanup);
 
 // The set of the check has one name in the scripts and in both programs.
 const [, OWN_SET] = read("desk/actions.js").match(/var OWN_SET = "([^"]+)"/);
@@ -188,6 +190,21 @@ function test(name, body) {
     body();
     console.log(`ok - ${name}`);
 }
+
+test("the cleanup check counts documents and Actions without changing Photoshop", () => {
+    const { app, before, front } = withPerson();
+    app.actionSets.push({ name: "Other", actions: [{}, {}] });
+    Object.defineProperty(app, "displayDialogs", {
+        set() { throw new Error("changed the dialog setting"); },
+    });
+    assert.equal(app.run("CleanupStatus"), "2 1 2 0");
+    app.actionSets.push({ name: OWN_SET, actions: [{}] });
+    assert.equal(app.run("CleanupStatus"), "2 2 3 1");
+    assert.equal(app.actionSets.length, 2);
+    assert.deepEqual([...app.documents], before);
+    assert.equal(app.activeDocument, front);
+    assert.equal(app.dialogsWhileWorking.size, 0);
+});
 
 test("only the check's documents are closed, and the person's is in front again", () => {
     const { app, front, before } = withPerson();

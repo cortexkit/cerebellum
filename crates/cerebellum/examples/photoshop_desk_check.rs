@@ -5,8 +5,9 @@
 //! `run-photoshop-check.sh` beside it, which prepares the folder, starts one of
 //! these steps and prints the table:
 //!
-//! - `all`: everything that needs no more of a person than one click on macOS's
-//!   question. Its parts and their order are in `order.rs`.
+//! - `all`: the attended export checks in `order.rs`. Stay nearby to dismiss a
+//!   Photoshop error, also when macOS no longer asks whether the check may control
+//!   Photoshop.
 //! - `busy`: while Photoshop shows a dialog, which a person opens
 //! - `question`: what a call answers while macOS asks and nobody replies
 //! - `refused`: the same after "Don't Allow"
@@ -20,7 +21,9 @@
 //! Photoshop must show no window for an error, because it would come up in front
 //! of the person's other applications and block Photoshop until somebody closes
 //! it. So the setting `display dialogs` is `never` during the whole check. What
-//! nobody has tried with that setting comes last, each with a short time limit.
+//! may fail comes last, each with a short time limit. Photoshop 2026 still shows
+//! a window for some colour modes and write errors. A cancellation or a timeout
+//! stops further exports and leaves cleanup to run.
 //!
 //! Requires CK_DESK_PROBE_APPROVED=1 and a private XDG_DATA_HOME under
 //! /tmp/cereb-desk. The test documents and the exported pictures stay in that

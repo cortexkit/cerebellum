@@ -263,18 +263,38 @@ impl Shown {
         strongest(self.middles[0])
     }
 
-    /// Whether this is a picture of `document`. Photoshop may turn the colours
-    /// into those of another colour space, so only their kind counts.
-    pub fn is_of(&self, document: &Written) -> bool {
+    /// Photoshop may convert the colours to another colour space. Check each
+    /// patch separately so a low contrast colour is distinguishable from a resize.
+    pub fn difference(&self, document: &Written) -> String {
         let [red, light, green, blue] = self.middles;
         let light_is_right = if document.format == Format::Transparent {
             light[3] == 0
         } else {
             light.iter().all(|value| *value > 200)
         };
-        (self.width, self.height) == (document.width, document.height)
-            && light_is_right
-            && [red, green, blue].map(strongest) == [Some(0), Some(1), Some(2)]
+        let mut problems = Vec::new();
+        if (self.width, self.height) != (document.width, document.height) {
+            problems.push(format!(
+                "{} by {} instead of {} by {}",
+                self.width, self.height, document.width, document.height
+            ));
+        }
+        if !light_is_right {
+            problems.push(format!("upper right: {light:?}"));
+        }
+        for (index, (name, sample)) in [("red", red), ("green", green), ("blue", blue)]
+            .into_iter()
+            .enumerate()
+        {
+            if strongest(sample) != Some(index) {
+                problems.push(format!("{name} patch: {sample:?}"));
+            }
+        }
+        problems.join("; ")
+    }
+
+    pub fn is_of(&self, document: &Written) -> bool {
+        self.difference(document).is_empty()
     }
 }
 
@@ -350,5 +370,25 @@ mod tests {
         assert_eq!(shown.first_colour(), Some(0));
         shown.middles.swap(0, 3);
         assert!(!shown.is_of(wide));
+    }
+
+    #[test]
+    fn the_cmyk_conversion_missed_the_green_margin_not_the_size_or_opacity() {
+        let document = WRITTEN.iter().find(|d| d.format == Format::Cmyk).unwrap();
+        let shown = Shown {
+            width: 640,
+            height: 400,
+            has_profile: false,
+            middles: [
+                [213, 70, 54, 255],
+                [237, 233, 232, 255],
+                [42, 124, 82, 255],
+                [71, 67, 133, 255],
+            ],
+        };
+        assert_eq!(
+            shown.difference(document),
+            "green patch: [42, 124, 82, 255]"
+        );
     }
 }

@@ -48,6 +48,44 @@ pub struct State {
     pub own: Vec<OwnDocument>,
 }
 
+impl State {
+    /// Moving a tab in the list does not mean that Photoshop modified a document.
+    /// Check the order too, but compare the two flags by document number.
+    pub fn comparisons(&self, after: &Self) -> [(&'static str, bool); 4] {
+        let flagged = |state: &Self, flag: fn(&OwnDocument) -> bool| {
+            let mut ids = state
+                .own
+                .iter()
+                .filter(|d| flag(d))
+                .map(|d| d.id)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        [
+            (
+                "the number of open documents is unchanged",
+                self.open == after.open,
+            ),
+            (
+                "the same test documents are listed in the same order",
+                self.own
+                    .iter()
+                    .map(|d| d.id)
+                    .eq(after.own.iter().map(|d| d.id)),
+            ),
+            (
+                "the same test document is in front",
+                flagged(self, |d| d.front) == flagged(after, |d| d.front),
+            ),
+            (
+                "the saved flags of the test documents are unchanged",
+                flagged(self, |d| d.unchanged) == flagged(after, |d| d.unchanged),
+            ),
+        ]
+    }
+}
+
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Closed {
     pub closed: i64,
@@ -383,5 +421,22 @@ mod tests {
         assert_eq!(read_state("4\n0 1 0"), None);
         let own = OwnDocuments::new(FOLDER.into());
         assert!(own.state(&mut Pretend::new()).is_err());
+    }
+
+    #[test]
+    fn a_reordered_tab_is_not_a_change_to_a_save_flag_or_the_front_document() {
+        let first = read_state("2\n12 1 0\n15 0 1").unwrap();
+        for (text, expected) in [
+            ("2\n12 1 0\n15 0 1", [true, true, true, true]),
+            ("3\n12 1 0\n15 0 1", [false, true, true, true]),
+            ("2\n15 0 1\n12 1 0", [true, false, true, true]),
+            ("2\n12 0 0\n15 1 1", [true, true, false, true]),
+            ("2\n12 1 0\n15 0 0", [true, true, true, false]),
+        ] {
+            let after = read_state(text).unwrap();
+            let checks = first.comparisons(&after).map(|(_, same)| same);
+            assert_eq!(checks, expected);
+            assert_eq!(checks.iter().all(|same| *same), first == after);
+        }
     }
 }

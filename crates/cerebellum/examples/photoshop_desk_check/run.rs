@@ -444,6 +444,12 @@ impl Check {
             started.elapsed().as_secs_f32(),
             describe(&called.ends),
         ))?;
+        if called.ends.iter().any(|(name, end)| {
+            *name == "export"
+                && matches!(end, RecordedEnd::TimedOut | RecordedEnd::ReplyError(8007))
+        }) {
+            return end_run(format!("{what} was interrupted: {}", called.seen()));
+        }
         Ok(called)
     }
 
