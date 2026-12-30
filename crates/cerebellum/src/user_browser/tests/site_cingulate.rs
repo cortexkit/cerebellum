@@ -38,14 +38,15 @@ impl SiteCingulate {
     }
 }
 
+pub(super) struct SiteOpener(pub(super) Arc<SiteCingulate>);
 struct SiteCingulateRoute(Arc<SiteCingulate>);
 
-impl CingulateOpener for Arc<SiteCingulate> {
+impl CingulateOpener for SiteOpener {
     fn open<'a>(
         &'a self,
         _live: &'a LiveCall,
     ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
-        let route = SiteCingulateRoute(Arc::clone(self));
+        let route = SiteCingulateRoute(Arc::clone(&self.0));
         Box::pin(async move { Ok(Box::new(route) as Box<dyn CingulateRoute>) })
     }
 }

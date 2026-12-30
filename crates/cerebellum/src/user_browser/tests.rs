@@ -317,7 +317,7 @@ fn same_url_push_state(tab: &DoubleTab) -> Value {
 }
 
 use action_replies::{extension_revision, stamp_revision};
-use site_cingulate::SiteCingulate;
+use site_cingulate::{SiteCingulate, SiteOpener};
 
 pub(crate) struct Fixture {
     pub(crate) planes: Arc<Planes>,
@@ -418,7 +418,7 @@ impl Fixture {
         std::fs::create_dir_all(&registry).unwrap();
         let state = Arc::new(Mutex::new(DoubleState::default()));
         let site = Arc::new(SiteCingulate::new(Arc::clone(&state)));
-        let opener = opener.unwrap_or_else(|| Arc::new(Arc::clone(&site)));
+        let opener = opener.unwrap_or_else(|| Arc::new(SiteOpener(Arc::clone(&site))));
         let registry_store = Arc::new(FileRegistryStore::new(registry.join("registry.json")));
         if !saved_cards.is_empty() {
             crate::cingulate_client::desk::RegistryStore::save(&*registry_store, saved_cards)
