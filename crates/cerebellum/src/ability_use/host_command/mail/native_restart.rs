@@ -44,16 +44,14 @@ impl Default for NativeMail {
     }
 }
 
-impl From<MailContents> for Contents {
-    /// Each fact as Mail told it: the number of windows is asked apart from the
-    /// lists so that it can show what they leave out.
-    fn from(contents: MailContents) -> Self {
-        Self {
-            windows: contents.windows,
-            viewer_windows: contents.viewer_windows,
-            window_count: contents.window_count,
-            outbox: contents.outbox,
-        }
+/// Mail counts its windows separately from listing them. An incomplete list
+/// must not hide an open message from the restart check.
+fn restart_contents(contents: MailContents) -> Contents {
+    Contents {
+        windows: contents.windows,
+        viewer_windows: contents.viewer_windows,
+        window_count: contents.window_count,
+        outbox: contents.outbox,
     }
 }
 
@@ -124,7 +122,7 @@ impl Mail for NativeMail {
         let limit = apple_mail::CONTENTS_TIMEOUT;
         let mut window = EventWindow::new(Instant::now() + limit, limit);
         let contents = self.checked(mail)?.contents(&mut window).ok()?;
-        Some(contents.into())
+        Some(restart_contents(contents))
     }
 
     fn quit(&self, mail: &Process) -> Quit {
@@ -191,7 +189,7 @@ mod tests {
                 window_count: 3,
                 outbox: 2,
             };
-            assert_eq!(Contents::from(read), expected);
+            assert_eq!(restart_contents(read), expected);
         }
     }
 
