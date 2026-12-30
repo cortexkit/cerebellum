@@ -565,12 +565,19 @@ fn the_scripts_of_the_attended_check_do_only_what_each_is_for() {
             assert!(off < tried && tried < back);
         } else {
             assert_eq!(sets_dialogs, 0, "{name}");
-            // A file of helpers has no answer of its own.
-            let answers = usize::from(*name != "actions.js");
+            // The helper has no answer of its own. The cleanup query returns
+            // its counts without the wrapper that temporarily changes dialogs.
+            let answers = usize::from(!matches!(*name, "actions.js" | "cleanup-status.js"));
             assert_eq!(
                 script.matches("return answer(function () {").count(),
-                answers
+                answers,
+                "{name}"
             );
+            if *name == "cleanup-status.js" {
+                assert!(script
+                    .contains(r#"return [app.documents.length, count, actions, own].join(" ");"#));
+                assert!(script.contains(r#"return "incomplete";"#));
+            }
         }
     }
 }
