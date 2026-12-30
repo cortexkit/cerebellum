@@ -353,7 +353,8 @@ impl Rig {
     }
 
     fn seed(&self, row: AgentGrant) -> String {
-        self.store().seed_grant(row, self.store().now_ms()).unwrap()
+        assert!(row.expires_at_ms.is_none());
+        self.store().upsert(row, self.store().now_ms()).unwrap()
     }
 
     fn row(&self, target: BrowserTarget, subject: GrantSubject, tier: u8) -> AgentGrant {
@@ -766,7 +767,6 @@ async fn exact_grant_scope_and_liveness_are_checked_before_navigation() {
                         agent_id: rig.holder().agent_id().into(),
                         scope_ref: "different-worker".into(),
                     };
-                    row.expires_at_ms = Some(START + MINUTE);
                 }
                 "browser" => {
                     row.browser_target = TARGETS.into_iter().find(|other| *other != target)
@@ -774,7 +774,6 @@ async fn exact_grant_scope_and_liveness_are_checked_before_navigation() {
                 "machine" => row.machine_uuid = "different-machine".into(),
                 "host" => row.subject = exact("https://other.example.com:8443"),
                 "port" => row.subject = exact("https://app.example.com:4433"),
-                "expired" => row.expires_at_ms = Some(START + MINUTE),
                 _ => {}
             }
             let id = if case == "machine" {
@@ -782,15 +781,30 @@ async fn exact_grant_scope_and_liveness_are_checked_before_navigation() {
                 drop(rig);
                 let id = time
                     .open_on(&row.machine_uuid)
-                    .seed_grant(row.clone(), START)
+                    .upsert(row.clone(), START)
                     .unwrap();
                 rig = Rig::open(target, ORIGIN, &time, consent, &[], false).await;
                 id
+            } else if matches!(case, "worker" | "expired") {
+                let approved = crate::isolated_grants_tests::approve_site(
+                    rig.store(),
+                    &row.holder,
+                    target,
+                    ORIGIN,
+                    3,
+                )
+                .await;
+                assert_eq!(approved.expires_at_ms, Some(START + 30 * MINUTE));
+                // Run the same last minute of a real 30-minute answer.
+                time.uptime.advance_ms(29 * MINUTE);
+                assert_eq!(rig.rows(), [approved.clone()]);
+                approved.id
             } else {
                 rig.seed(row)
             };
             if case == "expired" {
                 time.advance(MINUTE);
+                assert!(rig.rows().is_empty());
             } else if case == "revoked" {
                 assert!(rig.store().revoke(&id, START).unwrap());
             }
@@ -1018,9 +1032,16 @@ async fn service_restart_cannot_recover_temporary_answers_even_at_minute_one() {
         let mut always = old.row(target, exact(OTHER), 3);
         always.card_ref = Some("earlier-always-answer".into());
         let always_id = old.seed(always);
-        let mut timed = old.row(target, exact(SIBLING), 3);
-        timed.expires_at_ms = Some(START + 30 * MINUTE);
-        let timed_id = old.seed(timed);
+        let timed = crate::isolated_grants_tests::approve_site(
+            old.store(),
+            &old.holder(),
+            target,
+            SIBLING,
+            3,
+        )
+        .await;
+        assert_eq!(timed.expires_at_ms, Some(START + 30 * MINUTE));
+        let timed_id = timed.id;
         assert!(old.rows().iter().any(|row| row.id == timed_id));
         raise_unanswered(&old, "before-restart").await;
         time.advance(1);

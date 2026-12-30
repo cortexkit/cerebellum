@@ -606,38 +606,26 @@ async fn website_escalation_headline_uses_live_browse_grants() {
         ));
         fixture.clock.set_ms_for_test(start);
         let store = fixture.planes.management.agent_grants();
-        let id = store
-            .seed_grant(
-                AgentGrant {
-                    id: String::new(),
-                    holder: GrantHolder::Head {
-                        agent_id: "browser-tests".into(),
-                    },
-                    subject: GrantSubject::Origin(
-                        if matches!(case, OtherSite) {
-                            SECOND
-                        } else {
-                            FIRST
-                        }
-                        .into(),
-                    ),
-                    browser_target: Some(if matches!(case, OtherBrowser) {
-                        BrowserTarget::UserBrowser
-                    } else {
-                        BrowserTarget::AgentProfile
-                    }),
-                    machine_uuid: "machine-test".into(),
-                    granted_at_ms: start,
-                    expires_at_ms: Some(start + LEASE_MS),
-                    card_ref: Some("el_existing".into()),
-                    max_level: 2,
-                    hazards: Vec::new(),
-                    team_id: None,
-                    designated_requirement: None,
-                },
-                start,
-            )
-            .unwrap();
+        let prior = crate::isolated_grants_tests::approve_site(
+            store,
+            &GrantHolder::Head {
+                agent_id: "browser-tests".into(),
+            },
+            if matches!(case, OtherBrowser) {
+                BrowserTarget::UserBrowser
+            } else {
+                BrowserTarget::AgentProfile
+            },
+            if matches!(case, OtherSite) {
+                SECOND
+            } else {
+                FIRST
+            },
+            2,
+        )
+        .await;
+        assert_eq!(prior.expires_at_ms, Some(start + LEASE_MS));
+        let id = prior.id;
         match case {
             WallAhead | WallBehind => {
                 fixture.uptime.advance_ms(LEASE_MS - 1);
@@ -676,7 +664,7 @@ async fn escalation_headlines_name_edit_and_full_without_offering_public_for_ful
     ] {
         let fixture = Fixture::new(false);
         fixture.writer_settings(ByLevel, true);
-        let existing = fixture.grant(GrantSubject::Origin(FIRST.into()), None);
+        let existing = fixture.grant(GrantSubject::Origin(FIRST.into()));
         fixture.raised("escalate");
         assert_eq!(
             fixture.request_sites(&[FIRST], tier, hazards).await["ask_id"],

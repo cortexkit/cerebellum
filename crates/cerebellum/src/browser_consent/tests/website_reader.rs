@@ -1117,7 +1117,7 @@ async fn legacy_batch_with_one_conflicting_row_inserts_neither_site() {
     .await
     .unwrap();
     assert_eq!(id, "legacy");
-    let conflicting = fixture.grant(GrantSubject::Origin(SECOND.into()), None);
+    let conflicting = fixture.grant(GrantSubject::Origin(SECOND.into()));
     let writes = fixture.writes();
     fixture
         .feed(vec![
@@ -1132,10 +1132,21 @@ async fn legacy_batch_with_one_conflicting_row_inserts_neither_site() {
 async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
     let fixture = Fixture::new(false);
     let private = "http://127.0.0.1:8080";
-    let mut existing = fixture.grant(GrantSubject::Origin(private.into()), Some(500));
     let store = fixture.planes.management.agent_grants();
-    existing.max_level = 3;
-    store.seed_grant(existing, store.now_ms()).unwrap();
+    let existing = crate::isolated_grants_tests::approve_site(
+        store,
+        &GrantHolder::Head {
+            agent_id: "browser-tests".into(),
+        },
+        BrowserTarget::AgentProfile,
+        private,
+        3,
+    )
+    .await;
+    // The existing private origin still has 400 ms when the card is raised,
+    // but expires before the other site's answer reaches the store.
+    fixture.uptime.advance_ms(1_800_000 - 400);
+    assert_eq!(fixture.rows(), [existing]);
     fixture.raised("uncovered");
     let opened = fixture
         .call(

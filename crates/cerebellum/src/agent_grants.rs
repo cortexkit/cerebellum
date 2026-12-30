@@ -18,6 +18,8 @@ mod publication;
 mod removals;
 pub(crate) use removals::{take_over_restored, REMOVALS_FILE, REMOVALS_FORMAT};
 #[cfg(test)]
+pub(crate) mod browser_files;
+#[cfg(test)]
 pub(crate) mod listing;
 mod row_identity;
 pub(crate) mod shared_rows;
