@@ -1,8 +1,8 @@
 use super::*;
 use crate::agent_grants::{
     AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
-    BrowserTarget, ClassificationUpgrade, ClassificationUse, GrantDemand, GrantHolder,
-    GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
+    BrowserTarget, ClassificationUpgrade, GrantDemand, GrantHolder, GrantSubject,
+    InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 use crate::browser_standing_grants::ManualWallClock;
 use crate::cingulate_client::desk::{
@@ -1353,8 +1353,8 @@ async fn a_settled_desk_offer_refuses_a_late_classification_waiter_with_a_live_r
         let selected = store
             .authorize(&old.holder, website_demand(authorization::OBSERVE))
             .unwrap();
-        let early = ClassificationUse::new(&selected).unwrap();
-        let late = ClassificationUse::new(&selected).unwrap();
+        let early = crate::grant_enforcement::track_classification(&selected).unwrap();
+        let late = crate::grant_enforcement::track_classification(&selected).unwrap();
         let action = website_demand(authorization::MUTATE_REVERSIBLE);
 
         let script = ScriptedCingulate::new().advertise_answer_uptime();
@@ -1643,7 +1643,7 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
             let selected = store
                 .authorize(&old.holder, website_demand(authorization::OBSERVE))
                 .unwrap();
-            let read = ClassificationUse::new(&selected).unwrap();
+            let read = crate::grant_enforcement::track_classification(&selected).unwrap();
             let _pending = desk
                 .hold_website_classification(
                     &card,
