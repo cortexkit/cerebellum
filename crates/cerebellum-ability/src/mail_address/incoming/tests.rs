@@ -12,7 +12,7 @@ fn read(raw: &str, sender: Option<&str>, to: &[Option<&str>], cc: &[Option<&str>
             .map(|entry| entry.map(str::to_owned))
             .collect()
     };
-    facts(Some(raw), sender, &list(to), &list(cc), Some(CHOSEN))
+    facts(Some(raw), sender, None, &list(to), &list(cc), Some(CHOSEN))
 }
 
 const _: fn() = || {
@@ -40,8 +40,16 @@ const _: fn() = || {
 #[test]
 fn missing_or_refused_headers_make_all_facts_unavailable() {
     for raw in [None, Some(""), Some("no colon\r\nTo: billing@example.com")] {
-        let got = facts(raw, Some(OTHER), &[Some(CHOSEN.into())], &[], Some(CHOSEN));
+        let got = facts(
+            raw,
+            Some(OTHER),
+            Some("Subject"),
+            &[Some(CHOSEN.into())],
+            &[],
+            Some(CHOSEN),
+        );
         assert!(matches!(got.sender, Fact::Unavailable));
+        assert!(matches!(got.subject, Fact::Unavailable));
         assert!(matches!(got.recipient, Fact::Unavailable));
     }
 }
@@ -175,10 +183,11 @@ fn mail_must_show_the_same_whole_address_in_the_corresponding_field() {
             Fact::Absent
         ));
     }
-    let got = facts(Some(raw), None, &[Some(CHOSEN.into())], &[], None);
+    let got = facts(Some(raw), None, None, &[Some(CHOSEN.into())], &[], None);
     assert!(matches!(got.recipient, Fact::Unavailable));
     let got = facts(
         Some("To: *@example.com"),
+        None,
         None,
         &[Some("*@example.com".into())],
         &[],

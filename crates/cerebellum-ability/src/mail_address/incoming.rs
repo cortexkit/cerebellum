@@ -2,6 +2,9 @@
 //! No body, source events or matching rules are needed here.
 
 mod recipients;
+mod subject;
+#[cfg(test)]
+mod subject_tests;
 #[cfg(test)]
 mod tests;
 
@@ -24,27 +27,35 @@ pub enum Fact<T> {
 pub struct Facts {
     /// The one address in `From`, in its original spelling.
     pub sender: Fact<String>,
+    /// Mail's decoded `Subject`, checked against the raw field and left uncut.
+    pub subject: Fact<String>,
     /// `Value(())` proves the selected address in the same field on both sides.
     pub recipient: Fact<()>,
 }
 
-/// Check incoming headers against Mail's readings. `to` and `cc` are Mail's
-/// lists of addresses, not display names. Missing entries are significant.
+/// Check incoming headers against Mail's readings, including its decoded
+/// Subject. `to` and `cc` are Mail's lists of addresses, not display names.
+/// Missing entries are significant.
 pub fn facts(
     headers: Option<&str>,
     shown_sender: Option<&str>,
+    shown_subject: Option<&str>,
     to: &[Option<String>],
     cc: &[Option<String>],
     selected: Option<&str>,
 ) -> Facts {
-    let Some(headers) = headers.and_then(|block| mime::raw_headers(block).ok()) else {
+    let Some((block, headers)) =
+        headers.and_then(|block| Some((block, mime::raw_headers(block).ok()?)))
+    else {
         return Facts {
             sender: Fact::Unavailable,
+            subject: Fact::Unavailable,
             recipient: Fact::Unavailable,
         };
     };
     Facts {
         sender: sender(&headers, shown_sender),
+        subject: subject::checked(block, &headers, shown_subject),
         recipient: recipients::proof(&headers, to, cc, selected),
     }
 }
