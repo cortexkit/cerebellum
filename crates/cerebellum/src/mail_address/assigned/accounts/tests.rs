@@ -1,5 +1,7 @@
 use super::*;
 
+mod picker;
+
 const FIRST: &str = "fixture-account-a";
 const SECOND: &str = "fixture-account-b";
 const ADDRESS: &str = "bill.ing+orders@example.org";
