@@ -116,7 +116,7 @@ fn delivered_and_delivered_repeat_acknowledge_the_old_items_once() {
     );
     assert!(matches!(
         h.attempt(contradictory(), complete(START + 3, &previous), START + 3),
-        Err(Refusal::WrongRequest)
+        Err(Refusal::SettlementRefused)
     ));
     assert!(matches!(
         h.attempt(
@@ -124,7 +124,7 @@ fn delivered_and_delivered_repeat_acknowledge_the_old_items_once() {
             complete(START + 3, &previous),
             START + 3
         ),
-        Err(Refusal::WrongRequest)
+        Err(Refusal::SettlementRefused)
     ));
 
     let newer = [item(2), item(3), item(1)];
@@ -185,7 +185,7 @@ fn closed_and_closed_repeat_reoffer_only_freshly_eligible_items_at_a_new_positio
             complete(START + 4, &other_arrival),
             START + 4
         ),
-        Err(Refusal::WrongRequest)
+        Err(Refusal::SettlementRefused)
     ));
 
     let later = batch(
@@ -216,6 +216,68 @@ fn closed_and_closed_repeat_reoffer_only_freshly_eligible_items_at_a_new_positio
             batch_ref: later.1,
         },
     );
+}
+
+#[test]
+fn no_remembered_settlement_leaves_the_current_batch_alone() {
+    let mut h = Harness::new(9);
+    let current = batch(
+        h.poll(request(9), complete(START, &[item(1)]), START),
+        1,
+        START,
+    );
+    let before = h.state.clone();
+    for revision in [9, 10] {
+        let mut req = settle(9, ("pos-7", "batch-7"), Disposition::Discard);
+        req.settle_previous.as_mut().unwrap().revision = revision;
+        assert!(matches!(
+            h.attempt(req, Observation::ProofLost, START),
+            Err(Refusal::WrongRequest)
+        ));
+    }
+    let retry = || settle(9, ("pos-7", "batch-7"), Disposition::Discard);
+    assert!(matches!(
+        h.attempt(retry(), complete(START + 1, &[]), START + 1),
+        Err(Refusal::SettlementRefused)
+    ));
+    assert!(h.state == before);
+    assert_eq!(
+        batch(
+            h.poll(request(9), complete(START + 2, &[item(1)]), START + 2),
+            1,
+            START
+        ),
+        current
+    );
+    not_now(
+        h.poll(retry(), Observation::Unavailable, START + BATCH_AGE_MS),
+        NotNow::PositionReset,
+    );
+    assert_eq!(h.warning().to_ms, Some(START + BATCH_AGE_MS));
+}
+
+#[test]
+fn lost_history_precedes_an_unrecognized_settlement_but_not_invalid_input() {
+    let mut h = Harness::new(9);
+    let retry = || settle(9, ("pos-7", "batch-7"), Disposition::Discard);
+    let before = h.state.clone();
+    let mut malformed = retry();
+    malformed.discard_batch_ref = Some("other");
+    assert!(matches!(
+        h.attempt(malformed, Observation::ProofLost, START),
+        Err(Refusal::WrongRequest)
+    ));
+    assert!(h.state == before);
+    not_now(
+        h.poll(retry(), Observation::ProofLost, START),
+        NotNow::PositionReset,
+    );
+    let gap = h.warning();
+    not_now(
+        h.poll(retry(), complete(START + 1, &[]), START + 1),
+        NotNow::PositionReset,
+    );
+    assert_eq!(gap.gap_id, h.warning().gap_id);
 }
 
 #[test]

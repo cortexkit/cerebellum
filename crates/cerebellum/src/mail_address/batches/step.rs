@@ -145,6 +145,9 @@ impl Progress {
         }
         match intent {
             Intent::ReportOld(key) => return Ok(Handoff::Unchanged(key.changed(scope.revision))),
+            // Only intact history can tell Automations to retry from its current
+            // position. Lost history requires a new baseline instead.
+            Intent::UnknownSettlement => return Err(Refusal::SettlementRefused),
             Intent::UnknownPosition => return self.reset(GapCause::Position, now_ms, &mut mint),
             _ => {}
         }
@@ -263,8 +266,11 @@ impl Request<'_> {
                     .flat_map(|settle| [settle.position, settle.batch_ref]),
             );
         if tokens.any(|token| token.is_empty() || token.len() > 256 || !token.is_ascii())
-            || (self.settle_previous.is_some()
-                && (self.accepted_position.is_some() || self.discard_batch_ref.is_some()))
+            || self.settle_previous.as_ref().is_some_and(|earlier| {
+                earlier.revision >= self.revision
+                    || self.accepted_position.is_some()
+                    || self.discard_batch_ref.is_some()
+            })
         {
             Err(Refusal::WrongRequest)
         } else {
@@ -286,6 +292,7 @@ enum Intent {
     Discard,
     Settle(Disposition),
     ReportOld(BatchKey),
+    UnknownSettlement,
     UnknownPosition,
 }
 
@@ -305,7 +312,7 @@ impl Image {
                 {
                     Ok(Intent::Keep)
                 }
-                _ => Err(Refusal::WrongRequest),
+                _ => Ok(Intent::UnknownSettlement),
             };
         }
 

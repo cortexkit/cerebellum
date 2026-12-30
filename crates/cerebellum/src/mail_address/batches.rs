@@ -98,6 +98,7 @@ pub(super) enum Refusal {
     WrongBinding,
     StaleRevision,
     WrongRequest,
+    SettlementRefused,
     InvalidScan,
     Entropy,
     Collision,
