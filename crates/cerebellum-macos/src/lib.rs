@@ -48,6 +48,8 @@ pub mod ability_store;
 mod apple_events;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub mod apple_mail;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub mod apple_notes;
 #[cfg(all(target_os = "macos", feature = "file-acl"))]
 pub mod file_acl;
 // How it asks again is compiled for unit tests on every host. They use a stand-in

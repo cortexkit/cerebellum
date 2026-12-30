@@ -1,0 +1,329 @@
+use std::collections::HashSet;
+use std::time::Instant;
+
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFString, CFType};
+
+use super::{remaining, NotesError, NotesProcess};
+use crate::ax_actions::{
+    self, application, attr_element, attr_pairs, attributed_text_in_range, element_identifier,
+    element_list, element_selected_range, element_string, element_text_value, select_element_range,
+    write_element_text, AxTextAttribute,
+};
+use crate::ax_budget::bound_messages_until;
+use crate::AxRetainedElement;
+
+const MAX_TREE: usize = 4096;
+
+pub struct FieldElement {
+    element: AxRetainedElement,
+    identifier: String,
+    process: crate::apple_events::RunningProcess,
+}
+
+impl FieldElement {
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+}
+
+pub struct Field {
+    pub text: String,
+    pub runs: Vec<Run>,
+    pub caret: Option<(usize, usize)>,
+}
+
+pub struct Run {
+    pub range: (usize, usize),
+    pub style_name: Option<String>,
+    pub list_prefix: Option<String>,
+    pub list_level: Option<u32>,
+    pub attachment: Option<Attachment>,
+    pub appearance: Vec<(String, String)>,
+}
+
+pub struct Attachment {
+    pub role: Option<String>,
+    pub subrole: Option<String>,
+    pub kind_description: Option<String>,
+    pub cells: Option<Vec<Vec<String>>>,
+}
+
+impl NotesProcess {
+    pub fn has_window(&self, deadline: Instant) -> Result<bool, NotesError> {
+        let _budget = bound_messages_until(deadline);
+        remaining(deadline)?;
+        self.process.same_process()?;
+        let app = application(self.pid())?;
+        Ok(!element_list(&app, "AXWindows", 1)?.is_empty())
+    }
+
+    /// Return the only Notes text area in the focused window. With no focused
+    /// window, hidden Notes can still report a single window.
+    pub fn field_element(&self, deadline: Instant) -> Result<Option<FieldElement>, NotesError> {
+        let _budget = bound_messages_until(deadline);
+        remaining(deadline)?;
+        self.process.same_process()?;
+        let app = application(self.pid())?;
+        let window =
+            match ax_actions::element_attribute(&app, "AXFocusedWindow")?.and_then(attr_element) {
+                Some(window) => window,
+                None => {
+                    let mut windows = element_list(&app, "AXWindows", 2)?;
+                    if windows.len() != 1 {
+                        return Ok(None);
+                    }
+                    windows.pop().ok_or(NotesError::NoWindow)?
+                }
+            };
+        let mut pending = vec![window];
+        let mut seen = HashSet::new();
+        let mut found = None;
+        while let Some(element) = pending.pop() {
+            remaining(deadline)?;
+            if !seen.insert(element.identity_hash()) {
+                continue;
+            }
+            if seen.len() + pending.len() >= MAX_TREE {
+                return Err(NotesError::Unavailable);
+            }
+            if element_string(&element, "AXRole")?.as_deref() == Some("AXTextArea") {
+                if let Some(identifier) = element_identifier(&element)? {
+                    if identifier.starts_with("Note[id=") {
+                        if found.is_some() {
+                            return Ok(None);
+                        }
+                        found = Some(FieldElement {
+                            element,
+                            identifier,
+                            process: self.process,
+                        });
+                    }
+                }
+                continue;
+            }
+            let limit = MAX_TREE - seen.len() - pending.len();
+            pending.extend(element_list(&element, "AXChildren", limit)?);
+        }
+        Ok(found)
+    }
+
+    pub fn caret(
+        &self,
+        field: &FieldElement,
+        deadline: Instant,
+    ) -> Result<Option<(usize, usize)>, NotesError> {
+        let _budget = bound_messages_until(deadline);
+        self.field_identity(field, deadline)?;
+        Ok(element_selected_range(&field.element)?)
+    }
+
+    pub fn read_field(&self, field: &FieldElement, deadline: Instant) -> Result<Field, NotesError> {
+        let _budget = bound_messages_until(deadline);
+        self.field_identity(field, deadline)?;
+        let text = element_text_value(&field.element)?.ok_or(NotesError::BadReply)?;
+        let length = text.encode_utf16().count();
+        remaining(deadline)?;
+        let mut runs = Vec::new();
+        if length != 0 {
+            let (attributed, slices) = attributed_text_in_range(&field.element, (0, length))?;
+            if attributed != text {
+                return Err(NotesError::BadReply);
+            }
+            for slice in slices {
+                remaining(deadline)?;
+                let mut run = Run {
+                    range: slice.range,
+                    style_name: None,
+                    list_prefix: None,
+                    list_level: None,
+                    attachment: None,
+                    appearance: Vec::new(),
+                };
+                for (key, value) in slice.attrs {
+                    match key.as_str() {
+                        "AXStyleName" | "AXTextStyle" => run.style_name = attr_text(&value),
+                        "AXListItemPrefix" => run.list_prefix = attr_text(&value),
+                        "AXListItemLevel" => {
+                            run.list_level = value
+                                .downcast_ref::<CFNumber>()
+                                .and_then(CFNumber::as_i32)
+                                .and_then(|n| n.try_into().ok())
+                        }
+                        "AXAttachment" => {
+                            run.attachment = Some(read_attachment(attr_element(value), deadline)?)
+                        }
+                        // List positions and spelling are recomputed by the editor.
+                        "AXListItemIndex" | "AXMisspelled" | "AXMarkedMisspelled"
+                        | "AXAutocorrected" => (),
+                        _ => {
+                            if let Some(description) = appearance(&value, 0) {
+                                run.appearance.push((key, description));
+                            }
+                        }
+                    }
+                }
+                run.appearance.sort_unstable();
+                runs.push(run);
+            }
+        }
+        let caret = self.caret(field, deadline)?;
+        Ok(Field { text, runs, caret })
+    }
+
+    pub fn set_range(
+        &self,
+        field: &FieldElement,
+        range: (usize, usize),
+        deadline: Instant,
+    ) -> Result<(), NotesError> {
+        let _budget = bound_messages_until(deadline);
+        self.field_identity(field, deadline)?;
+        remaining(deadline)?;
+        Ok(select_element_range(&field.element, range)?)
+    }
+
+    pub fn write_selected_text(
+        &self,
+        field: &FieldElement,
+        text: &str,
+        deadline: Instant,
+    ) -> Result<(), NotesError> {
+        let _budget = bound_messages_until(deadline);
+        self.field_identity(field, deadline)?;
+        remaining(deadline)?;
+        Ok(write_element_text(
+            &field.element,
+            AxTextAttribute::SelectedText,
+            text,
+        )?)
+    }
+
+    pub fn range_replacement_advertised(
+        &self,
+        field: &FieldElement,
+        deadline: Instant,
+    ) -> Result<bool, NotesError> {
+        let _budget = bound_messages_until(deadline);
+        self.field_identity(field, deadline)?;
+        Ok(ax_actions::has_range_replacement(&field.element)?)
+    }
+
+    /// Send a single parameterized edit. The Boolean reply, when returned, is
+    /// not proof that the target changed or that formatting survived.
+    pub fn replace_range(
+        &self,
+        field: &FieldElement,
+        range: (usize, usize),
+        text: &str,
+        deadline: Instant,
+    ) -> Result<Option<bool>, NotesError> {
+        let _budget = bound_messages_until(deadline);
+        self.field_identity(field, deadline)?;
+        remaining(deadline)?;
+        Ok(ax_actions::replace_range_with_text(
+            &field.element,
+            range,
+            text,
+        )?)
+    }
+
+    fn field_identity(&self, field: &FieldElement, deadline: Instant) -> Result<(), NotesError> {
+        remaining(deadline)?;
+        self.process.same_process()?;
+        if field.process != self.process
+            || element_identifier(&field.element)?.as_deref() != Some(&field.identifier)
+        {
+            return Err(NotesError::ProcessChanged);
+        }
+        Ok(())
+    }
+}
+
+fn attr_text(value: &CFType) -> Option<String> {
+    value.downcast_ref::<CFString>().map(ToString::to_string)
+}
+
+fn appearance(value: &CFType, depth: usize) -> Option<String> {
+    if let Some(text) = attr_text(value) {
+        return Some(text);
+    }
+    if let Some(number) = value.downcast_ref::<CFNumber>() {
+        return number.as_f64().map(|n| n.to_string());
+    }
+    if let Some(boolean) = value.downcast_ref::<CFBoolean>() {
+        return Some(boolean.as_bool().to_string());
+    }
+    if let Some(dict) = value.downcast_ref::<CFDictionary>() {
+        if depth >= 3 {
+            return None;
+        }
+        let mut pairs = attr_pairs(dict);
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        return pairs
+            .into_iter()
+            .map(|(key, value)| {
+                let value = appearance(&value, depth + 1)?;
+                Some(format!("{}:{key}{}:{value}", key.len(), value.len()))
+            })
+            .collect();
+    }
+    let desc = ax_actions::attribute_description(value)?;
+    // CF's descriptions can start with the local allocation's address.
+    Some(
+        desc.split_once("> [")
+            .map_or(desc.as_str(), |(_, body)| body)
+            .to_owned(),
+    )
+}
+
+fn read_attachment(
+    element: Option<AxRetainedElement>,
+    deadline: Instant,
+) -> Result<Attachment, NotesError> {
+    let mut attachment = Attachment {
+        role: None,
+        subrole: None,
+        kind_description: None,
+        cells: None,
+    };
+    if let Some(element) = element {
+        remaining(deadline)?;
+        attachment.role = element_string(&element, "AXRole")?;
+        attachment.subrole = element_string(&element, "AXSubrole")?;
+        attachment.kind_description = element_string(&element, "AXRoleDescription")?;
+        let mut tables = Vec::new();
+        if attachment.role.as_deref() == Some("AXTable") {
+            tables.push(element);
+        } else {
+            for child in element_list(&element, "AXChildren", 32)? {
+                remaining(deadline)?;
+                if element_string(&child, "AXRole")?.as_deref() == Some("AXTable") {
+                    tables.push(child);
+                }
+            }
+        }
+        if tables.len() == 1 {
+            let mut rows = Vec::new();
+            for row in element_list(&tables[0], "AXRows", 1024)? {
+                remaining(deadline)?;
+                let mut cells = Vec::new();
+                for cell in element_list(&row, "AXChildren", 1024)? {
+                    remaining(deadline)?;
+                    let mut text = element_text_value(&cell)?;
+                    if text.is_none() {
+                        for child in element_list(&cell, "AXChildren", 16)? {
+                            if let Some(value) = element_text_value(&child)? {
+                                text = Some(value);
+                                break;
+                            }
+                        }
+                    }
+                    cells.push(text.unwrap_or_default());
+                }
+                rows.push(cells);
+            }
+            attachment.cells = Some(rows);
+        }
+    }
+    Ok(attachment)
+}
