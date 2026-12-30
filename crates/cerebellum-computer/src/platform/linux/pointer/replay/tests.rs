@@ -446,11 +446,12 @@ fn late_release_with(interference: Interference) {
         rig.target.window,
         vec![(Duration::from_millis(60), REPLAY_POINTER)],
     );
-    let (mut held, _) = rig.press();
+    let (mut held, pressed) = rig.press();
     if matches!(interference, Interference::QueuedXtestMotion) {
         other.post_pointer_motion((47, 47)).unwrap();
     }
     let kept = late_release::late_release_seats_kept();
+    let released_after = pressed.posted_at.elapsed();
     let (during, changed) = std::thread::scope(|scope| {
         let interfere = scope.spawn(|| {
             std::thread::sleep(Duration::from_millis(25));
@@ -467,7 +468,13 @@ fn late_release_with(interference: Interference) {
         let released = rig.release(&mut held);
         (released, interfere.join().unwrap())
     });
-    assert_eq!(during.err(), Some(input::UNAVAILABLE));
+    // The grab ends 60 ms after the press. A release that starts later than that meets
+    // no freeze, so the time tells a slow machine from a wrong answer.
+    assert_eq!(
+        during.err(),
+        Some(input::UNAVAILABLE),
+        "released {released_after:?} after the press"
+    );
     assert!(
         !rig.seat.is_live(),
         "the late drain kept a seat it cannot trust"
