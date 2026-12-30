@@ -703,6 +703,9 @@ impl TerminalArbiter {
             .as_ref()
             .map_or(possible, |blocks| blocks.may_have_acted(&state, &self.gate));
         let command = self.admitted_mail_command.lock().unwrap();
+        if let Some(command) = command.as_ref() {
+            command.freeze_reply_watch();
+        }
         let possible = if command.is_some() {
             committed
         } else {
@@ -718,7 +721,15 @@ impl TerminalArbiter {
             .flatten();
             #[cfg(not(any(windows, test)))]
             let launch_refusal: Option<Value> = None;
-            let mut body = if let Some(refusal) = launch_refusal {
+            #[cfg(ability_package_host_reviewed)]
+            let mail_deadline = state
+                .ability_blocks
+                .as_ref()
+                .filter(|_| matches!(cause, TerminalCause::Deadline))
+                .and_then(|blocks| blocks.mail_deadline(possible));
+            #[cfg(not(ability_package_host_reviewed))]
+            let mail_deadline: Option<Value> = None;
+            let mut body = if let Some(refusal) = mail_deadline.or(launch_refusal) {
                 refusal
             } else if possible {
                 // Consent can be the last checkpoint even after its approval
@@ -726,6 +737,9 @@ impl TerminalArbiter {
                 // never describe a possibly dispatched action as still queued
                 // or waiting for permission.
                 let mut reply = state.unknown_stop_dispatch_reply(cause);
+                if command.is_some() {
+                    reply["result"] = json!({"status": "uncertain"});
+                }
                 if self.is_user_browser() {
                     reply["remedy"] = json!(crate::user_browser::UNKNOWN_DISPATCH_REMEDY);
                 }
@@ -1261,12 +1275,6 @@ pub(crate) async fn run_arbitrated_route(
                 }
             });
         }
-        // The Mail worker says it in its own reply. A stop chose this one
-        // without knowing about the rule.
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        if terminal.state.lock().unwrap().cause.is_some() {
-            chosen = rebuild_body(chosen, |body| terminal.rule_save.disclose(body));
-        }
         // Held-input release first, then the restore, within one shared
         // RELEASE_BUDGET_MS: restoring while a key may still be held would
         // deliver it to the previous application.
@@ -1363,14 +1371,9 @@ pub(crate) async fn run_arbitrated_route(
         } else {
             if disclosure.is_none() {
                 if let Some(admission) = mail_command {
-                    chosen = rebuild_body(chosen, |body| {
-                        if body["effect_status"] == "effect_indeterminate" {
-                            body["result"] = json!({"status": "uncertain"});
-                        }
-                    });
                     disclosure = terminal.stopped_mail_reply(
                         &planes,
-                        &chosen,
+                        &mut chosen,
                         admission,
                         envelope_end,
                         pending.as_ref(),

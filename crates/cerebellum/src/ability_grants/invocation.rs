@@ -609,9 +609,12 @@ impl Drop for CommandMailLifetime {
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 impl GrantIssue<'_> {
-    pub(crate) fn reserve(self) -> Result<Option<mail_limit::CommandReservation>, GuardRefusal> {
+    pub(crate) fn reserve(
+        self,
+        final_event: bool,
+    ) -> Result<Option<mail_limit::CommandReservation>, GuardRefusal> {
         self.mail
-            .map(|mail| mail.reserve_command(&self.state.mail))
+            .map(|mail| mail.reserve_command(&self.state.mail, final_event))
             .transpose()
     }
 }

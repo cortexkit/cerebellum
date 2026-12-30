@@ -437,6 +437,12 @@ pub(super) async fn handle<'a, 'services>(
             audit.progress.annotate_failure(&mut reply);
         }
     }
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    let rule = audit.command.map(|_| call.gate.rule_save().disclosure());
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    if let Some(rule) = rule {
+        rule.disclose(&mut reply);
+    }
     if let Some(feature) = audit.setup_feature {
         planes.permission_setup.observe(facts, feature, || {
             crate::permission_setup::reader_observation(feature, &reply)
@@ -453,9 +459,12 @@ pub(super) async fn handle<'a, 'services>(
             .expect("admitted Mail store");
         let call_facts = mail.recorded();
         let command = audit.command.map(|_| {
+            call_facts.freeze_command_reply_watch();
             release::mail::CommandSummary::from_typed_reply(&reply, audit.command_text, |_safe| {
                 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                call.gate.rule_save().disclose(_safe);
+                if let Some(rule) = rule {
+                    rule.disclose(_safe);
+                }
             })
         });
         let policy =
@@ -731,6 +740,12 @@ impl Call<'_, '_> {
                 .zip(crate::TerminalArbiter::current())
             {
                 terminal.track_mail_command(Arc::clone(&mail), command != "create_draft");
+            }
+            #[cfg(ability_package_host_reviewed)]
+            if self.arbitrated && audit.command.is_none() && selected.is_some() {
+                if let Some(terminal) = crate::TerminalArbiter::current() {
+                    terminal.track_mail_package(mail.recorded());
+                }
             }
             audit.mail = Some(mail);
         }
