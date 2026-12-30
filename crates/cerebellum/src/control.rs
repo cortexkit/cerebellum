@@ -846,3 +846,23 @@ pub(super) fn with_process_gauges(report: ModuleControlResponse) -> ModuleContro
     add_process_gauges(&mut report);
     report.response
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// The desktop library counts these, and only this report shows them.
+    #[test]
+    fn the_health_report_names_what_the_cursor_counted() {
+        let ModuleControlResponse::HealthCheck {
+            metrics: Some(metrics),
+            ..
+        } = with_process_gauges(crate::HealthState::new().report())
+        else {
+            panic!("missing health metrics");
+        };
+        assert!(metrics["cursorHelperBinaryUnavailable"].is_boolean());
+        assert!(metrics["cursorAvatarMalformedRows"].is_u64());
+        assert!(metrics["cursorAvatarReadRefusals"].is_u64());
+    }
+}

@@ -88,7 +88,7 @@ impl Delivery {
                 ended: event.event == BROCA_ENDED,
             })));
         }
-        ThalamusNotice::parse(
+        parse_thalamus_notice(
             names,
             subject,
             header(KEY_HEADER),
@@ -107,51 +107,48 @@ fn sequence(value: &str) -> Option<u64> {
     (seq.to_string() == value).then_some(seq)
 }
 
-impl ThalamusNotice {
-    /// The authenticated publisher owns the subject. Its headers identify the
-    /// agent/session for presentation; they do not authorize any action.
-    pub(super) fn parse(
-        names: &AccountNames,
-        subject: &str,
-        id: Option<&str>,
-        agent: Option<&str>,
-        session: Option<&str>,
-    ) -> Option<Self> {
-        let agent = agent.filter(|agent| !agent.is_empty())?;
-        let session = session.filter(|session| {
-            session.len() == 32
-                && session
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })?;
-        let mut key = id?.split(':');
-        if key.next()? != session {
-            return None;
-        }
-        let event = key.next()?;
-        let seq = sequence(key.next()?)?;
-        if key.next().is_some() {
-            return None;
-        }
-        for module in PUBLISHERS {
-            for kind in [Kind::Started, Kind::Ended] {
-                if event == kind.name()
-                    && names.live_subject(module, event, 1).ok()?.as_str() == subject
-                {
-                    return Some(Self {
-                        module,
-                        agent: agent.to_owned(),
-                        session: session.to_owned(),
-                        seq,
-                        kind,
-                    });
-                }
+/// The authenticated publisher owns the subject. Its headers identify the
+/// agent/session for presentation; they do not authorize any action.
+fn parse_thalamus_notice(
+    names: &AccountNames,
+    subject: &str,
+    id: Option<&str>,
+    agent: Option<&str>,
+    session: Option<&str>,
+) -> Option<ThalamusNotice> {
+    let agent = agent.filter(|agent| !agent.is_empty())?;
+    let session = session.filter(|session| {
+        session.len() == 32
+            && session
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })?;
+    let mut key = id?.split(':');
+    if key.next()? != session {
+        return None;
+    }
+    let event = key.next()?;
+    let seq = sequence(key.next()?)?;
+    if key.next().is_some() {
+        return None;
+    }
+    for module in PUBLISHERS {
+        for kind in [Kind::Started, Kind::Ended] {
+            if event == kind.name()
+                && names.live_subject(module, event, 1).ok()?.as_str() == subject
+            {
+                return Some(ThalamusNotice {
+                    module,
+                    agent: agent.to_owned(),
+                    session: session.to_owned(),
+                    seq,
+                    kind,
+                });
             }
         }
-        None
     }
+    None
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,7 +162,7 @@ mod tests {
         .unwrap();
         for vector in vectors.as_array().unwrap() {
             let headers = &vector["headers"];
-            let notice = ThalamusNotice::parse(
+            let notice = parse_thalamus_notice(
                 &names,
                 vector["subject"].as_str().unwrap(),
                 headers[KEY_HEADER].as_str(),
@@ -189,7 +186,7 @@ mod tests {
         for suffix in ["", "-1", "+1", "01", "1:2", "18446744073709551616"] {
             let id = format!("{session}:turn_ended:{suffix}");
             assert!(
-                ThalamusNotice::parse(&names, &subject, Some(&id), Some("a"), Some(session))
+                parse_thalamus_notice(&names, &subject, Some(&id), Some("a"), Some(session))
                     .is_none()
             );
         }
@@ -199,11 +196,11 @@ mod tests {
             .unwrap();
         let id = format!("{session}:turn_ended:1");
         assert!(
-            ThalamusNotice::parse(&names, &foreign, Some(&id), Some("a"), Some(session)).is_none()
+            parse_thalamus_notice(&names, &foreign, Some(&id), Some("a"), Some(session)).is_none()
         );
         let retired = names.live_subject("thalamus-pi", "turn_ended", 1).unwrap();
         assert!(
-            ThalamusNotice::parse(&names, &retired, Some(&id), Some("a"), Some(session)).is_none()
+            parse_thalamus_notice(&names, &retired, Some(&id), Some("a"), Some(session)).is_none()
         );
     }
 

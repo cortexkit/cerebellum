@@ -7,12 +7,11 @@ use super::support::source_scan;
 use std::path::{Path, PathBuf};
 
 const BRIDGE_PROCESS_TEST: &str = "cerebellum/src/user_browser_bridge/linux/tests/process.rs";
-const WINDOWS_LAUNCH_TEST: &str =
-    "cerebellum/src/computer_capability/windows_app_state_tests/launch.rs";
+const WINDOWS_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/windows_app_state_tests/launch.rs";
 const WINDOWS_PROCESS_SECURITY_TEST: &str =
     "cerebellum/src/windows_launch/real_browser_tests/process_security.rs";
-const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/computer_capability/linux_launch_tests.rs";
-const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/computer_capability/linux_picture_tests.rs";
+const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/linux_launch_tests.rs";
+const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/desktop_tests/linux_picture_tests.rs";
 const MODULE_LOCK_TEST: &str = "cerebellum/src/module_liveness.rs";
 const MODULE_LOCK_FIXTURE: &str = r#"
     const FIXTURE_PREFIX: &str = "cerebellum-module-liveness-";
@@ -299,7 +298,7 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
         // These tests relaunch only a ckdev- copy of their own test executable,
         // never an arbitrary binary or browser.
         || (matches!(path,
-                "cerebellum/src/computer_capability/operator_confirm_tests.rs"
+                "cerebellum/src/desktop_tests/operator_confirm_tests.rs"
                 | "cerebellum/src/windows_launch/launcher/tests/teardown.rs"
                 | "cerebellum/tests/doctor_windows.rs")
             && expression.starts_with(&[
@@ -1084,7 +1083,7 @@ fn operator_script_reexec_accepts_only_a_copy_of_its_own_test_executable() {
     let own = r#"let binary = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap()); Command::new(&binary);"#;
     let other =
         r#"let binary = cortexkit_test_support::ckdev_binary(browser); Command::new(&binary);"#;
-    let path = "cerebellum/src/computer_capability/operator_confirm_tests.rs";
+    let path = "cerebellum/src/desktop_tests/operator_confirm_tests.rs";
     assert!(violations(path, own).is_empty());
     assert_eq!(violations(path, other).len(), 1);
     assert_eq!(violations("cerebellum/tests/other.rs", own).len(), 1);

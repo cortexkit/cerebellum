@@ -1829,11 +1829,9 @@ pub(super) fn admitted_capability<'a>(
     let known_capability = known_capability.or_else(|| {
         // An opted-in fixture supplies the computer plane in place of the
         // native identity reader. The catalog and per-row checks still run.
-        (planes
-            .computer
-            .as_ref()
-            .is_ok_and(|plane| plane.wire_dispatch_for_test)
-            && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some()))
+        (planes.computer.as_ref().is_ok_and(|plane| {
+            cerebellum_desktop::for_tests::root::wire_dispatch_is_scripted(plane)
+        }) && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some()))
         .then_some(name)
     });
     #[cfg(target_os = "linux")]

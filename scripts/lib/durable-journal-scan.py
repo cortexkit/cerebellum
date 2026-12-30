@@ -14,8 +14,8 @@ Test code is found structurally, not by line matching:
   * under `crates/*/src/`, an item carrying a test-enabling attribute is test
     code: `#[cfg(test)]` (also inside `all(..)`/`any(..)`, never under
     `not(..)`), `#[test]`, or a path ending in `test` such as `#[tokio::test]`;
-    `permission_fixtures` counts as `test`, because the build script of
-    cerebellum-permissions sets it for the tests of other crates only;
+    `permission_fixtures` and `desktop_fixtures` count as `test`, because their
+    build scripts set them for the tests of other crates only;
     an inner `#![cfg(test)]` makes the rest of its file test code;
   * a function whose name contains `for_test` is test support, compiled into
     the library only so integration tests can call it;
@@ -205,12 +205,12 @@ def _matching(tokens: List[Token], open_index: int) -> int:
     return len(tokens) - 1
 
 
-TEST_CFGS = ("test", "permission_fixtures")
+TEST_CFGS = ("test", "permission_fixtures", "desktop_fixtures")
 
 
 def _cfg_enables_test(predicate: List[Token]) -> bool:
     """Whether a cfg predicate can hold only in a test build, read loosely:
-    `test` or `permission_fixtures` anywhere except under `not(..)`."""
+    `test` or a fixture cfg anywhere except under `not(..)`."""
     depth_in_not: List[int] = []
     depth = 0
     for index, (kind, text, _) in enumerate(predicate):
@@ -244,6 +244,36 @@ def _attribute_enables_test(content: List[Token]) -> bool:
     return bool(path) and path[-1] == "test"
 
 
+def _requires_test(predicate: List[Token]) -> bool:
+    """Whether every enabled branch of this predicate requires cfg(test)."""
+    if not predicate:
+        return False
+    name = predicate[0][1]
+    if len(predicate) == 1:
+        return name == "test"
+    if name not in ("all", "any") or predicate[1][1] != "(" or predicate[-1][1] != ")":
+        return False
+    branches = []
+    start = index = 2
+    while index < len(predicate) - 1:
+        text = predicate[index][1]
+        if text == "(":
+            index = _matching(predicate, index)
+        elif text == ",":
+            branches.append(_requires_test(predicate[start:index]))
+            start = index + 1
+        index += 1
+    if start < index:
+        branches.append(_requires_test(predicate[start:index]))
+    return any(branches) if name == "all" else bool(branches) and all(branches)
+
+
+def _attribute_requires_test(content: List[Token]) -> bool:
+    if content and content[0][1] == "cfg":
+        return _requires_test(content[2:-1])
+    return _attribute_enables_test(content)
+
+
 class FileScan:
     def __init__(self, path: Path, tokens: List[Token]):
         self.path = path
@@ -257,7 +287,7 @@ class FileScan:
         self.modules: List[Tuple[str, Optional[str], bool, Tuple[str, ...]]] = []
 
 
-def scan_structure(path: Path) -> FileScan:
+def scan_structure(path: Path, *, strict_test: bool = False) -> FileScan:
     tokens = tokenize(path.read_text(encoding="utf-8", errors="replace"))
     scan = FileScan(path, tokens)
     i = 0
@@ -280,7 +310,8 @@ def scan_structure(path: Path) -> FileScan:
             if bracket < len(tokens) and tokens[bracket][1] == "[":
                 close = _matching(tokens, bracket)
                 content = tokens[bracket + 1 : close]
-                if _attribute_enables_test(content):
+                is_test = _attribute_requires_test if strict_test else _attribute_enables_test
+                if is_test(content):
                     if inner:
                         scan.regions.append((i, len(tokens)))
                     elif pending_test_start is None:
@@ -298,6 +329,7 @@ def scan_structure(path: Path) -> FileScan:
         # integration tests can call it.
         if (
             pending_test_start is None
+            and not strict_test
             and kind == "ident"
             and text == "fn"
             and i + 1 < len(tokens)

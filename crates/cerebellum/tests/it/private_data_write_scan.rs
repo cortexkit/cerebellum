@@ -233,7 +233,7 @@ fn obsolete_parallel_policy_implementations_are_absent() {
             ][..],
         ),
         (
-            "computer_capability/operator_apps.rs",
+            "../../cerebellum-desktop/src/computer_capability/operator_apps.rs",
             &["const OPERATOR_WEB_ORIGINS"][..],
         ),
     ] {

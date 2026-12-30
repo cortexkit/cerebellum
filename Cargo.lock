@@ -350,13 +350,13 @@ dependencies = [
  "cerebellum-bridge-protocol",
  "cerebellum-computer",
  "cerebellum-core",
+ "cerebellum-desktop",
  "cerebellum-linux",
  "cerebellum-macos",
  "cerebellum-native-host",
  "cerebellum-permissions",
  "cerebellum-windows",
  "cingulate-grant",
- "cortexkit-avatar",
  "cortexkit-bus-client",
  "cortexkit-bus-naming",
  "cortexkit-bus-trait",
@@ -383,7 +383,6 @@ dependencies = [
  "jpeg-encoder",
  "p256",
  "png",
- "resvg",
  "rustix",
  "serde",
  "serde_json",
@@ -506,6 +505,31 @@ dependencies = [
  "subc-os",
  "subc-protocol",
  "subc-uptime",
+ "tokio",
+]
+
+[[package]]
+name = "cerebellum-desktop"
+version = "0.4.0"
+dependencies = [
+ "cerebellum-ability",
+ "cerebellum-computer",
+ "cerebellum-core",
+ "cerebellum-linux",
+ "cerebellum-macos",
+ "cerebellum-permissions",
+ "cerebellum-windows",
+ "cortexkit-avatar",
+ "cortexkit-role-tool-display",
+ "cortexkit-role-tool-provider",
+ "cortexkit-test-support",
+ "jpeg-encoder",
+ "resvg",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "subc-protocol",
  "tokio",
 ]
 

@@ -10,6 +10,7 @@ use crate::cingulate_client::{
 use crate::permission_scope_dispatch::test_support::{describe, live_head};
 use crate::private_content_marks_tests::{bind_tool_scope, head_stamp};
 use crate::test_support::HANG_GUARD;
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 use subc_protocol::{scope::ScopeStamp, BindIdentity};
 use tokio::sync::mpsc;
 
@@ -676,7 +677,7 @@ async fn moved_computer_use_is_refused_with_a_warm_catalog_and_no_dispatch() {
         crate::computer_capability::ComputerPlane::with_synthetic_driver(|| {
             panic!("the list_apps fixture must never open a native driver")
         })
-        .with_permission_liveness(crate::computer_capability::live_for_test())
+        .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test())
         .with_session_lock_for_test(Some(false))
         .with_app_state_source(inventory.clone()),
     ));

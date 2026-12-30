@@ -217,7 +217,7 @@ fn release_wiring_and_build_inputs_are_in_the_picture_review_inventory() {
     for path in [
         "Cargo.toml",
         "Cargo.lock",
-        "crates/cerebellum/src/computer_capability/read_state/picture_text.rs",
+        "crates/cerebellum-desktop/src/computer_capability/read_state/picture_text.rs",
         "crates/cerebellum-computer/src/app_state/picture_text",
         "crates/cerebellum-macos/src/vision_text.rs",
         "scripts/release-build.sh",

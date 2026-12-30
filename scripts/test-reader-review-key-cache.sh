@@ -23,7 +23,7 @@ grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COM
   "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
-members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-permissions"]
+members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-desktop", "crates/cerebellum-permissions"]
 resolver = "2"
 EOF
 cat > crates/cerebellum/Cargo.toml <<'EOF'
@@ -66,6 +66,20 @@ test-support = []
 path = "fixture.rs"
 EOF
 : > crates/cerebellum-permissions/fixture.rs
+cat > crates/cerebellum-desktop/Cargo.toml <<'EOF'
+[package]
+name = "cerebellum-desktop"
+version = "0.0.0"
+edition = "2021"
+autotests = false
+[features]
+desk-probe = []
+module-test-support = []
+test-support = []
+[lib]
+path = "fixture.rs"
+EOF
+: > crates/cerebellum-desktop/fixture.rs
 for role in fda pim; do
   cat > "crates/cerebellum-ability-$role/Cargo.toml" <<EOF
 [package]
@@ -559,6 +573,10 @@ rules_check() {
   CARGO_BUILD_BUILD_DIR="$build_output" \
     cargo check --color never --target-dir "$build_output" -p cerebellum-permissions --lib --offline --locked --verbose "$@"
 }
+desktop_check() {
+  CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo check --color never --target-dir "$build_output" -p cerebellum-desktop --lib --offline --locked --verbose "$@"
+}
 expect_fresh() {
   local label=$1 output
   shift
@@ -645,6 +663,10 @@ expect_refused 'the permission rules in a release with the desk-probe feature' "
   rules_check --release --features desk-probe
 expect_refused 'the permission rules in a release with the desk-probe cfg' "$desk_refusal" \
   effective_desk_probe rules_check --release
+expect_refused 'the desktop in a release with the desk-probe feature' "$desk_refusal" \
+  desktop_check --release --features desk-probe
+expect_refused 'the desktop in a release with the desk-probe cfg' "$desk_refusal" \
+  effective_desk_probe desktop_check --release
 
 # What a build script tells the code about the keys that both packages consult.
 key_state() {
@@ -698,20 +720,28 @@ for package in "module_check --features test-support" "rules_check --features mo
     'test-support cannot be combined with a reviewed ability package host' $package
 done
 
-# The feature only asks for the fixtures of the permission rules.
+# The feature only asks for the fixtures; either build script can refuse it.
 expect_fixtures() {
-  local wanted=$1 label=$2 found=no
+  local wanted=$1 label=$2 cfg checker output found
   shift 2
-  if rules_check --features test-support --message-format=json "$@" 2> /dev/null |
-    jq -e 'select(.reason == "build-script-executed") | select(.cfgs | index("permission_fixtures"))' > /dev/null; then
-    found=yes
-  fi
-  if [[ $found != "$wanted" ]]; then
-    printf 'FAIL %s: expected fixtures=%s\n' "$label" "$wanted" >&2
-    failures=$((failures + 1))
-  else
-    printf 'ok   %s: fixtures=%s\n' "$label" "$found"
-  fi
+  for cfg in permission_fixtures desktop_fixtures; do
+    case $cfg in
+      permission_fixtures) checker=rules_check ;;
+      desktop_fixtures) checker=desktop_check ;;
+    esac
+    found=no
+    output=$("$checker" --features test-support --message-format=json "$@")
+    if jq -e --arg cfg "$cfg" 'select(.reason == "build-script-executed") | select(.cfgs | index($cfg))' \
+      <<< "$output" > /dev/null; then
+      found=yes
+    fi
+    if [[ $found != "$wanted" ]]; then
+      printf 'FAIL %s (%s): expected fixtures=%s\n' "$label" "$cfg" "$wanted" >&2
+      failures=$((failures + 1))
+    else
+      printf 'ok   %s (%s): fixtures=%s\n' "$label" "$cfg" "$found"
+    fi
+  done
 }
 unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
 expect_fixtures yes 'an unoptimized development build that asks'
@@ -726,6 +756,51 @@ CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
   CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION="private-input-route-review/v1@$tip" \
   expect_fixtures no 'a key of the tests beside a real review'
 expect_fixtures yes 'the same build again, without any key'
+
+# Read the inputs at the consumers, not at the build script being checked.
+# The fixture library is empty, so only a build-script subscription can make
+# these changes dirty in this otherwise identical Cargo invocation.
+mapfile -t desktop_inputs < <(grep -Eho 'CEREBELLUM_[A-Z0-9_]+' \
+  crates/cerebellum-desktop/src/runtime/release.rs \
+  crates/cerebellum-desktop/src/computer_capability/linux.rs | sort -u)
+if [[ ${#desktop_inputs[@]} != 27 ]]; then
+  printf 'FAIL expected 27 desktop release inputs, got %s\n' "${#desktop_inputs[@]}" >&2
+  failures=$((failures + 1))
+fi
+desktop_inputs+=(
+  CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
+  CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
+  CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION
+  CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
+  CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
+  CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
+  CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
+)
+for input in "${desktop_inputs[@]}"; do
+  unset "$input"
+  desktop_check > /dev/null 2>&1
+  expect_fresh "desktop build before $input changes" desktop_check
+  # A malformed key may itself be refused, but Cargo must still invalidate the
+  # cached build script before the build can notice the bad value.
+  change=$(export "$input=desktop-review-cache-control"; desktop_check 2>&1) || :
+  if [[ $change == *"the env variable $input changed"* ]]; then
+    printf 'ok   desktop rebuilds when %s changes\n' "$input"
+  else
+    printf 'FAIL desktop build did not notice %s:\n%s\n' "$input" "$change" >&2
+    failures=$((failures + 1))
+  fi
+done
+unset CEREBELLUM_REVIEW_COPY_DRIVER
+desktop_check > /dev/null 2>&1
+expect_fresh 'desktop build before the review copy driver changes' desktop_check
+driver=$(CEREBELLUM_REVIEW_COPY_DRIVER=agent_00112233 desktop_check --message-format=json)
+if ! jq -e 'select(.reason == "build-script-executed") |
+    select(.env | map(. == ["CEREBELLUM_BUILD_REVIEW_COPY_DRIVER", "agent_00112233"]) | any)' \
+    <<< "$driver" > /dev/null; then
+  printf 'FAIL a warm desktop build did not bind the new review copy driver\n' >&2
+  failures=$((failures + 1))
+fi
 git reset -q --hard "$joint_tip"
 address_build
 

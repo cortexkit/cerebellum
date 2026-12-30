@@ -15,6 +15,8 @@ RUST = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUST)
 
 OWNER = Path("crates/cerebellum/src/terminal_arbiter.rs")
+LAUNCH_OWNER = Path("crates/cerebellum/src/terminal_arbiter/desktop_launch.rs")
+MODULE = OWNER.parent
 SLOT_PATHS = (
     "CALL_TERMINAL",
     "CURRENT_CALL",
@@ -129,13 +131,41 @@ def declared_slots(tokens, words, start):
             yield i + 1
 
 
+def desktop_fixture_uses(root, paths):
+    files = [path for path in paths if path.relative_to(root).is_relative_to(MODULE)]
+    scans = {path.resolve(): RUST.scan_structure(path, strict_test=True) for path in files}
+    # A test module gives its descendants the same cfg restriction. If a file
+    # is also included through a non-test path, check its own attributes.
+    children = {path: [] for path in scans}
+    referred = set()
+    for path, scan in scans.items():
+        for name, explicit, in_test, enclosing in scan.modules:
+            target = RUST.module_file(path, name, explicit, enclosing)
+            if target is not None and target.resolve() in scans:
+                children[path].append((target.resolve(), in_test))
+                referred.add(target.resolve())
+    pending = [path for path, scan in scans.items()
+               if path not in referred or scan.path.name in ("lib.rs", "main.rs")]
+    production = set()
+    while pending:
+        path = pending.pop()
+        if path not in production:
+            production.add(path)
+            pending.extend(child for child, in_test in children[path] if not in_test)
+    for path in sorted(production):
+        scan = scans[path]
+        for i, (kind, word, line) in enumerate(scan.tokens):
+            if kind == "ident" and word == "for_tests" and not RUST.scan_in_regions(scan, i):
+                yield f"{scan.path.relative_to(root)}:{line}: desktop for_tests requires cfg(test)"
+
+
 def scan(root):
     paths = sorted(root.glob("crates/*/src/**/*.rs"))
     if not paths:
         print("crates:1: no Rust source found under crates/*/src", file=sys.stderr)
         return 1
     declarations = {name: [] for name in SLOTS}
-    errors = []
+    errors = list(desktop_fixture_uses(root, paths))
     for path in paths:
         relative = path.relative_to(root)
         try:
@@ -143,7 +173,8 @@ def scan(root):
         except (OSError, UnicodeError) as error:
             errors.append(f"{relative}:1: could not read Rust source: {error}")
             continue
-        if relative != OWNER and not any(name in source for name in (*SLOTS, "call_scope")):
+        if relative != OWNER and not any(
+                name in source for name in (*SLOTS, "call_scope", "of_generation")):
             continue
         tokens = RUST.tokenize(source)
         words = words_of(tokens)
@@ -164,6 +195,9 @@ def scan(root):
         for i, word in enumerate(words):
             if i in allowed:
                 continue
+            if (relative != LAUNCH_OWNER and word == "LaunchPermit"
+                    and words[i + 1:i + 4] == [":", ":", "of_generation"]):
+                report(i, f"only {LAUNCH_OWNER} may assign a launch permit's generation")
             if word == "call_scope":
                 report(i, "call_scope! is private to the two call-scope installers")
             elif word in SLOTS and words[i + 1:i + 4] not in (

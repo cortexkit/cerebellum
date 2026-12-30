@@ -372,12 +372,13 @@ edition = "2021"
 members = ["native-host", "crates/cerebellum-*"]
 
 [features]
-test-support = ["cerebellum-permissions/module-test-support"]
+test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
 test-observer = []
 
 [dependencies]
 cerebellum-computer = { path = "crates/cerebellum-computer" }
 cerebellum-core = { path = "crates/cerebellum-core" }
+cerebellum-desktop = { path = "crates/cerebellum-desktop" }
 cerebellum-permissions = { path = "crates/cerebellum-permissions" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -392,6 +393,7 @@ cerebellum-windows = { path = "crates/cerebellum-windows" }
 [dev-dependencies]
 cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
 cerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }
+cerebellum-desktop = { path = "crates/cerebellum-desktop", features = ["test-support"] }
 cerebellum-permissions = { path = "crates/cerebellum-permissions", features = ["test-support"] }
 EOF
 }
@@ -404,6 +406,7 @@ write_crate() {
 write_module_manifest
 write_crate cerebellum-core $'[features]\ntest-support = []\ntest-support-notes = []'
 write_crate cerebellum-computer $'[features]\ntest-support = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
+write_crate cerebellum-desktop $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-permissions $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-macos $'[features]\ntest-support = []'
 write_crate cerebellum-linux $'[features]\natspi-test-support = []\nx11-test-support = []'
@@ -515,7 +518,7 @@ state=ordinary
 if [[ $7 == cerebellum && -f $program_state ]]; then state=$(<"$program_state"); fi
 case $state in
   ordinary) printf 'program\0%s\n' "$9" > "$5/release/$9" ;;
-  marked) printf 'program\0CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1\0more\n' > "$5/release/$9" ;;
+  marked:*) printf 'program\0CEREBELLUM_%s_TEST_SUPPORT_V1\0more\n' "${state#marked:}" > "$5/release/$9" ;;
   empty) : > "$5/release/$9" ;;
   folder) mkdir "$5/release/$9" ;;
   unreadable) printf 'program\n' > "$5/release/$9"; chmod 000 "$5/release/$9" ;;
@@ -719,7 +722,7 @@ expect_release() {
 }
 release_arguments=(--output-dir "$scratch/review-output")
 expect_release 'an ordinary program' 0 'release binaries' '-vV tree build run'
-for state in marked missing empty folder unreadable; do
+for state in marked:PERMISSIONS marked:DESKTOP missing empty folder unreadable; do
   # Root reads a file without any permission, so there this case proves nothing.
   if [[ $state == unreadable && $(id -u) == 0 ]]; then
     echo 'NOT VERIFIED: an unreadable program (these tests run as root)'
@@ -727,7 +730,7 @@ for state in marked missing empty folder unreadable; do
   fi
   printf '%s\n' "$state" > "$scratch/program-state"
   case $state in
-    marked) expected='/ck-cerebellum contains the fixtures for tests, so it must not ship.' ;;
+    marked:*) expected='/ck-cerebellum contains the fixtures for tests, so it must not ship.' ;;
     *) expected="/ck-cerebellum is missing or can't be read" ;;
   esac
   expect_release "a program that is $state" 1 "$expected" '-vV tree build run'
@@ -749,7 +752,8 @@ unplant() {
 }
 normal_dependency='/^\[dependencies\]/,/^\[dev-dependencies\]/'
 for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions module-test-support' \
-  'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support'; do
+  'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support' \
+  'cerebellum-desktop test-support' 'cerebellum-desktop module-test-support' 'cerebellum-desktop desk-probe'; do
   read -r package feature <<< "$planted"
   plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
   expected="$package has the feature $feature, which must not ship"
@@ -787,6 +791,9 @@ expect_release 'a feature whose name only begins like a test feature' 0 'no test
 unplant
 plant '/^cerebellum-permissions = /d;s|^test-support = .*|test-support = []|'
 expect_release 'a release without the permission rules' 1 'cerebellum-permissions is not among the packages of the release' '-vV tree'
+unplant
+plant '/^cerebellum-desktop = /d;s|^test-support = .*|test-support = []|'
+expect_release 'a release without the desktop library' 1 'cerebellum-desktop is not among the packages of the release' '-vV tree'
 unplant
 expect_release 'the feature check of a clean workspace' 0 'no test feature is on in the release' '-vV tree'
 

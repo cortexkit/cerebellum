@@ -807,7 +807,7 @@ fn picture_text_retention(
     if receipt.matches_removed_projection(ty, body) {
         Some(None)
     } else if receipt.matches_committed_projection(ty, body) {
-        Some(Some(receipt.original_len))
+        Some(Some(receipt.original_len()))
     } else if receipt.contains_committed_text(body)
         || body["structuredContent"].get("image").is_some()
     {

@@ -150,8 +150,7 @@ impl DeskProbeCalls {
         late_restore: Option<mpsc::Sender<Value>>,
         mut observe: impl FnMut() + Send + 'static,
     ) -> Value {
-        use crate::computer_capability::fronting::{CellHooks, FrontingLock, ObligationParts};
-        use crate::computer_capability::restore::{FrontingMode, FrontingPurpose};
+        use crate::computer_capability::fronting::{CellHooks, FrontingLock};
         use cerebellum_computer::platform::{PlatformDriver, WindowsPlatformDriver};
 
         self.serve("computer.read_state", move |cancel| async move {
@@ -172,15 +171,7 @@ impl DeskProbeCalls {
                 Err(stop) => return json!({"native_bracket_error": format!("{stop:?}")}),
             };
             tokio::task::spawn_blocking(cerebellum_windows::desk_trace::carry(move || {
-                let hooks = CellHooks::new(ObligationParts {
-                    terminal,
-                    lock: Some(Box::new(lock)),
-                    target_name: "desk fixture".into(),
-                    mode: FrontingMode::Background,
-                    purpose: FrontingPurpose::NeedsFront,
-                    restore_fallback: true,
-                    front_effects: None,
-                });
+                let hooks = CellHooks::for_desk_probe(terminal, Box::new(lock));
                 let mut driver = WindowsPlatformDriver::default();
                 if !driver.accept_fronted_dispatch_hooks(Box::new(hooks.clone())) {
                     return json!({"native_bracket_error":"driver refused restore hooks"});
@@ -190,7 +181,7 @@ impl DeskProbeCalls {
                 }
                 match driver.read_fronted(&grant, bound_ms, &|| cancel.is_cancelled(), &mut observe) {
                     Ok(report) => {
-                        let decision = hooks.end().decided;
+                        let decision = hooks.desk_probe_decision();
                         json!({"native_bracket": format!("{report:?}"), "restore": format!("{:?}", report.restore), "input_coverage_unavailable":decision.map(|end| end.input_coverage_unavailable), "person_input_during_fronting":decision.map(|end| end.person_input_during_fronting), "stop": format!("{:?}", report.stop), "interval_ms": report.longest_fronted_interval_ms})
                     }
                     Err(error) => json!({"native_bracket_error": format!("{error:?}")}),

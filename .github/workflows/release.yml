@@ -97,6 +97,11 @@ jobs:
             echo "::error::cerebellum-permissions needs the module's version $crate, got: $rules"
             exit 1
           fi
+          desktop=$(jq -er '.packages[] | select(.name == "cerebellum-desktop") | .version' <<< "$versions")
+          if [[ "$desktop" != "$crate" ]]; then
+            echo "::error::cerebellum-desktop needs the module's version $crate, got: $desktop"
+            exit 1
+          fi
           commit=$(git rev-parse HEAD)
           printf '%s\n' "commit=$commit" "host_version=$host_version" "version=$crate" >> "$GITHUB_OUTPUT"
 

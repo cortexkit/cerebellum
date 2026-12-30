@@ -2,6 +2,7 @@ use super::*;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementHandle, RawAppState, ReadBounds,
 };
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 
 struct NoFocusedField;
 impl AppStateSource for NoFocusedField {
@@ -47,13 +48,13 @@ async fn interrupted_keys(goodbye: bool) {
     ));
     crate::call_mode_tests::seed_app(&planes, APP);
     Arc::make_mut(&mut planes.computer_admitted).insert("computer.keys".into());
-    let sequence = Arc::new(computer_capability::turn_stop_driver::Sequence::default());
+    let sequence = Arc::new(crate::desktop_tests::turn_stop_driver::Sequence::default());
     let script = sequence.clone();
     planes.computer_for_test = Some(Arc::new(
         computer_capability::ComputerPlane::with_synthetic_driver(move || {
-            computer_capability::turn_stop_driver::Driver::scripted(script.clone())
+            crate::desktop_tests::turn_stop_driver::Driver::scripted(script.clone())
         })
-        .with_permission_liveness(computer_capability::live_for_test())
+        .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test())
         .with_session_lock_for_test(Some(false))
         .with_app_state_source(Arc::new(NoFocusedField)),
     ));

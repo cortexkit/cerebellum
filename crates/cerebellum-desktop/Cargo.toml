@@ -1,0 +1,62 @@
+[package]
+name = "cerebellum-desktop"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Desktop application reading, actuation and focus restoration for ck-cerebellum."
+
+[features]
+default = []
+# Requests the fixtures for another crate's tests; the build script decides if
+# the build is allowed to include them.
+test-support = [
+    "cerebellum-computer/test-support",
+    "cerebellum-core/test-support",
+    "cerebellum-linux/x11-test-support",
+    "cerebellum-permissions/test-support",
+    "tokio/test-util",
+]
+module-test-support = ["cerebellum-permissions/module-test-support"]
+desk-probe = [
+    "cerebellum-computer/desk-probe",
+    "cerebellum-linux/desk-probe",
+    "cerebellum-macos/desk-probe",
+    "cerebellum-windows/desk-probe",
+]
+
+[dependencies]
+cerebellum-ability = { path = "../cerebellum-ability" }
+cerebellum-computer = { path = "../cerebellum-computer" }
+cerebellum-core = { path = "../cerebellum-core" }
+cerebellum-permissions = { path = "../cerebellum-permissions" }
+cortexkit-role-tool-display = "=0.1.18"
+cortexkit-role-tool-provider = "=0.15.39"
+jpeg-encoder = "=0.6.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subc-protocol = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cerebellum-linux = { path = "../cerebellum-linux" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+avatar = { package = "cortexkit-avatar", version = "=0.4.4" }
+cerebellum-macos = { path = "../cerebellum-macos" }
+resvg = "0.46"
+
+[target.'cfg(windows)'.dependencies]
+cerebellum-windows = { path = "../cerebellum-windows" }
+subc-os = { workspace = true }
+
+[dev-dependencies]
+cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
+cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
+cerebellum-permissions = { path = "../cerebellum-permissions", features = ["test-support"] }
+cortexkit-test-support = "=0.1.20"
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+cerebellum-linux = { path = "../cerebellum-linux", features = ["x11-test-support"] }

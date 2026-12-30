@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::test_support::HANG_GUARD;
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 1;
@@ -394,7 +395,7 @@ mod computer {
                 computer_capability::NativeComputerPlatformDriver::default()
                     .without_expected_post_condition()
             })
-            .with_permission_liveness(computer_capability::live_for_test())
+            .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test())
             .with_session_lock_for_test(Some(false))
             .with_app_state_source(Arc::new(Desk)),
         ));

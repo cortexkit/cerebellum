@@ -162,18 +162,22 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum-windows/src/process_rights.rs windows_closed_program || return 1
   expect_source_suites crates/cerebellum-permissions/src/computer_grants.rs \
     computer_grant_store_health conformance durable_permissions flow_live format_floor it || return 1
-  expect_source_suites crates/cerebellum/src/computer_capability/mod.rs \
+  expect_source_suites crates/cerebellum-desktop/src/computer_capability/mod.rs \
     conformance flow_live hardware_observer_health it || return 1
   expect_source_suites crates/cerebellum/src/management.rs \
     browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live || return 1
-  expect_source_suites crates/cerebellum/src/computer_capability/apps/mod.rs \
+  expect_source_suites crates/cerebellum-desktop/src/computer_capability/apps/mod.rs \
     conformance flow_live hardware_observer_health it scope_revocation_live || return 1
-  expect_source_suites crates/cerebellum/src/computer_capability/restore/mod.rs \
+  expect_source_suites crates/cerebellum-desktop/src/computer_capability/restore/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
-  expect_source_suites crates/cerebellum/src/computer_capability/app_launch/mod.rs \
+  expect_source_suites crates/cerebellum-desktop/src/computer_capability/app_launch/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
-  expect_source_suites crates/cerebellum/src/computer_capability/permission_probe/worker.rs \
+  expect_source_suites crates/cerebellum-desktop/src/computer_capability/permission_probe/worker.rs \
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it || return 1
+  expect_source_suites crates/cerebellum/src/desktop_tests/release.rs \
+    browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it manifest_flag scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum-desktop/src/runtime/release/fixtures.rs \
+    browser_own_golden browser_session_wire conformance flow_live it manifest_flag scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/terminal_arbiter/desktop_launch.rs \
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/planes.rs \
@@ -268,6 +272,10 @@ extracted_source_plans() {
     if [[ "$path" = crates/cerebellum-permissions/* ]]; then
       expect_permission_library "$path" "$plan" || return 1
     fi
+    if [[ "$path" = crates/cerebellum-desktop/* ]]; then
+      grep -Fxq 'P|cerebellum-desktop' <<< "$plan" &&
+        grep -Fxq 'L|cerebellum-desktop' <<< "$plan" || return 1
+    fi
   done <<'EOF'
 crates/cerebellum-core/src/artifact_bytes.rs conformance it
 crates/cerebellum-core/src/backup_exclusion.rs ability_helper_signing browser_own_golden browser_session_wire conformance flow_live it vault_deposit_live
@@ -308,7 +316,7 @@ crates/cerebellum-permissions/src/computer_grants/approval_settings.rs computer_
 crates/cerebellum/src/computer_consent_wire_tests/grants/mod.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/process.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/windows_package_signer.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
-crates/cerebellum/src/computer_capability/hidden_apps.rs computer_grant_store_health conformance durable_permissions flow_live format_floor hardware_observer_health it
+crates/cerebellum-desktop/src/computer_capability/hidden_apps.rs computer_grant_store_health conformance durable_permissions flow_live format_floor hardware_observer_health it
 crates/cerebellum-permissions/src/consent_card/offer.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
 crates/cerebellum-permissions/src/consent_drain/answers.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum-permissions/src/consent_drain/answers/own_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
@@ -356,15 +364,15 @@ EOF
 standalone_source_coverage() {
   local metadata plan sources
   metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
-  sources="$(cd "$repo_root" && git ls-files 'crates/cerebellum/src/*')" || return 1
+  sources="$(cd "$repo_root" && git ls-files 'crates/cerebellum/src/*' 'crates/cerebellum-desktop/src/*')" || return 1
   plan="$(cd "$repo_root" && plan_for_files "$sources" "$metadata")" || return 1
-  FAST_GATE_METADATA="$metadata" FAST_GATE_PLAN="$plan" python3 - <<'PY'
+  FAST_GATE_PLAN="$plan" python3 - 3< <(printf '%s' "$metadata") <<'PY'
 import json
 import os
 from pathlib import Path
 
-package = next(p for p in json.loads(os.environ['FAST_GATE_METADATA'])['packages']
-               if p['name'] == 'cerebellum')
+with open(3, encoding='utf-8') as metadata:
+    package = next(p for p in json.load(metadata)['packages'] if p['name'] == 'cerebellum')
 tests = Path(package['manifest_path']).parent / 'tests'
 standalone = {t['name'] for t in package['targets']
               if 'test' in t['kind'] and Path(t['src_path']).parent == tests}
@@ -582,12 +590,12 @@ PY
 mac_mode() {
   uname() { echo Darwin; }
   require_part_host mac && ! require_part_host linux || return 1
-  packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-macos cerebellum-native-host cerebellum-permissions)
-  lib_packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-macos cerebellum-permissions)
+  packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions)
+  lib_packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions)
   suites=(cerebellum-core:it cerebellum:it cerebellum-ability:model cerebellum-macos:preview_hide)
   select_mac_plan
-  [ "${packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-macos cerebellum-native-host cerebellum-permissions' ] || return 1
-  [ "${lib_packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-macos cerebellum-permissions' ] || return 1
+  [ "${packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions' ] || return 1
+  [ "${lib_packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions' ] || return 1
   [ "${suites[*]}" = 'cerebellum:it cerebellum-ability:model cerebellum-macos:preview_hide' ] || return 1
   packages=(cerebellum-linux)
   lib_packages=(cerebellum-core)
@@ -888,9 +896,10 @@ lint = calls.index('clippy --locked -p cerebellum --all-targets -- -D warnings')
 probe = calls.index('clippy --locked -p cerebellum --example app_use_desk_probe --features desk-probe -- -D warnings')
 probe_lib = calls.index('test --locked -p cerebellum --features desk-probe --lib --no-run')
 probe_rules = calls.index('test --locked -p cerebellum-permissions --features desk-probe --lib --no-run')
+probe_desktop = calls.index('test --locked -p cerebellum-desktop --features desk-probe --lib --no-run')
 tests = next(i for i, line in enumerate(calls) if line.startswith('test --locked -p cerebellum --lib'))
-if not lint < probe < probe_lib < probe_rules < tests:
-    sys.exit(f'Cargo call indexes: Mac Clippy={lint}, probe Clippy={probe}, probe build={probe_lib}, rules probe build={probe_rules}, tests={tests}')
+if not lint < probe < probe_lib < probe_rules < probe_desktop < tests:
+    sys.exit(f'Cargo call indexes: Mac Clippy={lint}, probe Clippy={probe}, probe build={probe_lib}, rules probe build={probe_rules}, desktop probe build={probe_desktop}, tests={tests}')
 PY
 
   prepare_fixture_phase 'Linux-only exclusion' mac-linux-only

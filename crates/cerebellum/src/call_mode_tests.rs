@@ -1226,6 +1226,8 @@ async fn bind_carrier(planes: &Planes, module: &str, scope: ScopeStamp) {
 
 #[tokio::test]
 async fn withdraw_fires_run_cancellation_and_reports_started_honestly() {
+    use cerebellum_desktop::for_tests::cursor::{cursor_identity, CursorFixture};
+
     let mut planes = bound_run().await;
     let (cursor, mut cursor_lines) = crate::computer_capability::cursor::Coordinator::channel();
     planes.cursor_for_test = Some(cursor.clone());
@@ -1235,8 +1237,12 @@ async fn withdraw_fires_run_cancellation_and_reports_started_honestly() {
             let call = TerminalArbiter::current().unwrap();
             if call.request.header.corr == 30 {
                 for (agent, call) in [("withdrawn", Some(call)), ("unrelated", None)] {
-                    cursor.draw_for_test(&crate::computer_capability::cursor::Identity::for_test(
-                        agent, call, None,
+                    cursor.draw_for_test(&cursor_identity(
+                        agent,
+                        call.map(|call| {
+                            call as Arc<dyn crate::computer_capability::call::DesktopCall>
+                        }),
+                        None,
                     ));
                 }
             }

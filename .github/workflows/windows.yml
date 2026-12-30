@@ -491,7 +491,7 @@ jobs:
         run: |
           $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
           Write-Host "UAC: EnableLUA=$($policy.EnableLUA) ConsentPromptBehaviorAdmin=$($policy.ConsentPromptBehaviorAdmin)"
-          $case = 'computer_capability::windows_app_state_tests::packaged::native_an_elevated_process_is_refused_and_never_verifies_settings'
+          $case = 'desktop_tests::windows_app_state_tests::packaged::native_an_elevated_process_is_refused_and_never_verifies_settings'
           $lines = cargo test --locked -p cerebellum --lib --features desk-probe $case -- --exact --ignored --nocapture --test-threads=1 --color never
           $lines | Write-Host
           if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test result: ok\. 1 passed; 0 failed;')) {

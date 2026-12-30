@@ -15,14 +15,14 @@ default = []
 # lives in cerebellum-core.
 test-observer = ["cerebellum-core/test-observer"]
 # Keep display capture out of default builds; only the manual desk probe opts in.
-desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe", "cerebellum-permissions/desk-probe", "cerebellum-windows/desk-probe", "rustix/termios"]
+desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe", "cerebellum-desktop/desk-probe", "cerebellum-permissions/desk-probe", "cerebellum-windows/desk-probe", "rustix/termios"]
 # Stock Chrome for Testing has an ad-hoc loader signature, not Google's
 # Developer ID. This weaker pin is for operator-approved browser tests only;
 # cerebellum-macos rejects the feature in signing-attested release builds.
 chrome-for-testing-parent-probe = ["cerebellum-macos/chrome-for-testing-parent-probe"]
 bridge-test-identities = ["cerebellum-bridge-protocol/bridge-test-identities"]
 # Lets tests load ability fixtures from a folder. Execution still needs the host review key.
-test-support = ["cerebellum-permissions/module-test-support"]
+test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
 
 [[bin]]
 name = "ck-cerebellum"
@@ -75,6 +75,7 @@ cingulate-grant = { workspace = true }
 cortexkit-paths = "=0.1.3"
 cerebellum-core = { path = "../cerebellum-core" }
 cerebellum-computer = { path = "../cerebellum-computer" }
+cerebellum-desktop = { path = "../cerebellum-desktop" }
 cerebellum-permissions = { path = "../cerebellum-permissions" }
 subc-protocol = { workspace = true }
 subc-client-rs = { workspace = true }
@@ -110,8 +111,6 @@ tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cerebellum-macos = { path = "../cerebellum-macos" }
-avatar = { package = "cortexkit-avatar", version = "=0.4.4" }
-resvg = "0.46"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cerebellum-linux = { path = "../cerebellum-linux" }
@@ -128,6 +127,7 @@ cerebellum-native-host = { path = "../cerebellum-native-host" }
 cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
 # Only asks for the fixtures; that crate's build.rs decides.
+cerebellum-desktop = { path = "../cerebellum-desktop", features = ["test-support"] }
 cerebellum-permissions = { path = "../cerebellum-permissions", features = ["test-support"] }
 async-trait = "0.1"
 # Tests sign permission records as a phone and as a computer would.

@@ -2583,6 +2583,7 @@ mod tests {
             }
         }
 
+        use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
         let mut planes = crate::Planes::with_browser_config_journaling(
             std::sync::Arc::new(cerebellum_core::health::HealthState::default()),
             None,
@@ -2595,7 +2596,7 @@ mod tests {
             ComputerPlane::with_synthetic_driver(|| {
                 NativeComputerPlatformDriver::default().without_expected_post_condition()
             })
-            .with_permission_liveness(crate::computer_capability::live_for_test())
+            .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test())
             .with_takeover_pointer_fronting_admitted(true)
             .with_measured_pointer_recovery_for_test()
             .with_session_lock_for_test(Some(false)),

@@ -1,5 +1,5 @@
 //! The build variable that names the agent allowed to drive the desktop app's
-//! review copy (see `src/computer_capability/operator_apps.rs`).
+//! review copy (see `crates/cerebellum-desktop/src/computer_capability/operator_apps.rs`).
 //!
 //! Only a build staged on a CortexKit Mac names one. A public release names
 //! none, and then every agent is refused the review copy.

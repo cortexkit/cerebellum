@@ -116,26 +116,32 @@ fn durable() {
 RUST
 expect "an offender under cfg(all(test, ..))" 1 "JournalPersistence::Durable" "$tree"
 
-# Only cerebellum's tests get the fixtures of the permission rules.
-tree="$(fresh_tree permission_fixtures)"
-mkdir -p "$tree/crates/cerebellum-permissions/src"
-cat >"$tree/crates/cerebellum-permissions/src/lib.rs" <<'RUST'
-#[cfg(not(permission_fixtures))]
+# Both kinds of external fixture module are still subject to test isolation.
+for fixture in permission desktop; do
+  tree="$(fresh_tree "${fixture}_fixtures")"
+  case $fixture in
+    permission) package=cerebellum-permissions ;;
+    desktop) package=cerebellum-desktop ;;
+  esac
+  mkdir -p "$tree/crates/$package/src"
+  cat >"$tree/crates/$package/src/lib.rs" <<RUST
+#[cfg(not(${fixture}_fixtures))]
 pub fn production() {
     let _ = Planes::with_browser_config(health(), None);
 }
 
-#[cfg(permission_fixtures)]
+#[cfg(${fixture}_fixtures)]
 pub mod double;
 RUST
-cat >"$tree/crates/cerebellum-permissions/src/double.rs" <<'RUST'
+  cat >"$tree/crates/$package/src/double.rs" <<'RUST'
 pub fn open() {
     let _ = computer_capability::production_audit();
 }
 RUST
-expect "an offender in the permission rules' fixtures" 1 "crates/cerebellum-permissions/src/double.rs:2: production_audit(" "$tree"
-rm "$tree/crates/cerebellum-permissions/src/double.rs"
-expect "fixtures of the permission rules that moved away" 2 "test module \`double\` has no file" "$tree"
+  expect "an offender in $package fixtures" 1 "crates/$package/src/double.rs:2: production_audit(" "$tree"
+  rm "$tree/crates/$package/src/double.rs"
+  expect "fixtures of $package that moved away" 2 "test module \`double\` has no file" "$tree"
+done
 
 tree="$(fresh_tree test_attribute)"
 cat >>"$tree/crates/demo/src/lib.rs" <<'RUST'

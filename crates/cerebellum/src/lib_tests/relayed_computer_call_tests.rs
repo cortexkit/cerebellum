@@ -7,6 +7,7 @@ use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, RawAppState, ReadBounds,
 };
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 1;
@@ -61,7 +62,7 @@ fn planes_with_source(source: Arc<dyn AppStateSource>) -> Planes {
                 .without_expected_post_condition()
         })
         .with_activity(planes.activity.clone())
-        .with_permission_liveness(computer_capability::live_for_test())
+        .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test())
         .with_session_lock_for_test(Some(false))
         .with_app_state_source(source),
     ));

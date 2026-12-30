@@ -226,7 +226,7 @@ async fn linux_serve_and_dispatch_future_sizes() {
     };
 
     let mut sizes = route_future_sizes();
-    sizes.extend(computer_capability::future_size_tests::sizes(
+    sizes.extend(cerebellum_desktop::for_tests::future_size_tests::sizes(
         &computer,
         &json!({"target": "fixture", "text": "a"}),
         context,

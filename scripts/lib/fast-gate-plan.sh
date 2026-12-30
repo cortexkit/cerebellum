@@ -1,7 +1,9 @@
 # Shared diff planner for the fast gate and its self-tests.
 # Arguments: newline-separated changed paths and cargo metadata JSON.
 plan_for_files() {
-  FAST_GATE_METADATA="$2" FAST_GATE_FILES="$1" python3 - <<'PY'
+  # Neither the workspace metadata nor a rename-heavy diff fits reliably in
+  # an environment variable. Use separate streams for both inputs.
+  python3 - 3< <(printf '%s' "$2") 4< <(printf '%s' "$1") <<'PY'
 import json
 import os
 from fnmatch import fnmatchcase
@@ -10,8 +12,10 @@ import re
 import subprocess
 import sys
 
-metadata = json.loads(os.environ["FAST_GATE_METADATA"])
-files = [line for line in os.environ["FAST_GATE_FILES"].splitlines() if line]
+with open(3, encoding="utf-8") as metadata_input:
+    metadata = json.load(metadata_input)
+with open(4, encoding="utf-8", errors="surrogateescape") as diff_input:
+    files = [line for line in diff_input.read().splitlines() if line]
 if not files:
     print("refusing to plan an empty diff", file=sys.stderr)
     sys.exit(2)
@@ -294,6 +298,7 @@ cerebellum_tests = {
 # cerebellum's library builds on the permission rules, so a change that can affect
 # them selects the library tests of both crates.
 permission_root = "crates/cerebellum-permissions/"
+desktop_root = "crates/cerebellum-desktop/"
 
 
 def select_module():
@@ -313,6 +318,15 @@ if any(path.startswith(permission_inputs) or
        (path.startswith(permission_root) and not path.startswith(permission_root + "tests/"))
        for path in files) and cerebellum_tests:
     select_module()
+if any(path.startswith((desktop_root, *permission_inputs)) or path in (
+           "crates/fixture-build.rs", "crates/cerebellum-permissions/fixture_request.rs",
+           "crates/cerebellum/review_copy_driver.rs",
+       )
+       for path in files):
+    if "cerebellum-desktop" in test_targets:
+        selected_packages.add("cerebellum-desktop")
+    if cerebellum_tests:
+        select_module()
 # These common helpers also exercise cerebellum's dispatch and lifecycle suites.
 core_lifecycle = {"runtime/clock.rs", "runtime/error.rs", "runtime/result_schema.rs"}
 core_dispatch = core_lifecycle | {"blocking_permits.rs", "call.rs", "call_context.rs", "call_queue.rs"}
@@ -333,13 +347,17 @@ if core_sources & core_lifecycle:
         "scope_revocation_live", "shutdown_endings",
     ) if suite in cerebellum_tests)
 all_cerebellum_suites = workspace_wide or any(
-    path in files for path in ("crates/cerebellum/Cargo.toml", permission_root + "Cargo.toml")
+    path in files for path in ("crates/cerebellum/Cargo.toml", permission_root + "Cargo.toml",
+                               desktop_root + "Cargo.toml")
 )
-# A moved permission source kept its path below src/, and with it its suites.
+# Permission and desktop sources kept their paths below src/ and their suites.
 module_sources = {
     path.removeprefix(prefix) for path in files
-    for prefix in ("crates/cerebellum/src/", permission_root + "src/") if path.startswith(prefix)
+    for prefix in ("crates/cerebellum/src/", permission_root + "src/", desktop_root + "src/")
+    if path.startswith(prefix)
 }
+module_sources.update({path.replace("desktop_tests/", "computer_capability/", 1)
+                       for path in module_sources if path.startswith("desktop_tests/")})
 # A change at an extracted path must still exercise the suites of its former
 # module sources. Keep each origin here so their ordinary rules stay in force.
 core_source_origins = {
@@ -369,6 +387,9 @@ desktop_source_origins = {
     "computer_capability/probe_observations.rs": ("desk_probe.rs",),
     "computer_capability/startup.rs": ("lib.rs",),
     "computer_capability/stop_reply.rs": ("terminal_arbiter.rs", "terminal_arbiter/computer_stop.rs"),
+    "desktop_tests/release.rs": ("runtime/release.rs",),
+    "desktop_tests/read_state/picture_text/custody_tests.rs": ("computer_capability/read_state/picture_text/tests.rs",),
+    "runtime/release/fixtures.rs": ("runtime/release.rs",),
 }
 for path in module_sources & desktop_source_origins.keys():
     module_sources.update(desktop_source_origins[path])
