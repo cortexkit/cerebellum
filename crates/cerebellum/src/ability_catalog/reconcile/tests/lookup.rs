@@ -588,6 +588,16 @@ async fn recorded_list_frame(planes: &Planes) -> subc_protocol::Frame {
     frame
 }
 
+fn assert_recorded_desktop_list(bytes: &[u8], reply: &serde_json::Value, sample: &str) {
+    assert_eq!(reply["result"]["apple_mail_access"], "none");
+    // The catalog samples predate this Desktop-only member. Keep every other byte pinned.
+    let legacy =
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .replacen(r#","apple_mail_access":"none""#, "", 1);
+    assert_eq!(legacy.as_bytes(), recorded_list_reply(sample));
+}
+
 // The reviewed Linux build produces four of the five `unavailable` codes. The
 // fifth (`ability_host_unavailable`) masks the other three whenever the host
 // review key is unset, so it is recorded separately below.
@@ -648,8 +658,8 @@ async fn unavailable_installed_rows_match_the_recorded_list_sample() {
 
     let planes = linux_list_planes(&home, &install);
     let frame = recorded_list_frame(&planes).await;
-    assert_eq!(frame.body, recorded_list_reply("list.unavailable"));
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_recorded_desktop_list(&frame.body, &reply, "list.unavailable");
     let abilities = reply["result"]["abilities"].as_array().unwrap();
     assert_eq!(abilities.len(), 7, "{reply}");
     for (name, code, state, durable) in [
@@ -689,8 +699,8 @@ async fn host_unreviewed_list_row_matches_the_recorded_sample() {
 
     let planes = linux_list_planes(&home, &install);
     let frame = recorded_list_frame(&planes).await;
-    assert_eq!(frame.body, recorded_list_reply("list.unavailable-host"));
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_recorded_desktop_list(&frame.body, &reply, "list.unavailable-host");
     let abilities = reply["result"]["abilities"].as_array().unwrap();
     assert_eq!(abilities.len(), 4, "{reply}");
     let row = abilities

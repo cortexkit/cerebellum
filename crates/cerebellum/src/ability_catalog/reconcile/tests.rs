@@ -113,6 +113,27 @@ impl Home {
         self.try_load().unwrap()
     }
 
+    /// Open a published snapshot for tests of readers that do not open package copies.
+    pub(crate) fn load_applied_fixture(
+        &self,
+        snapshot: Value,
+        grants: Arc<AbilityGrants>,
+        reviewed: bool,
+    ) -> Arc<Reconciler> {
+        self.records()
+            .write_applied(&serde_json::from_value(snapshot).unwrap())
+            .unwrap();
+        let install = Reconciler::load(
+            &self.path,
+            Arc::new(CopyStore::at_data_home(&self.path)),
+            grants,
+            Arc::new(Publisher::in_memory(Arc::default())),
+        )
+        .unwrap();
+        install.set_host_reviewed(reviewed);
+        install
+    }
+
     fn try_load(&self) -> io::Result<Arc<Reconciler>> {
         self.try_load_on(crate::ability::platform())
     }

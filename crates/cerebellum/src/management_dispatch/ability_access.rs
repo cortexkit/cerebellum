@@ -524,12 +524,11 @@ async fn dispatch(
     if method == LIST {
         let catalog = reconcile::installations(planes.catalog.as_deref())?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        let abilities =
-            listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
-        return Ok(Some(json!({"result": {
-            "abilities": abilities,
-            "grant_items": {"max": MAX_GRANT_ITEMS},
-        }})));
+        let local_desktop = matches!(caller, Caller::Desktop)
+            && facts.scope.is_none()
+            && facts.paired_device.is_none();
+        return listing::settings_reply(store, planes, catalog, params.agent_id, local_desktop)
+            .map(Some);
     }
     if method == GUIDES {
         let catalog = reconcile::installations(planes.catalog.as_deref())?;

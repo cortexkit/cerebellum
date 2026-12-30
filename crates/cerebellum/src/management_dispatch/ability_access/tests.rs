@@ -1,5 +1,6 @@
 use super::*;
 
+mod apple_mail_access;
 mod automations;
 mod causes;
 mod grant;
@@ -115,6 +116,12 @@ fn request(body: Value) -> Frame {
 async fn exchange(planes: &Planes, frame: Frame) -> (FrameType, Value) {
     let (ty, reply) = exchange_whole(planes, frame).await;
     (ty, without_causes(reply))
+}
+
+/// Older list samples predate the Desktop summary; compare every other byte as recorded.
+fn without_desktop_mail_summary(raw: &str, body: &Value, expected: &str) -> String {
+    assert_eq!(body["result"]["apple_mail_access"], expected);
+    raw.replacen(&format!(r#","apple_mail_access":"{expected}""#), "", 1)
 }
 
 async fn exchange_whole(planes: &Planes, frame: Frame) -> (FrameType, Value) {
@@ -534,7 +541,7 @@ async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
                 "operations":["lists.list", "reminders.list", "reminders.get"],
                 "state":"none", "title":"Reminders", "version":"1.0.0"
             },
-        ], "grant_items":{"max":MAX_GRANT_ITEMS}}})
+        ], "apple_mail_access":"none", "grant_items":{"max":MAX_GRANT_ITEMS}}})
     );
     assert_eq!(
         call(&fixture.planes, GET, params(GET)).await,
