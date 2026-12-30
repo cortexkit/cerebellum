@@ -92,6 +92,21 @@ pub(super) struct ProcessGate(
     pub(super) Option<ProcessGrant>,
 );
 
+/// The gate of a call that may act only on the app its permission names, as the
+/// calls build it, over an arbiter that nothing stops.
+#[cfg(all(any(test, desktop_fixtures), ability_package_host_reviewed))]
+pub fn gate_for_expected_app(
+    consent: &ConsentContext,
+    apps: &Apps,
+    process: Option<ProcessGrant>,
+) -> Arc<dyn MutationGate> {
+    Arc::new(ProcessGate(
+        Arc::new(super::quarantine::ArbiterGate(None)),
+        ProcessCheck::new(consent, apps).expect("a permission that names a process"),
+        process,
+    ))
+}
+
 impl MutationGate for ProcessGate {
     fn begin_mutation(&self) -> bool {
         if self.0.stopped() || !self.1.check(self.2.as_ref()) || !self.0.begin_mutation() {

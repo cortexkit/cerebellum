@@ -23,24 +23,30 @@ fn the_permission_rules_have_the_modules_version() {
     assert_eq!(versions, [format!("\"{}\"", env!("CARGO_PKG_VERSION"))]);
 }
 
-/// A release is refused when the program holds the marker of the fixtures for tests.
-/// The program of a test build does hold it, so the search looks for the right bytes
-/// in the right place. Fixtures need an unoptimized build.
+/// A release is refused when the program holds the marker of a library's fixtures
+/// for tests. The program of a test build does hold them all, so the search looks
+/// for the right bytes in the right place. Fixtures need an unoptimized build.
 #[cfg(debug_assertions)]
 #[test]
-fn a_test_build_of_the_program_holds_the_marker_that_a_release_is_searched_for() {
-    let marker = include_str!("../../../../scripts/release-build.sh")
+fn a_test_build_of_the_program_holds_the_markers_that_a_release_is_searched_for() {
+    let markers: Vec<_> = include_str!("../../../../scripts/release-build.sh")
         .lines()
-        .find_map(|line| line.strip_prefix("readonly TEST_SUPPORT_MARKER="))
-        .expect("release-build.sh names the marker");
+        .skip_while(|line| *line != "readonly TEST_SUPPORT_MARKERS=(")
+        .skip(1)
+        .take_while(|line| *line != ")")
+        .map(str::trim)
+        .collect();
+    assert_eq!(markers.len(), 2, "one for each library with fixtures");
     let program = std::fs::read(env!("CARGO_BIN_EXE_ck-cerebellum")).unwrap();
-    assert!(marker.len() > 30 && !program.is_empty());
-    assert!(
-        program
-            .windows(marker.len())
-            .any(|bytes| bytes == marker.as_bytes()),
-        "a program with the fixtures doesn't contain {marker}"
-    );
+    for marker in markers {
+        assert!(marker.len() > 30);
+        assert!(
+            program
+                .windows(marker.len())
+                .any(|bytes| bytes == marker.as_bytes()),
+            "a program with the fixtures doesn't contain {marker}"
+        );
+    }
 }
 
 /// Both build scripts have to compile the same validators and provenance. A

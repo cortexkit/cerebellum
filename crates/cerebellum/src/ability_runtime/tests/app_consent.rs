@@ -2,9 +2,10 @@ use super::*;
 use crate::{
     ability_grants::{AppReach, MacosIdentity},
     ability_runtime::{test_guest::scripted, Failure, Invocation, Progress},
-    computer_capability::{self, turn_stop_driver},
+    computer_capability,
     computer_grants::{GrantNeed, SignedByFixtureTeam},
     computer_grants_wire_tests::drain_call,
+    desktop_tests::turn_stop_driver,
     journal::call_records::CallRecords,
     TerminalArbiter,
 };
@@ -15,6 +16,7 @@ use cerebellum_computer::{
     },
     platform::ProcessGrant,
 };
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -56,7 +58,7 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
             computer_capability::ComputerPlane::with_synthetic_driver(move || {
                 turn_stop_driver::Driver::scripted(driver.clone())
             })
-            .with_permission_liveness(computer_capability::live_for_test())
+            .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test())
             .with_session_lock_for_test(Some(false))
             .with_app_state_source(Arc::new(NoFocusedField)),
         ));

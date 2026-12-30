@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::test_support::HANG_GUARD;
+#[cfg(target_os = "macos")]
 use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 
 const CHANNEL: u16 = 7;

@@ -10,6 +10,7 @@ use crate::cingulate_client::{
 use crate::permission_scope_dispatch::test_support::{describe, live_head};
 use crate::private_content_marks_tests::{bind_tool_scope, head_stamp};
 use crate::test_support::HANG_GUARD;
+#[cfg(target_os = "macos")]
 use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 use subc_protocol::{scope::ScopeStamp, BindIdentity};
 use tokio::sync::mpsc;

@@ -455,21 +455,24 @@ if [[ $OSTYPE == darwin* ]]; then
     echo "macOS release strip: $binary has 0 debug-map entries"
   done
 
-  # The marker survives a real optimized and stripped build, and refuses it.
-  marker=$(sed -n 's/^readonly TEST_SUPPORT_MARKER=//p' scripts/release-build.sh)
-  printf 'fn main() { println!("{}", std::hint::black_box("%s")); }\n' "$marker" > src/bin/ck-cerebellum.rs
-  git commit -qam 'Plant the fixtures marker in the module'
-  rm -f -- "$scratch/release-output/"ck-*
-  status=0
-  output=$(PATH="$mac_sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$scratch/machine-home" \
-    release_build --output-dir "$scratch/release-output" 2>&1) || status=$?
-  if [[ $status != 1 || $output != *'/ck-cerebellum contains the fixtures for tests'* ||
-        -n $(ls -A "$scratch/release-output") ]]; then
-    printf 'Expected the release to refuse a stripped program with the marker, got status %s:\n%s\n' "$status" "$output" >&2
-    exit 1
-  fi
-  echo 'macOS release: a stripped program with the fixtures marker is refused'
-  git revert --no-edit HEAD > /dev/null
+  # Each marker survives a real optimized and stripped build, and refuses it.
+  markers=$(sed -n '/^readonly TEST_SUPPORT_MARKERS=($/,/^)$/s/^  //p' scripts/release-build.sh)
+  [[ $(wc -l <<< "$markers") -ge 2 ]] || { echo 'No list of fixture markers in release-build.sh' >&2; exit 1; }
+  for marker in $markers; do
+    printf 'fn main() { println!("{}", std::hint::black_box("%s")); }\n' "$marker" > src/bin/ck-cerebellum.rs
+    git commit -qam 'Plant the fixtures marker in the module'
+    rm -f -- "$scratch/release-output/"ck-*
+    status=0
+    output=$(PATH="$mac_sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$scratch/machine-home" \
+      release_build --output-dir "$scratch/release-output" 2>&1) || status=$?
+    if [[ $status != 1 || $output != *'/ck-cerebellum contains the fixtures for tests'* ||
+          -n $(ls -A "$scratch/release-output") ]]; then
+      printf 'Expected the release to refuse a stripped program with the marker, got status %s:\n%s\n' "$status" "$output" >&2
+      exit 1
+    fi
+    echo 'macOS release: a stripped program with a fixtures marker is refused:' "$marker"
+    git revert --no-edit HEAD > /dev/null
+  done
 fi
 
 # Exercise the macOS release package loop on any host. Record the readers and

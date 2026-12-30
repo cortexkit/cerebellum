@@ -323,7 +323,7 @@ async fn worker_from_finished_ability_block_cannot_touch_the_next_launch() {
 
         assert!(terminal.begin_ability_block(terminal.witness.linked()));
         let (current, current_waiter) = capture(Some(&terminal), &cancel);
-        let (terminal, permit) = current.terminal.as_ref().unwrap();
+        let (terminal, permit) = creation_call(&current);
         assert!(terminal.begin_daemon_creation(*permit));
         drop(old_waiter);
         release.send(()).unwrap();

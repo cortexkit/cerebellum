@@ -15,7 +15,7 @@ fn harmless_key() -> SyntheticAction {
 }
 
 impl<B, D> ComputerPlane<B, D> {
-    pub(crate) fn windows_desk_element_window(
+    pub fn windows_desk_element_window(
         &self,
         handle: &cerebellum_computer::app_state::source::ElementHandle,
     ) -> Option<u32> {
@@ -24,20 +24,20 @@ impl<B, D> ComputerPlane<B, D> {
 
     /// Press F20 and leave it down. No call is interrupted: a served call can't
     /// be stopped between a press and its release from outside.
-    pub(crate) fn windows_desk_leave_key_down(&self) -> bool {
+    pub fn windows_desk_leave_key_down(&self) -> bool {
         desk_leave_down(&harmless_key())
     }
 
     /// Book that key the way a call does whose release wasn't confirmed. The
     /// module's own clean-up takes over from here.
-    pub(crate) fn windows_desk_book_key(&self, grant: &ProcessGrant) {
+    pub fn windows_desk_book_key(&self, grant: &ProcessGrant) {
         let press = HeldPress::for_session(grant, &harmless_key()).expect("a shortcut has a press");
         self.held_input
             .begin_send(press, None)
             .settle(HeldStateDisposition::Unknown, |_| false);
     }
 
-    pub(crate) fn windows_desk_key_is_booked(&self) -> bool {
+    pub fn windows_desk_key_is_booked(&self) -> bool {
         !matches!(self.held_input.pending_release(), Ok(None))
     }
 }

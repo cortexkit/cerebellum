@@ -6,7 +6,7 @@ use cortexkit_role_tool_provider::result::{self, ContentPart, ImageContent, Tool
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::computer_capability::picture_slot::APP_USE_NOTE;

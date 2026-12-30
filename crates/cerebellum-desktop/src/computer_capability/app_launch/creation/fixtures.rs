@@ -18,6 +18,11 @@ pub fn before_daemon_creation_admission(
     attempt.before_final_admission = Some(checkpoint);
 }
 
+/// The call that asked for this creation, and its permit.
+pub fn creation_call(attempt: &DaemonCreation) -> &(Arc<dyn DesktopCall>, LaunchPermit) {
+    attempt.terminal.as_ref().unwrap()
+}
+
 pub trait CreationWaiterFixture {
     fn started(&self) -> bool;
     fn stopped(&self) -> bool;

@@ -67,6 +67,24 @@ where
     }
 }
 
+/// The read behind `computer.read_state`, without the queue before it.
+#[cfg(ability_package_host_reviewed)]
+pub async fn read_state_unqueued<B, D, C>(
+    plane: &ComputerPlane<B, D>,
+    arguments: &Value,
+    context: ServeContext<'_, C>,
+    make_backend: impl FnOnce(&ProcessGrant) -> B,
+) -> Value
+where
+    B: CaptureBackend + Send + 'static,
+    D: PlatformDriver + 'static,
+    C: MonotonicClock,
+{
+    plane
+        .serve_read_state(arguments, context, make_backend)
+        .await
+}
+
 pub fn app_use_on_plane<B, D>(plane: &ComputerPlane<B, D>) -> &LiveAppUse {
     &plane.app_use
 }

@@ -858,7 +858,7 @@ pub struct Lookup {
 }
 
 fn unresolved_process_facts(pid: u32) -> Value {
-    #[cfg(all(target_os = "macos", not(test)))]
+    #[cfg(all(target_os = "macos", not(any(test, desktop_fixtures))))]
     {
         use cerebellum_macos::{process_owner, process_window_counts, ProcessOwner};
         let alive = match process_owner(pid) {
@@ -885,7 +885,7 @@ fn unresolved_process_facts(pid: u32) -> Value {
         facts
     }
     // Unit-test PIDs are fixtures, not processes on the operator's machine.
-    #[cfg(any(not(target_os = "macos"), test))]
+    #[cfg(any(not(target_os = "macos"), test, desktop_fixtures))]
     json!({ "pid": pid })
 }
 

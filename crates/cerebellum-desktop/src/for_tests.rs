@@ -86,8 +86,7 @@ pub mod future_size_tests {
 
 #[cfg(ability_package_host_reviewed)]
 pub mod ability_reach {
-    pub use super::computer_capability::ability_reach::ability_app_target;
-    pub use super::computer_capability::ability_reach::filter_ability_apps;
+    pub use super::computer_capability::ability_reach::gate_for_expected_app;
     pub use super::computer_capability::ability_reach::installed_identity;
     pub use super::computer_capability::ability_reach::ProcessCheck;
     pub use super::computer_capability::ability_reach::ReachTarget;

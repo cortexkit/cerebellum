@@ -1,16 +1,21 @@
 use super::*;
 #[cfg(windows)]
+use cerebellum_computer::app_state::source::InstalledApp;
+#[cfg(windows)]
 use cerebellum_computer::platform::windows::identity::Principal;
-use cerebellum_computer::platform::TargetResolution;
+use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use cerebellum_core::clock::FakeClock;
 #[cfg(not(windows))]
 use cerebellum_permissions::ability_grants::MacosIdentity;
 #[cfg(windows)]
 use cerebellum_permissions::ability_grants::WindowsIdentity;
 use cerebellum_permissions::ability_grants::{
-    turn_on::AbilityVersion, AbilityGrants, GrantRow, InvocationGuard, Picks, Reach,
+    turn_on::AbilityVersion, AbilityGrants, AppReach, GrantRow, InvocationGuard, Picks, Reach,
 };
 use cerebellum_permissions::cancel_handle::CancelHandle;
+#[cfg(windows)]
+use cerebellum_permissions::computer_grants::AppIdentity;
+use cerebellum_permissions::computer_grants::{AppCode, ConsentContext, ExpectedApp};
 
 #[allow(dead_code)]
 mod desk {
@@ -329,11 +334,10 @@ async fn picked_inactive_read_preserves_not_running_and_wait_cannot_use_an_unpic
     let mut consent = desk::relayed(&carrier);
     consent.expected_app = Some(guard.for_app(expected));
     let clock = FakeClock::new();
-    let reply = plane
-        .serve_read_state(&args, context(&management, consent, &clock), |_| {
-            panic!("a non-running app should not open a capture backend")
-        })
-        .await;
+    let reply = read_state_unqueued(&plane, &args, context(&management, consent, &clock), |_| {
+        panic!("a non-running app should not open a capture backend")
+    })
+    .await;
     assert_eq!(reply["outcome"], "not_running", "{reply}");
     assert!(carrier.questions().is_empty());
     assert_eq!(desk.state().app_reads, 0);
@@ -390,12 +394,7 @@ async fn replaced_process_cannot_get_an_app_card_or_cross_the_mutation_gate() {
     let mut consent = desk::relayed(&carrier);
     let guard = guard(pick(Some(SIGNER)));
     consent.expected_app = Some(guard.for_app(ExpectedApp::Process(process.clone())));
-    let check = ProcessCheck::new(&consent, &management.apps).unwrap();
-    let gate = ProcessGate(
-        Arc::new(quarantine::ArbiterGate(None)),
-        check,
-        Some(process.clone()),
-    );
+    let gate = gate_for_expected_app(&consent, &management.apps, Some(process.clone()));
     assert!(gate.begin_mutation());
     let replacement = ProcessGrant {
         process_generation_evidence: "new generation".into(),
@@ -421,11 +420,7 @@ async fn an_ability_press_released_after_deadline_never_crosses_the_mutation_gat
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     let guard = guard_until(pick(Some(SIGNER)), Some(deadline));
     consent.expected_app = Some(guard.for_app(ExpectedApp::Process(process.clone())));
-    let gate = ProcessGate(
-        Arc::new(quarantine::ArbiterGate(None)),
-        ProcessCheck::new(&consent, &management.apps).unwrap(),
-        Some(process),
-    );
+    let gate = gate_for_expected_app(&consent, &management.apps, Some(process));
     let (release, held) = tokio::sync::oneshot::channel();
     let press = tokio::spawn(async move {
         held.await.unwrap();
