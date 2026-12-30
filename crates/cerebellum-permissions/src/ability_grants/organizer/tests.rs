@@ -153,8 +153,7 @@ impl Rig {
             answer,
             key,
             SaveExpectation::Absent,
-            "Home".into(),
-            "Account".into(),
+            ("Home".into(), "Account".into()),
             || true,
             || {},
         )

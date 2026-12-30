@@ -7,7 +7,7 @@ use cerebellum_ability::changes::{
     Change,
 };
 
-use super::{AbilityGrants, GrantRow, Pair, Reach, Stamp, StoreError};
+use super::{AbilityGrants, AbilityVersion, GrantRow, Pair, Reach, Stamp, StoreError};
 use crate::{
     ability_changes::{
         image::Labels,
@@ -145,7 +145,7 @@ impl AbilityGrants {
         let snapshot = self.tracked_snapshot_locked(&mut state, &stored, &pair);
         let grant = snapshot
             .row
-            .filter(|row| row.covers(reach, acts))
+            .filter(|row| row.covers(&version.reach, version.acts))
             .ok_or(ChangeError::NotAllowed)?;
         let attempt = changes
             .begin_attempt(&grant)
@@ -281,8 +281,7 @@ impl AbilityGrants {
         agent: &str,
         ability: &str,
         stamp: Stamp,
-        reach: &Reach,
-        acts: bool,
+        version: &AbilityVersion,
         generation: GrantGeneration,
         live: impl Fn() -> bool,
     ) -> bool {
@@ -349,13 +348,13 @@ impl AbilityGrants {
     }
 
     /// The verified answer is consumed whether or not its rule can be saved.
+    /// The labels name the place and its account on the Permissions page.
     pub fn save_standing_approval(
         &self,
         answer: StandingAnswer,
         key: &RuleKey,
         expect: SaveExpectation,
-        place: String,
-        account: String,
+        (place, account): (String, String),
         live: impl Fn() -> bool,
         will_write: impl FnOnce(),
     ) -> StandingSave {

@@ -108,8 +108,7 @@ fn still_holds(planes: &Planes, agent: &str, kept: &KeptGrant) -> bool {
         agent,
         &kept.ability,
         kept.stamp,
-        &version.reach,
-        version.acts,
+        &version,
         GrantGeneration(generation),
         live,
     )

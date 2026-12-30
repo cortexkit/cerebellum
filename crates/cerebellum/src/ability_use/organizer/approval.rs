@@ -516,15 +516,14 @@ impl Completion {
         let RuleToSave {
             key,
             expect,
-            labels: (place, account),
+            labels,
             answer,
         } = save;
         match self.grants.save_standing_approval(
             answer,
             &key,
             expect,
-            place,
-            account,
+            labels,
             || !self.terminal.stopped(),
             || {
                 // A worker that fails from here on must not say the rule was not saved.

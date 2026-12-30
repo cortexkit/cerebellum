@@ -33,7 +33,7 @@ pub const TEST_INPUTS: [(&str, &str); 20] = [
     ),
     (
         "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION",
-        "macos-ability-readers-ci",
+        "desk-check-only/ci",
     ),
     (
         "CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION",
