@@ -271,6 +271,14 @@ pub(crate) trait MailSource: Send + 'static {
         deadline: Instant,
     ) -> assigned::Result<assigned::scan::ScanPage>;
 
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_open(
+        &mut self,
+        open: assigned::open::Open,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::open::OpenResult;
+
     #[cfg(test)]
     fn assigned_check(
         &mut self,

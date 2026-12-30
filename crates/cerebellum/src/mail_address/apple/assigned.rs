@@ -1,6 +1,7 @@
 //! Account and Inbox checks for a single question. No answer is kept in the
 //! legacy caches or used to skip a later read.
 
+mod open;
 mod scan;
 
 use std::{
@@ -189,6 +190,19 @@ pub(in crate::mail_address) struct Listing {
     before_last_event: Duration,
 }
 
+impl Listing {
+    fn require_message(&self, mail: &Checked) -> Result<()> {
+        if self.inbox != mail.inbox {
+            return Err(Failure::MessageChanged);
+        }
+        match self.dates.get(&mail.number) {
+            None => Err(Failure::MessageGone),
+            Some(date) if *date != Some(mail.second) => Err(Failure::MessageChanged),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
 impl<R: RawMail> Bound<'_, R> {
     fn eligible(&self) -> Result<()> {
         self.session
@@ -285,16 +299,25 @@ impl<R: RawMail> Bound<'_, R> {
         self.eligible()?;
         let listing = self.listing()?;
         for mail in mails {
-            if listing.inbox != mail.inbox {
-                return Err(Failure::MessageChanged);
-            }
-            match listing.dates.get(&mail.number) {
-                None => return Err(Failure::MessageGone),
-                Some(date) if *date != Some(mail.second) => return Err(Failure::MessageChanged),
-                Some(_) => {}
-            }
+            listing.require_message(mail)?;
         }
         Ok(listing)
+    }
+
+    fn fact(&self, inbox: &Inbox, number: u64, property: Fact) -> Result<Value> {
+        let asking = self.session.asking;
+        let limit = asking.time_for_a_mail()?;
+        asking
+            .raw
+            .fact(asking.mail, inbox, number, property, limit)
+            .map_err(|error| {
+                let fallback = if error == EventError::Gone {
+                    Failure::MessageGone
+                } else {
+                    Failure::Fact
+                };
+                self.session.event_error(error, limit, fallback)
+            })
     }
 
     fn read_at(
@@ -304,21 +327,7 @@ impl<R: RawMail> Bound<'_, R> {
         second: i64,
         decide: &Decide,
     ) -> Result<Option<Checked>> {
-        let asking = self.session.asking;
-        let read = |property| {
-            let limit = asking.time_for_a_mail()?;
-            asking
-                .raw
-                .fact(asking.mail, inbox, number, property, limit)
-                .map_err(|error| {
-                    let fallback = if error == EventError::Gone {
-                        Failure::MessageGone
-                    } else {
-                        Failure::Fact
-                    };
-                    self.session.event_error(error, limit, fallback)
-                })
-        };
+        let read = |property| self.fact(inbox, number, property);
         match read(Fact::Junk)? {
             Value::Flag(true) => return Ok(None),
             Value::Flag(false) => {}

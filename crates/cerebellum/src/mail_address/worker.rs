@@ -106,6 +106,19 @@ impl MailWorker {
         .await
     }
 
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    pub(super) async fn assigned_open(
+        &self,
+        open: super::assigned::open::Open,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> Result<super::assigned::open::OpenResult, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_open(open, loopback, deadline))
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(super) async fn assigned_check(
         &self,

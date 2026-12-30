@@ -752,6 +752,16 @@ impl<R: RawMail> MailSource for AppleMail<R> {
         self.scan_assigned(scan, loopback, deadline)
     }
 
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_open(
+        &mut self,
+        open: super::assigned::open::Open,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> super::assigned::open::OpenResult {
+        self.open_assigned(open, loopback, deadline)
+    }
+
     #[cfg(test)]
     fn assigned_check(
         &mut self,

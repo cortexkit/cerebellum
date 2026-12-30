@@ -5,6 +5,7 @@ use crate::mail_address::{
     PAGE_SIZE, SCAN_LIMIT,
 };
 
+mod open;
 mod time;
 
 const _: fn() = || {
