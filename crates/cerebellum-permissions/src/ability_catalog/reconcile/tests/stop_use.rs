@@ -113,6 +113,45 @@ async fn an_empty_catalog_stops_use_but_waits_a_minute_on_the_same_route_to_remo
 }
 
 #[tokio::test]
+async fn a_missing_active_member_is_not_confirmation_of_an_empty_catalog() {
+    let home = Home::new();
+    let install = home.load();
+    install.set_host_reviewed(true);
+    let (bytes, pin) = selectable(ROOT, "1.0.0", "root");
+    run(&install, &active(1, "old", &[pin], vec![bytes]), "install")
+        .await
+        .unwrap();
+    let agents = ["agent", "other"];
+    for agent in agents {
+        seed(&install, row(&install, agent).0);
+    }
+    install.events.drain_queued_access_changes();
+
+    // The catalog sends an explicit null when nothing is active. Repeating
+    // an incomplete answer after the usual delay must not make it complete.
+    let mut reply = view(2, Value::Null, vec![], &[]);
+    assert_eq!(
+        reply.as_object_mut().unwrap().remove("active"),
+        Some(Value::Null)
+    );
+    let incomplete = Route::new(reply, vec![]);
+    let first = run(&install, &incomplete, "first").await;
+    tokio::time::pause();
+    tokio::time::advance(EMPTY_CONFIRMATION_DELAY + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let second = run(&install, &incomplete, "again").await;
+    assert_eq!(incomplete.methods(), [INSTALL, INSTALL]);
+    assert_eq!(first.unwrap_err().code, MALFORMED);
+    assert_eq!(second.unwrap_err().code, MALFORMED);
+    assert!(install.installed(ROOT));
+    for agent in agents {
+        let saved = install.grants.snapshot(agent, ROOT).unwrap().row;
+        assert!(saved.is_some(), "{agent}");
+    }
+    assert!(install.events.drain_queued_access_changes().is_empty());
+}
+
+#[tokio::test]
 async fn a_nonempty_catalog_restores_use_even_when_its_update_cannot_be_applied() {
     for stale in [false, true] {
         let home = Home::new();

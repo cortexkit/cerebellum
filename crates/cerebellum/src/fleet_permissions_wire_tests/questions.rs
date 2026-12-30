@@ -128,21 +128,21 @@ async fn an_answer_to_a_question_from_before_the_watch_was_lost_counts_for_nothi
 #[tokio::test(start_paused = true)]
 async fn a_new_watch_replaces_the_invalid_question_without_waiting_a_minute() {
     let desk = restored().await;
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     let first = last_name(&desk);
     assert_eq!(questions(&desk).len(), 1);
 
     desk.devices.go_silent();
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     assert_eq!(questions(&desk).len(), 1, "no replay while disconnected");
     desk.devices.say(|_| {});
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     assert_eq!(questions(&desk).len(), 2, "request a fresh replay at once");
     let second = last_name(&desk);
     assert_ne!(second, first);
     assert!(!ends_the_pause(&desk, Some(&first)).await);
 
-    desk.outbox(false).await;
+    desk.run_outbox(false).await;
     assert_eq!(questions(&desk).len(), 2, "do not restart an active replay");
     assert!(ends_the_pause(&desk, Some(&second)).await);
 }

@@ -51,7 +51,7 @@ pub(super) const NO_CHATS: &str = "No chats yet.";
 /// sender whose address is a name can't be taken for a contact.
 pub(super) const NO_MATCHING_CONTACT: &str = "No matching contact";
 /// The option covering every chat, as the Messages helper labels it.
-pub(crate) const ALL_CHATS: &str = "All chats";
+pub const ALL_CHATS: &str = "All chats";
 
 /// The only option a turn-on card offers for a store with an id covering
 /// everything.
