@@ -138,9 +138,24 @@ async fn k4_quiet_retries_recover_a_failed_first_write_and_a_failed_access() {
     assert_eq!(peer.count(ACK), 0);
     rig.store.fail_first_mail_limits_write(false);
     peer.access(B, access(1, 1, true, "unknown", 0));
-    tokio::time::advance(RETRY_DELAY + CHECK_READ_BUDGET).await;
-    rig.confirmed(A, 1).await;
-    rig.confirmed(B, 1).await;
+    // A failed try is counted before its next one is planned. If the time moves in
+    // between, that next one lies ahead again, so move the time until both are done.
+    let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    while ![A, B]
+        .iter()
+        .all(|owner| rig.store.mail_ack_confirmed_for_test(owner, 1))
+    {
+        assert!(std::time::Instant::now() < end, "no retry succeeded");
+        tokio::time::advance(RETRY_DELAY + CHECK_READ_BUDGET).await;
+        let tried = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < tried
+            && ![A, B]
+                .iter()
+                .all(|owner| rig.store.mail_ack_confirmed_for_test(owner, 1))
+        {
+            tokio::task::yield_now().await;
+        }
+    }
     assert_eq!(peer.count(RESTRICTIONS), 1);
     assert_eq!(peer.count(ACK), 2);
 }

@@ -801,7 +801,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         marked_rules: &MarkedRules,
         services: &Services,
     ) -> Outcome {
-        if let Err(refusal) = self.check_before_commit(context, sender) {
+        if let Err(refusal) = self.check_before_commit(Some(context), sender) {
             return self.give_up(refusal);
         }
         let cutoff = self.commit_cutoff();

@@ -433,7 +433,7 @@ impl CommandMessage {
                 Command::Send => work.issue_save_before_send(),
                 Command::CreateDraft => Ok(()),
             })
-            .and_then(|()| work.check_before_commit(sender))
+            .and_then(|()| work.check_before_commit(None, sender))
             .map_err(why)
     }
 

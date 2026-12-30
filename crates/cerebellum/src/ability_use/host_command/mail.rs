@@ -938,10 +938,18 @@ impl<A: Adapter, K: Kind> Work<A, K> {
 
     /// The last look at the message before the committed Save or Send. The
     /// signature comes last, because Mail may change it by itself.
-    fn check_before_commit(&mut self, context: &Context, sender: &Sender) -> Result<(), Refusal> {
-        context.check_question(self.commit_cutoff(), true)?;
+    ///
+    /// Only the desk check, which owns its test messages, has no `context`.
+    fn check_before_commit(
+        &mut self,
+        context: Option<&Context>,
+        sender: &Sender,
+    ) -> Result<(), Refusal> {
+        let allowed =
+            |cutoff| context.map_or(Ok(()), |context| context.check_question(cutoff, true));
+        allowed(self.commit_cutoff())?;
         self.read_back(sender)?;
-        context.check_question(self.commit_cutoff(), true)?;
+        allowed(self.commit_cutoff())?;
         self.check_signature()
     }
 
@@ -960,7 +968,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         sender: &Sender,
         mark: authority::AuthorizedCommit,
     ) -> Outcome {
-        if let Err(refusal) = self.check_before_commit(context, sender) {
+        if let Err(refusal) = self.check_before_commit(Some(context), sender) {
             return self.give_up(refusal);
         }
         let issue = match tokio::runtime::Handle::current()
