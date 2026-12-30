@@ -490,6 +490,8 @@ async fn mail_address_miss_on_an_attended_route_points_to_settings_without_a_car
         return;
     }
     let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    // The registry knows of no limit, so what's missing is the permission.
+    fixture.store().enable_unrestricted_mail_fixture(AGENT);
     fixture.head();
     let (kind, reply) = fixture
         .call(

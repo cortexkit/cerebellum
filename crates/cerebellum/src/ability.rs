@@ -344,7 +344,7 @@ impl AbilityPlane {
             && matches!(token, Token::Calendar | Token::Reminders)
     }
 
-    #[cfg(any(test, feature = "desk-probe"))]
+    #[cfg(any(test, all(feature = "desk-probe", unix)))]
     pub(crate) async fn read_guarded(
         &self,
         gate: Arc<dyn AbilityCall>,
