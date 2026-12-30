@@ -1,6 +1,9 @@
 //! What is known about a Fonso after its deletion, also in a later start.
 
 use super::*;
+use crate::agent_grants::{AppApproval, GrantSubject};
+use crate::computer_grants::{ConsentContext, GrantCaller, GrantNeed, SignedByFixtureTeam};
+use crate::CancelHandle;
 
 fn file(home: &Home) -> PathBuf {
     home.0.join("journal").join(ENDED_FILE)
@@ -17,21 +20,38 @@ fn remembered(home: &Home) -> Vec<String> {
 
 /// Whether "Signed apps don't ask" may still save an app for this Fonso. Each
 /// call asks for an app that nobody has asked for yet.
-fn setting_saves_an_app(planes: &Planes, agent: &str) -> bool {
+async fn setting_saves_an_app(planes: &Planes, agent: &str) -> bool {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let app = format!("com.example.app{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let grants = planes.management.agent_grants();
-    grants.apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
-    let mut row: AgentGrant = serde_json::from_value(app_row(agent)).unwrap();
-    row.subject = crate::agent_grants::GrantSubject::App(app);
-    row.card_ref = Some(crate::agent_grants::SETTING_APP_APPROVAL.into());
-    grants
-        .issue_from_app_setting(row, grants.now_ms())
-        .is_ok_and(|saved| saved)
+    grants.apply_app_approval(AppApproval::SignedApps);
+    let caller = GrantCaller::new("fixture-conversation".into(), agent.into(), true);
+    let mut context = ConsentContext::without_carrier(caller);
+    context.approvals.signed_apps = true;
+    let need = GrantNeed::App {
+        bundle_identity: app.clone(),
+        display_name: "Fixture App".into(),
+        code: Arc::new(SignedByFixtureTeam),
+    };
+    let admitted = planes
+        .management
+        .apps
+        .computer_grants()
+        .require(&need, &context, &CancelHandle::pending())
+        .await
+        .is_ok();
+    let subject = GrantSubject::App(app);
+    let saved = grants
+        .live_rows(Some(agent), grants.now_ms())
+        .unwrap()
+        .iter()
+        .any(|row| row.subject == subject && row.setting_issued());
+    assert_eq!(admitted, saved);
+    saved
 }
 
 async fn assert_gets_nothing_new(planes: &Planes, agent: &str) {
-    assert!(!setting_saves_an_app(planes, agent));
+    assert!(!setting_saves_an_app(planes, agent).await);
     let mut identity = tool_identity();
     identity.agent_project_id = agent.into();
     assert!(!planes
@@ -65,7 +85,7 @@ async fn deleted_fonso_gets_nothing_after_a_restart_without_agents_and_projects(
 
     let planes = home.start();
     assert_gets_nothing_new(&planes, GONE).await;
-    assert!(setting_saves_an_app(&planes, OTHER));
+    assert!(setting_saves_an_app(&planes, OTHER).await);
     let mut identity = tool_identity();
     identity.agent_project_id = OTHER.into();
     assert!(planes
@@ -150,7 +170,7 @@ async fn damaged_file_counts_as_empty_and_is_written_again() {
         fs::write(file(&home), damaged).unwrap();
         let planes = home.start();
         assert!(!planes.deleted_fonsos.has_ended(OTHER), "{damaged}");
-        assert!(setting_saves_an_app(&planes, OTHER), "{damaged}");
+        assert!(setting_saves_an_app(&planes, OTHER).await, "{damaged}");
         sweep(&planes, &Entorhinal::with_gone(false)).await;
         assert_eq!(remembered(&home), [GONE], "{damaged}");
     }
@@ -168,7 +188,7 @@ async fn file_of_a_newer_version_stays_as_it_is() {
     // The removal and this run's memory work without the file.
     assert_eq!(home.files_naming(GONE), Vec::<String>::new());
     assert_gets_nothing_new(&planes, GONE).await;
-    assert!(setting_saves_an_app(&planes, OTHER));
+    assert!(setting_saves_an_app(&planes, OTHER).await);
     sweep(&planes, &entorhinal).await;
     assert_eq!(entorhinal.count("agent.resolve"), 1);
 }
@@ -200,7 +220,7 @@ async fn list_alone_never_stops_a_living_fonso() {
         sweep(&planes, &entorhinal).await;
         assert!(!planes.deleted_fonsos.has_ended(GONE), "{case}");
         assert!(!file(&home).exists(), "{case}");
-        assert!(setting_saves_an_app(&planes, GONE), "{case}");
+        assert!(setting_saves_an_app(&planes, GONE).await, "{case}");
     }
 }
 
@@ -229,7 +249,7 @@ async fn fonso_that_lives_again_is_taken_out_when_asked_about_exactly_it() {
     assert_eq!(remembered(&home), Vec::<String>::new());
     for planes in [planes, home.start()] {
         assert!(!planes.deleted_fonsos.has_ended(GONE));
-        assert!(setting_saves_an_app(&planes, GONE));
+        assert!(setting_saves_an_app(&planes, GONE).await);
         add_rule(&planes, GONE, Effect::Allow).await.unwrap();
     }
 }
