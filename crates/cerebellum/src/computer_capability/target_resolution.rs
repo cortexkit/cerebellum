@@ -382,7 +382,12 @@ mod name_match_tests {
         let whatsapp = app("\u{200e}WhatsApp", "net.whatsapp.WhatsApp", 5);
         for wanted in ["WhatsApp", "whatsapp ", "\u{200e}WhatsApp"] {
             assert_eq!(
-                match_target_name(TargetSyntax::Bundle, wanted, &[whatsapp.clone()]).unwrap(),
+                match_target_name(
+                    TargetSyntax::Bundle,
+                    wanted,
+                    std::slice::from_ref(&whatsapp)
+                )
+                .unwrap(),
                 "net.whatsapp.WhatsApp",
                 "{wanted:?}"
             );
