@@ -294,7 +294,7 @@ impl Limits {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support", feature = "desk-probe"))]
     pub(super) fn admit(
         &mut self,
         permit: Permit,

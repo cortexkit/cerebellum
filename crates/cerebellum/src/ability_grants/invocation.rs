@@ -82,7 +82,9 @@ pub(crate) struct InvocationGuard {
 }
 
 impl InvocationGuard {
-    #[cfg(any(test, feature = "desk-probe"))]
+    /// Bind without asking the registry, which only the unrestricted fixture allows
+    /// for a call that could read Mail.
+    #[cfg(any(test, feature = "test-support", feature = "desk-probe"))]
     pub(crate) fn bind(
         store: &Arc<AbilityGrants>,
         row: &GrantRow,

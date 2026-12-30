@@ -143,7 +143,7 @@ impl Reader<'_> {
         let mut state = questions.state(self.next_question()).await?;
         if state == State::NotAskedYet {
             let end = self.last_question_end();
-            if questions.ask_permission(end).await? {
+            if questions.ask_permission_and_wait(end).await? {
                 state = questions.state(self.next_question()).await?;
             }
         }
