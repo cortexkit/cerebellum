@@ -10,7 +10,7 @@ use cerebellum_ability::notes::{
     change_field, read_field, AddedAs, Change, ChangeResult, DeskError, ListKind, NotesDesk,
     PlanError, UNNAMED_FIELD,
 };
-use cerebellum_macos::apple_notes::{self, Container, Folder, NotesError, NotesProcess};
+use cerebellum_macos::apple_notes::{self, Container, NotesError, NotesProcess, NotesWords};
 
 use super::desk::NativeDesk;
 
@@ -247,7 +247,8 @@ impl Kit {
             selected,
             format!("{} ms", started.elapsed().as_millis()),
         );
-        let mut desk = NativeDesk(&notes);
+        let words = NotesWords::read()?;
+        let mut desk = NativeDesk(&notes, &words);
         let shown = desk.shown(wait());
         let plain = notes.plaintext(&first, wait())?;
         report.result(
@@ -298,7 +299,7 @@ impl Kit {
         let after = desk.position(wait()).ok().flatten();
         let bold_preserved = field_styles(&mut desk, &rich, "bold-updated").is_some_and(|s| {
             s.iter()
-                .any(|(_, value)| value.to_ascii_lowercase().contains("bold"))
+                .any(|(_, value)| value.contains("Bold") || value.contains("Emphasized"))
         });
         report.result(
             "Replacement in bold text after emoji",
@@ -677,11 +678,18 @@ impl Kit {
         for folder in self.folders.iter().rev() {
             // A folder name is not ownership. Even an owned folder must be
             // left alone if a note or folder was put in it during the run.
-            let inside = notes.note_flags(Some(folder), wait()).map(|n| n.len());
-            let below = notes
-                .folders(Some(&Container::Folder(folder.clone())), wait())
-                .map(|rows| rows.len());
-            let empty = matches!((&inside, &below), (Ok(0), Ok(0)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (inside, below, empty) = loop {
+                let inside = notes.note_flags(Some(folder), wait()).map(|n| n.len());
+                let below = notes
+                    .folders(Some(&Container::Folder(folder.clone())), wait())
+                    .map(|rows| rows.len());
+                let empty = matches!((&inside, &below), (Ok(0), Ok(0)));
+                if empty || Instant::now() >= deadline {
+                    break (inside, below, empty);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            };
             let deleted = if empty {
                 notes.delete_fixture_folder(folder, wait())
             } else {
@@ -719,14 +727,8 @@ fn wait() -> Instant {
     Instant::now() + Duration::from_secs(8)
 }
 
-fn trash_name(folder: &Folder) -> bool {
-    matches!(
-        folder.name.as_str(),
-        "Recently Deleted" | "Zuletzt gelöscht"
-    )
-}
-
 fn inventory(notes: &NotesProcess) -> Result<Container, Failed> {
+    let words = NotesWords::read()?;
     let mut accounts = notes.accounts(wait())?;
     if accounts.len() != 1 {
         return Err(Failed::UnsafeInventory);
@@ -749,7 +751,7 @@ fn inventory(notes: &NotesProcess) -> Result<Container, Failed> {
         for flag in notes.note_flags(Some(&folder.id), wait())? {
             // A live folder can have the same localized name. Require the
             // deleted-note behavior as well before excluding an id.
-            if !trash_name(&folder)
+            if !words.is_recently_deleted(&folder.name)
                 || !matches!(
                     notes.note_container(&flag.id, wait()),
                     Ok(None) | Err(NotesError::Reply(-1728))
@@ -875,7 +877,10 @@ fn measure_items(
 /// Where Notes says a deleted note is, and whether its own word for that folder,
 /// in whatever language, names the same one.
 fn deleted_folder(notes: &NotesProcess, id: &str) -> (bool, String) {
-    let names = trash_names();
+    let words = match NotesWords::read() {
+        Ok(words) => words,
+        Err(error) => return (false, format!("Notes' own words: {error:?}")),
+    };
     let container = notes.note_container(id, wait());
     let accounts = notes.accounts(wait()).unwrap_or_default();
     let mut top = Vec::new();
@@ -886,14 +891,16 @@ fn deleted_folder(notes: &NotesProcess, id: &str) -> (bool, String) {
                 .unwrap_or_default(),
         );
     }
-    let named: Vec<_> = top.iter().filter(|f| names.contains(&f.name)).collect();
+    let named: Vec<_> = top
+        .iter()
+        .filter(|f| words.is_recently_deleted(&f.name))
+        .collect();
     let same = matches!(&container, Ok(Some(Container::Folder(id)))
         if named.len() == 1 && named[0].id == *id);
     (
         same,
         format!(
-            "{} names known; {} top folders, named {:?}; same folder {same}; container {}",
-            names.len(),
+            "{} top folders, named {:?}; same folder {same}; container {}",
             top.len(),
             named.iter().map(|f| &f.name).collect::<Vec<_>>(),
             match &container {
@@ -904,25 +911,6 @@ fn deleted_folder(notes: &NotesProcess, id: &str) -> (bool, String) {
             }
         ),
     )
-}
-
-/// Notes' own word for "Recently Deleted" in every language it speaks.
-fn trash_names() -> HashSet<String> {
-    let table =
-        "/System/Library/PrivateFrameworks/NotesShared.framework/Resources/Localizable.loctable";
-    Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-", table])
-        .output()
-        .ok()
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
-        .and_then(|table| table.as_object().cloned())
-        .map(|table| {
-            table
-                .values()
-                .filter_map(|words| Some(words.get("Recently Deleted")?.as_str()?.to_owned()))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn deleted_answers(notes: &NotesProcess, id: &str) -> (bool, String) {

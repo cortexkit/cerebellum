@@ -153,6 +153,11 @@ fn in_field<D: NotesDesk, T>(
     let deadline = desk.now() + FIELD_TIME;
     let prior = remembered.as_ref();
     let result = poll_field(desk, id, &text, prior, already_selected, deadline)
+        // An answer that was still open when the time ended says nothing else.
+        .map_err(|error| match error {
+            DeskError::Unavailable if desk.now() >= deadline => DeskError::FieldNotFound,
+            error => error,
+        })
         .and_then(|shown| work(desk, shown, already_selected));
     restore(desk, id, &selection, remembered, already_selected);
     result

@@ -3,6 +3,7 @@
 mod events;
 mod field;
 mod wire;
+mod words;
 
 use std::cell::Cell;
 use std::path::Path;
@@ -17,6 +18,7 @@ pub use crate::apple_events::open_events_for_attended_check;
 pub use crate::apple_events::open_events_for_module;
 pub use events::{Account, Container, Folder, NoteFacts, NoteFlag};
 pub use field::{Attachment, Field, FieldElement, Run};
+pub use words::NotesWords;
 
 pub const BUNDLE: &str = "com.apple.Notes";
 const REQUIREMENT: &str = "identifier \"com.apple.Notes\" and anchor apple";

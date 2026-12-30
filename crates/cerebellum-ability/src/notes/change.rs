@@ -46,18 +46,17 @@ pub fn plan_change(field: &Field, change: Change<'_>) -> Result<EditPlan, PlanEr
             if text.is_empty() {
                 return Err(PlanError::EmptyChange);
             }
-            let newline = !field.text.is_empty() && !field.text.ends_with('\n');
-            let replacement = if newline {
-                format!("\n{text}")
-            } else {
+            // Notes can end every text with a break. New text goes before that
+            // one, so it continues the last paragraph's list as if typed there.
+            let body = field.text.strip_suffix('\n').unwrap_or(&field.text);
+            let empty_line = body.is_empty() || body.ends_with('\n');
+            let replacement = if empty_line {
                 text.to_owned()
+            } else {
+                format!("\n{text}")
             };
-            (
-                field.text.len(),
-                field.text.len(),
-                replacement,
-                Some(usize::from(newline)),
-            )
+            let at = body.len();
+            (at, at, replacement, Some(usize::from(!empty_line)))
         }
         Change::Replace { old, new } => {
             if old.is_empty() {
@@ -99,36 +98,18 @@ pub fn plan_change(field: &Field, change: Change<'_>) -> Result<EditPlan, PlanEr
 
     let mut expected_text = field.text.clone();
     expected_text.replace_range(start..end, &replacement);
-    let mut expected_runs = Vec::new();
-    for r in &field.runs {
-        push_run(
-            &mut expected_runs,
-            r.range.start,
-            run_end(r).min(range.start),
-            &r.format,
-        );
-        let suffix = r.range.start.max(after);
-        if suffix < run_end(r) {
-            push_run(
-                &mut expected_runs,
-                range.start + inserted + (suffix - after),
-                range.start + inserted + (run_end(r) - after),
-                &r.format,
-            );
-        }
-    }
-
     let mut added_as = AddedAs::Text;
     let mut new_list_items = Vec::new();
-    // At a paragraph end the last character can be a separator. Use the
-    // paragraph's content, not the separator's formatting, when it has any.
-    let previous = field.text[..start]
-        .strip_suffix('\n')
-        .unwrap_or(&field.text[..start]);
-    let list_at = if range.len != 0 {
-        Some(start)
+    let mut new_item = None;
+    // Added text continues the paragraph before it. In an empty line, that line's
+    // own break says whether it's a list item.
+    let list_at = if range.len != 0 || item_start == Some(0) {
+        Some(start).filter(|start| *start < field.text.len())
     } else {
-        previous.char_indices().next_back().map(|(i, _)| i)
+        field.text[..start]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
     };
     if let Some(byte) = list_at {
         let from = units(&field.text[..byte]);
@@ -157,7 +138,39 @@ pub fn plan_change(field: &Field, change: Change<'_>) -> Result<EditPlan, PlanEr
                     }
                     offset += units(line);
                 }
+                new_item = Some(expected);
             }
+        }
+    }
+    // Behind an added break, the rest of the old paragraph is the end of a new one:
+    // it takes that one's list item, and the break after it, which nobody sees, can
+    // take any format of the new paragraph.
+    let paragraph = after + units(field.text[end..].split('\n').next().unwrap_or_default());
+    let splits = replacement.contains('\n');
+    let mut expected_runs = Vec::new();
+    for r in &field.runs {
+        push_run(
+            &mut expected_runs,
+            r.range.start,
+            run_end(r).min(range.start),
+            &r.format,
+        );
+        let mut suffix = |from: usize, to: usize, format: &Format| {
+            let (from, to) = (r.range.start.max(from), run_end(r).min(to));
+            if from < to {
+                let moved = |at| range.start + inserted + (at - after);
+                push_run(&mut expected_runs, moved(from), moved(to), format);
+            }
+        };
+        if splits {
+            let mut format = r.format.clone();
+            if new_item.is_some() {
+                format.list.clone_from(&new_item);
+            }
+            suffix(after, paragraph, &format);
+            suffix(paragraph + 1, total, &r.format);
+        } else {
+            suffix(after, total, &r.format);
         }
     }
     Ok(EditPlan {

@@ -4,13 +4,13 @@ use cerebellum_ability::notes::{
     Attachment, DeskError, EditPlan, Field, Format, ListItem, ListKind, NotesDesk, Position, Run,
     Shown, TextRange,
 };
-use cerebellum_macos::apple_notes::{FieldElement, NotesError, NotesProcess};
+use cerebellum_macos::apple_notes::{FieldElement, NotesError, NotesProcess, NotesWords};
 use cerebellum_macos::{
     focused_application_pid, frontmost_process_id, seconds_since_last_deliberate_input,
     EventSourceStateTable,
 };
 
-pub(super) struct NativeDesk<'a>(pub &'a NotesProcess);
+pub(super) struct NativeDesk<'a>(pub &'a NotesProcess, pub &'a NotesWords);
 
 impl NotesDesk for NativeDesk<'_> {
     type Element = FieldElement;
@@ -57,14 +57,15 @@ impl NotesDesk for NativeDesk<'_> {
                 .runs
                 .into_iter()
                 .map(|run| {
-                    let button = run
+                    let has_button = run
                         .attachment
                         .as_ref()
-                        .filter(|attachment| attachment.role.as_deref() == Some("AXButton"));
+                        .is_some_and(|attachment| attachment.role.as_deref() == Some("AXButton"));
                     let list = list(
+                        self.1,
                         run.list_prefix.as_deref(),
                         run.list_level,
-                        button.map(|button| button.selected),
+                        has_button,
                     );
                     // The checklist's button is a control for the item, not
                     // an attachment embedded in the edited text.
@@ -80,11 +81,9 @@ impl NotesDesk for NativeDesk<'_> {
                             style_name: run.style_name,
                             list,
                             attachment: attachment.map(|a| Attachment {
-                                kind: a
-                                    .subrole
-                                    .or(a.role)
-                                    .or(a.kind_description)
-                                    .unwrap_or_else(|| "unknown".into()),
+                                kind: [a.role, a.subrole, a.kind_description]
+                                    .map(Option::unwrap_or_default)
+                                    .join("/"),
                                 cells: a.cells,
                             }),
                             appearance: run.appearance,
@@ -148,25 +147,25 @@ fn range((start, len): (usize, usize)) -> TextRange {
     TextRange { start, len }
 }
 
-/// `checkbox` is the button that Notes puts before a checklist item, with its
-/// state. Notes words the item's mark in the app's language, so it can't tell.
 fn list(
+    words: &NotesWords,
     prefix: Option<&str>,
     level: Option<u32>,
-    checkbox: Option<Option<bool>>,
+    has_button: bool,
 ) -> Option<ListItem> {
     let prefix = prefix.map(str::trim);
     if prefix.is_none() && level.is_none() {
         return None;
     }
-    let (kind, checked) = match (checkbox, prefix) {
-        (Some(Some(checked)), Some(_)) => (ListKind::Checklist, Some(checked)),
-        (Some(_), _) => (ListKind::Unknown, None),
-        (None, Some("•" | "◦" | "▪" | "-" | "–")) => (ListKind::Bulleted, None),
-        (None, Some(prefix)) if prefix.trim_end_matches(['.', ')']).parse::<u32>().is_ok() => {
+    let ticked = prefix.and_then(|prefix| words.is_ticked(prefix));
+    let (kind, checked) = match prefix {
+        _ if ticked.is_some() => (ListKind::Checklist, ticked),
+        _ if has_button => (ListKind::Unknown, None),
+        Some("•" | "◦" | "▪" | "-" | "–") => (ListKind::Bulleted, None),
+        Some(prefix) if prefix.trim_end_matches(['.', ')']).parse::<u32>().is_ok() => {
             (ListKind::Numbered, None)
         }
-        (None, _) => (ListKind::Unknown, None),
+        _ => (ListKind::Unknown, None),
     };
     Some(ListItem {
         kind,

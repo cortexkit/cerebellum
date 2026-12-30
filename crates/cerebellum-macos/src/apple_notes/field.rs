@@ -47,8 +47,6 @@ pub struct Attachment {
     pub role: Option<String>,
     pub subrole: Option<String>,
     pub kind_description: Option<String>,
-    /// Whether a button counts as on. Only read for buttons.
-    pub selected: Option<bool>,
     pub cells: Option<Vec<Vec<String>>>,
 }
 
@@ -242,17 +240,6 @@ fn attr_text(value: &CFType) -> Option<String> {
     value.downcast_ref::<CFString>().map(ToString::to_string)
 }
 
-fn attr_bool(value: &CFType) -> Option<bool> {
-    if let Some(value) = value.downcast_ref::<CFBoolean>() {
-        return Some(value.as_bool());
-    }
-    match value.downcast_ref::<CFNumber>()?.as_i32()? {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
-}
-
 fn appearance(value: &CFType, depth: usize) -> Option<String> {
     if let Some(text) = attr_text(value) {
         return Some(text);
@@ -278,12 +265,18 @@ fn appearance(value: &CFType, depth: usize) -> Option<String> {
             .collect();
     }
     let desc = ax_actions::attribute_description(value)?;
-    // CF's descriptions can start with the local allocation's address.
-    Some(
-        desc.split_once("> [")
-            .map_or(desc.as_str(), |(_, body)| body)
-            .to_owned(),
-    )
+    Some(without_addresses(&desc))
+}
+
+/// A CF description names the address of each object in it, which differs between
+/// two readings of the same text.
+fn without_addresses(description: &str) -> String {
+    let mut parts = description.split("0x");
+    let mut rest = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        rest.push_str(part.trim_start_matches(|c: char| c.is_ascii_hexdigit()));
+    }
+    rest
 }
 
 fn read_attachment(
@@ -294,7 +287,6 @@ fn read_attachment(
         role: None,
         subrole: None,
         kind_description: None,
-        selected: None,
         cells: None,
     };
     if let Some(element) = element {
@@ -302,10 +294,6 @@ fn read_attachment(
         attachment.role = element_string(&element, "AXRole")?;
         attachment.subrole = element_string(&element, "AXSubrole")?;
         attachment.kind_description = element_string(&element, "AXRoleDescription")?;
-        if attachment.role.as_deref() == Some("AXButton") {
-            attachment.selected = ax_actions::element_attribute(&element, "AXSelected")?
-                .and_then(|value| attr_bool(&value));
-        }
         let mut tables = Vec::new();
         if attachment.role.as_deref() == Some("AXTable") {
             tables.push(element);

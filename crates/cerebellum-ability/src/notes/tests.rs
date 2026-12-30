@@ -67,7 +67,9 @@ fn append_and_replace_table() {
     for (text, change, expected) in [
         ("", Change::Append("a"), "a"),
         ("tail", Change::Append("a"), "tail\na"),
-        ("tail\n", Change::Append("a"), "tail\na"),
+        ("tail\n", Change::Append("a"), "tail\na\n"),
+        ("tail\n\n", Change::Append("a"), "tail\na\n"),
+        ("\n", Change::Append("a"), "a\n"),
         (
             "a\u{fffc}b",
             Change::Replace { old: "b", new: "c" },
@@ -130,6 +132,70 @@ fn appending_to_a_checked_list_adds_an_unchecked_item() {
     assert!(planned.matches(&after));
     after.runs[1].format.list = Some(list);
     assert!(!planned.matches(&after));
+}
+
+/// `texts` one after another, each a run with its tick, or without a list.
+fn listed(texts: &[(&str, Option<bool>)]) -> Field {
+    let mut start = 0;
+    let mut note = field("", None);
+    for (text, ticked) in texts {
+        note.text.push_str(text);
+        let len = text.encode_utf16().count();
+        note.runs.push(Run {
+            range: TextRange { start, len },
+            format: Format {
+                list: ticked.map(|ticked| ListItem {
+                    kind: ListKind::Checklist,
+                    level: Some(0),
+                    checked: Some(ticked),
+                }),
+                ..Format::default()
+            },
+        });
+        start += len;
+    }
+    note
+}
+
+#[test]
+fn an_item_added_behind_a_ticked_one_takes_the_rest_of_its_paragraph() {
+    let ticked = listed(&[("milk\n", Some(true))]);
+    let planned = plan_change(&ticked, Change::Append("bread")).unwrap();
+    assert_eq!(planned.added_as, AddedAs::UncheckedItem);
+    assert!(planned.matches(&listed(&[("milk\n", Some(true)), ("bread\n", Some(false))])));
+    assert!(!planned.matches(&listed(&[("milk\nbread\n", Some(true))])));
+    assert!(!planned.matches(&listed(&[
+        ("milk\n", Some(false)),
+        ("bread\n", Some(false))
+    ])));
+    assert!(!planned.matches(&listed(&[("milk\n", Some(true)), ("bread\n", None)])));
+
+    let split = Change::Replace {
+        old: "milk",
+        new: "milk\nrye",
+    };
+    let planned = plan_change(&listed(&[("milk bread\napples\n", Some(true))]), split).unwrap();
+    assert!(planned.matches(&listed(&[
+        ("milk\n", Some(true)),
+        ("rye bread\n", Some(false)),
+        ("apples\n", Some(true)),
+    ])));
+    // The next item stays as it was.
+    assert!(!planned.matches(&listed(&[
+        ("milk\n", Some(true)),
+        ("rye bread\napples\n", Some(false)),
+    ])));
+}
+
+#[test]
+fn text_added_in_an_empty_line_is_an_item_only_if_that_line_is_one() {
+    for (line, added_as) in [(None, AddedAs::Text), (Some(false), AddedAs::UncheckedItem)] {
+        let note = listed(&[("milk\n", Some(true)), ("\n", line)]);
+        let planned = plan_change(&note, Change::Append("bread")).unwrap();
+        assert_eq!(planned.added_as, added_as);
+        assert!(planned.expected_text == "milk\nbread\n");
+        assert!(planned.matches(&listed(&[("milk\n", Some(true)), ("bread\n", line)])));
+    }
 }
 
 struct Fake {

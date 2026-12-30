@@ -96,6 +96,13 @@ func describeItems(_ root: AXUIElement) -> Bool {
     return !items.isEmpty
 }
 
+/// Notes' own words for an item without a tick, in every language.
+let unticked: Set<String> = {
+    let path = "/System/Applications/Notes.app/Contents/Resources/Localizable.loctable"
+    let table = NSDictionary(contentsOfFile: path) as? [String: Any] ?? [:]
+    return Set(table.values.compactMap { ($0 as? [String: Any])?["checklist item, incomplete"] as? String })
+}()
+
 func tick(_ root: AXUIElement) -> Bool {
     guard let editor = shoppingField(root), let text = string(editor, "AXValue") else { return false }
     var range = CFRange(location: 0, length: text.utf16.count)
@@ -105,11 +112,10 @@ func tick(_ root: AXUIElement) -> Bool {
           let attributes = answer as? NSAttributedString else { return false }
     var unchecked: AXUIElement?
     attributes.enumerateAttributes(in: NSRange(location: 0, length: attributes.length)) { dict, _, stop in
-        // The mark's words come in the app's language, so take the button's state.
-        if dict[NSAttributedString.Key("AXListItemPrefix")] != nil,
+        if let mark = dict[NSAttributedString.Key("AXListItemPrefix")],
+           unticked.contains((mark as? NSAttributedString)?.string.trimmingCharacters(in: .whitespaces) ?? "\(mark)"),
            let attachment = dict[NSAttributedString.Key("AXAttachment")],
-           let button = element(attachment as CFTypeRef), string(button, "AXRole") == "AXButton",
-           value(button, "AXSelected") as? Bool != true {
+           let button = element(attachment as CFTypeRef), string(button, "AXRole") == "AXButton" {
             unchecked = button
             stop.pointee = true
         }
