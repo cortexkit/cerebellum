@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
-use crate::agent_grants::{BrowserTarget, GrantHolder, GrantSubject};
+use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, MUTATE_DURABLE};
 use crate::cingulate_client::card::GrantCardRequest;
-use crate::cingulate_client::desk::{ConsentDesk, Ending};
+use crate::cingulate_client::desk::{ConsentDesk, Ending, UserBrowserGrant};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
+use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::wire::Record;
 use crate::management::ManagementPlane;
 use crate::test_support::live_call::inbound_call;
-use crate::website_grants::{BrowserGrantChoice, BrowserGrantSettlement, WebsiteAnswer};
+use crate::website_grants::{BrowserGrantChoice, BrowserGrantSettlement, WebsiteAnswer, Websites};
 use crate::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::json;
@@ -17,32 +18,198 @@ use serde_json::json;
 /// settle the answer as the in-call wait does. Returns the card's id.
 async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
     let facts = crate::test_support::head_website_facts("conversation", "test-agent");
-    let (_, question) = management
-        .websites
-        .open_browser_grant_on(
-            &facts,
-            vec!["http://127.0.0.1:53967".into()],
-            vec![HazardClass::CredentialFormSubmit],
-            None,
-            true,
-        )
+    let (live, _guard) = inbound_call(Some(&crate::computer_grants::tests::stamp("test-agent")));
+    answer_profile(
+        &management.websites,
+        &facts,
+        &live,
+        "http://127.0.0.1:53967",
+        vec![HazardClass::CredentialFormSubmit],
+        None,
+    )
+    .await
+}
+
+/// A separate consent service answers a real card. The test can then count
+/// just the requests made by the call it is exercising.
+pub(crate) async fn approve_site(
+    store: &Arc<AgentGrants>,
+    holder: &GrantHolder,
+    target: BrowserTarget,
+    origin: &str,
+    tier: u8,
+) -> AgentGrant {
+    use crate::permission_scope::{minting_holder, resolve_worker, WORKER_HOLDER};
+    let agent = holder.agent_id();
+    let stamp = match holder {
+        GrantHolder::Head { .. } => crate::computer_grants::tests::stamp(agent),
+        GrantHolder::Worker { scope_ref, .. } => {
+            let mut stamp = crate::cingulate_client::worker_vectors::worker_stamp();
+            stamp.scope_ref.clone_from(scope_ref);
+            stamp
+        }
+    };
+    let facts = crate::test_support::head_website_facts("setup", agent).with_scope(Some(stamp));
+    let worker = resolve_worker(&facts, async |_, _| {
+        let mut description = crate::permission_scope_dispatch::test_support::live_head();
+        description["scope"]["attributes"]["agent_id"] = json!(agent);
+        Some(description)
+    })
+    .await
+    .unwrap();
+    let id = WORKER_HOLDER
+        .scope(worker, async {
+            assert_eq!(minting_holder(&facts).as_ref(), Some(holder));
+            let (_, guard) = inbound_call(facts.scope.as_ref());
+            let live = LiveCall::from_accepted(
+                &facts,
+                &guard,
+                Arc::new(crate::computer_grants::AlwaysOpenRoute),
+            )
+            .unwrap();
+            match target {
+                BrowserTarget::AgentProfile => {
+                    let mut websites = Websites::isolated();
+                    websites.use_agent_grants(store.clone());
+                    answer_profile(&websites, &facts, &live, origin, vec![], Some(tier)).await
+                }
+                BrowserTarget::UserBrowser => {
+                    answer_chrome(store, &facts, &live, origin, tier).await
+                }
+            }
+        })
+        .await;
+    let row = store
+        .live_rows(Some(agent), store.now_ms())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.card_ref.as_ref() == Some(&id))
+        .unwrap();
+    assert_eq!(&row.holder, holder);
+    assert_eq!(row.subject, GrantSubject::Origin(origin.into()));
+    assert_eq!(row.browser_target, Some(target));
+    assert_eq!(row.max_level, tier);
+    assert!(row.expires_at_ms.is_some());
+    row
+}
+
+async fn answer_chrome(
+    store: &AgentGrants,
+    facts: &crate::AcceptedBindFacts,
+    live: &LiveCall,
+    origin: &str,
+    tier: u8,
+) -> String {
+    use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
+    use crate::website_access::WebsiteAccessOffer;
+    let offer = match tier {
+        2 => WebsiteAccessOffer::Browse,
+        3 => WebsiteAccessOffer::Edit,
+        4 => WebsiteAccessOffer::Full,
+        _ => panic!("no card offers this tier"),
+    };
+    let choice = BrowserGrantChoice::SiteThirtyMinutes;
+    let intent = UserBrowserGrant {
+        holder: crate::permission_scope::minting_holder(facts).unwrap(),
+        origin: origin.into(),
+        severity: offer.severity(),
+        hazards: offer.hazards().iter().copied().collect(),
+        first_insert_choices: Vec::new(),
+    };
+    let ids = vec![choice.option_id().to_string()];
+    let subject = encode(
+        &crate::cingulate_client::subject::user_browser_site(origin),
+        ids.clone(),
+        WebsiteGrantTerms {
+            severity: intent.severity,
+            hazards: intent.hazards.clone(),
+        },
+        false,
+    )
+    .unwrap();
+    let body = crate::user_browser::website_offer::requested_site_question(
+        origin,
+        tier,
+        &intent.hazards,
+        &[choice],
+    );
+    let card = GrantCardRequest::user_browser_site(
+        &body,
+        crate::user_browser::CONSENT_DEADLINE,
+        None,
+        None,
+    )
+    .unwrap();
+    let service = ScriptedCingulate::new().advertise_answer_uptime();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = format!(
+        "el_setup_{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    service.then(
+        "consent.request",
+        Reply::Result(json!({"elicitation_id":id})),
+    );
+    let desk = ConsentDesk::new(Arc::new(service));
+    let mut session = desk.session(live).await.unwrap();
+    let observed = desk
+        .begin_website_raise(live.session(), &subject, &ids, &intent, store)
+        .unwrap();
+    let raised = session
+        .raise_grant(card, &subject, store, true)
         .await
         .unwrap();
-    let question = question.expect("a recordable store offers a site grant");
+    assert_eq!(raised, id);
+    observed
+        .register(&desk.raised(&id).unwrap(), store)
+        .unwrap();
+    let current = desk.raised(&id).unwrap();
+    let lock = desk.settlement_lock(live.session());
+    let _hold = lock.lock().await;
+    assert!(desk
+        .settle_website(&current, &accepted(store, &id), store, false)
+        .unwrap());
+    id
+}
+
+fn accepted(store: &AgentGrants, id: &str) -> Record {
+    Record::parse(json!({"elicitation_id":id,"state":"answered",
+        "answered_choice_id":"allow_30m","answered_at_ms":store.now_ms(),
+        "answered_uptime_ms":store.accepted_uptime_ms()}))
+    .unwrap()
+    .received_at(store.arrival_uptime_ns())
+}
+
+async fn answer_profile(
+    websites: &Websites,
+    facts: &crate::AcceptedBindFacts,
+    live: &LiveCall,
+    origin: &str,
+    hazards: Vec<HazardClass>,
+    tier: Option<u8>,
+) -> String {
+    let (_, question) = websites
+        .open_browser_grant_on(facts, vec![origin.into()], hazards, tier, true)
+        .await
+        .unwrap();
+    let mut question = question.expect("a recordable store offers a site grant");
+    question
+        .pending
+        .bind_for_website_approval(&mut question.body, facts)
+        .unwrap();
     let service = ScriptedCingulate::new();
     service.then(
         "consent.request",
         Reply::Result(json!({"elicitation_id":question.ask_id})),
     );
     let desk = ConsentDesk::new(Arc::new(service));
-    let (live, _guard) = inbound_call(Some(&crate::computer_grants::tests::stamp("test-agent")));
+    let store = websites.unified_agent_grants().unwrap();
     let subject = question.pending.subject();
     let card =
         GrantCardRequest::website_access_in_advance(&question.body, question.deadline, None, None)
             .unwrap();
-    let mut session = desk.session(&live).await.unwrap();
-    let observed = management
-        .websites
+    let mut session = desk.session(live).await.unwrap();
+    let observed = websites
         .begin_agent_website(
             &desk,
             live.session(),
@@ -53,23 +220,16 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         .unwrap()
         .unwrap();
     let id = session
-        .raise_grant(card, &subject, management.agent_grants(), false)
+        .raise_grant(card, &subject, store, false)
         .await
         .unwrap();
-    management
-        .websites
+    websites
         .register_agent_website(&question.pending, desk.raised(&id).unwrap(), observed)
         .unwrap();
     // Accepted on this computer now, by the clock the grant store reads.
-    let store = management.agent_grants();
-    let record = Record::parse(json!({"elicitation_id":id,"state":"answered",
-        "answered_choice_id":"allow_30m","answered_at_ms":store.now_ms(),
-        "answered_uptime_ms":store.accepted_uptime_ms()}))
-    .unwrap()
-    .received_at(store.arrival_uptime_ns());
+    let record = accepted(store, &id);
     assert_eq!(
-        management
-            .websites
+        websites
             .settle_browser_grant_sync(
                 &question.ask_id,
                 Some(&Ending::Granted {

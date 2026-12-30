@@ -802,9 +802,9 @@ mod tests {
     mod website_writer;
     use super::*;
     use crate::agent_grants::{
-        AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
-        BrowserTarget, FilesystemAgentGrantStorage, GrantHolder, GrantSubject, GrantWriteDirection,
-        GrantWriteFailure, LegacyGrantSource, PendingGrantHealth,
+        browser_files::{BrowserFiles, GrantStorage},
+        AgentGrant, AgentGrantStorage, AgentGrants, BrowserTarget, FilesystemAgentGrantStorage,
+        GrantHolder, GrantSubject,
     };
     use crate::browser_standing_grants::ManualWallClock;
     use crate::cingulate_client::desk::FileRegistryStore;
@@ -813,78 +813,6 @@ mod tests {
     use crate::{Frame, FrameType, JournalPersistence};
     use cerebellum_core::health::HealthState;
     use subc_protocol::{BindIdentity, Flags, Priority, RouteTarget, PROTOCOL_VERSION};
-
-    struct GrantStorage {
-        inner: FilesystemAgentGrantStorage,
-        writes: std::sync::atomic::AtomicUsize,
-        /// Refuse every write while set.
-        refuse: std::sync::atomic::AtomicBool,
-        /// Advance this wall clock by 1 ms once, after the next successful save.
-        advance_on_save: std::sync::Mutex<Option<Arc<ManualWallClock>>>,
-        /// Let 1 ms pass on this elapsed clock once, after the next successful save.
-        suspend_on_save: std::sync::Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
-    }
-    impl AgentGrantStorage for GrantStorage {
-        fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
-            self.inner.load()
-        }
-        fn save(&self, state: &AgentGrantStoreState) -> Result<(), AgentGrantStoreError> {
-            self.writes
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(AgentGrantStoreError::WriteFailed {
-                    detail: "refused by the test".into(),
-                });
-            }
-            self.inner.save(state)?;
-            if let Some(clock) = self.advance_on_save.lock().unwrap().take() {
-                clock.advance_ms(1);
-            }
-            if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
-                clock.suspend_ms(1);
-            }
-            Ok(())
-        }
-        fn save_with_recovery(
-            &self,
-            state: &AgentGrantStoreState,
-            direction: GrantWriteDirection,
-        ) -> Result<(), GrantWriteFailure> {
-            self.writes
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(GrantWriteFailure::NotReplaced(
-                    AgentGrantStoreError::WriteFailed {
-                        detail: "refused by the test".into(),
-                    },
-                ));
-            }
-            let saved = self.inner.save_with_recovery(state, direction);
-            if saved.is_ok() {
-                if let Some(clock) = self.advance_on_save.lock().unwrap().take() {
-                    clock.advance_ms(1);
-                }
-                if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
-                    clock.suspend_ms(1);
-                }
-            }
-            saved
-        }
-        fn retry_recovery(&self) -> Result<(), AgentGrantStoreError> {
-            self.inner.retry_recovery()
-        }
-        fn retry_cleanup(&self) -> Result<(), AgentGrantStoreError> {
-            self.inner.retry_cleanup()
-        }
-        fn pending_health(&self) -> Option<PendingGrantHealth> {
-            self.inner.pending_health()
-        }
-    }
-    impl LegacyGrantSource for GrantStorage {
-        fn load(&self) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
-            Ok(AgentGrantStoreState::default())
-        }
-    }
 
     struct Fixture {
         planes: Planes,
@@ -899,13 +827,16 @@ mod tests {
     }
     impl Fixture {
         fn new(unreadable: bool) -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let root = std::env::temp_dir().join(format!(
-                "browser-cards-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&root).unwrap();
+            Self::with_files(BrowserFiles::new(), unreadable)
+        }
+        fn with_files(files: BrowserFiles, unreadable: bool) -> Self {
+            let BrowserFiles {
+                root,
+                grant_storage,
+                clock,
+                uptime,
+                store,
+            } = files;
             if unreadable {
                 std::fs::write(root.join("registry.json"), br#"{"version":99,"cards":[]}"#)
                     .unwrap();
@@ -913,17 +844,6 @@ mod tests {
             let service = ScriptedCingulate::new()
                 .accept_execution_reports()
                 .advertise_answer_uptime();
-            let grant_storage = Arc::new(GrantStorage {
-                inner: FilesystemAgentGrantStorage::new(
-                    root.join(crate::agent_grants::AGENT_GRANT_STORE_FILE),
-                ),
-                writes: Default::default(),
-                refuse: Default::default(),
-                advance_on_save: Default::default(),
-                suspend_on_save: Default::default(),
-            });
-            let clock = Arc::new(ManualWallClock::at(100));
-            let uptime = crate::agent_grants::TestWebsiteClock::new();
             let mut planes = Planes::with_browser_config_journaling(
                 Arc::new(HealthState::default()),
                 None,
@@ -933,15 +853,7 @@ mod tests {
                 crate::management::ManagementPlane::new(Arc::new(
                     crate::computer_capability::apps::PlatformResolver::new(),
                 ))
-                .with_agent_grants(Arc::new(
-                    AgentGrants::open(
-                        grant_storage.clone(),
-                        grant_storage.as_ref(),
-                        Some("machine-test".into()),
-                    )
-                    .with_clock(clock.clone())
-                    .with_fixture_clock(uptime.clone()),
-                )),
+                .with_agent_grants(store),
             );
             planes.browser = Arc::new(
                 Arc::try_unwrap(planes.browser)
@@ -1034,7 +946,7 @@ mod tests {
             )
             .await
         }
-        fn grant(&self, subject: GrantSubject, expires_at_ms: Option<u64>) -> AgentGrant {
+        fn grant(&self, subject: GrantSubject) -> AgentGrant {
             let store = self.planes.management.agent_grants();
             let mut row = AgentGrant {
                 id: String::new(),
@@ -1045,14 +957,14 @@ mod tests {
                 browser_target: Some(BrowserTarget::AgentProfile),
                 machine_uuid: "machine-test".into(),
                 granted_at_ms: store.now_ms(),
-                expires_at_ms,
+                expires_at_ms: None,
                 card_ref: Some("el_existing".into()),
                 max_level: 2,
                 hazards: Vec::new(),
                 team_id: None,
                 designated_requirement: None,
             };
-            row.id = store.seed_grant(row.clone(), store.now_ms()).unwrap();
+            row.id = store.upsert(row.clone(), store.now_ms()).unwrap();
             row
         }
         fn writes(&self) -> usize {
@@ -1250,8 +1162,22 @@ mod tests {
     #[tokio::test]
     async fn open_grant_live_domain_covers_subdomains_without_cingulate_or_writes() {
         for expiry in [None, Some(1_800_100)] {
-            let fixture = Fixture::new(false);
-            let row = fixture.grant(GrantSubject::Domain("example.com".into()), expiry);
+            let (fixture, row) = if expiry.is_some() {
+                let fixture = Fixture::with_files(BrowserFiles::timed_domain(), false);
+                let store = fixture.planes.management.agent_grants();
+                let [row] = store
+                    .live_rows(None, store.now_ms())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                (fixture, row)
+            } else {
+                let fixture = Fixture::new(false);
+                let row = fixture.grant(GrantSubject::Domain("example.com".into()));
+                (fixture, row)
+            };
+            assert_eq!(row.expires_at_ms, expiry);
+            assert_eq!(row.subject, GrantSubject::Domain("example.com".into()));
             let writes = fixture.writes();
             fixture.raised("el_unexpected");
             let reply = fixture
@@ -1277,7 +1203,7 @@ mod tests {
             GrantSubject::AllSites,
         ] {
             let fixture = Fixture::new(false);
-            fixture.grant(subject, None);
+            fixture.grant(subject);
             fixture.raised("el_drain_pending");
             let bus = crate::module_runtime::revokes::test_feed::offline(&fixture.planes);
             let start = tokio::time::Instant::now();
@@ -1319,7 +1245,7 @@ mod tests {
             ),
         ] {
             let fixture = Fixture::new(false);
-            fixture.grant(GrantSubject::AllSites, None);
+            fixture.grant(GrantSubject::AllSites);
             let writes = fixture.writes();
             fixture.raised("el_missing");
             let reply = fixture
@@ -1351,8 +1277,14 @@ mod tests {
 
     #[tokio::test]
     async fn open_grant_expired_thirty_minute_grant_asks_again() {
-        let fixture = Fixture::new(false);
-        fixture.grant(GrantSubject::Domain("example.com".into()), Some(1_800_100));
+        let fixture = Fixture::with_files(BrowserFiles::timed_domain(), false);
+        let store = fixture.planes.management.agent_grants();
+        let [row] = store
+            .live_rows(None, store.now_ms())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(row.expires_at_ms, Some(1_800_100));
         // Thirty minutes pass on the elapsed clock, which alone ends the
         // temporary grant; the wall clock moves with it.
         fixture.clock.advance_ms(1_800_001);
@@ -1370,7 +1302,7 @@ mod tests {
     #[tokio::test]
     async fn open_grant_partial_coverage_asks_only_for_missing_origins() {
         let fixture = Fixture::new(false);
-        fixture.grant(GrantSubject::Domain("example.com".into()), None);
+        fixture.grant(GrantSubject::Domain("example.com".into()));
         fixture.raised("el_partial");
         let reply = fixture
             .call(

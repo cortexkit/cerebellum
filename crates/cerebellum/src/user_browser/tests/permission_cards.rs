@@ -879,25 +879,29 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     // Shorten the upgraded site's lifetime in place; permanent authority must
     // not remain usable after the replacement's expiry. The wall clock
     // reaching the row's label does not end it; the elapsed clock does.
-    let mut replacement = upgraded[0].clone();
-    replacement.expires_at_ms = Some(1_801_000);
-    fixture
-        .planes
-        .management
-        .agent_grants()
-        .seed_grant(replacement, 1000)
-        .unwrap();
+    let replacement = crate::isolated_grants_tests::approve_site(
+        fixture.planes.management.agent_grants(),
+        &upgraded[0].holder,
+        BrowserTarget::UserBrowser,
+        "https://example.com:8443",
+        4,
+    )
+    .await;
+    assert_eq!(replacement.id, first.id);
+    assert_eq!(replacement.hazards, upgraded[0].hazards);
     let seeded_at = {
         use crate::browser_standing_grants::WallClock as _;
         clock.now_ms()
     };
-    clock.advance_ms(1_801_000 - seeded_at);
+    let lifetime = replacement.expires_at_ms.unwrap() - seeded_at;
+    assert_eq!(lifetime, 1_800_000);
+    clock.advance_ms(lifetime);
     let (reply, cards) = fixture
         .call(1, ask(1, json!([]), "https://example.com:8443"), "deny")
         .await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert!(cards.is_empty());
-    uptime.advance_ms(1_801_000 - seeded_at);
+    uptime.advance_ms(lifetime);
     let (reply, cards) = fixture
         .call(1, ask(1, json!([]), "https://example.com:8443"), "deny")
         .await;

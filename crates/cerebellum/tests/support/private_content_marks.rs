@@ -2168,7 +2168,7 @@ fn capture_site() -> (Arc<agent_grants::AgentGrants>, agent_grants::GrantUse) {
     let origin = "https://example.com";
     let now = store.now_ms();
     store
-        .seed_grant(
+        .upsert(
             AgentGrant {
                 id: String::new(),
                 holder: holder.clone(),

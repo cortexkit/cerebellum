@@ -1,7 +1,5 @@
 use super::*;
-use crate::agent_grants::{
-    AgentGrant, AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantSubject,
-};
+use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder};
 
 #[tokio::test]
 async fn browser_effect_refuses_a_row_revoked_after_authorization() {
@@ -9,26 +7,14 @@ async fn browser_effect_refuses_a_row_revoked_after_authorization() {
     let holder = GrantHolder::Head {
         agent_id: "head".into(),
     };
-    let now = store.now_ms();
-    let id = store
-        .seed_grant(
-            AgentGrant {
-                id: String::new(),
-                holder: holder.clone(),
-                subject: GrantSubject::Origin("https://example.com".into()),
-                browser_target: Some(BrowserTarget::AgentProfile),
-                machine_uuid: "machine".into(),
-                granted_at_ms: now,
-                expires_at_ms: Some(now + 1_800_000),
-                card_ref: Some("card".into()),
-                max_level: 3,
-                hazards: vec![],
-                team_id: None,
-                designated_requirement: None,
-            },
-            now,
-        )
-        .unwrap();
+    let row = crate::isolated_grants_tests::approve_site(
+        &store,
+        &holder,
+        BrowserTarget::AgentProfile,
+        "https://example.com",
+        3,
+    )
+    .await;
     let used = store
         .authorize(
             &holder,
@@ -47,7 +33,7 @@ async fn browser_effect_refuses_a_row_revoked_after_authorization() {
     );
     crate::grant_enforcement::scope(crate::CancelHandle::pending(), async {
         crate::grant_enforcement::track(&used);
-        store.revoke(&id, now).unwrap();
+        assert!(store.revoke(&row.id, store.now_ms()).unwrap());
         let sent = std::cell::Cell::new(false);
         let result = activity::admit_current(&identity).map(|admission| {
             activity::perform(admission, || sent.set(true));

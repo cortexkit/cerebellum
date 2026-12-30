@@ -301,7 +301,7 @@ impl MovedWorker {
         let store = planes.management.agent_grants();
         let now = store.now_ms();
         store
-            .seed_grant(
+            .upsert(
                 AgentGrant {
                     id: String::new(),
                     holder: GrantHolder::Head {
