@@ -10,7 +10,7 @@ use std::{
 };
 
 use cerebellum_macos::photoshop::{
-    DeskInput, DeskScript, Dialogs, ExportFormat, Reason, RecordedEnd, RequestTime,
+    DeskInput, DeskScript, Dialogs, Reason, RecordedEnd, RequestTime,
 };
 use cerebellum_macos::process_window_counts;
 use serde_json::json;
@@ -18,8 +18,8 @@ use serde_json::json;
 use crate::{
     actions::OWN_SET,
     documents::{
-        changed_files, write_all, Shown, ARTBOARDS, MULTICHANNEL, SAME_NAME, SLICES, TRANSPARENT,
-        UNSAVED, WRITTEN,
+        changed_files, write_all, Shown, ARTBOARDS, CMYK, MULTICHANNEL, SAME_NAME, SLICES,
+        TRANSPARENT, UNSAVED, WRITTEN,
     },
     own::{Left, State},
     report::{describe, describe_end, has_number, number, Ends},
@@ -45,22 +45,21 @@ fn read_time() -> RequestTime {
     RequestTime::until(Instant::now() + 2 * READ_TIME)
 }
 
-// Photoshop can put up a dialog even with displayDialogs set to never. In
-// particular, 8007 arrives *after* the person dismisses one. Only count a
-// normal result or an understood refusal, not just any numeric status.
-fn check_export(what: &str, ends: &Ends) -> Outcome {
-    match ends.as_slice() {
-        [("export", RecordedEnd::Result(shape))]
-            if shape == "null" || shape == "no result (-1701)" =>
-        {
-            Ok(())
-        }
-        [("export", RecordedEnd::ReplyError(NOT_AVAILABLE | -120))] => Ok(()),
-        _ => end_run(format!(
-            "Export {what} was interrupted ({}). No more exports will be attempted.",
-            describe(ends)
-        )),
-    }
+const DISK_REFUSAL: &str =
+    "There isn't enough free space to export a picture. Nothing was changed in Photoshop.";
+
+fn only_reads(ends: &[(&str, RecordedEnd)]) -> bool {
+    ends.iter().all(|(name, _)| {
+        matches!(
+            *name,
+            "document numbers"
+                | "current document"
+                | "document name"
+                | "document mode"
+                | "bits per channel"
+                | "dialogs"
+        )
+    })
 }
 
 impl Check {
@@ -228,8 +227,8 @@ impl Check {
 
         let mut same = Vec::new();
         for (document, _) in &open {
-            if document.name == MULTICHANNEL {
-                continue; // It has a part of its own, near the end.
+            if matches!(document.name, CMYK | MULTICHANNEL) {
+                continue; // Unsupported modes are checked separately.
             }
             for format in ["png", "jpeg"] {
                 let right = self.export_one(document, format)?;
@@ -517,22 +516,21 @@ impl Check {
         )?)
     }
 
-    /// Do not try another format after a cancelled or unanswered export.
     pub fn other_mode(&mut self) -> Outcome {
-        let document = self.id_of(MULTICHANNEL)?;
-        let folder = self.new_folder(&self.scratch, "other-mode")?;
-        for (format, called) in [
-            (ExportFormat::Png, "png"),
-            (ExportFormat::Jpeg { quality: 80 }, "jpeg"),
+        for (name, reason) in [
+            (MULTICHANNEL, "This one is multichannel."),
+            (CMYK, "This one is CMYK."),
         ] {
-            let what = format!("{MULTICHANNEL} as {called}");
-            let ends = self.export_directly(document, format, &what, &folder)?;
-            let size = fs::metadata(folder.join(format.file_name())).map_or(0, |file| file.len());
-            self.report.row(
-                true,
-                &format!("a multichannel export finishes without interruption ({called})"),
-                &format!("{}; a file of {size} bytes", describe(&ends)),
-            )?;
+            let document = self.id_of(name)?;
+            for format in ["png", "jpeg"] {
+                self.preflight_refusal(
+                    &format!("{name} as {format}"),
+                    json!({"document": document, "format": format}),
+                    None,
+                    "photoshop_failed",
+                    &format!("Only RGB documents with 8 or 16 bits per channel can be exported for now. {reason}"),
+                )?;
+            }
         }
         Ok(())
     }
@@ -575,10 +573,9 @@ impl Check {
     }
 
     pub fn read_only(&mut self) -> Outcome {
-        let document = self.id_of(TRANSPARENT)?;
         let folder = self.new_folder(&self.scratch, "read-only")?;
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o500))?;
-        let exported = self.export_into(document, "a read-only folder", &folder);
+        let exported = self.export_into("a read-only folder", &folder);
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))?;
         exported
     }
@@ -596,12 +593,11 @@ impl Check {
                 "the small disk image couldn't be made",
             )?);
         }
-        let document = self.id_of(TRANSPARENT)?;
         let full = self.new_folder(&disk, "export")?;
         if !fill(&disk.join("filler"))? {
             return stop("the disk image is too large to fill");
         }
-        self.export_into(document, "a full disk", &full)
+        self.export_into("a full disk", &full)
     }
 
     fn new_folder(&self, parent: &Path, name: &str) -> Outcome<PathBuf> {
@@ -610,43 +606,47 @@ impl Check {
         Ok(folder)
     }
 
-    /// Only the adapter, with a short time limit and a folder of the check. A
-    /// command always makes its own folder.
-    fn export_directly(
-        &mut self,
-        document: i32,
-        format: ExportFormat,
-        what: &str,
-        folder: &Path,
-    ) -> Outcome<Ends> {
-        self.go_on()?;
-        let (own, mut sender) = self.own();
-        own.to_front(&mut sender, document).or_else(stop)?;
-        let time = RequestTime::until(Instant::now() + UNTRIED_TIME);
-        let (_, ends) = self.ask(&format!("export {what}"), |app| {
-            app.export(document, format, folder, time, || true)
-        })?;
-        check_export(what, &ends)?;
-        Ok(ends)
+    fn export_into(&mut self, place: &str, folder: &Path) -> Outcome {
+        let document = self.id_of(TRANSPARENT)?;
+        self.preflight_refusal(
+            &format!("export into {place}"),
+            json!({"document": document, "format": "png"}),
+            Some(folder.to_owned()),
+            "export_invalid",
+            DISK_REFUSAL,
+        )
     }
 
-    fn export_into(&mut self, document: i32, place: &str, folder: &Path) -> Outcome {
-        let png = ExportFormat::Png;
-        let what = format!("into {place}");
-        let ends = self.export_directly(document, png, &what, folder)?;
-        // An answer without an error is fine as long as there is no whole picture.
-        // The command looks at the file and refuses it then.
-        let whole = Shown::read(&folder.join(png.file_name())).is_ok();
-        let seen = if whole {
-            "a whole picture"
-        } else {
-            "no whole picture"
-        };
+    fn preflight_refusal(
+        &mut self,
+        what: &str,
+        input: serde_json::Value,
+        temporary: Option<PathBuf>,
+        outcome: &str,
+        message: &str,
+    ) -> Outcome {
+        let before = self.state()?;
+        let read_dialogs =
+            |app: &cerebellum_macos::photoshop::PhotoshopProcess| app.dialogs(read_time(), || true);
+        let (dialogs, _) = self.ask("dialog setting before refusal", read_dialogs)?;
+        let called = self.call_in(what, "export", input, temporary)?;
+        let read_only = only_reads(&called.ends);
         self.report.row(
-            !whole,
-            &format!("Photoshop answers without interruption and writes no picture to {place}"),
-            &format!("{}; {seen}", describe(&ends)),
+            read_only && called.outcome() == outcome && called.answer["message"] == message,
+            &format!("{what} is refused with only reads in Photoshop"),
+            &called.seen(),
         )?;
+        if !read_only {
+            return end_run("A preflight refusal sent a request that could change Photoshop.");
+        }
+        let (after_dialogs, _) = self.ask("dialog setting after refusal", read_dialogs)?;
+        self.report.check(
+            dialogs.is_ok() && dialogs == after_dialogs,
+            "the dialog setting is unchanged",
+        )?;
+        for (expected, same) in before.comparisons(&self.state()?) {
+            self.report.check(same, expected)?;
+        }
         Ok(())
     }
 
@@ -827,31 +827,17 @@ impl Check {
 }
 
 #[test]
-fn interrupted_exports_never_count_as_an_answer_without_a_dialog() {
-    use RecordedEnd::*;
-
-    assert!(check_export("missing", &vec![]).unwrap_err().whole_run);
-    for (end, expected) in [
-        (ReplyError(8007), false),
-        (ReplyError(-1713), false),
-        (ReplyError(1), false),
-        (SendError(8800), false),
-        (Closed, false),
-        (TimedOut, false),
-        (Result("not a readable reply".into()), false),
-        (ReplyError(8800), true),
-        (ReplyError(-120), true),
-        (Result("null".into()), true),
+fn a_preflight_refusal_never_counts_a_write_request_as_a_read() {
+    let read = ("document mode", RecordedEnd::Result("enum".into()));
+    assert!(only_reads(std::slice::from_ref(&read)));
+    for (request, end) in [
+        ("set dialogs", RecordedEnd::TimedOut),
+        ("set current document", RecordedEnd::SendError(8800)),
+        ("export", RecordedEnd::ReplyError(8007)),
+        ("export", RecordedEnd::ReplyError(-120)),
+        ("export", RecordedEnd::Result("null".into())),
     ] {
-        let mut ends = vec![("export", end)];
-        let outcome = check_export("test", &ends);
-        assert_eq!(outcome.is_ok(), expected, "{ends:?}");
-        if let Err(stop) = outcome {
-            assert!(stop.whole_run);
-            assert!(stop.why.contains(&describe(&ends)));
-        }
-        ends.push(("export", Result("null".into())));
-        assert!(check_export("repeated", &ends).unwrap_err().whole_run);
+        assert!(!only_reads(&[read.clone(), (request, end)]));
     }
 }
 

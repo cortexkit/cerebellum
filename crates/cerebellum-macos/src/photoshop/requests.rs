@@ -1,4 +1,4 @@
-//! The seven requests this module can build. None of them changes a document or
+//! The requests this module can build. None of them changes a document or
 //! brings Photoshop to the front of the other applications. Two change something
 //! that the caller has to put back: which document is in front inside Photoshop,
 //! and whether Photoshop shows dialogs to programs.
@@ -13,6 +13,8 @@ const DOCUMENT: Code = code(b"docu");
 const CURRENT_DOCUMENT: Code = code(b"pADc");
 const ID: Code = code(b"ID  ");
 const NAME: Code = code(b"pnam");
+const MODE: Code = code(b"OMde");
+const BITS_PER_CHANNEL: Code = code(b"DBch");
 const PROPERTY: Code = code(b"prop");
 const DISPLAY_DIALOGS: Code = code(b"AUiL");
 const GET: (Code, Code) = (code(b"core"), code(b"getd"));
@@ -41,6 +43,12 @@ pub(super) enum Request {
     DocumentNumbers,
     CurrentDocument,
     Name {
+        document: i32,
+    },
+    Mode {
+        document: i32,
+    },
+    BitsPerChannel {
         document: i32,
     },
     Export {
@@ -73,6 +81,8 @@ pub(super) fn event(pid: i32, request: &Request) -> Result<Desc, i32> {
         }
         Request::CurrentDocument => read(property(root()?, CURRENT_DOCUMENT)?, ID),
         Request::Name { document } => read(by_number(*document)?, NAME),
+        Request::Mode { document } => read(by_number(*document)?, MODE),
+        Request::BitsPerChannel { document } => read(by_number(*document)?, BITS_PER_CHANNEL),
         Request::Export {
             document,
             format,

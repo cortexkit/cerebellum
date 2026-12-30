@@ -24,6 +24,22 @@ pub(super) const MAY_BE_SAVED: &str =
 pub(super) const OTHER_DOCUMENT_IN_FRONT: &str =
     "Photoshop shows another document than before. Tell the person.";
 
+pub(super) fn document_kind(detail: &str) -> String {
+    format!("Only RGB documents with 8 or 16 bits per channel can be exported for now. {detail}")
+}
+
+pub(super) const UNKNOWN_DOCUMENT_KIND: &str = "This one is of a kind this version doesn't know.";
+
+pub(super) fn temporary_disk(before_changes: bool) -> &'static str {
+    if before_changes {
+        "There isn't enough free space to export a picture. Nothing was changed in Photoshop."
+    } else {
+        "There isn't enough free space to export a picture."
+    }
+}
+
+pub(super) const EXPORT_TIMED_OUT: &str = "Photoshop didn't finish in time. No picture was saved. It may be showing a window that somebody has to close.";
+
 /// The sentence for a refused `command`. There is none for a code that every
 /// ability can answer with, such as `cancelled` or `withdrawn`.
 pub(super) fn refusal(command: AppCommand, code: &str) -> Option<&'static str> {

@@ -98,6 +98,10 @@ pub(super) fn text(reply: &Desc) -> Option<String> {
     reply.get(DIRECT).ok()?.as_text()
 }
 
+pub(super) fn enumeration(reply: &Desc) -> Option<[u8; 4]> {
+    Some(reply.get(DIRECT).ok()?.as_code(ENUM)?.to_be_bytes())
+}
+
 /// A value that isn't in the table couldn't be put back later, so it is an
 /// unreadable reply.
 pub(super) fn dialogs(reply: &Desc) -> Option<Dialogs> {
@@ -148,6 +152,8 @@ mod recorded {
             Request::DocumentNumbers => "document numbers",
             Request::CurrentDocument => "current document",
             Request::Name { .. } => "document name",
+            Request::Mode { .. } => "document mode",
+            Request::BitsPerChannel { .. } => "bits per channel",
             Request::Export { .. } => "export",
             Request::Dialogs => "dialogs",
             Request::SetDialogs(_) => "set dialogs",

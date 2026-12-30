@@ -13,10 +13,10 @@
 )]
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc as blocking, Arc, Mutex,
     },
     time::{Duration, Instant as Clock},
@@ -52,6 +52,8 @@ pub(crate) enum Sent {
     Numbers,
     Current,
     Name(i32),
+    Mode(i32),
+    BitsPerChannel(i32),
     Export(i32, PhotoshopFormat),
     Dialogs,
     SetDialogs(Dialogs),
@@ -75,10 +77,12 @@ pub(crate) enum Act {
 type Hook = Arc<dyn Fn(Sent) -> Act + Send + Sync>;
 /// A request that waits until the window is closed.
 type Waiting = Box<dyn FnOnce(&App) + Send>;
+type DocumentCodes = ([u8; 4], [u8; 4]);
 pub(crate) type Spoil = fn(&Path);
 
 pub(crate) struct App {
     pub(crate) open: Mutex<Vec<(i32, String)>>,
+    kinds: Mutex<HashMap<i32, DocumentCodes>>,
     pub(crate) front: Mutex<Option<i32>>,
     pub(crate) picture: Vec<u8>,
     /// Why no copy can be selected.
@@ -128,6 +132,7 @@ impl App {
     pub(crate) fn close(&self, document: i32) {
         let mut open = self.open.lock().unwrap();
         open.retain(|(id, _)| *id != document);
+        self.kinds.lock().unwrap().remove(&document);
         let mut front = self.front.lock().unwrap();
         if *front == Some(document) {
             *front = open.first().map(|(id, _)| *id);
@@ -183,6 +188,21 @@ impl App {
         let open = self.open.lock().unwrap();
         let found = open.iter().find(|(id, _)| *id == document);
         found.map(|(_, name)| name.clone())
+    }
+
+    pub(crate) fn set_kind(&self, document: i32, mode: &[u8; 4], bits: &[u8; 4]) {
+        self.kinds.lock().unwrap().insert(document, (*mode, *bits));
+    }
+
+    fn kind(&self, document: i32) -> Result<DocumentCodes, Why> {
+        if self.name(document).is_none() {
+            return Err(NOT_AVAILABLE);
+        }
+        let kinds = self.kinds.lock().unwrap();
+        Ok(kinds
+            .get(&document)
+            .copied()
+            .unwrap_or((*b"e082", *b"Eigt")))
     }
 }
 
@@ -310,6 +330,28 @@ impl Photoshop for Copy {
         })
     }
 
+    fn document_mode(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<[u8; 4], RequestError> {
+        self.exchange(Sent::Mode(document), time, before, move |app| {
+            app.kind(document).map(|(mode, _)| mode)
+        })
+    }
+
+    fn document_bits_per_channel(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<[u8; 4], RequestError> {
+        self.exchange(Sent::BitsPerChannel(document), time, before, move |app| {
+            app.kind(document).map(|(_, bits)| bits)
+        })
+    }
+
     fn export(
         &self,
         document: i32,
@@ -402,6 +444,7 @@ pub(crate) struct Stage {
     pub(crate) turn: Arc<Semaphore>,
     /// The next worker, or the one that is running, panics.
     pub(crate) lose_worker: Arc<Notify>,
+    pub(crate) free_space: Arc<AtomicU64>,
 }
 
 impl Stage {
@@ -416,6 +459,7 @@ impl Stage {
                     .map(|(id, name)| (*id, (*name).into()))
                     .collect(),
             ),
+            kinds: Mutex::default(),
             front: Mutex::new(open.first().map(|(id, _)| *id)),
             picture: png(3, 2),
             not_found: Mutex::default(),
@@ -440,6 +484,7 @@ impl Stage {
             watch: Arc::default(),
             turn: Arc::new(Semaphore::new(1)),
             lose_worker: Arc::default(),
+            free_space: Arc::new(AtomicU64::new(1024 * 1024 * 1024)),
         }
     }
 
@@ -447,6 +492,7 @@ impl Stage {
     /// with `mail`.
     pub(crate) fn adapter(&self, mail: TestAdapter) -> TestAdapter {
         let watch = self.watch.clone();
+        let free_space = self.free_space.clone();
         let surroundings = Surroundings {
             temporary: self.person.join("temporary"),
             home: self.person.join("home"),
@@ -459,6 +505,7 @@ impl Stage {
                     look(moment);
                 }
             })),
+            free_space: Some(Arc::new(move || free_space.load(Ordering::SeqCst))),
         };
         let (app, time, entered) = (self.app.clone(), self.time.clone(), self.entered.clone());
         let lose_worker = self.lose_worker.clone();

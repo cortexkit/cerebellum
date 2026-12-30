@@ -454,7 +454,7 @@
   },
   {
     "reply": {
-      "message": "Photoshop didn't finish in time. No picture was saved. Try again once, then tell the person. Photoshop shows another document than before. Tell the person.",
+      "message": "Photoshop didn't finish in time. No picture was saved. It may be showing a window that somebody has to close. Photoshop shows another document than before. Tell the person.",
       "outcome": "expired"
     },
     "request": {

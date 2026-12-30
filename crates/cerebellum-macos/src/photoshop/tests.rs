@@ -70,6 +70,37 @@ fn reads_name_the_application_or_a_document_by_its_number() {
     assert!(event(PID, &Request::Name { document: 0 }).is_err());
 }
 
+#[test]
+fn mode_and_depth_are_read_only_properties_of_the_numbered_document() {
+    for (request, field) in [
+        (Request::Mode { document: 23 }, b"OMde"),
+        (Request::BitsPerChannel { document: 23 }, b"DBch"),
+    ] {
+        let event = event(PID, &request).unwrap();
+        assert_event(&event, b"core", b"getd", 1);
+        assert_document(&property(&event.get(code(b"----")).unwrap(), field), 23);
+    }
+}
+
+#[test]
+fn a_property_reply_must_be_an_enumeration_with_exactly_four_bytes() {
+    let value = Desc::tagged(code(b"enum"), code(b"One ")).unwrap();
+    assert_eq!(
+        replies::answer(&reply(None, Some(value)), replies::enumeration),
+        Ok(*b"One ")
+    );
+    for value in [
+        None,
+        Some(Desc::tagged(code(b"type"), code(b"e082")).unwrap()),
+        Some(Desc::data(code(b"enum"), b"e08").unwrap()),
+    ] {
+        assert_eq!(
+            replies::answer(&reply(None, value), replies::enumeration),
+            Err(failed(Reason::Failed(None), Ended::Replied))
+        );
+    }
+}
+
 fn export(document: i32, format: ExportFormat, folder: &str) -> Result<Desc, i32> {
     let folder = folder.into();
     let request = Request::Export {

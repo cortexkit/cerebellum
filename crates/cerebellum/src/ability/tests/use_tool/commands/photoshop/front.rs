@@ -6,12 +6,16 @@ use super::*;
 const NEVER: Sent = SetDialogs(Dialogs::Never);
 /// The export of document 5 while the person has document 4 in front.
 const EXPORT: Sent = Export(5, PNG);
-const BRING: [Sent; 7] = [
+const BRING: [Sent; 11] = [
     Numbers,
     Current,
+    Mode(5),
+    BitsPerChannel(5),
     Sent::Dialogs,
     NEVER,
     SetCurrent(5),
+    Mode(5),
+    BitsPerChannel(5),
     Current,
     EXPORT,
 ];
@@ -40,13 +44,241 @@ fn at(desk: &Desk, request: usize, act: impl Fn() -> Act + Send + Sync + 'static
 
 /// A refusal with the added sentence.
 fn left(code: &str) -> Value {
-    let mut reply = refused("export", code);
+    with_left(refused("export", code))
+}
+
+fn with_left(mut reply: Value) -> Value {
     reply["message"] = json!(format!("{} {LEFT}", reply["message"].as_str().unwrap()));
     reply
 }
 
 fn is_as_before(desk: &Desk) -> bool {
     (desk.app.front(), desk.app.dialogs()) == (Some(4), Dialogs::Errors)
+}
+
+fn document_kind_refusal(detail: &str) -> Value {
+    json!({
+        "outcome": "photoshop_failed",
+        "message": format!("Only RGB documents with 8 or 16 bits per channel can be exported for now. {detail}")
+    })
+}
+
+const UNKNOWN: &str = "This one is of a kind this version doesn't know.";
+
+#[tokio::test]
+async fn unsupported_modes_are_named_and_refused_before_any_photoshop_change() {
+    for (mode, detail) in [
+        (b"e081", "This one is grayscale."),
+        (b"e083", "This one is CMYK."),
+        (b"e084", "This one is Lab."),
+        (b"e085", "This one is bitmap."),
+        (b"e086", "This one is indexed color."),
+        (b"e087", "This one is multichannel."),
+        (b"e088", "This one is duotone."),
+    ] {
+        let desk = two_documents();
+        desk.app.set_kind(5, mode, b"Eigt");
+        assert_eq!(
+            desk.call("export", export()).await,
+            document_kind_refusal(detail)
+        );
+        assert_eq!(
+            desk.app.sent(),
+            [Numbers, Current, Mode(5), BitsPerChannel(5)]
+        );
+        assert!(is_as_before(&desk));
+        assert!(desk.private_folders().is_empty());
+        assert!(desk.pictures().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_or_unreadable_document_kind_is_not_assumed_to_be_rgb() {
+    for (mode, bits) in [(b"e999", b"Eigt"), (b"e082", b"????")] {
+        let desk = two_documents();
+        desk.app.set_kind(5, mode, bits);
+        assert_eq!(
+            desk.call("export", export()).await,
+            document_kind_refusal(UNKNOWN)
+        );
+        assert_eq!(
+            desk.app.sent(),
+            [Numbers, Current, Mode(5), BitsPerChannel(5)]
+        );
+    }
+    for read in [Mode(5), BitsPerChannel(5)] {
+        let desk = two_documents();
+        desk.app.on_request(move |sent| {
+            if sent == read {
+                Act::Fail(Why::Failed(None), Ended::Replied)
+            } else {
+                Act::Answer
+            }
+        });
+        assert_eq!(
+            desk.call("export", export()).await,
+            document_kind_refusal(UNKNOWN)
+        );
+        assert_eq!(desk.app.sent().last(), Some(&read));
+        assert!(is_as_before(&desk));
+        assert!(desk.pictures().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn rgb_at_32_bits_is_refused_and_16_bits_is_exportable() {
+    for (bits, detail) in [
+        (b"One ", "This one has 1 bit per channel."),
+        (b"Tty2", "This one has 32 bits per channel."),
+    ] {
+        let desk = two_documents();
+        desk.app.set_kind(5, b"e082", bits);
+        assert_eq!(
+            desk.call("export", export()).await,
+            document_kind_refusal(detail)
+        );
+        assert_eq!(
+            desk.app.sent(),
+            [Numbers, Current, Mode(5), BitsPerChannel(5)]
+        );
+    }
+    let desk = two_documents();
+    desk.app.set_kind(5, b"e082", b"STen");
+    assert_eq!(
+        desk.call("export", export()).await["result"],
+        desk.saved("poster.png")
+    );
+}
+
+#[tokio::test]
+async fn converting_the_document_between_reads_refuses_and_restores_both_settings() {
+    for (mode, bits, detail) in [
+        (b"e083", b"Eigt", "This one is CMYK."),
+        (b"e082", b"Tty2", "This one has 32 bits per channel."),
+        (b"e082", b"STen", "This one has 16 bits per channel."),
+    ] {
+        let desk = two_documents();
+        let app = Arc::downgrade(&desk.app);
+        desk.app.on_request(move |sent| {
+            if sent == SetCurrent(5) {
+                app.upgrade().unwrap().set_kind(5, mode, bits);
+            }
+            Act::Answer
+        });
+        assert_eq!(
+            desk.call("export", export()).await,
+            document_kind_refusal(detail)
+        );
+        assert_eq!(desk.app.sent(), [&BRING[..9], &BRING_BACK].concat());
+        assert_eq!(
+            desk.app.front(),
+            Some(4),
+            "the previous front document must come back"
+        );
+        assert_eq!(
+            desk.app.dialogs(),
+            Dialogs::Errors,
+            "the person's dialog setting must come back"
+        );
+        assert!(desk.private_folders().is_empty());
+        assert!(desk.pictures().is_empty());
+    }
+}
+
+fn disk_refusal(before_changes: bool) -> Value {
+    let mut message = "There isn't enough free space to export a picture.".to_owned();
+    if before_changes {
+        message.push_str(" Nothing was changed in Photoshop.");
+    }
+    json!({"outcome": "export_invalid", "message": message})
+}
+
+#[tokio::test]
+async fn insufficient_temporary_space_is_detected_before_any_photoshop_change() {
+    let desk = two_documents();
+    desk.free_space
+        .store(1024 * 1024 * 1024 - 1, Ordering::SeqCst);
+    assert_eq!(desk.call("export", export()).await, disk_refusal(true));
+    assert_eq!(
+        desk.app.sent(),
+        [Numbers, Current, Mode(5), BitsPerChannel(5)]
+    );
+    assert!(desk.private_folders().is_empty());
+    assert!(desk.pictures().is_empty());
+}
+
+#[tokio::test]
+async fn losing_temporary_space_after_the_first_check_refuses_and_restores() {
+    let desk = two_documents();
+    let free = desk.free_space.clone();
+    desk.app.on_request(move |sent| {
+        if sent == SetCurrent(5) {
+            free.store(0, Ordering::SeqCst);
+        }
+        Act::Answer
+    });
+    assert_eq!(desk.call("export", export()).await, disk_refusal(false));
+    assert_eq!(desk.app.sent(), [&BRING[..10], &BRING_BACK].concat());
+    assert!(is_as_before(&desk));
+    assert!(desk.private_folders().is_empty());
+    assert!(desk.pictures().is_empty());
+}
+
+#[tokio::test]
+async fn a_disk_refusal_warns_if_the_previous_front_document_could_not_be_restored() {
+    let desk = two_documents();
+    let free = desk.free_space.clone();
+    desk.app.on_request(move |sent| match sent {
+        SetCurrent(5) => {
+            free.store(0, Ordering::SeqCst);
+            Act::Answer
+        }
+        SetCurrent(4) => Act::Fail(Why::Failed(None), Ended::Replied),
+        _ => Act::Answer,
+    });
+    assert_eq!(
+        desk.call("export", export()).await,
+        with_left(disk_refusal(false))
+    );
+    assert_eq!(desk.app.dialogs(), Dialogs::Errors);
+    assert_eq!(desk.app.front(), Some(5));
+    assert!(desk.pictures().is_empty());
+}
+
+#[tokio::test]
+async fn an_unusable_temporary_base_refuses_before_changing_photoshop() {
+    let desk = two_documents();
+    let temporary = desk.person.join("temporary");
+    std::fs::remove_dir(&temporary).unwrap();
+    std::fs::write(&temporary, b"not a directory").unwrap();
+
+    assert_eq!(desk.call("export", export()).await, disk_refusal(true));
+    assert_eq!(
+        desk.app.sent(),
+        [Numbers, Current, Mode(5), BitsPerChannel(5)]
+    );
+    assert!(desk.pictures().is_empty());
+}
+
+#[tokio::test]
+async fn losing_a_writable_private_folder_refuses_and_restores() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let desk = two_documents();
+    let temporary = desk.person.join("temporary");
+    desk.app.on_request(move |sent| {
+        if sent == SetCurrent(5) {
+            let folders = entries(&temporary);
+            assert_eq!(folders.len(), 1);
+            std::fs::set_permissions(&folders[0], std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        Act::Answer
+    });
+    assert_eq!(desk.call("export", export()).await, disk_refusal(false));
+    assert_eq!(desk.app.sent(), [&BRING[..7], &BRING_BACK].concat());
+    assert!(is_as_before(&desk));
+    assert!(desk.private_folders().is_empty());
+    assert!(desk.pictures().is_empty());
 }
 
 #[tokio::test]
@@ -81,7 +313,14 @@ async fn an_error_at_any_step_leaves_photoshop_as_it_was() {
             Act::Fail(Why::Failed(Some(-50)), Ended::Replied)
         });
         let reply = desk.call("export", export()).await;
-        assert_eq!(reply, photoshop_failed("export", Some(-50)), "{step}");
+        let expected = if matches!(BRING[step], Mode(_) | BitsPerChannel(_)) {
+            let mut refused = document_kind_refusal(UNKNOWN);
+            refused["error"] = json!(-50);
+            refused
+        } else {
+            photoshop_failed("export", Some(-50))
+        };
+        assert_eq!(reply, expected, "{step}");
         assert_eq!(desk.app.sent()[..=step], BRING[..=step]);
         assert!(is_as_before(&desk), "{step}: {:?}", desk.app.sent());
         assert_eq!(desk.pictures(), [""; 0]);
@@ -144,8 +383,8 @@ async fn a_click_of_the_person_ends_the_export_or_comes_after_it() {
         let reply = desk.call("export", export()).await;
         let case = format!("before {step}: {request:?}: {reply}");
         let refusal = match step {
-            0..=3 => Some("photoshop_in_use"),
-            5 | 6 => Some("document_not_in_front"),
+            0..=5 => Some("photoshop_in_use"),
+            7..=10 => Some("document_not_in_front"),
             _ => None,
         };
         match refusal {
@@ -163,7 +402,7 @@ async fn a_click_of_the_person_ends_the_export_or_comes_after_it() {
         assert!(exports.all(|sent| *sent == EXPORT), "{case}");
         // The person's choice stays. Only a click between our last look and the
         // change that follows it is overtaken by that change.
-        let overtaken = [4, 8, 9].contains(&step);
+        let overtaken = [6, 12, 13].contains(&step);
         let front = if overtaken { 4 } else { 6 };
         assert_eq!(desk.app.front(), Some(front), "{case}");
         assert_eq!(desk.app.dialogs(), Dialogs::Errors, "{case}");
@@ -185,7 +424,7 @@ async fn while_the_person_works_in_another_document_nothing_is_changed() {
     assert_eq!(reply["result"], desk.saved("cover.png"));
 
     // They turn to Photoshop during the last read before the change.
-    for step in [2, 3] {
+    for step in [4, 5] {
         let desk = two_documents();
         let app = Arc::downgrade(&desk.app);
         at(&desk, step, move || {
@@ -197,7 +436,7 @@ async fn while_the_person_works_in_another_document_nothing_is_changed() {
         });
         let reply = desk.call("export", export()).await;
         assert_eq!(reply, refused("export", "photoshop_in_use"));
-        assert_eq!(desk.app.sent(), [&BRING[..4], &[PUT_BACK]].concat());
+        assert_eq!(desk.app.sent(), [&BRING[..6], &[PUT_BACK]].concat());
         assert!(is_as_before(&desk));
     }
 }
@@ -220,13 +459,17 @@ async fn after_a_request_without_an_answer_nothing_more_is_sent() {
         let sent = desk.app.sent();
         assert_eq!(sent, steps[..=step], "{case}");
         assert!(desk.app.window_is_open(), "{case}");
-        let reads = matches!(request, Numbers | Current | Sent::Dialogs);
+        let reads = matches!(
+            request,
+            Numbers | Current | Mode(_) | BitsPerChannel(_) | Sent::Dialogs
+        );
         let code = if reads { "photoshop_busy" } else { "expired" };
         match step {
-            0..=3 => assert_eq!(reply, refused("export", code), "{case}"),
-            4..=6 => assert_eq!(reply, left(code), "{case}"),
+            0..=5 => assert_eq!(reply, refused("export", code), "{case}"),
+            6..=9 => assert_eq!(reply, left(code), "{case}"),
+            10 => assert_eq!(reply, with_left(export_timed_out()), "{case}"),
             // The picture exists, unless its own time is over by now.
-            7..=10 => assert!(reply["message"].as_str().unwrap().ends_with(LEFT), "{case}"),
+            11..=14 => assert!(reply["message"].as_str().unwrap().ends_with(LEFT), "{case}"),
             _ => assert!(!reply.to_string().contains(LEFT), "{case}"),
         }
 
@@ -234,9 +477,9 @@ async fn after_a_request_without_an_answer_nothing_more_is_sent() {
         assert_eq!(desk.app.sent(), sent, "{case}");
         // The one late request that the person notices is the change to the
         // export's document. A late change back does what was wanted.
-        let front = if (4..=8).contains(&step) { 5 } else { 4 };
+        let front = if (6..=12).contains(&step) { 5 } else { 4 };
         assert_eq!(desk.app.front(), Some(front), "{case}");
-        let never = (3..=10).contains(&step);
+        let never = (5..=14).contains(&step);
         assert_eq!(desk.app.dialogs() == Dialogs::Never, never, "{case}");
         let pictures = desk.pictures();
 
@@ -253,7 +496,7 @@ async fn after_a_request_without_an_answer_nothing_more_is_sent() {
 
 #[tokio::test]
 async fn a_window_that_is_closed_in_time_only_delays_the_export() {
-    for step in [3, 4, 6] {
+    for step in [5, 6, 10] {
         let desk = two_documents();
         let app = Arc::clone(&desk.app);
         let person = std::thread::spawn(move || {
@@ -280,7 +523,7 @@ async fn photoshop_is_never_asked_for_a_document_that_is_not_in_its_list() {
     assert_eq!(desk.app.sent(), [Numbers]);
 
     // It is closed between the list and the change, or just before the export.
-    for step in [2, 3, 4, 6] {
+    for step in [4, 5, 6, 10] {
         let desk = two_documents();
         let app = Arc::downgrade(&desk.app);
         at(&desk, step, move || {
@@ -296,7 +539,7 @@ async fn photoshop_is_never_asked_for_a_document_that_is_not_in_its_list() {
     // The person's document is closed meanwhile. It is never asked for either.
     let desk = two_documents();
     let app = Arc::downgrade(&desk.app);
-    at(&desk, 6, move || {
+    at(&desk, 10, move || {
         app.upgrade().unwrap().close(4);
         Act::Answer
     });
@@ -314,7 +557,7 @@ async fn without_never_an_error_opens_a_window_in_the_pretend_app() {
     let desk = two_documents();
     desk.give(Duration::from_millis(300));
     let app = Arc::downgrade(&desk.app);
-    at(&desk, 4, move || {
+    at(&desk, 6, move || {
         let app = app.upgrade().unwrap();
         *app.dialogs.lock().unwrap() = Dialogs::Errors;
         app.close(5);
@@ -353,7 +596,7 @@ async fn a_document_that_does_not_come_back_is_reported_with_every_outcome() {
     // With Photoshop itself, its front document is gone too.
     let desk = two_documents();
     let app = Arc::downgrade(&desk.app);
-    at(&desk, 6, move || {
+    at(&desk, 10, move || {
         app.upgrade().unwrap().gone.store(true, Ordering::SeqCst);
         Act::Hang
     });

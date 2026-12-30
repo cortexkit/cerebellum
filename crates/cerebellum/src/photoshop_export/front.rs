@@ -8,8 +8,8 @@
 //!
 //! 1. Everything that can be read is read first. If Photoshop is stuck, one of
 //!    those reads notices it, and nothing was changed.
-//! 2. The setting goes to `never` before the document changes, so that no error
-//!    opens a window. If only that happens late, the person sees nothing of it,
+//! 2. The setting goes to `never` before the document changes, to suppress
+//!    dialogs where possible. If only that happens late, the person sees nothing,
 //!    and the next export puts it back.
 //! 3. The document changes directly after an answered request, and waits for its
 //!    answer as long as the call may take. It can be late only if Photoshop got
@@ -124,12 +124,7 @@ fn bring_to_front<P: Photoshop>(
     if in_use {
         return Err(Unanswered::not_sent(Refusal::photoshop_in_use()));
     }
-    set?;
-    let now = asking.ask(|app, time, before| app.current_document(time, before))?;
-    if now != Some(document) {
-        return Err(Unanswered::not_sent(Why::NotInFront.into()));
-    }
-    Ok(())
+    set
 }
 
 /// Bring the document back that was in front before. False if the person may

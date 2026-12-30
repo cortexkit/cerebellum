@@ -427,10 +427,23 @@ impl Check {
 
     /// One call of `documents` or `export`, the way an agent makes it.
     pub fn call(&mut self, what: &str, action: &str, input: Value) -> Outcome<Called> {
+        self.call_in(what, action, input, None)
+    }
+
+    pub fn call_in(
+        &mut self,
+        what: &str,
+        action: &str,
+        input: Value,
+        temporary: Option<PathBuf>,
+    ) -> Outcome<Called> {
         self.go_on()?;
         take_recorded_ends();
         let started = Instant::now();
-        let answer = self.runtime.block_on(self.host.call(action, input));
+        let answer = match temporary {
+            Some(folder) => self.runtime.block_on(self.host.export_in(input, folder)),
+            None => self.runtime.block_on(self.host.call(action, input)),
+        };
         let called = Called {
             answer,
             ends: take_recorded_ends(),

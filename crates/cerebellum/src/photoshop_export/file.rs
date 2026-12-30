@@ -43,6 +43,12 @@ const STAGING_SUFFIX: &str = ".partial";
 
 /// The largest picture that is accepted: 200 MiB.
 const MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Save for Web can need more disk space than the finished picture.
+#[cfg(any(
+    target_os = "macos",
+    all(photoshop_export_reviewed, any(test, app_commands_test_support))
+))]
+pub(super) const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 const COPY_BLOCK: usize = 256 * 1024;
 
 /// How many markers are read in search of a JPEG's size. A segment holds up
@@ -173,6 +179,47 @@ impl PrivateFolder {
     /// The full path the other program is asked to write.
     pub(super) fn target(&self) -> &Path {
         &self.target
+    }
+
+    /// Permissions and a successful mkdir don't prove that Photoshop can write
+    /// here. Try a real write, and leave the folder empty for the export.
+    pub(super) fn prove_writable(&self) -> Result<(), FileRefusal> {
+        self.check_empty()?;
+        let name = ".write-check";
+        let mut probe = File::from(
+            openat(
+                &self.folder,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(not_saved)?,
+        );
+        let written = probe
+            .write_all(b"write check\n")
+            .and_then(|()| probe.sync_all());
+        drop(probe);
+        let removed = unlinkat(&self.folder, name, AtFlags::empty());
+        written.map_err(not_saved)?;
+        removed.map_err(not_saved)?;
+        self.check_empty()
+    }
+
+    pub(super) fn available_space(&self) -> Option<u64> {
+        // Check the held folder's filesystem, counting only blocks available to
+        // the user rather than including blocks reserved by the filesystem.
+        self.check_empty().ok()?;
+        let status = rustix::fs::fstatvfs(&self.folder).ok()?;
+        Some(status.f_bavail.saturating_mul(status.f_frsize))
+    }
+
+    fn check_empty(&self) -> Result<(), FileRefusal> {
+        self.check()?;
+        entries(&self.folder, 1)
+            .map_err(invalid)?
+            .is_empty()
+            .then_some(())
+            .ok_or(FileRefusal::Invalid)
     }
 
     /// Check what the other program left and open its picture. Keep the folder
@@ -946,6 +993,23 @@ mod tests {
             assert!(names(path).is_empty());
         }
         assert_ne!(first.target().parent(), second.target().parent());
+    }
+
+    #[test]
+    fn a_private_folder_write_check_leaves_no_file_and_refuses_a_nonempty_folder() {
+        let person = Person::new();
+        let folder = person.folder(PictureKind::Png);
+        let path = folder.target().parent().unwrap();
+        for _ in 0..2 {
+            assert_eq!(folder.prove_writable(), Ok(()));
+            assert!(names(path).is_empty());
+            assert!(folder.available_space().is_some());
+        }
+
+        fs::write(folder.target(), b"already here").unwrap();
+        assert_eq!(folder.prove_writable(), Err(FileRefusal::Invalid));
+        assert_eq!(folder.available_space(), None);
+        assert_eq!(fs::read(folder.target()).unwrap(), b"already here");
     }
 
     #[test]

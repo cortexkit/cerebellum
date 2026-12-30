@@ -279,9 +279,9 @@ fn automation_is_read_only_while_open_and_never_prompts() {
 /// document". A request that activates Photoshop, changes a document or another
 /// setting, or runs a script needs a code that isn't here.
 const PHOTOSHOP_CODES: &[&str] = &[
-    "docu", "pADc", "ID  ", "pnam", "prop", "AUiL", "core", "getd", "core", "setd", "data", "8BIM",
-    "Expr", "kfil", "furl", "fltp", "e643", "FmOp", "S4WC", "S4WB", "e006", "e013", "S4W2", "Qlty",
-    "Trpc", "S4W9", "e051", "e052", "Nevr", "abso", "all ", "indx",
+    "docu", "pADc", "ID  ", "pnam", "OMde", "DBch", "prop", "AUiL", "core", "getd", "core", "setd",
+    "data", "8BIM", "Expr", "kfil", "furl", "fltp", "e643", "FmOp", "S4WC", "S4WB", "e006", "e013",
+    "S4W2", "Qlty", "Trpc", "S4W9", "e051", "e052", "Nevr", "abso", "all ", "indx",
 ];
 
 #[test]

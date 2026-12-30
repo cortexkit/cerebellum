@@ -7,7 +7,9 @@ use crate::{
     photoshop_export::command::{self, Automation, Dialogs, Ended, Moment, Why},
     test_support::pretend_photoshop::{
         entries, Act,
-        Sent::{self, Current, Export, Name, Numbers, SetCurrent, SetDialogs},
+        Sent::{
+            self, BitsPerChannel, Current, Export, Mode, Name, Numbers, SetCurrent, SetDialogs,
+        },
         Spoil, Stage, PLENTY,
     },
     TerminalCause,
@@ -26,16 +28,28 @@ const PNG: PhotoshopFormat = PhotoshopFormat::Png;
 const OPERATIONS: [&str; 2] = ["documents", "export"];
 /// An export as a PNG without a name of its own, of a document that is in front
 /// already. The last request puts the setting back.
-const ONE_EXPORT: [Sent; 7] = [
+const ONE_EXPORT: [Sent; 12] = [
     Numbers,
     Current,
+    Mode(1),
+    BitsPerChannel(1),
     Name(1),
     Sent::Dialogs,
     SetDialogs(Dialogs::Never),
+    Mode(1),
+    BitsPerChannel(1),
+    Current,
     Export(1, PNG),
     PUT_BACK,
 ];
 const PUT_BACK: Sent = SetDialogs(Dialogs::Errors);
+
+fn export_timed_out() -> Value {
+    json!({
+        "outcome": "expired",
+        "message": "Photoshop didn't finish in time. No picture was saved. It may be showing a window that somebody has to close."
+    })
+}
 
 /// A Mac with a pretend Photoshop, for an agent that may use it.
 struct Desk {
@@ -381,9 +395,13 @@ async fn an_export_names_its_document_by_number_and_answers_with_the_saved_file(
     const OF_ANOTHER: &[Sent] = &[
         Numbers,
         Current,
+        Mode(5),
+        BitsPerChannel(5),
         Sent::Dialogs,
         SetDialogs(Dialogs::Never),
         SetCurrent(5),
+        Mode(5),
+        BitsPerChannel(5),
         Current,
         Export(5, PNG),
         Current,
@@ -393,7 +411,7 @@ async fn an_export_names_its_document_by_number_and_answers_with_the_saved_file(
         PUT_BACK,
     ];
     let mut named = OF_ANOTHER.to_vec();
-    named.insert(2, Name(5));
+    named.insert(4, Name(5));
     let desk = desk(&[(4, "cover.psd"), (5, "cover.psd")]);
     let app = Arc::downgrade(&desk.app);
     desk.app.on_request(move |sent| {
@@ -425,7 +443,7 @@ async fn an_export_names_its_document_by_number_and_answers_with_the_saved_file(
 
 #[tokio::test]
 async fn a_document_that_closes_during_an_export_is_reported() {
-    for close_at in [Name(1), Export(1, PNG)] {
+    for close_at in [Name(1), Mode(1), BitsPerChannel(1), Export(1, PNG)] {
         let desk = desk(&[(1, "cover.psd"), (2, "cover.psd")]);
         let app = Arc::downgrade(&desk.app);
         desk.app.on_request(move |sent| {
@@ -450,7 +468,7 @@ async fn a_document_that_closes_during_an_export_is_reported() {
 async fn nothing_more_is_sent_or_written_once_the_call_may_not_go_on() {
     let all = [
         ("documents", vec![Numbers, Current, Name(1), Name(2)]),
-        ("export", ONE_EXPORT[..6].to_vec()),
+        ("export", ONE_EXPORT[..ONE_EXPORT.len() - 1].to_vec()),
     ];
     for (action, requests) in all {
         for (at, last) in requests.iter().enumerate() {
@@ -464,9 +482,9 @@ async fn nothing_more_is_sent_or_written_once_the_call_may_not_go_on() {
                 }
                 let desk = desk(&[(1, "cover.psd"), (2, "other.psd")]);
                 let planes = desk.f.planes.clone();
-                let last = *last;
-                desk.app.on_request(move |sent| {
-                    if sent == last {
+                let count = std::sync::atomic::AtomicUsize::new(0);
+                desk.app.on_request(move |_| {
+                    if count.fetch_add(1, Ordering::SeqCst) == at {
                         match cause {
                             "permission" => {
                                 let store = planes.management.ability_grants.as_ref();
@@ -496,7 +514,7 @@ async fn nothing_more_is_sent_or_written_once_the_call_may_not_go_on() {
 
 #[tokio::test]
 async fn every_request_shares_the_one_time_of_its_call() {
-    for (action, requests) in [("documents", 3), ("export", 7)] {
+    for (action, requests) in [("documents", 3), ("export", ONE_EXPORT.len())] {
         let desk = desk(&[(1, "cover.psd")]);
         let began = Clock::now();
         desk.call(action, input(action)).await;
@@ -522,6 +540,8 @@ async fn a_hanging_read_means_busy_and_the_end_of_the_whole_time_expired() {
         ("export", Numbers),
         ("export", Current),
         ("export", Name(1)),
+        ("export", Mode(1)),
+        ("export", BitsPerChannel(1)),
         ("export", Sent::Dialogs),
         ("export", SetDialogs(Dialogs::Never)),
         ("export", Export(1, PNG)),
@@ -542,7 +562,12 @@ async fn a_hanging_read_means_busy_and_the_end_of_the_whole_time_expired() {
                 false => Act::Answer,
             });
             let reply = desk.call(action, input(action)).await;
-            assert_eq!(reply, refused(action, outcome), "{request:?}");
+            let expected = if matches!(request, Export(..)) {
+                export_timed_out()
+            } else {
+                refused(action, outcome)
+            };
+            assert_eq!(reply, expected, "{request:?}");
             assert_eq!(desk.app.sent().last(), Some(&request));
             // Photoshop may still write into the folder it was given.
             let kept = usize::from(matches!(request, Export(..)));
@@ -840,7 +865,7 @@ async fn a_second_export_waits_and_nothing_else_does() {
         receive(&mut third).await.1,
         refused("export", "export_waiting")
     );
-    let (one, put_back) = ONE_EXPORT.split_at(6);
+    let (one, put_back) = ONE_EXPORT.split_at(ONE_EXPORT.len() - 1);
     assert_eq!(desk.app.sent(), one);
     assert_eq!(desk.app.state_reads(), 1);
 
@@ -924,7 +949,7 @@ async fn what_photoshop_does_after_the_time_limit_changes_nothing() {
     desk.give(Duration::from_secs(1));
     assert_eq!(
         desk.call("export", input("export")).await,
-        refused("export", "expired")
+        export_timed_out()
     );
     let old = desk.private_folders();
     assert_eq!(old.len(), 1);

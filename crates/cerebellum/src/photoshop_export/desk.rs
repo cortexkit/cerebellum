@@ -4,6 +4,8 @@
 //! The permission and the journal exist only in memory, and pictures go to a
 //! folder of the check instead of the person's own Pictures.
 
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+use std::sync::Mutex;
 use std::{
     path::PathBuf,
     sync::{Arc, OnceLock},
@@ -32,6 +34,14 @@ const EPOCH: u32 = 1;
 
 /// Takes the place of the person's home folder in the `export` command.
 pub(super) static PICTURES_HOME: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+static TEMPORARY: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+pub(super) fn temporary_folder() -> Option<PathBuf> {
+    TEMPORARY.lock().unwrap().clone()
+}
 
 /// Whether this build offers the two commands at all.
 pub fn commands_in_this_build() -> bool {
@@ -65,6 +75,29 @@ impl Host {
         turn_on(&planes);
         planes.routes.insert(CHANNEL, EPOCH, agent());
         Self { planes, calls: 0 }
+    }
+
+    /// Exercise the real export command on an unwritable or nearly full test
+    /// disk without redirecting the attended check's other exports.
+    #[cfg(all(feature = "desk-probe", target_os = "macos"))]
+    pub async fn export_in(&mut self, input: Value, temporary: PathBuf) -> Value {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *TEMPORARY.lock().unwrap() = None;
+            }
+        }
+
+        {
+            let mut active = TEMPORARY.lock().unwrap();
+            if active.is_some() {
+                drop(active);
+                panic!("a desk export already has a temporary folder");
+            }
+            *active = Some(temporary);
+        }
+        let _reset = Reset;
+        self.call("export", input).await
     }
 
     /// Call `documents` or `export` as the agent, and return the whole answer.

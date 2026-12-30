@@ -20,6 +20,8 @@ The application: identifier `com.adobe.Photoshop`, signed for the team
 | document | `docu` | class, element of the application | |
 | `id` of a document | `ID  ` (two spaces) | integer | unique number |
 | `name` of a document | `pnam` | text | |
+| `mode` of a document | `OMde` | enumeration `e080` | bitmap `e085`, CMYK `e083`, duotone `e088`, grayscale `e081`, indexed color `e086`, Lab `e084`, multichannel `e087`, RGB `e082` |
+| `bits per channel` of a document | `DBch` | enumeration `e815` | one `One ` (trailing space), eight `Eigt`, sixteen `STen`, thirty-two `Tty2` |
 | `width`, `height` of a document | `Wdth`, `Hght` | real | in the person's ruler unit, not always pixels; read the size from the written file instead |
 
 A document is addressed by its number: class `docu`, key form unique ID

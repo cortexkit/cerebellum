@@ -251,6 +251,36 @@ impl PhotoshopProcess {
         self.exchange(time, before, Request::Name { document }, replies::text)
     }
 
+    /// The document's `e080` enumeration code, without interpreting it.
+    pub fn document_mode(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<[u8; 4], PhotoshopError> {
+        self.exchange(
+            time,
+            before,
+            Request::Mode { document },
+            replies::enumeration,
+        )
+    }
+
+    /// The document's `e815` enumeration code, without interpreting it.
+    pub fn document_bits_per_channel(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<[u8; 4], PhotoshopError> {
+        self.exchange(
+            time,
+            before,
+            Request::BitsPerChannel { document },
+            replies::enumeration,
+        )
+    }
+
     /// Ask Photoshop to write one document to [`ExportFormat::file_name`] in
     /// `folder`, an absolute path. A success means only that Photoshop replied
     /// without an error, so the caller still has to check the file.
@@ -311,6 +341,8 @@ impl PhotoshopProcess {
             Request::DocumentNumbers
             | Request::CurrentDocument
             | Request::Name { .. }
+            | Request::Mode { .. }
+            | Request::BitsPerChannel { .. }
             | Request::Dialogs => Some(READ_TIMEOUT),
             // Photoshop carries out a request even after the sender has given up.
             // So one that changes something is waited for as long as possible.

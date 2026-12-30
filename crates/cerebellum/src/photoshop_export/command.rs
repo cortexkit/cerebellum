@@ -30,7 +30,9 @@ use serde_json::{json, Value};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use super::{
-    file::{remove_leftovers, FileRefusal, PictureKind, PrivateFolder, PublishedPicture},
+    file::{
+        remove_leftovers, FileRefusal, PictureKind, PrivateFolder, PublishedPicture, MIN_FREE_BYTES,
+    },
     front::{with_document_in_front, DialogsBefore, InFront},
     names::{picture_file_names, NameSource},
     texts,
@@ -194,6 +196,18 @@ pub(crate) trait Photoshop: Send + 'static {
         time: RequestTime,
         before: impl FnOnce() -> bool,
     ) -> Result<String, RequestError>;
+    fn document_mode(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<[u8; 4], RequestError>;
+    fn document_bits_per_channel(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<[u8; 4], RequestError>;
     /// Works only for the document in front inside Photoshop.
     fn export(
         &self,
@@ -233,11 +247,31 @@ pub(crate) struct Refusal {
     code: &'static str,
     /// The error number of Photoshop or macOS. Their text is never passed on.
     error: Option<i32>,
+    message: Option<String>,
 }
 
 impl Refusal {
     fn new(code: &'static str) -> Self {
-        Self { code, error: None }
+        Self {
+            code,
+            error: None,
+            message: None,
+        }
+    }
+
+    fn with_message(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            message: Some(message.into()),
+            ..Self::new(code)
+        }
+    }
+
+    fn document_kind(detail: &str) -> Self {
+        Self::with_message("photoshop_failed", texts::document_kind(detail))
+    }
+
+    fn temporary_disk(before_changes: bool) -> Self {
+        Self::with_message("export_invalid", texts::temporary_disk(before_changes))
     }
 
     /// The person is working in another document.
@@ -275,6 +309,7 @@ impl From<Why> for Refusal {
                 Why::NotAvailable(number) | Why::NoFolder(number) => Some(number),
                 _ => None,
             },
+            message: None,
         }
     }
 }
@@ -344,7 +379,11 @@ impl Answer {
             ),
             Self::Refused(command, refusal) => {
                 let mut reply = json!({"outcome": refusal.code});
-                if let Some(sentence) = texts::refusal(*command, refusal.code) {
+                if let Some(sentence) = refusal
+                    .message
+                    .as_deref()
+                    .or_else(|| texts::refusal(*command, refusal.code))
+                {
                     reply["message"] = json!(sentence);
                 }
                 if let Some(number) = refusal.error {
@@ -380,6 +419,9 @@ pub(crate) struct Surroundings {
     /// Runs on the export's own thread at each of these moments.
     #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
     pub(crate) watch: Option<Arc<dyn Fn(Moment) + Send + Sync>>,
+    /// Lets the pretend app's tests change free space without filling a disk.
+    #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
+    pub(crate) free_space: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
@@ -400,6 +442,17 @@ impl Surroundings {
         if let Some(watch) = &self.watch {
             watch(moment);
         }
+    }
+}
+
+impl Surroundings {
+    fn has_enough_space(&self, folder: &PrivateFolder) -> bool {
+        #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
+        let free = self.free_space.as_ref().map(|measure| measure());
+        #[cfg(not(all(photoshop_export_reviewed, any(test, app_commands_test_support))))]
+        let free = None;
+        free.or_else(|| folder.available_space())
+            .is_some_and(|bytes| bytes >= MIN_FREE_BYTES)
     }
 }
 
@@ -589,6 +642,9 @@ fn save_picture<P: Photoshop>(
     if front != Some(document) && asking.app.is_in_front() {
         return Err(Refusal::photoshop_in_use());
     }
+    let depth = asking
+        .export_depth(document)
+        .map_err(|unanswered| asking.unless_closed(document, unanswered))?;
     let document_name;
     let source = match request.name() {
         Some(name) => NameSource::Requested(name),
@@ -604,17 +660,49 @@ fn save_picture<P: Photoshop>(
         PhotoshopFormat::Png => PictureKind::Png,
         PhotoshopFormat::Jpeg { .. } => PictureKind::Jpeg,
     };
-    let folder = PrivateFolder::create(temporary, kind)?;
+    let folder =
+        PrivateFolder::create(temporary, kind).map_err(|_| Refusal::temporary_disk(true))?;
+    let ready = |before_changes| {
+        folder
+            .prove_writable()
+            .map_err(|_| Refusal::temporary_disk(before_changes))
+    };
+    let space = |before_changes| {
+        surroundings
+            .has_enough_space(&folder)
+            .then_some(())
+            .ok_or_else(|| Refusal::temporary_disk(before_changes))
+    };
+    if let Err(refusal) = ready(true).and_then(|()| space(true)) {
+        folder.remove();
+        return Err(refusal);
+    }
     let path = folder
         .target()
         .parent()
         .expect("the picture is in the folder");
     let mut may_be_writing = false;
     let exported = with_document_in_front(&mut asking, document, front, dialogs_before, |asking| {
+        ready(false).map_err(Unanswered::not_sent)?;
+        // A conversion could have happened while the front document was changing.
+        let now = asking.export_depth(document)?;
+        if now != depth {
+            return Err(Unanswered::not_sent(Refusal::document_kind(now.detail())));
+        }
+        let current = asking.ask(|app, time, before| app.current_document(time, before))?;
+        if current != Some(document) {
+            return Err(Unanswered::not_sent(Why::NotInFront.into()));
+        }
+        space(false).map_err(Unanswered::not_sent)?;
         let exported =
             asking.ask(|app, time, before| app.export(document, format, path, time, before));
         may_be_writing = asking.silent.is_some();
-        exported
+        exported.map_err(|mut unanswered| {
+            if unanswered.ended == Ended::TimedOut && unanswered.refusal.code == EXPIRED {
+                unanswered.refusal.message = Some(texts::EXPORT_TIMED_OUT.to_owned());
+            }
+            unanswered
+        })
     });
     let InFront { result, .. } = exported;
     *not_put_back = exported.not_put_back;
@@ -654,6 +742,21 @@ fn save_picture<P: Photoshop>(
         Ok::<_, Refusal>(())
     })?;
     Ok(Answer::Exported(published))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportDepth {
+    Eight,
+    Sixteen,
+}
+
+impl ExportDepth {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Eight => "This one has 8 bits per channel.",
+            Self::Sixteen => "This one has 16 bits per channel.",
+        }
+    }
 }
 
 /// A request without a result.
@@ -763,6 +866,42 @@ impl<'a, P: Photoshop> Asking<'a, P> {
                 not_available: matches!(why, Why::NotAvailable(_)),
             }
         })
+    }
+
+    fn export_depth(&mut self, document: i32) -> Result<ExportDepth, Unanswered> {
+        let unreadable = |mut unanswered: Unanswered| {
+            if unanswered.ended == Ended::Replied && unanswered.refusal.code == "photoshop_failed" {
+                unanswered.refusal.message =
+                    Some(texts::document_kind(texts::UNKNOWN_DOCUMENT_KIND));
+            }
+            unanswered
+        };
+        let mode = self
+            .ask(|app, time, before| app.document_mode(document, time, before))
+            .map_err(unreadable)?;
+        let bits = self
+            .ask(|app, time, before| app.document_bits_per_channel(document, time, before))
+            .map_err(unreadable)?;
+        let refuse = |detail| Unanswered::not_sent(Refusal::document_kind(detail));
+        let depth = match &bits {
+            b"Eigt" => Ok(ExportDepth::Eight),
+            b"STen" => Ok(ExportDepth::Sixteen),
+            b"One " => Err("This one has 1 bit per channel."),
+            b"Tty2" => Err("This one has 32 bits per channel."),
+            _ => return Err(refuse(texts::UNKNOWN_DOCUMENT_KIND)),
+        };
+        let detail = match &mode {
+            b"e082" => return depth.map_err(refuse),
+            b"e081" => "This one is grayscale.",
+            b"e083" => "This one is CMYK.",
+            b"e084" => "This one is Lab.",
+            b"e085" => "This one is bitmap.",
+            b"e086" => "This one is indexed color.",
+            b"e087" => "This one is multichannel.",
+            b"e088" => "This one is duotone.",
+            _ => texts::UNKNOWN_DOCUMENT_KIND,
+        };
+        Err(refuse(detail))
     }
 
     fn notice_silence<T>(&mut self, result: &Result<T, RequestError>) {
@@ -939,15 +1078,25 @@ mod native {
             return Answer::Refused(AppCommand::PhotoshopExport, FileRefusal::NotSaved.into());
         };
         let surroundings = Surroundings {
-            temporary: std::env::temp_dir(),
+            temporary: temporary_folder(),
             home,
             turn: Arc::clone(&TURN),
             dialogs_before: DIALOGS_BEFORE.clone(),
             time: EXPORT_TIME,
             #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
             watch: None,
+            #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
+            free_space: None,
         };
         super::export(context, request, surroundings, find).await
+    }
+
+    fn temporary_folder() -> PathBuf {
+        #[cfg(feature = "desk-probe")]
+        if let Some(temporary) = super::super::desk::temporary_folder() {
+            return temporary;
+        }
+        std::env::temp_dir()
     }
 
     fn home() -> Option<PathBuf> {
@@ -1064,6 +1213,24 @@ mod native {
             before: impl FnOnce() -> bool,
         ) -> Result<String, RequestError> {
             Ok(self.document_name(document, time.into(), before)?)
+        }
+
+        fn document_mode(
+            &self,
+            document: i32,
+            time: RequestTime,
+            before: impl FnOnce() -> bool,
+        ) -> Result<[u8; 4], RequestError> {
+            Ok(self.document_mode(document, time.into(), before)?)
+        }
+
+        fn document_bits_per_channel(
+            &self,
+            document: i32,
+            time: RequestTime,
+            before: impl FnOnce() -> bool,
+        ) -> Result<[u8; 4], RequestError> {
+            Ok(self.document_bits_per_channel(document, time.into(), before)?)
         }
 
         fn export(

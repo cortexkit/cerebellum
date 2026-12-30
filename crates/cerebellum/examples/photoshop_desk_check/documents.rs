@@ -50,14 +50,14 @@ const fn written(
 pub const SAME_NAME: &str = "desk-same.psd";
 /// The document that the steps about failures try to export.
 pub const TRANSPARENT: &str = "desk-transparent.psd";
+pub const CMYK: &str = "desk-cmyk.psd";
 
 pub const WRITTEN: &[Written] = &[
     written("one", TRANSPARENT, (640, 400), Format::Transparent),
     written("one", "desk-16-bit.psd", (640, 400), Format::SixteenBit),
-    written("one", "desk-cmyk.psd", (640, 400), Format::Cmyk),
+    written("one", CMYK, (640, 400), Format::Cmyk),
     // Wider than 8,192 pixels, which save for web is known to have trouble with.
     written("one", "desk-wide.psd", (9_000, 40), Format::Rgb),
-    // Save for web may not take this mode.
     written("one", MULTICHANNEL, (640, 400), Format::Multichannel),
     written("one", SAME_NAME, (640, 400), Format::Rgb),
     written("two", SAME_NAME, (400, 640), Format::Rgb),
