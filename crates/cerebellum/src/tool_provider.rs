@@ -22,6 +22,8 @@ use std::{collections::BTreeSet, sync::Mutex};
 use subc_protocol::call_mode::CallMode;
 
 pub(crate) mod argument_check;
+#[cfg(test)]
+mod assigned_mail;
 mod capability_guides;
 mod views;
 
@@ -347,11 +349,16 @@ fn catalog(
             session_capabilities::LATE_RESULTS.into(),
             json!(true),
         )]));
-    // Guides go only to callers that send params.tools. A request without it gets
-    // exactly the catalog bytes and digest it got before guides existed, so heads
-    // already pinned to that digest keep their plan.
-    if request.params.contains_key("tools") {
-        let guides = capability_guides::for_tools(&answer.tools);
+    // Agent Coordination discovers assigned Mail by capability before it
+    // knows which tool name to select. Other guides still require a selection.
+    let selected = request.params.contains_key("tools");
+    let mut guides = if selected {
+        capability_guides::for_tools(&answer.tools)
+    } else {
+        Default::default()
+    };
+    capability_guides::add_assigned_mail(&answer.tools, &mut guides);
+    if selected || !guides.is_empty() {
         answer = answer.with_capability_guides(guides);
         check_capability_guides(&answer).expect("shipped capability guides match the catalog");
     }

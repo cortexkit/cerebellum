@@ -15,7 +15,7 @@ mod assigned_fields;
 #[cfg(test)]
 mod assigned_notice;
 #[cfg(test)]
-mod assigned_tool;
+pub(crate) mod assigned_tool;
 #[cfg(test)]
 mod batches;
 pub(crate) mod cursor;
@@ -60,6 +60,8 @@ pub(crate) use worker::never_quotes_mail;
 pub(crate) use worker::MailWorker;
 
 use crate::mail_threads::RESTART_NEEDED;
+
+pub(crate) const ASSIGNED_READ: &str = "mail.read/v1";
 
 /// Last UTC millisecond that both the notice reader and the message reader accept.
 #[cfg(test)]

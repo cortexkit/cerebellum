@@ -8,11 +8,11 @@ use subc_protocol::manifest::{ExecutionMode, Tool};
 
 use super::assigned_fields::{is_token, revision, token, MAX_ASSIGNMENT};
 
-pub(super) const NAME: &str = "mail_apple";
-pub(super) const CAPABILITY: &str = "mail.read/v1";
+pub(crate) const NAME: &str = "mail_apple";
+pub(crate) use super::ASSIGNED_READ as CAPABILITY;
 const MAX_REF: usize = 256;
 
-pub(super) fn definition() -> Tool {
+pub(crate) fn definition() -> Tool {
     Tool {
         name: NAME.into(),
         execution_mode: ExecutionMode::Pure,

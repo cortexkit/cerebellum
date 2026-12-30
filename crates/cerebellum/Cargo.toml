@@ -88,7 +88,7 @@ zeroize = "=1.9.1"
 # The tool-provider/v1 contract supplies catalog, pin and late-result types.
 # The conformance companion shares the production protocol version so catalog,
 # schema-pin and late-result checks use the same wire types.
-cortexkit-role-tool-provider = "=0.15.39"
+cortexkit-role-tool-provider = "=0.15.49"
 cortexkit-role-tool-display = "=0.1.18"
 getrandom = "=0.2.17"
 # Reads a raw bus subscription, which is a stream. Already in the graph through
@@ -128,8 +128,8 @@ async-trait = "0.1"
 ed25519-dalek = "=2.2.0"
 p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
-cortexkit-role-tool-provider-conformance = "=0.15.44"
-cortexkit-role-tool-provider = { version = "=0.15.39", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.54"
+cortexkit-role-tool-provider = { version = "=0.15.49", features = ["test-vectors"] }
 cortexkit-role-tool-display = { version = "=0.1.18", features = ["test-vectors"] }
 occipital-lang = { package = "cortexkit-occipital-lang", version = "=0.1.20" }
 occipital-registry = { package = "cortexkit-occipital-registry", version = "=0.1.11" }
