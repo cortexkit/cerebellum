@@ -516,7 +516,7 @@ impl Call<'_> {
                 let state = change.state.as_str();
                 if let (Some(catalog), Some(identity)) = (catalog, identity) {
                     // The row is saved, so a failed marker write must not be reported as unsaved.
-                    let _ = catalog.granted(&agent_id, identity);
+                    let _ = catalog.granted(agent_id, identity);
                 }
                 self.planes.calls.events.ability_access_changed(change);
                 self.ask_for_mail(&checked.picks);

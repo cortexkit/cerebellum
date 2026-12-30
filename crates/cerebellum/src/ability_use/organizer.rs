@@ -191,7 +191,7 @@ pub(super) async fn invoke(
         invocation: format!("{}/{}/{}", header.channel, header.epoch, header.corr),
         guard: Arc::clone(&guard),
         cancel: call.cancel.clone(),
-        desk: Arc::clone(&call.planes.consent),
+        desk: Arc::clone(call.planes.consent),
         live: crate::consent_drain::live_call_with_routes(
             call.frame,
             call.facts,

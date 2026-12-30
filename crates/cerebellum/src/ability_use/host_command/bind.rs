@@ -13,7 +13,7 @@ pub(crate) struct Bind {
 impl Bind {
     pub(in super::super) fn new(call: &super::Call<'_, '_>) -> Self {
         Self {
-            routes: Arc::clone(&call.planes.routes),
+            routes: Arc::clone(call.planes.routes),
             sequence: call
                 .planes
                 .routes

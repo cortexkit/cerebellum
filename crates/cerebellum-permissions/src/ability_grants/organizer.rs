@@ -7,7 +7,7 @@ use cerebellum_ability::changes::{
     Change,
 };
 
-use super::{AbilityGrants, AbilityVersion, GrantRow, Pair, Reach, Stamp, StoreError};
+use super::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Pair, Reach, Stamp, StoreError};
 use crate::{
     ability_changes::{
         image::Labels,
@@ -145,7 +145,7 @@ impl AbilityGrants {
         let snapshot = self.tracked_snapshot_locked(&mut state, &stored, &pair);
         let grant = snapshot
             .row
-            .filter(|row| row.covers(&version.reach, version.acts))
+            .filter(|row| row.covers(reach, acts))
             .ok_or(ChangeError::NotAllowed)?;
         let attempt = changes
             .begin_attempt(&grant)
@@ -300,7 +300,7 @@ impl AbilityGrants {
         let current = self.snapshot_locked(&state, &stored, &Pair::new(agent, ability));
         current.stamp == stamp
             && current.row.is_some_and(|row| {
-                row.covers(reach, acts)
+                row.covers(&version.reach, version.acts)
                     && changes
                         .live_opt_in(&row)
                         .is_ok_and(|live| live == Some(generation))
