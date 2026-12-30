@@ -201,7 +201,11 @@ mod macos_probe {
     #[tokio::test]
     async fn allowing_carrier_answers_repeated_cards_through_the_desk() {
         use cerebellum::computer_grants::{ComputerGrants, GrantNeed};
-        let grants = Arc::new(ComputerGrants::in_memory());
+        // The probe's Cingulate stamps an answer with the computer's own uptime, so
+        // the store has to count the 30 minutes with it, too.
+        let grants = cerebellum::agent_grants::AgentGrants::in_memory(None)
+            .with_lease_clock(Arc::new(cerebellum_core::clock::SystemClock::new()));
+        let grants = Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(grants)));
         let mut context = consent();
         let carrier = context.carrier.as_ref().unwrap().clone();
         let cancel = cerebellum::CancelHandle::pending();
