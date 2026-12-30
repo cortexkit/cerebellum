@@ -32,7 +32,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos_probe {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use cerebellum_computer::app_state::native::MacAppStateSource;
     use cerebellum_computer::app_state::render::{
