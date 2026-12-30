@@ -348,7 +348,7 @@ permission_source_origins = {
     "agent_grants/older_domains.rs": ("user_browser/tests/worker.rs",
                                      "user_browser/tests/permission_cards.rs",
                                      "management/retained_browser_ops_tests.rs"),
-    "agent_grants/browser_files.rs": ("browser_consent.rs",),
+    "agent_grants/browser_files.rs": ("browser_consent.rs", "user_browser/tests/website_reader.rs", "user_browser/tests/agent_enforcement.rs"),
     "ability_access/managed.rs": ("email_rules/computer.rs",),
     "authorization/address_policy.rs": ("network/address_policy.rs", "browser/document_network.rs"),
     "authorization/declined_sites.rs": ("browser/login_press.rs",),
