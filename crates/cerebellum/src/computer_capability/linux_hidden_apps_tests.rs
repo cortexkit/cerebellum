@@ -218,9 +218,9 @@ async fn an_open_app_is_found_by_the_name_of_its_package() {
 }
 
 #[tokio::test]
-async fn every_verified_alias_reads_the_same_app_with_one_permission() {
+async fn verified_aliases_and_listed_names_read_the_same_app_with_one_permission() {
     let bus = TestAtspiBus::start().await;
-    let _peer = bus.app("another-app-package").await;
+    let _peer = bus.app("Clocks Accessibility").await;
     let (planes, _) = rig_with(
         SessionKind::Wayland,
         bus.selected.clone(),
@@ -249,25 +249,45 @@ async fn every_verified_alias_reads_the_same_app_with_one_permission() {
         let reply = wire(&planes, "read_state", json!({"target":target})).await;
         assert!(state_text(&reply).contains("Message"), "{target}: {reply}");
     }
-    for target in ["Clock", "another-app-package"] {
-        let reply = wire(&planes, "read_state", json!({"target":target})).await;
+    let partial = wire(&planes, "read_state", json!({"target":"Clock"})).await;
+    assert_eq!(partial["outcome"], "no_running_app_named", "{partial}");
+    assert_eq!(
+        partial["candidates"][0]["name"], "org.gnome.clocks.desktop",
+        "{partial}"
+    );
+
+    let listed = wire(&planes, "list_apps", json!({})).await;
+    let rows = listed["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["running"] == true)
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["name"], "Clocks Accessibility", "{listed}");
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let (grant, _) = session.select(name, false).await.unwrap();
         assert_eq!(
-            reply["outcome"], "no_running_app_named",
-            "{target}: {reply}"
+            row["bundle_identity"].as_str(),
+            Some(grant.bundle_identity.as_str())
         );
-        if target == "Clock" {
-            assert_eq!(
-                reply["candidates"][0]["name"], "org.gnome.clocks.desktop",
-                "{reply}"
-            );
-        }
+        assert_eq!(row["pid"].as_u64(), Some(u64::from(grant.pid)));
+        let read = wire(&planes, "read_state", json!({"target":name})).await;
+        assert_eq!(read["outcome"], "completed", "{name}: {read}");
     }
 }
 
-#[test]
-fn different_running_programs_suggest_desktop_ids_not_their_shared_package_or_name() {
-    let app = |pid, subject: &str| semantic::Application {
-        name: "untrusted".into(),
+fn proved_running_fixture(pid: u32, name: &str, subject: &str) -> semantic::Application {
+    semantic::Application {
+        name: name.into(),
         pid,
         proof: Ok(VerifiedApp {
             generation: ProcessGeneration {
@@ -285,7 +305,43 @@ fn different_running_programs_suggest_desktop_ids_not_their_shared_package_or_na
             bundle_identity: subject.into(),
             process_generation_evidence: "fixture".into(),
         }),
-    };
+    }
+}
+
+#[test]
+fn verified_clocks_wins_over_a_program_registering_its_name() {
+    let impostor = proved_running_fixture(11, "Clocks", "dpkg:other-app");
+    let real = proved_running_fixture(10, "Clocks Accessibility", "dpkg:gnome-clocks");
+    let apps = [impostor, real];
+    let names = [
+        vec![],
+        vec![DesktopName {
+            id: "org.gnome.clocks.desktop".into(),
+            name: "Clocks".into(),
+        }],
+    ];
+    let (_, grant) = select_inventory_app(&apps, &names, "Clocks")
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.bundle_identity, "dpkg:gnome-clocks");
+    assert_eq!(grant.pid, 10);
+
+    let (_, grant) = select_inventory_app(&apps[..1], &names[..1], "Clocks")
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.bundle_identity, "dpkg:other-app");
+    assert_eq!(grant.pid, 11);
+
+    let mut unproved = proved_running_fixture(12, "Clocks", "dpkg:unproved");
+    unproved.proof = Err(IdentityRefusal::AppIdentityUnproven);
+    unproved.grant = None;
+    let refusal = select_inventory_app(&[unproved], &[vec![]], "Clocks").unwrap_err();
+    assert_eq!(refusal["reason"], "app_identity_unproven", "{refusal}");
+}
+
+#[test]
+fn different_running_programs_suggest_desktop_ids_not_their_shared_package_or_name() {
+    let app = |pid, subject| proved_running_fixture(pid, "Registered Name", subject);
     let names = [
         vec![DesktopName {
             id: "test-first.desktop".into(),
@@ -299,6 +355,7 @@ fn different_running_programs_suggest_desktop_ids_not_their_shared_package_or_na
     for (second, target) in [
         ("dpkg:test-pkg", "TEST-PKG"),
         ("dpkg:test-other", "Shared Name"),
+        ("dpkg:test-other", "Registered Name"),
     ] {
         let apps = [app(10, "dpkg:test-pkg"), app(11, second)];
         let refusal = select_inventory_app(&apps, &names, target).unwrap_err();

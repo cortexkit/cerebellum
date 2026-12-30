@@ -101,7 +101,7 @@ On the Permissions page, a website row names the site and access level, for exam
 
 An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Allow** the app **for 30 minutes** or **Allow once, only for this one action**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
 
-On Linux, an app's name on the screen and the exact name of its package both work.
+On Linux, an app's name on the screen and the exact name of its package both work. For a running app, you can also use an unambiguous name from the running-app list.
 
 When a Microsoft Store app closes, the Permissions page may show its registered name, such as **Microsoft.WindowsCalculator** instead of **Calculator**. If Windows can’t verify the app and its publisher, or the package contains several apps, the page shows the full app ID. The details always include that ID.
 

@@ -680,17 +680,16 @@ async fn verified_launch_names(rig: &mut Rig) {
             PROGRAM_PACKAGE,
             "org.example.Fixture.desktop",
             &subject,
+            "claimed-by-the-app",
         ] {
             let (_, grant) = select_inventory_app(&apps, &names, read_by)
                 .unwrap()
                 .unwrap();
             assert_eq!(grant.pid, pid, "open by {open_by}, read by {read_by}");
         }
-        for read_by in ["Launch", "claimed-by-the-app"] {
-            assert!(select_inventory_app(&apps, &names, read_by)
-                .unwrap()
-                .is_none());
-        }
+        assert!(select_inventory_app(&apps, &names, "Launch")
+            .unwrap()
+            .is_none());
         rig.reaped().await;
         fs::remove_file(MARKER).unwrap();
     }

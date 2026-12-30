@@ -16,7 +16,7 @@ use cerebellum_computer::platform::linux::input::{self, bracket, keyboard, Seat,
 use cerebellum_computer::platform::linux::{self as semantic, picture, pointer, Source};
 use cerebellum_computer::platform::*;
 use cerebellum_linux::atspi;
-use cerebellum_linux::desktop_entry::{self, AppNames, DesktopName, LaunchRefusal};
+use cerebellum_linux::desktop_entry::{self, AppNames, DesktopName, LaunchRefusal, TargetMatch};
 use cerebellum_linux::identity::{
     IdentityReader, PidNamespace, Refusal as IdentityRefusal, VerifiedApp,
 };
@@ -1658,15 +1658,13 @@ fn select_inventory_app<'a>(
     desktop_names: &[Vec<DesktopName>],
     target: &str,
 ) -> Result<Option<(&'a semantic::Application, &'a ProcessGrant)>, Value> {
-    let qualified = cerebellum_linux::identity::is_subject(&target.to_ascii_lowercase());
-    if !qualified
-        && apps.iter().any(|app| {
-            app.proof == Err(IdentityRefusal::OperatorAppBlocked)
-                && super::target_resolution::same_name(&app.name, target)
-        })
-    {
-        return Err(semantic_read_refusal("operator_app_blocked"));
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Rank {
+        Registered,
+        Verified(TargetMatch),
     }
+
+    let qualified = cerebellum_linux::identity::is_subject(&target.to_ascii_lowercase());
     let mut rank = None;
     let mut matched = Vec::new();
     for (app, desktop) in apps.iter().zip(desktop_names) {
@@ -1677,7 +1675,13 @@ fn select_inventory_app<'a>(
             subject: &proof.subject,
             desktop,
         };
-        let Some(current) = aliases.matches(target) else {
+        // The running list shows the peer's registered name. Accept it only
+        // after proving the program, and never over a verified alias.
+        let current = if let Some(verified) = aliases.matches(target) {
+            Rank::Verified(verified)
+        } else if !qualified && super::target_resolution::same_name(&app.name, target) {
+            Rank::Registered
+        } else {
             continue;
         };
         if rank.is_none_or(|rank| current > rank) {
@@ -1688,9 +1692,18 @@ fn select_inventory_app<'a>(
             matched.push((app, grant, proof, desktop));
         }
     }
+    if !qualified
+        && !matches!(rank, Some(Rank::Verified(_)))
+        && apps.iter().any(|app| {
+            app.proof == Err(IdentityRefusal::OperatorAppBlocked)
+                && super::target_resolution::same_name(&app.name, target)
+        })
+    {
+        return Err(semantic_read_refusal("operator_app_blocked"));
+    }
     if matched.is_empty() && !qualified {
-        // A peer's claimed name may explain why it was refused, but cannot
-        // select a program. Keep the more specific proof refusal when known.
+        // An unproved peer's name can explain a refusal, but cannot select
+        // a program. Keep the more specific proof refusal when known.
         let refusal = apps
             .iter()
             .filter_map(|app| {
