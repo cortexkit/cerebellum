@@ -172,7 +172,7 @@ fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
 
 #[test]
 fn wording_is_bounded_for_the_wire_and_mainstream_display() {
-    assert_eq!(WORDING.len(), 10);
+    assert_eq!(WORDING.len(), 12);
     for wording in WORDING {
         assert!(
             (1..=200).contains(&wording.summary.chars().count()),
@@ -581,7 +581,7 @@ fn doctor_checks_local_calls_and_its_reset_advice_allows_keyed_calls_again() {
         }
         fixture.absent(id, Mode::Quick);
         let report = fixture.only(id, Mode::Full);
-        assert_eq!(report.summary(), format!("{summary} Delete the folder `calls` in the data folder of Browser and Computer Use, then restart it. Do this only if no Fonso is waiting for an order, an email or a form."));
+        assert_eq!(report.summary(), format!("{summary} If no order, email or form is pending, delete the `calls` folder and restart Browser and Computer Use."));
         assert_eq!(report.fix().class(), FixClass::None);
         assert_eq!(
             evidence(&report, "path"),

@@ -1583,6 +1583,7 @@ mod tests {
             crate::management::CAPTURE_LOGIN,
             crate::management::CLEAR_LAUNCH_RECOVERY,
             "browser.detect",
+            crate::management::RESTORE_HERE,
             crate::management::REVOKE_ACCESS,
             crate::permissions::LIST,
             crate::permissions::REVOKE,

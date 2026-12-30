@@ -4433,8 +4433,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     let prior_configured = without_press_key(configured.clone());
     #[cfg(target_os = "linux")]
     let configured_pins = [
-        "63b9befa57320ce343e87e90a302181c8dc95fe73374877d14e93db2208d68ff",
-        "20d766513de57467a64377c89253525b142603bd15ca610a392f1518b77ac880",
+        "6cb9d3e2549b1c9ad4525a9f62b09ea26f60935f87b40e7827a1551fdc7b08cd",
+        "6e113fbe175ea3b5f9973c130433a11c54b9a7d475ebe241bc48c25a934577ea",
     ];
     #[cfg(target_os = "macos")]
     let configured_pins = [
