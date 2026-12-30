@@ -443,7 +443,7 @@ fn call_record_finding(doctor: &Doctor, has_newer_floor: bool) -> Option<Finding
                         Severity::Error,
                         vec![
                             code("format", CALL_RECORD_FORMAT.name),
-                            version(&found),
+                            version(found),
                             count(1),
                             data_path(doctor.module_root().join(path)),
                         ],
