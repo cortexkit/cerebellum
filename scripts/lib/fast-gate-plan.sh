@@ -345,16 +345,33 @@ module_sources = {
 core_source_origins = {
     "artifact_bytes.rs": ("custody.rs",),
     "backup_exclusion.rs": ("login_capture/mod.rs",),
+    "budgets.rs": ("budgets.rs",),
     "consent_ending.rs": ("journal/call_records/late.rs",),
     "file_replace.rs": ("private_content.rs", "private_content/format_tests.rs"),
+    "flush_receipt.rs": ("egress/flush_receipt.rs", "terminal_arbiter.rs"),
     "peer_route.rs": ("registration.rs", "login_capture/vault.rs", "cingulate_client/route.rs"),
     "person_wait.rs": ("tool_display.rs",),
+    "reply_notes.rs": ("tool_result.rs", "browser/state_text.rs", "flat_tools.rs"),
+    "thread_entry.rs": ("terminal_arbiter.rs",),
     "wall_time.rs": ("browser_session.rs",),
 }
 if core_sources & core_source_origins.keys() and cerebellum_tests:
     select_module()
     for path in core_sources & core_source_origins.keys():
         module_sources.update(core_source_origins[path])
+desktop_source_origins = {
+    "computer_order.rs": ("lib.rs", "computer_capability/serialize.rs"),
+    "computer_capability/apps/windows_names.rs": ("permissions/windows_names.rs",),
+    "computer_capability/cursor/turn_notice.rs": ("turn_hints/mod.rs", "turn_hints/notice.rs"),
+    "computer_capability/permission_probe.rs": ("permission_setup/restart.rs",),
+    "computer_capability/permission_probe/worker.rs": ("permission_setup/restart/worker.rs",),
+    "computer_capability/picture_slot.rs": ("tool_result.rs",),
+    "computer_capability/probe_observations.rs": ("desk_probe.rs",),
+    "computer_capability/startup.rs": ("lib.rs",),
+    "computer_capability/stop_reply.rs": ("terminal_arbiter.rs", "terminal_arbiter/computer_stop.rs"),
+}
+for path in module_sources & desktop_source_origins.keys():
+    module_sources.update(desktop_source_origins[path])
 if "cingulate_daemon.rs" in module_sources:
     module_sources.add("cingulate_client/route.rs")
 # Moving desktop approval tests to the service must not drop any of the

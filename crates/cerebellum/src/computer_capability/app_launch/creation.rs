@@ -2,12 +2,12 @@
 
 use super::{resume_admitted, LaunchPermit};
 use crate::computer_capability::call::DesktopCall;
-use crate::{
-    agent_grants::GrantLapse,
-    grant_enforcement::{LaunchGrantWitness, LaunchProof},
-    CancelHandle,
-};
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
+use cerebellum_permissions::{
+    agent_grants::GrantLapse,
+    cancel_handle::CancelHandle,
+    grant_enforcement::{LaunchGrantWitness, LaunchProof},
+};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::RecvTimeoutError,

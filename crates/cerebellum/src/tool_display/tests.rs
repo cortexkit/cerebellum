@@ -1507,7 +1507,7 @@ async fn computer_record_uses_resolved_app_id_and_never_the_human_target_or_text
     let facts = install(&planes);
     let timing = planes.routes.display.arm(&frame(request), &facts);
     scope(timing, async {
-        app("com.example.Editor");
+        crate::computer_capability::display_app("com.example.Editor");
         deliver(&planes, json!({"outcome":"completed","label":SECRET,"value":SECRET,"state_text":SECRET,"posts_returned":2})).await;
     }).await;
     let writes = planes.routes.display.recorded();

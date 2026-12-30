@@ -42,7 +42,7 @@ async fn wait_for(
                 cancel: crate::CancelHandle::for_uninterruptible_probe(),
                 grantee: support::GRANTEE,
                 identity: support::identity(),
-                management: &management,
+                apps: &management.apps,
                 consent: support::no_relay(),
                 clock: &clock,
                 now_ms: 10,

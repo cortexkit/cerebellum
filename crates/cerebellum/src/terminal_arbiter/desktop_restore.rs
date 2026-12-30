@@ -1,6 +1,5 @@
 //! Desktop restore ownership and late-fronting handoff for a call.
 
-use super::discard_panic;
 use super::{TerminalArbiter, TerminalState};
 #[cfg(any(test, all(windows, feature = "desk-probe")))]
 use crate::computer_capability::restore::LateWatchObserver;
@@ -8,6 +7,7 @@ use crate::computer_capability::restore::{
     forgo_unhanded, handoff, Delivery, RestoreCell, RestoreObligation, RestoreRegistrationRefused,
 };
 use crate::egress::request_id;
+use cerebellum_core::thread_entry::discard_panic;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 

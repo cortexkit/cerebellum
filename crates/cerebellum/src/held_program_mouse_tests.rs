@@ -77,7 +77,7 @@ async fn program_moves(planes: &Planes, facts: &AcceptedBindFacts, key: &str) ->
             with_program_detail(
                 planes,
                 Some(json!({"action":"move"})),
-                tool_result::RESULT_BIND.scope(
+                cerebellum_core::reply_notes::RESULT_BIND.scope(
                     Some(("computer_use".into(), facts.clone())),
                     codemode::with_card_records(
                         planes.calls.clone(),

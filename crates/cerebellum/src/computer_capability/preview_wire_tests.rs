@@ -294,7 +294,7 @@ impl Rig {
                     cancel: crate::CancelHandle::pending(),
                     grantee: support::GRANTEE,
                     identity: support::identity(),
-                    management: &self.management,
+                    apps: &self.management.apps,
                     consent: support::no_relay(),
                     clock: &clock,
                     now_ms: 10,

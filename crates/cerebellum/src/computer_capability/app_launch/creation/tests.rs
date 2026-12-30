@@ -1,17 +1,17 @@
 use super::*;
-use crate::agent_grants::{AgentGrants, GrantDemand, GrantUse, TestWebsiteClock};
 use crate::browser_standing_grants::ManualWallClock;
 use crate::computer_capability::app_launch::{
     tests::{open_app_terminal, reply},
     CreationCleanup,
 };
-use crate::computer_grants::{
+use crate::permission_scope::ScopeKey;
+use crate::terminal_arbiter::{desktop_launch::finalize_stop, TerminalArbiter};
+use cerebellum_permissions::agent_grants::{AgentGrants, GrantDemand, GrantUse, TestWebsiteClock};
+use cerebellum_permissions::computer_grants::{
     tests::{cards::approve_settings_fixture_card, context, stamp, CardService, TestCarrier},
     ComputerGrants, ConsentContext, GrantCaller, GrantNeed, SignedByFixtureTeam,
 };
-use crate::grant_enforcement;
-use crate::permission_scope::ScopeKey;
-use crate::terminal_arbiter::{desktop_launch::finalize_stop, TerminalArbiter};
+use cerebellum_permissions::grant_enforcement;
 use std::sync::{atomic::AtomicUsize, mpsc};
 use tokio::sync::{mpsc as writer, oneshot};
 
@@ -459,7 +459,7 @@ async fn blocking_worker_rechecks_the_admitted_grant_even_before_the_watcher_run
 
 #[tokio::test]
 async fn nested_computer_scope_keeps_the_ability_invocation_in_the_worker_witness() {
-    use crate::ability_grants::{
+    use cerebellum_permissions::ability_grants::{
         invocation::InvocationGuard, turn_on::AbilityVersion, AbilityGrants, GrantRow,
     };
 

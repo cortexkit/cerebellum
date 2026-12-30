@@ -560,7 +560,7 @@ async fn serve_with_clock(
                 cancel,
                 grantee: GRANTEE,
                 identity: identity(),
-                management: &rig.management,
+                apps: &rig.management.apps,
                 consent,
                 clock,
                 now_ms: 10,

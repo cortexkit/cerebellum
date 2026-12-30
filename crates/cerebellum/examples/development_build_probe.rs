@@ -35,7 +35,7 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     };
-    let snapshot = development_build_snapshot(&management, &grant);
+    let snapshot = development_build_snapshot(&management.apps, &grant);
     println!("{}", serde_json::to_string_pretty(&snapshot).unwrap());
     std::process::ExitCode::SUCCESS
 }

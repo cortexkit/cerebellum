@@ -1,9 +1,9 @@
 //! Optional, machine-local launch timings. No application display text or paths
 //! enter this store; a bundle and its verified signer are the only identifiers.
 
-use crate::computer_grants::AppIdentity;
 use cerebellum_computer::app_state::source::OpenAppBounds;
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
+use cerebellum_permissions::computer_grants::AppIdentity;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -304,7 +304,7 @@ impl HistoryWriter {
         let worker_failed = failed.clone();
         std::thread::Builder::new()
             .name("open-app-history".into())
-            .spawn(crate::thread_entry::protect(move || {
+            .spawn(cerebellum_core::thread_entry::protect(move || {
                 for (job, _pending) in queue {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
                         worker_failed.store(true, Ordering::Release);

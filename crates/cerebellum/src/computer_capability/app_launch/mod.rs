@@ -1,8 +1,8 @@
 //! Windows application launch, resume admission, and cleanup evidence.
 
 use super::call::DesktopCall;
-use crate::cingulate_client::wire::Execution;
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
+use cerebellum_permissions::cingulate_client::wire::Execution;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::time::Instant;

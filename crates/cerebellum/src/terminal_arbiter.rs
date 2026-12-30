@@ -225,7 +225,8 @@ pub(crate) struct TerminalState {
     pub(crate) restore: Option<Arc<RestoreCell>>,
     pub(crate) settlement: Option<PendingSettlement>,
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
-    pub(crate) picture_text_receipt: Option<crate::tool_result::PictureTextReceiptCell>,
+    pub(crate) picture_text_receipt:
+        Option<crate::computer_capability::picture_slot::PictureTextReceiptCell>,
     /// Run once, under this state's lock, at the moment the terminal is
     /// chosen, then dropped. They hold this lock while they run, so each must
     /// be constant-time and non-blocking: no I/O, no await, and no lock but
@@ -982,11 +983,6 @@ impl TerminalState {
     }
 }
 
-/// The remedy of a call that was stopped after its action was sent. Its bytes
-/// are fixed in `docs/contracts/turn-stop-cancel-v1.md`, so they stay. The text an
-/// agent reads is worded in `tool_result::refusal_text` instead.
-pub(crate) const STOPPED_DISPATCH_REMEDY: &str = "read the state before retrying";
-
 pub(crate) fn unknown_dispatch_reply(
     cause: Option<TerminalCause>,
     step: CallStep,
@@ -998,28 +994,14 @@ pub(crate) fn unknown_dispatch_reply(
         }
         step => step,
     };
-    let mut body = json!({"outcome":"dispatch_outcome_unknown",
-        "effect_status":"effect_indeterminate", "detail":{
-            "dispatched":true, "step":step.name(),
-            "held_state":if release { "unknown" } else { "none_held" }},
-        "remedy":STOPPED_DISPATCH_REMEDY});
-    if let Some(cause) = cause {
-        body["detail"]["reason"] = json!(cause.name());
-    }
-    body
+    crate::computer_capability::stop_reply::unknown_dispatch_reply(
+        cause.map(TerminalCause::name),
+        step.name(),
+        release,
+    )
 }
 
-#[cfg(any(windows, test))]
-pub(crate) fn unknown_open_app_dispatch_reply() -> Value {
-    computer_stop::uncertain_open_app_reply(unknown_dispatch_reply(None, CallStep::Dispatch, false))
-}
-pub(crate) fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
-    // A panic payload can itself have a panicking destructor. Do not let
-    // disposal of an already caught panic interrupt cleanup.
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
-        std::mem::forget(payload);
-    }
-}
+use cerebellum_core::thread_entry::discard_panic;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_arbitrated_route(

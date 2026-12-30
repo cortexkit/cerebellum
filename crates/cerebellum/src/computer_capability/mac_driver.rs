@@ -19,7 +19,7 @@ pub struct MacDriverReviews {
 impl MacDriverReviews {
     /// The reviews this build was released with.
     pub(crate) fn of_this_build() -> Self {
-        let inputs = crate::compiled_release_inputs();
+        let inputs = crate::runtime::release::compiled_release_inputs();
         Self {
             global_dispatch: inputs.global_dispatch_review_revision,
             takeover_dispatch: inputs.takeover_dispatch_review_revision,

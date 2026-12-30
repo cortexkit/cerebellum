@@ -337,7 +337,7 @@ async fn serve_capturing(
                 cancel: cerebellum::CancelHandle::pending(),
                 grantee: GRANTEE,
                 identity: identity(),
-                management: &rig.management,
+                apps: &rig.management.apps,
                 consent,
                 clock: &clock,
                 now_ms: 10,

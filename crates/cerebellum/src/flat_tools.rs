@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 use subc_protocol::manifest::{ExecutionMode, Tool};
 
-pub const COMPUTER_USE: &str = "computer_use";
+pub use cerebellum_core::reply_notes::COMPUTER_USE;
 pub const BROWSER_USE: &str = "browser_use";
 pub const ABILITY_USE: &str = "ability_use";
 pub const ABILITY_USE_CAPABILITY: &str = "ability.use/v1";

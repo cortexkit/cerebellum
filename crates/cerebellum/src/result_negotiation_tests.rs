@@ -55,7 +55,7 @@ async fn bound_planes(declarations: Option<Vec<String>>) -> Planes {
 async fn response(planes: &Planes, tool: &str, payload: Value) -> Frame {
     let facts = planes.routes.get(9, 3).unwrap();
     let (tx, mut rx) = mpsc::channel(1);
-    tool_result::RESULT_BIND
+    cerebellum_core::reply_notes::RESULT_BIND
         .scope(
             Some((tool.to_owned(), facts)),
             send_tool_response(&tx, PROTOCOL_VERSION, 9, 3, 7, payload),

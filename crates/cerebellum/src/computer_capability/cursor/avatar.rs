@@ -1,7 +1,6 @@
 //! Read-only, memory-only avatar recipes. The helper receives pixels, not recipes.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +11,7 @@ use cerebellum_computer::cursor::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::login_capture::vault::{ClaustrumVault, CookieVault};
+use cerebellum_core::peer_route::Opener;
 
 const FETCH_BUDGET: Duration = Duration::from_secs(1);
 const CACHE_CAPACITY: usize = 32;
@@ -220,7 +219,7 @@ impl Cache {
 }
 
 pub(crate) struct Avatars {
-    route: Arc<dyn CookieVault>,
+    route: Arc<dyn Opener>,
     cache: Mutex<Cache>,
     /// Keep each agent's last good raster as well as its tint. Avatar reads
     /// may fail or arrive late; neither should replace a known avatar with
@@ -231,15 +230,7 @@ pub(crate) struct Avatars {
 }
 
 impl Avatars {
-    pub(crate) fn supervised(connection_file: PathBuf, module_id: String) -> Self {
-        Self::new(Arc::new(ClaustrumVault::management(
-            connection_file,
-            module_id,
-            "entorhinal",
-        )))
-    }
-
-    fn new(route: Arc<dyn CookieVault>) -> Self {
+    pub(crate) fn new(route: Arc<dyn Opener>) -> Self {
         Self {
             route,
             cache: Mutex::new(Cache::default()),
@@ -708,7 +699,7 @@ mod tests {
         fail: bool,
     }
 
-    impl CookieVault for ScriptedEntorhinal {
+    impl Opener for ScriptedEntorhinal {
         fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
             Box::pin(async {
                 Ok(Box::new(Self {

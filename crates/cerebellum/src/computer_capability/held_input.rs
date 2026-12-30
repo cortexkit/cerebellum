@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 
 use super::call::DesktopCall;
-use crate::HeldState;
+use cerebellum_core::call::HeldState;
 
 /// How a possibly-held press was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +174,7 @@ impl HeldInput {
         press: HeldPress,
         terminal: Option<Arc<dyn DesktopCall>>,
         lock: &super::fronting::FrontingLock,
-        cancel: &crate::CancelHandle,
+        cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
     ) -> Result<SendTicket, cerebellum_computer::dispatch::FrontingStop> {
         let exclusion = lock.take(cancel).await?;
         Ok(self.begin_global_send_under_lock(press, terminal, Arc::new(exclusion)))

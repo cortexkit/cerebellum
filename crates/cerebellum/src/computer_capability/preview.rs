@@ -1066,13 +1066,15 @@ impl PreviewWorker {
         // never made, and previews keep their icon: nothing waits on them.
         let _ = std::thread::Builder::new()
             .name("agent-preview-capture".into())
-            .spawn(crate::thread_entry::protect(move || {
+            .spawn(cerebellum_core::thread_entry::protect(move || {
                 capture_requests(&answering, capturer.as_ref(), requests)
             }));
         let worker = shared.clone();
         let _ = std::thread::Builder::new()
             .name("agent-preview".into())
-            .spawn(crate::thread_entry::protect(move || run(&worker, &jobs)));
+            .spawn(cerebellum_core::thread_entry::protect(move || {
+                run(&worker, &jobs)
+            }));
         Self { shared }
     }
 

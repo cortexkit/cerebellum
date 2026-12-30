@@ -23,7 +23,7 @@ pub(crate) fn future_sizes() -> Vec<(&'static str, usize)> {
             origin: facts.identity.origin.clone(),
             computer_order: None,
         },
-        management: &planes.management,
+        apps: &planes.management.apps,
         consent: consent_context(&planes, &facts, &tx, CHANNEL, EPOCH),
         clock: planes.lease_clock.as_ref(),
         now_ms: 0,

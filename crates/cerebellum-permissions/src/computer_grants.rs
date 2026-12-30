@@ -1020,7 +1020,7 @@ impl ConsentContext {
             return Ok(());
         };
         expected.check(observed).map_err(|refusal| {
-            crate::ability_grants::invocation::commit::CommitRefusals::current()
+            crate::ability_grants::invocation::commit::current()
                 .record_before_input(refusal);
             ConsentRefusal::Unavailable {
                 reason: "app_identity_unreadable",

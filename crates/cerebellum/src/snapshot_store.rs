@@ -1025,7 +1025,7 @@ pub fn bounded_text_reply(
         "snapshot_id":snapshot.snapshot_id, "document_epoch":snapshot.document_epoch,
         "source_origin":source, "content_schema":snapshot.content_schema,
         "truncated":snapshot.truncated, "refs_truncated":snapshot.refs_truncated,
-        (crate::browser::state_text::STATE_TEXT_FIELD):snapshot.content,
+        (cerebellum_core::reply_notes::STATE_TEXT_FIELD):snapshot.content,
         "omitted":{"state_text_bytes":cut_bytes, "state_text_lines":cut_lines,
             "source_origin":source.len() != snapshot.source_origin.len()},
         "context":context

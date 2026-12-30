@@ -37,13 +37,14 @@ use super::{
 use super::{MonotonicClock, ServeContext};
 use super::{APP_UPDATED, APP_UPDATED_REMEDY};
 use crate::computer_capability::apps::AppRefusal;
-use crate::computer_grants::{
-    AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantAdmission, GrantNeed,
-};
-use crate::management::ManagementPlane;
+use crate::computer_capability::apps::Apps;
+use crate::runtime::release::ComputerReleaseInputs;
 #[cfg(test)]
 use crate::JournalPersistence;
-use crate::{CancelHandle, ComputerReleaseInputs};
+use cerebellum_permissions::cancel_handle::CancelHandle;
+use cerebellum_permissions::computer_grants::{
+    AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantAdmission, GrantNeed,
+};
 
 #[cfg(not(feature = "desk-probe"))]
 macro_rules! desk_step {
@@ -781,7 +782,7 @@ impl LinuxSession {
 
     pub(super) async fn admit_named(
         self: &Arc<Self>,
-        management: &ManagementPlane,
+        app_services: &Apps,
         target: &str,
         consent: &ConsentContext,
         cancel: &CancelHandle,
@@ -795,13 +796,13 @@ impl LinuxSession {
                 }
                 AppRefusal::Resolution(refusal)
             })?;
-        self.admit_bound(management, grant, Some(display_name), consent, cancel)
+        self.admit_bound(app_services, grant, Some(display_name), consent, cancel)
             .await
     }
 
     pub(super) async fn admit_bound(
         self: &Arc<Self>,
-        management: &ManagementPlane,
+        app_services: &Apps,
         grant: ProcessGrant,
         display_name: Option<String>,
         consent: &ConsentContext,
@@ -829,8 +830,7 @@ impl LinuxSession {
             display_name: app_name_or_identity(&display_name, &grant.bundle_identity),
             code: driver.app_code(&grant),
         };
-        let admission = management
-            .apps
+        let admission = app_services
             .computer_grants()
             .require_process(&grant, &need, consent, cancel)
             .await
@@ -1817,7 +1817,7 @@ fn describe_app(app: &VerifiedApp, registered: Option<&str>) -> String {
 pub(crate) fn provenance(
     subject: &str,
     path: Option<&std::path::Path>,
-) -> crate::computer_grants::AppProvenance {
+) -> cerebellum_permissions::computer_grants::AppProvenance {
     let package = cerebellum_linux::identity::is_package_subject(subject)
         .then(|| subject.split_once(':'))
         .flatten()
@@ -1829,7 +1829,7 @@ pub(crate) fn provenance(
             };
             format!("the installed {kind} package {name}")
         });
-    crate::computer_grants::AppProvenance {
+    cerebellum_permissions::computer_grants::AppProvenance {
         identifier: match &package {
             Some(_) => None,
             None => path.and_then(|path| clean_app_identifier(&path.to_string_lossy())),
@@ -1864,7 +1864,7 @@ impl AppCode for LaunchPackageCode {
         Ok(self.0 == requirement)
     }
 
-    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+    fn provenance(&self) -> cerebellum_permissions::computer_grants::AppProvenance {
         provenance(&self.0, None)
     }
 }
@@ -1970,7 +1970,7 @@ where
             display_name: app_name_or_identity(&name, &subject),
             code: Arc::new(LaunchPackageCode(subject.clone())),
         };
-        let grants = context.management.apps.computer_grants();
+        let grants = context.apps.computer_grants();
         let admission = match grants
             .require(&need, &context.consent, &context.cancel)
             .await
@@ -2063,7 +2063,7 @@ where
         .await
         .unwrap_or_else(|_| launch_failure("backend_unavailable"));
         crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
-        use crate::computer_grants::linux_accessibility::{self, Attempt};
+        use cerebellum_permissions::computer_grants::linux_accessibility::{self, Attempt};
         if admission.accessibility == Some(Attempt::Enabled)
             || ((accessibility == Some(true)
                 || admission.accessibility == Some(Attempt::AlreadyOn))
@@ -2080,7 +2080,7 @@ where
 }
 
 fn hidden_app_remedy(switch: Option<bool>, can_ask: bool, list: bool) -> Option<&'static str> {
-    use crate::computer_grants::linux_accessibility;
+    use cerebellum_permissions::computer_grants::linux_accessibility;
     super::hidden_apps::linux_remedy(
         switch,
         can_ask,
@@ -2488,10 +2488,13 @@ impl LinuxDriver {
             .prove(pid)
     }
 
-    pub fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn crate::computer_grants::AppCode> {
+    pub fn app_code(
+        &self,
+        grant: &ProcessGrant,
+    ) -> Arc<dyn cerebellum_permissions::computer_grants::AppCode> {
         #[cfg(test)]
         if self.session.proof_for_test.is_some() {
-            return Arc::new(crate::computer_grants::SignedByFixtureTeam);
+            return Arc::new(cerebellum_permissions::computer_grants::SignedByFixtureTeam);
         }
         let mut grant = grant.clone();
         grant.process_generation_evidence =
@@ -2501,7 +2504,7 @@ impl LinuxDriver {
                 grant,
                 reader: Arc::clone(reader),
             }),
-            None => Arc::new(crate::computer_grants::NoIdentityReader),
+            None => Arc::new(cerebellum_permissions::computer_grants::NoIdentityReader),
         }
     }
 
@@ -3585,7 +3588,7 @@ mod tests {
         );
         assert_eq!(
             driver.app_code(&placeholder).identity().unwrap_err(),
-            crate::computer_grants::AppIdentityUnreadable::NoReader
+            cerebellum_permissions::computer_grants::AppIdentityUnreadable::NoReader
         );
     }
 
@@ -3860,8 +3863,8 @@ mod tests {
         let second = request(43, "computer.open_app", json!({"target":"fixture"}));
         let _first_cancel = planes.cancellations.register((7, 1, 42));
         let _second_cancel = planes.cancellations.register((7, 1, 43));
-        let a = super::super::computer_arrival(&first, &planes.computer_arrival_inputs());
-        let b = super::super::computer_arrival(&second, &planes.computer_arrival_inputs());
+        let a = crate::computer_order::arrive(&first, &planes.computer_arrival_inputs());
+        let b = crate::computer_order::arrive(&second, &planes.computer_arrival_inputs());
         assert!(
             a.is_some() && b.is_some(),
             "both eligible arrivals take a ticket"
@@ -4296,7 +4299,7 @@ mod tests {
         session.read = Box::new(|| Box::pin(std::future::ready(Ok(wayland_session()))));
         let planes = planes_with(session);
         let earlier =
-            super::super::computer_arrival(&type_text(41), &planes.computer_arrival_inputs())
+            crate::computer_order::arrive(&type_text(41), &planes.computer_arrival_inputs())
                 .unwrap();
         let (lane, _) = earlier.acquire().await;
 
@@ -4338,7 +4341,7 @@ mod tests {
         });
         let planes = planes_with_driver(session, |session| session.driver());
         let earlier =
-            super::super::computer_arrival(&open_app(41), &planes.computer_arrival_inputs())
+            crate::computer_order::arrive(&open_app(41), &planes.computer_arrival_inputs())
                 .unwrap();
         let (lane, _) = earlier.acquire().await;
 
@@ -4372,7 +4375,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_message_index_behind_a_refused_one_waits_only_its_own_gap() {
-        use crate::call_queue::GAP_LIMIT;
+        use cerebellum_core::call_queue::GAP_LIMIT;
 
         let mut session =
             LinuxSession::new(false, admitting(&["computer.open_app", "computer.type"]));

@@ -1,4 +1,4 @@
-use super::notice::ThalamusNotice;
+use super::notice::{Kind, ThalamusNotice};
 use super::*;
 use crate::computer_capability::cursor::{Coordinator, Identity, SessionScope, TurnOutcome};
 use cerebellum_computer::cursor::{CursorEvent, CursorKind, CursorLine, PictureMotion};
@@ -98,7 +98,7 @@ async fn settle() {
 fn setup() -> (Coordinator, mpsc::Receiver<CursorLine>, Arc<Fake>) {
     let (cursor, lines) = Coordinator::channel();
     let transport = Arc::new(Fake::default());
-    cursor.listen_for_turn_hints(transport.clone());
+    cursor.listen_for_turn_hints(|idle, receive| listen(transport.clone(), idle, receive));
     (cursor, lines, transport)
 }
 

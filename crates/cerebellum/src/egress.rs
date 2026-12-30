@@ -17,13 +17,12 @@ use crate::budgets::EGRESS_SEND_MS;
 use crate::{write_frame, ModuleError, EGRESS_BUFFER};
 
 mod attachment;
-mod flush_receipt;
 mod stored;
 use attachment::{Attachments, TerminalDelivery};
-pub(crate) use flush_receipt::{flush_receipt, FlushAck, FlushReceipt};
+pub(crate) use cerebellum_core::flush_receipt::{flush_receipt, FlushAck};
 pub(crate) use stored::{LatePage, StoredReply};
 
-pub(crate) type RequestId = (u16, u32, u64);
+pub(crate) use cerebellum_core::call::RequestId;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DeliveryId {
     pub(crate) request: RequestId,
@@ -457,7 +456,7 @@ where
         drain.io(write_frame(writer, &frame)).await?;
     }
     drain
-        .io(flush_receipt::flush(writer, reply_flushes))
+        .io(cerebellum_core::flush_receipt::flush(writer, reply_flushes))
         .await?;
     deadlines.delivered(&delivered);
     for triggers in ready_prefetches {

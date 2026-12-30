@@ -3245,7 +3245,7 @@ mod desk {
                             cancel,
                             grantee: "desk-probe",
                             identity: identity(),
-                            management: &management,
+                            apps: &management.apps,
                             consent: consent(carrier),
                             clock: clock.as_ref(),
                             now_ms: 0,

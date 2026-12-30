@@ -1,6 +1,6 @@
 use super::*;
 
-type WatchKey = ((usize, u32), usize, crate::egress::RequestId, usize);
+type WatchKey = ((usize, u32), usize, cerebellum_core::call::RequestId, usize);
 static WATCHES: Mutex<BTreeMap<WatchKey, Watch>> = Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
@@ -39,7 +39,10 @@ impl Drop for X11WatchObserver {
     }
 }
 
-pub(super) fn stop_matching(namespace: usize, matches: impl Fn(crate::egress::RequestId) -> bool) {
+pub(super) fn stop_matching(
+    namespace: usize,
+    matches: impl Fn(cerebellum_core::call::RequestId) -> bool,
+) {
     for (&(_, space, id, _), watch) in WATCHES.lock().unwrap().iter() {
         if space == namespace && matches(id) {
             request_stop(&watch.stop, 1);
@@ -91,7 +94,7 @@ impl RegisteredWatch {
         target: (usize, u32),
         previous: u32,
         namespace: usize,
-        request: crate::egress::RequestId,
+        request: cerebellum_core::call::RequestId,
         pending: &PendingRegistration,
     ) -> Self {
         let stop = &pending.stop;
@@ -126,7 +129,7 @@ pub(super) fn prepare(
     lock: Option<FrontingLockGuard>,
     target: (usize, u32),
     previous: u32,
-    request: crate::egress::RequestId,
+    request: cerebellum_core::call::RequestId,
     namespace: usize,
     pending: &PendingRegistration,
 ) -> impl FnOnce() + Send + 'static {

@@ -247,7 +247,9 @@ impl RunMenus {
         self.closing.push(
             std::thread::Builder::new()
                 .name("menu-close".into())
-                .spawn(crate::thread_entry::protect(move || on_thread.run()))
+                .spawn(cerebellum_core::thread_entry::protect(move || {
+                    on_thread.run()
+                }))
                 .map_or(Closing::Deferred(close), Closing::Running),
         );
     }

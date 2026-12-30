@@ -3,7 +3,7 @@
 //! or retry the refused action. The fronting lock moves here with the host.
 
 use super::*;
-use crate::computer::dispatch::FrontingBracketHost;
+use cerebellum_computer::dispatch::FrontingBracketHost;
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -15,7 +15,7 @@ pub(crate) struct WatchGeneration(u64);
 struct PendingWatch {
     generation: WatchGeneration,
     previous: u32,
-    request: crate::egress::RequestId,
+    request: cerebellum_core::call::RequestId,
     route_namespace: usize,
     stop: std::sync::Weak<AtomicU8>,
 }
@@ -55,7 +55,7 @@ pub(super) fn register_pending(
     target: u32,
     previous: u32,
     namespace: usize,
-    request: crate::egress::RequestId,
+    request: cerebellum_core::call::RequestId,
 ) -> PendingRegistration {
     let stop = Arc::new(AtomicU8::new(0));
     let key = (domain, target);
@@ -110,7 +110,7 @@ type WatchDone = Arc<(Mutex<bool>, std::sync::Condvar)>;
 struct Watch {
     generation: WatchGeneration,
     previous: u32,
-    request: crate::egress::RequestId,
+    request: cerebellum_core::call::RequestId,
     route_namespace: usize,
     stop: Arc<AtomicU8>,
     done: WatchDone,
@@ -134,7 +134,7 @@ impl RegisteredWatch {
     fn try_new(
         key: (usize, u32),
         previous: u32,
-        request: crate::egress::RequestId,
+        request: cerebellum_core::call::RequestId,
         route_namespace: usize,
         pending: &PendingRegistration,
     ) -> Option<Self> {
@@ -261,7 +261,10 @@ fn stop_live_for_app(
     true
 }
 
-pub(crate) fn cancel_late_fronting_request(namespace: usize, request: crate::egress::RequestId) {
+pub(crate) fn cancel_late_fronting_request(
+    namespace: usize,
+    request: cerebellum_core::call::RequestId,
+) {
     for watch in PENDING.lock().unwrap().watches.values() {
         if watch.route_namespace == namespace && watch.request == request {
             if let Some(stop) = watch.stop.upgrade() {
@@ -331,11 +334,11 @@ pub(super) fn note_landing(target: u32, latency: u64) {
 
 pub(crate) struct Delivery {
     runtime: tokio::runtime::Handle,
-    flushed: crate::egress::FlushReceipt,
+    flushed: cerebellum_core::flush_receipt::FlushReceipt,
 }
 
 impl Delivery {
-    pub(crate) fn new(flushed: crate::egress::FlushReceipt) -> Self {
+    pub(crate) fn new(flushed: cerebellum_core::flush_receipt::FlushReceipt) -> Self {
         Self {
             runtime: tokio::runtime::Handle::current(),
             flushed,
@@ -344,7 +347,7 @@ impl Delivery {
 }
 
 pub(crate) fn forgo_unhanded(cell: &Arc<RestoreCell>) {
-    use crate::computer::dispatch::FrontAttemptState;
+    use cerebellum_computer::dispatch::FrontAttemptState;
     let weak = Arc::downgrade(cell);
     let forgo_pending = move || {
         let Some(cell) = weak.upgrade() else { return };
@@ -462,7 +465,7 @@ fn launch(
             + watch_end
                 .saturating_duration_since(std::time::Instant::now())
                 .saturating_sub(Duration::from_millis(
-                    crate::computer::dispatch::RESTORE_WAIT_MS,
+                    cerebellum_computer::dispatch::RESTORE_WAIT_MS,
                 ))
     };
     runtime.spawn(async move {
@@ -480,7 +483,7 @@ fn launch(
 
 pub(crate) fn handoff(
     cell: &Arc<RestoreCell>,
-    request: crate::egress::RequestId,
+    request: cerebellum_core::call::RequestId,
     domain: usize,
     route_namespace: usize,
     cause: Option<TerminalCause>,
@@ -584,13 +587,13 @@ pub(crate) fn handoff(
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &probe_timing,
         };
-        let _ended = crate::computer::dispatch::watch_late_activation_ending(
+        let _ended = cerebellum_computer::dispatch::watch_late_activation_ending(
             &mut adapter,
             previous,
             target,
             since,
             budgets::LATE_ACTIVATION_WATCH_MS,
-            crate::computer::dispatch::LateWatch::WholeWindow { already_restored },
+            cerebellum_computer::dispatch::LateWatch::WholeWindow { already_restored },
             &|| run == Run::Cleanup || stop.load(Ordering::Acquire) != 0,
         );
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -603,19 +606,19 @@ pub(crate) fn handoff(
         let reason = stop.load(Ordering::Acquire);
         if (reason == 2 || (run == Run::Cleanup && reason == 0))
             && adapter.frontmost_pid() == Some(target)
-            && !crate::computer::dispatch::hardware_input_since(
+            && !cerebellum_computer::dispatch::hardware_input_since(
                 adapter.hardware_input_snapshot(),
                 since,
             )
         {
             adapter.late_permit = Some(&cleanup_permit);
-            let _last = crate::computer::dispatch::watch_late_activation_ending(
+            let _last = cerebellum_computer::dispatch::watch_late_activation_ending(
                 &mut adapter,
                 previous,
                 target,
                 since,
                 budgets::LATE_ACTIVATION_WATCH_MS,
-                crate::computer::dispatch::LateWatch::FirstAttempt,
+                cerebellum_computer::dispatch::LateWatch::FirstAttempt,
                 &|| stop.load(Ordering::Acquire) == 1,
             );
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]

@@ -48,7 +48,7 @@ async fn serve_as<D: cerebellum_computer::platform::PlatformDriver + 'static>(
                 cancel: cerebellum::CancelHandle::for_uninterruptible_probe(),
                 grantee: GRANTEE,
                 identity,
-                management,
+                apps: &management.apps,
                 consent,
                 clock: &clock,
                 now_ms: 10,

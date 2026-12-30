@@ -82,32 +82,51 @@ pub fn test_source(source: &str) -> String {
 /// them says so.
 pub fn test_only_module_files(files: &[PathBuf]) -> Vec<PathBuf> {
     let mut modules = Vec::new();
+    let add_module = |modules: &mut Vec<_>, file: &Path, name: String, path: Option<String>| {
+        let directory = module_directory(file);
+        let module = path.map_or_else(
+            || (directory.join(format!("{name}.rs")), directory.join(&name)),
+            |path| {
+                let module_file = file.parent().unwrap_or(Path::new("")).join(path);
+                let module_directory = module_directory(&module_file);
+                (module_file, module_directory)
+            },
+        );
+        modules.push(module);
+    };
     for file in files {
         let Ok(source) = std::fs::read_to_string(file) else {
             continue;
         };
-        let directory = module_directory(file);
-        for (name, path) in test_only_module_names(&source) {
-            let module = path.map_or_else(
-                || (directory.join(format!("{name}.rs")), directory.join(&name)),
-                |path| {
-                    let module_file = file.parent().unwrap_or(Path::new("")).join(path);
-                    let module_directory = module_directory(&module_file);
-                    (module_file, module_directory)
-                },
-            );
-            modules.push(module);
+        for (name, path) in test_only_module_names(&source, false) {
+            add_module(&mut modules, file, name, path);
         }
     }
-    files
-        .iter()
-        .filter(|file| {
-            modules.iter().any(|(module_file, module_directory)| {
-                *file == module_file || file.starts_with(module_directory)
-            })
-        })
-        .cloned()
-        .collect()
+    let mut test_files = Vec::new();
+    loop {
+        let count = test_files.len();
+        for file in files {
+            if test_files.contains(file)
+                || !modules.iter().any(|(module_file, module_directory)| {
+                    file == module_file || file.starts_with(module_directory)
+                })
+            {
+                continue;
+            }
+            test_files.push(file.clone());
+            let Ok(source) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            // A test module can load a sibling via #[path] without spelling
+            // #[cfg(test)] again. That sibling is still only used by tests.
+            for (name, path) in test_only_module_names(&source, true) {
+                add_module(&mut modules, file, name, path);
+            }
+        }
+        if test_files.len() == count {
+            return test_files;
+        }
+    }
 }
 
 /// The directory a file's own submodules live in: beside `lib.rs`, `main.rs`
@@ -121,11 +140,31 @@ fn module_directory(file: &Path) -> PathBuf {
 }
 
 /// The names and explicit paths of out-of-line test-only module declarations.
-fn test_only_module_names(source: &str) -> Vec<(String, Option<String>)> {
+fn test_only_module_names(source: &str, inside_test: bool) -> Vec<(String, Option<String>)> {
     let original: Vec<char> = source.chars().collect();
     let code = code_only(&original);
     let mut names = Vec::new();
-    for (start, end) in test_items(&code) {
+    let mut items = test_items(&code);
+    if inside_test {
+        for (start, &character) in code.iter().enumerate() {
+            if character != '#' {
+                continue;
+            }
+            let Some(close) = code[start..].iter().position(|&c| c == ']') else {
+                continue;
+            };
+            let attribute: String = code[start..=start + close].iter().collect();
+            let tokens = tokens(&[(1, &attribute)]);
+            if tokens
+                .iter()
+                .map(|&(_, token)| token)
+                .eq(["#", "[", "path", "=", "]"])
+            {
+                items.push((start, item_end(&code, start + close + 1)));
+            }
+        }
+    }
+    for (start, end) in items {
         let text: String = code[start..end].iter().collect();
         let item_tokens = tokens(&[(1, text.as_str())]);
         let words: Vec<&str> = item_tokens.iter().map(|(_, token)| *token).collect();
@@ -860,8 +899,12 @@ fn out_of_line_test_modules_are_found_by_path() {
     let nested = write("tree_tests/nested.rs", "");
     let inner = write("shipped/inner.rs", "");
     let public = write("shipped/public.rs", "");
-    let relocated = write("lib_tests/relocated.rs", "mod nested;\n");
+    let relocated = write(
+        "lib_tests/relocated.rs",
+        "mod nested;\n#[path = \"sibling.rs\"]\nmod sibling;\n",
+    );
     let relocated_nested = write("lib_tests/relocated/nested.rs", "");
+    let relocated_sibling = write("lib_tests/sibling.rs", "");
     let relocated_shipped = write("lib_tests/shipped.rs", "");
     let files = vec![
         lib,
@@ -873,13 +916,22 @@ fn out_of_line_test_modules_are_found_by_path() {
         public,
         relocated.clone(),
         relocated_nested.clone(),
+        relocated_sibling.clone(),
         relocated_shipped,
     ];
 
     let mut found = test_only_module_files(&files);
     let _ = std::fs::remove_dir_all(&scratch);
     found.sort();
-    let mut expected = vec![flat, tree, nested, inner, relocated, relocated_nested];
+    let mut expected = vec![
+        flat,
+        tree,
+        nested,
+        inner,
+        relocated,
+        relocated_nested,
+        relocated_sibling,
+    ];
     expected.sort();
     assert_eq!(found, expected);
 }

@@ -245,13 +245,13 @@ where
             cancel,
             grantee: _,
             identity,
-            management,
+            apps: app_services,
             consent,
             clock: _,
             now_ms,
         } = context;
         let (grant, admission) = match self
-            .admit_app(management, &parsed.target, &consent, &cancel)
+            .admit_app(app_services, &parsed.target, &consent, &cancel)
             .await
         {
             Ok(admitted) => admitted,
@@ -281,7 +281,7 @@ where
                     grant: &grant,
                     consent: &consent,
                     cancel: &cancel,
-                    management,
+                    app_services,
                     conversation_key: &identity.conversation_key,
                     input_follows: false,
                 },
@@ -314,7 +314,7 @@ where
         {
             if let Some(mut refusal) = self
                 .refuse_if_person_changed(
-                    management,
+                    app_services,
                     &identity.conversation_key,
                     &grant,
                     person::ActsOn::NamedElement,
@@ -325,7 +325,7 @@ where
                 return refusal;
             }
         }
-        let sessions = management.apps.app_state_sessions().clone();
+        let sessions = app_services.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
 
         // An id from another application, another process generation or
@@ -376,7 +376,7 @@ where
             picture_job,
             prepare_test_background,
             test_restore_inline,
-        ) = crate::tool_result::PICTURE_TEXT_TEST
+        ) = crate::computer_capability::picture_slot::PICTURE_TEXT_TEST
             .try_with(|fixture| {
                 (
                     fixture.now.clone(),
@@ -402,7 +402,7 @@ where
         let read_zoom_element = zoom_element.clone();
         let read_work = work.clone();
         let witness = identity.witness.clone();
-        let check_permission = crate::grant_enforcement::commit_checker();
+        let check_permission = cerebellum_permissions::grant_enforcement::commit_checker();
         let read = spawn_read_state_worker(move || {
             let _ax = read_work.bound_ax();
             if !read_work.process_live(&read_grant) || read_work.must_end() {
@@ -649,7 +649,7 @@ where
         } else {
             None
         };
-        let app_name = management.apps.application_name(&grant);
+        let app_name = app_services.application_name(&grant);
         // A read of one element (a zoom or a single filter match) previews
         // that element's window; any other read previews the application's
         // frontmost window.
@@ -786,7 +786,7 @@ where
                         grant: &grant,
                         consent: &consent,
                         cancel: &cancel,
-                        management,
+                        app_services,
                         conversation_key: &conversation_key,
                         input_follows: false,
                     };
@@ -828,7 +828,7 @@ where
                     grant: &grant,
                     consent: &consent,
                     cancel: &cancel,
-                    management,
+                    app_services,
                     conversation_key: &conversation_key,
                     input_follows: false,
                 };
@@ -847,7 +847,7 @@ where
                     grant: &grant,
                     consent: &consent,
                     cancel: &cancel,
-                    management,
+                    app_services,
                     conversation_key: &conversation_key,
                     input_follows: false,
                 };
@@ -866,7 +866,7 @@ where
                 grant: &grant,
                 consent: &consent,
                 cancel: &cancel,
-                management,
+                app_services,
                 conversation_key: &conversation_key,
                 input_follows: false,
             };
@@ -943,7 +943,8 @@ where
             .await
         {
             Ok((Some(image), _, fronting, background_fronting))
-                if !work.must_end() && crate::grant_enforcement::commit_current() =>
+                if !work.must_end()
+                    && cerebellum_permissions::grant_enforcement::commit_current() =>
             {
                 image_fronting = background_fronting.or(image_fronting);
                 if let Some(fronting) = &fronting {
@@ -986,7 +987,7 @@ where
             }
             Ok((None, Some((reason, detail, note)), fronting, background_fronting)) => {
                 if let Some(note) = note {
-                    crate::tool_result::withheld_picture_note(note);
+                    crate::computer_capability::picture_slot::withheld_picture_note(note);
                 }
                 image_fronting = background_fronting.or(image_fronting);
                 reply["image_unavailable"] = json!({"reason": reason.as_str()});
@@ -1043,7 +1044,7 @@ where
         if let Some(seen) = seen {
             sessions.remember_seen(&conversation_key, &grant, seen);
         }
-        if !work.must_end() && crate::grant_enforcement::commit_current() {
+        if !work.must_end() && cerebellum_permissions::grant_enforcement::commit_current() {
             activity::observation_seen(&identity.witness);
         }
         crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
@@ -1074,12 +1075,13 @@ where
         // Recognition can take long enough for the screen to lock or the
         // grant to be taken back after the ordinary picture was assembled.
         if reply.get("image").is_some()
-            && (work.must_end() || !crate::grant_enforcement::commit_current())
+            && (work.must_end() || !cerebellum_permissions::grant_enforcement::commit_current())
         {
             reply.as_object_mut().unwrap().remove("image");
             reply["image_unavailable"] = json!({"reason": "capture_failed"});
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
-            let _ = crate::tool_result::PICTURE_TEXT.try_with(|slot| slot.supplement.take());
+            let _ = crate::computer_capability::picture_slot::PICTURE_TEXT
+                .try_with(|slot| slot.supplement.take());
         }
         reply
     }
@@ -1105,7 +1107,7 @@ where
         };
         let grant = grant.clone();
         let witness = witness.clone();
-        let check_permission = crate::grant_enforcement::commit_checker();
+        let check_permission = cerebellum_permissions::grant_enforcement::commit_checker();
         let freshness = self.image_freshness_source.clone();
         let make_driver = self.make_synthetic_driver.clone();
         let own_input = self.own_input.clone();
@@ -1114,7 +1116,7 @@ where
         let mut image_plan = image_plan;
         image_plan.gate = Some(work.gate());
         #[cfg(all(windows, feature = "desk-probe"))]
-        let image_phase = crate::desk_probe::take_windows_image_phase();
+        let image_phase = super::probe_observations::take_windows_image_phase();
         tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             if work.must_end() || std::time::Instant::now() >= work.dispatch_deadline() {
@@ -1217,7 +1219,7 @@ where
                 release_window_image(
                     pixels,
                     grant.pid,
-                    crate::image_handles::IMAGE_HANDLE_MAX_BYTES,
+                    cerebellum_core::reply_notes::IMAGE_HANDLE_MAX_BYTES,
                 )
             });
             let fronting = trace.fronting.into_inner();

@@ -125,7 +125,7 @@ pub(super) async fn run(
         send_hello(&writer, &config, real_module, can_declare).await?;
         let ack = decode_hello_ack(incoming.read().await)?;
         #[cfg(windows)]
-        let launch_route = registration::LaunchRoute::negotiate(
+        let launch_route = registration::negotiate_launch(
             real_module && origin == registration::Origin::Inherited,
             &ack.subc_capabilities,
             &ack.subc_ops,
@@ -517,7 +517,7 @@ fn apply_live(planes: &Planes, settings: LiveSettings) {
         .set_enabled(settings.permission_notices);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(computer) = &planes.computer {
-        computer.apply_live_settings(settings);
+        computer.apply_live_settings(settings.app_use_settings());
     }
 }
 

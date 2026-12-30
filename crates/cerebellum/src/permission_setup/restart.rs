@@ -1,85 +1,59 @@
 //! A fresh process can see grants that the running module cannot use yet.
 
+#[cfg(not(test))]
+use std::time::{Duration, Instant};
 use std::{
     ffi::OsString,
-    io::{self, Write},
+    io::{self, Read, Write},
     process::ExitCode,
 };
 
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::platform::native::SetupPermission;
+use serde_json::Value;
 
-use super::{planned_restart::Seen, Permission};
+use super::{planned_restart::Seen, Observation, Permission};
+#[cfg(not(test))]
+use crate::computer_capability::permission_probe::worker::launch_verified_copy;
+use crate::computer_capability::permission_probe::worker::read_bounded;
+#[cfg(not(test))]
+use crate::computer_capability::permission_probe::{fresh_grants, seen_by_copy};
+use crate::computer_capability::{
+    permissions::fresh_copy_sees, setup_observation, RunningComputerPlane,
+};
 
-const ARG: &str = "--permission-preflight-copy";
-const ANSWER_LEN: usize = 7;
 pub(super) const SCREEN_REQUEST_ARG: &str = "--permission-request-screen-copy";
 const SCREEN_ANSWER_LEN: usize = 5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Grants([bool; 3]);
-
-impl Grants {
-    pub(crate) fn allows(self, permission: SetupPermission) -> bool {
-        self.0[match permission {
-            SetupPermission::Accessibility => 0,
-            SetupPermission::ScreenRecording => 1,
-            SetupPermission::InputMonitoring => 2,
-        }]
-    }
-
-    fn encode(self) -> [u8; ANSWER_LEN] {
-        let [ax, screen, input] = self.0.map(|grant| b'0' + u8::from(grant));
-        [b'C', b'P', b'1', ax, screen, input, b'\n']
-    }
-
-    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        let [b'C', b'P', b'1', ax @ (b'0' | b'1'), screen @ (b'0' | b'1'), input @ (b'0' | b'1'), b'\n'] =
-            bytes
-        else {
-            return None;
-        };
-        Some(Self([*ax == b'1', *screen == b'1', *input == b'1']))
-    }
+#[cfg(not(test))]
+pub(crate) async fn request_screen_copy(
+    attribution: String,
+    caller_deadline: tokio::time::Instant,
+    still_wanted: impl Fn() -> bool + Send + 'static,
+) -> Option<bool> {
+    let deadline = caller_deadline
+        .into_std()
+        .min(Instant::now() + Duration::from_secs(5));
+    tokio::task::spawn_blocking(move || {
+        launch_verified_copy(
+            &attribution,
+            SCREEN_REQUEST_ARG,
+            deadline,
+            still_wanted,
+            read_screen_answer,
+        )
+        .filter(|_| Instant::now() < deadline)
+    })
+    .await
+    .ok()?
 }
 
-/// Internal binary entry point, called before any other command-line mode or
-/// module startup. It is not a management operation or a tool.
-pub fn preflight_entry(args: &[OsString]) -> Option<ExitCode> {
-    entry(
-        args,
-        || {
-            Grants([
-                cerebellum_macos::accessibility_is_permitted(),
-                cerebellum_macos::screen_capture_is_permitted(),
-                cerebellum_macos::listen_event_is_permitted(),
-            ])
-        },
-        io::stdout().lock(),
-    )
-}
-
-fn entry(
-    args: &[OsString],
-    checks: impl FnOnce() -> Grants,
-    mut output: impl Write,
-) -> Option<ExitCode> {
-    if !args.iter().any(|arg| arg == ARG) {
-        return None;
+fn read_screen_answer(output: impl Read) -> Option<bool> {
+    match read_bounded(output, SCREEN_ANSWER_LEN)?.as_slice() {
+        b"SR10\n" => Some(false),
+        b"SR11\n" => Some(true),
+        _ => None,
     }
-    if args.len() != 1 {
-        return Some(ExitCode::from(2));
-    }
-    Some(
-        if output
-            .write_all(&checks().encode())
-            .and_then(|()| output.flush())
-            .is_ok()
-        {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        },
-    )
 }
 
 /// The separate binary entry for an operator's screen-recording request.
@@ -134,18 +108,6 @@ pub(crate) fn setup_permission(permission: Permission) -> Option<SetupPermission
     }
 }
 
-/// What a fresh copy of the program says about a permission that this process
-/// can't use. `None` when there is no answer from a copy.
-pub(crate) fn seen_by_copy(copy: Option<Grants>, permission: SetupPermission) -> Option<Seen> {
-    copy.map(|grants| {
-        if grants.allows(permission) {
-            Seen::Pending
-        } else {
-            Seen::Off
-        }
-    })
-}
-
 /// If an earlier process asked for a restart because of a permission, see
 /// whether it helped.
 #[cfg(not(test))]
@@ -183,10 +145,66 @@ pub(crate) fn look_at_start(planes: &crate::Planes) {
     });
 }
 
-mod worker;
-pub(crate) use worker::fresh_grants;
-#[cfg(not(test))]
-pub(crate) use worker::request_screen_copy;
+/// The permission that an admission refusal names as pending a restart.
+fn pending_in(reply: &Value) -> Option<Permission> {
+    let detail = &reply["detail"];
+    if reply["outcome"] != "permission_missing" || detail["state"] != "granted_pending_relaunch" {
+        return None;
+    }
+    match detail["permission"].as_str()? {
+        "accessibility" => Some(Permission::Accessibility),
+        "screen_recording" => Some(Permission::ScreenRecording),
+        "input_monitoring" => Some(Permission::InputMonitoring),
+        _ => None,
+    }
+}
+
+/// Whether this reply lacks a permission that only needs a restart. Then the
+/// restart is planned, and the reply says what the Fonso can expect.
+pub(crate) async fn explain_pending_restart<F>(
+    plane: &RunningComputerPlane,
+    restart: &std::sync::Arc<crate::permission_setup::planned_restart::PlannedRestart>,
+    capability: ComputerCapability,
+    reply: &mut Value,
+    cancel: &crate::CancelHandle,
+    saw: impl FnOnce(Permission, Seen) -> F,
+) -> bool
+where
+    F: std::future::Future<Output = Option<&'static str>>,
+{
+    let (permission, seen) = if let Some(permission) = pending_in(reply) {
+        (permission, Seen::Pending)
+    } else {
+        let Some(Observation::Missing(permission)) = setup_observation(capability, reply) else {
+            return false;
+        };
+        // An admission refusal already asked a copy. Ask again only if a
+        // remembered restart request might need clearing because the permission is off. Other
+        // permissions fail during the operation (for example, reading an
+        // app's Accessibility tree), and nobody asked a copy yet.
+        if reply["outcome"] == "permission_missing" && !restart.remembered().contains(&permission) {
+            return false;
+        }
+        let (Some(need), Some(attribution)) =
+            (setup_permission(permission), plane.setup_attribution())
+        else {
+            return false;
+        };
+        let Some(seen) = fresh_copy_sees(cancel, attribution, need).await else {
+            return false;
+        };
+        (permission, seen)
+    };
+    let Some(sentence) = saw(permission, seen).await else {
+        return false;
+    };
+    // A partially successful read can report absent pixels without a
+    // remedy field. Keep that result shape; just don't open a guide.
+    if let Some(remedy) = reply.get_mut("remedy") {
+        *remedy = sentence.into();
+    }
+    true
+}
 
 #[cfg(test)]
 mod tests;

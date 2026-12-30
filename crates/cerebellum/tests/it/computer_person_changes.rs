@@ -264,7 +264,7 @@ impl Rig {
                     cancel: cerebellum::CancelHandle::for_uninterruptible_probe(),
                     grantee: GRANTEE,
                     identity: identity(),
-                    management: &self.management,
+                    apps: &self.management.apps,
                     consent: no_relay(),
                     clock: &clock,
                     now_ms: 10,

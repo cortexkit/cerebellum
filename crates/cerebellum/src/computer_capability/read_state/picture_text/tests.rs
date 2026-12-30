@@ -7,19 +7,17 @@ use super::{
 use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::apps::TargetResolver;
 use crate::computer_capability::call::DesktopCall;
+use crate::computer_capability::picture_slot::{
+    PictureTextDelivery, PictureTextReceipt, PictureTextReceiptCell, PictureTextSlot,
+    PICTURE_TEXT_TEST, PICTURE_TEXT_TEST_BASE_PADDING,
+};
 use crate::computer_capability::ComputerPlane;
-use crate::computer_grants::{self, AppCode};
-use crate::grant_enforcement::reply_release::Release;
 use crate::journal::call_records::{
     principal_label, withdraw_answer, Begin, CallRecords, CallSnapshot, CallState,
     DispatchEvidence, InMemoryCallRecordStorage, Lookup, Settlement,
 };
 use crate::management::ManagementPlane;
 use crate::test_support::HANG_GUARD;
-use crate::tool_result::{
-    PictureTextDelivery, PictureTextReceipt, PictureTextReceiptCell, PictureTextSlot,
-    PICTURE_TEXT_TEST, PICTURE_TEXT_TEST_BASE_PADDING,
-};
 use crate::{
     AcceptedBindFacts, CancelHandle, JournalPersistence, Planes, TerminalArbiter, TerminalCause,
 };
@@ -37,6 +35,8 @@ use cerebellum_computer::platform::{
     ProcessGrant, TargetResolution,
 };
 use cerebellum_core::health::HealthState;
+use cerebellum_permissions::computer_grants::{self, AppCode};
+use cerebellum_permissions::grant_enforcement::reply_release::Release;
 use cortexkit_role_tool_provider::{result, TOOL_RESULT_V1_CAPABILITY};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -382,7 +382,7 @@ async fn wire_read(
                 // Bypass the dispatcher that opens the slot, but still give
                 // the unscoped read a negotiated result route.
                 let bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
-                crate::tool_result::RESULT_BIND
+                cerebellum_core::reply_notes::RESULT_BIND
                     .scope(
                         Some((crate::flat_tools::COMPUTER_USE.into(), bind)),
                         crate::tool_dispatch::handle_keyed_tool_request_inner(
@@ -395,12 +395,14 @@ async fn wire_read(
         if options.expired_dispatch {
             let end = tokio::time::Instant::now();
             *source.now.lock().unwrap() = end.into_std();
-            crate::call_context::CALL_DEADLINE.scope(end, handler).await
+            cerebellum_core::call_context::CALL_DEADLINE
+                .scope(end, handler)
+                .await
         } else {
             handler.await
         }
     };
-    let call = crate::call_context::ROUTE_GUARD.scope(
+    let call = cerebellum_core::call_context::ROUTE_GUARD.scope(
         Arc::new(planes.health.enter_request()),
         crate::tool_display::scope(
             timing,
@@ -726,8 +728,8 @@ impl crate::computer_capability::restore::RestoreHost for BoundaryRestoreHost {
 
     fn hardware_input_snapshot(
         &mut self,
-    ) -> Option<crate::computer::dispatch::HardwareInputSnapshot> {
-        Some(crate::computer::dispatch::HardwareInputSnapshot {
+    ) -> Option<cerebellum_computer::dispatch::HardwareInputSnapshot> {
+        Some(cerebellum_computer::dispatch::HardwareInputSnapshot {
             coverage_start_ms: 0,
             last_input_ms: None,
         })
@@ -756,7 +758,7 @@ fn register_boundary_restore(terminal: &TerminalArbiter) {
     cell.front_attempt_returned();
     assert_eq!(
         cell.decide().restore,
-        crate::computer::dispatch::RestoreStatus::Restored
+        cerebellum_computer::dispatch::RestoreStatus::Restored
     );
 }
 
@@ -1067,7 +1069,8 @@ async fn replay_exchange(planes: &Planes, request: Frame) -> Frame {
     ));
     tokio::time::timeout(
         HANG_GUARD,
-        crate::call_context::ROUTE_GUARD.scope(Arc::new(planes.health.enter_request()), handler),
+        cerebellum_core::call_context::ROUTE_GUARD
+            .scope(Arc::new(planes.health.enter_request()), handler),
     )
     .await
     .unwrap()
@@ -1645,7 +1648,7 @@ async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_bas
         let storage = InMemoryCallRecordStorage::new();
         planes.calls = Arc::new(CallRecords::open(
             Box::new(storage.clone()),
-            crate::wall_clock_ms(),
+            cerebellum_core::runtime::clock::wall_clock_ms(),
         ));
         let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
         read.assert_activity(&source, 1, 1, 1);
@@ -1666,7 +1669,10 @@ async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_bas
             cerebellum_core::serde_base64::encode(&capture(PID).jpeg)
         );
 
-        planes.calls = Arc::new(CallRecords::open(Box::new(storage), crate::wall_clock_ms()));
+        planes.calls = Arc::new(CallRecords::open(
+            Box::new(storage),
+            cerebellum_core::runtime::clock::wall_clock_ms(),
+        ));
         planes.routes.insert(CHANNEL, EPOCH, v1_bind);
         with_replay_observer(&source, assert_unretained_variant(&planes)).await;
         assert_eq!(source.reads.load(Ordering::Relaxed), 1);
@@ -1754,12 +1760,15 @@ async fn picture_text_replay_cuts_a_base_without_final_lf_only_with_a_receipt() 
             )
             .unwrap()
         });
-        let encoded = crate::tool_result::RESULT_BIND
+        let encoded = cerebellum_core::reply_notes::RESULT_BIND
             .scope(
                 Some(("computer_use".into(), bind.clone())),
                 PICTURE_TEXT.scope(slot, async {
                     if let Some(rows) = rows {
-                        crate::tool_result::set_picture_text(IMAGE_ID.into(), rows);
+                        crate::computer_capability::picture_slot::set_picture_text(
+                            IMAGE_ID.into(),
+                            rows,
+                        );
                     }
                     crate::tool_result::encode(raw).unwrap()
                 }),
@@ -1774,7 +1783,7 @@ async fn picture_text_replay_cuts_a_base_without_final_lf_only_with_a_receipt() 
             encoded,
         )
         .unwrap();
-        let now = crate::wall_clock_ms();
+        let now = cerebellum_core::runtime::clock::wall_clock_ms();
         let Begin::Execute(ticket) = planes.calls.begin_tool(
             &replay_principal(&planes),
             CALL_KEY,
@@ -2320,7 +2329,7 @@ async fn admitted_capture(keyed: bool) {
     let calls = InMemoryCallRecordStorage::new();
     planes.calls = Arc::new(CallRecords::open(
         Box::new(calls.clone()),
-        crate::wall_clock_ms(),
+        cerebellum_core::runtime::clock::wall_clock_ms(),
     ));
     let synthetic = capture(PID);
     let jpeg = cerebellum_core::serde_base64::encode(&synthetic.jpeg);
@@ -2426,7 +2435,7 @@ async fn refuse_picture_ordinals(planes: &Planes, source: &Shell, conversation: 
             let (writer, mut replies) = tokio::sync::mpsc::channel(8);
             tokio::time::timeout(
                 HANG_GUARD,
-                crate::call_context::ROUTE_GUARD.scope(
+                cerebellum_core::call_context::ROUTE_GUARD.scope(
                     Arc::new(planes.health.enter_request()),
                     crate::tool_dispatch::handle_keyed_tool_request(request, &writer, planes),
                 ),
@@ -2757,12 +2766,12 @@ fn expired_dispatch_and_cancellation_leave_the_ordinary_shell_retry_intact() {
             ..Default::default()
         };
         let now = || *source.now.lock().unwrap();
-        let cancel = crate::CancelHandle::pending();
+        let cancel = cerebellum_permissions::cancel_handle::CancelHandle::pending();
         let work = if cancelled {
             cancel.cancel();
             super::CallWork::new(None, Duration::from_secs(5), None, None)
         } else {
-            crate::call_context::CALL_DEADLINE
+            cerebellum_core::call_context::CALL_DEADLINE
                 .sync_scope(tokio::time::Instant::from_std(now()), || {
                     super::CallWork::new(None, Duration::from_secs(5), None, None)
                 })
@@ -2795,7 +2804,7 @@ fn expired_dispatch_and_cancellation_leave_the_ordinary_shell_retry_intact() {
 async fn zoom_and_linux_semantics_are_excluded_even_with_a_scoped_v1_route() {
     let planes = planes(Arc::new(Shell::default()), Route::default());
     let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
-    crate::tool_result::RESULT_BIND.sync_scope(
+    cerebellum_core::reply_notes::RESULT_BIND.sync_scope(
         Some((crate::flat_tools::COMPUTER_USE.into(), facts)),
         || {
             PICTURE_TEXT.sync_scope(PictureTextSlot::default(), || {
@@ -2829,7 +2838,7 @@ async fn capture_from_another_process_is_not_released() {
         let TargetResolution::Resolved(grant) = Running.resolve(APP) else {
             panic!("the fixture app is running");
         };
-        let now_ms = crate::wall_clock_ms();
+        let now_ms = cerebellum_core::runtime::clock::wall_clock_ms();
         let synthetic = capture(owning_pid);
         let expected_jpeg = synthetic.jpeg.clone();
         let (image, unavailable, _, _) = planes
@@ -2917,9 +2926,10 @@ async fn dispatch_margin_and_short_envelope_bound_real_submissions() {
             ..Default::default()
         };
         let envelope_end = start + ms(dispatch_ms);
-        let work = crate::call_context::CALL_DEADLINE.sync_scope(envelope_end.into(), || {
-            super::CallWork::new(None, ms(10_000), None, None)
-        });
+        let work = cerebellum_core::call_context::CALL_DEADLINE
+            .sync_scope(envelope_end.into(), || {
+                super::CallWork::new(None, ms(10_000), None, None)
+            });
         assert!(work.deadline() > envelope_end);
         assert_eq!(work.dispatch_deadline(), envelope_end);
         PICTURE_TEXT
@@ -3398,7 +3408,7 @@ async fn timing_read(
         job,
         ..worker_test(source, &Arc::default(), Some(capture(PID)))
     };
-    crate::call_context::ROUTE_GUARD
+    cerebellum_core::call_context::ROUTE_GUARD
         .scope(
             Arc::new(planes.health.enter_request()),
             PICTURE_TEXT_TEST.scope(

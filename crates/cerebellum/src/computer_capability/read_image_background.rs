@@ -1,11 +1,11 @@
 //! Budget and admission for target-bound background pictures.
 
 use super::{fronting, read_image::ImageReadTrace};
-use crate::CancelHandle;
 use cerebellum_computer::app_state::image::{ImageUnavailable, WindowImageCapture};
 use cerebellum_computer::capture::{AcquisitionFence, CaptureBackend};
 use cerebellum_computer::dispatch::{FrontingStop, MutationGate};
 use cerebellum_computer::platform::{PlatformDriver, ProcessGrant};
+use cerebellum_permissions::cancel_handle::CancelHandle;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

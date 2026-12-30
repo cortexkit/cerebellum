@@ -20,7 +20,6 @@ use cerebellum_computer::app_state::render::{
 };
 // The browser plane's reply field, shared so that both planes' state reaches a
 // host under one key.
-use crate::browser::state_text::STATE_TEXT_FIELD;
 use cerebellum_computer::app_state::person::{self, ActsOn, OwnInputLedger, SeenMarks};
 use cerebellum_computer::app_state::session::{ElementResolution, RegisteredImage};
 use cerebellum_computer::app_state::source::{
@@ -41,6 +40,7 @@ use cerebellum_computer::platform::vocabulary::{
     validate_capability_result, CapabilityResultValidationError,
 };
 use cerebellum_computer::platform::AccessibilityElementName;
+use cerebellum_core::reply_notes::STATE_TEXT_FIELD;
 #[cfg(target_os = "macos")]
 pub(crate) type NativeComputerPlatformDriver = cerebellum_computer::platform::MacOs26PlatformDriver;
 #[cfg(all(target_os = "macos", test))]
@@ -102,6 +102,8 @@ use wait::WAIT_REQUEST_FIELDS;
 use wait_reply::*;
 pub(crate) mod ability_reach;
 mod app_use;
+#[cfg(any(test, target_os = "macos", windows))]
+pub(crate) use app_use::AppUseSettings;
 pub mod apps;
 pub mod cursor;
 mod element_actions;
@@ -122,6 +124,7 @@ mod operator_confirm_tests;
 #[cfg(test)]
 mod settle_tests;
 use image_freshness::{ImageFreshnessSource, NativeImageFreshnessSource};
+pub(crate) mod picture_slot;
 mod read_image;
 mod read_image_background;
 mod read_state;
@@ -138,6 +141,8 @@ pub(crate) use held_input::BookedKeys;
 pub(crate) mod keyboard_layout;
 pub(crate) mod keystrokes;
 mod open_app;
+#[cfg(windows)]
+pub(crate) use open_app::{DaemonLaunch, LaunchRoute};
 #[cfg(test)]
 mod open_app_tests;
 mod operator_apps;
@@ -158,9 +163,11 @@ mod windows_source;
 #[doc(hidden)]
 pub use operator_apps::{development_build_snapshot, review_copy_driver};
 pub use operator_apps::{ExecutableReader, ProgramLocationUnreadable};
+#[cfg(target_os = "macos")]
+pub(crate) mod permission_probe;
 #[cfg(test)]
 mod permission_tests;
-mod permissions;
+pub(crate) mod permissions;
 #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
 pub(crate) use permissions::settings_pane_name;
 pub(crate) use permissions::setup_observation;
@@ -190,6 +197,11 @@ pub(crate) fn preview_diagnostics() -> serde_json::Value {
 }
 #[cfg(test)]
 mod preview_wire_tests;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "desk-probe"
+))]
+pub(crate) mod probe_observations;
 mod quarantine;
 mod screen_lock;
 pub use crate::runtime::result_schema::{ResultSchemaEnforcement, ResultSchemaFinding};
@@ -200,20 +212,25 @@ mod booked_keys_tests;
 #[cfg(test)]
 mod bounded_tests;
 mod serialize;
+mod startup;
+pub(crate) mod stop_reply;
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 pub(crate) use permissions::live_for_test;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub(crate) use serialize::{arrive as computer_arrival, scope as serialized_call, ArrivalInputs};
+pub(crate) use serialize::{scope as serialized_call, valid_request};
+pub use startup::default_computer_context;
 mod takeover;
 mod target_resolution;
-pub(crate) use target_resolution::INCOMPLETE_APP_LIST_REMEDY;
+#[cfg(test)]
+pub(crate) use target_resolution::display_app;
+pub(crate) use target_resolution::{DISPLAY_TARGETS, INCOMPLETE_APP_LIST_REMEDY};
 mod typed_focus;
 use target_resolution::{match_target_name, TargetSyntax};
 
 use crate::computer_capability::apps::AppRefusal;
-use crate::computer_grants::{ConsentContext, ConsentRefusal};
-use crate::management::ManagementPlane;
+use crate::computer_capability::apps::Apps;
+use cerebellum_permissions::computer_grants::{ConsentContext, ConsentRefusal};
 
 /// The computer plane as a running module holds it.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -277,9 +294,9 @@ pub struct ServeContext<'a, C: MonotonicClock> {
     /// said here. The same holds for the identity inside `consent`, which
     /// decides which grants apply.
     pub grantee: &'a str,
-    pub cancel: crate::CancelHandle,
+    pub cancel: cerebellum_permissions::cancel_handle::CancelHandle,
     pub identity: JournalIdentity,
-    pub management: &'a Arc<ManagementPlane>,
+    pub apps: &'a Arc<Apps>,
     /// Who is asking for which grant, how to ask the person, and what ends a
     /// wait for their answer.
     pub consent: ConsentContext,
@@ -293,7 +310,7 @@ impl<C: MonotonicClock> Clone for ServeContext<'_, C> {
             grantee: self.grantee,
             cancel: self.cancel.clone(),
             identity: self.identity.clone(),
-            management: self.management,
+            apps: self.apps,
             consent: self.consent.clone(),
             clock: self.clock,
             now_ms: self.now_ms,
@@ -331,7 +348,7 @@ pub struct ComputerPlane<B, D = UnsupportedPlatformDriver> {
     process_executable: ExecutableReader,
     launch_history: Arc<crate::open_app_history::LaunchHistory>,
     #[cfg(windows)]
-    launch_route: std::sync::OnceLock<crate::registration::LaunchRoute>,
+    launch_route: std::sync::OnceLock<LaunchRoute>,
     /// The text field each conversation was told that its typing goes to.
     #[cfg(windows)]
     named_fields: windows_input_field::NamedFields,
@@ -658,7 +675,7 @@ where
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn apply_live_settings(&self, settings: crate::settings::LiveSettings) {
+    pub(crate) fn apply_live_settings(&self, settings: AppUseSettings) {
         self.app_use.apply(settings);
     }
 
@@ -754,7 +771,7 @@ where
         // served row that returns pixels.
         make_backend: impl FnOnce(&cerebellum_computer::platform::ProcessGrant) -> B,
     ) -> Result<Value, CapabilityResultValidationError> {
-        let grant_store = Arc::clone(context.management.agent_grants());
+        let grant_store = Arc::clone(context.apps.agent_grants());
         let activity = Arc::new(activity::Activity::new(
             &self.activity,
             &context.identity,
@@ -763,7 +780,10 @@ where
         let witness = context.identity.witness.clone();
         let finish = |capability: ComputerCapability, reply: Value| {
             let mut reply = reply;
-            crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, &grant_store);
+            cerebellum_permissions::permission_cards::apply_pending_grant_recovery_remedy(
+                &mut reply,
+                &grant_store,
+            );
             if let Some(apps) = reply["apps"].as_array() {
                 activity.items_read(apps.len());
                 activity::observation_seen(&witness);
@@ -866,7 +886,10 @@ where
         let budget = capability_id
             .strip_prefix("computer.")
             .and_then(crate::computer_capability::budgets::computer)
-            .map_or(crate::budgets::MAX_ACTION_WORK_MS, |budget| budget.work_ms);
+            .map_or(
+                cerebellum_core::budgets::UNMANAGED_ACTION_WORK_MS,
+                |budget| budget.work_ms,
+            );
         let screen = screen_lock::ScreenWatch::new(self.session_lock_reader());
         let work = quarantine::CallWork::new(
             terminal,
@@ -900,7 +923,7 @@ where
         // Capability work holds the app-consent wait and eventual platform
         // call. Keep that future on the heap before the grant watcher adds
         // polling and cancellation-cleanup frames around it.
-        let mut reply = crate::grant_enforcement::scope(
+        let mut reply = cerebellum_permissions::grant_enforcement::scope(
             grant_cancel,
             Box::pin(work.scope(app_use::scope(app_use, async {
                 #[cfg(test)]
@@ -1074,7 +1097,7 @@ where
     fn locked_after_wait(
         &self,
         waited: bool,
-        admission: &crate::computer_grants::GrantAdmission,
+        admission: &cerebellum_permissions::computer_grants::GrantAdmission,
     ) -> Option<Value> {
         if !waited || self.session_locked() != Some(true) {
             return None;
@@ -1134,7 +1157,7 @@ where
             cancel,
             grantee,
             identity,
-            management,
+            apps: app_services,
             consent,
             clock,
             now_ms: _,
@@ -1171,7 +1194,7 @@ where
         // Keystrokes stay bound to the named application's process generation.
         let mode = DispatchMode::Background;
         let (mut grant, mut admission) = match self
-            .admit_app(management, &parsed.target, &consent, &cancel)
+            .admit_app(app_services, &parsed.target, &consent, &cancel)
             .await
         {
             Ok(admitted) => admitted,
@@ -1190,7 +1213,7 @@ where
         }
         if let Some(mut refusal) = self
             .refuse_if_person_changed(
-                management,
+                app_services,
                 &identity.conversation_key,
                 &grant,
                 ActsOn::Focus,
@@ -1206,7 +1229,7 @@ where
             return unposted(busy);
         }
         if let Err(mut unconfirmed) = self
-            .confirm_held_input_released(capability.capability_id(), management, &work)
+            .confirm_held_input_released(capability.capability_id(), app_services, &work)
             .await
         {
             crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut unconfirmed);
@@ -1223,7 +1246,7 @@ where
 
         #[cfg(target_os = "macos")]
         if let Some(mut reply) = self
-            .try_semantic_select_all(&parsed, &grant, &identity, management, &work)
+            .try_semantic_select_all(&parsed, &grant, &identity, app_services, &work)
             .await
         {
             crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut reply);
@@ -1257,9 +1280,9 @@ where
             _ => false,
         };
         if system_wide {
-            let takeover_held = management.apps.computer_grants().holds(
+            let takeover_held = app_services.computer_grants().holds(
                 &consent.caller,
-                &crate::computer_grants::GrantNeed::Takeover,
+                &cerebellum_permissions::computer_grants::GrantNeed::Takeover,
             );
             if let fronting::ChordRoute::Refuse(refusal) = fronting::chord_route(
                 self.fronting_admission(&consent, takeover_held),
@@ -1280,7 +1303,7 @@ where
                     grant: &grant,
                     consent: &consent,
                     cancel: &cancel,
-                    management,
+                    app_services,
                     conversation_key: &identity.conversation_key,
                     input_follows: true,
                 },
@@ -1288,7 +1311,7 @@ where
             )
             .await;
         if let Some(mut refusal) =
-            foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
+            foreground.and_then(|front| front.refusal(&app_services.application_name(&grant)))
         {
             crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
             return unposted(refusal);
@@ -1339,29 +1362,27 @@ where
         };
         // The preview shows the focused element's window, or with none the
         // application's focused window.
-        let arrival = self
-            .badges(management.apps.application_name(&grant))
-            .schedule(
-                cursor::Identity::current(identity.agent_project_id.clone()),
-                if capability == ComputerCapability::Type {
-                    cerebellum_computer::cursor::CursorKind::Type
-                } else {
-                    cerebellum_computer::cursor::CursorKind::Keys
-                },
-                grant.clone(),
-                cursor::ReadAim {
-                    preferred: focus.as_ref().map(|focus| focus.handle.clone()),
-                    focused: None,
-                },
-                None,
-                cursor::WindowChoice::Element,
-            );
+        let arrival = self.badges(app_services.application_name(&grant)).schedule(
+            cursor::Identity::current(identity.agent_project_id.clone()),
+            if capability == ComputerCapability::Type {
+                cerebellum_computer::cursor::CursorKind::Type
+            } else {
+                cerebellum_computer::cursor::CursorKind::Keys
+            },
+            grant.clone(),
+            cursor::ReadAim {
+                preferred: focus.as_ref().map(|focus| focus.handle.clone()),
+                focused: None,
+            },
+            None,
+            cursor::WindowChoice::Element,
+        );
 
         let capability_id = capability.capability_id();
         let mut bracket_bound = None;
-        let takeover_held = management.apps.computer_grants().holds(
+        let takeover_held = app_services.computer_grants().holds(
             &consent.caller,
-            &crate::computer_grants::GrantNeed::Takeover,
+            &cerebellum_permissions::computer_grants::GrantNeed::Takeover,
         );
         let fronting_admission = self.fronting_admission(&consent, takeover_held);
         let shortcut = matches!(&parsed.action,
@@ -1388,11 +1409,10 @@ where
             bracket_bound = Some(self.app_grant_keyboard_bound(capability));
         }
         if route == fronting::ChordRoute::TakeoverBracket {
-            match management
-                .apps
+            match app_services
                 .computer_grants()
                 .require(
-                    &crate::computer_grants::GrantNeed::Takeover,
+                    &cerebellum_permissions::computer_grants::GrantNeed::Takeover,
                     &consent,
                     &cancel,
                 )
@@ -1403,7 +1423,7 @@ where
                         // The person may have taken a while; act only on the
                         // process that answers to the name now, and only if
                         // it is still the one the app grant was checked for.
-                        match management.apps.resolve_process(&parsed.target) {
+                        match app_services.resolve_process(&parsed.target) {
                             Ok(current)
                                 if current.pid == grant.pid
                                     && current.process_generation_evidence
@@ -1413,8 +1433,7 @@ where
                             }
                             Ok(_) | Err(_) => {
                                 return unposted(
-                                    management
-                                        .apps
+                                    app_services
                                         .resolve_process(&parsed.target)
                                         .err()
                                         .unwrap_or_else(|| {
@@ -1469,7 +1488,7 @@ where
             .hold_for_badge(
                 arrival,
                 &cancel,
-                management,
+                app_services,
                 &identity.conversation_key,
                 &grant,
                 ActsOn::Focus,
@@ -1520,7 +1539,7 @@ where
                 grant: &grant,
                 consent: &consent,
                 cancel: &cancel,
-                management,
+                app_services,
                 conversation_key: &identity.conversation_key,
                 input_follows: true,
             };
@@ -1547,7 +1566,7 @@ where
                             self.fronting_lock.clone(),
                             check_focus.then(|| {
                                 self.named_fields.known(
-                                    management.apps.app_state_sessions(),
+                                    app_services.app_state_sessions(),
                                     &identity.conversation_key,
                                     &grant,
                                 )
@@ -1564,7 +1583,7 @@ where
                 Err(prepared) => {
                     let mut reply = match (prepared.change, prepared.stop) {
                         (Some(change), _) => element_actions::state_changed_by_person_reply(
-                            &management.apps.application_name(&grant),
+                            &app_services.application_name(&grant),
                             change,
                         ),
                         // Served without a call arbiter, nothing can own the
@@ -1908,7 +1927,7 @@ where
                     ),
                 };
                 if report.platform_result.delivery_posts_returned > 0 {
-                    use crate::tool_result::{record_input_posted, Posted};
+                    use cerebellum_core::reply_notes::{record_input_posted, Posted};
                     match capability {
                         ComputerCapability::Keys => record_input_posted(Posted::Keys),
                         ComputerCapability::Type => record_input_posted(Posted::Text),
@@ -2004,7 +2023,7 @@ where
             self.named_fields
                 .remember(&conversation_key, &grant, field.clone());
             let source = self.app_state_source.clone();
-            let sessions = management.apps.app_state_sessions().clone();
+            let sessions = app_services.app_state_sessions().clone();
             let conversation = conversation_key.clone();
             let target = grant.clone();
             let name = tokio::task::spawn_blocking(move || {
@@ -2041,7 +2060,7 @@ where
         );
         if posted {
             let source = self.app_state_source.clone();
-            let sessions = management.apps.app_state_sessions().clone();
+            let sessions = app_services.app_state_sessions().clone();
             let settle = element_actions::settle_bound(capability);
             let effect_deadline = element_actions::effect_deadline(capability);
             let mut finished = reply;
@@ -2136,12 +2155,11 @@ where
     pub(super) async fn confirm_held_input_released(
         &self,
         call: &str,
-        management: &ManagementPlane,
+        app_services: &Apps,
         work: &quarantine::CallWork,
     ) -> Result<(), Value> {
         self.held_input.discharge_exited(|pid, generation| {
-            management
-                .apps
+            app_services
                 .process_for_pid(pid)
                 .is_some_and(|current| current.process_generation_evidence == generation)
         });
@@ -2223,7 +2241,7 @@ where
             Err(refusal) => return refusal,
         };
         let source = self.app_state_source.clone();
-        let lookup = self.operator_lookup(context.management, &context.consent.caller);
+        let lookup = self.operator_lookup(context.apps, &context.consent.caller);
         #[cfg(windows)]
         let scheduling_hint = filter.clone();
         let mut listed = target_resolution::read_inventory(
@@ -2251,7 +2269,7 @@ where
         if let (Some(picks), Ok((running, installed))) =
             (&context.consent.ability_apps, &mut listed)
         {
-            self.filter_ability_apps(context.management, picks, &mut running.apps, installed)
+            self.filter_ability_apps(context.apps, picks, &mut running.apps, installed)
                 .await;
         }
         if quarantine::CallWork::current().screen_locked() {
@@ -2935,7 +2953,7 @@ fn settle_held_input<T, D: PlatformDriver>(
     dispatched: &Result<T, DispatchError>,
     make_driver: &(dyn Fn() -> D + Send + Sync),
     cutoff: Option<&cerebellum_computer::dispatch::CutoffGate>,
-) -> Option<crate::HeldState> {
+) -> Option<cerebellum_core::call::HeldState> {
     ticket.map(|ticket| {
         ticket.settle(held_input::disposition_of(dispatched), |press| {
             held_input::release_one_observed(press, &mut make_driver(), cutoff)

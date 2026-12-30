@@ -172,6 +172,8 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/computer_capability/app_launch/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum/src/computer_capability/permission_probe/worker.rs \
+    browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it || return 1
   expect_source_suites crates/cerebellum/src/terminal_arbiter/desktop_launch.rs \
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/planes.rs \
@@ -212,7 +214,8 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live it || return 1
   expect_source_suites crates/cerebellum-core/src/runtime/clock.rs \
     browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
-  expect_source_suites crates/cerebellum-core/src/thread_entry.rs conformance it || return 1
+  expect_source_suites crates/cerebellum-core/src/thread_entry.rs \
+    browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
   expect_source_suites scripts/fast-gate.sh || return 1
   expect_source_suites crates/cerebellum/tests/browser_session_wire.rs browser_session_wire it
 }

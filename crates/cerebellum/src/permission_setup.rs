@@ -81,30 +81,7 @@ impl Feature {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Permission {
-    Accessibility,
-    ScreenRecording,
-    InputMonitoring,
-    Calendars,
-    Reminders,
-    Contacts,
-    FullDiskAccess,
-}
-
-impl Permission {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Accessibility => "accessibility",
-            Self::ScreenRecording => "screen-recording",
-            Self::InputMonitoring => "input-monitoring",
-            Self::Calendars => "calendars",
-            Self::Reminders => "reminders",
-            Self::Contacts => "contacts",
-            Self::FullDiskAccess => "full-disk-access",
-        }
-    }
-}
+pub(crate) use crate::computer_capability::permissions::{Observation, Permission};
 
 pub(crate) fn provides(macos: bool, computer: bool, readers_reviewed: bool) -> Vec<String> {
     let features = Feature::ALL.into_iter().filter(|feature| {
@@ -132,12 +109,6 @@ fn attended(facts: &AcceptedBindFacts) -> bool {
         && facts.flow_id.is_none()
         && facts.call_mode == CallMode::Classic
         && crate::codemode::admitted_head_scope(facts).is_some()
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Observation {
-    Missing(Permission),
-    Succeeded(Vec<Permission>),
 }
 
 pub(crate) fn reader_observation(feature: Feature, reply: &Value) -> Option<Observation> {

@@ -425,10 +425,10 @@ async fn read_with_backend<const BACKGROUND: bool>(
         servable("computer.read_state").unwrap(),
         &arguments,
         ServeContext {
-            cancel: crate::CancelHandle::pending(),
+            cancel: cerebellum_permissions::cancel_handle::CancelHandle::pending(),
             grantee: support::GRANTEE,
             identity: who.identity.clone(),
-            management: &management,
+            apps: &management.apps,
             consent: who.consent(),
             clock: &clock,
             now_ms: 10,
@@ -495,7 +495,10 @@ async fn recognize_in_read_scope<T>(
     bool,
     Option<crate::computer_capability::restore::RestoreDecided>,
 ) {
-    use crate::tool_result::{PictureTextSlot, PICTURE_TEXT, PICTURE_TEXT_TEST, RESULT_BIND};
+    use crate::computer_capability::picture_slot::{
+        PictureTextSlot, PICTURE_TEXT, PICTURE_TEXT_TEST,
+    };
+    use cerebellum_core::reply_notes::RESULT_BIND;
     use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
 
     let request = Frame::build(
@@ -739,7 +742,7 @@ async fn each_restore_veto_skips_recognition_without_waiting() {
         read_state::picture_text::{released_picture_is_eligible, supplement_released_picture},
         PictureTextWorkerTest,
     };
-    use crate::tool_result::{PictureTextSlot, PICTURE_TEXT};
+    use crate::computer_capability::picture_slot::{PictureTextSlot, PICTURE_TEXT};
     use cerebellum_computer::app_state::image::{ImageMapping, ReleasedImage};
     use cerebellum_computer::dispatch::{DeferredRestore, FrontingStop, RestoreStatus};
     use std::future::Future;
@@ -794,7 +797,7 @@ async fn each_restore_veto_skips_recognition_without_waiting() {
     };
     let mut fixture = PictureTextWorkerTest::default();
     fixture.job.passes = Some(Arc::new(CountDecodedPicture::default()));
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum_permissions::cancel_handle::CancelHandle::pending();
     let recognize = async |end: Option<&HookedEnd>, background| {
         if released_picture_is_eligible(&image, 77, end, background) {
             supplement_released_picture(

@@ -1176,7 +1176,6 @@ fn permission_request_has_only_the_management_launch_and_the_copy_prompt() {
         })
         .collect();
     let module = "cerebellum/src/permission_setup/restart.rs";
-    let worker = "cerebellum/src/permission_setup/restart/worker.rs";
     let macos = "cerebellum-macos/src/macos.rs";
     let macos_lib = "cerebellum-macos/src/lib.rs";
     let request = "cerebellum/src/management_dispatch/permission_request/macos.rs";
@@ -1197,14 +1196,13 @@ fn permission_request_has_only_the_management_launch_and_the_copy_prompt() {
         (
             concat!("SCREEN_", "REQUEST_ARG"),
             vec![
-                (module, 2),
-                (worker, 1),
+                (module, 3),
                 ("cerebellum/src/permission_setup/restart/tests.rs", 4),
             ],
         ),
         (
             concat!("request_screen_", "copy"),
-            vec![(module, 1), (worker, 1), (request, 2)],
+            vec![(module, 1), (request, 2)],
         ),
         (concat!("permission_prompt", "::ask"), vec![(request, 1)]),
     ] {

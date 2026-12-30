@@ -1181,7 +1181,7 @@ mod daemon_calls {
         app.name = "Registry Editor".into();
         desk.state().installed.apps = vec![app.clone()];
         let plane = planes.computer.as_ref().unwrap();
-        plane.install_launch_route(crate::registration::LaunchRoute::Refused);
+        plane.install_launch_route(crate::computer_capability::LaunchRoute::Refused);
         let launches = Arc::new(AtomicUsize::new(0));
         let arm = || {
             let launches = launches.clone();
@@ -1234,7 +1234,7 @@ mod daemon_calls {
                 *plane.launch_script.lock().unwrap() =
                     Some(Box::new(|_, _| panic!("launch called after denial")));
             } else {
-                plane.install_launch_route(crate::registration::LaunchRoute::Refused);
+                plane.install_launch_route(crate::computer_capability::LaunchRoute::Refused);
             }
             let (reply, questions) = wire_with_decision(
                 &planes,

@@ -10,12 +10,12 @@ const PENDING: u8 = 0;
 const FLUSHED: u8 = 1;
 const CLEANUP: u8 = 2;
 
-pub(crate) struct FlushAck {
+pub struct FlushAck {
     state: Arc<State>,
     wake: oneshot::Sender<()>,
 }
 
-pub(crate) struct FlushReceipt {
+pub struct FlushReceipt {
     state: Arc<State>,
     wake: oneshot::Receiver<()>,
 }
@@ -26,7 +26,7 @@ struct State {
     poll: Mutex<()>,
 }
 
-pub(crate) fn flush_receipt() -> (FlushAck, FlushReceipt) {
+pub fn flush_receipt() -> (FlushAck, FlushReceipt) {
     let (wake, wait) = oneshot::channel();
     let state = Arc::new(State::default());
     (
@@ -38,7 +38,7 @@ pub(crate) fn flush_receipt() -> (FlushAck, FlushReceipt) {
     )
 }
 
-pub(super) async fn flush<W: AsyncWrite + Unpin>(
+pub async fn flush<W: AsyncWrite + Unpin>(
     writer: &mut W,
     acks: Vec<FlushAck>,
 ) -> std::io::Result<()> {
@@ -85,7 +85,7 @@ async fn flush_and_mark<W: AsyncWrite + Unpin>(
 impl FlushReceipt {
     /// Acknowledge and claim compete on the same state. The channel only wakes
     /// the waiter, so it need not have received the notification when time runs out.
-    pub(crate) async fn flushed_before_cleanup(self, cleanup_at: Instant) -> bool {
+    pub async fn flushed_before_cleanup(self, cleanup_at: Instant) -> bool {
         let _ = tokio::time::timeout_at(cleanup_at, self.wake).await;
         let _poll = self
             .state

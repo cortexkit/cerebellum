@@ -29,7 +29,6 @@ use cerebellum_computer::app_state::session::{Adoption, AppStateSessions, Sessio
 
 // One reply field name for both planes, so a host lifts browser and computer
 // state into text by the same key.
-use crate::browser::state_text::STATE_TEXT_FIELD;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementHandle,
     RawAppState, RawElement, ReadBounds, TextAttribute,
@@ -43,6 +42,7 @@ use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::activity::Detail;
 use cerebellum_core::dispatch_witness::DispatchWitness;
 use cerebellum_core::journal::JournalIdentity;
+use cerebellum_core::reply_notes::STATE_TEXT_FIELD;
 use serde_json::{json, Value};
 
 use super::action_effects::{append_lines, ActionEffects};
@@ -52,10 +52,10 @@ use super::quarantine::CallWork;
 #[cfg(target_os = "linux")]
 use super::APP_UPDATED;
 use crate::action_result_line::Line;
-use crate::computer_grants::{ConsentContext, ConsentRefusal, GrantAdmission};
-use crate::management::ManagementPlane;
-use crate::CancelHandle;
+use crate::computer_capability::apps::Apps;
 use cerebellum_core::config::AppUse;
+use cerebellum_permissions::cancel_handle::CancelHandle;
+use cerebellum_permissions::computer_grants::{ConsentContext, ConsentRefusal, GrantAdmission};
 
 /// How often the state is re-read while waiting for an action's effect.
 const SETTLE_POLL: Duration = Duration::from_millis(50);
@@ -761,7 +761,7 @@ fn session_process(
 /// agreed about.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_session_app(
-    management: &ManagementPlane,
+    app_services: &Apps,
     executable: &super::ExecutableReader,
     consent: &ConsentContext,
     cancel: &CancelHandle,
@@ -773,7 +773,7 @@ pub(crate) async fn admit_session_app(
     let same_process = |grant: &ProcessGrant| {
         grant.pid == pid && grant.process_generation_evidence == process_generation
     };
-    let resolved = management.apps.resolve_process(bundle_identity);
+    let resolved = app_services.resolve_process(bundle_identity);
     if let Err(refusal) = consent.check_process(resolved.as_ref().ok()) {
         return SessionAdmission::Refused(refusal.reply(None));
     }
@@ -784,20 +784,19 @@ pub(crate) async fn admit_session_app(
     // A development build its driver may use is admitted as if an "always"
     // app grant were held: nobody is asked and nothing is stored.
     if super::operator_apps::admits_development_build(
-        management,
+        app_services,
         &consent.caller,
         executable,
         &grant,
     ) {
         return SessionAdmission::Admitted(grant, GrantAdmission::default());
     }
-    let need = management.apps.app_need(
+    let need = app_services.app_need(
         bundle_identity,
         &grant,
-        management.apps.application_name(&grant),
+        app_services.application_name(&grant),
     );
-    let admission = match management
-        .apps
+    let admission = match app_services
         .computer_grants()
         .require_process(&grant, &need, consent, cancel)
         .await
@@ -816,7 +815,7 @@ pub(crate) async fn admit_session_app(
         }
     };
     let grant = if admission.waited {
-        let current = management.apps.resolve_process(bundle_identity);
+        let current = app_services.resolve_process(bundle_identity);
         if let Err(refusal) = consent.check_process(current.as_ref().ok()) {
             return SessionAdmission::Refused(refusal.reply(None));
         }
@@ -989,7 +988,7 @@ impl ElementEffects {
             work,
             gate,
             witness,
-            permitted: Arc::new(crate::grant_enforcement::commit_checker()),
+            permitted: Arc::new(cerebellum_permissions::grant_enforcement::commit_checker()),
         }
     }
 
@@ -2174,7 +2173,7 @@ pub(crate) fn target_mismatch_reply(target: &str) -> Value {
 /// Who presses, for which call, and through which capability.
 struct PressCall<'a> {
     identity: JournalIdentity,
-    management: &'a ManagementPlane,
+    app_services: &'a Apps,
     consent: &'a ConsentContext,
     cancel: &'a CancelHandle,
     sessions: Arc<AppStateSessions>,
@@ -2279,7 +2278,7 @@ where
                 .await
                 .into_reply();
         }
-        let sessions = context.management.apps.app_state_sessions();
+        let sessions = context.apps.app_state_sessions();
         let conversation = &context.identity.conversation_key;
         // A batch holds the first application's serialization lane throughout.
         // Refuse a different application's id at its step rather than acting
@@ -2474,11 +2473,11 @@ where
         let super::ServeContext {
             cancel,
             identity,
-            management,
+            apps: app_services,
             consent,
             ..
         } = context;
-        let sessions = management.apps.app_state_sessions().clone();
+        let sessions = app_services.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
         let (handle, bundle_identity, pid, generation) =
             match sessions.resolve(&conversation_key, &element_id) {
@@ -2512,7 +2511,7 @@ where
             return PressDone::alone(refusal);
         }
         let (grant, admission) = match self
-            .admit_element_session(management, &consent, &cancel, binding)
+            .admit_element_session(app_services, &consent, &cancel, binding)
             .await
         {
             SessionAdmission::Admitted(grant, admission) => (grant, admission),
@@ -2525,7 +2524,7 @@ where
         if !self.uses_linux_semantics() {
             if let Some(mut refusal) = self
                 .refuse_if_person_changed(
-                    management,
+                    app_services,
                     &conversation_key,
                     &grant,
                     ActsOn::NamedElement,
@@ -2540,7 +2539,7 @@ where
             .press_and_diff(
                 PressCall {
                     identity,
-                    management,
+                    app_services,
                     consent: &consent,
                     cancel: &cancel,
                     sessions,
@@ -2577,11 +2576,11 @@ where
         let super::ServeContext {
             cancel,
             identity,
-            management,
+            apps: app_services,
             consent,
             ..
         } = context;
-        let sessions = management.apps.app_state_sessions().clone();
+        let sessions = app_services.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
         let image_unknown = || {
             json!({
@@ -2609,7 +2608,7 @@ where
             });
         }
         let (grant, admission) = match admit_session_app(
-            management,
+            app_services,
             &self.process_executable,
             &consent,
             &cancel,
@@ -2628,7 +2627,12 @@ where
             return locked;
         }
         if let Some(mut refusal) = self
-            .refuse_if_person_changed(management, &conversation_key, &grant, ActsOn::NamedElement)
+            .refuse_if_person_changed(
+                app_services,
+                &conversation_key,
+                &grant,
+                ActsOn::NamedElement,
+            )
             .await
         {
             crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
@@ -2641,12 +2645,12 @@ where
         let window_number = geometry.map(|(number, _)| number);
         let imaged_window =
             geometry.and_then(|(number, frame)| frame.map(|frame| ImagedWindow { number, frame }));
-        let application_name = management.apps.application_name(&grant);
+        let application_name = app_services.application_name(&grant);
         let mut reply = self
             .press_and_diff(
                 PressCall {
                     identity,
-                    management,
+                    app_services,
                     consent: &consent,
                     cancel: &cancel,
                     sessions,
@@ -2684,13 +2688,13 @@ where
         let super::ServeContext {
             cancel,
             identity,
-            management,
+            apps: app_services,
             consent,
             grantee,
             clock,
             now_ms,
         } = context;
-        let sessions = management.apps.app_state_sessions().clone();
+        let sessions = app_services.app_state_sessions().clone();
         let conversation_key = identity.conversation_key.clone();
         let (handle, bundle_identity, pid, generation) =
             match sessions.resolve(&conversation_key, &parsed.element_id) {
@@ -2720,7 +2724,7 @@ where
             return refusal;
         }
         let (grant, admission) = match self
-            .admit_element_session(management, &consent, &cancel, binding)
+            .admit_element_session(app_services, &consent, &cancel, binding)
             .await
         {
             SessionAdmission::Admitted(grant, admission) => (grant, admission),
@@ -2733,7 +2737,7 @@ where
         if !self.uses_linux_semantics() {
             if let Some(mut refusal) = self
                 .refuse_if_person_changed(
-                    management,
+                    app_services,
                     &conversation_key,
                     &grant,
                     ActsOn::NamedElement,
@@ -2791,7 +2795,7 @@ where
                     super::ServeContext {
                         cancel,
                         identity,
-                        management,
+                        apps: app_services,
                         consent,
                         grantee,
                         clock,
@@ -2812,7 +2816,7 @@ where
                     grant: &grant,
                     consent: &consent,
                     cancel: &cancel,
-                    management,
+                    app_services,
                     conversation_key: &conversation_key,
                     input_follows: true,
                 },
@@ -2820,7 +2824,7 @@ where
             )
             .await;
         if let Some(mut refusal) =
-            foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
+            foreground.and_then(|front| front.refusal(&app_services.application_name(&grant)))
         {
             crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut refusal);
             return refusal;
@@ -2829,25 +2833,23 @@ where
         let settle = settle_bound(ComputerCapability::WriteText);
         // The preview shows the addressed element's own window, whether or
         // not it is the focused one.
-        let arrival = self
-            .badges(management.apps.application_name(&grant))
-            .schedule(
-                super::cursor::Identity::current(identity.agent_project_id.clone()),
-                cerebellum_computer::cursor::CursorKind::Write,
-                grant.clone(),
-                super::cursor::ReadAim {
-                    preferred: Some(handle.clone()),
-                    focused: None,
-                },
-                None,
-                super::cursor::WindowChoice::Element,
-            );
+        let arrival = self.badges(app_services.application_name(&grant)).schedule(
+            super::cursor::Identity::current(identity.agent_project_id.clone()),
+            cerebellum_computer::cursor::CursorKind::Write,
+            grant.clone(),
+            super::cursor::ReadAim {
+                preferred: Some(handle.clone()),
+                focused: None,
+            },
+            None,
+            super::cursor::WindowChoice::Element,
+        );
         let watch = arrival.watch();
         if let Err(held) = self
             .hold_for_badge(
                 arrival,
                 &cancel,
-                management,
+                app_services,
                 &conversation_key,
                 &grant,
                 ActsOn::NamedElement,
@@ -2946,7 +2948,7 @@ where
         &self,
         arrival: Arrival,
         cancel: &CancelHandle,
-        management: &ManagementPlane,
+        app_services: &Apps,
         conversation_key: &str,
         grant: &ProcessGrant,
         acts_on: ActsOn,
@@ -2982,7 +2984,7 @@ where
             }
         }
         match self
-            .refuse_if_person_changed(management, conversation_key, grant, acts_on)
+            .refuse_if_person_changed(app_services, conversation_key, grant, acts_on)
             .await
         {
             Some(refusal) => Err(Held::Refused(refusal)),
@@ -3000,13 +3002,13 @@ where
     /// already refuse while the person is active.
     pub(super) async fn refuse_if_person_changed(
         &self,
-        management: &ManagementPlane,
+        app_services: &Apps,
         conversation_key: &str,
         grant: &ProcessGrant,
         acts_on: ActsOn,
     ) -> Option<Value> {
         let source = self.app_state_source.clone();
-        let sessions = management.apps.app_state_sessions().clone();
+        let sessions = app_services.app_state_sessions().clone();
         let conversation_key = conversation_key.to_string();
         let checked = grant.clone();
         let check = move || {
@@ -3027,7 +3029,7 @@ where
         }
         match change {
             Ok(Ok(PersonCheck::Changed(change))) => Some(state_changed_by_person_reply(
-                &management.apps.application_name(grant),
+                &app_services.application_name(grant),
                 change,
             )),
             Ok(Ok(PersonCheck::Unreadable)) => Some(person_change_unreadable_reply()),
@@ -3101,7 +3103,7 @@ where
 
     async fn admit_element_session(
         &self,
-        management: &ManagementPlane,
+        app_services: &Apps,
         consent: &ConsentContext,
         cancel: &CancelHandle,
         binding: ProcessGrant,
@@ -3109,7 +3111,7 @@ where
         #[cfg(target_os = "linux")]
         if let Some(session) = &self.linux_session {
             return match session
-                .admit_bound(management, binding, None, consent, cancel)
+                .admit_bound(app_services, binding, None, consent, cancel)
                 .await
             {
                 Ok((grant, admission)) => SessionAdmission::Admitted(grant, admission),
@@ -3132,7 +3134,7 @@ where
             };
         }
         admit_session_app(
-            management,
+            app_services,
             &self.process_executable,
             consent,
             cancel,
@@ -3157,7 +3159,7 @@ where
     ) -> PressDone {
         let PressCall {
             identity,
-            management,
+            app_services,
             consent,
             cancel,
             sessions,
@@ -3266,7 +3268,7 @@ where
                     grant: &grant,
                     consent,
                     cancel,
-                    management,
+                    app_services,
                     conversation_key: &identity.conversation_key,
                     input_follows: true,
                 },
@@ -3274,7 +3276,7 @@ where
             )
             .await;
         if let Some(refusal) =
-            foreground.and_then(|front| front.refusal(&management.apps.application_name(&grant)))
+            foreground.and_then(|front| front.refusal(&app_services.application_name(&grant)))
         {
             return PressDone::alone(refusal);
         }
@@ -3301,7 +3303,7 @@ where
         }
         // The preview shows the pressed element's own window: for a point
         // press, the element found under the point.
-        let badges = self.badges(management.apps.application_name(&grant));
+        let badges = self.badges(app_services.application_name(&grant));
         let arrival = badges.schedule(
             cursor_identity,
             cerebellum_computer::cursor::CursorKind::Press,
@@ -3318,7 +3320,7 @@ where
             .hold_for_badge(
                 arrival,
                 cancel,
-                management,
+                app_services,
                 &conversation_key,
                 &grant,
                 ActsOn::NamedElement,
@@ -3333,7 +3335,7 @@ where
             let later = (!later.is_empty()).then(|| {
                 fronted_press::later_steps(
                     &badges,
-                    management,
+                    app_services,
                     &self.process_executable,
                     consent,
                     &grant,
@@ -3344,7 +3346,7 @@ where
             return self
                 .press_fronted(FrontedPress {
                     identity,
-                    management,
+                    app_services,
                     consent,
                     cancel,
                     sessions,

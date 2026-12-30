@@ -1,5 +1,20 @@
 use super::*;
 use cerebellum_computer::app_state::source::{InstalledApps, RunningApp, RunningApps};
+use serde_json::Map;
+
+tokio::task_local! {
+    pub(crate) static DISPLAY_TARGETS: Option<Arc<StdMutex<Map<String, Value>>>>;
+}
+
+pub(crate) fn display_app(app: &str) {
+    if cortexkit_role_tool_display::schema::validate_app_id(app) {
+        let _ = DISPLAY_TARGETS.try_with(|targets| {
+            if let Some(targets) = targets {
+                targets.lock().unwrap().insert("app".into(), json!(app));
+            }
+        });
+    }
+}
 
 type Inventory = (RunningApps, InstalledApps);
 
@@ -95,7 +110,7 @@ where
         }
         let syntax = self.target_syntax();
         if syntax.is_identity(target) {
-            crate::tool_display::app(target);
+            display_app(target);
             return Ok(target.to_string());
         }
         #[cfg(target_os = "linux")]
@@ -104,7 +119,7 @@ where
                 .select_visible_holding(target, hold)
                 .await
                 .map(|(grant, _)| {
-                    crate::tool_display::app(&grant.bundle_identity);
+                    display_app(&grant.bundle_identity);
                     grant.bundle_identity
                 });
         }
@@ -117,7 +132,7 @@ where
         .unwrap_or(Err(AppStateReadError::Unreadable));
         match listed {
             Ok(apps) => match_target_name(syntax, target, &apps.apps)
-                .inspect(|identity| crate::tool_display::app(identity))
+                .inspect(|identity| display_app(identity))
                 .map_err(|mut refusal| {
                     if !apps.complete && refusal["outcome"] == "no_running_app_named" {
                         refusal["remedy"] = json!(INCOMPLETE_APP_LIST_REMEDY);

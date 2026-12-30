@@ -454,7 +454,7 @@ impl<'a> PlaneCall<'a> {
                     origin: accepted_facts.identity.origin.clone(),
                     computer_order: None,
                 },
-                management: &planes.management,
+                apps: &planes.management.apps,
                 consent: self.computer_consent(),
                 clock,
                 // Wall-clock rather than the lease clock: this stamps a
@@ -491,7 +491,8 @@ impl<'a> PlaneCall<'a> {
                 let mut result = result;
                 let restart_needed = match &mut result {
                     Ok(reply) if !self.suppressed(false) => {
-                        Box::pin(plane.explain_pending_restart(
+                        Box::pin(crate::permission_setup::restart::explain_pending_restart(
+                            plane,
                             &planes.permission_setup.restart,
                             servable.capability(),
                             reply,

@@ -28,9 +28,10 @@ use serde_json::{json, Value};
 
 use super::call::DesktopCall;
 use super::screen_lock::ScreenWatch;
-use crate::blocking_permits::CallPermits;
 use crate::computer_capability::restore::{capture_watch_generation, WatchGeneration};
-use crate::{CancelHandle, TerminalCause};
+use cerebellum_core::blocking_permits::CallPermits;
+use cerebellum_core::call::TerminalCause;
+use cerebellum_permissions::cancel_handle::CancelHandle;
 
 /// The call's terminal decision as a dispatch gate for blocking workers.
 /// A call served outside a route (a direct test of the plane) has no terminal
@@ -254,7 +255,7 @@ impl CallWork {
             terminal,
             cancel: CancelHandle::pending(),
             started: Instant::now(),
-            envelope_deadline: crate::call_context::CALL_DEADLINE
+            envelope_deadline: cerebellum_core::call_context::CALL_DEADLINE
                 .try_with(|end| end.into_std())
                 .ok(),
             budget,
@@ -271,7 +272,7 @@ impl CallWork {
     fn unmanaged() -> Self {
         Self::new(
             None,
-            Duration::from_millis(crate::budgets::MAX_ACTION_WORK_MS),
+            Duration::from_millis(cerebellum_core::budgets::UNMANAGED_ACTION_WORK_MS),
             None,
             None,
         )
@@ -279,7 +280,7 @@ impl CallWork {
 
     /// Run `future` with this as its call's work context.
     pub(crate) async fn scope<T>(self, future: impl std::future::Future<Output = T>) -> T {
-        crate::runtime::clock::scope_park_clock(
+        cerebellum_core::runtime::clock::scope_park_clock(
             Arc::clone(&self.parked),
             CALL_WORK.scope(self, future),
         )
@@ -402,7 +403,7 @@ impl CallWork {
         context: &super::ServeContext<'_, impl cerebellum_core::clock::MonotonicClock>,
     ) -> Self {
         self.process_check =
-            super::ability_reach::ProcessCheck::new(&context.consent, context.management);
+            super::ability_reach::ProcessCheck::new(&context.consent, context.apps);
         self
     }
 

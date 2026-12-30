@@ -97,7 +97,7 @@ fn main() {
                         origin: Default::default(),
                         computer_order: None,
                     },
-                    management: &management,
+                    apps: &management.apps,
                     consent,
                     clock: &clock,
                     now_ms,

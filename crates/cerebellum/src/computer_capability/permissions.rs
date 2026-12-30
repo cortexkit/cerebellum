@@ -16,10 +16,56 @@ use cerebellum_computer::platform::{
 use cerebellum_computer::platform::{PermissionLivenessProbe, PermissionProbeResult};
 use serde_json::{json, Value};
 
-use crate::{
-    blocking_permits::PermitPool,
-    permission_setup::{Observation, Permission},
-};
+use cerebellum_core::blocking_permits::PermitPool;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Permission {
+    Accessibility,
+    ScreenRecording,
+    InputMonitoring,
+    Calendars,
+    Reminders,
+    Contacts,
+    FullDiskAccess,
+}
+
+impl Permission {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Accessibility => "accessibility",
+            Self::ScreenRecording => "screen-recording",
+            Self::InputMonitoring => "input-monitoring",
+            Self::Calendars => "calendars",
+            Self::Reminders => "reminders",
+            Self::Contacts => "contacts",
+            Self::FullDiskAccess => "full-disk-access",
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Observation {
+    Missing(Permission),
+    Succeeded(Vec<Permission>),
+}
+
+/// What is known about a permission of this process.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// This process can use it.
+    Usable,
+    /// A fresh copy of the program could use it, but this process can't.
+    Pending,
+    /// A fresh copy can't use it either.
+    Off,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+/// Shown when we can't promise that the restart comes by itself.
+pub(crate) const HAS_TO_RESTART: &str =
+    "You have already allowed this. Browser and Computer Use has to \
+    restart before it can use it. Tell the person and don't repeat the action until it restarts.";
 
 pub(super) struct CallPermissions {
     startup: PermissionLivenessReport,
@@ -29,7 +75,7 @@ pub(super) struct CallPermissions {
 
 impl CallPermissions {
     pub(super) fn at_startup() -> Self {
-        let (context, _responsible_process) = crate::default_computer_startup();
+        let (context, _responsible_process) = super::startup::default_computer_startup();
         let permissions = Self::fixed(context.startup.permissions.clone());
         #[cfg(target_os = "macos")]
         if let Some(process) = _responsible_process {
@@ -57,7 +103,7 @@ impl CallPermissions {
         &self,
         capability: ComputerCapability,
         _permits: &PermitPool,
-        _cancel: &crate::CancelHandle,
+        _cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
     ) -> Option<Value> {
         let services = match required_services(capability) {
             Ok(services) => services,
@@ -307,7 +353,7 @@ fn render_missing(service: PermissionService, state: PermissionLiveness) -> Valu
     };
     #[cfg(target_os = "macos")]
     let remedy = if state == PermissionLiveness::GrantedPendingRelaunch {
-        crate::permission_setup::planned_restart::HAS_TO_RESTART.to_string()
+        HAS_TO_RESTART.to_string()
     } else {
         missing_permission_remedy(service, _label)
     };
@@ -496,10 +542,7 @@ use cerebellum_computer::platform::native::{
 };
 
 #[cfg(target_os = "macos")]
-use crate::permission_setup::{
-    planned_restart::Seen,
-    restart::{fresh_grants, seen_by_copy, setup_permission},
-};
+use super::permission_probe::{fresh_grants, seen_by_copy};
 
 #[cfg(target_os = "macos")]
 fn passive_service(service: PermissionService) -> Option<SetupPermission> {
@@ -513,8 +556,8 @@ fn passive_service(service: PermissionService) -> Option<SetupPermission> {
 }
 
 #[cfg(target_os = "macos")]
-async fn fresh_copy_sees(
-    cancel: &crate::CancelHandle,
+pub(crate) async fn fresh_copy_sees(
+    cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
     attribution: &str,
     permission: SetupPermission,
 ) -> Option<Seen> {
@@ -525,75 +568,10 @@ async fn fresh_copy_sees(
     }
 }
 
-/// The permission that an admission refusal names as pending a restart.
-#[cfg(target_os = "macos")]
-fn pending_in(reply: &Value) -> Option<Permission> {
-    let detail = &reply["detail"];
-    if reply["outcome"] != "permission_missing" || detail["state"] != "granted_pending_relaunch" {
-        return None;
-    }
-    match detail["permission"].as_str()? {
-        "accessibility" => Some(Permission::Accessibility),
-        "screen_recording" => Some(Permission::ScreenRecording),
-        "input_monitoring" => Some(Permission::InputMonitoring),
-        _ => None,
-    }
-}
-
 #[cfg(target_os = "macos")]
 impl super::RunningComputerPlane {
     pub(crate) fn setup_attribution(&self) -> Option<&str> {
         self.permissions.setup_attribution()
-    }
-
-    /// Whether this reply lacks a permission that only needs a restart. Then the
-    /// restart is planned, and the reply says what the Fonso can expect.
-    pub(crate) async fn explain_pending_restart<F>(
-        &self,
-        restart: &std::sync::Arc<crate::permission_setup::planned_restart::PlannedRestart>,
-        capability: ComputerCapability,
-        reply: &mut Value,
-        cancel: &crate::CancelHandle,
-        saw: impl FnOnce(Permission, Seen) -> F,
-    ) -> bool
-    where
-        F: std::future::Future<Output = Option<&'static str>>,
-    {
-        let (permission, seen) = if let Some(permission) = pending_in(reply) {
-            (permission, Seen::Pending)
-        } else {
-            let Some(Observation::Missing(permission)) = setup_observation(capability, reply)
-            else {
-                return false;
-            };
-            // An admission refusal already asked a copy. Its answer is needed
-            // again only if an entry may go because the permission is off. Other
-            // permissions fail during the operation (for example, reading an
-            // app's Accessibility tree), and nobody asked a copy yet.
-            if reply["outcome"] == "permission_missing"
-                && !restart.remembered().contains(&permission)
-            {
-                return false;
-            }
-            let (Some(need), Some(attribution)) =
-                (setup_permission(permission), self.setup_attribution())
-            else {
-                return false;
-            };
-            let Some(seen) = fresh_copy_sees(cancel, attribution, need).await else {
-                return false;
-            };
-            (permission, seen)
-        };
-        let Some(sentence) = saw(permission, seen).await else {
-            return false;
-        };
-        // A partially successful read can report absent pixels without a
-        // remedy field. Keep that result shape; just don't open a guide.
-        if let Some(remedy) = reply.get_mut("remedy") {
-            *remedy = sentence.into();
-        }
-        true
     }
 
     /// Settings must never reuse the positive action cache. Look up only the

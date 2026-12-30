@@ -303,7 +303,7 @@ impl BrowserPlane {
                 if let Err(error) = ability_reach::check_input_site(
                     &guard,
                     &origin,
-                    &crate::ability_runtime::CommitRefusals::current(),
+                    &cerebellum_permissions::ability_grants::invocation::commit::current(),
                 ) {
                     context.snapshots.unpin(snapshot_id);
                     return Err(error);
@@ -477,7 +477,7 @@ impl BrowserPlane {
         }
         let origin = source_origin;
         let invocation = crate::grant_enforcement::current_invocation();
-        let refusals = crate::ability_runtime::CommitRefusals::current();
+        let refusals = cerebellum_permissions::ability_grants::invocation::commit::current();
         let driven = tokio::task::spawn_blocking(move || {
             // Lock order: this callback runs inside the driver call, while the
             // session's driver lock is held, and it takes the browser state

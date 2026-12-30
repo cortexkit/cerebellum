@@ -563,7 +563,7 @@ async fn plane(
             let resolution = if let Some(scripted) = &services.scripted_computer {
                 scripted
                     .ability_app_target(
-                        &services.stores,
+                        &services.stores.apps,
                         call.conversation_key,
                         servable.capability(),
                         arguments,
@@ -573,7 +573,7 @@ async fn plane(
             } else {
                 plane
                     .ability_app_target(
-                        &services.stores,
+                        &services.stores.apps,
                         call.conversation_key,
                         servable.capability(),
                         arguments,
@@ -584,7 +584,7 @@ async fn plane(
             #[cfg(not(all(test, target_os = "macos")))]
             let resolution = plane
                 .ability_app_target(
-                    &services.stores,
+                    &services.stores.apps,
                     call.conversation_key,
                     servable.capability(),
                     arguments,

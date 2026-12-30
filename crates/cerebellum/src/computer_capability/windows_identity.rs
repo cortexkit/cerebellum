@@ -7,9 +7,6 @@ use super::{
     },
 };
 use crate::computer_capability::apps::RunningName;
-use crate::computer_grants::{
-    AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance, ProcessApprovalReason,
-};
 use cerebellum_computer::platform::{
     windows::{
         identity::{
@@ -21,6 +18,9 @@ use cerebellum_computer::platform::{
         launch::script_host,
     },
     ProcessGrant, TargetResolution,
+};
+use cerebellum_permissions::computer_grants::{
+    AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance, ProcessApprovalReason,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -934,7 +934,7 @@ mod tests {
 
     #[test]
     fn windows_an_unsigned_terminal_is_known_by_the_original_name_it_states() {
-        use crate::computer_grants::terminal_apps::is_terminal;
+        use cerebellum_permissions::computer_grants::terminal_apps::is_terminal;
         let mut app = fixture(34, 1, "mintty.exe", "Editor").identity;
         app.principal = Principal::Unsigned {
             sha256: [1; 32],

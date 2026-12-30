@@ -33,7 +33,7 @@ pub(crate) fn tool_response_frame(
     } else {
         codemode::unsupported(body)
     };
-    let tool_result_v1 = tool_result::RESULT_BIND
+    let tool_result_v1 = cerebellum_core::reply_notes::RESULT_BIND
         .try_with(|binding| {
             binding.as_ref().is_some_and(|(tool, bind)| {
                 flat_tools::answers_in_declared_format(tool)

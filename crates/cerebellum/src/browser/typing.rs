@@ -125,7 +125,7 @@ impl BrowserPlane {
                     ability_reach::check_input_site(
                         &guard,
                         &origin,
-                        &crate::ability_runtime::CommitRefusals::current(),
+                        &cerebellum_permissions::ability_grants::invocation::commit::current(),
                     )?;
                 }
                 let classification = record
@@ -255,7 +255,7 @@ impl BrowserPlane {
         let text = text.to_owned();
         let characters = text.chars().count();
         let invocation = crate::grant_enforcement::current_invocation();
-        let refusals = crate::ability_runtime::CommitRefusals::current();
+        let refusals = cerebellum_permissions::ability_grants::invocation::commit::current();
         let (operation, result) = tokio::task::spawn_blocking(move || {
             if let Some(guard) = &invocation {
                 let check = (|| {

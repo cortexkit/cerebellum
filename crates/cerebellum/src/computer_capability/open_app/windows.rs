@@ -8,8 +8,6 @@ use crate::computer_capability::{
     windows_identity::known_publisher,
     windows_identity_card::{program_card_name, program_provenance},
 };
-use crate::computer_grants::AppProvenance;
-use crate::registration::{LaunchConnection, LaunchRoute};
 use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, DaemonCreated, OpenAppBounds, OpenedApp, RunningAppInstance,
@@ -20,6 +18,7 @@ use cerebellum_computer::platform::windows::{
     fronting::BackgroundForeground,
     identity::{shared_runtime, Principal},
 };
+use cerebellum_permissions::computer_grants::AppProvenance;
 use serde_json::json;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,10 +29,27 @@ use std::time::Instant;
 /// that an approval of a start would never apply to the app that started.
 const START_BY_PERSON_REMEDY: &str = "Can't be opened from the app list. Ask the person to start it; once it runs, it can be approved for this session.";
 
+/// Reserves a daemon creation without sending it. The launch worker commits
+/// cleanup before handing it off, then waits for the typed reply.
+pub(crate) trait DaemonLaunch: Send + Sync {
+    fn reserve_create(
+        &self,
+        request: subc_protocol::session::AppLaunchSuspended,
+    ) -> Option<cerebellum_windows::PreparedCreate>;
+}
+
+#[derive(Clone, Default)]
+pub(crate) enum LaunchRoute {
+    #[default]
+    InJob,
+    Refused,
+    Daemon(Arc<dyn DaemonLaunch>),
+}
+
 pub(super) enum WorkerLaunch {
     InJob(ResumeGate),
     Refused,
-    Daemon(DaemonCreation, LaunchConnection, Arc<ResumeEvidence>),
+    Daemon(DaemonCreation, Arc<dyn DaemonLaunch>, Arc<ResumeEvidence>),
     #[cfg(test)]
     Script(DaemonCreation, Arc<ResumeEvidence>, LaunchScript),
 }
@@ -53,7 +69,7 @@ impl Attempt {
     pub(super) fn prepare(
         route: LaunchRoute,
         work: &super::super::quarantine::CallWork,
-        cancel: &crate::CancelHandle,
+        cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
         deadline: Instant,
         check: Arc<LaunchCheck>,
         #[cfg(test)] script: Option<LaunchScript>,
@@ -149,7 +165,7 @@ impl WorkerLaunch {
                     Box::new(move |path, end| {
                         create_suspended_with_daemon(
                             attempt.limit_process_deadline(end),
-                            &connection,
+                            connection.as_ref(),
                             daemon_request(path)?,
                             evidence,
                         )
@@ -182,7 +198,7 @@ fn daemon_request(
 
 fn create_suspended_with_daemon(
     launch: DaemonCreation,
-    connection: &LaunchConnection,
+    connection: &dyn DaemonLaunch,
     request: subc_protocol::session::AppLaunchSuspended,
     evidence: Arc<ResumeEvidence>,
 ) -> Result<DaemonCreated, OpenAppError> {

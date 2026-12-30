@@ -16,7 +16,7 @@ where
         parsed: &ParsedSynthetic,
         grant: &ProcessGrant,
         identity: &JournalIdentity,
-        management: &Arc<ManagementPlane>,
+        app_services: &Arc<Apps>,
         work: &quarantine::CallWork,
     ) -> Option<Value> {
         if !matches!(&parsed.action, SyntheticAction::KeyCombination { key: SyntheticKey::A, modifiers }
@@ -32,8 +32,8 @@ where
         let source = self.app_state_source.clone();
         let grant = grant.clone();
         let identity = identity.clone();
-        let sessions = management.apps.app_state_sessions().clone();
-        let name = management.apps.application_name(&grant);
+        let sessions = app_services.app_state_sessions().clone();
+        let name = app_services.application_name(&grant);
         let work = work.clone();
         let effects = element_actions::ElementEffects::new(
             work.clone(),

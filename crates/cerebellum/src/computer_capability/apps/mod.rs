@@ -12,13 +12,17 @@ use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolut
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::computer_grants::{
+use cerebellum_permissions::cancel_handle::CancelHandle;
+use cerebellum_permissions::computer_grants::{
     AppCode, ComputerGrants, ConsentContext, GrantNeed, NoIdentityReader,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::computer_grants::{AppIdentity, AppIdentityUnreadable};
-use crate::CancelHandle;
+use cerebellum_permissions::computer_grants::{AppIdentity, AppIdentityUnreadable};
 
+#[cfg(windows)]
+mod windows_names;
+
+#[derive(Clone)]
 pub struct Apps {
     /// The computer plane's app and takeover grants, and the questions out
     /// for them.
@@ -262,7 +266,7 @@ impl AppCode for RunningCode {
         Ok(check == cerebellum_macos::RequirementCheck::Satisfied)
     }
 
-    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+    fn provenance(&self) -> cerebellum_permissions::computer_grants::AppProvenance {
         use cerebellum_computer::platform::apple_signer;
         let read = || {
             let pid = self.grant.pid;
@@ -278,7 +282,7 @@ impl AppCode for RunningCode {
             self.same_process().ok()?;
             cerebellum_ability::label::clean_publisher(&publisher)
         };
-        crate::computer_grants::AppProvenance {
+        cerebellum_permissions::computer_grants::AppProvenance {
             publisher: read(),
             identifier: None,
         }
@@ -330,7 +334,7 @@ impl AppCode for LinuxAppCode {
             .map(|name| name.to_string_lossy().into_owned()))
     }
 
-    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+    fn provenance(&self) -> cerebellum_permissions::computer_grants::AppProvenance {
         self.prove()
             .map(|app| crate::computer_capability::linux::provenance(&app.subject, Some(&app.path)))
             .unwrap_or_default()
@@ -383,7 +387,7 @@ fn proven_names(
         }
     }
     #[cfg(windows)]
-    for (app, name) in crate::permissions::verified_windows_names(resolver, closed_apps, deadline) {
+    for (app, name) in windows_names::verified_windows_names(resolver, closed_apps, deadline) {
         if !done(app, Some(name)) {
             return;
         }
@@ -631,7 +635,7 @@ impl TargetResolver for PlatformResolver {
 }
 
 impl Apps {
-    pub(crate) fn agent_grants(&self) -> &Arc<crate::agent_grants::AgentGrants> {
+    pub(crate) fn agent_grants(&self) -> &Arc<cerebellum_permissions::agent_grants::AgentGrants> {
         self.computer_grants.agent_grants()
     }
 
@@ -742,7 +746,7 @@ impl Apps {
         // A program on a disk that doesn't answer can hold its check up, so the
         // checks run on a thread that the list doesn't wait for.
         let started = std::thread::Builder::new().name("app-names".into()).spawn(
-            crate::thread_entry::protect(move || {
+            cerebellum_core::thread_entry::protect(move || {
                 // Rust drops these last to first, after a panic too. The lock goes
                 // first, so when the list ends with the sender, the next one can
                 // check names again.
@@ -846,7 +850,13 @@ impl Apps {
         bundle_identity: &str,
         consent: &ConsentContext,
         cancel: &CancelHandle,
-    ) -> Result<(ProcessGrant, crate::computer_grants::GrantAdmission), AppRefusal> {
+    ) -> Result<
+        (
+            ProcessGrant,
+            cerebellum_permissions::computer_grants::GrantAdmission,
+        ),
+        AppRefusal,
+    > {
         let resolution_refusal = |reply: Value| {
             let consent_refusal = if consent.expects_process() || reply["outcome"] != "not_running"
             {
@@ -916,7 +926,7 @@ impl Apps {
                 )
             {
                 return Err(AppRefusal::Consent(
-                    crate::computer_grants::ConsentRefusal::Unavailable {
+                    cerebellum_permissions::computer_grants::ConsentRefusal::Unavailable {
                         reason: "grant_not_recorded",
                         remedy: "retry this call",
                     },
@@ -951,7 +961,7 @@ impl Apps {
             }
             Err(refusal) => {
                 let mut reply = refusal.reply(bundle_identity);
-                crate::permission_cards::apply_pending_grant_recovery_remedy(
+                cerebellum_permissions::permission_cards::apply_pending_grant_recovery_remedy(
                     &mut reply,
                     self.agent_grants(),
                 );
@@ -967,7 +977,7 @@ pub enum AppRefusal {
     /// The name did not resolve to exactly one running process.
     Resolution(Value),
     /// The app grant was not held and the question did not grant it.
-    Consent(crate::computer_grants::ConsentRefusal),
+    Consent(cerebellum_permissions::computer_grants::ConsentRefusal),
 }
 
 impl AppRefusal {

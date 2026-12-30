@@ -1,16 +1,16 @@
 use super::*;
-#[cfg(not(windows))]
-use crate::ability_grants::MacosIdentity;
-#[cfg(windows)]
-use crate::ability_grants::WindowsIdentity;
-use crate::ability_grants::{
-    turn_on::AbilityVersion, AbilityGrants, GrantRow, InvocationGuard, Picks, Reach,
-};
-use crate::CancelHandle;
 #[cfg(windows)]
 use cerebellum_computer::platform::windows::identity::Principal;
 use cerebellum_computer::platform::TargetResolution;
 use cerebellum_core::clock::FakeClock;
+#[cfg(not(windows))]
+use cerebellum_permissions::ability_grants::MacosIdentity;
+#[cfg(windows)]
+use cerebellum_permissions::ability_grants::WindowsIdentity;
+use cerebellum_permissions::ability_grants::{
+    turn_on::AbilityVersion, AbilityGrants, GrantRow, InvocationGuard, Picks, Reach,
+};
+use cerebellum_permissions::cancel_handle::CancelHandle;
 
 #[allow(dead_code)]
 mod desk {
@@ -163,7 +163,7 @@ fn context<'a>(
         grantee: desk::GRANTEE,
         cancel: CancelHandle::pending(),
         identity: desk::identity(),
-        management,
+        apps: &management.apps,
         consent,
         clock,
         now_ms: 1,
@@ -181,7 +181,7 @@ async fn installed_reach_uses_the_selected_copy_and_distinguishes_readable_signe
         async move {
             plane
                 .ability_app_target(
-                    management,
+                    &management.apps,
                     "conversation",
                     ComputerCapability::OpenApp,
                     &mut args,
@@ -220,7 +220,7 @@ async fn installed_reach_uses_the_selected_copy_and_distinguishes_readable_signe
 
     let refused = plane
         .ability_app_target(
-            &management,
+            &management.apps,
             "conversation",
             ComputerCapability::Wait,
             &mut json!({}),
@@ -271,7 +271,13 @@ async fn every_element_must_belong_to_the_named_picked_process() {
         let (plane, management, picks) = (&plane, &management, &picks);
         async move {
             plane
-                .ability_app_target(management, "conversation", capability, &mut args, picks)
+                .ability_app_target(
+                    &management.apps,
+                    "conversation",
+                    capability,
+                    &mut args,
+                    picks,
+                )
                 .await
         }
     };
@@ -307,7 +313,7 @@ async fn picked_inactive_read_preserves_not_running_and_wait_cannot_use_an_unpic
     let mut args = json!({"target":"Fixture"});
     let Ok(ReachTarget::Ready(Some(expected))) = plane
         .ability_app_target(
-            &management,
+            &management.apps,
             "conversation",
             ComputerCapability::ReadState,
             &mut args,
@@ -336,7 +342,7 @@ async fn picked_inactive_read_preserves_not_running_and_wait_cannot_use_an_unpic
         json!({"app":BUNDLE, "predicate":"element_present Identifier=save", "timeout_ms":1});
     assert!(plane
         .ability_app_target(
-            &management,
+            &management.apps,
             "conversation",
             ComputerCapability::Wait,
             &mut wait,
@@ -365,7 +371,7 @@ async fn a_resolution_that_outlives_the_lookup_bound_is_out_of_reach() {
     let mut args = json!({"target":BUNDLE});
     assert!(plane
         .ability_app_target(
-            &management,
+            &management.apps,
             "conversation",
             ComputerCapability::ReadState,
             &mut args,
@@ -384,7 +390,7 @@ async fn replaced_process_cannot_get_an_app_card_or_cross_the_mutation_gate() {
     let mut consent = desk::relayed(&carrier);
     let guard = guard(pick(Some(SIGNER)));
     consent.expected_app = Some(guard.for_app(ExpectedApp::Process(process.clone())));
-    let check = ProcessCheck::new(&consent, &management).unwrap();
+    let check = ProcessCheck::new(&consent, &management.apps).unwrap();
     let gate = ProcessGate(
         Arc::new(quarantine::ArbiterGate(None)),
         check,
@@ -417,7 +423,7 @@ async fn an_ability_press_released_after_deadline_never_crosses_the_mutation_gat
     consent.expected_app = Some(guard.for_app(ExpectedApp::Process(process.clone())));
     let gate = ProcessGate(
         Arc::new(quarantine::ArbiterGate(None)),
-        ProcessCheck::new(&consent, &management).unwrap(),
+        ProcessCheck::new(&consent, &management.apps).unwrap(),
         Some(process),
     );
     let (release, held) = tokio::sync::oneshot::channel();
@@ -432,7 +438,7 @@ async fn an_ability_press_released_after_deadline_never_crosses_the_mutation_gat
     assert_eq!(press.await.unwrap(), None);
     assert_eq!(
         guard.check(),
-        Err(crate::ability_grants::GuardRefusal::Deadline)
+        Err(cerebellum_permissions::ability_grants::GuardRefusal::Deadline)
     );
 }
 
@@ -452,7 +458,7 @@ async fn running_list_omits_different_and_unreadable_signers_of_the_same_bundle(
         }
 
         fn app_code(&self, process: &ProcessGrant) -> Arc<dyn AppCode> {
-            use crate::computer_grants::AppIdentityUnreadable;
+            use cerebellum_permissions::computer_grants::AppIdentityUnreadable;
             Arc::new(desk::InjectedCode::new(match process.pid {
                 1 => Ok(fixture_identity(SIGNER)),
                 2 => Ok(fixture_identity("OTHER")),
@@ -473,7 +479,7 @@ async fn running_list_omits_different_and_unreadable_signers_of_the_same_bundle(
         .collect();
     plane
         .filter_ability_apps(
-            &management,
+            &management.apps,
             &[pick(Some(SIGNER))],
             &mut running,
             &mut installed,
@@ -493,7 +499,7 @@ async fn launch_checks_the_selected_path_and_signer_again_after_app_consent() {
         let mut args = json!({"target":"Fixture"});
         let Ok(ReachTarget::Ready(Some(expected))) = plane
             .ability_app_target(
-                &management,
+                &management.apps,
                 "conversation",
                 ComputerCapability::OpenApp,
                 &mut args,
@@ -571,7 +577,7 @@ async fn open_app_rechecks_a_withdrawn_grant_before_the_effect() {
             }),
             // Keep the worker's cancellation handle live to test the captured
             // permission check rather than the asynchronous cancellation watcher.
-            crate::grant_enforcement::scope(
+            cerebellum_permissions::grant_enforcement::scope(
                 CancelHandle::pending(),
                 plane.serve_open_app(&args, context),
             ),

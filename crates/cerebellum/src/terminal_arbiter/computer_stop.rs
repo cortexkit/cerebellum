@@ -44,7 +44,7 @@ impl TerminalState {
         let reply = unknown_dispatch_reply(Some(cause), self.step, self.release.is_some());
         #[cfg(any(windows, test))]
         if self.daemon_creation {
-            return uncertain_open_app_reply(reply);
+            return crate::computer_capability::stop_reply::uncertain_open_app_reply(reply);
         }
         reply
     }
@@ -108,14 +108,6 @@ impl TerminalArbiter {
             "{sent} {held}{received} Read the app before you {again} again."
         ))
     }
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn uncertain_open_app_reply(mut reply: Value) -> Value {
-    reply["remedy"] = Value::String(
-        "The initial thread may have run; read the current application state.".into(),
-    );
-    reply
 }
 
 pub(crate) fn computer_stop_capability(request: &Value) -> Option<Servable> {

@@ -1,6 +1,6 @@
 //! Work phases and action budgets for desktop requests.
 
-use crate::budgets::{budget, lookup, ActionBudget, PREFLIGHT_MS, TARGET_CHECK_MS};
+use cerebellum_core::budgets::{budget, lookup, ActionBudget, PREFLIGHT_MS, TARGET_CHECK_MS};
 
 pub const AX_STEP_MS: u64 = 1_000;
 pub const AX_TREE_PHASE_MS: u64 = 1_000;

@@ -19,6 +19,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
+#[cfg(windows)]
+use crate::computer_capability::{DaemonLaunch, LaunchRoute};
 use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange};
 use crate::{configure_tcp_keepalive, ModuleError};
 #[cfg(windows)]
@@ -32,40 +34,28 @@ const _: () = {
 
 /// A typed reply source paired with the egress queue of the same connection.
 #[cfg(windows)]
-#[derive(Clone)]
-pub(crate) struct LaunchConnection {
+struct LaunchConnection {
     replies: LaunchReplies,
     writer: mpsc::Sender<Frame>,
 }
 
 #[cfg(windows)]
-#[derive(Clone, Default)]
-pub(crate) enum LaunchRoute {
-    #[default]
-    InJob,
-    Refused,
-    Daemon(LaunchConnection),
-}
-
-#[cfg(windows)]
-impl LaunchRoute {
-    pub(super) fn negotiate(
-        eligible_registration: bool,
-        capabilities: &[String],
-        operations: &[String],
-        replies: Option<LaunchReplies>,
-        writer: mpsc::Sender<Frame>,
-    ) -> Self {
-        match launch_selection(eligible_registration, capabilities, operations) {
-            LaunchSelection::InJob => Self::InJob,
-            LaunchSelection::Refused => Self::Refused,
-            LaunchSelection::Daemon => match replies {
-                Some(replies) if replies.support() == cerebellum_windows::LaunchSupport::Ready => {
-                    Self::Daemon(LaunchConnection { replies, writer })
-                }
-                _ => Self::Refused,
-            },
-        }
+pub(super) fn negotiate_launch(
+    eligible_registration: bool,
+    capabilities: &[String],
+    operations: &[String],
+    replies: Option<LaunchReplies>,
+    writer: mpsc::Sender<Frame>,
+) -> LaunchRoute {
+    match launch_selection(eligible_registration, capabilities, operations) {
+        LaunchSelection::InJob => LaunchRoute::InJob,
+        LaunchSelection::Refused => LaunchRoute::Refused,
+        LaunchSelection::Daemon => match replies {
+            Some(replies) if replies.support() == cerebellum_windows::LaunchSupport::Ready => {
+                LaunchRoute::Daemon(Arc::new(LaunchConnection { replies, writer }))
+            }
+            _ => LaunchRoute::Refused,
+        },
     }
 }
 
@@ -126,8 +116,8 @@ fn launch_selection_requires_trusted_registration_capability_and_both_operations
 }
 
 #[cfg(windows)]
-impl LaunchConnection {
-    pub(crate) fn reserve_create(
+impl DaemonLaunch for LaunchConnection {
+    fn reserve_create(
         &self,
         request: subc_protocol::session::AppLaunchSuspended,
     ) -> Option<cerebellum_windows::PreparedCreate> {

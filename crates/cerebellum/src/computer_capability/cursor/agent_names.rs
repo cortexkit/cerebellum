@@ -1,5 +1,5 @@
 #[cfg(any(target_os = "macos", test))]
-pub(super) use crate::agent_grants::agent_names::Names;
+pub(super) use cerebellum_permissions::agent_grants::agent_names::Names;
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn heading(name: Option<&str>, app: &str) -> String {

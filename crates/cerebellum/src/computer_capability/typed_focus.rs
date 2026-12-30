@@ -157,7 +157,7 @@ impl TypedFocus {
             // call as its own deadline does, and `cancelled` says so from here on.
             if now >= posting_end {
                 if let Some(terminal) = &self.work.terminal {
-                    terminal.stop(crate::TerminalCause::Deadline);
+                    terminal.stop(cerebellum_core::call::TerminalCause::Deadline);
                 }
             }
             pause(FOCUS_MOVE_POLL);

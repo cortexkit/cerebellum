@@ -3,7 +3,6 @@
 //! already exist.
 
 use super::*;
-use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, ExpectedApp, GrantNeed};
 use crate::open_app_history::{AppKey, Observation, Outcome};
 use cerebellum_ability::label::{app_name_or_identity, clean_publisher};
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
@@ -13,6 +12,9 @@ use cerebellum_computer::dispatch::{may_act, MayAct};
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
 use cerebellum_core::dispatch_witness::DispatchWitness;
+use cerebellum_permissions::computer_grants::{
+    AppCode, AppIdentity, AppIdentityUnreadable, ExpectedApp, GrantNeed,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(windows))]
 use std::time::Duration;
@@ -25,6 +27,8 @@ mod reopen_effect_tests;
 mod windows;
 #[cfg(all(windows, test))]
 pub(super) use windows::{daemon_resume_gate, LaunchScript};
+#[cfg(windows)]
+pub(crate) use windows::{DaemonLaunch, LaunchRoute};
 
 #[cfg(test)]
 tokio::task_local! {
@@ -35,7 +39,7 @@ tokio::task_local! {
 /// look for a fresh grant without the serving task's permission scope.
 pub(super) struct LaunchCheck {
     pub(super) work: super::quarantine::CallWork,
-    cancel: crate::CancelHandle,
+    cancel: cerebellum_permissions::cancel_handle::CancelHandle,
     deadline: std::time::Instant,
     witness: DispatchWitness,
     permission: Box<dyn Fn() -> bool + Send + Sync>,
@@ -53,7 +57,7 @@ impl LaunchCheck {
             work,
             cancel: context.cancel.clone(),
             witness: context.identity.witness.clone(),
-            permission: Box::new(crate::grant_enforcement::commit_checker()),
+            permission: Box::new(cerebellum_permissions::grant_enforcement::commit_checker()),
             #[cfg(test)]
             before_effect: BEFORE_OPEN_APP_EFFECT.try_with(Arc::clone).ok(),
         }
@@ -82,8 +86,8 @@ impl LaunchCheck {
 struct BundleCode {
     source: Arc<dyn AppStateSource>,
     app: InstalledApp,
-    expected: Option<crate::ability_grants::invocation::AppCall<ExpectedApp>>,
-    refusals: crate::ability_runtime::CommitRefusals,
+    expected: Option<cerebellum_permissions::ability_grants::invocation::AppCall<ExpectedApp>>,
+    refusals: cerebellum_permissions::ability_grants::invocation::commit::CommitRefusals,
 }
 
 impl AppCode for BundleCode {
@@ -130,12 +134,12 @@ impl AppCode for BundleCode {
         Ok(satisfies)
     }
 
-    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+    fn provenance(&self) -> cerebellum_permissions::computer_grants::AppProvenance {
         #[cfg(windows)]
         if let Some(provenance) = windows::provenance(&self.app) {
             return provenance;
         }
-        crate::computer_grants::AppProvenance {
+        cerebellum_permissions::computer_grants::AppProvenance {
             publisher: self
                 .source
                 .bundle_signature(&self.app)
@@ -152,7 +156,7 @@ where
     D: PlatformDriver + 'static,
 {
     #[cfg(windows)]
-    pub(crate) fn install_launch_route(&self, route: crate::registration::LaunchRoute) {
+    pub(crate) fn install_launch_route(&self, route: LaunchRoute) {
         let _ = self.launch_route.set(route);
     }
 
@@ -268,7 +272,7 @@ where
             source: self.app_state_source.clone(),
             app: app.clone(),
             expected: context.consent.expected_app.clone(),
-            refusals: crate::ability_runtime::CommitRefusals::current(),
+            refusals: cerebellum_permissions::ability_grants::invocation::commit::current(),
         });
         // Validate even when a conversation already holds a grant. The grant's
         // requirement is then checked against these on-disk bytes by require.
@@ -300,7 +304,6 @@ where
             code: code.clone(),
         };
         let admission = match context
-            .management
             .apps
             .computer_grants()
             .require(&need, &context.consent, &context.cancel)
@@ -327,7 +330,6 @@ where
             }
         }
         if !context
-            .management
             .apps
             .computer_grants()
             .holds(&context.consent.caller, &need)
@@ -383,7 +385,7 @@ where
         let launch_latch = latch.clone();
         let launch_check = check;
         let expected = context.consent.expected_app.clone();
-        let refusals = crate::ability_runtime::CommitRefusals::current();
+        let refusals = cerebellum_permissions::ability_grants::invocation::commit::current();
         let launch_cancel = context.cancel.clone();
         let target = request.target.clone();
         #[cfg(windows)]
@@ -662,7 +664,7 @@ where
             }
             #[cfg(windows)]
             Err(OpenAppError::ResumeOutcomeUnknown) => {
-                crate::terminal_arbiter::unknown_open_app_dispatch_reply()
+                super::stop_reply::unknown_open_app_dispatch_reply()
             }
             #[cfg(windows)]
             Err(OpenAppError::PendingReap) => json!({
@@ -689,14 +691,14 @@ where
             }
         } else if let Ok(opened) = &opened {
             if opened.already_running || opened.has_window {
-                if let Some(grant) = context.management.apps.process_for_pid(opened.pid) {
+                if let Some(grant) = context.apps.process_for_pid(opened.pid) {
                     let front = self
                         .front_for_foreground_with_latch(
                             super::fronting::FrontCall {
                                 grant: &grant,
                                 consent: &context.consent,
                                 cancel: &context.cancel,
-                                management: context.management,
+                                app_services: context.apps,
                                 conversation_key: &conversation_key,
                                 input_follows: false,
                             },
@@ -762,7 +764,9 @@ where
     }
 }
 
-pub(super) fn stopped_launch_reply(cancel: &crate::CancelHandle) -> Value {
+pub(super) fn stopped_launch_reply(
+    cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
+) -> Value {
     if cancel.is_cancelled() {
         cancelled_before_dispatch()
     } else {
@@ -783,7 +787,7 @@ fn append_restart_note(reply: &mut Value, in_job_creation: bool) {
 
 pub(super) fn arm_launch(
     work: &super::quarantine::CallWork,
-    cancel: &crate::CancelHandle,
+    cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
 ) -> Arc<LaunchLatch> {
     work.terminal.as_ref().map_or_else(
         || cancel.arm_standalone_launch(),
@@ -793,7 +797,7 @@ pub(super) fn arm_launch(
 
 pub(super) fn launch_live(
     work: &super::quarantine::CallWork,
-    cancel: &crate::CancelHandle,
+    cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
     deadline: std::time::Instant,
 ) -> bool {
     !cancel.is_cancelled() && !work.must_end() && std::time::Instant::now() < deadline

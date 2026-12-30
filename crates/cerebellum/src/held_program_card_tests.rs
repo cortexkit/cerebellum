@@ -70,7 +70,7 @@ async fn program_asks(planes: &Planes, need: &GrantNeed, key: &str) -> Value {
             with_program_detail(
                 planes,
                 Some(json!({"action":"read_state"})),
-                tool_result::RESULT_BIND.scope(
+                cerebellum_core::reply_notes::RESULT_BIND.scope(
                     Some(("computer_use".into(), facts.clone())),
                     codemode::with_card_records(
                         planes.calls.clone(),

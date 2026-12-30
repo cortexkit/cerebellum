@@ -63,24 +63,27 @@ pub(super) struct LaterSteps {
 /// Gather what pressing `steps` while the application is in front needs.
 pub(super) fn later_steps(
     scheduler: &super::super::preview_call::Badges,
-    management: &ManagementPlane,
+    app_services: &Apps,
     executable: &super::super::ExecutableReader,
     consent: &ConsentContext,
     grant: &ProcessGrant,
     agent_project_id: &str,
     steps: Vec<PressStep>,
 ) -> LaterSteps {
-    let grants = management.apps.computer_grants().clone();
+    let grants = app_services.computer_grants().clone();
     let caller = consent.caller.clone();
     // A development build its driver may use needs no grant to be held, the
     // same as when the batch's first step was admitted.
     let development_build = super::super::operator_apps::admits_development_build(
-        management, &caller, executable, grant,
+        app_services,
+        &caller,
+        executable,
+        grant,
     );
-    let need = management.apps.app_need(
+    let need = app_services.app_need(
         &grant.bundle_identity,
         grant,
-        management.apps.application_name(grant),
+        app_services.application_name(grant),
     );
     LaterSteps {
         badges: steps
@@ -130,7 +133,7 @@ impl FrontedEnding {
 /// What [`ComputerPlane::press_fronted`] presses, and for whom.
 pub(super) struct FrontedPress<'a> {
     pub(super) identity: JournalIdentity,
-    pub(super) management: &'a ManagementPlane,
+    pub(super) app_services: &'a Apps,
     pub(super) consent: &'a ConsentContext,
     pub(super) cancel: &'a CancelHandle,
     pub(super) sessions: Arc<AppStateSessions>,
@@ -641,7 +644,7 @@ where
     pub(super) async fn press_fronted(&self, press: FrontedPress<'_>) -> PressDone {
         let FrontedPress {
             identity,
-            management,
+            app_services,
             consent,
             cancel,
             sessions,
@@ -658,7 +661,7 @@ where
             later,
         } = press;
         let mode = super::super::app_use::call_mode().unwrap_or(AppUse::Background);
-        let app_name = management.apps.application_name(&grant);
+        let app_name = app_services.application_name(&grant);
         let source = self.app_state_source.clone();
         let parts = self
             .prepare_temporary_front(
@@ -666,7 +669,7 @@ where
                     grant: &grant,
                     consent,
                     cancel,
-                    management,
+                    app_services,
                     conversation_key: &identity.conversation_key,
                     input_follows: true,
                 },

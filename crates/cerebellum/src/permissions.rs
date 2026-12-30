@@ -23,10 +23,6 @@ use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
 mod labels;
 use labels::{list_reply, note_paused, website_labels, with_labels};
-#[cfg(windows)]
-mod windows_names;
-#[cfg(windows)]
-pub(crate) use windows_names::verified_windows_names;
 
 pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";

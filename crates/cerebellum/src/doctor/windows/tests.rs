@@ -106,7 +106,7 @@ async fn windows_doctor_uses_pending_user_mode_without_changing_the_applied_choi
         let pending = view(2, ConfigStatus::Pending, raw);
         let live = config_apply(&pending).unwrap();
         if let Ok(computer) = &planes.computer {
-            computer.apply_live_settings(live);
+            computer.apply_live_settings(live.app_use_settings());
         }
         *planes.approvals.write().unwrap() = live.approvals;
 

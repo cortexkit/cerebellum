@@ -120,7 +120,7 @@ async fn serve_wait(
                 cancel: cerebellum::CancelHandle::for_uninterruptible_probe(),
                 grantee: "pj-example",
                 identity: identity(),
-                management,
+                apps: &management.apps,
                 consent: no_relay(),
                 clock,
                 now_ms: 10,

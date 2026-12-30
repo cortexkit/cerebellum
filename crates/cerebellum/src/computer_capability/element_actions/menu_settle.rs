@@ -150,8 +150,11 @@ pub(super) fn settle(
             Err(_) if !(settle.fronted && at_deadline) => return None,
             _ => {
                 #[cfg(feature = "desk-probe")]
-                crate::desk_probe::note_menu_look(|| {
-                    crate::desk_probe::MenuLook::cut_short(began, &settle.menu.line)
+                crate::computer_capability::probe_observations::note_menu_look(|| {
+                    crate::computer_capability::probe_observations::MenuLook::cut_short(
+                        began,
+                        &settle.menu.line,
+                    )
                 });
                 return previous.map(|look| settle.finish(look, End::CutShort, person));
             }
@@ -179,24 +182,27 @@ pub(super) fn settle(
                 previous.beside.lines == look.beside.lines && previous.item_line == look.item_line
             });
         #[cfg(feature = "desk-probe")]
-        crate::desk_probe::note_menu_look(|| crate::desk_probe::MenuLook {
-            began,
-            took: began.elapsed(),
-            differs: look.beside.differs,
-            menus_differ: look.beside.menus_differ,
-            differences: look.beside.differences.clone(),
-            lines: look.beside.lines.len(),
-            menu_open: look.beside.open,
-            item_before: settle.menu.line.clone(),
-            item_line: look.item_line.clone(),
-            same_as_before: previous.as_ref().is_some_and(|previous| {
-                previous.beside.lines == look.beside.lines && previous.item_line == look.item_line
-            }),
-            ended: if stopped_changing {
-                Some("stable")
-            } else {
-                at_deadline.then_some("deadline")
-            },
+        crate::computer_capability::probe_observations::note_menu_look(|| {
+            crate::computer_capability::probe_observations::MenuLook {
+                began,
+                took: began.elapsed(),
+                differs: look.beside.differs,
+                menus_differ: look.beside.menus_differ,
+                differences: look.beside.differences.clone(),
+                lines: look.beside.lines.len(),
+                menu_open: look.beside.open,
+                item_before: settle.menu.line.clone(),
+                item_line: look.item_line.clone(),
+                same_as_before: previous.as_ref().is_some_and(|previous| {
+                    previous.beside.lines == look.beside.lines
+                        && previous.item_line == look.item_line
+                }),
+                ended: if stopped_changing {
+                    Some("stable")
+                } else {
+                    at_deadline.then_some("deadline")
+                },
+            }
         });
         if stopped_changing {
             return Some(settle.finish(look, End::Stable, person));

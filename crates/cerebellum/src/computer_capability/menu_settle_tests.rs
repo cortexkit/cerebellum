@@ -8,13 +8,13 @@ use super::element_actions::{
     MORE_MAY_FOLLOW, NO_CHANGE_SEEN, PRESSED_ELEMENT_CHANGED,
 };
 use super::StateView;
-use crate::browser::state_text::STATE_TEXT_FIELD;
 use cerebellum_computer::app_state::session::{AppStateSessions, StateDiff};
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementHandle, ElementReadError, ElementValue,
     FixtureElementToken, RawAppState, RawElement, ReadBounds,
 };
 use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_core::reply_notes::STATE_TEXT_FIELD;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

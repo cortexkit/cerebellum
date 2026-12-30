@@ -63,7 +63,8 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
                 let value = if args["action"] == "keys" {
                     assert!(terminal.gate.begin_mutation());
                     witness.mark_committed();
-                    super::super::super::CommitRefusals::current().record_mutation_commit();
+                    cerebellum_permissions::ability_grants::invocation::commit::current()
+                        .record_mutation_commit();
                     json!({"outcome":"completed"})
                 } else {
                     let app = args["target"].as_str().unwrap();
