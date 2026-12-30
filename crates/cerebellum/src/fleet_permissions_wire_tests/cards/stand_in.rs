@@ -2,12 +2,11 @@
 //! whichever is removed and wherever.
 
 use super::*;
-use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantUse};
 use crate::browser_standing_grants::RevokeTarget;
 use crate::fleet_permissions::tests::cards::stand_in::fonso;
 use crate::fleet_permissions::tests::{browse, removal_of};
-use crate::fleet_permissions::{Enclosed, EverywhereRequest, Problem};
+use crate::fleet_permissions::{EverywhereRequest, Problem};
 use crate::management::retained_browser_ops::revoke_rows;
 use crate::permission_revoke::{RevokeOutcome, StoreError};
 use crate::permissions;
@@ -359,7 +358,7 @@ async fn outside_the_group_whatever_of_the_two_is_removed_takes_the_other_along(
 #[tokio::test]
 async fn direct_removal_retries_when_a_signed_stand_in_replaces_the_row() {
     let desk = Desk::ready().await;
-    let planes = super::super::mail_page::page(&desk, true);
+    let module = module(&desk).await;
     let store = &desk.grants;
     let stamp = desk.clock_now();
     let original = AgentGrant {
@@ -371,7 +370,8 @@ async fn direct_removal_retries_when_a_signed_stand_in_replaces_the_row() {
         granted_at_ms: stamp,
         expires_at_ms: None,
         card_ref: Some("previous-answer".into()),
-        max_level: Edit.severity().tier,
+        // Opening the page at tier 3 needs an upgrade even while this row is live.
+        max_level: Browse.severity().tier,
         hazards: Vec::new(),
         team_id: None,
         designated_requirement: None,
@@ -380,35 +380,12 @@ async fn direct_removal_retries_when_a_signed_stand_in_replaces_the_row() {
     let previous = desk.rows_of_this_computer().pop().unwrap();
     assert_eq!(previous.id, id);
     assert!(store.stand_ins().is_empty());
+    assert!(store.waiting_rows().is_empty());
 
-    desk.setting.say("tap_and_check");
-    let mut signed = Permission::new(77, vec![site(FONSO, EXAMPLE, "edit")]);
-    signed.issued_at_ms = stamp;
-    let signed = signed.sign_with(&tap_key());
-    let sites = [domain("example.com")];
-    let choice = choice(FONSO, &sites, Edit);
-    let taken = store
-        .take_in_answer(&[enclosed(&signed)], Some(&choice), true)
-        .await;
-    let Enclosed::ThirtyMinutes(permission) = taken else {
-        panic!("expected a stand-in permission: {taken:?}");
-    };
-    let before = store.observe_website_time();
-    desk.pass(2);
-    let settled = store.observe_website_time();
-    let now = desk.clock_now();
-    let deadline = before
-        .deadline(
-            &settled,
-            store.arrival_uptime_ns(),
-            now,
-            store.accepted_uptime_ms(),
-        )
-        .unwrap()
-        .standing_for(Some(&permission));
     let looked = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
-    let request = super::super::mail_page::ask(&planes, permissions::REVOKE, json!({"id":id}));
+    let request =
+        super::super::mail_page::ask(&module.planes, permissions::REVOKE, json!({"id":id}));
     let revoke = crate::permission_revoke::AFTER_STAND_IN_LOOK.scope(
         std::cell::Cell::new(Some(crate::permission_revoke::StandInPause {
             looked: looked.clone(),
@@ -418,23 +395,23 @@ async fn direct_removal_retries_when_a_signed_stand_in_replaces_the_row() {
     );
     let write = async {
         looked.notified().await;
-        let row = AgentGrant {
-            expires_at_ms: Some(deadline.wall_ms()),
-            card_ref: Some(CARD.into()),
-            ..previous.clone()
+        let signed = waiting_for_the_check(&desk, &module).await;
+        assert_eq!(store.waiting_rows()[0].record().grant_id, id_of(&signed));
+        let stand_ins = store.stand_ins();
+        let [(replacement, _)] = stand_ins.as_slice() else {
+            panic!("expected one stand-in: {stand_ins:?}");
         };
-        let admission = BrowserAnswerAdmission::Replace {
-            previous: &previous,
-            previous_answer_not_after_ms: previous.granted_at_ms,
-        };
-        let written = store.while_it_can_count(&permission, || {
-            store.apply_browser_answer(vec![(row, admission)], Some(now), now, Some(&deadline))
-        });
+        assert_eq!(replacement.id, previous.id);
+        assert_eq!(replacement.subject, previous.subject);
+        assert_eq!(replacement.holder, previous.holder);
+        assert_eq!(replacement.machine_uuid, previous.machine_uuid);
+        assert_eq!(replacement.card_ref.as_deref(), Some(CARD));
+        assert_eq!(replacement.max_level, Edit.severity().tier);
+        assert!(replacement.expires_at_ms.is_some());
         assert_eq!(
-            written.unwrap().unwrap(),
-            BrowserAnswerWrite::Applied(vec![id.clone()])
+            desk.rows_of_this_computer().as_slice(),
+            std::slice::from_ref(replacement)
         );
-        assert_eq!(store.stand_ins()[0].0.id, id);
         resume.notify_one();
     };
     let ((ty, reply), ()) = tokio::time::timeout(HANG_GUARD, async { tokio::join!(revoke, write) })
@@ -444,4 +421,5 @@ async fn direct_removal_retries_when_a_signed_stand_in_replaces_the_row() {
     assert_eq!(reply, json!({"outcome":"revoked"}));
     assert!(store.stand_ins().is_empty());
     assert!(store.waiting_rows().is_empty());
+    assert!(desk.rows_of_this_computer().is_empty());
 }
