@@ -364,7 +364,7 @@ fn index_contenteditable(nodes: &CountedNodes<'_>, parents: &[Option<usize>]) ->
     resolved
 }
 
-fn local_contenteditable(node: &RawDomNode) -> Option<bool> {
+pub(super) fn local_contenteditable(node: &RawDomNode) -> Option<bool> {
     // The parent index uses DOM parents, not assigned slots. A shadow root
     // starts a new inheritance scope, and invalid attribute values inherit.
     if node.local_name == "#document-fragment" {

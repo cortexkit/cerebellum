@@ -858,11 +858,9 @@ mod tests {
         ));
     }
 
-    /// A binary cargo just built is signed ad hoc by the linker on Apple
-    /// silicon: no team, and a requirement that names the exact build by its
-    /// cdhash. That requirement is what binds a grant for such an application.
+    /// An ad hoc signature has no team. A grant identifies the exact build
+    /// by its code directory hash (cdhash) on both Mac architectures.
     #[test]
-    #[cfg(target_arch = "aarch64")]
     fn a_linker_signed_test_binary_reads_as_ad_hoc_bound_to_its_cdhash() {
         let identity = code_signing_identity(std::process::id(), BOUND)
             .expect("this binary's signature reads");

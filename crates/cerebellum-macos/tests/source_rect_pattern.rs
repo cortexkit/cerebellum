@@ -35,8 +35,9 @@
 //! helper is an accessory application (no Dock icon, never activated), its
 //! window ignores the mouse, and it is ordered to the BACK of the window list:
 //! a single-window capture reads the window's own contents whether or not
-//! anything covers it, so it never needs to be in front. The test reads the
-//! frontmost process before and after, and fails if the helper became it.
+//! anything covers it, so it never needs to be in front. The test checks
+//! window order and app activation separately. On an empty desktop it puts a
+//! second helper window in place first, so ordering to the front would fail.
 
 #[cfg(target_os = "macos")]
 #[path = "../src/test_support.rs"]
@@ -50,8 +51,8 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
-    if std::env::var_os(pattern::HELPER_MODE).is_some() {
-        pattern::run_window();
+    if let Some(mode) = std::env::var_os(pattern::HELPER_MODE) {
+        pattern::run_window(mode == "pattern");
     } else {
         pattern::run_test();
     }
@@ -185,19 +186,10 @@ mod pattern {
         }
     }
 
-    fn measure_with_screen_recording() -> Outcome {
-        if screen_is_locked() == Some(true) {
-            return Outcome::Skipped(
-                "the screen is locked, so no window is realised and no pixels are readable"
-                    .to_string(),
-            );
-        }
-
-        let frontmost_before = frontmost_process_id();
-
+    fn start_window(mode: &str) -> Result<(Helper, u32), Outcome> {
         let executable = std::env::current_exe().expect("the test binary's own path");
         let child = match Command::new(executable)
-            .env(HELPER_MODE, "1")
+            .env(HELPER_MODE, mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -205,11 +197,12 @@ mod pattern {
         {
             Ok(child) => child,
             Err(error) => {
-                return Outcome::Failed(format!("the window helper could not start: {error}"))
+                return Err(Outcome::Failed(format!(
+                    "the window helper could not start: {error}"
+                )))
             }
         };
         let mut helper = Helper(child);
-        let helper_pid = helper.0.id();
 
         // The helper prints its window number once the window is ordered in.
         // Read on a thread so a helper that never answers cannot hold the test.
@@ -227,18 +220,62 @@ mod pattern {
             Ok(line) => match line.strip_prefix("window ").map(str::parse::<u32>) {
                 Some(Ok(id)) => id,
                 _ => {
-                    return Outcome::Failed(format!(
+                    return Err(Outcome::Failed(format!(
                         "the window helper announced something other than a window: {line:?}"
-                    ))
+                    )))
                 }
             },
             Err(_) => {
-                return Outcome::Skipped(format!(
+                return Err(Outcome::Skipped(format!(
                     "the window was not realised: the helper announced no window within \
                      {TIMEOUT:?}, which is what a session without a window server looks like"
-                ))
+                )))
             }
         };
+
+        Ok((helper, window_id))
+    }
+
+    fn active_pid() -> Option<i32> {
+        objc2::rc::autoreleasepool(|_| {
+            let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            // SAFETY: the retained running application exposes its pid as pid_t.
+            Some(unsafe { objc2::msg_send![&*app, processIdentifier] })
+        })
+    }
+
+    fn measure_with_screen_recording() -> Outcome {
+        if screen_is_locked() == Some(true) {
+            return Outcome::Skipped(
+                "the screen is locked, so no window is realised and no pixels are readable"
+                    .to_string(),
+            );
+        }
+
+        // The only normal window is first even if the desktop is still active.
+        // Give the ordering check a window to compare against in that case.
+        let witness = if frontmost_process_id().is_none() {
+            let (witness, _) = match start_window("comparison") {
+                Ok(pair) => pair,
+                Err(outcome) => return outcome,
+            };
+            let until = Instant::now() + TIMEOUT;
+            while frontmost_process_id().is_none() {
+                if Instant::now() >= until {
+                    return Outcome::Failed("the comparison window did not appear".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Some(witness)
+        } else {
+            None
+        };
+        let frontmost_before = frontmost_process_id();
+        let (mut helper, window_id) = match start_window("pattern") {
+            Ok(pair) => pair,
+            Err(outcome) => return outcome,
+        };
+        let helper_pid = helper.0.id();
 
         // RESOLVE BY PID through the same window list production reads, and
         // wait until the system reports the window at its full size: a window
@@ -326,6 +363,7 @@ mod pattern {
         let judged = region_of(&half, &reference, SIDE, SIDE / 2);
 
         let frontmost_after = frontmost_process_id();
+        let active = active_pid();
         let _ = helper
             .0
             .stdin
@@ -334,6 +372,20 @@ mod pattern {
 
         if let Err(reason) = judged {
             return Outcome::Failed(reason);
+        }
+        println!(
+            "active application: {active:?}, comparison window: {:?}",
+            witness.as_ref().map(|w| w.0.id())
+        );
+        if active.is_none() || frontmost_before.is_none() || frontmost_after.is_none() {
+            return Outcome::Failed("could not verify the active app and window order".into());
+        }
+        if active == Some(helper_pid as i32)
+            || witness
+                .as_ref()
+                .is_some_and(|w| active == Some(w.0.id() as i32))
+        {
+            return Outcome::Failed("a test window took keyboard focus".into());
         }
         // Only the helper itself becoming frontmost is a failure. Another
         // change is the person at the desk switching applications during the
@@ -485,9 +537,9 @@ mod pattern {
         ))
     }
 
-    /// The helper: open the pattern window, announce it, and keep it on screen
+    /// The helper: open the requested window, announce it, and keep it on screen
     /// until told to quit or until the test's end of the pipe closes.
-    pub fn run_window() {
+    pub fn run_window(pattern: bool) {
         use objc2::rc::{Allocated, Retained};
         use objc2::runtime::{AnyClass, AnyObject};
         use objc2::{class, msg_send};
@@ -516,11 +568,12 @@ mod pattern {
             let _ = commands.send("quit".to_string());
         });
 
-        // The pattern: row y is grey level y, one level per point.
+        // Row y is grey level y. A flat comparison window cannot pass as the pattern.
         let mut pixels = Vec::with_capacity(SIDE * SIDE * 4);
         for y in 0..SIDE {
+            let grey = if pattern { y as u8 } else { 128 };
             for _ in 0..SIDE {
-                pixels.extend_from_slice(&[y as u8, y as u8, y as u8, 0xff]);
+                pixels.extend_from_slice(&[grey, grey, grey, 0xff]);
             }
         }
         let data = CFData::from_bytes(&pixels);

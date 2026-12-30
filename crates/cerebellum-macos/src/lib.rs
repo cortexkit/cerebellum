@@ -68,6 +68,8 @@ mod ax_focus;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod ax_state;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub mod backup;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use applications::{
     application_url_schemes, inspect_running_application, installed_applications, open_application,
     open_application_with_admission, open_application_with_url, open_running_application_with_url,
@@ -195,6 +197,8 @@ pub use window_image::{
 };
 #[cfg(target_os = "macos")]
 mod directory_identity;
+#[cfg(all(target_os = "macos", feature = "computer-use", not(test)))]
+pub use macos::request_screen_capture_access;
 #[cfg(target_os = "macos")]
 mod peer_attestation;
 #[cfg(target_os = "macos")]
@@ -346,7 +350,7 @@ pub use input::{
 pub use keyboard_layout::{
     enabled_keyboard_layout_characters, input_method_is_enabled, input_method_layout_characters,
     input_source_follows_document, keyboard_layout_characters, keyboard_layout_identifier,
-    on_screen_window_layers, LAYOUT_KEY_CODES, LAYOUT_STATES,
+    on_screen_window_layers, window_owners, LAYOUT_KEY_CODES, LAYOUT_STATES,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use keyboard_layout::{keyboard_layout_is_enabled_for_probe, select_keyboard_layout_for_probe};

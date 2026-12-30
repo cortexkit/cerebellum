@@ -627,50 +627,7 @@ impl LinuxSession {
             )
             .map_err(semantic_read_refusal)?;
             let qualified = cerebellum_linux::identity::is_subject(&target);
-            let mut matches: Vec<_> = apps
-                .iter()
-                .filter(|app| {
-                    if qualified {
-                        app.grant
-                            .as_ref()
-                            .is_some_and(|grant| grant.bundle_identity == target)
-                    } else {
-                        // "gnome-clocks" is the package of the app that calls itself Clocks.
-                        app.name.eq_ignore_ascii_case(&target)
-                            || app.grant.as_ref().is_some_and(|grant| {
-                                cerebellum_linux::identity::is_package_subject(&grant.bundle_identity)
-                                    && grant.bundle_identity.split_once(':').map(|(_, name)| name)
-                                        == Some(target.as_str())
-                            })
-                    }
-                })
-                .collect();
-            if matches.is_empty() && !qualified {
-                matches.extend(
-                    apps.iter()
-                        .filter(|app| super::target_resolution::names_in_part(&app.name, &target)),
-                );
-            }
-            if matches
-                .iter()
-                .any(|app| app.proof == Err(IdentityRefusal::OperatorAppBlocked))
-            {
-                return Err(semantic_read_refusal("operator_app_blocked"));
-            }
-            let verified: Vec<_> = matches
-                .iter()
-                .filter_map(|app| app.grant.as_ref().map(|grant| (*app, grant)))
-                .collect();
-            if verified
-                .iter()
-                .any(|(_, first)| verified.iter().any(|(_, other)| first.pid != other.pid))
-            {
-                return Err(
-                    json!({"outcome": "ambiguous", "reason": "ambiguous_app", "bundle_identity": target,
-                    "remedy": "quit all but one matching instance, then retry"}),
-                );
-            }
-            if let Some((app, grant)) = verified.first() {
+            if let Some((app, grant)) = select_inventory_app(&apps, &target, qualified)? {
                 desk_step!(
                     "LinuxSession::select",
                     "verify selected AT-SPI target",
@@ -678,10 +635,7 @@ impl LinuxSession {
                 )
                 .map_err(semantic_read_refusal)?;
                 let proof = app.proof.as_ref().expect("a semantic grant has a proof");
-                return Ok(((**grant).clone(), describe_app(proof, Some(&app.name))));
-            }
-            if let Some(reason) = matches.iter().find_map(|app| app.proof.as_ref().err()) {
-                return Err(semantic_read_refusal(reason.reason()));
+                return Ok((grant.clone(), describe_app(proof, Some(&app.name))));
             }
             if epoch.key.kind == SessionKind::X11 {
                 let desktop = epoch
@@ -713,7 +667,9 @@ impl LinuxSession {
             }
             Err(json!({"outcome": "not_running", "bundle_identity": target,
                 "remedy": "start the application, then retry"}))
-        }).await.unwrap_or_else(|_| Err(semantic_read_refusal("backend_unavailable")))
+        })
+        .await
+        .unwrap_or_else(|_| Err(semantic_read_refusal("backend_unavailable")))
     }
 
     pub(super) async fn admit_named(
@@ -1594,6 +1550,74 @@ fn trace_atspi_daemon(enabled: bool, message: std::fmt::Arguments<'_>) {
     if enabled {
         println!("Native AT-SPI session: {message}");
     }
+}
+
+fn select_inventory_app<'a>(
+    apps: &'a [semantic::Application],
+    target: &str,
+    qualified: bool,
+) -> Result<Option<(&'a semantic::Application, &'a ProcessGrant)>, Value> {
+    let matches: Vec<_> = apps
+        .iter()
+        .filter(|app| {
+            if qualified {
+                app.grant
+                    .as_ref()
+                    .is_some_and(|grant| grant.bundle_identity == target)
+            } else {
+                // "gnome-clocks" is the package of the app that calls itself Clocks.
+                super::target_resolution::same_name(&app.name, target)
+                    || app.grant.as_ref().is_some_and(|grant| {
+                        cerebellum_linux::identity::is_package_subject(&grant.bundle_identity)
+                            && grant.bundle_identity.split_once(':').map(|(_, name)| name)
+                                == Some(target)
+                    })
+            }
+        })
+        .collect();
+    if matches.is_empty() && !qualified {
+        // Partial names can explain a refusal, but can never select an app.
+        // A blocked app's refusal takes precedence over other proof failures.
+        let refusal = apps
+            .iter()
+            .filter_map(|app| {
+                app.proof
+                    .as_ref()
+                    .err()
+                    .copied()
+                    .filter(|_| super::target_resolution::names_in_part(&app.name, target))
+            })
+            .min_by_key(|reason| *reason != IdentityRefusal::OperatorAppBlocked);
+        if let Some(reason) = refusal {
+            return Err(semantic_read_refusal(reason.reason()));
+        }
+    }
+    if matches
+        .iter()
+        .any(|app| app.proof == Err(IdentityRefusal::OperatorAppBlocked))
+    {
+        return Err(semantic_read_refusal("operator_app_blocked"));
+    }
+    let verified: Vec<_> = matches
+        .iter()
+        .filter_map(|app| app.grant.as_ref().map(|grant| (*app, grant)))
+        .collect();
+    if verified
+        .iter()
+        .any(|(_, first)| verified.iter().any(|(_, other)| first.pid != other.pid))
+    {
+        return Err(
+            json!({"outcome": "ambiguous", "reason": "ambiguous_app", "bundle_identity": target,
+            "remedy": "quit all but one matching instance, then retry"}),
+        );
+    }
+    if let Some(selected) = verified.first() {
+        return Ok(Some(*selected));
+    }
+    if let Some(reason) = matches.iter().find_map(|app| app.proof.as_ref().err()) {
+        return Err(semantic_read_refusal(reason.reason()));
+    }
+    Ok(None)
 }
 
 /// What the person sees a proven program called: the name it registered, or
@@ -2510,7 +2534,11 @@ impl LinuxDriver {
         if read_before {
             KEYBOARD_READBACK.with_borrow_mut(|slot| {
                 if let Some(readback) = slot {
-                    readback.focus = Some(super::keystrokes::TargetFocus { handle, before });
+                    readback.focus = Some(super::keystrokes::TargetFocus {
+                        handle,
+                        before,
+                        had_no_value: false,
+                    });
                 }
             });
         }

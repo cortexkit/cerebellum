@@ -14,7 +14,6 @@ use crate::ability_grants::{
     AbilityGrants, GrantCommit, GrantRow, Picks, Snapshot, Stamp, StoreError,
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
-use crate::removal_reports::{Pressed, Report};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 use cerebellum_ability::{package::Package, tokens::TOKENS};
 use serde_json::{json, Value};
@@ -189,7 +188,7 @@ impl Call<'_> {
             ..
         }: &Checked,
         requested: &RequestedPicks<'_>,
-    ) -> Result<(AbilityVersion, Option<String>), Option<Value>> {
+    ) -> Result<(AbilityVersion, history::Change), Option<Value>> {
         let changed = || Err(Some(why::changed()));
         // Rechecking a confirmed request must not clean up rows or publish a
         // notice. The stamp detects a removal observed by another request,
@@ -212,10 +211,8 @@ impl Call<'_> {
         let RequestedPicks::Options(selections) = requested else {
             // Typed text doesn't come from a changing offer. Only the package
             // and the address's availability can change during confirmation.
-            let reduction = saved
-                .as_ref()
-                .and_then(|saved| history::reduction(title, saved, &current, picks, None));
-            return Ok((current, reduction));
+            let change = history::change(title, saved.as_ref(), &current, picks, None);
+            return Ok((current, change));
         };
         let offer = match self.choices(&current, saved.as_ref()).await {
             Ok(offer) => offer,
@@ -225,10 +222,8 @@ impl Call<'_> {
         if !map_picks(&offer, selections).is_ok_and(|fresh| fresh == *picks) {
             return changed();
         }
-        let reduction = saved
-            .as_ref()
-            .and_then(|saved| history::reduction(title, saved, &current, picks, Some(&offer)));
-        Ok((current, reduction))
+        let change = history::change(title, saved.as_ref(), &current, picks, Some(&offer));
+        Ok((current, change))
     }
 
     #[cfg(test)]
@@ -285,16 +280,6 @@ impl Call<'_> {
         }
     }
 
-    fn confirmed_reduction(&self, pair: (&str, &str), label: Option<String>) -> Option<Report> {
-        Report::new(
-            pair,
-            label?,
-            Pressed::AbilityReduced,
-            history::by(self.facts, true),
-            self.pressed_at,
-        )
-    }
-
     /// Recheck a confirmed request, then save its row and publish the change.
     /// `Ok(None)` means the request stopped; [`TerminalArbiter`] sends the
     /// only reply.
@@ -307,7 +292,7 @@ impl Call<'_> {
         checked: Checked,
         requested: &RequestedPicks<'_>,
     ) -> Result<Option<Value>, StoreError> {
-        let (current, reduction) = match self.recheck(identity, &checked, requested).await {
+        let (current, history) = match self.recheck(identity, &checked, requested).await {
             Ok(current) => current,
             Err(reply) => return Ok(reply),
         };
@@ -336,10 +321,13 @@ impl Call<'_> {
         };
         match committed {
             GrantCommit::Saved(change) => {
-                self.planes
-                    .consent_drain
-                    .history
-                    .append(self.confirmed_reduction((agent_id, &ability), reduction));
+                history::report_save(
+                    self.planes,
+                    self.facts,
+                    agent_id,
+                    [(&*ability, history)],
+                    self.pressed_at,
+                );
                 let state = change.state.as_str();
                 if let (Some(catalog), Some(identity)) = (catalog, identity) {
                     // The row is saved, so a failed marker write must not be reported as unsaved.
@@ -455,21 +443,23 @@ impl Call<'_> {
     ) -> Result<Option<Value>, StoreError> {
         let mut refusals = Vec::with_capacity(items.len());
         let mut grants = Vec::with_capacity(items.len());
-        let mut reductions = Vec::with_capacity(items.len());
+        let mut history = Vec::with_capacity(items.len());
         for item in &items {
             let checked = &item.checked;
-            let (version, reduction, refused) = match self
+            let (version, change, refused) = match self
                 .recheck(item.identity(), checked, &item.requested)
                 .await
             {
-                Ok((current, reduction)) => (current, reduction, None),
+                Ok((current, change)) => (current, Some(change), None),
                 // This row is never saved, but the later checks still run on
                 // every item so that the refusal names all that changed.
                 Err(Some(reply)) => (checked.version.clone(), None, Some(reply)),
                 Err(None) => return Ok(None),
             };
             refusals.push(refused);
-            reductions.push(reduction);
+            if let Some(change) = change {
+                history.push((item.ability, change));
+            }
             let row = grant_row(agent_id, version, checked.picks.clone());
             grants.push((row, item.stamp));
         }
@@ -522,11 +512,7 @@ impl Call<'_> {
                 .collect();
             return Ok(Some(refused_items(refused)));
         };
-        self.planes.consent_drain.history.append(
-            items.iter().zip(reductions).filter_map(|(item, label)| {
-                self.confirmed_reduction((agent_id, item.ability), label)
-            }),
-        );
+        history::report_save(self.planes, self.facts, agent_id, history, self.pressed_at);
         if let Some(reconciler) = reconciler {
             let identities: Vec<_> = items.iter().filter_map(CheckedItem::identity).collect();
             // The rows are already saved, and a marker has no effect while its

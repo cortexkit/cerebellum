@@ -26,7 +26,7 @@ fn print_version() {
         env!("CEREBELLUM_BUILD_REV"),
         env!("CEREBELLUM_BUILD_TREE")
     );
-    println!("{version}");
+    cortexkit_cli_output::outln!("{version}");
 }
 
 /// Print the top-level usage to stdout and exit 0.
@@ -45,7 +45,7 @@ fn print_usage() {
         "  --agent-cursor            Run the helper that draws the Fonso's cursor (started by the module itself).\n",
         "  --help, -h                Print this usage and exit."
     );
-    println!("{usage}");
+    cortexkit_cli_output::outln!("{usage}");
 }
 
 /// Refuse an unknown command-line option by name and point at `--help`.
@@ -54,21 +54,18 @@ fn print_usage() {
 /// one-shot answers above.
 fn refuse_unknown(option: &std::ffi::OsStr) -> std::process::ExitCode {
     let option = option.to_string_lossy();
-    eprintln!("unknown option \"{option}\"");
-    eprintln!("See 'ck-cerebellum --help' for usage.");
+    cortexkit_cli_output::errln!("unknown option \"{option}\"");
+    cortexkit_cli_output::errln!("See 'ck-cerebellum --help' for usage.");
     std::process::ExitCode::from(2)
 }
 
-fn print_manifest() {
-    let manifest = cerebellum::manifest_for_inspection();
-    println!("{manifest}");
-}
-
-/// Print every cause that a reply can name, for those who write the sentences. Starts and
-/// reads nothing. A release has the same bytes as a file, so no line break is added.
-fn print_causes() {
-    let causes = cerebellum::printed_causes();
-    print!("{causes}");
+/// Unlike help or a version line, the JSON must reach its reader in full.
+fn write_json(text: &str) -> std::process::ExitCode {
+    if let Err(error) = cortexkit_cli_output::write_all(text.as_bytes()) {
+        cortexkit_cli_output::errln!("ck-cerebellum: could not write JSON: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
 }
 
 fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
@@ -97,8 +94,9 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         // "--subc is required" error.
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         #[cfg(target_os = "macos")]
-        if let Some(exit) =
-            cerebellum::preflight_entry(&args).or_else(|| cerebellum::keyboard_layout_entry(&args))
+        if let Some(exit) = cerebellum::preflight_entry(&args)
+            .or_else(|| cerebellum::screen_request_entry(&args))
+            .or_else(|| cerebellum::keyboard_layout_entry(&args))
         {
             return Ok(exit);
         }
@@ -146,12 +144,12 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if std::env::args().skip(1).any(|arg| arg == "--manifest") {
-        print_manifest();
-        return Ok(std::process::ExitCode::SUCCESS);
+        let manifest = cerebellum::manifest_for_inspection();
+        return Ok(write_json(&format!("{manifest}\n")));
     }
     if std::env::args().skip(1).any(|arg| arg == "--causes") {
-        print_causes();
-        return Ok(std::process::ExitCode::SUCCESS);
+        // printed_causes() already includes the final newline in causes-cerebellum.json.
+        return Ok(write_json(&cerebellum::printed_causes()));
     }
     if std::env::args().skip(1).any(|arg| arg == "--agent-cursor") {
         agent_cursor();

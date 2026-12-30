@@ -55,6 +55,30 @@ pub enum Verdict {
 }
 use Verdict::*;
 
+#[tokio::test(start_paused = true)]
+async fn only_matching_mail_waits_for_the_first_book_and_is_checked_again() {
+    let mut desk = Desk::ready().await;
+    let to = strings(&[BOSS]);
+    let send = scope(CEDAR, ADA, &to);
+    let allows = Permission::new(1, vec![sending(CEDAR, ADA, "anyone")]);
+    desk.deliver(&allows.sign()).await.unwrap();
+    assert_eq!(verdict(&desk, send, true).await, Goes);
+    desk.restart();
+    let started = Instant::now();
+    desk.grants
+        .fleet
+        .wait_for_shared_mail(scope(MARBLE, ADA, &to))
+        .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    tokio::join!(desk.grants.fleet.wait_for_shared_mail(send), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        desk.devices.say(|book| book["hold"] = json!("in-recovery"));
+        desk.hear().await;
+    });
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert_eq!(verdict(&desk, send, true).await, Asks);
+}
+
 async fn verdict(desk: &Desk, scope: SendScope<'_>, allows_count: bool) -> Verdict {
     let drain = FirstDrain::default();
     let computer = || ready(Some(here()));
@@ -558,6 +582,8 @@ async fn a_no_ends_only_with_a_lift_that_a_device_of_the_person_signed() {
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
     desk.deliver(&no.sign_here()).await.unwrap();
     desk.restart();
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
+    desk.hear().await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
 }
 
@@ -608,6 +634,9 @@ async fn a_deleted_fonso_sends_nothing_under_a_shared_permission() {
     let shared = desk.rules.shared_rules().allows().await;
     let holders: Vec<_> = shared.iter().map(|allow| &*allow.agent_id).collect();
     assert_eq!(holders, [MARBLE]);
+    assert_eq!(email_to(&desk, MARBLE, &[BOSS]).await, Asks);
+    desk.hear().await;
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
     assert_eq!(email_to(&desk, MARBLE, &[BOSS]).await, Goes);
 }
 
@@ -665,6 +694,9 @@ async fn the_files_of_the_version_before_this_one_open() {
     let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();
     desk.deliver(&boss).await.unwrap();
     desk.restart();
+    assert!(!desk.allows("https://www.example.com", COMPOSE));
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+    desk.hear().await;
     assert!(desk.allows("https://www.example.com", COMPOSE));
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
 }
@@ -697,6 +729,10 @@ async fn nothing_of_a_record_reaches_the_files_of_this_computers_own_answers() {
     clean(&desk, "a deleted Fonso");
     desk.restart();
     clean(&desk, "a restart");
+    assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Asks);
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+    desk.hear().await;
+    clean(&desk, "the first membership check");
     assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
 }
@@ -856,6 +892,9 @@ async fn health_names_a_no_that_is_not_applied_here_without_saying_about_whom() 
             desk.restart();
         }
         let refused = says.is_none() || case == "for Mail and the browser";
+        let waiting = if refused { Refused } else { Asks };
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, waiting, "{case}");
+        desk.hear().await;
         let expected = if refused { Refused } else { Goes };
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, expected, "{case}");
     }
@@ -1106,6 +1145,9 @@ async fn the_first_shared_no_keeps_older_versions_from_sending() {
         assert_eq!(std::fs::read(desk.rules_file()).unwrap(), saved);
         local(&desk, MARBLE, RecipientScope::Anyone {}, Effect::Allow).await;
         assert_eq!(rules_version(&desk), (2, 2));
+        let waiting = if with_a_rule { Goes } else { Asks };
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, waiting);
+        desk.hear().await;
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
     }
 }

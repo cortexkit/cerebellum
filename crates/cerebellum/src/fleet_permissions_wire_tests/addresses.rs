@@ -29,6 +29,36 @@ async fn request(desk: &Desk, conversation: &str, origin: &str, tier: u8) -> Str
     outcome
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_a_matching_shared_row_waits_for_the_first_book_before_asking() {
+    let mut desk = Desk::ready().await;
+    let allowed = Permission::new(1, vec![site(CEDAR, EXAMPLE, "browse")]);
+    desk.deliver(&allowed.sign()).await.unwrap();
+    assert!(desk.allows(PAGE, COMPOSE));
+    desk.restart();
+    assert!(!desk.allows(PAGE, COMPOSE));
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        request(&desk, "unrelated", INTRANET, COMPOSE).await,
+        "consent_pending"
+    );
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    let (answer, ()) = tokio::join!(request(&desk, "waiting", PAGE, COMPOSE), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        desk.hear().await;
+    });
+    assert_eq!(answer, "granted");
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
+    desk.restart();
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        request(&desk, "no-book", PAGE, COMPOSE).await,
+        "consent_pending"
+    );
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
+    assert!(!desk.allows(PAGE, COMPOSE));
+}
+
 /// What Cedar does when the page turns out to have a private address, or when a form
 /// would go to one that nobody has checked.
 #[derive(Clone, Copy, Debug)]

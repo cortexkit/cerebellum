@@ -5,14 +5,14 @@
     {
       "entry_id": "cerebellum/browser-profiles",
       "class": "excluded",
-      "reason": "The agent browser profiles hold signed-in browser sessions (cookies and site storage). Those are secrets and are bound to this machine, so they are never backed up; on a new machine the agent signs in again.",
+      "reason": "The browser profiles hold signed-in browser sessions for this computer. CortexKit leaves out the entire browser folder, including its profile index and list of signed-in sites. On a new computer, sign in again for your Fonsos.",
       "mechanism": "filetree",
       "path": "browser"
     },
     {
       "entry_id": "cerebellum/audit-journal",
       "class": "portable",
-      "reason": "Audit journals, call records, grant stores, the permissions removed in the last days, shared permission records, the mark for unread permission removals, launch history, signed-in-domain records and the raised-card registry. Backed up so the audit trail survives a disk loss on this Mac. Grants are machine-local by design, so restoring this tree onto another Mac is an explicit operator decision, never automatic.",
+      "reason": "This folder keeps call records, permissions and recent revocations, browser start records and unanswered approval cards. CortexKit can restore these records on the same computer. They do not give a new computer access to apps or sites.",
       "mechanism": "filetree",
       "path": "journal"
     },

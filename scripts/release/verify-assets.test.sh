@@ -102,6 +102,9 @@ echo 'ok: missing, empty, malformed, multiple, duplicate, or invalid format data
 cd "$scratch"
 notices=THIRD-PARTY-NOTICES.md
 matrix=$(bash "$here/verify-assets.sh" --matrix)
+jq -e '([.include[].platform] | sort) == ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64"] and
+  ([.include[] | select(.os == "darwin") | [.platform, .target, .runner]] | sort) ==
+  [["darwin-arm64", "aarch64-apple-darwin", "macos-latest"], ["darwin-x64", "x86_64-apple-darwin", "macos-15-intel"]]' <<< "$matrix" >/dev/null
 open='{"windows":"fixture-review"}'
 python3 -I - "$matrix" "$open" "$notices" <<'PY'
 import json

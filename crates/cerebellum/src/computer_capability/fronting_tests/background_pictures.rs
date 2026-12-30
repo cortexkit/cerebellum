@@ -1011,6 +1011,35 @@ async fn failed_background_picture_returns_the_shared_admission_refusal() {
 }
 
 #[tokio::test]
+async fn a_picture_without_an_observer_explains_the_stop_without_guessing_a_permission() {
+    let served = read(
+        Reading::Missing(ImageUnavailable::CaptureFailed),
+        Some(true),
+        true,
+        true,
+    )
+    .await;
+    missing(&served, "fronting_unavailable");
+    assert_eq!(
+        served.reply["fronting"]["not_fronted_reason"],
+        "observer_unavailable"
+    );
+    let encoded: Value =
+        serde_json::from_slice(&crate::tool_result::encode(served.reply).unwrap()).unwrap();
+    let text = encoded["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("window Mail"), "{text}");
+    assert!(text.contains("could not check for user input"), "{text}");
+    assert!(text.contains("read_state"), "{text}");
+    assert!(!text.contains("Input Monitoring"), "{text}");
+}
+
+#[tokio::test]
 async fn a_picture_arriving_after_its_share_has_no_id_even_if_fronting_is_reviewed() {
     let served = read(Reading::Late, Some(true), true, true).await;
     assert_eq!((served.constructions, served.attempts), (1, 1));

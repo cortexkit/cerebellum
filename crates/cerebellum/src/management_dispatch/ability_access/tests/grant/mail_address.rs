@@ -279,6 +279,28 @@ async fn saves_as_typed_and_publishes_changes_and_removal() {
             [json!({"agent_id":AGENT,"ability":MAIL_ADDRESS,"state":"granted"})]
         );
     }
+    let history = f.planes.consent_drain.history.pending_for_test();
+    let [on, given, removed] = history.as_slice() else {
+        panic!("expected one new-address report and one two-sided replacement")
+    };
+    assert_eq!(on["pressed"], "ability_on");
+    assert_eq!(given["pressed"], "ability_changed");
+    assert_eq!(removed["pressed"], "ability_changed");
+    assert_eq!(given["id"], removed["id"]);
+    assert_eq!(given["given_at_ms"], removed["removed_at_ms"]);
+    let rows = json!([{
+        "id":MAIL_ADDRESS, "scope_label":"Mail to one address: 1 email address",
+        "holder":{"kind":"agent","agent_id":AGENT}
+    }]);
+    assert!(history.iter().all(|half| half["rows"] == rows));
+    let bytes =
+        fs::read_to_string(f.home.path().join("removal-reports/save-presses.json")).unwrap();
+    for address in [ADDRESS, CASE_CHANGED, "new.address@example.com"] {
+        assert!(!bytes.contains(address));
+        assert!(!history
+            .iter()
+            .any(|half| half.to_string().contains(address)));
+    }
     assert_eq!(
         read_floors(&f.journal().join(FORMAT_FLOOR_FILE)).unwrap()["ability-grants"],
         3

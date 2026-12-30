@@ -446,7 +446,7 @@ impl ToolProviderSubject for Subject {
                 arguments: json!({"action":"status"}),
             },
             newer: MinorVersionProbe {
-                version: ToolVersion::new(1, 7, 0),
+                version: ToolVersion::new(1, 8, 0),
                 input_schema: newer_schema,
                 arguments: json!({"action":"status","future_status_option":true}),
             },

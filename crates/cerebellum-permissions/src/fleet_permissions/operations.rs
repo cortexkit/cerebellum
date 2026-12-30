@@ -3,16 +3,18 @@
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_fleet_guard::{Class, PageLimit, Tap};
-use serde_json::Value;
+use cortexkit_fleet_guard::{Class, PageLimit, Refusal, Tap};
+use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
 use super::{Problem, Records};
 use crate::agent_grants::shared_rows::{RecordOf, ID_PREFIX};
 use crate::agent_grants::AgentGrants;
+
 pub const DELIVER: &str = "fleet.record_deliver";
 pub const HELD: &str = "fleet.records_held";
 pub const CAUGHT_UP: &str = "fleet.records_caught_up";
+pub const RECOVERY_INVENTORY: &str = "fleet.recovery_inventory";
 
 /// What the manifest declares so that Connected Devices finds this module.
 pub const ROLE: &str = "fleet-guard/v1";
@@ -23,6 +25,10 @@ pub const KINDS: [&str; 4] = [PERMISSION, REMOVAL, DENY, "fleet-deny-lift/v1"];
 /// Also declared: this module tells a permission that a mere tap gave from one that the
 /// person confirmed. Only then does the key book name the keys that sign after a tap.
 pub const TAP: &str = "fleet-guard-tap/v1";
+
+/// Connected Devices starts recovery only when every reader can keep shared
+/// access paused across a restart and report the records it still holds.
+pub const RECORD_HOLD: &str = "record-hold/v1";
 
 /// One page stays far below the largest frame, also as base64url.
 const PAGE: PageLimit = PageLimit {
@@ -82,6 +88,60 @@ impl Records {
                 self.unsaved.push(container.to_vec());
             }
             _ => {}
+        }
+    }
+}
+
+pub struct InventoryRequest<'a> {
+    hold: &'a str,
+    fleet_id: &'a str,
+    snapshot: Option<&'a str>,
+    cursor: Option<&'a str>,
+}
+
+impl<'a> InventoryRequest<'a> {
+    pub fn parse(params: &'a Map<String, Value>) -> Result<Self, &'static str> {
+        let text = |field: &'static str| match params.get(field) {
+            None => Ok(None),
+            Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.as_str())),
+            Some(_) => Err(field),
+        };
+        let hold = text("hold")?.ok_or("hold")?;
+        let fleet_id = text("fleet_id")?.ok_or("fleet_id")?;
+        let snapshot = text("snapshot")?;
+        let cursor = text("cursor")?;
+        match (snapshot, cursor) {
+            (None, Some(_)) => Err("snapshot"),
+            (Some(_), None) => Err("cursor"),
+            _ => Ok(Self {
+                hold,
+                fleet_id,
+                snapshot,
+                cursor,
+            }),
+        }
+    }
+}
+
+pub struct InventoryProblem(InventoryFailure);
+
+enum InventoryFailure {
+    HoldUnknown,
+    Step(Problem),
+}
+
+impl InventoryProblem {
+    pub fn wire_error(&self) -> (&'static str, &'static str) {
+        match &self.0 {
+            InventoryFailure::HoldUnknown => (
+                "hold_unknown",
+                "The hold or fleet is not current on this computer. Try again.",
+            ),
+            InventoryFailure::Step(Problem::Refused(Refusal::SnapshotChanged)) => (
+                Refusal::SnapshotChanged.code(),
+                "The inventory changed. Start again without a snapshot or cursor.",
+            ),
+            InventoryFailure::Step(problem) => (problem.code(), problem.message()),
         }
     }
 }
@@ -231,6 +291,53 @@ impl AgentGrants {
             containers: page.containers,
             next_cursor: page.next_cursor,
         })
+    }
+
+    pub async fn recovery_inventory(
+        &self,
+        request: InventoryRequest<'_>,
+    ) -> Result<Value, InventoryProblem> {
+        let mut mail = self.fleet.mail().lock().await;
+        let page = crate::blocking_permits::block_in_place_if_supported(|| {
+            let mut records = self.fleet.records();
+            // Check the book with the records locked, before the shared step can refuse
+            // a missing group. Keep the same lock while reading the page.
+            if !records.current_group
+                || records.book.hold() != Some(request.hold)
+                || !records
+                    .computer()
+                    .is_some_and(|computer| computer.fleet_id.as_deref() == Some(request.fleet_id))
+            {
+                return Err(InventoryProblem(InventoryFailure::HoldUnknown));
+            }
+            let step = self
+                .fleet_step_locked(&mut mail, &mut records, None, |work| {
+                    work.guard.inventory(
+                        &work.state,
+                        request.snapshot,
+                        request.cursor,
+                        PAGE,
+                        &work.env,
+                    )
+                })
+                .map_err(|problem| InventoryProblem(InventoryFailure::Step(problem)))?;
+            Ok(step.reply)
+        })?;
+        drop(mail);
+        let containers: Vec<_> = page
+            .containers
+            .iter()
+            .map(|container| URL_SAFE_NO_PAD.encode(container))
+            .collect();
+        let mut reply = json!({
+            "snapshot": page.snapshot,
+            "containers_b64url": containers,
+            "to_sign": page.to_sign,
+        });
+        if let Some(cursor) = page.next_cursor {
+            reply["next_cursor"] = json!(cursor);
+        }
+        Ok(reply)
     }
 
     /// Connected Devices says that it has delivered everything.

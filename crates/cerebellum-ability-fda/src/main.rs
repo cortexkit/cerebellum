@@ -11,7 +11,7 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     if asks_for_version(std::env::args_os().skip(1)) {
         let version = version();
-        println!("{version}");
+        cortexkit_cli_output::outln!("{version}");
         return ExitCode::SUCCESS;
     }
     std::panic::set_hook(Box::new(|_| {}));

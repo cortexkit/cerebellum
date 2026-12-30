@@ -49,6 +49,8 @@ async fn a_restore_note_holds_mail_rules_from_before_any_shared_history() {
     assert!(desk.file().exists());
     desk.restart();
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
+    desk.hear().await;
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
     desk.deliver(&boss).await.unwrap();
     desk.caught_up().await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
@@ -83,6 +85,8 @@ async fn a_restore_note_survives_a_stop_after_the_pause_is_saved() {
 
     desk.restart();
     assert!(!note.exists());
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
+    desk.hear().await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
     desk.caught_up().await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);

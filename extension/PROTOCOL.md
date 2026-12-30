@@ -169,7 +169,8 @@ says how the person gets the new version. A higher one refuses as
 revision, can still send that, or a broken extension. Guarded plans
 require revision 38 at Attach, before Dispatch; `release_tab` requires revision
 36, and `focus_hold` and `release_focus` require revision 39. The optional
-`clickTarget.approvedBackendNodeId` field requires revision 45. Raise both
+`clickTarget.approvedBackendNodeId` field requires revision 45, and
+`Extension.editText` requires revision 46, whatever else the plan has. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes, or a fix must reach the person's
 Chrome ("Changing the contract" below); a test compares them. `scripts/extension-revision-check.sh` fails when
@@ -521,6 +522,7 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Extension.hasFocus` (frame-scoped keyboard focus check, contract revision 25)
 - `Extension.prepareTypeClear` (guarded scoped native selection or select-all shortcut choice, requires contract revision 37)
 - `Extension.typeClearState` (frame-scoped empty-field check, requires contract revision 37)
+- `Extension.editText` (guarded checked edit of one field, described below, requires contract revision 46)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope. Under negotiated
@@ -835,6 +837,87 @@ and never moves it. The stricter user-
 frame filter, site/redirect authorization and risk classifier remain the adapter's
 responsibility, not raw-CDP permission conferred by a plan.
 
+### Checked text edit
+
+From contract 46, ordinary text goes into a field with one `Extension.editText` command
+instead of a key event for each character. Under an older contract the extension refuses
+it as `unsupported_cdp_method`, like any unknown method, and cerebellum sends keys.
+
+`params` is exactly `{backendNodeId:<positive safe integer>, text:<string>,
+replace:<boolean>}` with a complete frame scope. `text` has 1 to 10,000 characters, valid
+UTF-16, LF line breaks and no other U+0000-U+001F control. The plan has exactly two commands
+in the same scope, `Emulation.setFocusEmulationEnabled` and this one, with a
+`navigation_guard`, `interaction_epoch` and `observer_continuity`. Anything else refuses as
+`invalid_command` before attaching. The caller names no world, object, selector or
+function.
+
+**The world.** The function runs where this extension's content scripts run, because the
+sentinel is there. `Frames` collects `Runtime.executionContextCreated`,
+`executionContextDestroyed` and `executionContextsCleared` for each debugger session of
+the attachment. A context counts only with `auxData.type` `isolated`, `isDefault` false,
+the frame's CDP id and the origin `chrome-extension://<own id>`. Its name never counts. No
+such context within 250 ms, more than one, or one that ends before the edit refuses as
+`observer_unavailable` with `input_dispatched:false`.
+
+**The checks.** All checks of a guarded key apply: membership, claim, interaction counter
+and continuity, painted frame, popup rules, and a mark that the sentinel acknowledged.
+Then `Runtime.callFunctionOn` runs `checked-edit.mjs` once, with the text as an argument
+value. In one synchronous task, the function:
+
+1. asks the sentinel whether this is the current unused edit mark, its document and
+   sequence are unchanged and it hasn't expired, and checks that the field is
+   connected, isn't a credential or payment field, is writable and has the focus. A
+   password type, an `autocomplete` token or a word in the field's name or id marks such
+   a field, by the lists in `classification.rs`, which a test compares;
+2. checks that it can edit this kind of field: a visible text or search input, a
+   textarea, or an editing host with only text, line breaks and plain `div` lines, and
+   no other control of its form for a password, one-time code or payment card;
+3. refuses a text that would exceed `maxlength`;
+4. selects the field's content to replace it, or puts the caret at its end;
+5. dispatches one cancelable, untrusted `beforeinput` with the text, because
+   `execCommand` sends none;
+6. repeats the checks and compares content, selection, and the attributes of the field
+   and its form with those from before step 5;
+7. calls `document.execCommand("insertText")` once, which keeps Undo;
+8. compares the whole content with the expected one, and checks the focus again.
+
+In an editing host, content is compared line by line. Where the style collapses
+spaces, a no-break space counts as the space that Chrome writes it for.
+
+**The answer** is `{result:{value:<word>}}`:
+
+| Word | Meaning | `input_dispatched` |
+| --- | --- | --- |
+| `verified` | the field holds the expected text and has the focus | true |
+| `unsupported` | step 2 refused: no selection, event or edit happened | false |
+| `too_long` | step 3 refused: no selection, event or edit happened | false |
+| `not_writable` | the field is disabled or read-only: no selection, event or edit happened | false |
+| `stopped` | another check before step 5 failed: the page never got the text | false |
+| `unconfirmed` | the page got the text, and nothing more is certain | true |
+
+From step 5 on, the page has the text. If it cancels `beforeinput` or changes the content,
+selection, focus or field during it, the function writes nothing, but the answer is
+`unconfirmed`, even while the field is unchanged: the page may still write the offered text
+in a later task. An exception after step 5, any other value or a failed command after
+sending is `unconfirmed` too. No answer, refusal or log contains the text. After `verified`,
+the extension reads the focus once more and refuses as `type_focus_not_ready` with
+`input_dispatched:true` if it has left.
+
+Cerebellum continues with keys only after `unsupported`, on the same focus hold and
+after checking the field again. So for a field beside a sensitive control, the checks for
+keys decide. `too_long` and `not_writable` reach the agent as `refused` with the reasons
+`type_field_limit` and `type_field_not_writable`, `input_dispatched:false` and no page. It never sends an edit twice and never sends keys after any
+other answer. It doesn't try the edit for an empty text, a tab, an input type other
+than text or search, or a line break in a single-line input.
+
+**Attribution.** The mark allows one edit. While `execCommand` runs, the sentinel
+attributes to it each trusted `input` with an `inputType` whose exact target is the field.
+Every other event counts as the person's, and so does every event before and after,
+because no mark expectation covers it. Chrome sends an `input` for each line, so a
+run of them is one history entry and one step of the sequence; a long text can't push
+the person's events out of the history. An event that isn't the edit's own makes the
+answer `unconfirmed`.
+
 ## Group and interaction boundaries
 
 Membership is one of the extension's recorded **group ids**, not a matching
@@ -850,7 +933,8 @@ command, before returning content, and before every reply chunk. Withdrawal
 cancels active work and invalidates its handle.
 
 An isolated-world sentinel is injected only into group members. It reads no page
-text, URLs or field values, and persists between debugger attachments. Both CDP
+text, URLs or field values, and persists between debugger attachments. (The checked edit
+runs beside it and reads the one field it edits; none of that leaves the page.) Both CDP
 and physical events can be trusted. Since revision 31 an event is attributed only
 from an explicit CDP stamp or as a directly derived event of an attributed stamp.
 Attachment, field matching alone and notification order do not establish origin.
@@ -942,7 +1026,7 @@ stop the plan. Touch, cursor movement, and focus/blur aren't attributed; trusted
 `touchstart` and `touchend` count as input, but cursor movement, focus/blur, tab
 activation and window focus are not observed as input.
 
-Typing sends one Unicode scalar per `char`, preserving the scalar sequence even
+Typing with keys sends one Unicode scalar per `char`, preserving the scalar sequence even
 when a grapheme takes several events. A tab or line break instead uses a stamped
 `rawKeyDown` with the neutral `Unidentified` key, no text or code, and exactly
 one editor command (`insertTab` or `insertLineBreak`), followed by its stamped

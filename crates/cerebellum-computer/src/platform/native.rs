@@ -219,13 +219,19 @@ fn read_permission(service: PermissionService) -> Option<PermissionLiveness> {
 /// window this system will describe. Absence rather than a grant with empty
 /// evidence, since empty evidence would compare equal to other empty evidence
 /// and admit any process.
-pub fn grant_for_pid(pid: u32, timeout: Duration) -> Option<ProcessGrant> {
+pub fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
     let generation = cerebellum_macos::process_start_time_micros(pid)?;
-    let windows = enumerate_windows_for("sck_enumeration_for_grant_for_pid", timeout).ok()?;
-    let bundle_identity = windows
+    if !cerebellum_macos::window_owners()?
         .iter()
-        .find(|window| window.owner_pid == pid)
-        .map(|window| window.owner_bundle_identifier.clone())?;
+        .any(|(owner, _)| *owner == pid)
+    {
+        return None;
+    }
+    let bundle_identity = cerebellum_macos::workspace_running_applications()
+        .ok()?
+        .into_iter()
+        .find(|app| app.pid == pid)?
+        .bundle_identifier;
 
     Some(ProcessGrant {
         pid,
@@ -238,10 +244,10 @@ pub fn grant_for_pid(pid: u32, timeout: Duration) -> Option<ProcessGrant> {
 /// when that has none, the name the window server reports for the
 /// application owning its windows. Shown to a person in a consent question;
 /// never used as identity evidence, since an application chooses its own name.
-pub fn application_name(pid: u32, timeout: Duration) -> Option<String> {
+pub fn application_name(pid: u32) -> Option<String> {
     super::display_name::display_name(
         || cerebellum_macos::running_application_name(pid),
-        || listed_application_name(pid, timeout).ok().flatten(),
+        || listed_application_name(pid).ok().flatten(),
     )
 }
 
@@ -280,12 +286,12 @@ pub fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, (Process
 /// holds no window of the process, which can be deliberate: an application can
 /// keep its windows out of it. An error when the listing fails or gives a
 /// window's application no name.
-pub fn listed_application_name(pid: u32, timeout: Duration) -> Result<Option<String>, String> {
-    enumerate_windows_for("sck_enumeration_for_application_name", timeout)?
+pub fn listed_application_name(pid: u32) -> Result<Option<String>, String> {
+    cerebellum_macos::window_owners()
+        .ok_or("the window list could not be read")?
         .into_iter()
-        .find(|window| window.owner_pid == pid)
-        .map(|window| window.owner_application_name)
-        .map(|name| {
+        .find(|(owner, _)| *owner == pid)
+        .map(|(_, name)| {
             if name.trim().is_empty() {
                 Err("the listed application has no name".to_owned())
             } else {
@@ -295,25 +301,12 @@ pub fn listed_application_name(pid: u32, timeout: Duration) -> Result<Option<Str
         .transpose()
 }
 
-/// [`cerebellum_macos::enumerate_windows`], naming in desk-probe builds why
-/// it runs, so a probe's timing log can place each enumeration.
-pub(crate) fn enumerate_windows_for(
-    purpose: &'static str,
-    timeout: Duration,
-) -> Result<Vec<cerebellum_macos::RawWindow>, String> {
-    #[cfg(feature = "desk-probe")]
-    cerebellum_macos::note_enumeration_purpose_for_probe(purpose);
-    #[cfg(not(feature = "desk-probe"))]
-    let _ = purpose;
-    cerebellum_macos::enumerate_windows(timeout)
-}
-
 /// Resolve a bundle identity against the running-application registry.
 ///
 /// Thin on purpose: the decision lives in [`TargetResolution::decide_running`], which is
 /// platform-neutral and therefore built and tested on every host. This half only
 /// supplies the readings, and it is the half no continuous build compiles.
-pub fn resolve_target(bundle_identity: &str, timeout: Duration) -> TargetResolution {
+pub fn resolve_target(bundle_identity: &str) -> TargetResolution {
     let running = match cerebellum_macos::workspace_running_applications() {
         Ok(apps) => apps
             .into_iter()
@@ -326,8 +319,8 @@ pub fn resolve_target(bundle_identity: &str, timeout: Duration) -> TargetResolut
     // An application need not have opened its first window to receive menu-bar
     // shortcuts, so a missing window list refuses nothing.
     let owners = || {
-        let windows = enumerate_windows_for("sck_enumeration_for_resolve_target", timeout).ok()?;
-        Some(windows.into_iter().map(|window| window.owner_pid).collect())
+        let owners = cerebellum_macos::window_owners()?;
+        Some(owners.into_iter().map(|(pid, _)| pid).collect())
     };
     TargetResolution::decide_running(bundle_identity, &running, owners, |pid| {
         cerebellum_macos::process_start_time_micros(pid).map(|micros| micros.to_string())
@@ -545,8 +538,12 @@ impl CaptureBackend for NativeCaptureBackend {
         &mut self,
         target: &ProcessGrant,
     ) -> Result<Vec<EnumeratedWindow>, BackendError> {
-        let windows = enumerate_windows_for("sck_enumeration_for_capture_windows", self.timeout)
-            .map_err(BackendError::Enumeration)?;
+        #[cfg(feature = "desk-probe")]
+        cerebellum_macos::note_enumeration_purpose_for_probe("sck_enumeration_for_capture_windows");
+        // Only pictures use ScreenCaptureKit's list: it needs Screen Recording,
+        // and without it macOS asks the person at every call.
+        let windows =
+            cerebellum_macos::enumerate_windows(self.timeout).map_err(BackendError::Enumeration)?;
 
         let verified = verify_grant(target.pid, target).is_current();
 
@@ -1279,7 +1276,7 @@ mod tests {
             "every window has one owner, so this proves nothing about filtering"
         );
 
-        let Some(grant) = grant_for_pid(sample.owner_pid, timeout()) else {
+        let Some(grant) = grant_for_pid(sample.owner_pid) else {
             return;
         };
         let mut backend = NativeCaptureBackend::new(timeout());
@@ -1332,7 +1329,7 @@ mod tests {
         let Some(sample) = all.iter().find(|window| window.on_screen) else {
             return;
         };
-        let Some(mut grant) = grant_for_pid(sample.owner_pid, timeout()) else {
+        let Some(mut grant) = grant_for_pid(sample.owner_pid) else {
             return;
         };
         // The same process, claimed to have started at a different moment.
@@ -1365,7 +1362,7 @@ mod tests {
         else {
             return;
         };
-        let Some(grant) = grant_for_pid(sample.owner_pid, timeout()) else {
+        let Some(grant) = grant_for_pid(sample.owner_pid) else {
             return;
         };
 
@@ -1441,7 +1438,7 @@ mod tests {
         else {
             return;
         };
-        let Some(grant) = grant_for_pid(other.owner_pid, timeout()) else {
+        let Some(grant) = grant_for_pid(other.owner_pid) else {
             return;
         };
 

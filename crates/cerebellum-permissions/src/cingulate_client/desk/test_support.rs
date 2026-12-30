@@ -191,6 +191,7 @@ pub fn no_expiry_features(enabled: bool) -> CingulateFeatures {
         option_grant: false,
         own_cards: false,
         history_removals: None,
+        history_given: None,
         card_words: false,
     }
 }

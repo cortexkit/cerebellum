@@ -16,7 +16,8 @@ pub enum SetupPermissionStatus {
     Granted,
     /// The OS explicitly reported denial.
     Denied,
-    /// The OS reported an undetermined decision.
+    /// No grant seen. For a yes-or-no check this says nothing about whether
+    /// the person was asked, refused or later took the permission back.
     NotRequested,
     /// The caller did not run the probe off the main thread.
     Unavailable,
@@ -31,7 +32,7 @@ impl SetupPermissionStatus {
         if granted {
             Self::Granted
         } else {
-            Self::Unknown
+            Self::NotRequested
         }
     }
 }
@@ -126,8 +127,33 @@ mod tests {
         assert_eq!(probes, [ScreenRecording, Accessibility]);
         assert_eq!(
             statuses,
-            BTreeMap::from([(Accessibility, Granted), (ScreenRecording, Unknown)])
+            BTreeMap::from([(Accessibility, Granted), (ScreenRecording, NotRequested)])
         );
+    }
+
+    #[test]
+    fn a_negative_reading_is_not_a_failed_permission_check() {
+        for (after, expected) in [(SELF_PID, NotRequested), (OTHER_PID, Unknown)] {
+            let mut owners = [SELF_PID, after].into_iter();
+            let mut probes = Vec::new();
+            let readings = read_setup_permissions(
+                &[Accessibility, ScreenRecording],
+                Some(STARTUP),
+                SELF_PID,
+                || true,
+                || Some(STARTUP.into()),
+                || owners.next(),
+                |need| {
+                    probes.push(need);
+                    SetupPermissionStatus::from_boolean_preflight(false)
+                },
+            );
+            assert_eq!(probes, [Accessibility, ScreenRecording]);
+            assert_eq!(
+                readings,
+                BTreeMap::from([(Accessibility, expected), (ScreenRecording, expected)])
+            );
+        }
     }
 
     #[test]

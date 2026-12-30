@@ -85,7 +85,11 @@ fn release_readers_start_empty_when_their_old_action_records_are_missing() {
 #[test]
 fn legacy_login_evidence_is_saved_without_marking_an_old_profile_complete() {
     let home = ScratchDir::new("legacy-login-evidence");
-    let signed_in = SignedInDomains::at_browser_root(home.path());
+    let signed_in = SignedInDomains::at_browser_root(
+        home.path(),
+        #[cfg(target_os = "macos")]
+        |directory| crate::profile::managed::backup::protect_at(directory).is_ok(),
+    );
     signed_in
         .initialize_profile("fresh", "default", "fresh-uuid", true)
         .unwrap();
@@ -118,7 +122,11 @@ fn legacy_login_evidence_is_saved_without_marking_an_old_profile_complete() {
     assert!(!saved.contains("example.org"));
     assert!(!saved.contains("example.edu"));
     assert!(!saved.contains("/login"));
-    let reopened = SignedInDomains::at_browser_root(home.path());
+    let reopened = SignedInDomains::at_browser_root(
+        home.path(),
+        #[cfg(target_os = "macos")]
+        |directory| crate::profile::managed::backup::protect_at(directory).is_ok(),
+    );
     assert!(reopened.is_signed_in("older", "default", "https://not-recorded.example.edu"));
     assert!(!reopened.is_signed_in("fresh", "default", "https://not-recorded.example.edu"));
 }

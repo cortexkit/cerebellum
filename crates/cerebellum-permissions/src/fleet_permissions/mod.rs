@@ -149,6 +149,9 @@ pub struct Fleet {
     approvals: OnceLock<Arc<dyn Approvals>>,
     /// Wakes the task that talks to Connected Devices.
     work: tokio::sync::Notify,
+    /// A caller that would have to ask only because this start hasn't heard
+    /// which group it belongs to waits briefly for the first answer.
+    first_book: tokio::sync::Notify,
     /// The folder of the mark. `None` for records in memory.
     mark_folder: Option<Arc<MarkFolder>>,
     /// Wakes the task that proves that the folder stays out of backups, because a mark
@@ -193,6 +196,7 @@ struct Records {
     /// Whether the group in `book` was ever said, in this start or before. Otherwise
     /// "none" means nothing.
     group_known: bool,
+    current_group: bool,
     /// A message changed the book, and no saved step has looked at the records since.
     look_again: bool,
     /// Since when there is no key book. `None` while there is one, and before the first
@@ -230,9 +234,9 @@ struct Records {
     /// The name of the last question for everything that Connected Devices took over, in
     /// this start and since this computer came into the group. It comes back with the answer.
     asked: Option<String>,
-    /// How often this computer left a group or came into one in this start.
+    /// A reply in flight belongs only to the same group, hold and watch.
     group_changes: u64,
-    /// It did, and no step was saved since then.
+    /// An unsaved change requires asking Connected Devices for all removals again.
     group_changed: bool,
 }
 
@@ -308,7 +312,7 @@ impl Problem {
             Self::NotSaved => "The change to the shared permissions couldn't be saved, so nothing was changed. Check that the disk has free space, then try again.",
             Self::NotOpened if cfg!(target_os = "macos") => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Check that the disk has free space. Saving is tried again by itself.",
             Self::NotOpened => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here. Check that the disk has free space. Saving is tried again by itself.",
-            Self::CatchingUp => "This computer is still catching up with your other computers, so it isn't known yet whether this permission is gone. It doesn't count until then. Try again in a minute.",
+            Self::CatchingUp => "This permission is on hold while this computer checks for changes. Revocation isn’t confirmed yet. Try again in a minute.",
             Self::LiftRequired => "This \"Don't allow\" counts on several of your computers. Choose \"Allow again\" for it on the Permissions page and confirm that it's you.",
             Self::StillCounts => "Only a part of this permission could be revoked at once, so it still counts. The rest is revoked by itself in a moment.",
             Self::SendOutstanding => "The permission is revoked. Apple Mail may still finish an email that was already handed to it.",
@@ -718,9 +722,8 @@ impl AgentGrants {
             self.fleet.show_health(&records);
         } else if records.saved.is_some() {
             mail.hold_back(Problem::NotSaved.no_email_leaves());
-            // Works without asking anybody: what was proven once stays proven. If
-            // the result can't be saved, nothing counts, no email leaves, and the
-            // outbox tries again.
+            // Shared permissions wait for the first book, but a known refusal
+            // must count even before Connected Devices answers.
             let _ = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
         } else if records.unopened() {
             // Something was shared, and a "Don't allow" may have been among it.
@@ -1015,6 +1018,9 @@ impl AgentGrants {
             // removal may be missing, too.
             if records.opened {
                 self.save_mark(&mut records);
+                if records.book.hold().is_some() {
+                    self.fleet.work.notify_one();
+                }
             }
         });
     }

@@ -97,7 +97,8 @@ The allowlist supports an explicit subset of the current driver's AX/DOM travers
 geometry, navigation, screenshots and classified input. Runtime function calls are
 fail-closed behind four SHA-256 pins for the browser adapter's exact text selection,
 append-caret, focus-check and native-option declarations. Tests independently hash each declaration
-and reject a one-byte change. It intentionally refuses browser-wide
+and reject a one-byte change. Ordinary text goes in with the extension's own
+`Extension.editText`, whose function no plan can supply. It intentionally refuses browser-wide
 Target bootstrap/activation, downloads, Runtime.evaluate and arbitrary JavaScript.
 OOPIF child sessions are discovered only beneath the claimed tab's per-action
 attachment. Protocol v2 maps CDP frames to webNavigation by parent chain and URL,
@@ -132,5 +133,6 @@ slice has no TypeScript package/typecheck. The Rust repository gate is still req
 alongside these extension tests. For Linux and Windows browser image checks,
 see CI's **Real browser predicates** job (`real-browser`). It uses disposable
 profiles and checks parent and peer identity, not extension loading or a
-browser-initiated native-messaging session. The local Chrome for Testing probe
+browser-initiated native-messaging session. `checked-edit.mjs` in that job loads
+this extension with a stand-in service and checks `Extension.editText` in Chrome. The local Chrome for Testing probe
 is separate and still requires operator approval and a scratch profile.

@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum"
-version = "0.3.0"
+version = "0.3.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cortexkit/cerebellum"
@@ -64,6 +64,7 @@ cortexkit-bus-naming = "=0.5.36"
 cortexkit-bus-client = "=0.7.5"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-causes = "=0.1.3"
+cortexkit-cli-output = { workspace = true }
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
 cortexkit-fleet-guard = { workspace = true }
@@ -99,7 +100,7 @@ tokio = { workspace = true }
 # SIGTERM runs the same bounded teardown EOF does and then re-raises itself.
 # Unix only: Windows has no SIGTERM, and keeps ending on EOF alone.
 [target.'cfg(unix)'.dependencies]
-cortexkit-doctor = "=0.7.7"
+cortexkit-doctor = "=0.7.8"
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 signal-hook = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
@@ -114,10 +115,10 @@ cerebellum-linux = { path = "../cerebellum-linux" }
 
 [target.'cfg(windows)'.dependencies]
 cerebellum-windows = { path = "../cerebellum-windows" }
-cortexkit-doctor = "=0.7.7"
+cortexkit-doctor = "=0.7.8"
 
 [build-dependencies]
-cortexkit-windows-program-info = "=0.1.1"
+cortexkit-windows-program-info = "=0.1.2"
 
 [dev-dependencies]
 cerebellum-native-host = { path = "../cerebellum-native-host" }
@@ -149,7 +150,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 cortexkit-test-support = "=0.1.20"
 
 [target.'cfg(unix)'.dev-dependencies]
-cortexkit-doctor-conformance = "=0.7.7"
+cortexkit-doctor-conformance = "=0.7.8"
 rustix = { version = "1.1.4", features = ["pty"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -157,7 +158,7 @@ cerebellum-linux = { path = "../cerebellum-linux", features = ["atspi-test-suppo
 rustix = { version = "1.1.4", features = ["net"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-cortexkit-windows-program-info = "=0.1.1"
+cortexkit-windows-program-info = "=0.1.2"
 cerebellum-windows = { path = "../cerebellum-windows", features = ["picture-text-fixture", "spawn-test-fixtures"] }
 cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }
 

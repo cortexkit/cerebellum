@@ -1,7 +1,9 @@
 use super::{grant, grant_items, paired_devices, *};
 use crate::cingulate_client::{
-    desk::ConsentDesk, features::CingulateFeatures, wire::PERMISSIONS_REPORT_REMOVED, Reply,
-    ScriptedCingulate,
+    desk::ConsentDesk,
+    features::CingulateFeatures,
+    wire::{self, PERMISSIONS_REPORT_GIVEN, PERMISSIONS_REPORT_REMOVED},
+    Reply, ScriptedCingulate,
 };
 use crate::test_support::HANG_GUARD;
 
@@ -31,6 +33,15 @@ fn choices_fixture() -> Fixture {
 }
 
 async fn choose(f: &Fixture, ability: &str, names: &[&str]) -> Value {
+    choose_options(f, ability, names, |option, name| option["label"] == name).await
+}
+
+async fn choose_options(
+    f: &Fixture,
+    ability: &str,
+    keys: &[&str],
+    matches: impl Fn(&Value, &str) -> bool,
+) -> Value {
     let response = call(
         &f.planes,
         CHOICES,
@@ -39,14 +50,9 @@ async fn choose(f: &Fixture, ability: &str, names: &[&str]) -> Value {
     .await;
     let section = &response["result"]["sections"][0];
     let options = section["options"].as_array().unwrap();
-    let ids: Vec<_> = names
+    let ids: Vec<_> = keys
         .iter()
-        .map(|name| {
-            &options
-                .iter()
-                .find(|option| option["label"] == *name)
-                .unwrap()["id"]
-        })
+        .map(|key| &options.iter().find(|option| matches(option, key)).unwrap()["id"])
         .collect();
     json!({
         "ability": ability,
@@ -55,7 +61,7 @@ async fn choose(f: &Fixture, ability: &str, names: &[&str]) -> Value {
     })
 }
 
-async fn grant(f: &Fixture, corr: u64, mut params: Value) -> Value {
+pub(super) async fn grant(f: &Fixture, corr: u64, mut params: Value) -> Value {
     params["agent_id"] = json!(AGENT);
     let (writer, mut outgoing) = mpsc::channel(8);
     let frame = Frame::build(
@@ -83,8 +89,371 @@ async fn grant(f: &Fixture, corr: u64, mut params: Value) -> Value {
 fn labels(f: &Fixture) -> Vec<String> {
     pending(f)
         .iter()
-        .map(|report| report["rows"][0]["scope_label"].as_str().unwrap().into())
+        .flat_map(|report| report["rows"].as_array().unwrap())
+        .map(|row| row["scope_label"].as_str().unwrap().into())
         .collect()
+}
+
+fn queue_bytes(f: &Fixture) -> String {
+    fs::read_to_string(f.home.path().join("removal-reports/save-presses.json")).unwrap()
+}
+
+fn expected(report: &Value, pressed: &str, timestamp: &str, rows: &[(&str, &str)]) -> Value {
+    json!({
+        "by": {"place":"this_computer","verified":true},
+        "id": report["id"].as_str().unwrap(),
+        "pressed": pressed,
+        timestamp: report[timestamp].as_u64().unwrap(),
+        "rows": rows.iter().map(|(ability, label)| json!({
+            "id":ability,"scope_label":label,"holder":{"kind":"agent","agent_id":AGENT}
+        })).collect::<Vec<_>>(),
+        "scope":"this_computer",
+    })
+}
+
+async fn assert_calls(f: &Fixture, expected: &[(&'static str, Value)]) {
+    let peer = ScriptedCingulate::new();
+    peer.report_features(Some(CingulateFeatures {
+        history_given: Some(true),
+        history_removals: Some(true),
+        ..Default::default()
+    }));
+    let ((last, _), earlier) = expected.split_last().unwrap();
+    for (method, _) in earlier {
+        peer.then(method, Reply::Result(json!({"recorded":true})));
+    }
+    let (called, started) = tokio::sync::oneshot::channel();
+    let (_answer, reply) = tokio::sync::oneshot::channel();
+    peer.then(last, Reply::Controlled { called, reply });
+    let desk = ConsentDesk::new(Arc::new(peer.clone()));
+    let history = &f.planes.consent_drain.history;
+    tokio::time::timeout(HANG_GUARD, async {
+        tokio::select! {
+            () = history.keep_sending(&desk) => unreachable!(),
+            started = started => started.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        peer.calls(),
+        expected
+            .iter()
+            .map(|(method, params)| ((*method).into(), params.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn unchanged_reordered_picks_create_no_press_file() {
+    let f = choices_fixture();
+    f.seed(true, &["kept", "work"]);
+    let picks = choose(&f, ABILITY, &["Work", "Family"]).await;
+    assert_eq!(grant(&f, 20, picks).await["result"]["state"], "granted");
+    assert!(pending(&f).is_empty());
+    assert!(!f
+        .home
+        .path()
+        .join("removal-reports/save-presses.json")
+        .exists());
+}
+
+#[tokio::test]
+async fn a_same_count_swap_reports_both_count_only_halves_with_one_id() {
+    let f = choices_fixture();
+    f.seed(true, &["work"]);
+    let picks = choose(&f, ABILITY, &["New"]).await;
+    let reply = grant(&f, 20, picks.clone()).await;
+    assert_eq!(reply, json!({"result":{"state":"granted"}}));
+    let reports = pending(&f);
+    let [given, removed] = reports.as_slice() else {
+        panic!("expected both swap halves")
+    };
+    let rows = [(ABILITY, "Calendar: 1 calendar")];
+    assert_eq!(
+        *given,
+        expected(given, "ability_changed", "given_at_ms", &rows)
+    );
+    assert_eq!(
+        *removed,
+        expected(removed, "ability_changed", "removed_at_ms", &rows)
+    );
+    assert_eq!(given["id"], removed["id"]);
+    assert_eq!(given["given_at_ms"], removed["removed_at_ms"]);
+    let bytes = queue_bytes(&f);
+    assert_eq!(
+        serde_json::from_str::<Value>(&bytes).unwrap()["presses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for forbidden in [
+        "Work",
+        "New",
+        "work",
+        "\"added\"",
+        picks["picks"]["calendar"][0].as_str().unwrap(),
+    ] {
+        assert!(
+            !bytes.contains(forbidden),
+            "choice data in history: {bytes}"
+        );
+        assert!(!reports
+            .iter()
+            .any(|params| params.to_string().contains(forbidden)));
+    }
+    assert_calls(
+        &f,
+        &[
+            (PERMISSIONS_REPORT_GIVEN, given.clone()),
+            (PERMISSIONS_REPORT_REMOVED, removed.clone()),
+        ],
+    )
+    .await;
+    assert!(!queue_bytes(&f).contains("Work"));
+}
+
+#[tokio::test]
+async fn a_batch_with_a_given_half_counts_even_other_abilities_pure_reductions() {
+    let f = choices_fixture();
+    f.seed(true, &["kept", "work"]);
+    let first = choose(&f, ABILITY, &["Family"]).await;
+    let reminders = grant_items::REMINDERS;
+    let second = choose(&f, reminders, &["New"]).await;
+    let reply = grant(&f, 20, json!({"items":[first, second]})).await;
+    assert_eq!(reply["result"]["items"].as_array().unwrap().len(), 2);
+    let reports = pending(&f);
+    let [given, removed] = reports.as_slice() else {
+        panic!("expected both combined halves")
+    };
+    assert_eq!(
+        *given,
+        expected(
+            given,
+            "ability_changed",
+            "given_at_ms",
+            &[(reminders, "Reminders: 1 reminder list")]
+        )
+    );
+    assert_eq!(
+        *removed,
+        expected(
+            removed,
+            "ability_changed",
+            "removed_at_ms",
+            &[(ABILITY, "Calendar: 1 calendar")]
+        )
+    );
+    assert_eq!(given["id"], removed["id"]);
+    assert!(!queue_bytes(&f).contains("Work"));
+    // The older Approvals drops the given half without restoring the old
+    // removal label. Its removal request stays count-only.
+    let peer = ScriptedCingulate::new();
+    peer.report_features(Some(CingulateFeatures {
+        history_removals: Some(true),
+        history_given: Some(false),
+        ..Default::default()
+    }));
+    let (called, started) = tokio::sync::oneshot::channel();
+    let (_answer, reply) = tokio::sync::oneshot::channel();
+    peer.then(
+        PERMISSIONS_REPORT_REMOVED,
+        Reply::Controlled { called, reply },
+    );
+    let desk = ConsentDesk::new(Arc::new(peer.clone()));
+    tokio::time::timeout(HANG_GUARD, async {
+        tokio::select! {
+            () = f.planes.consent_drain.history.keep_sending(&desk) => unreachable!(),
+            started = started => started.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        peer.calls(),
+        [(PERMISSIONS_REPORT_REMOVED.into(), removed.clone())]
+    );
+    assert_eq!(pending(&f), std::slice::from_ref(removed));
+    assert!(!queue_bytes(&f).contains("Work"));
+}
+
+#[tokio::test]
+async fn messages_reductions_send_chat_counts_or_all_chats_without_contact_data() {
+    const MESSAGES: &str = "@cortexkit/ability-messages";
+    const KEPT: &str = "+12025550110";
+    const FIRST: &str = "+12025550111";
+    const SECOND: &str = "other-chat@example.invalid";
+    const THIRD: &str = "+12025550112";
+    const ALL: &str = "All chats";
+    const NAME: &str = "Synthetic Chat Contact";
+
+    for (before, label) in [
+        (&[KEPT, FIRST][..], "Messages: 1 chat"),
+        (&[KEPT, THIRD][..], "Messages: 1 chat"),
+        (&[KEPT, FIRST, SECOND, THIRD][..], "Messages: 3 chats"),
+        (&[ALL][..], "Messages: All chats"),
+    ] {
+        let choices = [
+            (KEPT, "Kept chat"),
+            (FIRST, NAME),
+            (SECOND, NAME),
+            (THIRD, ALL),
+        ]
+        .into_iter()
+        .map(|(address, name)| ScopeChoice {
+            id: format!("h:{address}"),
+            label: name.into(),
+            account: None,
+            kind: None,
+            detail: Some(address.into()),
+        })
+        .chain(std::iter::once(ScopeChoice {
+            id: "all".into(),
+            label: ALL.into(),
+            account: None,
+            kind: None,
+            detail: None,
+        }))
+        .collect();
+        let f = Fixture::on(Platform::MacOs, choices);
+        let by_address = |option: &Value, key: &str| {
+            if key == ALL {
+                option["label"] == ALL && option["detail"].is_null()
+            } else {
+                option["detail"] == key
+            }
+        };
+        let picks = choose_options(&f, MESSAGES, before, by_address).await;
+        assert_eq!(grant(&f, 20, picks).await["result"]["state"], "granted");
+        let initial = if before == [ALL] {
+            "Messages: All chats".into()
+        } else {
+            format!("Messages: {} chats", before.len())
+        };
+        assert_eq!(labels(&f), [initial]);
+        let picks = choose_options(&f, MESSAGES, &[KEPT], by_address).await;
+        assert_eq!(grant(&f, 21, picks).await["result"]["state"], "granted");
+        let bytes = queue_bytes(&f);
+        let body = sent_reduction(&f, MESSAGES, label).await;
+        for secret in [NAME, KEPT, FIRST, SECOND, THIRD] {
+            assert!(!body.contains(secret), "contact data in history: {body}");
+            assert!(
+                !bytes.contains(secret),
+                "contact data in history file: {bytes}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn moving_from_one_chat_to_all_chats_is_only_a_widening() {
+    let ability = "@cortexkit/ability-messages";
+    let address = "ava@example.invalid";
+    let f = Fixture::on(
+        Platform::MacOs,
+        vec![
+            ScopeChoice {
+                id: "all".into(),
+                label: "All chats".into(),
+                account: None,
+                kind: None,
+                detail: None,
+            },
+            ScopeChoice {
+                id: format!("h:{address}"),
+                label: "Ava Synthetic".into(),
+                account: None,
+                kind: None,
+                detail: Some(address.into()),
+            },
+        ],
+    );
+    let one = choose_options(&f, ability, &[address], |option, detail| {
+        option["detail"] == detail
+    })
+    .await;
+    assert_eq!(grant(&f, 19, one).await["result"]["state"], "granted");
+    let picks = choose_options(&f, ability, &["All chats"], |option, label| {
+        option["label"] == label
+    })
+    .await;
+    assert_eq!(grant(&f, 20, picks).await["result"]["state"], "granted");
+    let reports = pending(&f);
+    let [on, given] = reports.as_slice() else {
+        panic!("expected an initial grant and one widening, got {reports:?}")
+    };
+    assert_eq!(
+        *on,
+        expected(
+            on,
+            "ability_on",
+            "given_at_ms",
+            &[(ability, "Messages: 1 chat")]
+        )
+    );
+    assert_eq!(
+        *given,
+        expected(
+            given,
+            "ability_widened",
+            "given_at_ms",
+            &[(ability, "Messages: All chats")]
+        )
+    );
+    let bytes = queue_bytes(&f);
+    assert!(!bytes.contains(address));
+    assert!(!bytes.contains("Ava Synthetic"));
+}
+
+async fn sent_reduction(f: &Fixture, ability: &str, label: &str) -> String {
+    let peer = ScriptedCingulate::new();
+    peer.report_features(Some(CingulateFeatures {
+        history_removals: Some(true),
+        history_given: Some(false),
+        ..Default::default()
+    }));
+    let (called, started) = tokio::sync::oneshot::channel();
+    let (answer, reply) = tokio::sync::oneshot::channel();
+    peer.then(
+        PERMISSIONS_REPORT_REMOVED,
+        Reply::Controlled { called, reply },
+    );
+    let desk = ConsentDesk::new(Arc::new(peer.clone()));
+    let history = &f.planes.consent_drain.history;
+    let calls = tokio::time::timeout(HANG_GUARD, async {
+        tokio::select! {
+            () = history.keep_sending(&desk) => unreachable!(),
+            started = started => {
+                started.unwrap();
+                peer.calls()
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(answer);
+    let [(method, params)] = calls.as_slice() else {
+        panic!("expected one removal report, got {calls:?}");
+    };
+    assert_eq!(method, PERMISSIONS_REPORT_REMOVED);
+    assert_eq!(
+        params,
+        &json!({
+            "by":{"place":"this_computer","verified":true},
+            "id":params["id"].as_str().unwrap(),
+            "pressed":"ability_reduced",
+            "removed_at_ms":params["removed_at_ms"].as_u64().unwrap(),
+            "rows":[{"id":ability,"scope_label":label,"holder":{"kind":"agent","agent_id":AGENT}}],
+            "scope":"this_computer",
+        })
+    );
+    let body = String::from_utf8(wire::envelope(method, params.clone())).unwrap();
+    assert!(
+        body.contains(&format!("\"scope_label\":\"{label}\"")),
+        "{body}"
+    );
+    body
 }
 
 #[tokio::test]
@@ -92,7 +461,7 @@ async fn switching_off_reports_the_title_once_and_never_claims_an_earlier_check(
     let f = choices_fixture();
     let picked = choose(&f, ABILITY, &["Work"]).await;
     assert_eq!(grant(&f, 20, picked).await["result"]["state"], "granted");
-    assert!(pending(&f).is_empty());
+    assert_eq!(labels(&f), ["Calendar: 1 calendar"]);
     let reads = f.source_calls.load(Ordering::SeqCst);
     for _ in 0..2 {
         assert_eq!(
@@ -101,14 +470,17 @@ async fn switching_off_reports_the_title_once_and_never_claims_an_earlier_check(
         );
     }
     let reports = pending(&f);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0]["pressed"], "ability_off");
-    assert_eq!(reports[0]["scope"], "this_computer");
+    let [off, on] = reports.as_slice() else {
+        panic!("expected one off and one on report")
+    };
+    assert_eq!(on["pressed"], "ability_on");
+    assert_eq!(off["pressed"], "ability_off");
+    assert_eq!(off["scope"], "this_computer");
     assert_eq!(
-        reports[0]["rows"],
+        off["rows"],
         json!([{"id":ABILITY,"scope_label":"Calendar","holder":{"kind":"agent","agent_id":AGENT}}])
     );
-    assert_eq!(reports[0]["by"], json!({"place":"this_computer"}));
+    assert_eq!(off["by"], json!({"place":"this_computer"}));
     assert_eq!(f.source_calls.load(Ordering::SeqCst), reads);
 }
 
@@ -130,11 +502,6 @@ async fn fewer_calendar_picks_name_only_removed_picks_including_a_count_for_miss
             &["Family"][..],
             "Calendar: 2 calendars",
         ),
-        (
-            &["kept", "work"][..],
-            &["Family", "New"][..],
-            "Calendar: Work",
-        ),
     ] {
         let f = choices_fixture();
         f.seed(true, before);
@@ -147,16 +514,30 @@ async fn fewer_calendar_picks_name_only_removed_picks_including_a_count_for_miss
             report["by"],
             json!({"place":"this_computer","verified":true})
         );
+        sent_reduction(&f, ABILITY, expected).await;
     }
 }
 
 #[tokio::test]
-async fn retaining_all_picks_and_adding_one_saves_no_report() {
+async fn retaining_all_picks_and_adding_one_reports_only_the_whole_given_scope() {
     let f = choices_fixture();
     f.seed(true, &["kept"]);
     let picks = choose(&f, ABILITY, &["Family", "Work"]).await;
     assert_eq!(grant(&f, 20, picks).await["result"]["state"], "granted");
-    assert!(pending(&f).is_empty());
+    let reports = pending(&f);
+    let [given] = reports.as_slice() else {
+        panic!("expected one given report")
+    };
+    assert_eq!(
+        *given,
+        expected(
+            given,
+            "ability_widened",
+            "given_at_ms",
+            &[(ABILITY, "Calendar: 2 calendars")]
+        )
+    );
+    assert_calls(&f, &[(PERMISSIONS_REPORT_GIVEN, given.clone())]).await;
 }
 
 #[tokio::test]
@@ -175,7 +556,7 @@ async fn dropping_the_right_to_act_is_reported_with_unchanged_picks() {
 }
 
 #[tokio::test]
-async fn a_batch_sends_one_report_for_each_narrowed_ability_in_request_order() {
+async fn a_batch_groups_all_narrowed_abilities_in_one_removal_in_request_order() {
     let f = choices_fixture();
     let reminders = grant_items::REMINDERS;
     let first = choose(&f, ABILITY, &["Family", "Work"]).await;
@@ -187,7 +568,10 @@ async fn a_batch_sends_one_report_for_each_narrowed_ability_in_request_order() {
             .len(),
         2
     );
-    assert!(pending(&f).is_empty());
+    assert_eq!(
+        labels(&f),
+        ["Calendar: 2 calendars", "Reminders: 2 reminder lists"]
+    );
     let first = choose(&f, ABILITY, &["Family"]).await;
     let second = choose(&f, reminders, &["Family"]).await;
     assert_eq!(
@@ -197,10 +581,31 @@ async fn a_batch_sends_one_report_for_each_narrowed_ability_in_request_order() {
             .len(),
         2
     );
-    assert_eq!(labels(&f), ["Reminders: Home", "Calendar: Work"]);
-    assert!(pending(&f)
-        .iter()
-        .all(|report| report["by"]["verified"] == true));
+    let reports = pending(&f);
+    let [given, removed] = reports.as_slice() else {
+        panic!("expected one report per Save")
+    };
+    assert_eq!(
+        *given,
+        expected(
+            given,
+            "ability_changed",
+            "given_at_ms",
+            &[
+                (ABILITY, "Calendar: 2 calendars"),
+                (reminders, "Reminders: 2 reminder lists")
+            ]
+        )
+    );
+    assert_eq!(
+        *removed,
+        expected(
+            removed,
+            "ability_reduced",
+            "removed_at_ms",
+            &[(reminders, "Reminders: Home"), (ABILITY, "Calendar: Work")]
+        )
+    );
 }
 
 #[tokio::test]
@@ -287,6 +692,74 @@ async fn the_revoke_reply_does_not_wait_for_approvals_to_answer() {
     answer.send(json!({"recorded":true})).unwrap();
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn a_save_replies_before_approvals_can_acknowledge_the_given_report() {
+    let f = choices_fixture();
+    let picks = choose(&f, ABILITY, &["Work"]).await;
+    let reads = f.source_calls.load(Ordering::SeqCst);
+    let peer = ScriptedCingulate::new();
+    peer.report_features(Some(CingulateFeatures {
+        history_given: Some(true),
+        history_removals: Some(false),
+        ..Default::default()
+    }));
+    let (called, started) = tokio::sync::oneshot::channel();
+    let (answer, reply) = tokio::sync::oneshot::channel();
+    peer.then(
+        PERMISSIONS_REPORT_GIVEN,
+        Reply::Controlled { called, reply },
+    );
+    let desk = ConsentDesk::new(Arc::new(peer.clone()));
+    let planes = f.planes.clone();
+    let worker =
+        tokio::spawn(async move { planes.consent_drain.history.keep_sending(&desk).await });
+    let reply = tokio::time::timeout(HANG_GUARD, async {
+        let (response, started) = tokio::join!(grant(&f, 20, picks), started);
+        started.unwrap();
+        response
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply, json!({"result":{"state":"granted"}}));
+    // Both the check and the recheck read status and choices once.
+    assert_eq!(f.source_calls.load(Ordering::SeqCst), reads + 4);
+    let calls = peer.calls();
+    let [(method, given)] = calls.as_slice() else {
+        panic!("expected one history call")
+    };
+    assert_eq!(method, PERMISSIONS_REPORT_GIVEN);
+    assert_eq!(
+        *given,
+        expected(
+            given,
+            "ability_on",
+            "given_at_ms",
+            &[(ABILITY, "Calendar: 1 calendar")]
+        )
+    );
+    answer.send(json!({"recorded":true})).unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn a_save_succeeds_when_the_history_file_cannot_be_written() {
+    let f = choices_fixture();
+    fs::write(f.home.path().join("removal-reports"), "not a directory").unwrap();
+    let picks = choose(&f, ABILITY, &["Work"]).await;
+    assert_eq!(
+        grant(&f, 20, picks).await,
+        json!({"result":{"state":"granted"}})
+    );
+    assert!(f.store().snapshot(AGENT, ABILITY).unwrap().row.is_some());
+    assert_eq!(labels(&f), ["Calendar: 1 calendar"]);
+    assert!(!f
+        .home
+        .path()
+        .join("removal-reports/save-presses.json")
+        .exists());
 }
 
 #[tokio::test]

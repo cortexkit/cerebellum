@@ -272,13 +272,18 @@ impl Mail for Desk {
     }
 
     fn sleep(&self, time: Duration) {
-        if !*self.stands_still.lock().unwrap() {
+        let paused = *self.stands_still.lock().unwrap();
+        if !paused {
             self.pass(time);
         }
         if let Some(on_sleep) = &*self.on_sleep.lock().unwrap() {
             on_sleep(self.clock());
         }
-        std::thread::yield_now();
+        // Only a frozen clock needs another thread to make progress. Yielding
+        // for every simulated second of a day can exhaust the test's one-minute timeout.
+        if paused {
+            std::thread::yield_now();
+        }
     }
 
     fn clock(&self) -> Duration {

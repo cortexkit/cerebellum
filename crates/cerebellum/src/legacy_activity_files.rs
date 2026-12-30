@@ -65,8 +65,12 @@ fn seed(module: &Path, export: &str) -> bool {
             .join("journal")
             .join(crate::deleted_fonso::ENDED_FILE),
     );
-    let signed_in = crate::browser_signed_in::SignedInDomains::at_browser_root(&browser)
-        .with_ended_agents(ended.agents());
+    let signed_in = crate::browser_signed_in::SignedInDomains::at_browser_root(
+        &browser,
+        #[cfg(target_os = "macos")]
+        |directory| crate::profile::managed::backup::protect_at(directory).is_ok(),
+    )
+    .with_ended_agents(ended.agents());
     signed_in.migrate_legacy(export, profiles).is_ok()
 }
 

@@ -2233,11 +2233,18 @@ async fn an_unsupported_platform_refuses_before_touching_anything() {
         outcome.reply,
         json!({
             "outcome": "capture_unsupported_on_platform",
-            "remedy": "run the capture on macOS, the only platform whose backup exclusion this module can prove",
+            "remedy": "Save the sign-in on macOS or Windows.",
         })
     );
     crate::browser::validate_browser_result(crate::management::CAPTURE_LOGIN, &outcome.reply)
         .unwrap();
+    let encoded = crate::tool_result::encode(outcome.reply).unwrap();
+    let result: Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(result["errorCode"], "capture_unsupported_on_platform");
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Save the sign-in on macOS or Windows."));
     assert!(question.is_none());
     assert!(fixture.fs.contents().is_empty());
     assert!(!fixture.events.contains_prefix("tmutil"));

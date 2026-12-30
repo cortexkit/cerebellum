@@ -174,9 +174,6 @@ fn accessibility_read_timeout(settle_interval_ms: u32) -> Result<Duration, Drive
     <MacOs26PlatformDriver as PlatformDriver>::bounded_duration(u64::from(settle_interval_ms))
 }
 
-/// Bound on the window-server read each per-event routing decision makes.
-const WINDOW_LIST_READ_TIMEOUT: Duration = Duration::from_millis(1_000);
-
 /// Deliver one neutral synthetic action to the granted process generation.
 ///
 /// Split from `dispatch_per_pid` so a test can drive it against a recording
@@ -1274,7 +1271,7 @@ fn dispatch_synthetic_globally(
                 )
             })?,
     };
-    let mut identity_transport = MacOsPerProcessEventTransport::new(WINDOW_LIST_READ_TIMEOUT);
+    let mut identity_transport = MacOsPerProcessEventTransport::new();
     let sequence = post_global_sequence(steps, cancelled, |index, event, recovery| {
         if event.is_none() && index > 0 {
             // Wait out the inter-post interval ON the tap, not beside it: a
@@ -2156,9 +2153,9 @@ impl PlatformDriver for MacOs26PlatformDriver {
             request.action,
             SyntheticAction::TypeText { .. } | SyntheticAction::KeyCombination { .. }
         ) {
-            MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT)
+            MacOsPerProcessEventTransport::for_keyboard()
         } else {
-            MacOsPerProcessEventTransport::new(WINDOW_LIST_READ_TIMEOUT)
+            MacOsPerProcessEventTransport::new()
         };
         let keys = Keys::new(&request.action, self.keyboard_layout_reader.as_ref())?;
         let mut guard = self.typed_text_guard.0.take();
@@ -2181,9 +2178,9 @@ impl PlatformDriver for MacOs26PlatformDriver {
             action,
             SyntheticAction::TypeText { .. } | SyntheticAction::KeyCombination { .. }
         ) {
-            MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT)
+            MacOsPerProcessEventTransport::for_keyboard()
         } else {
-            MacOsPerProcessEventTransport::new(WINDOW_LIST_READ_TIMEOUT)
+            MacOsPerProcessEventTransport::new()
         };
         release_held_to_pid(target, action, &mut transport)
     }
@@ -2264,7 +2261,7 @@ impl PlatformDriver for MacOs26PlatformDriver {
                 units: vec![Some(super::macos_synthetic::synthetic_event_steps(
                     &request.synthetic.action,
                 )?)],
-                transport: MacOsPerProcessEventTransport::new(WINDOW_LIST_READ_TIMEOUT),
+                transport: MacOsPerProcessEventTransport::new(),
                 visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
                 pointer: Some(MacPointerUnit {
                     guard,
@@ -2404,7 +2401,7 @@ impl PlatformDriver for MacOs26PlatformDriver {
                 start_time_micros,
             },
             units,
-            transport: MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT),
+            transport: MacOsPerProcessEventTransport::for_keyboard(),
             visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
             pointer: None,
             keys: Some(keys),
@@ -2474,7 +2471,7 @@ impl PlatformDriver for MacOs26PlatformDriver {
                 start_time_micros: generation,
             },
             units: Vec::new(),
-            transport: MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT),
+            transport: MacOsPerProcessEventTransport::for_keyboard(),
             visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
             pointer: None,
             keys: None,
@@ -2738,7 +2735,7 @@ mod tests {
                 start_time_micros: 1,
             },
             units: Vec::new(),
-            transport: MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT),
+            transport: MacOsPerProcessEventTransport::for_keyboard(),
             visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
             pointer: None,
             keys: None,
@@ -2772,7 +2769,7 @@ mod tests {
                 start_time_micros: 1,
             },
             units: Vec::new(),
-            transport: MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT),
+            transport: MacOsPerProcessEventTransport::for_keyboard(),
             visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
             pointer: None,
             keys: None,

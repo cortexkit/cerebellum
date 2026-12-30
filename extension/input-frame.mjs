@@ -1,4 +1,5 @@
 import { bounded, Refusal } from "./errors.mjs";
+import { EDIT_TEXT_METHOD } from "./edit-text.mjs";
 import { CONFIRM_KEY, CONFIRM_TAB_FOCUS, HAS_FOCUS, LINE_BREAK_FOCUS, RANGE_DOWN_FOCUS, WATCH_KEY } from "./runtime-functions.mjs";
 import typeClearState from "./type-clear.mjs";
 
@@ -48,7 +49,7 @@ async function readFrameFocus(frames, { frame, target }, command, backendNodeId,
 
 export const FOCUS_EMULATION = "Emulation.setFocusEmulationEnabled";
 export const FRAME_INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent"]);
-export const isMarkedInput = method => FRAME_INPUT_METHODS.has(method) || method === "Input.insertText";
+export const isMarkedInput = method => FRAME_INPUT_METHODS.has(method) || method === "Input.insertText" || method === EDIT_TEXT_METHOD;
 export const isCharInput = ({ method, params }) => method === "Input.dispatchKeyEvent" && params.type === "char";
 export const isNeutralEditorKey = params => params.type === "rawKeyDown" && params.key === "Unidentified"
   && Array.isArray(params.commands) && params.commands.length === 1
@@ -73,6 +74,7 @@ const deletion = direction => ["Content", "Word", "SoftLine", "HardLine"].map(un
 export function expectedInput(command, point, rangeCanStepDown = false) {
   const { method, params } = command;
   if (method === "Input.insertText") return { expectations: [] };
+  if (method === EDIT_TEXT_METHOD) return { expectations: [], edit: true };
   if (method === "Input.dispatchKeyEvent") {
     const { type, code } = params;
     if (isNeutralEditorKey(params)) {

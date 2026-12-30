@@ -174,7 +174,7 @@ impl ProductionLaunchService {
         if !crate::custody::arguments_are_quarantinable(&argument_text) {
             return Err(json!({"outcome": "internal_failure", "stage": "argument_quarantine"}));
         }
-        let (environment, crash_reports) = control_launch::prepare_launch_environment(
+        let (environment, crash_reports) = control_launch::prepare_launch(
             &profile_directory,
             executable.attempt(),
             &mut arguments,

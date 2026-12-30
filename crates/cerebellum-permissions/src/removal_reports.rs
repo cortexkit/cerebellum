@@ -1,4 +1,4 @@
-//! Reports that an explicit settings press took away a permission on this computer.
+//! History of explicit settings presses that changed an ability on this computer.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,12 +6,20 @@ use tokio::sync::Notify;
 
 use crate::cingulate_client::{
     desk::ConsentDesk,
-    route::CallError,
-    wire::{RefusalCode, PERMISSIONS_REPORT_REMOVED},
+    features::CingulateFeatures,
+    route::{CallError, CingulateRoute},
+    wire::{RefusalCode, PERMISSIONS_REPORT_GIVEN, PERMISSIONS_REPORT_REMOVED},
 };
 
+mod presses;
 mod store;
+use presses::Presses;
+use presses::SavePress;
+pub use presses::{SavePressed, SaveRows};
 use store::Store;
+
+const MESSAGES_ABILITY: &str = "@cortexkit/ability-messages";
+const MESSAGES_TITLE: &str = "Messages";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +71,19 @@ struct Row {
     holder: Holder,
 }
 
+impl Row {
+    fn new(agent_id: &str, ability: &str, scope_label: String) -> Self {
+        Self {
+            id: ability.into(),
+            scope_label,
+            holder: Holder {
+                kind: HolderKind::Agent,
+                agent_id: agent_id.into(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Report {
     id: String,
@@ -97,14 +118,7 @@ impl Report {
             removed_at_ms,
             pressed,
             by: by.known().then_some(by),
-            rows: [Row {
-                id: ability.into(),
-                scope_label,
-                holder: Holder {
-                    kind: HolderKind::Agent,
-                    agent_id: agent_id.into(),
-                },
-            }],
+            rows: [Row::new(agent_id, ability, scope_label)],
         })
     }
 
@@ -113,11 +127,31 @@ impl Report {
         params["scope"] = Value::from("this_computer");
         params
     }
+
+    fn redact_legacy_reduction(&mut self) -> bool {
+        // Switching an ability off never recorded individual choices.
+        if !matches!(self.pressed, Pressed::AbilityReduced) {
+            return false;
+        }
+        // Only a built-in ID proves which store the old ability could read.
+        // A Catalog ability may have changed or disappeared since the press.
+        let [row] = &mut self.rows;
+        let label = if row.id == MESSAGES_ABILITY {
+            MESSAGES_TITLE
+        } else if crate::ability_catalog::reconcile::builtin(&row.id) {
+            return false;
+        } else {
+            "Ability"
+        };
+        row.scope_label = label.into();
+        true
+    }
 }
 
 #[derive(Default)]
 pub struct Reports {
     store: Store,
+    presses: Presses,
     wanted: Notify,
 }
 
@@ -133,6 +167,7 @@ impl Reports {
     pub fn at(directory: &std::path::Path) -> Self {
         Self {
             store: Store::at(directory),
+            presses: Presses::at(directory),
             wanted: Notify::new(),
         }
     }
@@ -145,17 +180,38 @@ impl Reports {
         }
     }
 
+    pub fn record_save(
+        &self,
+        agent_id: &str,
+        pressed: SavePressed,
+        by: By,
+        pressed_at_ms: u64,
+        rows: SaveRows,
+    ) {
+        self.append_save(SavePress::new(agent_id, pressed, by, pressed_at_ms, rows));
+    }
+
+    fn append_save(&self, press: Option<SavePress>) {
+        if let Some(press) = press {
+            self.presses.append(press, crate::wall_clock_ms());
+            self.look();
+        }
+    }
+
     pub(crate) fn look(&self) {
         self.wanted.notify_one();
     }
 
     #[cfg(any(test, permission_fixtures))]
     pub fn pending_for_test(&self) -> Vec<Value> {
-        self.store
-            .pending(crate::wall_clock_ms())
-            .iter()
-            .map(Report::params)
-            .collect()
+        let now = crate::wall_clock_ms();
+        let mut pending: Vec<_> = self.store.pending(now).iter().map(Report::params).collect();
+        pending.extend(self.presses.pending(now).iter().flat_map(|press| {
+            Half::ORDER
+                .into_iter()
+                .filter_map(move |half| press.params(half))
+        }));
+        pending
     }
 
     pub async fn keep_sending(&self, desk: &ConsentDesk) {
@@ -167,41 +223,99 @@ impl Reports {
     }
 
     async fn send(&self, desk: &ConsentDesk, now: u64) {
-        let pending = self.store.pending(now);
-        if pending.is_empty() {
+        let legacy = self.store.pending(now);
+        let presses = self.presses.pending(now);
+        let has_removed =
+            !legacy.is_empty() || presses.iter().any(|press| press.has(Half::Removed));
+        let has_given = presses.iter().any(|press| press.has(Half::Given));
+        if !has_removed && !has_given {
             return;
         }
-        match desk.history_offer().await {
-            Some(true) => {}
-            Some(false) => return self.store.discard(),
-            None => return,
+        let catalog = desk.history_offer().await;
+        let removed = has_removed && self.may_send(Half::Removed, catalog);
+        let given = has_given && self.may_send(Half::Given, catalog);
+        if !removed && !given {
+            return;
         }
         let Ok(mut route) = desk.open_history_route().await else {
             return;
         };
         // The module can have changed between the catalog read and route open.
-        match route.features().and_then(|f| f.history_removals) {
-            Some(true) => {}
-            Some(false) => return self.store.discard(),
-            None => return,
+        let removed = removed && self.may_send(Half::Removed, route.features());
+        let given = given && self.may_send(Half::Given, route.features());
+        for press in presses {
+            for (half, offered) in [(Half::Given, given), (Half::Removed, removed)] {
+                if !offered || !self.presses.contains(&press.id, half) {
+                    continue;
+                }
+                let Some(params) = press.params(half) else {
+                    continue;
+                };
+                match deliver(&mut *route, half, params).await {
+                    Delivery::Done => self.presses.finish(&press.id, half),
+                    Delivery::RouteLost => return,
+                    Delivery::Retry => {}
+                }
+            }
         }
-        for report in pending {
-            if !self.store.contains(&report.id) {
+        for report in legacy {
+            if !removed || !self.store.contains(&report.id) {
                 continue;
             }
-            match route
-                .call(PERMISSIONS_REPORT_REMOVED, report.params())
-                .await
-            {
-                Ok(result) if result["recorded"] == true => self.store.finish(&report.id),
-                Err(CallError::Refused(refused)) if terminal(&refused.code) => {
-                    self.store.finish(&report.id);
-                }
-                // A failed route can't answer the remaining reports either.
-                Err(error) if !matches!(error, CallError::Refused(_)) => break,
-                _ => {}
+            match deliver(&mut *route, Half::Removed, report.params()).await {
+                Delivery::Done => self.store.finish(&report.id),
+                Delivery::RouteLost => return,
+                Delivery::Retry => {}
             }
         }
+    }
+
+    fn may_send(&self, half: Half, features: Option<CingulateFeatures>) -> bool {
+        match features.and_then(|features| match half {
+            Half::Given => features.history_given,
+            Half::Removed => features.history_removals,
+        }) {
+            Some(true) => true,
+            Some(false) => {
+                if half == Half::Removed {
+                    self.store.discard();
+                }
+                self.presses.discard(half);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Half {
+    Given,
+    Removed,
+}
+
+impl Half {
+    #[cfg(test)]
+    const ORDER: [Self; 2] = [Self::Given, Self::Removed];
+}
+
+enum Delivery {
+    Done,
+    Retry,
+    RouteLost,
+}
+
+async fn deliver(route: &mut dyn CingulateRoute, half: Half, params: Value) -> Delivery {
+    let method = match half {
+        Half::Given => PERMISSIONS_REPORT_GIVEN,
+        Half::Removed => PERMISSIONS_REPORT_REMOVED,
+    };
+    match route.call(method, params).await {
+        Ok(result) if result["recorded"] == true => Delivery::Done,
+        Err(CallError::Refused(refused)) if terminal(&refused.code) => Delivery::Done,
+        // A failed route can't answer the remaining reports either.
+        Err(error) if !matches!(error, CallError::Refused(_)) => Delivery::RouteLost,
+        _ => Delivery::Retry,
     }
 }
 

@@ -128,6 +128,22 @@ async fn paired_phone_and_app_grant_after_same_route_confirmation_and_revoke() {
             "{device:?}"
         );
         assert!(f.store().snapshot(AGENT, ABILITY).unwrap().row.is_some());
+        let history = f.planes.consent_drain.history.pending_for_test();
+        let [given] = history.as_slice() else {
+            panic!("expected only a given report")
+        };
+        let place = if device == PairedDevice::ProductionPhone {
+            "phone"
+        } else {
+            "paired_computer"
+        };
+        assert_eq!(
+            given["by"],
+            json!({
+                "place":place, "device":harness.split_once(':').unwrap().1, "verified":true
+            })
+        );
+        assert!(given.get("given_at_ms").is_some());
         assert_eq!(
             call(&f.planes, REVOKE, params(REVOKE)).await,
             json!({"result":{"state":"none"}})

@@ -445,7 +445,7 @@
     {
       "code": "shared_permissions_paused",
       "group": "permission",
-      "about": "Permissions shared between the person's computers don't count here until everything that you revoked has arrived, so Fonsos ask again. It ends by itself while this computer is online."
+      "about": "This computer is checking for changes to shared permissions. Until then, Fonsos ask again. If this lasts more than a few minutes, check your connection."
     },
     {
       "code": "shared_permissions_unreadable",
@@ -823,7 +823,7 @@
     {
       "code": "always_allow_emails_to",
       "as": "button",
-      "about": "The answer that sends this email and lets this Fonso send every later one from the same sender to this address without asking. The name of the Fonso can be missing. \"where\" is \"this_computer\" if it counts on this one only although the person has others.",
+      "about": "This answer sends the email and lets this Fonso send new emails from the same sender address to this exact recipient without asking. It does not cover replies. The Fonso's name can be missing. With this_computer the permission applies only here.",
       "values": [
         {
           "name": "address",
@@ -1044,7 +1044,7 @@
     {
       "code": "ask_to_clear_the_record",
       "as": "sentence",
-      "about": "The question whether to forget that the last Fonso browser may still be running, so that a new one can open."
+      "about": "Asks whether to clear the record that says the last Fonso browser may still be running. This keeps the browser profile and its sign-ins."
     },
     {
       "code": "ask_to_copy_login",
@@ -1239,7 +1239,7 @@
     {
       "code": "clear_it",
       "as": "button",
-      "about": "The answer that forgets the last Fonso browser, so that a new one can open."
+      "about": "This answer clears the last browser launch record after another check that the browser has closed. It keeps the profile and sign-ins."
     },
     {
       "code": "commands",
@@ -1642,7 +1642,7 @@
     {
       "code": "permission_catching_up",
       "as": "sentence",
-      "about": "On the Permissions page, below a permission that counts on several computers: it doesn't count yet, because this computer still catches up with the others."
+      "about": "On the Permissions page, below a shared permission that is on hold while this computer checks for changes."
     },
     {
       "code": "privacy",
@@ -1867,7 +1867,7 @@
     {
       "code": "terminal_runs_commands",
       "as": "sentence",
-      "about": "What using a terminal means, on the card of a terminal and of the whole computer. Without a name it's any Fonso.",
+      "about": "The warning on a terminal or whole-computer card. It always refers to the Fonso asking for access, even if its name is missing.",
       "values": [
         {
           "name": "fonso",

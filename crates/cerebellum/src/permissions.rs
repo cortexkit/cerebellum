@@ -23,6 +23,10 @@ use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
 mod labels;
 use labels::{list_reply, note_paused, website_labels, with_labels};
+#[cfg(windows)]
+mod windows_names;
+#[cfg(windows)]
+pub(crate) use windows_names::verified_windows_names;
 
 pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
@@ -443,7 +447,7 @@ async fn app_names(planes: &Planes, rows: &[AgentGrant]) -> BTreeMap<StoredApp, 
         return BTreeMap::new();
     }
     let management = Arc::clone(&planes.management);
-    tokio::task::spawn_blocking(move || management.apps.names_of_running(apps))
+    tokio::task::spawn_blocking(move || management.apps.names_for_permissions(apps))
         .await
         .unwrap_or_default()
 }
@@ -627,8 +631,8 @@ fn describe(row: &AgentGrant, app_names: &BTreeMap<StoredApp, String>) -> Value 
     let holder = describe_holder(&row.holder);
     let (scope, subject, label) = match &row.subject {
         GrantSubject::App(bundle) => {
-            // The running name is easier to recognise, but the application
-            // chooses it. The scope always says which application is meant.
+            // A name is easier to recognise. The details keep the exact code
+            // the permission names, regardless of the title shown.
             let name = stored_app(row).and_then(|app| app_names.get(&app));
             (
                 "app",

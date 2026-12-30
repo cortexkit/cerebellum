@@ -3,6 +3,7 @@ use super::*;
 pub(crate) mod ability_access;
 pub(crate) mod browser_detect;
 pub(crate) mod operator_confirmation;
+pub(super) mod permission_request;
 mod permission_status;
 #[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
 #[cfg_attr(
@@ -20,7 +21,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || crate::fleet_permissions_route::is_operation(name)
         || ability_access::is_operation(name)
         || name == management::DETECT_BROWSER
-        || name == permission_status::METHOD
+        || is_permission_checklist_operation(name)
         || is_permission_windows(name)
         || matches!(
             name,
@@ -36,6 +37,10 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         )
         || (matches!(name, management::PRESENT | management::RESUME)
             && browser::has_wire_dispatch_route(name))
+}
+
+fn is_permission_checklist_operation(name: &str) -> bool {
+    matches!(name, permission_status::METHOD | permission_request::METHOD)
 }
 
 /// Whether this build serves the list of open permission windows, and `name`
@@ -272,6 +277,9 @@ pub(super) async fn handle_management_request_observed(
     }
     if method == Some(permission_status::METHOD) {
         return Box::pin(permission_status::serve(&frame, writer, facts, planes)).await;
+    }
+    if method == Some(permission_request::METHOD) {
+        return Box::pin(permission_request::serve(&frame, writer, facts, planes)).await;
     }
     #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
     if method == Some(permission_windows::METHOD) {

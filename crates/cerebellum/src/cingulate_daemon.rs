@@ -602,6 +602,7 @@ mod tests {
                         option_grant: false,
                         own_cards: false,
                         history_removals: Some(false),
+                        history_given: Some(false),
                         card_words: false,
                     }),
                     "answer-uptime-only" => test_answer_uptime(),
@@ -640,6 +641,8 @@ mod tests {
                 .map(|expected: CingulateFeatures| CingulateFeatures {
                     // Only an entry of Approvals can say no to it.
                     history_removals: (!matches!(mode, "no-cingulate-entry" | "other-module"))
+                        .then_some(false),
+                    history_given: (!matches!(mode, "no-cingulate-entry" | "other-module"))
                         .then_some(false),
                     ..expected
                 }),

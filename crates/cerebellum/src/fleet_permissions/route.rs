@@ -1,4 +1,4 @@
-//! The three calls that Connected Devices makes to this module.
+//! The calls that Connected Devices makes to this module.
 //!
 //! Each reply stands in `{"result": ...}`. Connected Devices takes a bare one for a
 //! refusal.
@@ -7,6 +7,7 @@
 //! | --- | --- |
 //! | `fleet.record_deliver {container_b64url}` | `{}` once the record is saved and in force, and also for one that can never count here. The answer about the record is reported separately. |
 //! | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`: the records as they came, for a hub that lost them. |
+//! | `fleet.recovery_inventory {hold, fleet_id, snapshot?, cursor?}` | `{snapshot, containers_b64url: [...], next_cursor?, to_sign}`: a consistent inventory taken during the named hold. |
 //! | `fleet.records_caught_up {through, fleet_id, request?}` | `{}`. Every removal and every "Don't allow" was delivered, so the pause after a restore ends. The reply is the same when the call comes too early and ends no pause, see [`crate::agent_grants::AgentGrants::shared_caught_up`]. |
 //!
 //! Only `reserved:callosum` may call them, on the route that it opens for itself.
@@ -17,8 +18,10 @@
 //!
 //! | Code | Meaning |
 //! | --- | --- |
-//! | `no_current_fleet` | This computer is in no group of computers, so nothing is shared with it. All three calls are refused with this one on a computer without paired computers. |
+//! | `no_current_fleet` | This computer is in no group of computers, so nothing is shared with it. |
 //! | `fleet_mismatch` | The record belongs to another group than this computer's. |
+//! | `hold_unknown` | The recovery hold or its fleet does not match the book. |
+//! | `snapshot_changed` | The inventory changed. Start again without a snapshot or cursor. |
 //! | `record_unsettled` | Another record with this id still waits for its check. |
 //! | `state_full` | There is no room for another record. What counted before still counts. |
 //! | `connected_devices_unavailable` | It isn't known yet which computer this is, because the key book hasn't come yet. |
@@ -33,11 +36,13 @@ use serde_json::{json, Map, Value};
 use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
-use crate::fleet_permissions::operations::{CAUGHT_UP, DELIVER, HELD};
+use crate::fleet_permissions::operations::{
+    InventoryRequest, CAUGHT_UP, DELIVER, HELD, RECOVERY_INVENTORY,
+};
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
 
 pub(crate) fn is_operation(method: &str) -> bool {
-    matches!(method, DELIVER | HELD | CAUGHT_UP)
+    matches!(method, DELIVER | HELD | RECOVERY_INVENTORY | CAUGHT_UP)
 }
 
 /// Whether a question to Connected Devices can have this name, as its contract limits it.
@@ -64,8 +69,8 @@ pub(crate) fn is_carrier(facts: &AcceptedBindFacts) -> bool {
             if module_id == cerebellum_core::identity::PAIRED_DEVICE_CARRIER)
 }
 
-/// Serve everything that comes over the carrier's own route. It may call only
-/// these three, and none of them applies a consent answer or touches a session.
+/// Serve the fleet operations on the carrier's own route. None applies a consent
+/// answer or touches a session.
 pub(crate) async fn handle(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
@@ -114,6 +119,19 @@ pub(crate) async fn handle(
                 }
                 reply
             })
+        }
+        RECOVERY_INVENTORY => {
+            let request = match InventoryRequest::parse(params) {
+                Ok(request) => request,
+                Err(field) => return invalid(writer, route, field).await,
+            };
+            match grants.recovery_inventory(request).await {
+                Ok(reply) => Ok(reply),
+                Err(problem) => {
+                    let (code, message) = problem.wire_error();
+                    return refuse(writer, route, code, message).await;
+                }
+            }
         }
         _ => {
             let Some(through) = params.get("through").and_then(Value::as_u64) else {

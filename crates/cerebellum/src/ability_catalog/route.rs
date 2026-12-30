@@ -144,10 +144,13 @@ pub(crate) fn decode_response(method: &str, body: &[u8]) -> Result<Value, CallEr
         result: Value,
     }
 
-    if method == METHOD || method == crate::deleted_fonso::RESOLVE {
-        // Check before parsing into Value, which would let the last `waiting`
-        // or `status` field hide an earlier, contradictory value. Require a named result:
-        // a derived struct would also accept a positional array.
+    if matches!(
+        method,
+        METHOD | crate::deleted_fonso::RESOLVE | "catalog.install_generation"
+    ) {
+        // Check before parsing into Value, which would let the last `waiting`,
+        // `status` or `active` field hide an earlier, contradictory value.
+        // Require a named result; a derived struct also accepts a positional array.
         let mut unique = parse_json_with_unique_members(body).map_err(|_| CallError::Transport)?;
         return unique
             .as_object_mut()
@@ -182,6 +185,26 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn installation_requires_one_unambiguous_named_result() {
+        const INSTALL: &str = "catalog.install_generation";
+        let valid = br#"{"result":{"generation":2,"active":null,"ready":[],"locked":[]}}"#;
+        assert_eq!(
+            route_call(INSTALL, valid).await,
+            Ok(json!({"generation":2,"active":null,"ready":[],"locked":[]}))
+        );
+        for ambiguous in [
+            br#"[{"generation":2,"active":null,"ready":[],"locked":[]}]"#.as_slice(),
+            br#"{"result":{},"result":{"generation":2,"active":null,"ready":[],"locked":[]}}"#,
+            br#"{"result":{"generation":2,"active":{},"active":null,"ready":[],"locked":[]}}"#,
+        ] {
+            assert_eq!(
+                route_call(INSTALL, ambiguous).await,
+                Err(CallError::Transport)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn waiting_route_rejects_conflicting_duplicate_waiting_members() {
         let body = br#"{"result":{"agent_id":"agent-x","waiting":true,"waiting":false}}"#;
         assert_eq!(waiting_call(body).await, Err(CallError::Transport));
@@ -199,6 +222,10 @@ mod tests {
     }
 
     async fn waiting_call(body: &[u8]) -> Result<Value, CallError> {
+        route_call(METHOD, body).await
+    }
+
+    async fn route_call(method: &'static str, body: &[u8]) -> Result<Value, CallError> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut route = DaemonRoute {
             stream: TcpStream::connect(listener.local_addr().unwrap())
@@ -223,10 +250,15 @@ mod tests {
             write_frame(&mut stream, &reply).await.unwrap();
         };
         let (reply, ()) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-            tokio::join!(route.call(METHOD, json!({"agent_id":"agent-x"})), serve)
+            let params = if method == METHOD {
+                json!({"agent_id":"agent-x"})
+            } else {
+                json!({})
+            };
+            tokio::join!(route.call(method, params), serve)
         })
         .await
-        .expect("the loopback waiting check finished");
+        .expect("the loopback route check finished");
         reply
     }
 }

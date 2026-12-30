@@ -51,7 +51,6 @@ fn live_accessibility_tree_probe_runs_or_names_why_it_skipped() {
     use cerebellum_computer::platform::{
         native, AccessibilityTreeRequest, MacOs26PlatformDriver, PlatformDriver,
     };
-    use std::time::Duration;
 
     if let Some(reason) = cerebellum_macos::test_support::accessibility_skip_reason(
         cerebellum_macos::accessibility_is_permitted,
@@ -68,7 +67,7 @@ fn live_accessibility_tree_probe_runs_or_names_why_it_skipped() {
         return;
     }
 
-    let Some(target) = native::grant_for_pid(std::process::id(), Duration::from_millis(500)) else {
+    let Some(target) = native::grant_for_pid(std::process::id()) else {
         eprintln!(
             "SKIP: the test process has no currently enumerable window, so no complete process grant can be constructed"
         );

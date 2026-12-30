@@ -405,7 +405,8 @@ fn login_notice(object: &Map<String, Value>) -> Option<String> {
         "expired" | "handoff_expired" => format!("The sign-in window on {origin} expired before a login was seen. Call present again if still needed."),
         "handoff_interrupted" => format!("The sign-in handoff on {origin} ended early: its window was closed, or Browser and Computer Use restarted. Navigate to the page to see whether the person is signed in. If not, call present again."),
         "captured" => format!("Sign-in on {origin} was captured in the vault. Continue with the authenticated request."),
-        "session_invalid" => format!("The captured sign-in on {origin} could not be verified. Call capture_login again."),
+        // A closed window and a failed verification both produce `session_invalid`.
+        "session_invalid" => format!("Sign-in on {origin} was not verified, so nothing was saved. The window may have closed before sign-in finished. Ask the person before trying again."),
         "closed_by_caller" => format!("The sign-in handoff on {origin} was closed by the caller."),
         _ => return None,
     })

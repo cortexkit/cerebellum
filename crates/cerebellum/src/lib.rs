@@ -187,7 +187,7 @@ pub use computer_capability::keyboard_layout::{
 };
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use permission_setup::restart::preflight_entry;
+pub use permission_setup::restart::{preflight_entry, screen_request_entry};
 mod permissions;
 mod private_content;
 #[cfg(test)]
@@ -2018,6 +2018,13 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     #[cfg(all(target_os = "macos", any(app_commands_reviewed, mail_address_reviewed)))]
     cerebellum_macos::apple_mail::open_events_for_module();
     record_private_state_tightening();
+    // The liveness lock has already created the browser directory. Mark it
+    // even if Chrome isn't configured. A failed check must not stop recovery
+    // or desktop use; browser writes check their own directory again.
+    #[cfg(target_os = "macos")]
+    let _ = profile::managed::backup::protect_at(
+        &cerebellum_core::format_floor::module_directory(&data_home).join("browser"),
+    );
     record_engram_catalog_write();
     take_over_restored_data();
     legacy_activity_files::retire(&data_home);
@@ -2109,6 +2116,8 @@ struct ShutdownTeardown(Arc<ShutdownTeardownState>);
 
 struct ShutdownTeardownState {
     browser_resumes: Arc<browser_held::Tasks>,
+    #[cfg(any(target_os = "macos", test))]
+    permission_requests: Option<Arc<management_dispatch::permission_request::Tasks>>,
     cursor: Option<computer_capability::cursor::Coordinator>,
     booked_keys: Option<computer_capability::BookedKeys>,
     user_browser: user_browser_bridge::UserBrowserBridge,
@@ -2143,6 +2152,8 @@ impl ShutdownTeardown {
         let (finished, _) = tokio::sync::watch::channel(false);
         Self(Arc::new(ShutdownTeardownState {
             browser_resumes: Arc::clone(&planes.browser_resumes),
+            #[cfg(any(target_os = "macos", test))]
+            permission_requests: planes.permission_requests.clone(),
             cursor,
             booked_keys: planes_booked_keys(planes),
             user_browser: planes.user_browser.clone(),
@@ -2193,6 +2204,12 @@ impl ShutdownTeardown {
                     }
                 });
                 let resumes = finished.0.browser_resumes.stop_and_join(resume_deadline);
+                let permission_requests = async {
+                    #[cfg(any(target_os = "macos", test))]
+                    if let Some(tasks) = &finished.0.permission_requests {
+                        tasks.stop_and_join().await;
+                    }
+                };
                 // The last chance to release a key an action left down. It gets
                 // the time that browser operations get to finish.
                 let keys = async {
@@ -2201,7 +2218,7 @@ impl ShutdownTeardown {
                             .await;
                     }
                 };
-                let _ = tokio::join!(browser, resumes, keys);
+                let _ = tokio::join!(browser, resumes, keys, permission_requests);
                 let grants = Arc::clone(&finished.0.agent_grants);
                 let _ =
                     tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;

@@ -872,7 +872,7 @@ phrases! {
         "The answer that lets a Fonso use every app but terminals, the mouse and the keyboard until the person takes it back.":
         "Always allow the whole computer, except terminals",
     AlwaysAllowEmailsTo { fonso: Option<Fonso>, address: Name, r#where: Where } = "always_allow_emails_to", BUTTON,
-        "The answer that sends this email and lets this Fonso send every later one from the same sender to this address without asking. The name of the Fonso can be missing. \"where\" is \"this_computer\" if it counts on this one only although the person has others.":
+        "This answer sends the email and lets this Fonso send new emails from the same sender address to this exact recipient without asking. It does not cover replies. The Fonso's name can be missing. With this_computer the permission applies only here.":
         format!(
             "Send, and always allow {} to email {address}{}",
             fonso.as_ref().map_or("this Fonso", |fonso| &fonso.name),
@@ -928,7 +928,7 @@ phrases! {
             SiteAccess::Full => website_question(browser, "allow Full site access", true, public),
         },
     AskToClearTheRecord = "ask_to_clear_the_record", SENTENCE,
-        "The question whether to forget that the last Fonso browser may still be running, so that a new one can open.":
+        "Asks whether to clear the record that says the last Fonso browser may still be running. This keeps the browser profile and its sign-ins.":
         "Forget the last Fonso browser, so that a new one can open?",
     AskToCopyLogin { site: Name } = "ask_to_copy_login", SENTENCE,
         "The question on the card that asks whether the login for this site is copied from the person's browser.":
@@ -1027,7 +1027,7 @@ phrases! {
         "The card for Messages only offers all chats. On the page Abilities the person can pick single people instead.":
         format!("To choose specific people instead, turn {ability} on in Abilities."),
     ClearIt = "clear_it", BUTTON,
-        "The answer that forgets the last Fonso browser, so that a new one can open.":
+        "This answer clears the last browser launch record after another check that the browser has closed. It keeps the profile and sign-ins.":
         "Forget it",
     Commands = "commands", LABEL,
         "In front of the sentence that a Fonso can run commands in a terminal.":
@@ -1220,8 +1220,8 @@ phrases! {
         "Windows only: below an answer that counts until the app closes, as the reason why it can't count for longer.":
         "Other programs can change this app's files.",
     PermissionCatchingUp = "permission_catching_up", SENTENCE,
-        "On the Permissions page, below a permission that counts on several computers: it doesn't count yet, because this computer still catches up with the others.":
-        "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
+        "On the Permissions page, below a shared permission that is on hold while this computer checks for changes.":
+        "This permission is on hold while this computer checks for changes.",
     Privacy = "privacy", LABEL,
         "In front of the sentence that no Fonso reads the login that is copied.":
         "Privacy",
@@ -1313,7 +1313,7 @@ phrases! {
         "Linux only: a yes also changes this setting of the desktop, because apps can't be read without it.":
         "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps.",
     TerminalRunsCommands { fonso: Option<Fonso> } = "terminal_runs_commands", SENTENCE,
-        "What using a terminal means, on the card of a terminal and of the whole computer. Without a name it's any Fonso.":
+        "The warning on a terminal or whole-computer card. It always refers to the Fonso asking for access, even if its name is missing.":
         format!(
             "In a terminal, {} can run any command as you.",
             fonso.as_ref().map_or("this Fonso", |fonso| &fonso.name)

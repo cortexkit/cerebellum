@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum-ability-fda"
-version = "0.3.0"
+version = "0.3.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cortexkit/cerebellum"
@@ -19,6 +19,7 @@ path = "src/main.rs"
 [target.'cfg(target_os = "macos")'.dependencies]
 cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-macos = { path = "../cerebellum-macos", default-features = false, features = ["ability-fda"] }
+cortexkit-cli-output = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

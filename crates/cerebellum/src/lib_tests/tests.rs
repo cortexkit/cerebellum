@@ -129,6 +129,7 @@ fn the_release_script_names_every_attestation_the_compiler_reads() {
         include_str!("../tool_dispatch.rs"),
         include_str!("../planes.rs"),
         include_str!("../runtime/release.rs"),
+        include_str!("../../../cerebellum-permissions/src/ability_catalog/reconcile/mod.rs"),
     );
     let allowed: std::collections::BTreeSet<&str> =
         include_str!("../../../../scripts/release/clean-env.sh")
@@ -4230,6 +4231,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(provides.remove(revoke), "grant-revoke/v1");
         assert_eq!(provides.remove(revoke), "grant-revoke-fleet/v1");
         assert_eq!(provides.remove(revoke), "fleet-guard-tap/v1");
+        assert_eq!(provides.remove(revoke), "record-hold/v1");
         // Version 2 requires the session owner and number alongside the reference.
         // Check the new tag in place before comparing the historical bytes.
         assert_eq!(provides[revoke], "private-content-marks/v2");
@@ -4295,17 +4297,14 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                 operations.retain(|op| op["name"] != "browser.detect");
                 removed_detect += before - operations.len();
                 let before = operations.len();
-                operations.retain(|op| {
-                    !matches!(
-                        op["name"].as_str(),
-                        Some(
-                            "permissions.record"
-                                | "fleet.record_deliver"
-                                | "fleet.records_held"
-                                | "fleet.records_caught_up"
-                        )
-                    )
-                });
+                let shared = [
+                    "permissions.record",
+                    "fleet.record_deliver",
+                    "fleet.records_held",
+                    "fleet.recovery_inventory",
+                    "fleet.records_caught_up",
+                ];
+                operations.retain(|op| !shared.iter().any(|name| op["name"] == *name));
                 removed_shared += before - operations.len();
                 assert!(operations
                     .iter()
@@ -4361,7 +4360,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(removed, 7);
         assert_eq!(removed_tools, 1 + mail_tool);
         assert_eq!(removed_detect, 1);
-        assert_eq!(removed_shared, 4);
+        assert_eq!(removed_shared, 5);
         assert_eq!(restored_grant_operations, 4);
         #[cfg(target_os = "linux")]
         let manifest = {

@@ -107,8 +107,8 @@ fn a_key_is_checked_in_the_layouts_of_this_computers_input_menu() {
     );
 }
 
-/// The setting that names the layout is read in this process, for each
-/// shortcut, so it has to name the layout that macOS uses now.
+/// When the preference exists it must name the current layout. A fresh Mac
+/// may not have it yet; each shortcut then needs a fresh read by the copy.
 #[test]
 fn the_identifier_read_in_this_process_names_the_current_layout() {
     let reads = 20;
@@ -117,8 +117,14 @@ fn the_identifier_read_in_this_process_names_the_current_layout() {
         .map(|_| cerebellum_macos::keyboard_layout_identifier())
         .collect();
     println!("identifier read took {:?}", started.elapsed() / reads);
-    let identifier = identifiers[0].as_deref().expect("macOS names the layout");
-    assert!(read(Some(identifier)) == read(None), "{identifier}");
+    if cerebellum_macos::test_support::has_saved_keyboard_layout() {
+        let identifier = identifiers[0].as_deref().expect("macOS names the layout");
+        assert!(read(Some(identifier)) == read(None), "{identifier}");
+    } else {
+        assert!(identifiers.iter().all(Option::is_none));
+        let first = read(None);
+        assert!(first == read(None), "two fresh layout readers disagree");
+    }
 
     let binary = Path::new(env!("CARGO_BIN_EXE_ck-cerebellum"));
     let identity = cerebellum_macos::installed_image_identity(binary).expect("the built binary");
@@ -130,6 +136,19 @@ fn the_identifier_read_in_this_process_names_the_current_layout() {
         &mut |_| {},
     );
     assert_eq!(unknown, None);
+}
+
+#[test]
+fn the_list_of_window_owners_names_other_programs_or_isn_t_there_at_all() {
+    let Some(owners) = cerebellum_macos::window_owners() else {
+        println!("no window list: there is no login session");
+        return;
+    };
+    assert!(owners.iter().all(|(pid, _)| *pid != std::process::id()));
+    assert!(
+        owners.iter().any(|(_, name)| !name.is_empty()),
+        "{owners:?}"
+    );
 }
 
 #[test]

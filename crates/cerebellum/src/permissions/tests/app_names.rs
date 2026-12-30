@@ -7,6 +7,9 @@ use crate::computer_capability::apps::RunningName;
 use std::collections::BTreeSet;
 use std::sync::{atomic::AtomicBool, Mutex};
 
+#[cfg(windows)]
+mod windows;
+
 const TEXT_EDIT: &str = "com.apple.TextEdit";
 const PREVIEW: &str = "com.apple.Preview";
 

@@ -9,6 +9,8 @@ use cortexkit_fleet_guard::cortexkit_fleet_records::KeyBook as _;
 use super::*;
 use crate::authorization::COMPOSE;
 
+mod recovery;
+
 const SAMPLES: &str = include_str!("../../../../cerebellum/tests/vectors/tap-key-v1/key-book.json");
 const SHA256: &str = "fe5cca73fdf4d8ffe41a84dbe09a71d0889451e4b03073288ba543e27136422e";
 const REMOVED: &str =
@@ -170,6 +172,15 @@ async fn a_computer_removed_from_the_account_stops_counting_shared_permissions_a
     a_while().await;
     desk.answered(GROUP).await;
     assert_eq!(counts(&desk).await, (true, 1), "the records were kept");
+
+    // Connected Devices versions without recovery support reject the hold
+    // field even when its value is null.
+    let questions = desk.devices.calls_of(carrier::RESYNC);
+    assert!(questions.len() >= 2);
+    for params in questions {
+        assert_eq!(params.as_object().unwrap().len(), 1);
+        assert!(params["request"].as_str().is_some_and(|id| !id.is_empty()));
+    }
 
     // After a stop, too, and before anybody has said it again.
     says(&desk, "removed");

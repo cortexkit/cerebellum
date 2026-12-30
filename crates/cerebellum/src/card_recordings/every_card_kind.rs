@@ -441,6 +441,7 @@ fn assert_login_card_life(kind: &str, card: &CardDetails) {
                     option_grant: false,
                     own_cards: false,
                     history_removals: None,
+                    history_given: None,
                     card_words: false,
                 });
         let params = &negotiated.params;

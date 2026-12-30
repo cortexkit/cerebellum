@@ -926,6 +926,7 @@ fn typed_text_readback_stops_once_the_call_is_answered() {
             1,
         )),
         before: Some(String::new()),
+        had_no_value: false,
     };
     let call = terminal();
     let gate = quarantine::ArbiterGate(Some(call.clone()));
@@ -952,6 +953,44 @@ fn typed_text_readback_stops_once_the_call_is_answered() {
         "the readback ran {:?} past an answered call",
         started.elapsed()
     );
+}
+
+/// An empty search field can answer that it has no value instead of an empty
+/// one. Text that is all it holds afterwards has arrived. A field that couldn't
+/// be read before, or that now holds more than the text, confirms nothing.
+#[test]
+fn text_typed_into_a_field_without_a_value_is_confirmed_when_it_is_all_there() {
+    use cerebellum_computer::app_state::source::{
+        AppStateReadError, AppStateSource, ElementActionError, ElementHandle, RawAppState,
+        ReadBounds,
+    };
+    struct Shows(&'static str);
+    impl AppStateSource for Shows {
+        fn read_app_state(
+            &self,
+            _: &ProcessGrant,
+            _: ReadBounds,
+        ) -> Result<RawAppState, AppStateReadError> {
+            Err(AppStateReadError::Unreadable)
+        }
+        fn text_value(&self, _: &ElementHandle) -> Result<Option<String>, ElementActionError> {
+            Ok(Some(self.0.to_owned()))
+        }
+    }
+    let focus = |had_no_value| super::keystrokes::TargetFocus {
+        handle: Arc::new(cerebellum_computer::app_state::source::FixtureElementToken(
+            1,
+        )),
+        before: None,
+        had_no_value,
+    };
+    let arrived = |shown, had_no_value| {
+        super::keystrokes::typed_text_arrived(&Shows(shown), &focus(had_no_value), "hello")
+    };
+    assert!(arrived("hello", true));
+    for (shown, had_no_value) in [("hello", false), ("hello again", true), ("", true)] {
+        assert!(!arrived(shown, had_no_value), "{shown:?} {had_no_value}");
+    }
 }
 
 /// The settle after a `type` or `keys` reads nothing once the call has been

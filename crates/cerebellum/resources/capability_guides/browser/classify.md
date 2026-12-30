@@ -1,3 +1,3 @@
 ## Judging a screenshot
 
-In a program, a `screenshot` reply also carries `image_handle`. Pass it to `tools.llm_classify` in the same run to judge how the page looks. A handle lasts 15 minutes and a run holds 8, so classify as you go. For text, read it from a `snapshot` instead.
+Pass a screenshot's `image_handle` to `tools.llm_classify` in the same run. Handles last 15 minutes; a run holds eight. For text use `snapshot`.

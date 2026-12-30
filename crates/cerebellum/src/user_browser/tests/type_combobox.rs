@@ -1,7 +1,7 @@
 use super::*;
 
 fn combobox_fixture() -> Fixture {
-    let fixture = Fixture::new();
+    let fixture = type_replacement::with_keys(Fixture::new());
     let mut tree = ax();
     tree["nodes"][2]["role"]["value"] = json!("combobox");
     tree["nodes"][2]["name"]["value"] = json!("Search query");

@@ -1,3 +1,4 @@
+use cortexkit_cli_output::{errln, outln};
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -15,7 +16,7 @@ fn print_usage() {
         "  --version    Print the version and exit.\n",
         "  --help, -h   Print this usage and exit."
     );
-    println!("{usage}");
+    outln!("{usage}");
 }
 
 fn print_version() {
@@ -26,7 +27,7 @@ fn print_version() {
     } else {
         String::new()
     };
-    println!("{version}{suffix}");
+    outln!("{version}{suffix}");
 }
 
 /// Refuse a bad command line by name and point at `--help`.
@@ -34,8 +35,8 @@ fn print_version() {
 /// Errors go to stderr and exit non-zero; stdout carries native-messaging
 /// frames once the relay runs, so refusals stay silent there.
 fn refuse(reason: &str) -> ExitCode {
-    eprintln!("{reason}");
-    eprintln!("See 'ck-cerebellum-native-host --help' for usage.");
+    errln!("{reason}");
+    errln!("See 'ck-cerebellum-native-host --help' for usage.");
     ExitCode::from(2)
 }
 
@@ -69,7 +70,7 @@ fn main() -> ExitCode {
                 }
                 if first == "--register" {
                     if let Err(reason) = cerebellum_native_host::check_build_gate() {
-                        eprintln!("{reason}");
+                        errln!("{reason}");
                         return ExitCode::from(2);
                     }
                 }
@@ -82,21 +83,21 @@ fn main() -> ExitCode {
                             return ExitCode::SUCCESS;
                         };
                         for reason in reasons {
-                            eprintln!("ck-cerebellum-native-host --unregister: {reason}");
+                            errln!("ck-cerebellum-native-host --unregister: {reason}");
                         }
                         return ExitCode::FAILURE;
                     }
                     return match registration::register_running_executable() {
                         Ok(_) => ExitCode::SUCCESS,
                         Err(reason) => {
-                            eprintln!("ck-cerebellum-native-host --register: {reason}");
+                            errln!("ck-cerebellum-native-host --register: {reason}");
                             ExitCode::FAILURE
                         }
                     };
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 {
-                    eprintln!("native messaging registration is unavailable on this platform");
+                    errln!("native messaging registration is unavailable on this platform");
                     return ExitCode::FAILURE;
                 }
             }

@@ -861,6 +861,7 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("session.turn_ended", "principal_denied"),
         ("fleet.record_deliver", "principal_denied"),
         ("fleet.records_held", "principal_denied"),
+        ("fleet.recovery_inventory", "principal_denied"),
         ("fleet.records_caught_up", "principal_denied"),
         ("permissions.list", "permissions_operator_required"),
         ("permissions.revoke", "permissions_operator_required"),
@@ -878,6 +879,7 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("ability_access.automations", OPERATOR),
         ("browser.detect", OPERATOR),
         ("permission.status", OPERATOR),
+        ("permission.request", OPERATOR),
     ]);
 
     // The manifest leaves out operations this build can't serve, so take the
@@ -900,7 +902,8 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
     }
     assert!(advertised > 0, "the manifest declares a management surface");
     // These are answered, too, but stand in neither list.
-    operations.extend(["image.resolve", "permission.status"].map(str::to_owned));
+    operations
+        .extend(["image.resolve", "permission.status", "permission.request"].map(str::to_owned));
     #[cfg(all(target_os = "macos", permission_notice_reviewed))]
     operations.insert("macos.permission_windows".to_owned());
 

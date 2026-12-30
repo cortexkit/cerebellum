@@ -5,13 +5,14 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::authorization::COMPOSE;
-use crate::fleet_permissions::operations::{CAUGHT_UP, DELIVER, HELD};
+use crate::fleet_permissions::operations::{CAUGHT_UP, DELIVER, HELD, RECOVERY_INVENTORY};
 use crate::fleet_permissions::tests::operations::permission;
 use crate::fleet_permissions::tests::removal;
 use crate::test_support::{cause_samples, HANG_GUARD};
 use crate::{AcceptedBindFacts, Planes};
 
 const SITE: &str = "https://www.example.com";
+const HOLD: &str = "hold-1";
 
 /// As `control.rs` keeps a route after its bind.
 pub(super) fn route(module: &str) -> AcceptedBindFacts {
@@ -104,6 +105,268 @@ async fn connected_devices_delivers_reads_back_and_ends_the_pause() {
     assert_eq!(
         (kind, &reply["code"]),
         (FrameType::Error, &json!("cursor_invalid"))
+    );
+}
+
+#[tokio::test]
+async fn recovery_inventory_is_only_for_the_carrier_and_the_current_hold_and_fleet() {
+    let desk = Desk::ready().await;
+    let container = permission(1);
+    desk.deliver(&container).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+
+    let planes = planes(&desk);
+    let ask = |caller, hold, fleet_id| {
+        call(
+            &planes,
+            caller,
+            RECOVERY_INVENTORY,
+            json!({"hold": hold, "fleet_id": fleet_id}),
+        )
+    };
+    let refused = |(kind, reply): (FrameType, Value), code| {
+        assert_eq!(
+            (kind, reply["code"].as_str()),
+            (FrameType::Error, Some(code))
+        );
+        assert!(reply.get("result").is_none(), "{reply}");
+    };
+
+    refused(ask(route("callosum"), HOLD, FLEET).await, "hold_unknown");
+    desk.devices.say(|book| book["hold"] = json!(HOLD));
+    desk.hear().await;
+    assert!(
+        !desk.allows(SITE, COMPOSE),
+        "the book paused the live grant"
+    );
+    refused(
+        ask(route("callosum"), "not-this-hold", FLEET).await,
+        "hold_unknown",
+    );
+    refused(
+        ask(route("callosum"), HOLD, "other-fleet").await,
+        "hold_unknown",
+    );
+
+    let mut phone = route("callosum");
+    phone.paired_device = Some(cerebellum_core::identity::PairedDevice::ProductionPhone);
+    let mut unbound = route("callosum");
+    unbound.record_carrier = false;
+    for caller in [phone, unbound, route("prefrontal")] {
+        refused(ask(caller, HOLD, FLEET).await, "principal_denied");
+    }
+
+    let (kind, reply) = ask(route("callosum"), HOLD, FLEET).await;
+    assert_eq!(kind, FrameType::Response, "{reply}");
+    let snapshot = reply["result"]["snapshot"].as_str().unwrap();
+    assert_eq!(snapshot.len(), 64);
+    assert!(snapshot
+        .bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+    let containers = json!([URL_SAFE_NO_PAD.encode(container)]);
+    assert_eq!(
+        reply,
+        json!({"result": {
+            "snapshot": snapshot,
+            "containers_b64url": containers,
+            "to_sign": 0,
+        }})
+    );
+    assert!(!desk.allows(SITE, COMPOSE), "reading did not end the pause");
+    let held = call(&planes, route("callosum"), HELD, json!({})).await;
+    assert_eq!(
+        held,
+        (
+            FrameType::Response,
+            json!({"result": {"containers_b64url": containers}})
+        )
+    );
+
+    desk.devices.go_silent();
+    desk.hear().await;
+    refused(ask(route("callosum"), HOLD, FLEET).await, "hold_unknown");
+    desk.devices.say(|book| book["hold"] = json!(HOLD));
+    desk.hear().await;
+    assert_eq!(ask(route("callosum"), HOLD, FLEET).await.1, reply);
+
+    // A book that omits the fleet leaves the last known hold intact, but isn't
+    // authoritative for handing the inventory to that fleet.
+    desk.devices.say(|book| {
+        book.as_object_mut().unwrap().remove("fleet_id");
+        book["hold"] = json!(HOLD);
+    });
+    desk.hear().await;
+    refused(ask(route("callosum"), HOLD, FLEET).await, "hold_unknown");
+}
+
+#[tokio::test]
+async fn recovery_inventory_validates_params_and_refuses_a_hold_without_a_fleet() {
+    let desk = Desk::new();
+    let planes = planes(&desk);
+    let ask = |params| call(&planes, route("callosum"), RECOVERY_INVENTORY, params);
+    for fleet_id in [Value::Null, json!(FLEET)] {
+        let no_fleet = fleet_id.is_null();
+        desk.devices.say(|book| {
+            book["fleet_id"] = fleet_id;
+            if no_fleet {
+                book["hold"] = json!(HOLD);
+            }
+        });
+        desk.hear().await;
+        let (kind, reply) = ask(json!({"hold": HOLD, "fleet_id": FLEET})).await;
+        assert_eq!(
+            (kind, reply["code"].as_str()),
+            (FrameType::Error, Some("hold_unknown"))
+        );
+    }
+
+    for (field, params) in [
+        ("hold", json!({"fleet_id": FLEET})),
+        ("fleet_id", json!({"hold": HOLD})),
+        (
+            "snapshot",
+            json!({"hold": HOLD, "fleet_id": FLEET, "cursor": "x"}),
+        ),
+        (
+            "cursor",
+            json!({"hold": HOLD, "fleet_id": FLEET, "snapshot": "x"}),
+        ),
+    ] {
+        let (kind, reply) = ask(params).await;
+        assert_eq!(
+            (kind, reply["code"].as_str()),
+            (FrameType::Error, Some("invalid_params"))
+        );
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("params.{field}")),
+            "{reply}"
+        );
+    }
+    for field in ["hold", "fleet_id", "snapshot", "cursor"] {
+        for invalid in [json!(""), Value::Null, json!(1)] {
+            let mut params =
+                json!({"hold": HOLD, "fleet_id": FLEET, "snapshot": "x", "cursor": "x"});
+            params[field] = invalid;
+            let (kind, reply) = ask(params).await;
+            assert_eq!(
+                (kind, reply["code"].as_str()),
+                (FrameType::Error, Some("invalid_params"))
+            );
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("params.{field}")),
+                "{reply}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_inventory_pages_share_one_snapshot_and_refuse_stale_continuations() {
+    let desk = Desk::ready().await;
+    let mut containers = Vec::new();
+    for number in 1..=65 {
+        let container = permission(number);
+        desk.deliver(&container).await.unwrap();
+        containers.push(URL_SAFE_NO_PAD.encode(container));
+    }
+    desk.devices.say(|book| book["hold"] = json!(HOLD));
+    desk.hear().await;
+
+    let planes = planes(&desk);
+    let ask = |params| call(&planes, route("callosum"), RECOVERY_INVENTORY, params);
+    let (kind, first) = ask(json!({"hold": HOLD, "fleet_id": FLEET})).await;
+    assert_eq!(kind, FrameType::Response, "{first}");
+    assert_eq!(
+        first["result"]["containers_b64url"],
+        json!(containers[..64])
+    );
+    assert_eq!(first["result"]["to_sign"], 0);
+    let snapshot = first["result"]["snapshot"].as_str().unwrap();
+    let cursor = first["result"]["next_cursor"].as_str().unwrap();
+    let next = json!({"hold": HOLD, "fleet_id": FLEET, "snapshot": snapshot, "cursor": cursor});
+    assert_eq!(
+        ask(next.clone()).await,
+        (
+            FrameType::Response,
+            json!({"result": {
+                "snapshot": snapshot,
+                "containers_b64url": containers[64..],
+                "to_sign": 0,
+            }})
+        )
+    );
+
+    let held = |params| call(&planes, route("callosum"), HELD, params);
+    let (kind, older) = held(json!({})).await;
+    assert_eq!(kind, FrameType::Response, "{older}");
+    let older_cursor = older["result"]["next_cursor"].as_str().unwrap();
+    assert_ne!(cursor, older_cursor);
+    let mut crossed = next.clone();
+    crossed["cursor"] = json!(older_cursor);
+    for (kind, reply) in [ask(crossed).await, held(json!({"cursor": cursor})).await] {
+        assert_eq!(
+            (kind, reply["code"].as_str()),
+            (FrameType::Error, Some("cursor_invalid"))
+        );
+    }
+
+    // The grants' delivery times end without any new record being saved.
+    desk.clock.advance_ms(7 * DAY);
+    let (kind, reply) = ask(next).await;
+    assert_eq!(
+        (kind, reply["code"].as_str()),
+        (FrameType::Error, Some("snapshot_changed"))
+    );
+    assert!(reply["message"]
+        .as_str()
+        .unwrap()
+        .contains("without a snapshot or cursor"));
+    let (kind, fresh) = ask(json!({"hold": HOLD, "fleet_id": FLEET})).await;
+    assert_eq!(kind, FrameType::Response, "{fresh}");
+    assert_ne!(fresh["result"]["snapshot"], snapshot);
+    assert_eq!(fresh["result"]["containers_b64url"], json!([]));
+    assert!(fresh["result"].get("next_cursor").is_none());
+}
+
+#[tokio::test]
+async fn recovery_inventory_counts_taken_over_removals_until_the_signature_comes_back() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let (removed, signed) = desk.remove_everywhere(1, &row_key(CEDAR, EXAMPLE)).await;
+    assert!(removed);
+    desk.run_outbox(false).await;
+    assert_eq!(desk.devices.calls_of(carrier::SIGN_REMOVAL).len(), 1);
+
+    desk.devices.say(|book| book["hold"] = json!(HOLD));
+    desk.hear().await;
+    let planes = planes(&desk);
+    let ask = || {
+        call(
+            &planes,
+            route("callosum"),
+            RECOVERY_INVENTORY,
+            json!({"hold": HOLD, "fleet_id": FLEET}),
+        )
+    };
+    let (kind, before) = ask().await;
+    assert_eq!(kind, FrameType::Response, "{before}");
+    assert_eq!(before["result"]["to_sign"], 1);
+
+    let reply = call(&planes, route("callosum"), DELIVER, delivery(&signed)).await;
+    assert_eq!(reply, (FrameType::Response, json!({"result": {}})));
+    let (kind, after) = ask().await;
+    assert_eq!(kind, FrameType::Response, "{after}");
+    assert_eq!(after["result"]["to_sign"], 0);
+    assert_ne!(after["result"]["snapshot"], before["result"]["snapshot"]);
+    assert_eq!(
+        after["result"]["containers_b64url"][0],
+        URL_SAFE_NO_PAD.encode(signed)
     );
 }
 
@@ -610,6 +873,9 @@ async fn health_says_when_a_removal_from_the_queue_couldnt_be_saved() {
 #[tokio::test]
 async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     use crate::email_rules::{Effect, RecipientScope};
+    use subc_protocol::session::ModuleControlResponse;
+
+    const SUMMARY: &str = "This computer is checking for changes to shared permissions. Until then, Fonsos ask again. If this lasts more than a few minutes, check your connection.";
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     let email = signed_mail::sending(CEDAR, "ada@work.example", "anyone");
@@ -668,7 +934,7 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     let during = listed(&desk).await;
     let catching_up = json!({
         "reason": "catching_up",
-        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
+        "text": "This permission is on hold while this computer checks for changes.",
     });
     let mut expected = vec![catching_up; 3];
     expected.push(Value::Null);
@@ -676,9 +942,26 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     assert_eq!(during["incomplete"], true);
     let health = desk.health();
     assert_eq!(health.len(), 1, "{health:?}");
+    let expected_detail = if cfg!(target_os = "macos") {
+        format!("{SUMMARY} Until the check finishes, your Fonsos ask before every email.")
+    } else {
+        SUMMARY.to_owned()
+    };
+    assert_eq!(health[0], expected_detail);
+    let planes = planes(&desk);
+    let state = crate::HealthState::default();
+    let report = crate::control::health_report(&state, &planes.routes, Some(&planes));
+    let ModuleControlResponse::HealthCheck {
+        detail, summary, ..
+    } = report
+    else {
+        panic!("not a health report");
+    };
+    assert_eq!(summary.as_deref(), Some(SUMMARY));
+    let detail = detail.expect("missing health detail");
     assert!(
-        health[0].contains("once Connected Devices has delivered"),
-        "{health:?}"
+        detail.split("; ").any(|reason| reason == expected_detail),
+        "{detail}"
     );
 
     desk.caught_up().await;

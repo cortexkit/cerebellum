@@ -23,7 +23,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::snapshot_store::{truncate_ax_field, AxRecord, SnapshotKind, MAX_NAME_BYTES};
+use crate::snapshot_store::{
+    truncate_ax_field, AxRecord, SnapshotKind, MAX_NAME_BYTES, MAX_VALUE_BYTES,
+};
 
 /// The reply field that carries the rendered page. The supervising module lifts a
 /// top-level string of this name into a native text part, so the page reaches
@@ -133,6 +135,11 @@ pub struct NodeFacts {
     /// just as `Some(true)` does: a value is printed only when the page's own
     /// markup shows the field is neither.
     pub credential: Option<bool>,
+    /// Chrome reported text editability on a generic accessibility node. It
+    /// can be inherited; the matching DOM element must establish an editing host.
+    pub ax_editable: bool,
+    /// The original accessibility value exceeded the capture's byte bound.
+    pub value_truncated: bool,
     /// Why the ref has no captured input classification. Click and typing
     /// refusals name this reason; page reads omit classification notices.
     pub classification_unavailable: Option<&'static str>,
@@ -281,7 +288,8 @@ pub struct RenderedState {
     /// Every ref the text names. These, and only these, stay usable for a
     /// click or a zoom on this snapshot.
     pub printed_refs: BTreeSet<String>,
-    /// Bytes and lines the `max_bytes` cut removed; zero when nothing was cut.
+    /// Bytes and lines the `max_bytes` cut removed; shortening a field can
+    /// remove bytes without dropping its line.
     pub cut_bytes: usize,
     pub cut_lines: usize,
 }
@@ -298,13 +306,14 @@ pub fn render_with_capture_status(
     input: &RenderInput<'_>,
     capture_incomplete: bool,
 ) -> RenderedState {
-    render_with_presentation(input, capture_incomplete, crate::codemode::program())
+    render_with_presentation(input, capture_incomplete, crate::codemode::program(), true)
 }
 
 fn render_with_presentation(
     input: &RenderInput<'_>,
     capture_incomplete: bool,
     unfolded: bool,
+    expand_zoom_value: bool,
 ) -> RenderedState {
     let tree = Tree::build(input.records, input.facts);
     let mut header = String::new();
@@ -318,13 +327,15 @@ fn render_with_presentation(
     header.push_str(input.snapshot_id);
 
     let mut header_refs = Vec::new();
-    let lines = match input.zoom {
+    let mut value_target = None;
+    let mut lines = match input.zoom {
         Some(zoom) => match zoom.target.and_then(|reference| tree.by_ref.get(reference)) {
             Some(&target) => {
                 // An element inside a text field (Chrome's inner editor and
                 // its text) is the field's value by another route, so a zoom
                 // into one shows the field itself, which withholds it.
-                let target = tree.text_field_ancestor(target).unwrap_or(target);
+                let field_ancestor = tree.text_field_ancestor(target);
+                let target = field_ancestor.unwrap_or(target);
                 header.push_str(" · zoom ");
                 match tree.reference(target) {
                     Some(reference) => {
@@ -338,13 +349,17 @@ fn render_with_presentation(
                     tree.filtered_lines(target, 0, input.filters, &mut lines);
                 } else {
                     tree.full_lines(target, 0, &mut lines);
+                    if expand_zoom_value && field_ancestor.is_none() {
+                        value_target = Some(target);
+                    }
                     // The target's line may hold its whole name in what the
                     // header and its text children leave of `max_bytes`.
                     let others: usize = lines[1..].iter().map(Line::bytes).sum();
                     let room = input
                         .max_bytes
                         .saturating_sub(header.len() + 1 + others + 1);
-                    if let Some(text) = tree.full_name_text(target, room) {
+                    let value = tree.preview_value(target);
+                    if let Some(text) = tree.full_name_text(target, room, &value) {
                         lines[0].text = text;
                     }
                 }
@@ -393,6 +408,19 @@ fn render_with_presentation(
         header.push('\n');
         header.push_str(&one_line(&notice.name));
     }
+    let mut value_cut_bytes = 0;
+    if let Some(target) = value_target {
+        // Count all notices as well as the other lines before spending the
+        // remaining room on the field. Clipping the value must not drop its line.
+        let others: usize = lines[1..].iter().map(Line::bytes).sum();
+        let room = input
+            .max_bytes
+            .saturating_sub(header.len() + 1 + others + 1);
+        if let Some((text, cut_bytes)) = tree.full_value_text(target, room) {
+            lines[0].text = text;
+            value_cut_bytes = cut_bytes;
+        }
+    }
     let filter_matched = input.filters.narrows() && !lines.is_empty();
     let outline = !unfolded || !tree.modal_roots.is_empty();
     let mut rendered = if outline && input.zoom.is_none() && !input.filters.narrows() {
@@ -401,6 +429,7 @@ fn render_with_presentation(
         fit(header, header_refs, lines, &tree, input.max_bytes)
     };
     rendered.filter_matched = filter_matched;
+    rendered.cut_bytes += value_cut_bytes;
     rendered
 }
 
@@ -444,7 +473,7 @@ pub(crate) fn missing_zoom<'a>(
 }
 
 /// The role word a line prints: `StaticText` reads as `text` and the root
-/// `RootWebArea` as `page`; every other accessibility role prints as is.
+/// `RootWebArea` as `page`; other roles keep the projection's spelling.
 fn display_role(role: &str) -> &str {
     match role {
         "StaticText" => "text",
@@ -498,6 +527,15 @@ pub(crate) fn is_actionable(role: &str) -> bool {
 /// payment detail.
 pub(crate) fn is_text_field(role: &str) -> bool {
     matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton")
+}
+
+/// Even when a generic editor's DOM facts are missing, its editable AX
+/// subtree can repeat an unknown field value. Withhold that text without
+/// turning the generic element into a textbox.
+pub(crate) fn has_field_content(role: &str, facts: Option<&NodeFacts>) -> bool {
+    is_text_field(role)
+        || (role == "generic"
+            && facts.is_some_and(|facts| facts.ax_editable && facts.credential != Some(false)))
 }
 
 /// The parts of a table. A filtered match inside a table keeps the existing
@@ -860,7 +898,7 @@ impl<'a> Tree<'a> {
         let mut kids: Vec<Vec<usize>> = vec![Vec::new(); count];
         for node in (0..count).rev() {
             let role = self.role(node).to_string();
-            let mut collapsed: Vec<usize> = if is_text_field(&role) {
+            let mut collapsed: Vec<usize> = if has_field_content(&role, self.facts(node)) {
                 // Below a text field is only Chrome's inner editor holding
                 // the value again, which must not print for a credential
                 // field. A control inside one (rare, but a rich editor can
@@ -945,12 +983,13 @@ impl<'a> Tree<'a> {
         self.section = section;
     }
 
-    /// The nearest text field containing `node`, if any.
+    /// The outermost field containing `node`, if any. An inner ref must not
+    /// bypass the surrounding field's value policy.
     fn text_field_ancestor(&self, node: usize) -> Option<usize> {
         let mut current = self.parent[node];
         let mut found = None;
         while let Some(ancestor) = current {
-            if is_text_field(self.role(ancestor)) {
+            if has_field_content(self.role(ancestor), self.facts(ancestor)) {
                 found = Some(ancestor);
             }
             current = self.parent[ancestor];
@@ -959,11 +998,15 @@ impl<'a> Tree<'a> {
     }
 
     fn element_text(&self, node: usize, name_chars: usize) -> String {
-        self.element_text_named(node, cap_chars(self.names[node].clone(), name_chars))
+        self.element_text_named(
+            node,
+            cap_chars(self.names[node].clone(), name_chars),
+            &self.preview_value(node),
+        )
     }
 
-    /// The element's line with `name` printed as its name.
-    fn element_text_named(&self, node: usize, name: String) -> String {
+    /// The element's line with the chosen name and already escaped value.
+    fn element_text_named(&self, node: usize, name: String, value: &str) -> String {
         let role = self.role(node);
         let facts = self.facts(node);
         let mut text = String::new();
@@ -988,10 +1031,9 @@ impl<'a> Tree<'a> {
             text.push(' ');
             text.push_str(&name);
         }
-        let shown_value = self.shown_value(node);
-        if let Some(value) = shown_value.filter(|value| !value.is_empty()) {
+        if !value.is_empty() {
             text.push_str(", Value: ");
-            text.push_str(&cap_chars(value, NAME_CHARS));
+            text.push_str(value);
         }
         if is_text_field(role) {
             if let Some(placeholder) = facts
@@ -1014,6 +1056,10 @@ impl<'a> Tree<'a> {
         )
     }
 
+    fn preview_value(&self, node: usize) -> String {
+        cap_chars(self.shown_value(node).unwrap_or_default(), NAME_CHARS)
+    }
+
     fn name_chars(&self, node: usize) -> usize {
         if self.role(node) == "StaticText" {
             TEXT_CHARS
@@ -1033,7 +1079,7 @@ impl<'a> Tree<'a> {
     /// `None` when the cap cut nothing, when `node` holds other elements (a
     /// container's name repeats the subtree it heads, see [`NAME_CHARS`]), or
     /// when `room` holds no more of the name than the capped line does.
-    fn full_name_text(&self, node: usize, room: usize) -> Option<String> {
+    fn full_name_text(&self, node: usize, room: usize, value: &str) -> Option<String> {
         let name = &self.names[node];
         if name.chars().count() <= self.name_chars(node)
             || self.kids[node]
@@ -1049,14 +1095,15 @@ impl<'a> Tree<'a> {
         let mut cut = stored + 4 > MAX_NAME_BYTES;
         let mut shown = truncate_ax_field(name, MAX_NAME_BYTES);
         cut |= shown.len() < name.len();
-        let capped = self.element_text(node, self.name_chars(node));
+        let capped =
+            self.element_text_named(node, cap_chars(name.clone(), self.name_chars(node)), value);
         loop {
             let printed = if cut {
                 format!("{shown}… [name cut at {} bytes]", shown.len())
             } else {
                 shown.clone()
             };
-            let text = self.element_text_named(node, printed);
+            let text = self.element_text_named(node, printed, value);
             if text.len() <= room {
                 return (text.len() > capped.len()).then_some(text);
             }
@@ -1067,6 +1114,37 @@ impl<'a> Tree<'a> {
             shown = truncate_ax_field(&shown, shown.len() - over);
             cut = true;
         }
+    }
+
+    fn full_value_text(&self, node: usize, room: usize) -> Option<(String, usize)> {
+        if !is_text_field(self.role(node)) {
+            return None;
+        }
+        let value = self.shown_value(node)?;
+        let name = cap_chars(self.names[node].clone(), self.name_chars(node));
+        let capture_cut = self.facts(node).is_some_and(|facts| facts.value_truncated);
+        let value_room = room.checked_sub(
+            self.element_text_named(node, name.clone(), "").len() + ", Value: ".len(),
+        )?;
+        if !capture_cut && value.len() <= value_room.min(MAX_VALUE_BYTES) {
+            if value.chars().count() <= NAME_CHARS {
+                // The normal line is already complete, possibly with an expanded name.
+                return None;
+            }
+            let text = self
+                .full_name_text(node, room, &value)
+                .unwrap_or_else(|| self.element_text_named(node, name, &value));
+            return Some((text, 0));
+        }
+        const MARKER: &str = "… [value cut]";
+        let shown = truncate_ax_field(
+            &value,
+            value_room.checked_sub(MARKER.len())?.min(MAX_VALUE_BYTES),
+        );
+        Some((
+            self.element_text_named(node, name, &format!("{shown}{MARKER}")),
+            value.len() - shown.len(),
+        ))
     }
 
     fn line(&self, node: usize, depth: usize, text: String) -> Line {
@@ -2152,9 +2230,9 @@ mod tests {
             zoom: None,
             max_bytes: 262_144,
         };
-        let direct = render_with_presentation(&input, false, false);
+        let direct = render_with_presentation(&input, false, false, true);
         assert!(direct.text.contains("more"), "{}", direct.text);
-        let program = render_with_presentation(&input, false, true);
+        let program = render_with_presentation(&input, false, true, true);
         assert!(!program.text.contains("more lines"), "{}", program.text);
         assert!(
             program.text.contains("e79 button Item 79"),
@@ -2163,7 +2241,7 @@ mod tests {
         );
         assert!(!program.text.contains("must never print"));
         input.max_bytes = 240;
-        let cut = render_with_presentation(&input, false, true);
+        let cut = render_with_presentation(&input, false, true, true);
         assert!(cut.text.len() <= 240);
         assert!(cut.cut_lines > 0);
         assert!(cut.text.contains("max_bytes"), "{}", cut.text);

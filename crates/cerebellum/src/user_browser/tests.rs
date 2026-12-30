@@ -2,6 +2,7 @@ use super::*;
 use crate::Planes;
 
 mod activity;
+mod checked_edit;
 pub(crate) mod click_regressions;
 mod late_proof;
 mod opened_tab;
@@ -106,20 +107,15 @@ pub(crate) struct DoubleTab {
     interaction: u64,
 }
 
-/// The inputs of one `clear_first` typing call: focus, the select-all and
-/// Backspace key pairs, then the first character.
-const CLEARED_TYPING: [&str; 6] = [
-    "DOM.focus",
-    "Input.dispatchKeyEvent",
-    "Input.dispatchKeyEvent",
-    "Input.dispatchKeyEvent",
-    "Input.dispatchKeyEvent",
-    "Input.dispatchKeyEvent(char)",
-];
+/// The inputs of one typing call into an ordinary field.
+const CHECKED_TYPING: [&str; 2] = ["DOM.focus", edit_text::METHOD];
 
 #[derive(Default)]
 pub(crate) struct DoubleState {
     release: release_tab::Script,
+    edit: checked_edit::Script,
+    /// What the reply to an edit carries instead of its results.
+    edit_results: Option<Value>,
     redraw: redraw_on_focus::Script,
     settled: bool,
     attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
@@ -560,6 +556,9 @@ impl Fixture {
                                          result["navigation_settled"] = json!(state.settled);
                                          embedded_blocks::extend(&mut state, &mut result);
                                      }
+                                    if let Some(results) = state.edit_results.clone().filter(|_| edit_text::needed(&command)) {
+                                         result["results"] = results;
+                                    }
                                     if let Some(results) = state.input_results.clone().filter(|_| input) {
                                         result["results"] = results;
                                     }
@@ -939,6 +938,7 @@ fn execute(
         || commands.iter().any(|command| {
             command["method"].as_str().unwrap().starts_with("Input.")
                 || command["method"] == "DOM.focus"
+                || command["method"] == edit_text::METHOD
         });
     if input && state.human_before_input {
         tab.interaction += 1;
@@ -954,6 +954,7 @@ fn execute(
                             | "DOM.scrollIntoViewIfNeeded"
                             | "Runtime.callFunctionOn"
                             | "Emulation.setFocusEmulationEnabled"
+                            | edit_text::METHOD
                     )
             })
         });
@@ -1278,6 +1279,25 @@ fn execute(
                 };
                 json!({"result":{"value":{"kind":kind,"empty":empty,"modifiers":2}}})
             }
+            edit_text::METHOD => {
+                let (answer, sent) = checked_edit::answer(
+                    &state.edit,
+                    checked_edit::Field {
+                        value: &mut state.typed_value,
+                        resolved: &mut state.type_resolved_backend,
+                        focused: state.type_focused_backend,
+                        needs_keys: state.type_unknown_mirror
+                            || state.type_editor_document.is_some(),
+                    },
+                    &command["params"],
+                );
+                state.inputs.push(method.into());
+                input = sent;
+                if sent && state.type_lose_focus_after_input {
+                    return Err("type_focus_not_ready".into());
+                }
+                answer
+            }
             typing::HAS_FOCUS_METHOD => {
                 if state.type_focus_checks_before_mutation > 0 {
                     state.type_focus_checks_before_mutation -= 1;
@@ -1551,6 +1571,7 @@ fn reference(reply: &Value, name: &str) -> String {
 }
 
 mod action_replies;
+mod editor_snapshot;
 mod image_frames;
 mod navigation_guard;
 
@@ -4053,7 +4074,7 @@ async fn inherited_origin_child_text_field_is_classified_before_typing() {
         .unwrap()
         .inputs
         .iter()
-        .any(|method| method == "Input.dispatchKeyEvent(char)"));
+        .any(|method| method == edit_text::METHOD));
 }
 
 #[tokio::test]
@@ -4175,7 +4196,7 @@ async fn cross_origin_child_typing_requires_its_own_origin_card() {
     assert!(state
         .inputs
         .iter()
-        .any(|method| method == "Input.dispatchKeyEvent(char)"));
+        .any(|method| method == edit_text::METHOD));
     for command in state
         .commands
         .iter()
@@ -4893,7 +4914,7 @@ async fn child_click_and_type_pass_through_the_mutating_dispatch_gate() {
         let expected = if action == "click" {
             "Input.dispatchMouseEvent"
         } else {
-            "Input.dispatchKeyEvent(char)"
+            edit_text::METHOD
         };
         assert!(state.inputs.iter().any(|method| method == expected));
     }

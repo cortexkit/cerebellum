@@ -101,6 +101,40 @@ fn launch_copy(_: String, _: Instant) -> Option<Grants> {
 
 #[cfg(not(test))]
 fn launch_copy(attribution: String, deadline: Instant) -> Option<Grants> {
+    launch_verified_copy(&attribution, super::ARG, deadline, || true, read_answer)
+}
+
+#[cfg(not(test))]
+pub(crate) async fn request_screen_copy(
+    attribution: String,
+    caller_deadline: tokio::time::Instant,
+    still_wanted: impl Fn() -> bool + Send + 'static,
+) -> Option<bool> {
+    let deadline = caller_deadline
+        .into_std()
+        .min(Instant::now() + Duration::from_secs(5));
+    tokio::task::spawn_blocking(move || {
+        launch_verified_copy(
+            &attribution,
+            super::SCREEN_REQUEST_ARG,
+            deadline,
+            still_wanted,
+            read_screen_answer,
+        )
+        .filter(|_| Instant::now() < deadline)
+    })
+    .await
+    .ok()?
+}
+
+#[cfg(not(test))]
+fn launch_verified_copy<T>(
+    attribution: &str,
+    arg: &str,
+    deadline: Instant,
+    still_wanted: impl Fn() -> bool,
+    decode: impl FnOnce(std::os::unix::net::UnixStream) -> Option<T>,
+) -> Option<T> {
     use std::{path::Path, process};
 
     use cerebellum_computer::platform::native::setup_attribution_is_current;
@@ -109,11 +143,11 @@ fn launch_copy(attribution: String, deadline: Instant) -> Option<Grants> {
         spawn_barred_stdout_until,
     };
 
-    let executable = Path::new(&attribution);
+    let executable = Path::new(attribution);
     let pid = process::id();
     // The passive provider checks startup attribution against the current
     // responsible path and PID. A path match alone cannot detect an update.
-    if !setup_attribution_is_current(&attribution) {
+    if !still_wanted() || !setup_attribution_is_current(attribution) {
         return None;
     }
     try_verified(
@@ -121,35 +155,33 @@ fn launch_copy(attribution: String, deadline: Instant) -> Option<Grants> {
         || executed_image_identity(pid).ok(),
         || installed_image_identity(executable),
         |running| {
-            if !setup_attribution_is_current(&attribution) {
+            if !still_wanted() || !setup_attribution_is_current(attribution) {
                 return None;
             }
             let (child, output) =
-                spawn_barred_stdout_until(executable, super::ARG.into(), deadline).ok()?;
+                spawn_barred_stdout_until(executable, arg.into(), deadline).ok()?;
             let child_pid = child.generation().pid;
-            // A replacement can race the on-disk read. The child cannot run its
-            // first instruction until this second identity check passes.
-            if executed_image_identity(child_pid).ok().as_ref() != Some(running)
-                || responsible_pid(child_pid) != Some(child_pid)
-                || Instant::now() >= deadline
-            {
-                return None;
-            }
-            let mut child = child.release().ok()?;
+            let mut child = release_verified(
+                running,
+                || executed_image_identity(child_pid).ok(),
+                || responsible_pid(child_pid) == Some(child_pid),
+                || Instant::now() < deadline && still_wanted(),
+                || child.release().ok(),
+            )?;
             if child.exit_status_until(deadline) != Some(0) {
                 return None;
             }
-            read_answer(output)
+            decode(output)
         },
     )
 }
 
-pub(super) fn try_verified<T: Eq>(
+pub(super) fn try_verified<T: Eq, U>(
     deadline: Instant,
     running: impl FnOnce() -> Option<T>,
     installed: impl FnOnce() -> Option<T>,
-    launch: impl FnOnce(&T) -> Option<Grants>,
-) -> Option<Grants> {
+    launch: impl FnOnce(&T) -> Option<U>,
+) -> Option<U> {
     if Instant::now() >= deadline {
         return None;
     }
@@ -160,11 +192,35 @@ pub(super) fn try_verified<T: Eq>(
     launch(&running)
 }
 
+// A replacement can race the on-disk read. The child cannot run its first
+// instruction before its mapped image and responsible process are verified.
+pub(super) fn release_verified<T: Eq, U>(
+    running: &T,
+    mapped_image: impl FnOnce() -> Option<T>,
+    responsible: impl FnOnce() -> bool,
+    still_wanted: impl FnOnce() -> bool,
+    release: impl FnOnce() -> Option<U>,
+) -> Option<U> {
+    if mapped_image().as_ref() != Some(running) || !responsible() || !still_wanted() {
+        return None;
+    }
+    release()
+}
+
 pub(super) fn read_answer(output: impl Read) -> Option<Grants> {
+    Grants::decode(&read_bounded(output, ANSWER_LEN)?)
+}
+
+pub(super) fn read_screen_answer(output: impl Read) -> Option<bool> {
+    match read_bounded(output, super::SCREEN_ANSWER_LEN)?.as_slice() {
+        b"SR10\n" => Some(false),
+        b"SR11\n" => Some(true),
+        _ => None,
+    }
+}
+
+fn read_bounded(output: impl Read, len: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    output
-        .take((ANSWER_LEN + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Grants::decode(&bytes)
+    output.take((len + 1) as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }

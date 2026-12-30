@@ -906,7 +906,20 @@ pub(super) fn facts(
     if let Some(unavailable) = object.get("image_unavailable") {
         if let Some(reason) = text_of(unavailable, "reason") {
             let detail = unavailable.get("detail");
-            lines.push(image_unavailable_line(reason, detail));
+            let stop = object
+                .get("fronting")
+                .and_then(|f| text_of(f, "not_fronted_reason"));
+            // A missed heartbeat and a failed permission check have the same
+            // outcome here. Don't tell the person to change a permission.
+            if reason == "fronting_unavailable" && stop == Some("observer_unavailable") {
+                lines.push(
+                    "No image: Computer Use could not check for user input, so it did not bring \
+                     the app forward. If you need a picture, try read_state again once."
+                        .into(),
+                );
+            } else {
+                lines.push(image_unavailable_line(reason, detail));
+            }
             if let Some(detail) = detail {
                 // The before- and after-capture stages are already in the line
                 // above. Their codes say `covered` even when visibility was
@@ -1319,6 +1332,21 @@ mod tests {
         assert!(line.contains("Dock"), "{line}");
         assert!(line.contains("Notification Center"), "{line}");
         assert!(line.ends_with("no picture was taken."), "{line}");
+    }
+
+    #[test]
+    fn a_fronting_refusal_alone_does_not_imply_a_failed_input_check() {
+        for reason in ["fronting_unavailable", "person_active"] {
+            let lines = fact_lines(json!({
+                "outcome": "completed",
+                "image_unavailable": {"reason":"fronting_unavailable"},
+                "fronting": {"fronted":false, "not_fronted_reason":reason}
+            }));
+            assert!(
+                lines.contains(&"No image: fronting unavailable.".into()),
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]

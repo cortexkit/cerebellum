@@ -22,6 +22,7 @@ use super::{
     GrantCell, GrantHolder, GrantState, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
     Requested, Why,
 };
+use crate::grant_revokes::BrowserWait;
 
 pub(super) mod classification;
 mod release;
@@ -582,16 +583,14 @@ impl AgentGrants {
     ) -> Option<GrantUse> {
         let row =
             self.authorization_row(holder, &demand, |row| self.reusable(row) && eligible(row));
-        if row.is_none() && !self.revoke_drain.ready() {
+        if row.is_none() {
             let _ = crate::grant_revokes::BROWSER_GRANT_GATED.try_with(|gated| {
-                if !gated.get()
-                    && self
-                        .authorization_row(holder, &demand, |row| {
-                            eligible(row) && !row.setting_issued()
-                        })
-                        .is_some()
-                {
-                    gated.set(true);
+                if gated.get() != BrowserWait::SharedRow {
+                    gated.set(
+                        gated
+                            .get()
+                            .max(self.browser_wait(holder, &demand, eligible)),
+                    );
                 }
             });
         }
@@ -631,6 +630,53 @@ impl AgentGrants {
             && self
                 .authorization_row(holder, demand, |row| !row.setting_issued())
                 .is_some()
+    }
+
+    /// A paused row is a reason to wait, never a reason to act. Do not wait
+    /// for the first key book from Connected Devices on behalf of unrelated
+    /// sites or the person's Chrome.
+    pub(crate) fn browser_wait(
+        &self,
+        holder: &GrantHolder,
+        demand: &GrantDemand,
+        eligible: impl Fn(&AgentGrant) -> bool,
+    ) -> BrowserWait {
+        if !self.revoke_drain.ready()
+            && self
+                .authorization_row(holder, demand, |row| eligible(row) && !row.setting_issued())
+                .is_some()
+        {
+            return BrowserWait::Removals;
+        }
+        if !matches!(
+            demand,
+            GrantDemand::Browser {
+                target: BrowserTarget::AgentProfile,
+                ..
+            }
+        ) || !self.fleet.awaiting_first_book()
+        {
+            return BrowserWait::Ready;
+        }
+        let matches = self.shared_rows().iter().any(|shared| {
+            let row = shared.terms();
+            shared.is_paused() && row.holder == *holder && demand.covers(row) && eligible(row)
+        });
+        if matches {
+            BrowserWait::SharedRow
+        } else {
+            BrowserWait::Ready
+        }
+    }
+
+    pub async fn wait_for_browser_permissions(&self, wait: BrowserWait) {
+        match wait {
+            BrowserWait::Ready => {}
+            BrowserWait::Removals => self.revoke_drain.wait().await,
+            BrowserWait::SharedRow => {
+                tokio::join!(self.revoke_drain.wait(), self.fleet.wait_for_first_book());
+            }
+        }
     }
 
     fn authorization_row(

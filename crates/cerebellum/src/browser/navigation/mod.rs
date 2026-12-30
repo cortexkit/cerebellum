@@ -31,7 +31,11 @@ mod implicit_submit;
 mod input_focus;
 pub(crate) mod native_select;
 mod raw_dom;
+mod snapshot_facts;
+use snapshot_facts::collect_dom_facts;
 pub(crate) mod shown;
+#[cfg(test)]
+mod snapshot_field_tests;
 use raw_dom::{parse_flattened_dom_nodes, RawDomNode};
 mod peers;
 mod point_view;
@@ -1884,7 +1888,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
 
         timings.classification_ms = classification_started.elapsed().as_millis();
         let facts_started = Instant::now();
-        if mode == SnapshotKind::Actionable {
+        if matches!(mode, SnapshotKind::Actionable | SnapshotKind::Ax) {
             // Without the DOM the page text still prints every element; it
             // only loses field values and placeholders, which stay withheld.
             if let Some(nodes) = snapshot_dom
@@ -1895,6 +1899,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     &mut observation,
                     nodes,
                     classification_context.map(|(_, url)| url),
+                    mode == SnapshotKind::Actionable,
                 );
             }
         }
@@ -3388,7 +3393,7 @@ pub(crate) fn snapshot_from_capture(
         }
     }
     if let Ok(nodes) = projected {
-        collect_dom_facts(&mut observation, &nodes, Some(document_url));
+        collect_dom_facts(&mut observation, &nodes, Some(document_url), true);
     }
     for reference in &observation.refs {
         if let Err(reason) = &reference.classification {
@@ -4070,84 +4075,6 @@ impl NavigationClock for SystemNavigationClock {
         limit: Duration,
     ) -> std::io::Result<()> {
         pipe.wait_readable(limit)
-    }
-}
-
-/// Whether a form field holds a credential or payment value: a password
-/// input, a field whose autocomplete names a username, password, one-time code
-/// or card detail, or one whose name or id says so. The page text never prints
-/// such a field's value.
-fn credential_or_payment_field(node: &RawDomNode) -> bool {
-    let input_type = node
-        .attributes
-        .get("type")
-        .map(String::as_str)
-        .unwrap_or("text");
-    input_type.eq_ignore_ascii_case("password")
-        || node.attributes.get("autocomplete").is_some_and(|tokens| {
-            tokens.split_ascii_whitespace().any(|token| {
-                let token = token.to_ascii_lowercase();
-                matches!(
-                    token.as_str(),
-                    "username" | "current-password" | "new-password" | "one-time-code"
-                ) || token.starts_with("cc-")
-            })
-        })
-        || ["name", "id"]
-            .iter()
-            .filter_map(|key| node.attributes.get(*key))
-            .any(|name| {
-                let name = name.to_ascii_lowercase();
-                [
-                    "password", "passwd", "secret", "token", "card", "cvv", "cvc", "iban",
-                ]
-                .iter()
-                .any(|token| name.contains(token))
-            })
-}
-
-/// Add what only the DOM knows to each ref's facts: whether a field is a
-/// credential or payment field, its placeholder, and a link's target when
-/// Chrome did not report one.
-///
-/// Every element whose DOM node is found gets a credential verdict, so the
-/// page text can print a field's value only when the verdict is "no"; an
-/// element the DOM read missed keeps none and its value stays withheld.
-fn collect_dom_facts(
-    observation: &mut BrowserSnapshotObservation,
-    nodes: &[RawDomNode],
-    page_url: Option<&str>,
-) {
-    let by_backend: HashMap<_, _> = nodes
-        .iter()
-        .map(|node| (node.backend_node_id, node))
-        .collect();
-    for reference in &observation.refs {
-        let Some(node) = reference
-            .backend_identity
-            .as_ref()
-            .and_then(|identity| by_backend.get(&identity.backend_node_id))
-        else {
-            continue;
-        };
-        let facts = observation
-            .facts
-            .entry(reference.captured.reference.clone())
-            .or_default();
-        facts.credential = Some(credential_or_payment_field(node));
-        facts.placeholder = node
-            .attributes
-            .get("placeholder")
-            .filter(|placeholder| !placeholder.trim().is_empty())
-            .map(|placeholder| truncate_ax_field(placeholder, MAX_NAME_BYTES));
-        if facts.url.is_none() && matches!(node.local_name.as_str(), "a" | "area") {
-            if let (Some(href), Some(page_url)) = (node.attributes.get("href"), page_url) {
-                facts.url = Some(truncate_ax_field(
-                    &state_text::resolve_href(href, page_url),
-                    MAX_NAME_BYTES,
-                ));
-            }
-        }
     }
 }
 

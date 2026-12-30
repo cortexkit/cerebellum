@@ -1,6 +1,6 @@
 use super::{
     operator_apps,
-    target_resolution::names_in_part,
+    target_resolution::{names_in_part, same_name},
     windows_identity_card::{
         package_card_name, package_provenance, program_card_name, program_provenance,
         publisher_by_machine_root,
@@ -96,7 +96,7 @@ fn refused_package(target: &str, inventory: &IdentityInventory) -> Option<Value>
             None => refused
                 .names
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(target) || names_in_part(name, target)),
+                .any(|name| same_name(name, target) || names_in_part(name, target)),
         })
         .map(|refused| package_refused(refused.refusal))
 }
@@ -120,10 +120,7 @@ fn program_matches(name: &str, target: &str) -> bool {
 }
 
 fn matching_names(app: &RunningIdentity, target: &str) -> bool {
-    app.identity
-        .display_name
-        .trim()
-        .eq_ignore_ascii_case(target)
+    same_name(&app.identity.display_name, target)
         || program_matches(&app.identity.image_name, target)
         || app
             .identity
@@ -167,47 +164,48 @@ pub(crate) fn resolve_in_inventory(
             resolution => Ok(resolution),
         };
     }
-    let mut matches: Vec<_> = inventory
+    let matches: Vec<_> = inventory
         .apps
         .iter()
         .filter(|app| matching_names(app, target))
         .collect();
-    let full_name = !matches.is_empty();
-    if !full_name {
-        matches = inventory
-            .apps
-            .iter()
-            .filter(|app| names_in_part(&app.identity.display_name, target))
-            .collect();
-    }
-    let named = |name: &str, in_part: bool| {
-        program_matches(name, target) || (in_part && names_in_part(name, target))
+    let has_exact_match = !matches.is_empty();
+    // A partial name can explain a refusal, but it never selects an app or
+    // hides an exact match to an unrelated app.
+    let named_for_refusal = |name: &str| {
+        program_matches(name, target) || (!has_exact_match && names_in_part(name, target))
     };
-    // A word in the title of a window that no agent may use, as in
-    // "Alfonso - Settings", doesn't hide the app that goes by it.
-    let nothing_found = matches.is_empty();
     if inventory
         .blocked
         .iter()
-        .any(|name| named(name, nothing_found))
+        .any(|name| program_matches(name, target))
+        || matches.iter().any(|app| blocked(&app.identity))
     {
         return Err(operator_apps::refusal());
     }
-    if matches.iter().any(|app| blocked(&app.identity)) {
-        return Err(operator_apps::refusal());
-    }
-    if matches.is_empty() {
+    if !has_exact_match {
+        if inventory
+            .blocked
+            .iter()
+            .any(|name| names_in_part(name, target))
+            || inventory.apps.iter().any(|app| {
+                names_in_part(&app.identity.display_name, target) && blocked(&app.identity)
+            })
+        {
+            // “Settings” in “Alfonso - Settings” does not mean that Windows
+            // Settings itself is blocked.
+            let mut reply = operator_apps::refusal();
+            reply["remedy"] = json!("No exact match was found. Part of a protected app’s name or window title matched. Use list_apps to find the full name or ID of the app you meant.");
+            return Err(reply);
+        }
         if let Some(refusal) = refused_package(target, inventory) {
             return Err(refusal);
         }
     }
-    // An app's full name means the app that was found. Part of a name may mean a
-    // window whose program couldn't be read, so with one of those open nothing is
-    // chosen by part of a name.
     let mut unread = inventory
         .unreadable
         .iter()
-        .filter(|name| named(name, !full_name))
+        .filter(|name| named_for_refusal(name))
         .peekable();
     if unread.peek().is_some() {
         return if operator_apps::title_names_operator_app(target)
@@ -218,7 +216,7 @@ pub(crate) fn resolve_in_inventory(
             Err(unreadable("an app with this name could not be identified"))
         };
     }
-    if !full_name {
+    if !has_exact_match {
         inventory.require_complete().map_err(unreadable)?;
     }
     let principals: BTreeSet<_> = matches
@@ -346,16 +344,28 @@ pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
 /// The names of these applications as cards show them, from one inventory, which
 /// has also read who signed each. An application that this module can't use now
 /// has none.
-pub(crate) fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, RunningName> {
-    let Ok(inventory) = identity_inventory(Instant::now() + IDENTITY_BOUND) else {
-        return BTreeMap::new();
+pub(crate) fn running_names(
+    identities: &BTreeSet<String>,
+    deadline: Instant,
+) -> (BTreeMap<String, RunningName>, BTreeSet<String>) {
+    let Ok(inventory) = identity_inventory(deadline) else {
+        return (BTreeMap::new(), BTreeSet::new());
     };
-    identities
+    let mut closed = BTreeSet::new();
+    let names = identities
         .iter()
         .filter_map(|identity| {
-            let Ok(TargetResolution::Resolved(grant)) = resolve_in_inventory(identity, &inventory)
-            else {
-                return None;
+            let grant = match resolve_in_inventory(identity, &inventory) {
+                Ok(TargetResolution::Resolved(grant)) => grant,
+                Ok(TargetResolution::NotRunning)
+                    if inventory.refused.iter().all(|app| app.claimed.is_some()) =>
+                {
+                    // A package excluded from the inventory without an ID could
+                    // still be this app.
+                    closed.insert(identity.clone());
+                    return None;
+                }
+                _ => return None,
             };
             let mut apps = inventory.apps.iter().map(|app| &app.identity);
             let app = apps.find(|app| app.matches_grant(&grant))?;
@@ -363,7 +373,8 @@ pub(crate) fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, R
             let name = card_name(app);
             Some((identity.clone(), RunningName { name, code }))
         })
-        .collect()
+        .collect();
+    (names, closed)
 }
 
 /// The name exactly as the application gives it, with its publisher and
@@ -713,18 +724,25 @@ mod tests {
         inventory.unattributed_windows = 0;
         assert!(matches!(
             resolve_in_inventory("Ordinary", &inventory),
-            Ok(TargetResolution::Resolved(grant)) if grant.pid == 2
+            Ok(TargetResolution::NotRunning)
         ));
+        assert_eq!(
+            resolve_in_inventory("Task", &inventory).unwrap_err()["detail"]["reason"],
+            "app_identity_unreadable"
+        );
     }
 
     #[test]
     fn windows_the_desktop_app_stays_blocked_and_hides_no_other_app() {
         let inventory = IdentityInventory {
-            apps: vec![fixture(2, 1, "SystemSettings.exe", "Settings Center")],
+            apps: vec![
+                fixture(2, 1, "SystemSettings.exe", "Settings Center"),
+                fixture(3, 1, "Alfonso.exe", "Operator Workspace"),
+            ],
             blocked: vec!["Alfonso - Settings".into(), "Alfonso.exe".into()],
             ..Default::default()
         };
-        for target in ["Settings Center", "SystemSettings.exe", "Settings"] {
+        for target in ["Settings Center", "SystemSettings.exe"] {
             assert!(
                 matches!(
                     resolve_in_inventory(target, &inventory),
@@ -741,13 +759,19 @@ mod tests {
             ("Alfonso", &inventory),
             ("alfonso.exe", &inventory),
             ("Alfonso - Settings", &inventory),
+            ("Workspace", &inventory),
+            ("Settings", &inventory),
             ("Settings", &alone),
         ] {
-            assert_eq!(
-                resolve_in_inventory(target, inventory).unwrap_err()["reason"],
-                "operator_app_blocked",
-                "{target}"
-            );
+            let refusal = resolve_in_inventory(target, inventory).unwrap_err();
+            assert_eq!(refusal["reason"], "operator_app_blocked", "{target}");
+            if matches!(target, "Workspace" | "Settings") {
+                let remedy = refusal["remedy"].as_str().unwrap();
+                assert!(remedy.contains("No exact match"), "{refusal}");
+                assert!(remedy.contains("list_apps"), "{refusal}");
+            } else {
+                assert_eq!(refusal, operator_apps::refusal(), "{target}");
+            }
         }
         assert!(matches!(
             resolve_in_inventory("Notepad", &alone),
@@ -1186,7 +1210,11 @@ mod tests {
             apps: vec![app],
             ..Default::default()
         };
-        let grant = match resolve_in_inventory("Calculator", &inventory) {
+        assert!(matches!(
+            resolve_in_inventory("Calculator", &inventory),
+            Ok(TargetResolution::NotRunning)
+        ));
+        let grant = match resolve_in_inventory("Windows Calculator", &inventory) {
             Ok(TargetResolution::Resolved(grant)) => grant,
             other => panic!("a verified package must resolve: {other:?}"),
         };

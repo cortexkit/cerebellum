@@ -1,12 +1,18 @@
 use super::*;
 
+/// Give `fixture` the last extension that types ordinary text with keys.
+pub(super) fn with_keys(fixture: Fixture) -> Fixture {
+    fixture.state.lock().unwrap().extension_revision = Some(Some(45));
+    fixture
+}
+
 pub(super) fn is_char(command: &Value) -> bool {
     command["method"] == "Input.dispatchKeyEvent" && command["params"]["type"] == "char"
 }
 
 #[tokio::test]
 async fn type_clear_first_does_not_insert_into_a_blank_editor_mirror() {
-    let fixture = type_field_fixture("text", "");
+    let fixture = with_keys(type_field_fixture("text", ""));
     {
         let mut state = fixture.state.lock().unwrap();
         state.typed_value.clear();
@@ -52,7 +58,7 @@ async fn type_clear_first_replaces_plain_fields_that_refill() {
         ("input", Some("0"), "25"),
         ("textarea", Some("__/__/____"), "11/03/2026"),
     ] {
-        let fixture = type_field_fixture("text", "");
+        let fixture = with_keys(type_field_fixture("text", ""));
         {
             let mut state = fixture.state.lock().unwrap();
             let target = &mut state.dom_override.as_mut().unwrap()["nodes"][3];
@@ -82,7 +88,7 @@ async fn type_clear_first_replaces_plain_fields_that_refill() {
 
 #[tokio::test]
 async fn type_clear_first_refuses_an_unknown_mirror_before_any_key() {
-    let fixture = type_field_fixture("text", "");
+    let fixture = with_keys(type_field_fixture("text", ""));
     fixture.state.lock().unwrap().type_unknown_mirror = true;
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
@@ -112,8 +118,18 @@ async fn type_clear_first_refuses_an_unknown_mirror_before_any_key() {
         .any(|method| method.starts_with("Input.")));
 }
 
+/// A field that a focus handler replaces with an equivalent one, whose node is 40.
+pub(super) fn replaced_on_focus(fixture: &Fixture) {
+    let safe = safe_replacement();
+    let mut from = safe.state.lock().unwrap();
+    let mut to = fixture.state.lock().unwrap();
+    to.ax_override = from.ax_override.take();
+    to.type_capture_after_focus = from.type_capture_after_focus.take();
+    to.type_focused_backend = from.type_focused_backend;
+}
+
 fn replacement_fixture(name: &str, role: &str, attrs: Value, frame: &str) -> Fixture {
-    let fixture = Fixture::new();
+    let fixture = with_keys(Fixture::new());
     let mut tree = ax();
     tree["nodes"][2]["role"]["value"] = json!("combobox");
     tree["nodes"][2]["name"]["value"] = json!("Search query");
@@ -153,7 +169,7 @@ async fn type_batches_unicode_scalars_and_rechecks_person_input() {
     assert_eq!(prefix.chars().count(), 255);
     let complete = format!("{prefix}next");
     for interrupted in [false, true] {
-        let fixture = Fixture::new();
+        let fixture = with_keys(Fixture::new());
         let tab = fixture.claim(1).await;
         let (snapshot, _) = fixture.snapshot(1, &tab, "allow_origin_always").await;
         fixture.state.lock().unwrap().human_after_char_plan = interrupted;
@@ -210,7 +226,7 @@ async fn type_batches_unicode_scalars_and_rechecks_person_input() {
 
 #[tokio::test]
 async fn type_keeps_neutral_editor_keys_together_at_a_batch_boundary() {
-    let fixture = Fixture::new();
+    let fixture = with_keys(Fixture::new());
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_origin_always").await;
     let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,

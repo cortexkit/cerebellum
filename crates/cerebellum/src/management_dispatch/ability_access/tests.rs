@@ -165,6 +165,8 @@ impl Fixture {
     fn on(platform: Platform, choices: Vec<ScopeChoice>) -> Self {
         let home = ScratchDir::new("ability-access-management");
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
+        Arc::get_mut(&mut planes.consent_drain).unwrap().history =
+            crate::removal_reports::Reports::at(home.path());
         let management = Arc::get_mut(&mut planes.management).unwrap();
         management.abilities.ability_grants = Some(Arc::new(AbilityGrants::at_data_home_on(
             home.path(),

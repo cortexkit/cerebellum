@@ -1,4 +1,5 @@
 import { Refusal } from "./errors.mjs";
+import { EDIT_TEXT_METHOD, validEditText } from "./edit-text.mjs";
 import { RUNTIME_FUNCTION_SHA256 } from "./runtime-functions.mjs";
 
 // Keep this a method allowlist, not a domain allowlist: Page.bringToFront,
@@ -22,7 +23,7 @@ export const HAS_FOCUS_METHOD = "Extension.hasFocus";
 export const TYPE_CLEAR_STATE_METHOD = "Extension.typeClearState";
 export const PREPARE_TYPE_CLEAR_METHOD = "Extension.prepareTypeClear";
 
-export function classifyCommand(command, boundNativeSelect = true, revision45 = true) {
+export function classifyCommand(command, boundNativeSelect = true, revision45 = true, revision46 = true) {
   if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command");
   if (command.method === "Extension.wait") {
     if (Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.ms) || command.params.ms < 0 || command.params.ms > 2000) throw new Refusal("invalid_command");
@@ -52,6 +53,11 @@ export function classifyCommand(command, boundNativeSelect = true, revision45 = 
       throw new Refusal("invalid_command");
     }
     return read ? "read" : "input";
+  }
+  // An older contract has no such method, so it is refused below like any other.
+  if (revision46 && command.method === EDIT_TEXT_METHOD) {
+    if (!validEditText(command)) throw new Refusal("invalid_command");
+    return "input";
   }
   const objectId = command.params.objectId;
   const validObjectId = typeof objectId === "string" && objectId.length > 0 || objectId && typeof objectId === "object" && Number.isInteger(objectId.$result) && objectId.$result >= 0 && Array.isArray(objectId.path) && Object.keys(objectId).every(key => ["$result", "path"].includes(key));

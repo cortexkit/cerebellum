@@ -447,6 +447,7 @@ fn single_use_is_negotiated_only_for_login_cards_across_all_kinds() {
                     option_grant: false,
                     own_cards: false,
                     history_removals: None,
+                    history_given: None,
                     card_words: false,
                 },
             ] {
@@ -694,6 +695,7 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
         option_grant: false,
         own_cards: false,
         history_removals: None,
+        history_given: None,
         card_words: false,
     });
 

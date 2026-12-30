@@ -13,9 +13,21 @@ use super::mail_vectors::{check_sums, vectors};
 const SET: &str = "causes-v1";
 const RECORD: &str = "CEREBELLUM_RECORD_CAUSES";
 
-/// Bodies from before the replies had `causes`. Never record these again: readers from
-/// before that must find exactly the same reply around the new member.
+/// Bodies from before the replies had `causes`. Never record these again.
 const BEFORE: &str = include_str!("../../tests/fixtures/replies-before-causes.json");
+pub(crate) const CATCHING_UP_MESSAGE: &str = "This permission is on hold while this computer checks for changes. Revocation isn’t confirmed yet. Try again in a minute.";
+
+/// Keep comparing the whole historical reply except for the revised revocation wording.
+fn with_current_message(name: &str, before: &str) -> String {
+    if name != "permissions.revoke.catching_up" {
+        return before.to_owned();
+    }
+    let mut error: ErrorBody = serde_json::from_str(before).unwrap();
+    // A changed decoder must not silently drop fields from the comparison.
+    assert_eq!(serde_json::to_string(&error).unwrap(), before, "{name}");
+    error.message = CATCHING_UP_MESSAGE.to_owned();
+    serde_json::to_string(&error).unwrap()
+}
 
 /// The body as it is sent. The members of an error stand in the order of its type.
 fn body(ty: FrameType, reply: Value) -> String {
@@ -51,7 +63,8 @@ pub(crate) fn without_causes(mut reply: Value) -> Value {
 }
 
 /// Checks that the reply is the recorded one, that it says only what the published list has,
-/// and that without its causes it's what it was before. Or writes it down while recording.
+/// and that without its causes it matches the historical reply except for revised wording.
+/// Or writes it down while recording.
 pub(crate) fn sample(name: &str, ty: FrameType, reply: &Value) {
     let sent = body(ty, reply.clone());
     let mut count = 0;
@@ -63,7 +76,10 @@ pub(crate) fn sample(name: &str, ty: FrameType, reply: &Value) {
     assert_ne!(count, 0, "{name} doesn't say what went wrong: {sent}");
     let before: BTreeMap<String, String> = serde_json::from_str(BEFORE).unwrap();
     let without = body(ty, without_causes(reply.clone()));
-    assert_eq!(before.get(name), Some(&without), "{name}");
+    let expected = before
+        .get(name)
+        .map(|before| with_current_message(name, before));
+    assert_eq!(Some(without), expected, "{name}");
 
     let (sent, file) = (sent + "\n", format!("{name}.json"));
     if let Some(folder) = std::env::var_os(RECORD) {
@@ -101,7 +117,7 @@ fn the_recorded_files_match_their_checksums_and_the_replies_from_before() {
     for (name, before) in before {
         let text = fs::read_to_string(vectors(SET).join(format!("{name}.json"))).unwrap();
         let reply: Value = serde_json::from_str(&text).unwrap();
-        let before: Value = serde_json::from_str(&before).unwrap();
+        let before: Value = serde_json::from_str(&with_current_message(&name, &before)).unwrap();
         assert_eq!(without_causes(reply), before, "{name}");
     }
 }

@@ -1269,7 +1269,8 @@ fn set_private_dir_permissions(_path: &Path) -> io::Result<()> {
 /// Host facts and seams a capture runs against.
 #[cfg_attr(test, derive(Clone))]
 pub struct CaptureEnv {
-    /// Whether this platform's placement proof exists. macOS only today.
+    /// Whether the platform can verify the temporary sign-in folder.
+    /// Windows supplies its own check in `windows_launch::capture`.
     pub platform_supported: bool,
     /// The capture root, or `None` when the temporary directory is unusable.
     pub root: Option<PathBuf>,
@@ -1750,7 +1751,7 @@ impl CaptureModule {
         if !self.env.platform_supported {
             return record.refused(
                 "capture_unsupported_on_platform",
-                json!({"remedy": "run the capture on macOS, the only platform whose backup exclusion this module can prove"}),
+                json!({"remedy": "Save the sign-in on macOS or Windows."}),
             );
         }
         // Only a live call from an admitted agent session can raise the card.

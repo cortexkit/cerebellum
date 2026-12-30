@@ -1168,8 +1168,8 @@ impl ConsentDesk {
     }
 
     /// The history sender does not change which route reads card answers.
-    pub(crate) async fn history_offer(&self) -> Option<bool> {
-        self.opener.features().await?.history_removals
+    pub(crate) async fn history_offer(&self) -> Option<super::features::CingulateFeatures> {
+        self.opener.features().await
     }
 
     /// History needs a module route, but does not read or write the card registry.

@@ -73,14 +73,18 @@ async fn a_start_learns_that_the_computer_has_left_its_group() {
         // Nobody answers at first.
         desk.devices.go_silent();
         desk.outbox(false).await;
-        assert!(desk.allows(SITE, COMPOSE));
+        assert!(!desk.allows(SITE, COMPOSE));
+        assert!(desk.grants.fleet.awaiting_first_book());
+        assert!(desk.rules.shared_rules().allows().await[0].paused);
 
         desk.devices.say(|book| book["fleet_id"] = group.clone());
         desk.outbox(false).await;
+        assert!(!desk.grants.fleet.awaiting_first_book());
         assert!(!desk.allows(SITE, COMPOSE), "{group}");
         let emails = desk.rules.shared_rules().allows().await;
         assert!(emails.iter().all(|allow| allow.paused), "{group}");
         desk.restart();
+        desk.hear().await;
         assert!(!desk.allows(SITE, COMPOSE), "{group}");
     }
 }
