@@ -121,6 +121,34 @@ async fn opening_a_flatpak_app_names_it_and_says_what_to_install() {
     validate_capability_result("computer.read_state", &read).unwrap();
 }
 
+#[tokio::test]
+async fn ambiguous_installed_names_return_candidates_without_pids_on_the_wire() {
+    let mut rig = Rig::with_session(|session| {
+        session.launch_discovery_for_test = Some(Arc::new(|| {
+            Err(LaunchRefusal::Ambiguous(vec![
+                DesktopName {
+                    id: "org.example.First.desktop".into(),
+                    name: "Editor".into(),
+                },
+                DesktopName {
+                    id: "org.example.Second.desktop".into(),
+                    name: "Editor".into(),
+                },
+            ]))
+        }));
+    });
+    let reply = rig.no_question("Editor").await;
+    assert_eq!(reply["outcome"], "ambiguous_app", "{reply}");
+    assert_eq!(
+        reply["candidates"],
+        json!([
+            {"name":"Editor", "bundle_identity":"org.example.First.desktop"},
+            {"name":"Editor", "bundle_identity":"org.example.Second.desktop"},
+        ]),
+        "{reply}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn open_app_discovery_overrun_refuses_without_spawning_or_retrying() {
     let attempts = Arc::new(AtomicUsize::new(0));

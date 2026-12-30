@@ -450,6 +450,8 @@ pub(super) struct LinuxSession {
     #[cfg(test)]
     desktop_names_for_test: Option<fn(&semantic::Application) -> Vec<DesktopName>>,
     #[cfg(test)]
+    inventory_for_test: Option<fn() -> Vec<semantic::Application>>,
+    #[cfg(test)]
     daemon_proof_for_test: Option<Arc<DaemonProofForTest>>,
     #[cfg(test)]
     daemon_readings: Option<Arc<DaemonReadings>>,
@@ -640,7 +642,7 @@ impl LinuxSession {
             let apps = desk_step!(
                 "LinuxSession::select",
                 "read AT-SPI inventory",
-                source.inventory()
+                session.target_inventory(&source)
             )
             .map_err(semantic_read_refusal)?;
             let names = session.inventory_names(&apps, &environment, &target)?;
@@ -692,21 +694,32 @@ impl LinuxSession {
                     super::target_resolution::names_in_part(&entry.name, &target)
                         || super::target_resolution::names_in_part(&entry.id, &target)
                 })
-                .filter(|entry| {
-                    select_inventory_app(&apps, &names, &entry.id).is_ok_and(|app| app.is_some())
+                .filter_map(|entry| {
+                    let (_, grant) = select_inventory_app(&apps, &names, &entry.id).ok()??;
+                    Some((&entry.id, grant.pid))
                 })
-                .map(|entry| &entry.id)
                 .collect();
             if !candidates.is_empty() {
                 reply["candidates"] = json!(candidates
                     .into_iter()
-                    .map(|id| json!({"name": id}))
+                    .map(|(id, pid)| running_candidate(id, id, pid))
                     .collect::<Vec<_>>());
             }
             Err(reply)
         })
         .await
         .unwrap_or_else(|_| Err(semantic_read_refusal("backend_unavailable")))
+    }
+
+    fn target_inventory(
+        &self,
+        source: &Source,
+    ) -> Result<Vec<semantic::Application>, &'static str> {
+        #[cfg(test)]
+        if let Some(inventory) = self.inventory_for_test {
+            return Ok(inventory());
+        }
+        source.inventory()
     }
 
     fn inventory_names(
@@ -935,6 +948,8 @@ impl LinuxSession {
             proof_for_test: None,
             #[cfg(test)]
             desktop_names_for_test: None,
+            #[cfg(test)]
+            inventory_for_test: None,
             #[cfg(test)]
             daemon_proof_for_test: None,
             #[cfg(test)]
@@ -1653,6 +1668,10 @@ fn trace_atspi_daemon(enabled: bool, message: std::fmt::Arguments<'_>) {
     }
 }
 
+fn running_candidate(name: &str, bundle_identity: &str, pid: u32) -> Value {
+    json!({"name": name, "bundle_identity": bundle_identity, "pid": pid})
+}
+
 fn select_inventory_app<'a>(
     apps: &'a [semantic::Application],
     desktop_names: &[Vec<DesktopName>],
@@ -1726,9 +1745,10 @@ fn select_inventory_app<'a>(
         .filter(|(_, _, proof, _)| seen.insert((&proof.subject, proof.exe_device, proof.exe_inode)))
         .collect::<Vec<_>>();
     if programs.len() > 1 {
+        let mut all_have_ids = true;
         let candidates = programs
             .into_iter()
-            .map(|(_, _, proof, desktop)| {
+            .map(|(_, grant, proof, desktop)| {
                 let entry = desktop.iter().find(|entry| {
                     apps.iter()
                         .zip(desktop_names)
@@ -1742,14 +1762,18 @@ fn select_inventory_app<'a>(
                         .all(|(_, entries)| entries.iter().all(|other| other.id != entry.id))
                 });
                 match entry {
-                    Some(entry) => json!({"name": entry.name, "bundle_identity": entry.id}),
-                    None => json!({"name": describe_app(proof, None)}),
+                    Some(entry) => running_candidate(&entry.name, &entry.id, grant.pid),
+                    None => {
+                        all_have_ids = false;
+                        running_candidate(
+                            &describe_app(proof, None),
+                            &grant.bundle_identity,
+                            grant.pid,
+                        )
+                    }
                 }
             })
             .collect::<Vec<_>>();
-        let all_have_ids = candidates
-            .iter()
-            .all(|candidate| candidate.get("bundle_identity").is_some());
         let mut reply = json!({"outcome": "ambiguous_app", "reason": "ambiguous_app", "target": target,
             "candidates": candidates});
         if all_have_ids {

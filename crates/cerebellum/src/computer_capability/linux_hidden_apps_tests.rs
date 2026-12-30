@@ -116,6 +116,13 @@ async fn assert_partial_running_name_is_refused(target: &str) {
 
     let partial = wire(&planes, "read_state", json!({"target":target})).await;
     assert_eq!(partial["outcome"], "no_running_app_named", "{partial}");
+    let pid = std::process::id();
+    let id = format!("fixture-{pid}.desktop");
+    assert_eq!(
+        partial["candidates"],
+        json!([{"name": id, "bundle_identity": id, "pid": pid}]),
+        "{partial}"
+    );
 }
 
 #[tokio::test]
@@ -252,7 +259,11 @@ async fn verified_aliases_and_listed_names_read_the_same_app_with_one_permission
     let partial = wire(&planes, "read_state", json!({"target":"Clock"})).await;
     assert_eq!(partial["outcome"], "no_running_app_named", "{partial}");
     assert_eq!(
-        partial["candidates"][0]["name"], "org.gnome.clocks.desktop",
+        partial["candidates"],
+        json!([{
+            "name": "org.gnome.clocks.desktop", "bundle_identity": "org.gnome.clocks.desktop",
+            "pid": std::process::id(),
+        }]),
         "{partial}"
     );
 
@@ -306,6 +317,47 @@ fn proved_running_fixture(pid: u32, name: &str, subject: &str) -> semantic::Appl
             process_generation_evidence: "fixture".into(),
         }),
     }
+}
+
+#[tokio::test]
+async fn ambiguous_running_names_return_complete_candidates_on_the_wire() {
+    let bus = TestAtspiBus::start().await;
+    let (planes, _) = rig_with(
+        SessionKind::Wayland,
+        bus.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| {
+            session.inventory_for_test = Some(|| {
+                vec![
+                    proved_running_fixture(10, "Shared", "dpkg:first"),
+                    proved_running_fixture(11, "Shared", "dpkg:second"),
+                ]
+            });
+            session.desktop_names_for_test = Some(|app| {
+                if app.pid == 10 {
+                    vec![DesktopName {
+                        id: "org.example.First.desktop".into(),
+                        name: "First Editor".into(),
+                    }]
+                } else {
+                    vec![]
+                }
+            });
+        },
+    );
+    let reply = wire(&planes, "read_state", json!({"target":"Shared"})).await;
+    assert_eq!(reply["outcome"], "ambiguous_app", "{reply}");
+    assert_eq!(
+        reply["candidates"],
+        json!([
+            {"name":"First Editor", "bundle_identity":"org.example.First.desktop", "pid":10},
+            {"name":"test-program-11", "bundle_identity":"dpkg:second", "pid":11},
+        ]),
+        "{reply}"
+    );
+    assert!(reply.get("remedy").is_none(), "{reply}");
 }
 
 #[test]
