@@ -29,13 +29,19 @@ impl<R: RawMail> AppleMail<R> {
         deadline: Instant,
         run: impl FnOnce(&Session<'_, R>) -> Result<T>,
     ) -> Result<T> {
-        self.question(deadline, QuestionMode::Assigned, |source, asking| {
-            Ok(source.assigned_ready(asking).and_then(|()| {
-                let answer = run(&Session { asking });
-                source.assigned_ready(asking)?;
-                answer
-            }))
-        })?
+        self.question(
+            deadline,
+            QuestionMode::Assigned,
+            // A typed refusal is delivered to the caller but does not show that Mail answered.
+            Result::is_ok,
+            |source, asking| {
+                Ok(source.assigned_ready(asking).and_then(|()| {
+                    let answer = run(&Session { asking });
+                    source.assigned_ready(asking)?;
+                    answer
+                }))
+            },
+        )?
     }
 
     fn assigned_ready(&mut self, asking: &Asking<'_, R>) -> Result<()> {

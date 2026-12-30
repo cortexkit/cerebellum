@@ -254,6 +254,7 @@ impl<R: RawMail> AppleMail<R> {
         &mut self,
         deadline: Instant,
         mode: QuestionMode,
+        completed: impl FnOnce(&T) -> bool,
         ask: impl FnOnce(&mut Self, &Asking<'_, R>) -> Result<T, SourceError>,
     ) -> Result<T, SourceError> {
         let raw = Arc::clone(&self.raw);
@@ -334,7 +335,7 @@ impl<R: RawMail> AppleMail<R> {
         }
         if unanswered.is_some_and(|limit| limit >= ENOUGH) {
             self.pause.begin(self.now());
-        } else if error.is_none() {
+        } else if error.is_none() && answer.as_ref().is_ok_and(completed) {
             self.pause.answered();
         }
         if let Some((slow, limit)) = legacy.then(|| asking.slow_mail.take()).flatten() {
@@ -664,12 +665,15 @@ impl<R: RawMail> AppleMail<R> {
         ask: impl FnOnce(&mut Self, &Asking<'_, R>) -> Result<Option<T>, ReadError>,
     ) -> Result<Option<T>, ReadError> {
         self.page.clear();
-        self.question(deadline, QuestionMode::Legacy, |source, asking| {
-            match ask(source, asking) {
+        self.question(
+            deadline,
+            QuestionMode::Legacy,
+            |_| true,
+            |source, asking| match ask(source, asking) {
                 Err(ReadError::Source(error)) => Err(error),
                 answer => Ok(answer),
-            }
-        })?
+            },
+        )?
     }
 }
 
@@ -758,9 +762,12 @@ impl<R: RawMail> MailSource for AppleMail<R> {
 
     fn page(&mut self, query: PageQuery, deadline: Instant) -> Result<Page, SourceError> {
         self.page.clear();
-        self.question(deadline, QuestionMode::Legacy, |source, asking| {
-            source.read_page(asking, query)
-        })
+        self.question(
+            deadline,
+            QuestionMode::Legacy,
+            |_| true,
+            |source, asking| source.read_page(asking, query),
+        )
     }
 
     fn details(
@@ -770,9 +777,12 @@ impl<R: RawMail> MailSource for AppleMail<R> {
         deadline: Instant,
     ) -> Result<Vec<Found<Details>>, SourceError> {
         let mut too_slow = false;
-        let found = self.question(deadline, QuestionMode::Legacy, |source, asking| {
-            source.read_details(asking, keys, address, &mut too_slow)
-        });
+        let found = self.question(
+            deadline,
+            QuestionMode::Legacy,
+            |_| true,
+            |source, asking| source.read_details(asking, keys, address, &mut too_slow),
+        );
         match found {
             // As an error it would end every call at this mail.
             Err(SourceError::Deadline) if too_slow => Ok(vec![Found::Unreadable]),

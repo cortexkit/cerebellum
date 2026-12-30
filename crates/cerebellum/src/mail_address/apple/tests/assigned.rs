@@ -521,3 +521,35 @@ async fn assigned_on_a_new_process_leaves_restart_detection_to_the_next_legacy_r
         20
     );
 }
+
+#[test]
+fn a_refused_picker_does_not_shorten_the_pause_for_an_unresponsive_inbox() {
+    for ready in [true, false] {
+        let mut rig = rig(vec![sample("a", 1, 10)]);
+        rig.change(|mail| mail.assigned_accounts = vec![account("a", ADDRESS)]);
+        rig.hook(|event, _| (*event == numbered("a")).then_some(EventError::TimedOut));
+        assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+        rig.source.pause.end_now();
+        rig.events();
+        if !ready {
+            rig.change(|mail| mail.permission = Some(State::Refused));
+        }
+        let picker = rig.source.assigned_picker(Loopback::Refuse, soon());
+        if ready {
+            assert_eq!(picker.unwrap().rows().len(), 1);
+            assert!(!rig.events().is_empty());
+        } else {
+            assert_eq!(picker.err(), Some(Failure::NotPermitted));
+            assert!(rig.events().is_empty());
+        }
+        rig.change(|mail| mail.permission = Some(State::Ready));
+        assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+        rig.hook(|_, _| None);
+        rig.source.skipped.fetch_add(90, Ordering::SeqCst);
+        if !ready {
+            assert_eq!(rig.newest(9).err(), Some(SourceError::Deadline));
+            rig.source.skipped.fetch_add(31, Ordering::SeqCst);
+        }
+        assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
+    }
+}
