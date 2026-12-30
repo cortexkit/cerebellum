@@ -10,6 +10,7 @@ use subc_protocol::Principal;
 use super::card::{fixtures::FixtureCard, GrantCardRequest};
 use super::desk::{ConsentDesk, Ending};
 use super::double::{vector, vector_reply, ScriptedCingulate};
+use super::tests::RaiseFixture;
 use super::wire;
 use crate::test_support::live_call::inbound_call;
 

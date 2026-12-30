@@ -2,11 +2,11 @@
 //! another family or is malformed, and the call then sends nothing.
 //!
 //! Every refused body is first shown to pass the shared consent mapper on its
-//! own (`FixtureCard::from_wire_vector`, which skips the family checks). The
-//! refusal can therefore only come from that family's own check, so loosening
-//! or removing the check turns these tests red.
+//! own. The refusal can therefore only come from that family's own check, so
+//! loosening or removing the check turns these tests red.
 
 use super::*;
+use crate::cingulate_client::card::fixtures::validate_wire_vector;
 
 /// Today's production body and deadline for `kind`.
 fn today(kind: CardKind) -> (Value, Duration) {
@@ -93,7 +93,7 @@ async fn refuses(kind: CardKind, base: &Value, deadline: Duration, cases: Vec<(&
         .chain(foreign_bodies(kind));
     for (case, body) in cases {
         assert!(
-            FixtureCard::from_wire_vector(kind, &body, deadline, None, None).is_ok(),
+            validate_wire_vector(kind, &body, deadline, None, None).is_ok(),
             "{kind:?} {case}: the shared mapper refuses it, so it does not test the family check"
         );
         let cingulate = ScriptedCingulate::new();

@@ -18,7 +18,8 @@ impl FixtureCard {
     /// app cards and some carry option ids (such as `app_30m`) that no
     /// cerebellum producer emits. Builder validation is tested separately
     /// through `from_body`; this helper never exists in production builds.
-    pub(crate) fn from_wire_vector(
+    #[cfg(test)]
+    pub(in crate::cingulate_client) fn from_wire_vector(
         kind: CardKind,
         body: &Value,
         deadline: Duration,
@@ -138,4 +139,15 @@ impl Deref for FixtureCard {
             Self::Grant(card) => card,
         }
     }
+}
+
+/// Check the shared wire rules without producing a request for the desk.
+pub(crate) fn validate_wire_vector(
+    kind: CardKind,
+    body: &Value,
+    deadline: Duration,
+    reference: Option<&str>,
+    key: Option<&str>,
+) -> Result<(), NotACard> {
+    super::map_wire_vector(kind, body, deadline, reference, key).map(|_| ())
 }

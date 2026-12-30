@@ -75,7 +75,7 @@ impl crate::computer_capability::apps::TargetResolver for Running {
 
 /// The subject and scope labels of each listed row while these programs run.
 async fn labels(
-    rows: Vec<AgentGrant>,
+    rows: Example,
     programs: Vec<(&'static str, &'static str, Arc<Program>)>,
 ) -> BTreeMap<String, (String, String)> {
     let (planes, running) = planes_with(rows, programs);
@@ -85,10 +85,10 @@ async fn labels(
 }
 
 fn planes_with(
-    rows: Vec<AgentGrant>,
+    rows: Example,
     programs: Vec<(&'static str, &'static str, Arc<Program>)>,
 ) -> (Planes, Arc<Running>) {
-    let (mut planes, store, _, _) = fixture(rows);
+    let (mut planes, store, _, _) = live_example(rows);
     let running = Arc::new(Running {
         readings: AtomicU64::new(0),
         programs,
@@ -120,14 +120,7 @@ fn shown(subject: &str, identity: &str) -> (String, String) {
 
 #[tokio::test]
 async fn one_reading_and_one_check_name_every_row_of_an_application() {
-    let mut rows = corpus_rows();
-    rows.push(row(
-        "grt_06",
-        head("agent-other"),
-        GrantSubject::App(TEXT_EDIT.into()),
-        None,
-        "el_6",
-    ));
+    let rows = Example::AnotherEditor;
     let text_edit = program("fixture signer");
     let labels = labels(
         rows,
@@ -146,17 +139,7 @@ async fn one_reading_and_one_check_name_every_row_of_an_application() {
 /// were looking for to withdraw.
 #[tokio::test]
 async fn a_program_with_another_signature_does_not_name_the_row_it_claims() {
-    let mut rows = corpus_rows();
-    // The same identity, stored with the signature of the program that runs.
-    let mut other = row(
-        "grt_06",
-        head("agent-other"),
-        GrantSubject::App(PREVIEW.into()),
-        None,
-        "el_6",
-    );
-    other.designated_requirement = Some("another signer".into());
-    rows.push(other);
+    let rows = Example::AnotherPreviewSigner;
     let labels = labels(
         rows,
         vec![
@@ -184,7 +167,7 @@ async fn a_signature_check_that_does_not_finish_costs_a_name_and_not_the_list() 
         (PREVIEW, "Preview", program("fixture signer")),
         (TEXT_EDIT, "TextEdit", stalled),
     ];
-    let labels = tokio::time::timeout(HANG_GUARD, labels(corpus_rows(), programs))
+    let labels = tokio::time::timeout(HANG_GUARD, labels(Example::Corpus, programs))
         .await
         .expect("the list does not wait for the check");
     assert_eq!(labels["grt_05"], shown("Preview", PREVIEW));
@@ -206,7 +189,7 @@ async fn a_check_that_hangs_gets_no_second_one_beside_it() {
         (PREVIEW, "Preview", program("fixture signer")),
         (TEXT_EDIT, "TextEdit", stalled.clone()),
     ];
-    let (planes, running) = planes_with(corpus_rows(), programs);
+    let (planes, running) = planes_with(Example::Corpus, programs);
     listed(&planes).await;
     for _ in 0..3 {
         let labels = listed(&planes).await;
@@ -236,7 +219,7 @@ async fn a_check_that_panics_costs_its_own_list_the_name_and_not_the_next_one() 
         (PREVIEW, "Preview", program("fixture signer")),
         (TEXT_EDIT, "TextEdit", text_edit.clone()),
     ];
-    let (planes, running) = planes_with(corpus_rows(), programs);
+    let (planes, running) = planes_with(Example::Corpus, programs);
     for _ in 0..3 {
         text_edit.panics.store(true, Ordering::SeqCst);
         let labels = listed(&planes).await;

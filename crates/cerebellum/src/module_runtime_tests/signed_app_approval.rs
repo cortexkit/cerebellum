@@ -1,11 +1,15 @@
 //! Tool frames over a scripted app-state source and two scripted services.
 
 use super::*;
-use crate::agent_grants::{AgentGrant, AgentGrants, GrantHolder, GrantSubject};
+use crate::agent_grants::{AgentGrants, GrantSubject};
 use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::{self, ComputerPlane};
-use crate::computer_grants::{AppCode, SignedByFixtureTeam};
+use crate::computer_grants::{
+    AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantCaller, GrantNeed,
+    SignedByFixtureTeam,
+};
 use crate::test_support::HANG_GUARD;
+use crate::CancelHandle;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, RawAppState, ReadBounds, RunningApp,
 };
@@ -13,7 +17,7 @@ use cerebellum_computer::platform::{
     PermissionLiveness, PermissionLivenessReport, PermissionProbeResult, PermissionService,
     ProcessGrant, TargetResolution,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use subc_protocol::session::OperatorConfirmRequest;
 
 const CHANNEL: u16 = 7;
@@ -25,7 +29,28 @@ const APPS: [&str; 3] = [
     "com.example.Notes",
 ];
 
-struct Desktop(Arc<AtomicUsize>);
+#[derive(Default)]
+struct Desktop {
+    reads: AtomicUsize,
+    editor_has_former_signer: AtomicBool,
+}
+
+struct FormerEditorSigner;
+
+impl AppCode for FormerEditorSigner {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        Ok(AppIdentity {
+            team_id: Some("FORMERTEAM".into()),
+            designated_requirement: "former signer".into(),
+            ad_hoc: false,
+            apple_anchored: false,
+        })
+    }
+
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        Ok(requirement == "former signer")
+    }
+}
 
 impl crate::computer_capability::apps::TargetResolver for Desktop {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
@@ -41,8 +66,14 @@ impl crate::computer_capability::apps::TargetResolver for Desktop {
         )
     }
 
-    fn app_code(&self, _: &ProcessGrant) -> Arc<dyn AppCode> {
-        Arc::new(SignedByFixtureTeam)
+    fn app_code(&self, process: &ProcessGrant) -> Arc<dyn AppCode> {
+        if process.bundle_identity == APPS[0]
+            && self.editor_has_former_signer.load(Ordering::Relaxed)
+        {
+            Arc::new(FormerEditorSigner)
+        } else {
+            Arc::new(SignedByFixtureTeam)
+        }
     }
 }
 
@@ -65,7 +96,7 @@ impl AppStateSource for Desktop {
         _: &ProcessGrant,
         _: ReadBounds,
     ) -> Result<RawAppState, AppStateReadError> {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.reads.fetch_add(1, Ordering::Relaxed);
         Ok(RawAppState {
             roots: vec![],
             focused: None,
@@ -79,7 +110,7 @@ struct Script {
     planes: Planes,
     writer: mpsc::Sender<Frame>,
     outgoing: mpsc::Receiver<Frame>,
-    reads: Arc<AtomicUsize>,
+    desktop: Arc<Desktop>,
 }
 
 impl Script {
@@ -89,12 +120,11 @@ impl Script {
             None,
             crate::JournalPersistence::Isolated,
         );
-        let reads = Arc::default();
+        let desktop = Arc::new(Desktop::default());
         planes.management = Arc::new(
-            crate::management::ManagementPlane::new(Arc::new(Desktop(Arc::clone(&reads))))
-                .with_agent_grants(Arc::new(AgentGrants::in_memory(Some(
-                    "fixture-machine".into(),
-                )))),
+            crate::management::ManagementPlane::new(desktop.clone()).with_agent_grants(Arc::new(
+                AgentGrants::in_memory(Some("fixture-machine".into())),
+            )),
         );
         #[cfg(target_os = "linux")]
         let driver = computer_capability::linux::driver_for_scripted_app_state;
@@ -109,7 +139,7 @@ impl Script {
                     off_main: true,
                 },
             ]))
-            .with_app_state_source(Arc::new(Desktop(Arc::clone(&reads))))
+            .with_app_state_source(desktop.clone())
             .with_process_executable_reader(|_| Some("FixtureApp".into()));
         #[cfg(not(target_os = "linux"))]
         let plane = plane.with_session_lock_for_test(Some(false));
@@ -130,7 +160,7 @@ impl Script {
             planes,
             writer,
             outgoing,
-            reads,
+            desktop,
         }
     }
 
@@ -276,14 +306,14 @@ async fn signed_apps_asks_once_then_spares_cards_for_two_apps() {
     service.settings(true, false);
     service.start(1, APPS[0]).await;
     let question = service.question().await;
-    assert_eq!(service.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(service.desktop.reads.load(Ordering::Relaxed), 0);
     assert!(service.answer(&question, None));
     completed(&service.result(1).await);
 
     service.settings(true, false);
     service.start(2, APPS[1]).await;
     completed(&service.result(2).await);
-    assert_eq!(service.reads.load(Ordering::Relaxed), 2);
+    assert_eq!(service.desktop.reads.load(Ordering::Relaxed), 2);
     service.no_cards();
 }
 
@@ -473,7 +503,7 @@ async fn signed_apps_does_not_prompt_with_approved_settings_or_without_a_person(
         assert_eq!(result["outcome"], "consent_unavailable", "{result}");
         assert_eq!(result["reason"], reason, "{result}");
     }
-    assert_eq!(service.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(service.desktop.reads.load(Ordering::Relaxed), 1);
     service.no_cards();
 
     service.planes.routes.insert(CHANNEL, EPOCH, head);
@@ -505,7 +535,7 @@ async fn simultaneous_signed_apps_calls_share_one_confirmation() {
             }
         }
     }).await.expect("both calls should wait on one confirmation");
-    assert_eq!(service.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(service.desktop.reads.load(Ordering::Relaxed), 0);
     assert!(service.answer(&question, None));
     let mut correlations = Vec::new();
     for _ in 0..2 {
@@ -521,7 +551,7 @@ async fn simultaneous_signed_apps_calls_share_one_confirmation() {
     }
     correlations.sort_unstable();
     assert_eq!(correlations, [1, 2]);
-    assert_eq!(service.reads.load(Ordering::Relaxed), 2);
+    assert_eq!(service.desktop.reads.load(Ordering::Relaxed), 2);
     service.no_cards();
 }
 
@@ -529,28 +559,44 @@ async fn simultaneous_signed_apps_calls_share_one_confirmation() {
 async fn removed_apps_and_changed_signers_go_straight_to_their_cards() {
     let mut service = Script::new();
     service.settings(true, true);
+    service
+        .desktop
+        .editor_has_former_signer
+        .store(true, Ordering::Relaxed);
+    let apps = &service.planes.management.apps;
+    let editor = apps.resolve_process(APPS[0]).unwrap();
+    let need = GrantNeed::App {
+        bundle_identity: APPS[0].into(),
+        display_name: "Editor".into(),
+        code: apps.resolver.app_code(&editor),
+    };
+    let caller = GrantCaller::new("fixture-conversation".into(), FONSO.into(), true);
+    let mut context = ConsentContext::without_carrier(caller);
+    context.approvals.signed_apps = true;
+    apps.computer_grants()
+        .require(&need, &context, &CancelHandle::pending())
+        .await
+        .unwrap();
     let store = service.grants();
-    let now = store.now_ms();
-    assert!(store
-        .issue_from_app_setting(
-            AgentGrant {
-                id: String::new(),
-                holder: GrantHolder::Head {
-                    agent_id: FONSO.into()
-                },
-                subject: GrantSubject::App(APPS[0].into()),
-                browser_target: None,
-                machine_uuid: store.machine_uuid().unwrap().into(),
-                granted_at_ms: now,
-                expires_at_ms: None,
-                card_ref: Some(crate::agent_grants::SETTING_APP_APPROVAL.into()),
-                max_level: 4,
-                hazards: vec![],
-                team_id: Some("FORMERTEAM".into()),
-                designated_requirement: Some("former signer".into()),
-            },
-            now
-        )
+    let former = store
+        .live_rows(Some(FONSO), store.now_ms())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.subject == GrantSubject::App(APPS[0].into()))
+        .unwrap();
+    assert!(former.setting_issued());
+    assert_eq!(former.team_id.as_deref(), Some("FORMERTEAM"));
+    assert_eq!(
+        former.designated_requirement.as_deref(),
+        Some("former signer")
+    );
+    service
+        .desktop
+        .editor_has_former_signer
+        .store(false, Ordering::Relaxed);
+    let current = apps.resolver.app_code(&editor);
+    assert!(!current
+        .satisfies(former.designated_requirement.as_deref().unwrap())
         .unwrap());
     service.start(1, APPS[1]).await;
     completed(&service.result(1).await);

@@ -59,7 +59,7 @@ fn body(frame: &Frame) -> Value {
 
 #[tokio::test]
 async fn cingulate_management_bind_reaches_permissions_list_and_revoke() {
-    let (planes, store, _, _) = fixture(corpus_rows());
+    let (planes, store, _, _) = live_example(Example::Corpus);
     let ack = bind(&planes, cingulate(), management_target()).await;
     assert_eq!(ack.header.ty, FrameType::Response, "{}", body(&ack));
     assert_eq!(body(&ack), json!({"op":"route.bind"}));
@@ -86,7 +86,7 @@ async fn cingulate_management_bind_reaches_permissions_list_and_revoke() {
 
 #[tokio::test]
 async fn cingulate_management_route_refuses_grants_list_and_every_other_method_by_name() {
-    let (planes, _, _, backend) = fixture(corpus_rows());
+    let (planes, _, _, backend) = live_example(Example::Corpus);
     let ack = bind(&planes, cingulate(), management_target()).await;
     assert_eq!(ack.header.ty, FrameType::Response);
     let before = backend.load().unwrap();
@@ -174,7 +174,7 @@ async fn cingulate_management_route_refuses_requests_it_cannot_read_as_a_permiss
     // A body that doesn't parse, or names no method at all, must be refused
     // like any other non-permissions call rather than handed to the general
     // dispatcher, whose grant processing runs before it would refuse.
-    let (planes, _, _, backend) = fixture(corpus_rows());
+    let (planes, _, _, backend) = live_example(Example::Corpus);
     let ack = bind(&planes, cingulate(), management_target()).await;
     assert_eq!(ack.header.ty, FrameType::Response);
     let before = backend.load().unwrap();
@@ -220,7 +220,7 @@ async fn cingulate_management_route_refuses_requests_it_cannot_read_as_a_permiss
 
 #[tokio::test]
 async fn cingulate_session_and_other_targets_stay_principal_denied() {
-    let (planes, _, _, _) = fixture(corpus_rows());
+    let (planes, _, _, _) = live_example(Example::Corpus);
     for target in [
         RouteTarget::ToolProvider {
             module_id: "cerebellum".into(),
@@ -242,7 +242,7 @@ async fn cingulate_session_and_other_targets_stay_principal_denied() {
 
 #[tokio::test]
 async fn direct_management_bind_cannot_call_permissions_list() {
-    let (planes, _, _, _) = fixture(corpus_rows());
+    let (planes, _, _, _) = live_example(Example::Corpus);
     let ack = bind(&planes, Principal::Direct, management_target()).await;
     assert_eq!(ack.header.ty, FrameType::Response, "{}", body(&ack));
     let denied = exchange(&planes, CHANNEL, 2, json!({"method":LIST,"params":{}})).await;

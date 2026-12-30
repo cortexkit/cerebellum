@@ -6,7 +6,7 @@ use cortexkit_test_support::ScratchDir;
 async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
     let scratch = ScratchDir::new("cerebellum-permissions-email-rules");
     let path = scratch.join("journal").join("email-rules.json");
-    let (mut planes, grants, _, _) = fixture(corpus_rows());
+    let (mut planes, grants, _, _) = live_example(Example::Corpus);
     let mut management = management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(grants);
     management.abilities.email_rules = Arc::new(Store::isolated_disk(path.clone()));
     planes.management = Arc::new(management);
@@ -106,7 +106,7 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
 
 #[tokio::test]
 async fn block_rules_are_listed_as_standing_denials_and_allow_rules_carry_no_effect() {
-    let (mut planes, grants, _, _) = fixture(corpus_rows());
+    let (mut planes, grants, _, _) = live_example(Example::Corpus);
     let mut management = management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(grants);
     management.abilities.email_rules = Arc::default();
     planes.management = Arc::new(management);
@@ -196,7 +196,7 @@ async fn direct_block_revoke(
 async fn block_rule_with_catalog(
     opener: Arc<dyn crate::cingulate_client::route::CingulateOpener>,
 ) -> (Planes, String) {
-    let (mut planes, grants, _, _) = fixture(corpus_rows());
+    let (mut planes, grants, _, _) = live_example(Example::Corpus);
     let mut management = management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(grants);
     management.abilities.email_rules = Arc::default();
     planes.management = Arc::new(management);

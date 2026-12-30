@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_grants::listing::{corpus_rows, Clocks, Example};
 use crate::agent_grants::{
     AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, BrowserTarget,
     GrantDemand, InMemoryAgentGrantStorage, LegacyGrantSource,
@@ -92,6 +93,7 @@ fn head(agent: &str) -> GrantHolder {
         agent_id: agent.into(),
     }
 }
+#[cfg(takeover_timed_approval_reviewed)]
 fn worker(scope: &str) -> GrantHolder {
     GrantHolder::Worker {
         agent_id: "agent-alf".into(),
@@ -124,45 +126,6 @@ fn row(
         designated_requirement: Some("fixture signer".into()),
     }
 }
-fn corpus_rows() -> Vec<AgentGrant> {
-    vec![
-        row(
-            "grt_01",
-            head("agent-alf"),
-            GrantSubject::App("com.apple.TextEdit".into()),
-            Some(END),
-            "el_1",
-        ),
-        row(
-            "grt_02",
-            head("agent-alf"),
-            GrantSubject::WholeComputer,
-            None,
-            "el_2",
-        ),
-        row(
-            "grt_03",
-            head("agent-alf"),
-            GrantSubject::Domain("github.com".into()),
-            None,
-            "el_3",
-        ),
-        row(
-            "grt_04",
-            head("agent-alf"),
-            GrantSubject::AllSites,
-            Some(END),
-            "el_4",
-        ),
-        row(
-            "grt_05",
-            worker("scope:wkr-7f3a"),
-            GrantSubject::App("com.apple.Preview".into()),
-            Some(END),
-            "el_5",
-        ),
-    ]
-}
 fn fixture(
     rows: Vec<AgentGrant>,
 ) -> (
@@ -171,42 +134,34 @@ fn fixture(
     Arc<Clock>,
     Arc<InMemoryAgentGrantStorage>,
 ) {
-    let (planes, store, clock, backend, _) = fixture_with_uptime(rows);
-    (planes, store, clock, backend)
-}
-/// The fixture and the elapsed clock its temporary website leases run on.
-fn fixture_with_uptime(
-    rows: Vec<AgentGrant>,
-) -> (
-    Planes,
-    Arc<AgentGrants>,
-    Arc<Clock>,
-    Arc<InMemoryAgentGrantStorage>,
-    Arc<crate::agent_grants::TestWebsiteClock>,
-) {
+    assert!(rows.iter().all(|row| row.expires_at_ms.is_none()));
     let backend = Arc::new(InMemoryAgentGrantStorage::default());
     backend
         .save(&AgentGrantStoreState {
-            grants: rows.clone(),
+            grants: rows,
             ..AgentGrantStoreState::default()
         })
         .unwrap();
     let clock = Arc::new(Clock(AtomicU64::new(NOW)));
-    let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
-        AgentGrants::open(backend.clone(), &Empty, Some(MACHINE.into()))
-            .with_clock(clock.clone())
-            .with_fixture_clock(uptime.clone()),
+        AgentGrants::open(backend.clone(), &Empty, Some(MACHINE.into())).with_clock(clock.clone()),
     );
-    // The listing and revoke tests exercise permissions issued by the running
-    // service. Issue the temporary fixtures here with their fixed IDs.
-    for row in rows
-        .into_iter()
-        .filter(|row| row.expires_at_ms.is_some() && row.machine_uuid == MACHINE)
-    {
-        let id = row.id.clone();
-        assert_eq!(store.seed_grant(row, NOW).unwrap(), id);
-    }
+    (planes_for(&store), store, clock, backend)
+}
+
+fn live_example(
+    example: Example,
+) -> (
+    Planes,
+    Arc<AgentGrants>,
+    Clocks,
+    Arc<InMemoryAgentGrantStorage>,
+) {
+    let (store, clocks, backend) = example.open();
+    (planes_for(&store), store, clocks, backend)
+}
+
+fn planes_for(store: &Arc<AgentGrants>) -> Planes {
     let mut planes = Planes::with_browser_config_journaling(
         Arc::new(crate::HealthState::default()),
         None,
@@ -214,7 +169,7 @@ fn fixture_with_uptime(
     );
     planes.management =
         Arc::new(management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(store.clone()));
-    (planes, store, clock, backend, uptime)
+    planes
 }
 fn facts(principal: Principal) -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(
@@ -374,18 +329,14 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
 }
 async fn run_vector(name: &str) {
     let expected = vector(name);
-    let (planes, store, clock, _, uptime) = fixture_with_uptime(corpus_rows());
-    // The vector's time passes on both clocks: temporary website permissions
-    // end only on the elapsed clock.
-    let now_ms = expected["now_ms"].as_u64().unwrap();
-    clock.0.store(now_ms, Ordering::SeqCst);
-    uptime.advance_ms(now_ms.checked_sub(NOW).unwrap());
+    let (planes, store, clocks, _) = live_example(Example::Corpus);
+    clocks.advance_to(expected["now_ms"].as_u64().unwrap());
     if name.ends_with("after-upgrade") {
         let mut upgraded = corpus_rows().remove(0);
-        upgraded.granted_at_ms = clock.now_ms();
+        upgraded.granted_at_ms = store.now_ms();
         upgraded.expires_at_ms = None;
         upgraded.card_ref = Some("el_6".into());
-        assert_eq!(store.upsert(upgraded, clock.now_ms()).unwrap(), "grt_01");
+        assert_eq!(store.upsert(upgraded, store.now_ms()).unwrap(), "grt_01");
     }
     let caller = if name.ends_with("refused-agent") {
         facts(Principal::Reserved {
@@ -433,7 +384,7 @@ async fn common_revoke_reports_stopping() {
 }
 
 async fn revoke_stopping(common: bool) {
-    let (planes, store, _, _) = fixture(corpus_rows());
+    let (planes, store, _, _) = live_example(Example::Corpus);
     let cancel = crate::CancelHandle::pending();
     let used = store
         .authorize(&head("agent-alf"), GrantDemand::Takeover)
@@ -493,7 +444,7 @@ async fn revoke_stopping(common: bool) {
 
 #[tokio::test]
 async fn provider_refuses_direct_and_every_non_aggregator_before_reading_or_mutating() {
-    let (planes, _, _, backend) = fixture(corpus_rows());
+    let (planes, _, _, backend) = live_example(Example::Corpus);
     for caller in [
         facts(Principal::Direct),
         facts(Principal::Reserved {
@@ -515,33 +466,7 @@ async fn provider_refuses_direct_and_every_non_aggregator_before_reading_or_muta
 
 #[tokio::test]
 async fn provider_filters_agent_machine_and_target_labels_without_leaking_worker_keys() {
-    let mut rows = corpus_rows();
-    rows.push(row(
-        "other",
-        head("other"),
-        GrantSubject::WholeComputer,
-        None,
-        "card",
-    ));
-    let mut foreign = row(
-        "foreign",
-        head("agent-alf"),
-        GrantSubject::WholeComputer,
-        None,
-        "card",
-    );
-    foreign.machine_uuid = "foreign-machine".into();
-    rows.push(foreign);
-    let mut user = row(
-        "user",
-        worker("scope:two"),
-        GrantSubject::Domain("github.com".into()),
-        Some(END),
-        "user-card",
-    );
-    user.browser_target = Some(BrowserTarget::UserBrowser);
-    rows.push(user);
-    let (planes, store, _, _) = fixture(rows);
+    let (planes, store, _, _) = live_example(Example::OtherHolders);
     let (_, reply) = call(&planes, aggregator(), LIST, json!({"agent_id":"agent-alf"})).await;
     assert_eq!(
         reply["grants"]
@@ -578,7 +503,7 @@ async fn provider_filters_agent_machine_and_target_labels_without_leaking_worker
 
 #[tokio::test]
 async fn provider_rejects_invalid_parameters_without_writing() {
-    let (planes, _, _, backend) = fixture(corpus_rows());
+    let (planes, _, _, backend) = live_example(Example::Corpus);
     for (method, params, field, reason) in [
         (LIST, json!(false), "params", "wrong_type"),
         (LIST, json!({"other":1}), "other", "unknown_field"),
@@ -646,9 +571,7 @@ fn provider_capability_and_management_kinds_are_declared() {
 
 #[tokio::test]
 async fn provider_revoke_stops_only_the_authorizing_app_row() {
-    let mut rows = corpus_rows();
-    rows[0].designated_requirement = Some("certificate leaf[subject.OU] = \"FIXTURE001\"".into());
-    let (planes, store, _, _) = fixture(rows);
+    let (planes, store, _, _) = live_example(Example::RunningEditor);
     let cancel = crate::CancelHandle::pending();
     let ready = tokio::sync::Notify::new();
     let work = crate::grant_enforcement::scope(cancel.clone(), async {
@@ -720,7 +643,7 @@ impl AgentGrantStorage for RejectWrites {
 
 #[tokio::test]
 async fn provider_reports_unreadable_and_write_failed_stores_as_errors() {
-    let (mut planes, _, _, _) = fixture(corpus_rows());
+    let (mut planes, _, _, _) = live_example(Example::Corpus);
     let unavailable = Arc::new(AgentGrants::unavailable(
         AgentGrantStoreError::UnknownVersion { found: 99 },
     ));
@@ -846,7 +769,7 @@ async fn timestamped_revoke_ignores_request_time_from_another_clock() {
     let original = corpus_rows().remove(0);
     let id = original.id.clone();
     let requested = NOW - 10;
-    let (planes, store, _, _) = fixture(vec![original.clone()]);
+    let (planes, store, _, _) = live_example(Example::OneTimedApp);
 
     // Replace a thirty-minute row in place before the operator's revoke.
     let mut upgraded = original;
