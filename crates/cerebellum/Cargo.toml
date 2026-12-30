@@ -228,6 +228,11 @@ path = "examples/photoshop_desk_check.rs"
 required-features = ["desk-probe"]
 test = true
 
+[[example]]
+name = "notes_desk_check"
+path = "examples/notes_desk_check/main.rs"
+required-features = ["desk-probe"]
+
 # Its reply decoding, statistics and id comparison are pure and tested on every
 # host. Only the part that asks Mail needs macOS.
 [[example]]

@@ -23,6 +23,7 @@ pub mod mail_address;
 pub mod mail_reply;
 pub mod mailboxes;
 pub mod mime;
+pub mod notes;
 pub mod order;
 pub mod package;
 pub mod page;
