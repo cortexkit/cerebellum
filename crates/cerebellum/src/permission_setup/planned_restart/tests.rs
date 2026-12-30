@@ -141,23 +141,37 @@ impl Process {
     }
 }
 
-struct Mac(ScratchDir);
+struct Mac {
+    folder: ScratchDir,
+    /// The newest process. It writes the file with its state locked, so reading the
+    /// file under the same lock can't get in its way: Windows doesn't replace a
+    /// file that is open.
+    writer: std::sync::Mutex<Option<Arc<PlannedRestart>>>,
+}
 
 impl Mac {
     fn new() -> Self {
-        Self(ScratchDir::new("cerebellum-permission-restart"))
+        Self {
+            folder: ScratchDir::new("cerebellum-permission-restart"),
+            writer: std::sync::Mutex::new(None),
+        }
     }
 
     fn file(&self) -> PathBuf {
-        self.0.path().join(FOLDER).join(FILE)
+        self.folder.path().join(FOLDER).join(FILE)
     }
 
     fn start(&self) -> Process {
-        Process::start(&self.file())
+        let process = Process::start(&self.file());
+        let restart = Arc::clone(&process.planes.permission_setup.restart);
+        *self.writer.lock().unwrap() = Some(restart);
+        process
     }
 
     /// The names in the file, or none without one.
     fn entries(&self) -> Vec<String> {
+        let writer = self.writer.lock().unwrap().clone();
+        let _no_write = writer.as_ref().map(|restart| restart.state());
         let Ok(bytes) = std::fs::read(self.file()) else {
             return Vec::new();
         };
@@ -362,7 +376,7 @@ async fn each_piece_of_open_work_alone_holds_the_restart_back_until_it_ends() {
     for work in Work::ALL {
         let mac = Mac::new();
         let mut process = mac.start();
-        let end = work.begin(&mut process, mac.0.path());
+        let end = work.begin(&mut process, mac.folder.path());
         assert_eq!(
             process.call(ScreenRecording, Pending).await,
             Some(RESTARTS_LATER),
@@ -380,7 +394,7 @@ async fn each_piece_of_open_work_alone_holds_the_restart_back_until_it_ends() {
 async fn the_restart_waits_for_the_last_piece_of_open_work() {
     let mac = Mac::new();
     let mut process = mac.start();
-    let work = Work::ALL.map(|work| work.begin(&mut process, mac.0.path()));
+    let work = Work::ALL.map(|work| work.begin(&mut process, mac.folder.path()));
     for permission in [ScreenRecording, Accessibility] {
         assert_eq!(
             process.call(permission, Pending).await,
@@ -458,7 +472,7 @@ async fn an_entry_goes_when_the_permission_works_or_is_off() {
 async fn nothing_is_asked_when_the_permission_was_switched_off_while_it_waited() {
     let mac = Mac::new();
     let mut process = mac.start();
-    let end = Work::RunningCall.begin(&mut process, mac.0.path());
+    let end = Work::RunningCall.begin(&mut process, mac.folder.path());
     process.call(ScreenRecording, Pending).await;
     process.still_waits().await;
     assert_eq!(process.call(ScreenRecording, Off).await, None);
@@ -589,7 +603,7 @@ async fn nothing_is_asked_when_the_file_cannot_be_written() {
     );
     process.asks_nothing();
 
-    let end = Work::RunningCall.begin(&mut process, mac.0.path());
+    let end = Work::RunningCall.begin(&mut process, mac.folder.path());
     assert_eq!(
         process.call(ScreenRecording, Pending).await,
         Some(RESTARTS_LATER)
@@ -608,7 +622,7 @@ async fn nothing_is_asked_when_the_file_cannot_be_written() {
 async fn a_module_that_already_stops_asks_nothing() {
     let mac = Mac::new();
     let mut process = mac.start();
-    let end = Work::RunningCall.begin(&mut process, mac.0.path());
+    let end = Work::RunningCall.begin(&mut process, mac.folder.path());
     process.call(ScreenRecording, Pending).await;
     process.planes.draining.store(true, Ordering::Release);
     process.planes.drain_signal.send_replace(true);
