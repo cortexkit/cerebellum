@@ -105,9 +105,10 @@ pub(crate) const OPERATOR_APP_BLOCKED: &str = "operator_app_blocked";
 
 /// The agent id `build.rs` bound from `CEREBELLUM_REVIEW_COPY_DRIVER`, empty
 /// when the build names no agent.
+const DRIVER_OF_THE_BUILD: &str = env!("CEREBELLUM_BUILD_REVIEW_COPY_DRIVER");
 #[cfg(not(any(test, desktop_fixtures)))]
-const BOUND_DRIVER: &str = env!("CEREBELLUM_BUILD_REVIEW_COPY_DRIVER");
-/// The unit tests are built as if this made-up agent had been named, so they
+const BOUND_DRIVER: &str = DRIVER_OF_THE_BUILD;
+/// The tests are built as if this made-up agent had been named, so they
 /// can drive the exemption whatever the build variable says.
 #[cfg(any(test, desktop_fixtures))]
 pub const BOUND_DRIVER: &str = "agent_5ca1ab1e";
@@ -125,11 +126,12 @@ pub const fn driver_named_by(bound: &'static str) -> Option<&'static str> {
     }
 }
 
-/// The agent this build lets drive the desktop app's review copy. The release
-/// build reads it back to refuse a public build that names one.
+/// The agent that the build variable let drive the desktop app's review copy,
+/// also in a build whose tests use a made-up one. The release build reads it back
+/// to refuse a public build that names an agent.
 #[doc(hidden)]
 pub fn review_copy_driver() -> Option<&'static str> {
-    REVIEW_COPY_DRIVER
+    driver_named_by(DRIVER_OF_THE_BUILD)
 }
 
 /// The Apple Developer Team ID that signs the released desktop app.

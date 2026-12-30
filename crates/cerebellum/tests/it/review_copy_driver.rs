@@ -6,8 +6,7 @@ mod build_input;
 
 use build_input::{parse, KEY};
 
-/// This test links the library as a release does, without the made-up agent
-/// the library's own unit tests are built with.
+/// What the build variable said, not the made-up agent of the library's tests.
 #[test]
 fn a_build_that_names_no_agent_lets_none_drive_the_review_copy() {
     assert_eq!(
