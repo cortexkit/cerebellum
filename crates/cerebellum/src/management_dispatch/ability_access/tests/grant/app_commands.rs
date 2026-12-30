@@ -5,6 +5,8 @@ use crate::{ability::MAIL_DRAFTS, flat_tools};
 #[cfg(app_commands_reviewed)]
 use cerebellum_ability::app_command::{AppCommand, CommandArgs};
 use cerebellum_ability::package::builtin_mail_drafts_manifest;
+#[cfg(not(photoshop_export_reviewed))]
+use cerebellum_ability::package::{HOST_BUILTINS, PHOTOSHOP_EXPORT};
 
 #[cfg(app_commands_reviewed)]
 const READER: &str = "@cortexkit/ability-mail";
@@ -157,6 +159,43 @@ async fn app_command_review_key_and_platform_control_listing_and_resolution() {
     }
 }
 
+#[cfg(not(photoshop_export_reviewed))]
+#[tokio::test]
+async fn unbound_photoshop_is_hidden_even_with_a_saved_grant() {
+    let builtin = HOST_BUILTINS
+        .iter()
+        .find(|row| row.name == PHOTOSHOP_EXPORT)
+        .unwrap();
+    let f = fixture(Platform::MacOs);
+    let saved = stored_version(&f, builtin.manifest);
+    for (operation, section) in [(LIST, "abilities"), (GUIDES, "guides")] {
+        let response = call(&f.planes, operation, json!({"agent_id": AGENT})).await;
+        assert!(response["result"][section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(
+                |row| row["ability"] != PHOTOSHOP_EXPORT && row["namespace"] != "photoshop_export"
+            ));
+    }
+    for (action, input) in [
+        ("documents", json!({})),
+        ("export", json!({"document": 1, "format": "png"})),
+    ] {
+        let response = invoke(&f, PHOTOSHOP_EXPORT, action, input, None).await;
+        assert_eq!(response["outcome"], "ability_unknown", "{response}");
+        assert!(response["detail"]["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["ability"] != PHOTOSHOP_EXPORT));
+    }
+    assert_eq!(
+        f.store().snapshot(AGENT, PHOTOSHOP_EXPORT).unwrap().row,
+        Some(saved)
+    );
+}
+
 #[cfg(app_commands_reviewed)]
 #[tokio::test]
 async fn app_command_choices_and_confirmed_grant_reach_only_the_guarded_handler() {
@@ -172,6 +211,9 @@ async fn app_command_choices_and_confirmed_grant_reach_only_the_guarded_handler(
             let (command, outcome) = match args {
                 CommandArgs::MailCreateDraft(_) => (AppCommand::MailCreateDraft, Outcome::Created),
                 CommandArgs::MailSend(_) => (AppCommand::MailSend, Outcome::Sent),
+                CommandArgs::PhotoshopDocuments | CommandArgs::PhotoshopExport(_) => {
+                    panic!("the Mail fixture received a Photoshop command")
+                }
             };
             observed.lock().unwrap().push(command);
             Box::pin(async move { outcome })

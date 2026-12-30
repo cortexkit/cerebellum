@@ -6,8 +6,9 @@ pub(crate) mod call;
 use std::sync::Arc;
 
 use cerebellum_ability::{
+    app_command::AppCommand,
     cursor::CursorContext,
-    package::{HostBuiltin, HOST_BUILTINS},
+    package::{HostBuiltin, HOST_BUILTINS, PHOTOSHOP_EXPORT},
     tokens::{Platform, ScopeCheck, Token},
     validate_args, validate_scope, BoundScope, ValidatedArgs, ValidationError,
 };
@@ -43,8 +44,27 @@ use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
 pub(crate) use cerebellum_ability::package::{MAIL_ADDRESS, MAIL_DRAFTS};
 
-pub(crate) const fn app_commands_reviewed(platform: Platform) -> bool {
-    cfg!(app_commands_reviewed) && matches!(platform, Platform::MacOs)
+/// Whether this build may run `command` on `platform`. Only the review key of
+/// the built-in ability that declares the command decides.
+pub(crate) fn app_command_reviewed(platform: Platform, command: AppCommand) -> bool {
+    command_owner(command).is_some_and(|builtin| host_builtin_reviewed(builtin, platform))
+}
+
+#[cfg(test)]
+pub(crate) fn app_command_reviewed_with(
+    bound_keys: &str,
+    platform: Platform,
+    command: AppCommand,
+) -> bool {
+    command_owner(command).is_some_and(|builtin| reviewed_with(bound_keys, builtin, platform))
+}
+
+fn command_owner(command: AppCommand) -> Option<&'static HostBuiltin> {
+    let owner = match command {
+        AppCommand::MailCreateDraft | AppCommand::MailSend => MAIL_DRAFTS,
+        AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport => PHOTOSHOP_EXPORT,
+    };
+    host_builtin(owner)
 }
 
 pub(crate) fn host_builtin(name: &str) -> Option<&'static HostBuiltin> {
@@ -52,6 +72,16 @@ pub(crate) fn host_builtin(name: &str) -> Option<&'static HostBuiltin> {
 }
 
 pub(crate) use crate::ability_catalog::reconcile::resolve::{host_builtin_reviewed, platform};
+
+#[cfg(test)]
+fn reviewed_with(bound_keys: &str, builtin: &HostBuiltin, platform: Platform) -> bool {
+    let platform = match platform {
+        Platform::MacOs => "macos",
+        Platform::Windows => "windows",
+        Platform::Linux => "linux",
+    };
+    builtin.platform == platform && bound_keys.split(',').any(|key| key == builtin.review_key)
+}
 
 /// What this build has a reader for. Windows is to read from Outlook, but that
 /// reader isn't connected yet, and an ability that can never work isn't offered.
@@ -272,7 +302,7 @@ impl Default for AbilityPlane {
 }
 
 impl AbilityPlane {
-    #[cfg(app_commands_test_support)]
+    #[cfg(any(app_commands_test_support, all(unix, feature = "test-support")))]
     pub(crate) fn for_mail_privacy_test() -> Self {
         Self::new(
             Platform::MacOs,

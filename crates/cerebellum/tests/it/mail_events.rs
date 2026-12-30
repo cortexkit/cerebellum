@@ -1,11 +1,11 @@
-//! No test may send Apple Mail an event.
+//! No automated test may send a native Apple Event.
 //!
-//! Mail events are closed in every process until its program opens them, and a
-//! build that contains tests can't open them for the module. These scans keep
-//! it that way: one place sends events, it checks first, and only the module's
-//! production entry and the two attended desk programs open them. Every other known way
-//! to script an application is refused by name, outside an exact list. They read
-//! source, so they run on every host.
+//! Apple Events are closed in every process until its program opens them, and
+//! a build that contains tests can't open them for the module. These scans keep
+//! it that way: one place sends events and one reads Automation permission, both
+//! check first, and only the module's production entry and the three attended desk
+//! programs open them. Every other known way to script an application is refused
+//! by name, outside an exact list. They read source, so they run on every host.
 
 use std::path::{Path, PathBuf};
 
@@ -20,22 +20,32 @@ const _: () = assert!(
     "a test build must not be able to send Apple Mail an event"
 );
 
-const SENDER: &str = "crates/cerebellum-macos/src/apple_mail/native.rs";
+const NATIVE: &str = "crates/cerebellum-macos/src/apple_events/native.rs";
+const SWITCH: &str = "crates/cerebellum-macos/src/apple_events/mod.rs";
 const SEAM: &str = "crates/cerebellum-macos/src/apple_mail/mod.rs";
+const PHOTOSHOP: &str = "crates/cerebellum-macos/src/photoshop";
+/// What only a build with the feature `desk-probe` has: the scripts and Actions
+/// that the attended check runs.
+const PHOTOSHOP_DESK: &str = "crates/cerebellum-macos/src/photoshop/desk.rs";
+const PHOTOSHOP_TESTS: &str = "crates/cerebellum-macos/src/photoshop/tests.rs";
+const DICTIONARY: &str = "crates/cerebellum-macos/src/photoshop/dictionary.md";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
 const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/desk.rs";
 const INBOX_PROBE: &str = "crates/cerebellum/examples/mail_inbox_probe/run.rs";
+const PHOTOSHOP_CHECK: &str = "crates/cerebellum/examples/photoshop_desk_check/run.rs";
 
 /// These tests call the module's opener to show that it does nothing.
 const OPENER_TESTS: &[&str] = &[
     "crates/cerebellum-macos/src/apple_mail/tests.rs",
+    "crates/cerebellum-macos/src/photoshop/tests.rs",
     "crates/cerebellum/src/ability_use/host_command/mail/native.rs",
     "crates/cerebellum/src/mail_address/apple/native.rs",
 ];
 
-/// Names that every other way to reach Mail has to use: the script runner, the
-/// Foundation classes, Scripting Bridge and the Carbon calls.
+/// Known ways to script apps or check Automation permission: the script runner,
+/// the Foundation classes, Scripting Bridge, the Carbon calls, and Photoshop's
+/// own commands that run a script or an action, by name and by code.
 const OTHER_ROUTES: &[&str] = &[
     "osascript",
     "NSAppleScript",
@@ -43,21 +53,75 @@ const OTHER_ROUTES: &[&str] = &[
     "ScriptingBridge",
     "SBApplication",
     "AESend",
+    "AEDeterminePermissionToAutomateTarget",
+    "do javascript",
+    "DjxM",
+    "do action",
+    // With the closing quote, because accessibility code has a `DoAction`.
+    "DoAc\"",
 ];
 
 /// Everything the repository ships or runs. The extension's files and the
 /// scripts could start a script runner as well as the Rust code could.
 const SCANNED: &[&str] = &["crates", "scripts", "extension", "abilities"];
 
-/// The exact uses of those names, with how often each file has one. None but
-/// the first reaches Mail. The others are examples that a person starts by hand
-/// and that no build ships.
+/// The exact uses of those names, with how often each file has one. Apart from
+/// the shared adapter code and the notes on Photoshop's dictionary, these are
+/// desk programs a person starts by hand and code that only they are built with.
 const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
     (
-        SENDER,
+        NATIVE,
         "AESend",
         2,
         "the declaration and the one checked call of AESendMessage",
+    ),
+    (
+        NATIVE,
+        "AEDeterminePermissionToAutomateTarget",
+        2,
+        "the declaration and the one checked read with prompting disabled",
+    ),
+    (
+        DICTIONARY,
+        "do javascript",
+        1,
+        "the list of commands that are never sent",
+    ),
+    (
+        DICTIONARY,
+        "DjxM",
+        1,
+        "the list of commands that are never sent",
+    ),
+    (
+        DICTIONARY,
+        "do action",
+        1,
+        "the list of commands that are never sent",
+    ),
+    (
+        PHOTOSHOP_DESK,
+        "DjxM",
+        1,
+        "runs one of the fixed scripts of the attended check, only with the feature `desk-probe`",
+    ),
+    (
+        PHOTOSHOP_DESK,
+        "DoAc\"",
+        1,
+        "runs an Action that the attended check has loaded itself, only with the feature `desk-probe`",
+    ),
+    (
+        PHOTOSHOP_TESTS,
+        "DjxM",
+        1,
+        "reads that event without sending it",
+    ),
+    (
+        PHOTOSHOP_TESTS,
+        "DoAc\"",
+        1,
+        "reads that event without sending it",
     ),
     (
         "crates/cerebellum-macos/examples/observed_stage_cost.rs",
@@ -195,16 +259,315 @@ fn code(path: &str) -> String {
 }
 
 #[test]
-fn one_call_sends_mail_events_and_it_refuses_while_they_are_closed() {
+fn one_call_sends_apple_events_and_it_refuses_while_they_are_closed() {
     // The declaration and one call.
-    assert_eq!(uses("AESendMessage"), [(SENDER.to_owned(), 2)]);
-    let code = code(SENDER);
-    let send = function_body(&code, "pub(super) fn send<T>");
+    assert_eq!(uses("AESendMessage"), [(NATIVE.to_owned(), 2)]);
+    let native = code(NATIVE);
+    let send = function_body(&native, "pub(crate) fn send<T,");
     let checked = send.find("if !events_open()").expect("the closed check");
     let issued = send.find("on_issue()").expect("the issue callback");
     let sent = send.find("AESendMessage(").expect("the event");
     assert!(checked < issued && issued < sent);
-    assert!(code.contains("static EVENTS_OPEN: AtomicBool = AtomicBool::new(false);"));
+    assert!(code(SWITCH).contains("static EVENTS_OPEN: AtomicBool = AtomicBool::new(false);"));
+}
+
+#[test]
+fn automation_is_read_only_while_open_and_never_prompts() {
+    assert_eq!(
+        uses("AEDeterminePermissionToAutomateTarget"),
+        [(NATIVE.to_owned(), 2)]
+    );
+    let native = code(NATIVE);
+    let read = function_body(&native, "pub(super) fn automation_status");
+    let checked = read.find("if !events_open()").expect("the closed check");
+    let called = read
+        .find("AEDeterminePermissionToAutomateTarget(&target.0, WILDCARD, WILDCARD, 0)")
+        .expect("the app-wide check with prompting disabled");
+    assert!(checked < called);
+}
+
+/// Every code that the Photoshop module can put into a request, in the order of
+/// its source: what a request can name, the reading, the setting and the exporting
+/// event, the export's options, the three values of `display dialogs`, and "every
+/// document". A request that activates Photoshop, changes a document or another
+/// setting, or runs a script needs a code that isn't here.
+const PHOTOSHOP_CODES: &[&str] = &[
+    "docu", "pADc", "ID  ", "pnam", "OMde", "DBch", "prop", "AUiL", "core", "getd", "core", "setd",
+    "data", "8BIM", "Expr", "kfil", "furl", "fltp", "e643", "FmOp", "S4WC", "S4WB", "e006", "e013",
+    "S4W2", "Qlty", "Trpc", "S4W9", "e051", "e052", "Nevr", "abso", "all ", "indx",
+];
+
+#[test]
+fn photoshop_requests_use_a_fixed_set_of_codes_and_one_checked_send() {
+    let mut sources = Vec::new();
+    files(&workspace().join(PHOTOSHOP), &mut sources);
+    sources.retain(|file| is_rust(file) && !file.ends_with("tests.rs"));
+    sources.sort();
+    let names: Vec<_> = sources.iter().map(|file| relative(file)).collect();
+    let [desk, adapter, replies, requests] = &names[..] else {
+        panic!("a new Photoshop source file needs the checks below: {names:?}");
+    };
+    // The next test is about that file.
+    assert_eq!(desk, PHOTOSHOP_DESK);
+
+    // `code` blanks text, so the codes come from the source as written.
+    let source = std::fs::read_to_string(workspace().join(requests)).expect("read source");
+    assert_eq!(event_codes(&source), PHOTOSHOP_CODES);
+    let built = code(requests);
+    assert_eq!(built.matches("Desc::event(").count(), 1);
+    // Only these two are ever set. An export needs both, and puts both back.
+    let sets: Vec<_> = built
+        .lines()
+        .filter(|line| line.contains("set(pid,"))
+        .collect();
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert!(sets[0].contains("set(pid, DISPLAY_DIALOGS, "));
+    assert!(sets[1].contains("set(pid, CURRENT_DOCUMENT, "));
+    assert_eq!(built.matches(", SET, ").count(), 1);
+    // The only outside value is the private folder's path. No request has text.
+    assert!(!built.contains("Desc::text("));
+    assert!(!built.contains(".send("));
+    // Only the file checked above builds descriptors.
+    for other in [adapter, replies] {
+        let other = code(other);
+        assert!(!other.contains("Desc::"));
+        let lines: Vec<_> = other.lines().enumerate().collect();
+        assert!(!source_scan::tokens(&lines)
+            .iter()
+            .any(|(_, token)| *token == "code"));
+    }
+
+    let adapter = code(adapter);
+    assert_eq!(adapter.matches("send(pid,").count(), 1);
+    assert_eq!(adapter.matches(".send(ticks,").count(), 1);
+    let exchange = function_body(&adapter, "fn checked_exchange<");
+    let order = [
+        "if !same_process()",
+        "if !before()",
+        "limit(Instant::now())",
+        "send(limit)",
+    ]
+    .map(|step| exchange.find(step).expect(step));
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+/// Every four-letter code in a source file, in its order.
+fn event_codes(source: &str) -> Vec<&str> {
+    source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.split("b\"").skip(1))
+        .map(|rest| &rest[..4])
+        .collect()
+}
+
+/// The scripts of the attended check, each with what no other script may have.
+const DESK_SCRIPTS: &[(&str, &[&str])] = &[
+    // It deletes the check's own set of Actions.
+    ("actions.js", &["executeAction", "executeActionGet"]),
+    ("busy.js", &[]),
+    ("close.js", &["close"]),
+    ("common.js", &[]),
+    ("count-actions.js", &[]),
+    ("front.js", &[]),
+    ("load-actions.js", &["File", "load"]),
+    (
+        "make.js",
+        &["close", "add", "executeAction", "executeActionGet"],
+    ),
+    ("open.js", &["open", "File"]),
+    ("own-actions.js", &[]),
+    ("state.js", &[]),
+];
+
+/// Words that do something, or show something, in Photoshop's scripting. A
+/// script may have one only if [`DESK_SCRIPTS`] says so.
+const DOING: &[&str] = &[
+    "add",
+    "alert",
+    "beep",
+    "bringToFront",
+    "BridgeTalk",
+    "close",
+    "confirm",
+    "createFolder",
+    "doAction",
+    "doJavaScript",
+    "duplicate",
+    "eval",
+    "evalFile",
+    "executeAction",
+    "executeActionGet",
+    "exportDocument",
+    "File",
+    "flatten",
+    "Folder",
+    "Function",
+    "load",
+    "makeFrontmost",
+    "open",
+    "openDialog",
+    "preferences",
+    "print",
+    "prompt",
+    "purge",
+    "quit",
+    "refresh",
+    "remove",
+    "runMenuItem",
+    "save",
+    "saveAs",
+    "saveDialog",
+    "selectDialog",
+    "Socket",
+    "system",
+    "toolSupportsBrushes",
+    "Window",
+    "write",
+];
+
+/// Words that Photoshop's old scripting language doesn't have.
+const TOO_NEW: &[&str] = &[
+    "=>",
+    "`",
+    "...",
+    "?.",
+    "??",
+    "let ",
+    "const ",
+    "class ",
+    "JSON",
+    ".map(",
+    ".forEach(",
+    ".filter(",
+    ".includes(",
+    ".trim(",
+    ".keys(",
+    ".startsWith(",
+];
+
+/// A normal build neither has the scripts nor can run one: the file with their
+/// events is there only with the feature `desk-probe`, and so are its names.
+#[test]
+fn photoshop_runs_a_script_or_an_action_only_in_a_desk_build() {
+    let read = |path: &str| std::fs::read_to_string(workspace().join(path)).expect("read source");
+    let adapter = read("crates/cerebellum-macos/src/photoshop/mod.rs");
+    let gate = "#[cfg(feature = \"desk-probe\")]";
+    let named: Vec<_> = adapter
+        .lines()
+        .zip(adapter.lines().skip(1))
+        .filter(|(_, line)| line.trim() != gate)
+        .filter(|(_, line)| {
+            line.split(|letter: char| !letter.is_alphanumeric())
+                .any(|word| word == "desk")
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (gate, "mod desk;"),
+            (
+                gate,
+                "pub use desk::{bundle_identifier, DeskAction, DeskAnswer, DeskInput, DeskScript};"
+            ),
+        ]
+    );
+    for other in ["replies.rs", "requests.rs"] {
+        assert!(!read(&format!("{PHOTOSHOP}/{other}")).contains("desk::"));
+    }
+    // The example is built only with the feature too.
+    let manifest = read("crates/cerebellum/Cargo.toml");
+    assert!(manifest.contains(
+        "path = \"examples/photoshop_desk_check.rs\"\nrequired-features = [\"desk-probe\"]"
+    ));
+
+    // Two kinds of event, one place that builds and one that sends them.
+    let desk = read(PHOTOSHOP_DESK);
+    assert_eq!(
+        event_codes(&desk),
+        ["misc", "DjxM", "JArg", "misc", "DoAc", "from", "utxt"]
+    );
+    let built = code(PHOTOSHOP_DESK);
+    assert_eq!(built.matches("Desc::event(").count(), 1);
+    assert_eq!(built.matches(".send(ticks,").count(), 1);
+    assert_eq!(built.matches("checked_exchange(").count(), 1);
+
+    // The texts are files of the source tree, chosen by the program. None comes
+    // from an argument, a file or the environment while it runs.
+    let mut scripts: Vec<_> = std::fs::read_dir(workspace().join(PHOTOSHOP).join("desk"))
+        .expect("list scripts")
+        .map(|entry| entry.expect("a script").file_name().into_string().unwrap())
+        .collect();
+    scripts.sort();
+    let known: Vec<_> = DESK_SCRIPTS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(scripts, known);
+    for name in &known {
+        assert!(desk.contains(&format!("\"desk/{name}\"")), "{name}");
+    }
+    assert_eq!(
+        built
+            .matches("text_event(pid, RUN_SCRIPT, script.text())")
+            .count(),
+        1
+    );
+    assert_eq!(built.matches("RUN_SCRIPT").count(), 2);
+    for reads in ["std::env", "std::fs", "read_to_string", "format!"] {
+        assert!(!built.contains(reads), "{reads}");
+    }
+}
+
+#[test]
+fn the_scripts_of_the_attended_check_do_only_what_each_is_for() {
+    for (name, allowed) in DESK_SCRIPTS {
+        let path = workspace().join(PHOTOSHOP).join("desk").join(name);
+        let script = std::fs::read_to_string(path).expect("read script");
+        let lines: Vec<_> = script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        let script = lines.join("\n");
+        let words: Vec<_> = script
+            .split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_')
+            .collect();
+        for word in DOING {
+            let used = words.iter().filter(|found| *found == word).count();
+            assert_eq!(used > 0, allowed.contains(word), "{name}: {word}");
+        }
+        for new in TOO_NEW {
+            assert!(!script.contains(new), "{name}: {new}");
+        }
+        // Never keep a change, and never show a dialog.
+        assert_eq!(
+            words.iter().filter(|word| **word == "close").count(),
+            script
+                .matches(".close(SaveOptions.DONOTSAVECHANGES)")
+                .count(),
+            "{name}"
+        );
+        assert_eq!(
+            words.iter().filter(|word| **word == "DialogModes").count(),
+            script.matches("DialogModes.NO").count(),
+            "{name}"
+        );
+        let sets_dialogs = script.matches("app.displayDialogs = ").count();
+        if *name == "common.js" {
+            assert_eq!(sets_dialogs, 2);
+            let tried = script.find("try {\n        if (!/^").unwrap();
+            let off = script.find("app.displayDialogs = DialogModes.NO;").unwrap();
+            let back = script
+                .find("finally {\n        app.displayDialogs = dialogs;")
+                .unwrap();
+            assert!(off < tried && tried < back);
+        } else {
+            assert_eq!(sets_dialogs, 0, "{name}");
+            // A file of helpers has no answer of its own.
+            let answers = usize::from(*name != "actions.js");
+            assert_eq!(
+                script.matches("return answer(function () {").count(),
+                answers
+            );
+        }
+    }
 }
 
 /// macOS asks the person about Mail only where the program lets it: in the
@@ -297,35 +660,48 @@ fn nothing_else_uses_another_way_to_script_an_application() {
 }
 
 #[test]
-fn only_the_production_entry_and_the_attended_programs_open_mail_events() {
-    assert_eq!(users("open_events"), [SEAM, SENDER]);
+fn only_the_production_entry_and_the_attended_programs_open_apple_events() {
+    assert_eq!(users("open_events"), [SWITCH]);
+    assert_eq!(users("EVENTS_OPEN"), [SWITCH]);
 
     let mut module = users("open_events_for_module");
     module.retain(|path| !OPENER_TESTS.contains(&path.as_str()));
-    assert_eq!(module, [SEAM, ENTRY]);
+    assert_eq!(module, [SWITCH, SEAM, ENTRY]);
     let entry = code(ENTRY);
-    // Without this call Mail would not work in a release.
+    // Without this call neither Mail nor Photoshop would work in a release.
     let production = function_body(&entry, "pub async fn run_entry()");
     assert!(production.contains("open_events_for_module();"));
-    // A build without a review key of either Mail ability must not even compile
-    // the call.
+    // A build without a review key for Mail or Photoshop must not even compile
+    // the call, and every build with one of those keys needs it.
     let source = std::fs::read_to_string(workspace().join(ENTRY)).expect("read source");
     assert!(source.contains(
-        "#[cfg(all(target_os = \"macos\", any(app_commands_reviewed, mail_address_reviewed)))]\n    \
+        "#[cfg(all(target_os = \"macos\", any_app_commands_reviewed))]\n    \
          cerebellum_macos::apple_mail::open_events_for_module();"
     ));
     assert_eq!(
         entry.matches("open_events_for_module").count(),
         1,
-        "the entry tests use must leave Mail events closed"
+        "the entry tests use must leave Apple Events closed"
     );
 
     assert_eq!(
         users("open_events_for_attended_check"),
-        [SEAM, INBOX_PROBE, DESK_CHECK]
+        [SWITCH, SEAM, INBOX_PROBE, PHOTOSHOP_CHECK, DESK_CHECK]
     );
+    // The Photoshop check looks for the approval before it does anything else.
+    let check = code(PHOTOSHOP_CHECK);
+    let entry = function_body(&check, "pub fn run()");
+    let approved = entry
+        .find("if !mail_desk::attended_run_ready()")
+        .expect("the approval check");
+    let performed = entry.find("perform(").expect("the step");
+    assert!(approved < performed);
+    assert_eq!(check.matches("perform(").count(), 2);
+    let start = function_body(&check, "fn start(scratch: PathBuf,");
+    assert!(start.contains("open_events_for_attended_check();"));
     // The speed probe reads whatever account Mail has, so it must refuse the
-    // operator's own computer before it can send anything.
+    // operator's own computer, and a run nobody approved, before it can send
+    // anything.
     let probe = code(INBOX_PROBE);
     let machine = probe.find("if !virtual_machine()").expect("the VM check");
     let approved = probe
@@ -334,7 +710,7 @@ fn only_the_production_entry_and_the_attended_programs_open_mail_events() {
     let opened = probe
         .find("open_events_for_attended_check()")
         .expect("the opener");
-    assert!(machine < opened && approved < opened);
+    assert!(machine < approved && approved < opened);
 }
 
 /// The compiler does the check. Linux never compiles it, so this only makes

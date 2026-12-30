@@ -1053,6 +1053,24 @@ phrases! {
     CreateDraftInMail = "create_draft_in_mail", LABEL,
         "A row to pick when an ability is switched on: it may put drafts into Apple Mail.":
         "Create draft emails in Mail",
+    ExportPhotoshopDocument = "export_photoshop_document", LABEL,
+        "A command that saves an open Photoshop document as a picture in the named folder.":
+        "Export an open Photoshop document to Pictures › Alfonso",
+    NounCommand = "noun_command", VALUE,
+        "A single command that can be sent to another app.":
+        "command",
+    PhotoshopCommands = "photoshop_commands", LABEL,
+        "Above the commands the person may allow the ability to send to Photoshop.":
+        "Photoshop commands",
+    PhotoshopExportLocation = "photoshop_export_location", SENTENCE,
+        "Where the Photoshop export ability saves the pictures it exports.":
+        "Saves an open Photoshop document as a picture in Pictures › Alfonso.",
+    PhotoshopPermissionPrompt = "photoshop_permission_prompt", SENTENCE,
+        "What macOS asks the first time a command reaches Photoshop.":
+        "macOS asks once whether Browser and Computer Use may control Photoshop.",
+    SeePhotoshopDocuments = "see_photoshop_documents", LABEL,
+        "A command that lists the names of open Photoshop documents.":
+        "See the names of documents open in Photoshop",
     Decline = "decline", BUTTON,
         "The answer that leaves an ability switched off.":
         "Decline",

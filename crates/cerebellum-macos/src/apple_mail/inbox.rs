@@ -4,8 +4,8 @@
 
 use std::time::{Duration, Instant};
 
-use super::native::{self, code, Code, Desc, DIRECT, INTEGER};
 use super::{direct, wire, EventWindow, MailError, MailProcess};
+use crate::apple_events::native::{self, code, Code, Desc, PermissionError, DIRECT, INTEGER};
 
 const ATTACHMENT: Code = code(b"attc");
 const READ: Code = code(b"isrd");
@@ -55,18 +55,25 @@ impl MailProcess {
     /// refused, -1744 for never asked and -600 if this Mail is gone. This never
     /// makes macOS ask.
     pub fn permission(&self) -> Result<i32, MailError> {
-        native::permission(self.pid, false)
+        self.permission_with(false)
     }
 
     /// The same, but if macOS never asked, it asks the person now, and this
     /// waits for the answer.
     pub fn ask_permission(&self) -> Result<i32, MailError> {
-        native::permission(self.pid, true)
+        self.permission_with(true)
+    }
+
+    fn permission_with(&self, may_ask: bool) -> Result<i32, MailError> {
+        native::permission(self.process.pid(), may_ask).map_err(|error| match error {
+            PermissionError::Closed => MailError::EventsClosed,
+            PermissionError::Address => MailError::BuildFailed,
+        })
     }
 
     /// The id of the account of each inbox, in Mail's order.
     pub fn inbox_accounts(&self, limit: Duration) -> Result<Vec<Option<String>>, MailError> {
-        let reply = self.read_received(accounts_event(self.pid), limit)?;
+        let reply = self.read_received(accounts_event(self.process.pid()), limit)?;
         texts(&reply).ok_or(MailError::BadReply)
     }
 
@@ -90,12 +97,13 @@ impl MailProcess {
         limit: Duration,
         read: impl Fn(&Desc) -> Option<T>,
     ) -> Result<Vec<T>, MailError> {
-        let reply = match self.read_received(every_event(self.pid, place, property), limit) {
-            // Mail answers for an empty inbox with an empty list. For a list
-            // of objects it can't find, it may also say so.
-            Err(MailError::ObjectGone) => return Ok(Vec::new()),
-            reply => reply?,
-        };
+        let reply =
+            match self.read_received(every_event(self.process.pid(), place, property), limit) {
+                // Mail answers for an empty inbox with an empty list. For a list
+                // of objects it can't find, it may also say so.
+                Err(MailError::ObjectGone) => return Ok(Vec::new()),
+                reply => reply?,
+            };
         reply
             .items()
             .and_then(|items| items.map(|item| read(&item?)).collect())
@@ -111,7 +119,7 @@ impl MailProcess {
         field: ReceivedField,
         limit: Duration,
     ) -> Result<ReceivedValue, MailError> {
-        let event = received_event(self.pid, place, number, field);
+        let event = received_event(self.process.pid(), place, number, field);
         let reply = self.read_received(event, limit)?;
         value(&reply, field).ok_or(MailError::BadReply)
     }
@@ -122,14 +130,14 @@ impl MailProcess {
         account: &str,
         limit: Duration,
     ) -> Result<Option<String>, MailError> {
-        let reply = self.read_received(server_event(self.pid, account), limit)?;
+        let reply = self.read_received(server_event(self.process.pid(), account), limit)?;
         text(&reply).ok_or(MailError::BadReply)
     }
 
     /// Whether Mail puts the original below a reply. It is a setting of the
     /// person's and holds for every reply.
     pub fn quotes_original(&self, limit: Duration) -> Result<bool, MailError> {
-        let reply = self.read_received(quotes_event(self.pid), limit)?;
+        let reply = self.read_received(quotes_event(self.process.pid()), limit)?;
         reply.as_bool().ok_or(MailError::BadReply)
     }
 

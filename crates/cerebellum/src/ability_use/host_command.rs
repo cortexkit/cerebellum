@@ -12,12 +12,17 @@ use crate::{ability_grants::InvocationGuard, call_context, CancelHandle};
 
 use super::{refusal, Audit, Call, Failure};
 
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 #[cfg_attr(
     all(test, not(app_commands_reviewed)),
     allow(dead_code, reason = "the tests of drafts and sends need their own key")
 )]
 pub(crate) mod mail;
+#[cfg(any(
+    target_os = "macos",
+    all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+))]
+use crate::photoshop_export::command as photoshop;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
 // worker marks the dispatch witness that the keyed call record observes.
@@ -33,33 +38,62 @@ pub(crate) struct Context {
     pub(crate) request: (u16, u32, u64),
     pub(crate) terminal: Arc<dyn AbilityCall>,
     pub(crate) guard: Arc<InvocationGuard>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     activity: Arc<cerebellum_core::activity::CallLog>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     bind: mail::Bind,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     commit: mail::Commit,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     handoff: crate::mail_handoffs::Signal,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     handoffs: Arc<crate::mail_handoffs::Registry>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     send: Option<mail::SendServices>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     temporary: Arc<mail::Temporary>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     restarts: Arc<crate::mail_restart::MailRestarts>,
     /// When an automation stops waiting for this call. It only matters if Mail
     /// has to be restarted, because nothing else here takes that long without
     /// a person.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     automation_end: Option<Instant>,
     /// Releasing the agent to another computer waits for this. The native Mail
     /// work owns the context, so it is held after an early uncertain reply.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     _running: crate::agent_data::released::Hold,
-    #[cfg(all(test, mail_reviewed))]
+    /// Only an export uses this.
+    #[cfg(any(
+        target_os = "macos",
+        all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+    ))]
+    pub(crate) mark_right: Arc<photoshop::MarkRight>,
+    #[cfg(all(test, any_app_commands_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+))]
+impl Context {
+    /// The permission, the connection, a stop and the call's own time. An error
+    /// is the code to refuse with.
+    pub(crate) fn check_live(&self) -> Result<(), &'static str> {
+        self.check_before_write().map_err(|refusal| refusal.code)?;
+        // Reading the permission can take a while, so the rest comes last.
+        self.check_connected()
+    }
+
+    /// The same without the permission. This reads no file.
+    pub(crate) fn check_connected(&self) -> Result<(), &'static str> {
+        // The worker that would have answered is gone.
+        if self.mark_right.is_taken_away() {
+            return Err("internal_error");
+        }
+        self.check_pre_make().map_err(|refusal| refusal.code)
+    }
 }
 
 #[cfg(any(test, app_commands_test_support))]
@@ -89,15 +123,20 @@ pub(crate) enum Outcome {
     Sent,
     Uncertain,
     Refused(&'static str),
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     DraftUncertain,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     SendUncertain,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     MailRefused(mail::Refusal),
+    #[cfg(any(
+        target_os = "macos",
+        all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+    ))]
+    Photoshop(photoshop::Answer),
     /// Mail's settings added the sender to the Cc or Bcc of the email that was
     /// sent or saved.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     Copied {
         outcome: Box<Outcome>,
         sender: String,
@@ -105,13 +144,13 @@ pub(crate) enum Outcome {
     /// The call ended with `outcome`, and the text of its email may still be in
     /// Mail's list of signatures under the name `signature`. Without a name, it
     /// is the text of an earlier email.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     TextMayRemain {
         outcome: Box<Outcome>,
         signature: Option<String>,
     },
     /// The call ended with this after it had waited for a restart of Mail.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     AfterRestart(Box<Outcome>),
 }
 
@@ -122,11 +161,16 @@ impl Outcome {
             Self::Sent => "sent",
             Self::Uncertain => "uncertain",
             Self::Refused(code) => code,
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::DraftUncertain | Self::SendUncertain => "uncertain",
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(
+                target_os = "macos",
+                all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+            ))]
+            Self::Photoshop(answer) => answer.code(),
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::Copied { outcome, .. }
             | Self::TextMayRemain { outcome, .. }
             | Self::AfterRestart(outcome) => outcome.code(),
@@ -143,31 +187,36 @@ impl Outcome {
                 false,
             ),
             Self::Created | Self::Sent => (json!({"result": {"status": code}}), false),
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::DraftUncertain => (
                 json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "A draft may exist in Apple Mail."}),
                 false,
             ),
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::SendUncertain => (
                 json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": crate::mail_rule_save::MAY_HAVE_GONE}),
                 false,
             ),
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(
+                target_os = "macos",
+                all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+            ))]
+            Self::Photoshop(answer) => answer.reply(),
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::Copied { outcome, sender } => {
                 let (mut reply, refused) = outcome.body();
                 mail::add_copy(&mut reply, code, &sender);
                 (reply, refused)
             }
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::TextMayRemain { outcome, signature } => {
                 let (mut reply, refused) = outcome.body();
                 mail::add_text_may_remain(&mut reply, code, signature.as_deref());
                 (reply, refused)
             }
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::AfterRestart(outcome) => {
                 let (mut reply, refused) = outcome.body();
                 // A refusal says itself what to do, and its text may be a fixed
@@ -197,7 +246,8 @@ pub(super) async fn invoke(
     guard: &Arc<InvocationGuard>,
     audit: &mut Audit,
 ) -> Result<Value, Failure> {
-    if !crate::ability::app_commands_reviewed(call.planes.lookup.abilities.abilities.platform) {
+    let platform = call.planes.lookup.abilities.abilities.platform;
+    if !crate::ability::app_command_reviewed(platform, command.command()) {
         guard.end("ability_unknown");
         return Err(refusal("ability_unknown"));
     }
@@ -227,7 +277,15 @@ pub(super) async fn invoke(
         }
         run_adapter(context, args).await
     };
-    start(call, sends, guard, audit, run).await
+    start(
+        call,
+        sends,
+        command.command().only_reads(),
+        guard,
+        audit,
+        run,
+    )
+    .await
 }
 
 /// Reply to one email in the mail that this permission lets the Fonso read. The
@@ -278,7 +336,7 @@ pub(super) async fn reply(
             }
             run_reply(context, request).await
         };
-        start(call, true, guard, audit, run).await
+        start(call, true, false, guard, audit, run).await
     }
     // Mail runs only on macOS.
     #[cfg(not(any(mail_command_worker, test)))]
@@ -293,6 +351,7 @@ pub(super) async fn reply(
 async fn start<F>(
     call: &Call<'_, '_>,
     sends: bool,
+    only_reads: bool,
     guard: &Arc<InvocationGuard>,
     audit: &mut Audit,
     run: impl FnOnce(Context) -> F + Send + 'static,
@@ -317,11 +376,11 @@ where
     }
 
     let h = &call.frame.header;
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     let send = sends.then(|| mail::SendServices::new(call));
-    #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
+    #[cfg(not(any(mail_command_worker, all(test, any_app_commands_reviewed))))]
     let _ = sends;
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     let temporary = Arc::new(mail::Temporary::new(Arc::clone(
         &call.planes.lookup.abilities.email_rules.leftovers,
     )));
@@ -334,29 +393,39 @@ where
         request: (h.channel, h.epoch, h.corr),
         terminal: Arc::clone(&call.gate),
         guard: Arc::clone(guard),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         activity: Arc::clone(&activity),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         bind: mail::Bind::new(call),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         commit: Default::default(),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         handoff: Default::default(),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         handoffs: Arc::clone(&call.planes.lookup.abilities.email_rules.handoffs),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         send,
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         temporary: Arc::clone(&temporary),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         restarts: Arc::clone(&call.planes.lookup.abilities.email_rules.restarts),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         automation_end: (call.facts.flow_id.as_ref()).map(|_| call.started + mail::AUTOMATION_TIME),
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         _running: call.planes.agent_data.extend_call(call.facts),
-        #[cfg(all(test, mail_reviewed))]
+        #[cfg(any(
+            target_os = "macos",
+            all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+        ))]
+        mark_right: Default::default(),
+        #[cfg(all(test, any_app_commands_reviewed))]
         test_checks: Default::default(),
     };
+    #[cfg(any(
+        target_os = "macos",
+        all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+    ))]
+    let mark_right = Arc::clone(&context.mark_right);
     let guard = Arc::clone(guard);
     // Nothing awaitable separates the ownership transfer from spawning. Dropping
     // the join handle then leaves the worker responsible for ending the call.
@@ -366,22 +435,39 @@ where
         .spawn(async move {
             let _copy_hold = copy_hold;
             let outcome = run(context).await;
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             let outcome = temporary.end(outcome);
-            guard.end(outcome.code());
-            activity.finish(Code::new(outcome.code()), &[]);
+            let mut code = outcome.code();
+            if only_reads && code == "ok" {
+                // Reads are withheld if their permission ended before delivery.
+                if let Err(ended) = guard.check_grant() {
+                    code = ended.code();
+                }
+            }
+            guard.end(code);
+            activity.finish(Code::new(code), &[]);
             outcome.reply()
         })
         .await;
     #[allow(unused_mut, reason = "only a build with the Mail worker changes it")]
     let mut reply = match reply {
         Ok(reply) => reply,
+        // The thread that saves a picture can outlive the worker. If it hasn't
+        // committed yet, this keeps it from ever doing so. No other command
+        // uses this right, so taking it away changes nothing for them.
+        #[cfg(any(
+            target_os = "macos",
+            all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+        ))]
+        Err(_) if !mark_right.take_away() => {
+            Outcome::Photoshop(photoshop::Answer::Uncertain).reply()
+        }
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect.
         Err(_) if call.gate.witness().committed() => Outcome::Uncertain.reply(),
         Err(_) => Err(refusal("internal_error")),
     };
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     if let Ok(body) | Err(Failure::Reply(body)) = &mut reply {
         call.gate.rule_save().disclose(body);
     }
@@ -399,6 +485,12 @@ async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
         match _args {
             CommandArgs::MailCreateDraft(draft) => mail::native_draft(_context, draft).await,
             CommandArgs::MailSend(draft) => mail::native_send(_context, draft).await,
+            CommandArgs::PhotoshopDocuments => {
+                Outcome::Photoshop(photoshop::native_documents(_context).await)
+            }
+            CommandArgs::PhotoshopExport(export) => {
+                Outcome::Photoshop(photoshop::native_export(_context, export).await)
+            }
         }
     }
     #[cfg(not(target_os = "macos"))]

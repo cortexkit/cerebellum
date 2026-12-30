@@ -1,5 +1,6 @@
 //! Workspace paths bound by the macOS ability readers review revision and by
-//! the review revision of the Apple Mail commands. Both use this one list.
+//! the review revisions of the Apple Mail commands and of Photoshop export. All
+//! three use this one list.
 
 /// Whole crate trees preserve build inputs outside `src`, including plist,
 /// manifest and other data read by build scripts or compile-time includes.

@@ -12,8 +12,10 @@ use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 
 use super::inbox_probe::{mails, raw_value, Mails, RawValue};
-use super::native::{code, Code, Desc, Ticks, DIRECT, ENUM, INTEGER, NOT_FOUND, TYPE};
 use super::{wire, MailError, MailProcess, OutgoingMessage};
+use crate::apple_events::native::{
+    code, Code, Desc, Ticks, DIRECT, ENUM, INTEGER, NOT_FOUND, TYPE,
+};
 
 const MESSAGE: Code = code(b"mssg");
 const NAME: Code = code(b"pnam");
@@ -256,23 +258,23 @@ impl OutgoingMessage {
 
 impl MailProcess {
     pub fn read(&self, reading: Reading<'_>, timeout: Duration) -> Reaction {
-        self.react(reading_event(self.pid, reading), timeout)
+        self.react(reading_event(self.process.pid(), reading), timeout)
     }
 
     pub fn change(&self, change: Change<'_>, timeout: Duration) -> Reaction {
-        self.react(change_event(self.pid, change), timeout)
+        self.react(change_event(self.process.pid(), change), timeout)
     }
 
     /// Mail's `send` command. Mail hands the message to the network.
     pub fn send_outgoing(&self, id: i32, timeout: Duration) -> Reaction {
-        self.react(wire::command(self.pid, id, wire::SEND), timeout)
+        self.react(wire::command(self.process.pid(), id, wire::SEND), timeout)
     }
 
     fn react(&self, event: Result<Desc, i32>, timeout: Duration) -> Reaction {
         let mut elapsed = Duration::ZERO;
         let exchange = || {
             let event = event.map_err(|_| MailError::BuildFailed)?;
-            self.same_process()?;
+            self.process.same_process()?;
             let ticks = Ticks::within(timeout).ok_or(MailError::Expired)?;
             let started = Instant::now();
             let reply = event.send(ticks, self.may_ask, || Ok(()));
@@ -288,12 +290,12 @@ impl MailProcess {
 
     /// Whether AppKit reports Mail as the active application.
     pub fn active(&self) -> Option<bool> {
-        crate::application_is_active_for_probe(u32::try_from(self.pid).ok()?)
+        crate::application_is_active_for_probe(u32::try_from(self.process.pid()).ok()?)
     }
 
     /// Whether the topmost normal window on the screen belongs to Mail.
     pub fn owns_top_window(&self) -> Option<bool> {
-        crate::frontmost_process_id().map(|pid| pid == self.pid)
+        crate::frontmost_process_id().map(|pid| pid == self.process.pid())
     }
 
     /// Mail's windows on the screen in every layer, front to back. This sends no
@@ -308,7 +310,7 @@ impl MailProcess {
             let mut found = Vec::new();
             for index in 0..windows.len() {
                 let window = windows.get(index)?;
-                if number(&window, "kCGWindowOwnerPID") != Some(f64::from(self.pid)) {
+                if number(&window, "kCGWindowOwnerPID") != Some(f64::from(self.process.pid())) {
                     continue;
                 }
                 let bounds = window

@@ -1,5 +1,5 @@
 use cerebellum_ability::{
-    app_command::{self, raw, AppCommand, CommandArgs, DraftError},
+    app_command::{self, raw, AppCommand, CommandArgs, CommandError},
     package::{CheckedCommand, Package},
     schema::SchemaValidationError,
     Token, ValidationError,
@@ -66,11 +66,11 @@ pub(super) enum PreparedInput<'a> {
 /// The one operation of Mail to one address that acts.
 pub(super) const REPLY: &str = "messages.reply";
 
-fn draft_invalid(error: DraftError) -> Failure {
-    Failure::Reply(json!({
+fn command_invalid_reply(error: &CommandError) -> Value {
+    json!({
         "outcome": "ability_input_invalid",
         "detail": {"field": error.field, "reason_code": error.reason.as_str()},
-    }))
+    })
 }
 
 /// The input of a reply. `input` was read from `original`, which must not name
@@ -87,15 +87,13 @@ pub(super) fn prepare_reply<'a>(
     if key.is_none() {
         return Err(refusal("call_key_required"));
     }
-    raw::unique_all_levels(original).map_err(draft_invalid)?;
+    raw::unique_all_levels(original)
+        .map_err(|error| Failure::Reply(command_invalid_reply(&error)))?;
     let prepared = prepare(package, operation, input, deadline)?;
     #[cfg(mail_address_reviewed)]
     if let PreparedInput::MailReply { text, .. } = &prepared {
         app_command::check_body(text).map_err(|reason| {
-            draft_invalid(DraftError {
-                field: "/text".into(),
-                reason,
-            })
+            Failure::Reply(command_invalid_reply(&CommandError::new("/text", reason)))
         })?;
     }
     Ok(prepared)
@@ -107,7 +105,13 @@ pub(super) fn prepare_host_command<'a>(
     key: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<PreparedInput<'a>, Failure> {
-    let invalid = draft_invalid;
+    let invalid = |error: CommandError| {
+        let mut reply = command_invalid_reply(&error);
+        if let Some(hint) = command.command().input_hint(&error.field) {
+            reply["message"] = json!(hint);
+        }
+        Failure::Reply(reply)
+    };
     check_deadline(deadline)?;
     if command.command() == AppCommand::MailSend && key.is_none() {
         return Err(refusal("call_key_required"));

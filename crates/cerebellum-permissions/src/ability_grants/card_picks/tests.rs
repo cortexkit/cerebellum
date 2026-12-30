@@ -1234,3 +1234,66 @@ fn a_store_without_data_says_what_to_open_or_install() {
         None
     );
 }
+
+/// What the built-in abilities that command an app show before they are on.
+#[tokio::test]
+async fn a_card_with_app_commands_names_its_own_app() {
+    use crate::{ability_grants::turn_on::AbilityVersion, cingulate_client::card};
+    use cerebellum_ability::package::{parse_builtin, MAIL_DRAFTS, PHOTOSHOP_EXPORT};
+
+    for (name, title, more, heading, options) in [
+        (
+            MAIL_DRAFTS,
+            "Writing in Apple Mail",
+            "
+It can read, and press, fill and type.",
+            "Writing in Apple Mail",
+            json!([
+                {"id": "create_draft", "label": "Create draft emails in Mail"},
+                {"id": "send", "label": "Send email in Mail"},
+            ]),
+        ),
+        (
+            PHOTOSHOP_EXPORT,
+            "Photoshop export",
+            "\nSaves an open Photoshop document as a picture in Pictures › Alfonso.\nmacOS asks once whether Browser and Computer Use may control Photoshop.",
+            "Photoshop commands",
+            json!([
+                {"id": "documents", "label": "See the names of documents open in Photoshop"},
+                {"id": "export", "label": "Export an open Photoshop document to Pictures › Alfonso"},
+            ]),
+        ),
+    ] {
+        let builtin = cerebellum_ability::package::HOST_BUILTINS
+            .iter()
+            .find(|builtin| builtin.name == name)
+            .unwrap();
+        let package = parse_builtin(builtin.manifest).unwrap();
+        let reach = AbilityVersion::from_package(&package).reach;
+        for surface in [Surface::Card, Surface::Settings] {
+            let no_stores = |_| ready(Ok(vec![]));
+            let offer = build(&reach, Platform::MacOs, surface, |_| None, no_stores)
+                .await
+                .unwrap();
+            assert_eq!(
+                json!(offer.card_picks),
+                json!({"sections": [{
+                    "key": "app_commands", "kind": "ability.app_commands",
+                    "label": heading, "item_noun": if name == MAIL_DRAFTS { "Mail command" } else { "command" }, "min": 2, "max": 2,
+                    "options": options,
+                }]}),
+                "{name}, {surface:?}"
+            );
+            let (_, request) = card::ability_turn_on("agent", None, &package, &offer);
+            assert_eq!(request.params["title"], format!("Allow {title}?"));
+            assert_eq!(request.params["target"]["label"], title);
+            assert_eq!(
+                request.params["prompt"],
+                format!(
+                    "@cortexkit · version {}{more}",
+                    package.manifest()["version"].as_str().unwrap()
+                )
+            );
+        }
+    }
+}

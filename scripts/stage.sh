@@ -62,7 +62,8 @@ refuse_unless_hardened() {
 }
 
 # The check-placed-hardening.sh options for one binary, one per line, given
-# whether the build carries the app-commands key (yes or no).
+# whether the build carries an app-commands key, for Mail or for Photoshop
+# (yes or no).
 hardening_check_args() {
   ./scripts/release/signing-inputs.sh check-args "$1" "$2"
 }
@@ -128,10 +129,11 @@ if [ "$READERS_BOUND" = yes ]; then
   HELPERS=("$PIM_NAME" "$FDA_NAME")
 fi
 BINARIES=("$DEPLOYED_NAME" "$HOST_NAME" ${HELPERS[@]+"${HELPERS[@]}"})
-# Whether this build may send events to Mail, which decides the module's
-# entitlements (scripts/release/signing-inputs.sh). Asked of release-build.sh,
-# which binds the keys, so signing follows the build that ran.
-MAIL_EVENTS_BOUND="$(release_build --mail-events-bound)"
+# Whether this build offers an ability that sends Apple Events, which
+# decides the module's entitlements (scripts/release/signing-inputs.sh). Asked
+# of release-build.sh, which binds the keys, so signing follows the build that
+# ran.
+APP_COMMANDS_BOUND="$(release_build --app-commands-bound)"
 
 # A dirty tree produces bytes that no commit describes: the rev the binary
 # reports would name a commit that does not contain them. Refused here rather
@@ -253,14 +255,14 @@ EXTENSION_REVISION="$(sed -n 's/^export const EXTENSION_REVISION = \([0-9][0-9]*
 # Contacts, and Apple Events for the module in a build with the Mail commands.
 for binary in "${BINARIES[@]}"; do
   sign_args=(--force --sign "$IDENTITY" --identifier "$binary" --options runtime)
-  entitlements="$(./scripts/release/signing-inputs.sh entitlements "$MAIL_EVENTS_BOUND" "$binary")"
+  entitlements="$(./scripts/release/signing-inputs.sh entitlements "$APP_COMMANDS_BOUND" "$binary")"
   if [ -n "$entitlements" ]; then
     sign_args+=(--entitlements "$entitlements")
   fi
   codesign "${sign_args[@]}" "$STAGE/$binary"
   codesign --verify --strict "$STAGE/$binary"
   # Read back from the signed bytes: if signing dropped the flag, do not publish.
-  args_text="$(hardening_check_args "$MAIL_EVENTS_BOUND" "$binary")"
+  args_text="$(hardening_check_args "$APP_COMMANDS_BOUND" "$binary")"
   check_args=()
   while IFS= read -r arg; do
     [ -z "$arg" ] || check_args+=("$arg")
@@ -464,7 +466,7 @@ echo "after copying, substituting the destination directory for each file:"
 for binary in "${BINARIES[@]}"; do
   # The same options the gate above used, with the entitlement paths of this
   # checkout; run from a checkout of the staged commit.
-  args_text="$(hardening_check_args "$MAIL_EVENTS_BOUND" "$binary")"
+  args_text="$(hardening_check_args "$APP_COMMANDS_BOUND" "$binary")"
   quoted=
   while IFS= read -r arg; do
     [ -z "$arg" ] || quoted+="$(printf '%q' "$arg") "

@@ -1,0 +1,31 @@
+{
+  "reply": {
+    "ability": "@cortexkit/ability-photoshop-export",
+    "action": "documents",
+    "result": {
+      "documents": [
+        {
+          "front": true,
+          "id": 734205118,
+          "name": "Harbour at Dusk.psd"
+        },
+        {
+          "front": false,
+          "id": 734205119,
+          "name": "Paper Lanterns.tif"
+        }
+      ],
+      "more": false
+    },
+    "version": "1.0.0"
+  },
+  "request": {
+    "arguments": {
+      "ability": "@cortexkit/ability-photoshop-export",
+      "action": "documents",
+      "input": {}
+    },
+    "call_key": "sample-call",
+    "name": "ability_use"
+  }
+}

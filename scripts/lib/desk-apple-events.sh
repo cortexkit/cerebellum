@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Shared steps of the attended Apple Events desk build
-# (scripts/desk-build-mail.sh). Source it; it defines functions and constants
-# and runs nothing.
+# Shared steps of the attended Apple Events desk builds (scripts/desk-build-mail.sh
+# and scripts/desk-build-abilities.sh --photoshop). Source it; it defines functions
+# and constants and runs nothing.
 #
 # A desk program that sends Apple Events must be signed the way the release
 # module would be: hardened runtime and exactly the Apple Events entitlement
-# the module carries in a build with the Mail commands. Otherwise macOS
+# the module carries in a build with the Mail or Photoshop commands. Otherwise macOS
 # refuses the event without a prompt, and the desk run measures the signing
 # rather than the permission. Like the module, it embeds no Info.plist: macOS
 # asks the person without a usage text.
@@ -44,14 +44,17 @@ desk_new_dir() {
   mkdir -m 700 -- "$directory"
 }
 
-# Build one cerebellum example with the app-commands key and copy the result
-# to <output>.
+# Build one cerebellum example with one review key, by default that of the Mail
+# commands, and copy the result to <output>. The key's value attests to no
+# review, and a release build refuses it.
 desk_build_example() {
   local repo="$1" target_dir="$2" example="$3" output="$4" head
+  local key="${5:-CEREBELLUM_APP_COMMANDS_REVIEW_REVISION}"
   head="$(git -C "$repo" rev-parse --verify HEAD)" || return 1
   (
     cd -- "$repo" &&
-      CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="desk-check-only/$head" \
+      env -u CEREBELLUM_APP_COMMANDS_REVIEW_REVISION \
+        -u CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION "$key=desk-check-only/$head" \
         cargo rustc --locked --profile dev --target-dir "$target_dir" -p cerebellum \
         --features desk-probe --example "$example"
   ) || return 1
@@ -81,7 +84,7 @@ desk_signature_lines() {
 
 # The launcher that starts a desk program as responsible for itself, so a
 # permission prompt names the program rather than the terminal or agent that
-# started it. scripts/desk-build-mail.sh prints it in its launch commands.
+# started it. The desk builds print it in their launch commands.
 DESK_DISCLAIM_LAUNCH="$HOME/ck-desk/picture-text/disclaim_launch"
 
 desk_note_launcher() {

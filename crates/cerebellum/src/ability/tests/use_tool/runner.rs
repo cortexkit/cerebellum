@@ -123,8 +123,14 @@ async fn thalamus_harness_head_reads_its_granted_ability() {
 async fn linked_run_reads_the_runner_heads_granted_ability() {
     let fixture = Fixture::new(None);
     fixture.seed(AGENT);
+    bind_head_and_linked_run(&fixture).await;
+    assert_calendar_read(&fixture, CHANNEL + 1).await;
+}
+
+/// A harness head on `CHANNEL`, and a program it runs on the next channel.
+async fn bind_head_and_linked_run(fixture: &Fixture) {
     bind_tool(
-        &fixture,
+        fixture,
         CHANNEL,
         "thalamus-harness",
         head_stamp(),
@@ -132,14 +138,13 @@ async fn linked_run_reads_the_runner_heads_granted_ability() {
     )
     .await;
     bind_tool(
-        &fixture,
+        fixture,
         CHANNEL + 1,
         "basal",
         linked_run_stamp(),
         CallMode::Codemode,
     )
     .await;
-    assert_calendar_read(&fixture, CHANNEL + 1).await;
 }
 
 #[tokio::test]
@@ -161,4 +166,153 @@ async fn runner_identity_without_delegation_cannot_use_an_ability_grant() {
     assert_eq!(ty, FrameType::Response, "{reply}");
     assert_eq!(reply["outcome"], "ability_agent_required");
     assert!(fixture.source.steps.lock().unwrap().is_empty());
+}
+
+/// Photoshop export has no caller check of its own: whoever may use another
+/// built-in for the Fonso may use this one, and nobody is asked per export.
+#[cfg(photoshop_export_reviewed)]
+mod photoshop {
+    use super::*;
+    use crate::ability_use::host_command::Outcome;
+    use cerebellum_ability::{app_command::CommandArgs, package::PHOTOSHOP_EXPORT};
+
+    /// A Mac with a pretend Photoshop, and the commands that reached it.
+    fn rig(turned_on: bool) -> (Fixture, Arc<Mutex<Vec<&'static str>>>) {
+        let mut fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let commands = Arc::clone(&reached);
+        Arc::get_mut(&mut fixture.planes.management)
+            .unwrap()
+            .abilities
+            .ability_access_fixture
+            .invoke_app_command = Some(Arc::new(move |_, args| {
+            commands.lock().unwrap().push(match args {
+                CommandArgs::PhotoshopDocuments => "documents",
+                CommandArgs::PhotoshopExport(_) => "export",
+                CommandArgs::MailCreateDraft(_) | CommandArgs::MailSend(_) => {
+                    panic!("a Photoshop call became a Mail command")
+                }
+            });
+            Box::pin(async { Outcome::Created })
+        }));
+        if turned_on {
+            let manifest = host_builtin(PHOTOSHOP_EXPORT).unwrap().manifest;
+            let version = AbilityVersion::from_package(&parse_builtin(manifest).unwrap());
+            let row = GrantRow {
+                agent_id: AGENT.into(),
+                ability: version.ability,
+                reach: version.reach,
+                reach_digest: version.reach_digest,
+                acts_allowed: version.acts,
+                picks: Picks {
+                    mail_address: None,
+                    apps: vec![],
+                    sites: vec![],
+                    stores: Default::default(),
+                },
+                granted_at_ms: 1,
+                machine_uuid: None,
+            };
+            let stamp = fixture
+                .store()
+                .snapshot(AGENT, PHOTOSHOP_EXPORT)
+                .unwrap()
+                .stamp;
+            fixture
+                .store()
+                .compare_and_write(row, stamp)
+                .unwrap()
+                .unwrap();
+        }
+        (fixture, reached)
+    }
+
+    async fn use_photoshop(fixture: &Fixture, channel: u16, action: &str) -> Value {
+        let input = match action {
+            "documents" => json!({}),
+            _ => json!({"document": 1, "format": "png"}),
+        };
+        let (ty, reply) = fixture
+            .call(channel, PHOTOSHOP_EXPORT, action, input, None)
+            .await;
+        assert_eq!(ty, FrameType::Response, "{reply}");
+        reply
+    }
+
+    async fn assert_served(fixture: &Fixture, channel: u16, reached: &Mutex<Vec<&'static str>>) {
+        for action in ["documents", "export"] {
+            let reply = use_photoshop(fixture, channel, action).await;
+            assert!(reply.get("outcome").is_none(), "{reply}");
+            assert_eq!(reply["ability"], PHOTOSHOP_EXPORT);
+            assert_eq!(reply["action"], action);
+        }
+        assert_eq!(*reached.lock().unwrap(), ["documents", "export"]);
+        assert_eq!(fixture.service.opens(), 0, "an export needs no card");
+    }
+
+    fn bind_flow(fixture: &Fixture) {
+        fixture.bind(
+            CHANNEL,
+            "photoshop-flow",
+            true,
+            Some(AGENT),
+            true,
+            ABILITY_USE_CAPABILITY,
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interactive_fonso_uses_photoshop_without_a_card() {
+        let (fixture, reached) = rig(true);
+        fixture.head();
+        assert_served(&fixture, CHANNEL, &reached).await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_acting_for_the_fonso_uses_photoshop() {
+        for module in ["broca", "thalamus-harness"] {
+            let (fixture, reached) = rig(true);
+            bind_tool(&fixture, CHANNEL, module, head_stamp(), CallMode::Classic).await;
+            assert_served(&fixture, CHANNEL, &reached).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_the_fonso_runs_uses_photoshop() {
+        let (fixture, reached) = rig(true);
+        bind_head_and_linked_run(&fixture).await;
+        assert_served(&fixture, CHANNEL + 1, &reached).await;
+    }
+
+    #[tokio::test]
+    async fn an_automation_acting_for_a_fonso_with_photoshop_turned_on_is_served() {
+        let (fixture, reached) = rig(true);
+        bind_flow(&fixture);
+        assert_served(&fixture, CHANNEL, &reached).await;
+    }
+
+    #[tokio::test]
+    async fn an_automation_without_the_photoshop_permission_is_refused_without_a_card() {
+        let (fixture, reached) = rig(false);
+        bind_flow(&fixture);
+        for action in ["documents", "export"] {
+            assert_eq!(
+                use_photoshop(&fixture, CHANNEL, action).await,
+                json!({"outcome": "ability_grant_required", "remedy": "Turn on this ability in this Fonso's settings."})
+            );
+        }
+        assert!(reached.lock().unwrap().is_empty());
+        assert_eq!(fixture.service.opens(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_does_not_act_for_the_fonso_cannot_use_photoshop() {
+        let (fixture, reached) = rig(true);
+        let mut stamp = head_stamp();
+        stamp.attributes.delegates = false;
+        bind_tool(&fixture, CHANNEL, "broca", stamp, CallMode::Classic).await;
+        let reply = use_photoshop(&fixture, CHANNEL, "export").await;
+        assert_eq!(reply["outcome"], "ability_agent_required");
+        assert!(reached.lock().unwrap().is_empty());
+    }
 }

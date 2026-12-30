@@ -13,7 +13,7 @@ fn finds_all_top_level_names_before_duplicate_members_are_collapsed() {
         );
         assert_eq!(
             unique_top_level(body.as_bytes()).unwrap_err().reason,
-            DraftReason::DuplicateMember
+            CommandReason::DuplicateMember
         );
     }
     assert_eq!(
@@ -35,7 +35,7 @@ fn distinguishes_envelope_and_nested_duplicates_including_escaped_keys() {
     ] {
         assert_eq!(
             unique_top_level(body).unwrap_err().reason,
-            DraftReason::DuplicateMember
+            CommandReason::DuplicateMember
         );
     }
     for body in [
@@ -44,7 +44,7 @@ fn distinguishes_envelope_and_nested_duplicates_including_escaped_keys() {
     ] {
         unique_top_level(body).unwrap();
         let error = unique_all_levels(body).unwrap_err();
-        assert_eq!(error.reason, DraftReason::DuplicateMember);
+        assert_eq!(error.reason, CommandReason::DuplicateMember);
         assert_eq!(error.field, "");
         assert!(!format!("{error:?}").contains("private-marker"));
     }
@@ -83,16 +83,16 @@ fn refuses_to_extract_an_ambiguous_or_malformed_input_span() {
     ] {
         assert_eq!(
             input_span(body).unwrap_err().reason,
-            DraftReason::DuplicateMember
+            CommandReason::DuplicateMember
         );
     }
     let malformed = br#"{"arguments":{"input":true,}}"#;
     assert_eq!(
         input_span(malformed).unwrap_err().reason,
-        DraftReason::NotJson
+        CommandReason::NotJson
     );
     assert_eq!(
         top_level_names(malformed).unwrap_err().reason,
-        DraftReason::NotJson
+        CommandReason::NotJson
     );
 }

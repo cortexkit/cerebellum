@@ -113,11 +113,11 @@ fn publisher_and_authority_lines_have_exact_wording() {
         lines.iter().map(Phrase::english).collect::<Vec<_>>()
     };
     assert_eq!(
-        prompt("@cortexkit", "1.2.3", false),
+        prompt("@cortexkit", "1.2.3", Some(false)),
         ["@cortexkit · version 1.2.3", "It can read."]
     );
     assert_eq!(
-        prompt("@another", "2.0.0", true),
+        prompt("@another", "2.0.0", Some(true)),
         [
             "@another · version 2.0.0",
             "Not audited by CortexKit.",

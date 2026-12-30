@@ -66,6 +66,7 @@ readers_key=CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
 picture_key=CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
 commands_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
 mail_address_key=CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
+photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
 unset "$readers_key" "$picture_key"
 set_macos_exports() {
   git show "$review_commit:scripts/release-build.sh" | awk -v readers="$1" -v picture="$2" '
@@ -440,11 +441,12 @@ if [[ $1 == run && ${10-} == what_ships ]]; then
 fi
 [[ $# == 9 && $1 == build && $2 == --release && $3 == --locked &&
    $4 == --target-dir && $6 == -p && $8 == --bin ]] || exit 1
-printf 'release-build-env %s %s %s %s %s\n' "$7" \
+printf 'release-build-env %s %s %s %s %s %s\n' "$7" \
   "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION-<unset>}" \
-  "${CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION-<unset>}"
+  "${CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION-<unset>}" \
+  "${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION-<unset>}"
 mkdir -p "$5/release"
 touch "$5/release/$9"
 EOF
@@ -463,11 +465,11 @@ check_build_env() {
   observed=$(awk '/^release-build-env /' <<< "$output")
   expected=$(
     for package in cerebellum cerebellum-native-host; do
-      printf 'release-build-env %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address"
+      printf 'release-build-env %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop"
     done
     if [[ $readers != '<unset>' ]]; then
       for package in cerebellum-ability-pim cerebellum-ability-fda; do
-        printf 'release-build-env %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address"
+        printf 'release-build-env %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop"
       done
     fi
   )
@@ -486,10 +488,13 @@ ambient_picture="$picture_key=macos-picture-text-review/v1@$build_commit"
 # The Mail commands key must also come only from the script's own export.
 ambient_commands="$commands_key=macos-app-commands-review/v1@$build_commit"
 ambient_mail_address="$mail_address_key=mail-address-review/v1@$build_commit"
+ambient_photoshop="$photoshop_key=macos-photoshop-export-review/v1@$build_commit"
 commands=$(sed -n "s/^export $commands_key=//p" scripts/release-build.sh | tr -d '"')
 commands=${commands:-<unset>}
 mail_address=$(sed -n "s/^export $mail_address_key=//p" scripts/release-build.sh | tr -d '"')
 mail_address=${mail_address:-<unset>}
+photoshop=$(sed -n "s/^export $photoshop_key=//p" scripts/release-build.sh | tr -d '"')
+photoshop=${photoshop:-<unset>}
 for readers in '<unset>' "$fixture_readers"; do
   for picture in '<unset>' "$fixture_picture"; do
     readers_export='' picture_export=''
@@ -500,20 +505,46 @@ for readers in '<unset>' "$fixture_readers"; do
     check_build_env "$readers" "$picture" empty "$readers_key=" "$picture_key="
     check_build_env "$readers" "$picture" readers-only "$ambient_readers"
     check_build_env "$readers" "$picture" picture-only "$ambient_picture"
-    check_build_env "$readers" "$picture" combined "$ambient_readers" "$ambient_picture" "$ambient_commands" "$ambient_mail_address"
+    check_build_env "$readers" "$picture" combined "$ambient_readers" "$ambient_picture" "$ambient_commands" "$ambient_mail_address" "$ambient_photoshop"
   done
 done
 set_macos_exports '' ''
 
 # A source export enters the ancestry guard; an ambient value cannot bind it.
-awk -v binding="export $mail_address_key=mail-address-review/v1@$later_commit" '
-  { print }
-  $0 == "# Mail address review binding (leave unbound until reviewed)." { print binding }
-' scripts/release-build.sh > replacement
-mv replacement scripts/release-build.sh
-git add scripts/release-build.sh
-git commit -qm 'Bind an unrelated Mail address review in the fixture'
+bind_at() {
+  awk -v anchor="$1" -v binding="$2" '
+    { print }
+    $0 == anchor { print binding }
+  ' scripts/release-build.sh > replacement
+  mv replacement scripts/release-build.sh
+  git add scripts/release-build.sh
+  git commit -qm 'Bind a review in the fixture'
+}
+bind_at '# Mail address review binding (leave unbound until reviewed).' \
+  "export $mail_address_key=mail-address-review/v1@$later_commit"
 refuses "$mail_address_key (mail-address-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports '' ''
+photoshop_anchor='# The Photoshop export binding line goes directly below this line.'
+bind_at "$photoshop_anchor" "export $photoshop_key=macos-photoshop-export-review/v1@$later_commit"
+refuses "$photoshop_key (macos-photoshop-export-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports '' ''
+bind_at "$photoshop_anchor" "export $photoshop_key=photoshop-export-ci"
+refuses "$photoshop_key (photoshop-export-ci) must end in @<commit sha>"
+set_macos_exports '' ''
+bind_at "$photoshop_anchor" "export $photoshop_key=macos-photoshop-export-review/v1@$review_commit"
+accepts 'preflight-reached (<unset>)'
+set_macos_exports '' ''
+
+# A build with only the Photoshop key needs the entitlement but no Mail key.
+photoshop="macos-photoshop-export-review/v1@$review_commit"
+bind_at "$photoshop_anchor" "export $photoshop_key=$photoshop"
+check_build_env '<unset>' '<unset>' Photoshop "$ambient_commands" "$ambient_mail_address" "$ambient_photoshop"
+checks=$((checks + 1))
+if [[ $(release_build --app-commands-bound) != yes || $(release_build --mail-events-bound) != no ]]; then
+  printf 'Expected the Photoshop key alone to require signing for Apple Events without enabling Mail\n' >&2
+  failures=$((failures + 1))
+fi
+photoshop='<unset>'
 set_macos_exports '' ''
 
 # Each Mail key alone, or both, let the build send events to Mail, and the signers

@@ -12,6 +12,12 @@
 // disagreed, so rustc aborted with "unstable fingerprints for
 // evaluate_obligation" until the cache was cleaned.
 #![recursion_limit = "256"]
+// Mail and Photoshop share one worker, but only the Mail tests call its Mail
+// half, and those need Mail's own review key.
+#![cfg_attr(
+    all(test, photoshop_export_reviewed, not(app_commands_reviewed)),
+    allow(dead_code)
+)]
 
 mod control;
 mod management_dispatch;
@@ -189,6 +195,7 @@ pub use computer_capability::keyboard_layout::{
 #[doc(hidden)]
 pub use permission_setup::restart::{preflight_entry, screen_request_entry};
 mod permissions;
+mod photoshop_export;
 mod private_content;
 #[cfg(test)]
 #[path = "../tests/support/private_content_marks.rs"]
@@ -209,7 +216,7 @@ pub mod snapshot_store;
 mod terminal_arbiter;
 #[cfg(test)]
 mod test_browser;
-#[cfg(any(test, app_commands_test_support))]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
 mod tool_display;
@@ -2013,10 +2020,12 @@ pub async fn run_entry() -> Result<(), ModuleError> {
         ModuleError::Message("an absolute module data home is required for startup".into())
     })?;
     module_liveness::hold_until_exit(&data_home)?;
-    // A build that offers neither Mail Drafts nor Mail to one address sends
-    // Mail no event, so it keeps the events closed as well.
-    #[cfg(all(target_os = "macos", any(app_commands_reviewed, mail_address_reviewed)))]
+    // Without a review key for Mail or Photoshop nothing here sends an Apple
+    // Event, so keep the events closed as well.
+    #[cfg(all(target_os = "macos", any_app_commands_reviewed))]
     cerebellum_macos::apple_mail::open_events_for_module();
+    #[cfg(all(target_os = "macos", photoshop_export_reviewed))]
+    photoshop_export::command::clean_up_at_start();
     record_private_state_tightening();
     // The liveness lock has already created the browser directory. Mark it
     // even if Chrome isn't configured. A failed check must not stop recovery

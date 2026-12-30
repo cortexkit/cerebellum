@@ -18,6 +18,9 @@ use crate::{
 
 use super::super::{refused, TestDir, MODULE};
 
+// V2 pinned the Mail commands before the registry added Photoshop.
+const V2_COMMANDS: [AppCommand; 2] = [AppCommand::MailCreateDraft, AppCommand::MailSend];
+
 fn corpus() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/app-commands-v2")
 }
@@ -63,7 +66,7 @@ fn registry_and_sha256sums_pin_the_v2_corpus() {
     );
     assert_eq!(listed, files);
 
-    let commands = AppCommand::ALL.map(|command| {
+    let commands = V2_COMMANDS.map(|command| {
         let spec = command.spec();
         json!({
             "platform": spec.platform, "app": spec.app, "command": spec.command,
@@ -118,7 +121,7 @@ fn v2_manifest_join_and_draft_vectors_replay() {
                 );
             }
             "draft" => {
-                for command in AppCommand::ALL {
+                for command in V2_COMMANDS {
                     let actual = match (command, decode(command, &raw)) {
                         (AppCommand::MailCreateDraft, Ok(CommandArgs::MailCreateDraft(draft)))
                         | (AppCommand::MailSend, Ok(CommandArgs::MailSend(draft))) => {
@@ -180,7 +183,7 @@ fn check_builtins(raw: &[u8], expected: &Value) {
             .iter()
             .map(CheckedCommand::command)
             .collect::<Vec<_>>(),
-        AppCommand::ALL
+        V2_COMMANDS
     );
     assert_eq!(
         json!({

@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::{label::shows_something, package::contains_control};
 
-use super::{raw::unique_all_levels, DraftError, DraftReason, DraftReason::*};
+use super::{raw::unique_all_levels, CommandError, CommandReason, CommandReason::*};
 
 mod hidden;
 #[cfg(test)]
@@ -35,7 +35,7 @@ impl MailDraft {
         to: &[&str],
         subject: &str,
         body: &str,
-    ) -> Result<Self, DraftError> {
+    ) -> Result<Self, CommandError> {
         if !(1..=MAX_RECIPIENTS).contains(&to.len()) {
             return Err(refuse("/to", CountOutOfRange));
         }
@@ -77,7 +77,7 @@ impl MailDraft {
     }
 }
 
-pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
+pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, CommandError> {
     if raw.len() > MAX_RAW_BYTES {
         return Err(refuse("", TooLarge));
     }
@@ -121,7 +121,7 @@ pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
 }
 
 /// Check the text of an email, whichever request member it came in.
-pub fn check_body(text: &str) -> Result<(), DraftReason> {
+pub fn check_body(text: &str) -> Result<(), CommandReason> {
     check_text(text, TextField::Body)
 }
 
@@ -170,7 +170,7 @@ enum TextField {
     Body,
 }
 
-fn check_text(text: &str, field: TextField) -> Result<(), DraftReason> {
+fn check_text(text: &str, field: TextField) -> Result<(), CommandReason> {
     let (length, max) = match field {
         TextField::Subject => (text.chars().count(), MAX_SUBJECT_SCALARS),
         TextField::Body => (text.len(), MAX_BODY_BYTES),
@@ -219,9 +219,6 @@ fn control(c: char) -> bool {
     !hidden::depends_on_its_place(c) && contains_control(c.encode_utf8(&mut [0; 4]))
 }
 
-fn refuse(field: impl Into<String>, reason: DraftReason) -> DraftError {
-    DraftError {
-        field: field.into(),
-        reason,
-    }
+fn refuse(field: impl Into<String>, reason: CommandReason) -> CommandError {
+    CommandError::new(field, reason)
 }

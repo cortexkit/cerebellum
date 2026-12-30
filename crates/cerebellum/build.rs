@@ -70,10 +70,12 @@ fn bind_mail_reviews(revisions: &MacReviewRevisions) {
         "app_commands_reviewed",
         "app_commands_test_support",
         "mail_command_worker",
+        "photoshop_export_reviewed",
+        "any_app_commands_reviewed",
     ] {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }
-    let reviews = review_keys::check_mail_reviews(
+    let reviews = review_keys::check_command_reviews(
         revisions,
         std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
     );
@@ -92,6 +94,12 @@ fn bind_mail_reviews(revisions: &MacReviewRevisions) {
     }
     if reviews.commands || reviews.address {
         println!("cargo:rustc-cfg=mail_reviewed");
+    }
+    if reviews.photoshop {
+        println!("cargo:rustc-cfg=photoshop_export_reviewed");
+    }
+    if reviews.commands || reviews.address || reviews.photoshop {
+        println!("cargo:rustc-cfg=any_app_commands_reviewed");
     }
 
     println!(

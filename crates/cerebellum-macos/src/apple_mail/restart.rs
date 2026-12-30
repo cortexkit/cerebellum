@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::native::{code, Code, Desc, SendMode, Ticks};
 use super::{direct, wire, EventWindow, MailError, MailProcess, EVENT_TIMEOUT, REQUIREMENT};
+use crate::apple_events::native::{code, Code, Desc, SendMode, Ticks};
 
 /// The class of all windows, and the property of a main window that names its
 /// window.
@@ -37,12 +37,12 @@ pub struct MailContents {
 
 impl MailProcess {
     pub fn pid(&self) -> u32 {
-        self.pid as u32
+        self.process.pid() as u32
     }
 
     /// When it was started, as the kernel says it, in microseconds.
     pub fn started(&self) -> u64 {
-        self.started
+        self.process.started()
     }
 
     /// The app that this process was started from. `None` if it can't be read or
@@ -50,7 +50,7 @@ impl MailProcess {
     pub fn app(&self) -> Option<PathBuf> {
         let executable = crate::process_executable_path(self.pid()).ok()??;
         // The process id may belong to another program by now.
-        self.same_process().ok()?;
+        self.process.same_process().ok()?;
         let app = executable
             .ancestors()
             .find(|path| path.extension().is_some_and(|kind| kind == "app"))?;
@@ -61,10 +61,10 @@ impl MailProcess {
         Ok(MailContents {
             // The main windows come first. One that closes in between is missing
             // in the list of all windows, and that is harmless.
-            viewer_windows: ids(self.plain_exchange(window, viewer_window_ids(self.pid)))?,
-            windows: ids(self.plain_exchange(window, window_ids(self.pid)))?,
-            window_count: self.count(window, window_count(self.pid))?,
-            outbox: self.count(window, outbox_count(self.pid))?,
+            viewer_windows: ids(self.plain_exchange(window, viewer_window_ids(self.process.pid())))?,
+            windows: ids(self.plain_exchange(window, window_ids(self.process.pid())))?,
+            window_count: self.count(window, window_count(self.process.pid()))?,
+            outbox: self.count(window, outbox_count(self.process.pid()))?,
         })
     }
 
@@ -85,10 +85,10 @@ impl MailProcess {
     /// [`MailError::Reply`] is an answer. Unsaved text makes Mail ask the person
     /// and answer that it doesn't quit.
     pub fn quit(&self, timeout: Duration) -> Result<(), MailError> {
-        let event = quit_event(self.pid).map_err(|_| MailError::BuildFailed)?;
+        let event = quit_event(self.process.pid()).map_err(|_| MailError::BuildFailed)?;
         let ticks = Ticks::within(timeout).ok_or(MailError::Expired)?;
-        self.same_process()?;
-        let reply = event.send(ticks, SendMode::QUIT, || Ok(()))?;
+        self.process.same_process()?;
+        let reply = event.send(ticks, SendMode::QUIT, || Ok::<_, MailError>(()))?;
         wire::reply_status(&reply)
     }
 }

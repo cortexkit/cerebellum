@@ -1,0 +1,54 @@
+[
+  {
+    "reply": {
+      "ability": "@cortexkit/ability-photoshop-export",
+      "action": "export",
+      "result": {
+        "bytes": 76,
+        "file": "/Users/person/Pictures/Alfonso/Harbour at Dusk.png",
+        "height": 2,
+        "width": 3
+      },
+      "version": "1.0.0"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "ability": "@cortexkit/ability-photoshop-export",
+      "action": "export",
+      "result": {
+        "bytes": 17,
+        "file": "/Users/person/Pictures/Alfonso/Tide Table Poster.jpg",
+        "height": 2,
+        "width": 3
+      },
+      "version": "1.0.0"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205119,
+          "format": "jpeg",
+          "name": "Tide Table Poster",
+          "quality": 90
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  }
+]

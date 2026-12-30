@@ -256,6 +256,13 @@ standalone_sources = {
         "ability_runtime/*", "tool_dispatch/plane.rs", "tool_dispatch/inner.rs",
         "tool_dispatch/ability_calls.rs", "cingulate_client/*", "test_support*",
     ),
+    # The same for the Photoshop commands, with the samples of their replies. It
+    # needs only the test-support feature, and checks in each build that Mail
+    # and Photoshop answer exactly with their own review key.
+    "photoshop_privacy": (
+        "lib.rs", "photoshop_export/*", "management_dispatch/ability_access*", "ability/*",
+        "ability.rs", "ability_grants/*", "ability_use*", "cingulate_client/*", "test_support*",
+    ),
     "manifest_flag": (
         "lib.rs", "runtime/release.rs", "runtime/servable.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",
         "content_named_fixture.rs",

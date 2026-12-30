@@ -16,17 +16,17 @@
 #     Prints the scripts/check-placed-hardening.sh options for the binary, one
 #     argument per line (possibly none), to pass before its path.
 #
-# "Mail events bound" is the answer of `release_build --mail-events-bound`:
-# whether the build carries CEREBELLUM_APP_COMMANDS_REVIEW_REVISION, the key of
-# the Mail commands, or CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION, that of Mail to
-# one address.
+# "App commands bound" is the answer of `release_build --app-commands-bound`:
+# whether the build carries CEREBELLUM_APP_COMMANDS_REVIEW_REVISION (the Mail
+# commands) or CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION (Mail to one address)
+# or CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION (Photoshop export).
 #
-# WHY. Both abilities send Apple Events to Mail. macOS refuses that from a
-# hardened program unless its signature carries
+# WHY. Both abilities send Apple Events to another app. macOS refuses that from
+# a hardened program unless its signature carries
 # com.apple.security.automation.apple-events, and refuses it without asking
-# the person. So a build with one of them signs ck-cerebellum with that
-# one entitlement, and a build without them signs it with none: a capability
-# the module never uses must not be granted to it.
+# the person. So a build with either ability signs ck-cerebellum with that one
+# entitlement, and a build with neither signs it with none: a capability the
+# module never uses must not be granted to it.
 #
 # The PIM helper keeps its own entitlements plist. Every other binary is
 # signed with none.

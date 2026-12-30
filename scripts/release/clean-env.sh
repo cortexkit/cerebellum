@@ -42,6 +42,8 @@ readonly ATTESTATIONS=(
   # App commands (Mail drafts and send); leave unset until the review is issued.
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
   CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
+  # Photoshop export; leave unset until the review is issued.
+  CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
   CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
   # Notices about macOS's permission windows; leave unset until the review is issued.
   CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION
@@ -73,8 +75,8 @@ readonly RELEASE_UNFINISHED_ERROR='error: release-build.sh exited 0 without its 
 # The agent that may drive the review copy has no source export: it enters only
 # through release-build.sh's --review-copy-driver argument.
 # Only the two keys for the person's own Chrome (*_USER_BROWSER_*) come from the
-# caller, because the release workflow binds each of them for one platform. A new identifier is owned by the source
-# as soon as it is in the list above.
+# caller, because the release workflow binds each of them for one platform. A
+# new identifier is owned by the source as soon as it is in the list above.
 release_env_is_source_owned() {
   local attestation
   case "$1" in

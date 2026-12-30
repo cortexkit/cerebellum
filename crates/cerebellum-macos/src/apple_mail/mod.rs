@@ -6,7 +6,6 @@ mod drafts;
 mod inbox;
 #[cfg(feature = "desk-probe")]
 pub mod inbox_probe;
-mod native;
 #[cfg(feature = "desk-probe")]
 pub mod reply_probe;
 mod restart;
@@ -15,14 +14,14 @@ mod wire;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use objc2::msg_send;
-use objc2::rc::{autoreleasepool, Retained};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_foundation::{NSArray, NSString};
+use crate::apple_events::native::{Code, Desc, SendError, Ticks, DIRECT, SEND_TIMEOUT_STATUS};
+use crate::apple_events::{ProcessError, RunningProcess};
 
+#[cfg(feature = "desk-probe")]
+pub use crate::apple_events::open_events_for_attended_check;
+pub use crate::apple_events::{open_events_for_module, EventWindow, MODULE_CAN_SEND};
 pub use crate::worker_threads::{WorkerThreads, LONGEST_READING};
 pub use inbox::{ReceivedField, ReceivedValue};
-use native::{Code, Desc, Ticks, DIRECT};
 pub use restart::{open_in_background, MailContents, CONTENTS_TIMEOUT};
 
 const BUNDLE: &str = "com.apple.mail";
@@ -63,59 +62,28 @@ pub enum MailError {
     EventsClosed,
 }
 
-/// Whether [`open_events_for_module`] has an effect in this build. It is false
-/// when the build also contains tests, because Cargo then gives every target,
-/// the module's own binary included, the `test-support` feature.
-pub const MODULE_CAN_SEND: bool = cfg!(not(any(test, feature = "test-support")));
-
-/// Let this process send Mail events. Only the module's production entry calls
-/// this. Every process starts with them closed.
-pub fn open_events_for_module() {
-    if MODULE_CAN_SEND {
-        native::open_events();
-    }
-}
-
-/// Let this process send Mail events from an attended desk program: the draft
-/// check or the probe that measures the inbox and replies. Both are Cargo
-/// examples and so are built with the test features. Their callers have checked
-/// that the person approved the run, and the measuring probe also that it runs
-/// in a virtual machine.
-#[cfg(feature = "desk-probe")]
-pub fn open_events_for_attended_check() {
-    native::open_events();
-}
-
-/// Event time available to an adapter operation. The caller supplies its
-/// absolute cutoff and the remaining budget *after* reserving any time that a
-/// later event needs.
-/// Only time spent in the event send and reply wait is charged.
-pub struct EventWindow {
-    deadline: Instant,
-    budget: Duration,
-    spent: Duration,
-}
-
-impl EventWindow {
-    pub fn new(deadline: Instant, remaining: Duration) -> Self {
-        Self {
-            deadline,
-            budget: remaining,
-            spent: Duration::ZERO,
+impl From<ProcessError> for MailError {
+    fn from(error: ProcessError) -> Self {
+        match error {
+            ProcessError::EventsClosed => Self::EventsClosed,
+            ProcessError::Expired => Self::Expired,
+            ProcessError::NotRunning => Self::NotRunning,
+            ProcessError::SeveralCopies
+            | ProcessError::LookupFailed
+            | ProcessError::SignatureRefused
+            | ProcessError::IdentityChanged => Self::IdentityChanged,
         }
     }
+}
 
-    pub fn remaining(&self) -> Duration {
-        self.budget.saturating_sub(self.spent)
-    }
-
-    pub fn spent(&self) -> Duration {
-        self.spent
-    }
-
-    fn available(&self) -> Duration {
-        self.remaining()
-            .min(self.deadline.saturating_duration_since(Instant::now()))
+impl From<SendError> for MailError {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::Closed => Self::EventsClosed,
+            SendError::TimedOut => Self::Transport(SEND_TIMEOUT_STATUS),
+            SendError::Status(-1728) => Self::ObjectGone,
+            SendError::Status(n) => Self::Transport(n),
+        }
     }
 }
 
@@ -142,8 +110,7 @@ pub struct ReadBack {
 /// A process generation, selected and authenticated without opening or activating Mail.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MailProcess {
-    pid: i32,
-    started: u64,
+    process: RunningProcess,
     may_ask: bool,
 }
 
@@ -159,34 +126,10 @@ pub struct OutgoingMessage {
 
 impl MailProcess {
     pub fn running(deadline: Instant) -> Result<Self, MailError> {
-        if !native::events_open() {
-            return Err(MailError::EventsClosed);
-        }
-        if Instant::now() >= deadline {
-            return Err(MailError::Expired);
-        }
-        let pid = running_pid()?.ok_or(MailError::NotRunning)?;
-        let started =
-            crate::process_start_time_micros(pid as u32).ok_or(MailError::IdentityChanged)?;
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(1));
-        if timeout.is_zero() {
-            return Err(MailError::Expired);
-        }
-        if !matches!(
-            crate::code_satisfies_requirement(pid as u32, REQUIREMENT, timeout),
-            Ok(crate::RequirementCheck::Satisfied)
-        ) {
-            return Err(MailError::IdentityChanged);
-        }
-        let process = Self {
-            pid,
-            started,
+        Ok(Self {
+            process: RunningProcess::verified(BUNDLE, REQUIREMENT, deadline)?,
             may_ask: true,
-        };
-        process.same_process()?;
-        Ok(process)
+        })
     }
 
     /// The same process for work that the person isn't waiting for. When macOS
@@ -204,16 +147,7 @@ impl MailProcess {
     /// Blocks while the kernel refuses, until `deadline` and for
     /// [`LONGEST_READING`] at most.
     pub fn worker_threads(&self, deadline: Instant) -> Option<WorkerThreads> {
-        crate::worker_threads::worker_threads(self.pid as u32, self.started, deadline)
-    }
-
-    fn same_process(&self) -> Result<(), MailError> {
-        if running_pid()? != Some(self.pid)
-            || crate::process_start_time_micros(self.pid as u32) != Some(self.started)
-        {
-            return Err(MailError::IdentityChanged);
-        }
-        Ok(())
+        crate::worker_threads::worker_threads(self.pid(), self.started(), deadline)
     }
 
     /// There is no message-free default-sender property in Mail's dictionary.
@@ -226,9 +160,9 @@ impl MailProcess {
     /// list, each property read uses the id, so a reordered account list cannot
     /// pair the address of one account with the id of another.
     pub fn accounts(&self, window: &mut EventWindow) -> Result<Vec<MailAccount>, MailError> {
-        let mut scan = EventWindow::new(window.deadline, window.remaining().min(ACCOUNTS_TIMEOUT));
+        let mut scan = window.capped(ACCOUNTS_TIMEOUT);
         let result = self.read_accounts(&mut scan);
-        window.spent += scan.spent;
+        window.charge(scan.spent());
         result
     }
 
@@ -267,7 +201,7 @@ impl MailProcess {
         container: impl FnOnce() -> Result<Desc, i32>,
         field: Code,
     ) -> Result<Desc, MailError> {
-        let event = (|| wire::read(self.pid, wire::property(container()?, field)?))();
+        let event = (|| wire::read(self.process.pid(), wire::property(container()?, field)?))();
         let reply = self.exchange(window, EVENT_TIMEOUT, false, event, || Ok(|| Ok(())))?;
         direct(&reply)
     }
@@ -276,7 +210,7 @@ impl MailProcess {
     /// lost or invalid Make reply yields no handle, but Mail may have made the
     /// message, and it saves every open message as a draft within 30 seconds.
     pub fn make(&self, window: &mut EventWindow) -> Result<OutgoingMessage, MailError> {
-        self.make_with(window, wire::make(self.pid), false)
+        self.make_with(window, wire::make(self.process.pid()), false)
     }
 
     /// Issue a Reply to the sender of the received mail with this number, with
@@ -287,7 +221,11 @@ impl MailProcess {
         window: &mut EventWindow,
         original: i32,
     ) -> Result<OutgoingMessage, MailError> {
-        self.make_with(window, inbox::reply_event(self.pid, original), true)
+        self.make_with(
+            window,
+            inbox::reply_event(self.process.pid(), original),
+            true,
+        )
     }
 
     fn make_with(
@@ -335,7 +273,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::set_text(self.pid, id, field, value),
+            |id| wire::set_text(self.process.pid(), id, field, value),
             || Ok(|| Ok(())),
         )
         .map(drop)
@@ -351,7 +289,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::add_to(self.pid, id, address),
+            |id| wire::add_to(self.process.pid(), id, address),
             || Ok(|| Ok(())),
         )
         .map(drop)
@@ -361,7 +299,7 @@ impl MailProcess {
     pub fn signature_names(&self, window: &mut EventWindow) -> Result<Vec<String>, MailError> {
         let names = (|| {
             let every = wire::all(wire::root()?, wire::SIGNATURE)?;
-            wire::read(self.pid, wire::property(every, wire::NAME)?)
+            wire::read(self.process.pid(), wire::property(every, wire::NAME)?)
         })();
         wire::texts_of_every(self.plain_exchange(window, names))
     }
@@ -374,8 +312,11 @@ impl MailProcess {
         name: &str,
         content: &str,
     ) -> Result<(), MailError> {
-        self.plain_exchange(window, wire::make_signature(self.pid, name, content))
-            .map(drop)
+        self.plain_exchange(
+            window,
+            wire::make_signature(self.process.pid(), name, content),
+        )
+        .map(drop)
     }
 
     pub fn signature_content(
@@ -385,7 +326,7 @@ impl MailProcess {
     ) -> Result<String, MailError> {
         let content = (|| {
             wire::read(
-                self.pid,
+                self.process.pid(),
                 wire::property(wire::signature(name)?, wire::CONTENT)?,
             )
         })();
@@ -394,7 +335,7 @@ impl MailProcess {
     }
 
     pub fn delete_signature(&self, window: &mut EventWindow, name: &str) -> Result<(), MailError> {
-        self.plain_exchange(window, wire::delete_signature(self.pid, name))
+        self.plain_exchange(window, wire::delete_signature(self.process.pid(), name))
             .map(drop)
     }
 
@@ -410,7 +351,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::set_message_signature(self.pid, id, name),
+            |id| wire::set_message_signature(self.process.pid(), id, name),
             || Ok(|| Ok(())),
         )
         .map(drop)
@@ -428,13 +369,13 @@ impl MailProcess {
         if message.gone {
             return Err(MailError::ObjectGone);
         }
-        let mut reads = EventWindow::new(window.deadline, window.remaining().min(EVENT_TIMEOUT));
+        let mut reads = window.capped(EVENT_TIMEOUT);
         let mut result = self.read_signature_name(message, &mut reads);
         if result == Err(MailError::ObjectGone) {
             message.gone = false;
             result = self.read_id(message, &mut reads).map(|_| None);
         }
-        window.spent += reads.spent;
+        window.charge(reads.spent());
         result
     }
 
@@ -449,7 +390,7 @@ impl MailProcess {
             EVENT_TIMEOUT,
             |id| {
                 let signature = wire::property(wire::message(id)?, wire::MESSAGE_SIGNATURE)?;
-                wire::read(self.pid, wire::property(signature, wire::NAME)?)
+                wire::read(self.process.pid(), wire::property(signature, wire::NAME)?)
             },
             || Ok(|| Ok(())),
         )?;
@@ -472,10 +413,9 @@ impl MailProcess {
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
     ) -> Result<ReadBack, MailError> {
-        let mut reads =
-            EventWindow::new(window.deadline, window.remaining().min(READ_BACK_TIMEOUT));
+        let mut reads = window.capped(READ_BACK_TIMEOUT);
         let result = self.read_fields(message, &mut reads);
-        window.spent += reads.spent;
+        window.charge(reads.spent());
         result
     }
 
@@ -516,7 +456,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::recipient_addresses(self.pid, id, class),
+            |id| wire::recipient_addresses(self.process.pid(), id, class),
             || Ok(|| Ok(())),
         )?;
         wire::text_list(&direct(&reply)?).ok_or(MailError::BadReply)
@@ -554,7 +494,12 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::read_text(self.pid, wire::property(wire::message(id)?, field)?),
+            |id| {
+                wire::read_text(
+                    self.process.pid(),
+                    wire::property(wire::message(id)?, field)?,
+                )
+            },
             || Ok(|| Ok(())),
         )?;
         direct(&reply)?.as_text().ok_or(MailError::BadReply)
@@ -570,7 +515,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::count(self.pid, wire::message(id)?, class),
+            |id| wire::count(self.process.pid(), wire::message(id)?, class),
             || Ok(|| Ok(())),
         )?;
         direct(&reply)?
@@ -591,7 +536,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::command(self.pid, id, wire::SAVE),
+            |id| wire::command(self.process.pid(), id, wire::SAVE),
             || Ok(|| Ok(())),
         )
         .map(drop)
@@ -613,7 +558,7 @@ impl MailProcess {
             message,
             window,
             SAVE_TIMEOUT,
-            |id| wire::command(self.pid, id, wire::SAVE),
+            |id| wire::command(self.process.pid(), id, wire::SAVE),
             || Ok(on_issue),
         )
         .map(drop)
@@ -634,7 +579,7 @@ impl MailProcess {
             message,
             window,
             SEND_TIMEOUT,
-            |id| wire::command(self.pid, id, wire::SEND),
+            |id| wire::command(self.process.pid(), id, wire::SEND),
             prepare,
         )?;
         Ok(wire::send_confirmed(&reply))
@@ -649,7 +594,12 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::read(self.pid, wire::property(wire::message(id)?, wire::ID)?),
+            |id| {
+                wire::read(
+                    self.process.pid(),
+                    wire::property(wire::message(id)?, wire::ID)?,
+                )
+            },
             || Ok(|| Ok(())),
         )?;
         direct(&reply)?.as_i32().ok_or(MailError::BadReply)
@@ -685,20 +635,18 @@ impl MailProcess {
         prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<Desc, MailError> {
         let event = event.map_err(|_| MailError::BuildFailed)?;
-        if window.available().is_zero() {
+        if window.available_at(Instant::now()).is_zero() {
             return Err(MailError::Expired);
         }
-        self.same_process()?;
+        self.process.same_process()?;
         let started = Instant::now();
-        let available = window
-            .remaining()
-            .min(window.deadline.saturating_duration_since(started));
+        let available = window.available_at(started);
         if needs_full_timeout && available <= timeout {
             return Err(MailError::Expired);
         }
         let ticks = Ticks::within(available.min(timeout)).ok_or(MailError::Expired)?;
         let reply = event.send(ticks, self.may_ask, prepare()?);
-        window.spent += started.elapsed();
+        window.charge(started.elapsed());
         let reply = reply?;
         wire::reply_status(&reply)?;
         Ok(reply)
@@ -723,32 +671,6 @@ fn added(
 
 fn direct(reply: &Desc) -> Result<Desc, MailError> {
     reply.get(DIRECT).map_err(|_| MailError::BadReply)
-}
-
-fn running_pid() -> Result<Option<i32>, MailError> {
-    autoreleasepool(|_| {
-        let class = AnyClass::get(c"NSRunningApplication").ok_or(MailError::IdentityChanged)?;
-        let bundle = NSString::from_str(BUNDLE);
-        // SAFETY: documented class query for running processes only. The class,
-        // string, and retained result live through the following reads.
-        let apps: Retained<NSArray<AnyObject>> =
-            unsafe { msg_send![class, runningApplicationsWithBundleIdentifier: &*bundle] };
-        let count: usize = unsafe { msg_send![&*apps, count] };
-        match count {
-            0 => Ok(None),
-            1 => {
-                // SAFETY: the retained immutable array has exactly one NSRunningApplication.
-                let app: Retained<AnyObject> = unsafe { msg_send![&*apps, objectAtIndex: 0usize] };
-                let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
-                if pid > 0 {
-                    Ok(Some(pid))
-                } else {
-                    Err(MailError::IdentityChanged)
-                }
-            }
-            _ => Err(MailError::IdentityChanged),
-        }
-    })
 }
 
 #[cfg(test)]

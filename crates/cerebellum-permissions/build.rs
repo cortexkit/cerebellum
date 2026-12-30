@@ -75,7 +75,7 @@ fn bind_mail_reviews(module_test_support: bool) {
     // Reads the keys of the readers and the picture text too: a reviewed Mail key
     // sets their lines in release-build.sh aside.
     let revisions = MacReviewRevisions::read();
-    let reviews = review_keys::check_mail_reviews(&revisions, module_test_support);
+    let reviews = review_keys::check_command_reviews(&revisions, module_test_support);
     bind("app_commands_test_support", reviews.fixture);
     // Integration tests run the same worker against fake Mail events on any host.
     let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
@@ -83,6 +83,11 @@ fn bind_mail_reviews(module_test_support: bool) {
     bind("app_commands_reviewed", reviews.commands);
     bind("mail_address_reviewed", reviews.address);
     bind("mail_reviewed", reviews.commands || reviews.address);
+    bind("photoshop_export_reviewed", reviews.photoshop);
+    bind(
+        "any_app_commands_reviewed",
+        reviews.commands || reviews.address || reviews.photoshop,
+    );
     println!(
         "cargo:rustc-env=CEREBELLUM_BOUND_HOST_BUILTINS={}",
         reviews.bound_host_builtins()

@@ -36,7 +36,7 @@ mod tests;
 pub use computer::ComputerReader;
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 pub use computer::{computer_self_on, ComputerUnavailable};
 #[cfg(test)]
@@ -56,7 +56,7 @@ pub const FORMAT: DurableFormat = DurableFormat::new("email-rules", 2);
 const FIRST_VERSION: u64 = 1;
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 pub const AUTOMATION_PERMISSION_REMEDY: &str = "Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or ck-cerebellum, turn it on.";
 pub const FILE: &str = "email-rules.json";

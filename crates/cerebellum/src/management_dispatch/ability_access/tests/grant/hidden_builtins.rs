@@ -2,8 +2,11 @@
 
 use super::app_commands::{fixture, invoke, stored_version};
 use super::*;
-use crate::ability::{MAIL_ADDRESS, MAIL_DRAFTS};
-use cerebellum_ability::package::{builtin_mail_drafts_manifest, builtin_manifest};
+use crate::ability::{app_command_reviewed_with, host_builtin, MAIL_ADDRESS, MAIL_DRAFTS};
+use cerebellum_ability::{
+    app_command::AppCommand,
+    package::{builtin_mail_drafts_manifest, builtin_manifest, HOST_BUILTINS, PHOTOSHOP_EXPORT},
+};
 
 const OTHER: &str = "other-agent";
 
@@ -235,4 +238,161 @@ async fn only_abilities_with_a_reader_are_offered() {
             assert_eq!(calendar, json!({"result": {"state": "none"}}));
         }
     }
+}
+
+fn photoshop_manifest() -> &'static [u8] {
+    host_builtin(PHOTOSHOP_EXPORT).unwrap().manifest
+}
+
+#[tokio::test]
+async fn withdrawing_a_hidden_photoshop_permission_removes_only_that_one() {
+    let f = fixture(Platform::Linux);
+    let mut other = stored_version(&f, photoshop_manifest());
+    other.agent_id = OTHER.into();
+    let kept = save(&f, other);
+    let mail = [
+        stored_version(&f, builtin_mail_drafts_manifest()),
+        save(&f, address_row(AGENT, "ada@example.com")),
+    ];
+    assert_revoke_removes_only_the_named_row(&f, PHOTOSHOP_EXPORT, kept).await;
+    for row in mail {
+        assert_eq!(
+            f.store().snapshot(AGENT, &row.ability).unwrap().row,
+            Some(row)
+        );
+    }
+}
+
+/// Covers every combination of keys, also those this build doesn't have.
+#[test]
+fn only_the_review_key_of_its_own_ability_makes_an_app_command_callable() {
+    let mut declared = Vec::new();
+    for builtin in HOST_BUILTINS {
+        let package = parse_builtin(builtin.manifest).unwrap();
+        for command in package.commands().iter().map(|command| command.command()) {
+            declared.push(command);
+            for set in 0..1 << HOST_BUILTINS.len() {
+                let bound: Vec<_> = HOST_BUILTINS
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| set & (1 << index) != 0)
+                    .map(|(_, builtin)| builtin.review_key)
+                    .collect();
+                let keys = bound.join(",");
+                let callable = |platform| app_command_reviewed_with(&keys, platform, command);
+                assert_eq!(
+                    callable(Platform::MacOs),
+                    bound.contains(&builtin.review_key),
+                    "{command:?} with {keys:?}"
+                );
+                assert!(!callable(Platform::Linux) && !callable(Platform::Windows));
+            }
+        }
+    }
+    assert_eq!(declared, AppCommand::ALL);
+}
+
+/// Both permissions are already saved, as after an update from another build.
+/// Photoshop's works again, and Mail's still depends only on Mail's own key.
+#[cfg(photoshop_export_reviewed)]
+#[tokio::test]
+async fn a_saved_photoshop_permission_works_with_its_key_on_macos_only() {
+    use super::app_commands::draft;
+    use crate::ability_use::host_command::Outcome;
+    use cerebellum_ability::app_command::CommandArgs;
+
+    for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
+        let mut f = fixture(platform);
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let commands = Arc::clone(&reached);
+        Arc::get_mut(&mut f.planes.management)
+            .unwrap()
+            .abilities
+            .ability_access_fixture
+            .invoke_app_command = Some(Arc::new(move |_, args| {
+            commands.lock().unwrap().push(match args {
+                CommandArgs::MailCreateDraft(_) => AppCommand::MailCreateDraft,
+                CommandArgs::MailSend(_) => AppCommand::MailSend,
+                CommandArgs::PhotoshopDocuments => AppCommand::PhotoshopDocuments,
+                CommandArgs::PhotoshopExport(_) => AppCommand::PhotoshopExport,
+            });
+            Box::pin(async { Outcome::Created })
+        }));
+        let rows = [
+            stored_version(&f, builtin_mail_drafts_manifest()),
+            stored_version(&f, photoshop_manifest()),
+        ];
+        let macos = platform == Platform::MacOs;
+        let mail = macos && cfg!(app_commands_reviewed);
+        for (method, section) in [(LIST, "abilities"), (GUIDES, "guides")] {
+            let response = call(&f.planes, method, json!({"agent_id": AGENT})).await;
+            let shown = |ability: &str| {
+                let rows = response["result"][section].as_array().unwrap();
+                rows.iter().any(|row| row["ability"] == ability)
+            };
+            assert_eq!(shown(PHOTOSHOP_EXPORT), macos, "{method}");
+            assert_eq!(shown(MAIL_DRAFTS), mail, "{method}");
+        }
+        let mut expected = Vec::new();
+        for (ability, action, input, command, offered) in [
+            (
+                PHOTOSHOP_EXPORT,
+                "documents",
+                json!({}),
+                AppCommand::PhotoshopDocuments,
+                macos,
+            ),
+            (
+                PHOTOSHOP_EXPORT,
+                "export",
+                json!({"document": 1, "format": "png"}),
+                AppCommand::PhotoshopExport,
+                macos,
+            ),
+            (
+                MAIL_DRAFTS,
+                "create_draft",
+                draft(),
+                AppCommand::MailCreateDraft,
+                mail,
+            ),
+        ] {
+            let reply = invoke(&f, ability, action, input, None).await;
+            if offered {
+                assert!(reply.get("outcome").is_none(), "{reply}");
+                expected.push(command);
+            } else {
+                assert_eq!(reply["outcome"], "ability_unknown", "{reply}");
+            }
+        }
+        assert_eq!(*reached.lock().unwrap(), expected);
+        for row in rows {
+            assert_eq!(
+                f.store().snapshot(AGENT, &row.ability).unwrap().row,
+                Some(row)
+            );
+        }
+    }
+}
+
+#[cfg(photoshop_export_reviewed)]
+#[tokio::test]
+async fn photoshop_export_is_turned_on_once_with_both_commands() {
+    let f = fixture(Platform::MacOs);
+    let export = json!({"document": 1, "format": "png"});
+    let refused = invoke(&f, PHOTOSHOP_EXPORT, "export", export, None).await;
+    assert_eq!(refused["outcome"], "ability_grant_required", "{refused}");
+
+    let offer = choices(&f, PHOTOSHOP_EXPORT).await;
+    let picks = json!({"app_commands": ["documents", "export"]});
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 8, grant_params(&offer, picks)).await;
+    let check = confirmation(&mut outgoing, "Turn on Photoshop export for this Fonso").await;
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 8).await,
+        json!({"result": {"state": "granted"}})
+    );
+    let row = f.store().snapshot(AGENT, PHOTOSHOP_EXPORT).unwrap().row;
+    assert_eq!(row.unwrap().reach.app_commands.len(), 2);
 }

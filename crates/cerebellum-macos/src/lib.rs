@@ -45,6 +45,8 @@ const _: () = assert!(
 ))]
 pub mod ability_store;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod apple_events;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub mod apple_mail;
 #[cfg(all(target_os = "macos", feature = "file-acl"))]
 pub mod file_acl;
@@ -101,6 +103,8 @@ mod network_sandbox;
 mod passwd;
 #[cfg(all(target_os = "macos", feature = "desk-probe"))]
 pub mod peer_identity_probe;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub mod photoshop;
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod pinned_executable;
 #[cfg(target_os = "macos")]

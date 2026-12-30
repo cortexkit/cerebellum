@@ -4,8 +4,8 @@ use crate::app_command::AppCommand;
 
 use super::{load_bytes, load_dir, parse_builtin, refused, TestDir, MODULE};
 use crate::package::{
-    builtin_names, review_manifest, PackageReason, PackageReason::*, ReviewedManifest,
-    MAX_MANIFEST_BYTES,
+    builtin_names, check_guide, review_manifest, PackageReason, PackageReason::*, ReviewedManifest,
+    HOST_BUILTINS, MAX_MANIFEST_BYTES, PHOTOSHOP_EXPORT,
 };
 
 const COMMAND_MANIFEST: &str = r#"{
@@ -95,6 +95,111 @@ fn command_declarations_never_reach_the_loaders() {
     refused_value(&removed, "/reach", ReachEmpty);
     let bytes = serde_json::to_vec(&removed).unwrap();
     refused(load_bytes(&bytes, MODULE.into()), "/reach", ReachEmpty);
+}
+
+#[test]
+fn photoshop_commands_load_only_from_the_compiled_in_manifest() {
+    let builtin = HOST_BUILTINS
+        .iter()
+        .find(|row| row.name == PHOTOSHOP_EXPORT)
+        .unwrap();
+    assert_eq!(builtin.platform, "macos");
+    assert_eq!(
+        builtin.review_key,
+        "CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION"
+    );
+    let package = parse_builtin(builtin.manifest).unwrap();
+    let manifest = package.manifest();
+    assert_eq!(manifest["name"], PHOTOSHOP_EXPORT);
+    assert_eq!(manifest["title"], "Photoshop export");
+    assert_eq!(manifest["platforms"], json!(["macos"]));
+    assert_eq!(package.namespace(), Some("photoshop_export"));
+    assert!(package.module_bytes().is_none());
+    assert_eq!(package.commands().len(), 2);
+    let commands = [
+        (AppCommand::PhotoshopDocuments, "documents"),
+        (AppCommand::PhotoshopExport, "export"),
+    ];
+    for (index, (command, operation)) in commands.into_iter().enumerate() {
+        let binding = &package.commands()[index];
+        assert_eq!(binding.command(), command);
+        assert_eq!(binding.operation(), operation);
+        let spec = command.spec();
+        assert_eq!(spec.platform, "macos");
+        assert_eq!(spec.app, "com.adobe.Photoshop");
+        assert_eq!(spec.command, operation);
+        assert_eq!(spec.card, "none");
+        assert!(!spec.outside);
+        assert_eq!(manifest["operations"][index]["acts"], true);
+    }
+    check_guide(
+        builtin.guide.as_bytes(),
+        package.namespace(),
+        ["documents", "export"],
+    )
+    .unwrap();
+
+    let mut copied = builtin.manifest.to_vec();
+    copied.push(b' ');
+    refused(parse_builtin(&copied), COMMANDS, MemberUnknown);
+
+    let mut external = manifest.clone();
+    external.as_object_mut().unwrap().remove("namespace");
+    let name = "@example/ability-export";
+    external["name"] = json!(name);
+    let reviewed = review(&external);
+    let pairs = |bindings: &[crate::package::CheckedCommand]| {
+        bindings
+            .iter()
+            .map(|binding| (binding.command(), binding.operation().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pairs(reviewed.commands()), pairs(package.commands()));
+    let bytes = serde_json::to_vec(&external).unwrap();
+    let temp = TestDir::new();
+    refused(
+        load_dir(temp.package(name, &bytes, MODULE)),
+        COMMANDS,
+        MemberUnknown,
+    );
+    refused(load_bytes(&bytes, MODULE.into()), COMMANDS, MemberUnknown);
+
+    external["operations"][0]["acts"] = json!(false);
+    refused_value(&external, "/operations/0/acts", CommandNotActing);
+}
+
+#[test]
+fn photoshop_schema_accepts_both_documented_export_shapes() {
+    let builtin = HOST_BUILTINS
+        .iter()
+        .find(|row| row.name == PHOTOSHOP_EXPORT)
+        .unwrap();
+    let package = parse_builtin(builtin.manifest).unwrap();
+    let ops = &package.manifest()["operations"];
+    assert_eq!(
+        ops[0]["input"],
+        json!({"type":"object","properties":{},"required":[],"additionalProperties":false})
+    );
+    assert_eq!(ops[1]["output"]["required"], json!([]));
+    assert_eq!(ops[1]["output"]["additionalProperties"], false);
+    assert!(ops[1]["output"].get("anyOf").is_none());
+    assert_eq!(ops[1]["output"]["properties"].as_object().unwrap().len(), 5);
+    let export = package.operation_schemas("export").unwrap();
+    for (result, accepted) in [
+        (
+            json!({"file":"/Users/Example/Pictures/Alfonso/cover.png","width":80,"height":100,"bytes":4000}),
+            true,
+        ),
+        (json!({"status":"uncertain"}), true),
+        (json!({"status":"saved"}), false),
+        (json!({"status":"uncertain","extra":true}), false),
+    ] {
+        assert_eq!(
+            export.output().validate(&result, None).is_ok(),
+            accepted,
+            "{result}"
+        );
+    }
 }
 
 #[test]

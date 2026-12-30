@@ -104,7 +104,7 @@ enum Why {
 
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 pub struct ReadyForMail<'a> {
     _state: watch::Ref<'a, DrainState>,
@@ -158,7 +158,7 @@ impl FirstDrain {
 
     #[cfg(any(
         mail_command_worker,
-        all(any(test, permission_fixtures), mail_reviewed)
+        all(any(test, permission_fixtures), any_app_commands_reviewed)
     ))]
     pub fn hold_ready_for_mail(&self) -> Option<ReadyForMail<'_>> {
         let state = self.state.borrow();

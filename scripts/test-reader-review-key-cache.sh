@@ -7,7 +7,8 @@ scratch=$(cd "$scratch" && pwd -P)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION \
-  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION \
+  CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
 
 # Use the real build script in a small Cargo workspace so this checks Cargo's
 # cached build-script output, not just a fresh invocation of its stale check.
@@ -16,9 +17,9 @@ cd "$scratch/repo"
 # The build script's reviewed paths include .github/workflows/release.yml;
 # Cargo reruns a build script on every build while a watched path is missing.
 cp -R "$here/../crates" "$here" "$here/../.github" "$here/../engram-catalog.json" .
-# A release branch already carries the binding lines of the four keys that name a
+# A release branch may carry the binding lines of the five keys that name a
 # reviewed commit. The fixture binds its own in those places, so start without them.
-grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COMMANDS|MAIL_ADDRESS)_REVIEW_REVISION=' \
+grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COMMANDS|MAIL_ADDRESS|PHOTOSHOP_EXPORT)_REVIEW_REVISION=' \
   "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
@@ -399,44 +400,104 @@ for flag in assume-unchanged skip-worktree; do
 done
 paired_build
 
-# The Mail commands key covers the same paths. Its review can be a later one
-# than that of the readers and picture-text keys bound in the same build.
-commands_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
-commands="macos-app-commands-review/v1@$bound_tip"
+# The keys of the Mail commands and of Photoshop export cover the same paths as
+# the readers key. Their reviews can be later ones than that of the readers and
+# picture-text keys bound in the same build.
+commands_key='' commands=''
 commands_build() {
-  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="$commands" paired_build
+  (export "$commands_key=$commands"; paired_build)
 }
-commands_build
-for unreviewed in app-commands-ci desk-check-only/fixture; do
-  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="$unreviewed" \
-    CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION="$picture" reader_build
-  commands="$unreviewed" expect_refused "Mail key $unreviewed in a release build" \
-    'must not be used in a release build' commands_build
-done
-for malformed in x "macos-app-commands-review/v2@$bound_tip" "$bound_tip" "$commands "; do
-  commands="$malformed" expect_refused "Mail key '$malformed'" \
-    "$commands_key: must have the form" commands_build
-done
-commands="macos-app-commands-review/v1@$unknown" expect_refused 'unknown Mail review revision' \
-  'names an unknown or ambiguous commit' commands_build
-commands="macos-app-commands-review/v1@$descendant" expect_refused 'non-ancestor Mail review revision' \
-  'is not an ancestor of the commit being built' commands_build
+# Write the line that binds the current key directly below <anchor>.
+bind_commands_line() {
+  awk -v a="$1" -v line="export $commands_key=$commands" '
+    {print}
+    $0 == a { print line }
+  ' "$release_script" > "$scratch/commands-script"
+  cat "$scratch/commands-script" > "$release_script"
+  grep -Fqx -- "export $commands_key=$commands" "$release_script"
+}
+check_commands_key() {
+  local label=$1 form=$2 test_value=$3 other_form=$4 anchor=$5 subject=$6 source=$7
+  local unreviewed malformed
+  commands_key=$8
+  commands="$form$bound_tip"
+  commands_build
+  for unreviewed in "$test_value" desk-check-only/fixture; do
+    (export "$commands_key=$unreviewed" "CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=$picture"
+      reader_build)
+    commands="$unreviewed" expect_refused "$label key $unreviewed in a release build" \
+      'must not be used in a release build' commands_build
+  done
+  for malformed in x "${form/v1/v2}$bound_tip" "$other_form$bound_tip" "$bound_tip" "$commands "; do
+    commands="$malformed" expect_refused "$label key '$malformed'" \
+      "$commands_key: must have the form $form" commands_build
+  done
+  commands="$form$unknown" expect_refused "unknown $label review revision" \
+    'names an unknown or ambiguous commit' commands_build
+  commands="$form$descendant" expect_refused "non-ancestor $label review revision" \
+    'is not an ancestor of the commit being built' commands_build
 
-commands_anchor='# The app commands binding line goes directly below this line.'
-awk -v a="$commands_anchor" -v c="$commands" '
-  {print}
-  $0 == a { print "export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=" c }
-' "$release_script" > "$scratch/commands-script"
-cat "$scratch/commands-script" > "$release_script"
-grep -Fqx -- "export $commands_key=$commands" "$release_script"
+  bind_commands_line "$anchor"
+  git add "$release_script"
+  git commit -qm "Bind the $label fixture review"
+  commands_build
+  expect_refused "the $label binding line in a build without the key" 'the key is stale' paired_build
+  printf '\necho unreviewed\n' >> "$release_script"
+  expect_refused "release script edit beside the $label binding line" \
+    "$commands_key ($commands): scripts/release-build.sh changed after" commands_build
+  git restore --source="$bound_tip" -- "$release_script"
+  printf 'export %s=%s\n' "$commands_key" "$commands" >> "$release_script"
+  expect_refused "the $label binding line at the end of the script" \
+    "$commands_key ($commands): scripts/release-build.sh changed after" commands_build
+  git restore -- "$release_script"
+
+  printf '\n// unreviewed edit\n' >> "$source"
+  expect_refused "uncommitted $label source edit" \
+    "$commands_key ($commands): the reviewed $subject paths hold files that differ" commands_build
+  git commit -qam "Unreviewed $label edit"
+  expect_refused "committed $label source edit" \
+    "$commands_key ($commands): the reviewed $subject paths changed after" commands_build
+  git reset -q --hard "$bound_tip"
+}
+mail_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
+mail_form='macos-app-commands-review/v1@'
+mail_anchor='# The app commands binding line goes directly below this line.'
+photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
+photoshop_form='macos-photoshop-export-review/v1@'
+photoshop_anchor='# The Photoshop export binding line goes directly below this line.'
+check_commands_key Mail "$mail_form" app-commands-ci "$photoshop_form" "$mail_anchor" \
+  Mail crates/cerebellum-macos/src/apple_mail/mod.rs "$mail_key"
+check_commands_key Photoshop "$photoshop_form" photoshop-export-ci "$mail_form" "$photoshop_anchor" \
+  photoshop-export crates/cerebellum-macos/src/photoshop/mod.rs "$photoshop_key"
+
+# Both keys in one build. Photoshop is reviewed after the line of the Mail
+# review was committed, so that line must not make either review stale.
+commands_key=$mail_key commands="$mail_form$bound_tip"
+bind_commands_line "$mail_anchor"
 git add "$release_script"
-git commit -qm 'Bind the Mail commands fixture review'
-commands_build
-expect_refused 'the Mail binding line in a build without the key' 'the key is stale' paired_build
+git commit -qm 'Bind the Mail fixture review first'
+mail_review=$commands
+commands_key=$photoshop_key commands="$photoshop_form$(git rev-parse HEAD)"
+bind_commands_line "$photoshop_anchor"
+git add "$release_script"
+git commit -qm 'Bind the Photoshop fixture review as well'
+both_commands_build() {
+  (export "$mail_key=$mail_review"; commands_build)
+}
+both_commands_build
+mail_review='' expect_refused 'the Mail binding line in a build with only the Photoshop key' \
+  'the key is stale' both_commands_build
+commands='' expect_refused 'the Photoshop binding line in a build with only the Mail key' \
+  'the key is stale' both_commands_build
 printf '\necho unreviewed\n' >> "$release_script"
-expect_refused 'release script edit beside the Mail binding line' \
-  "$commands_key ($commands): scripts/release-build.sh changed after" commands_build
+expect_refused 'release script edit beside both app command binding lines' \
+  'the key is stale' both_commands_build
 git restore -- "$release_script"
+git reset -q --hard "$bound_tip"
+commands_key=$mail_key commands="$mail_form$bound_tip" commands_anchor=$mail_anchor
+bind_commands_line "$commands_anchor"
+git add "$release_script"
+git commit -qm 'Bind the Mail fixture review for address tests'
 
 # The key for Mail to one address has the same rules. Here it names the same
 # reviewed commit, and its line goes in after that of the Mail commands.
@@ -479,7 +540,7 @@ expect_refused 'a Mail address binding line with another value' 'the key is stal
 git restore -- "$release_script"
 address_build
 
-mail_source=crates/cerebellum-macos/src/apple_mail/native.rs
+mail_source=crates/cerebellum-macos/src/apple_events/native.rs
 for flag in assume-unchanged skip-worktree; do
   git update-index --"$flag" "$mail_source"
   printf '\n// hidden edit\n' >> "$mail_source"
@@ -520,10 +581,12 @@ git reset -q --hard "$tip"
 joint_readers="macos-ability-readers-review/v1@$tip"
 joint_commands="macos-app-commands-review/v1@$tip"
 joint_address="mail-address-review/v1@$tip"
+joint_photoshop="macos-photoshop-export-review/v1@$tip"
 joint() {
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$joint_readers" \
     CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="$joint_commands" \
-    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION="$joint_address" "$@"
+    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION="$joint_address" \
+    CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION="$joint_photoshop" "$@"
 }
 module_check() {
   CARGO_BUILD_BUILD_DIR="$build_output" \
@@ -562,6 +625,10 @@ joint_address='' both_refuse 'the Mail address key unset beside its line' "$stal
 joint_commands='' both_refuse 'the Mail commands key unset beside its line' \
   "$address_key ($joint_address): scripts/release-build.sh changed after"
 both_accept 'every companion key restored'
+bind_line "$photoshop_anchor" "export $photoshop_key=$joint_photoshop"
+git commit -qam 'Bind Photoshop alongside the Mail keys and readers'
+both_accept 'all app command keys and the readers'
+joint_photoshop='' both_refuse 'the Photoshop key unset beside its line' "$stale"
 for package in module_check rules_check; do
   # The edits below for the other package changed a file that this one compiles too.
   joint "$package" > /dev/null 2>&1
@@ -583,7 +650,7 @@ expect_refused 'the permission rules in a release with the desk-probe cfg' "$des
 key_state() {
   "$@" --message-format=json 2> "$scratch/key-state" |
     jq -r 'select(.reason == "build-script-executed") | (.cfgs[], (.env[] | join("=")))' |
-    grep -E '^(takeover_timed_approval_reviewed|ability_package_host_reviewed|windows_agent_browser_reviewed|(app_commands|mail_address|mail)_reviewed|app_commands_test_support|mail_command_worker|CEREBELLUM_(BOUND_HOST_BUILTINS|BUILD_REV|BUILD_TREE)=.*)$' |
+    grep -E '^(takeover_timed_approval_reviewed|ability_package_host_reviewed|windows_agent_browser_reviewed|(app_commands|any_app_commands|mail_address|mail|photoshop_export)_reviewed|app_commands_test_support|mail_command_worker|CEREBELLUM_(BOUND_HOST_BUILTINS|BUILD_REV|BUILD_TREE)=.*)$' |
     LC_ALL=C sort
 }
 same_state() {
@@ -608,6 +675,7 @@ for keyed in \
   'ABILITY_PACKAGE_HOST ability-package-host-ci ability_package_host_reviewed' \
   'APP_COMMANDS app-commands-ci app_commands_reviewed' \
   'MAIL_ADDRESS mail-address-ci mail_address_reviewed' \
+  'PHOTOSHOP_EXPORT photoshop-export-ci photoshop_export_reviewed' \
   'WINDOWS_AGENT_BROWSER windows-browser-ci '; do
   read -r name value cfg <<< "$keyed"
   name="CEREBELLUM_${name}_REVIEW_REVISION"
@@ -622,6 +690,7 @@ for keyed in \
 done
 module_args=(--features test-support) rules_args=(--features module-test-support)
 CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci same_state 'the Mail fixture of the module switch' app_commands_test_support
+CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION=photoshop-export-ci same_state 'the Photoshop fixture of the module switch' app_commands_test_support
 for package in "module_check --features test-support" "rules_check --features module-test-support"; do
   # shellcheck disable=SC2086
   CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@$tip" \
@@ -652,6 +721,7 @@ CARGO_PROFILE_DEV_OPT_LEVEL=1 expect_fixtures no 'an optimized development build
 CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION="private-input-route-review/v1@$tip" \
   expect_fixtures no 'a real review of another key'
 CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci expect_fixtures yes 'a key of the tests'
+CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION=photoshop-export-ci expect_fixtures yes 'the Photoshop key of the tests'
 CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
   CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION="private-input-route-review/v1@$tip" \
   expect_fixtures no 'a key of the tests beside a real review'
@@ -783,5 +853,5 @@ commands='' expect_refused 'committed Mail source edit, with only the Mail addre
   "$address_key ($address): the reviewed Mail paths changed after" address_build
 
 if [ "$failures" -ne 0 ]; then exit 1; fi
-echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired and both Mail reviews, and the permission rules checked'
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired reviews, both Mail reviews and Photoshop export, and the permission rules checked'
 finished=1

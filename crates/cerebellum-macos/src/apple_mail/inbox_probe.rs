@@ -7,9 +7,9 @@
 
 use std::time::{Duration, Instant};
 
-use super::native::{code, Code, Desc, OBJECT};
 use super::wire::{INBOX, MESSAGE, MESSAGE_ID, RECEIVED};
 use super::{direct, wire, EventWindow, MailError, MailProcess};
+use crate::apple_events::native::{code, Code, Desc, INTEGER, OBJECT};
 
 const NAME: Code = code(b"pnam");
 const BACKGROUND: Code = code(b"bthc");
@@ -181,7 +181,7 @@ impl MailProcess {
         // SAFETY: the buffer is a live rusage_info_v0, which this flavor writes.
         let status = unsafe {
             libc::proc_pid_rusage(
-                self.pid,
+                self.process.pid(),
                 libc::RUSAGE_INFO_V0,
                 std::ptr::from_mut(&mut usage).cast(),
             )
@@ -198,7 +198,7 @@ impl MailProcess {
     }
 
     pub fn ask(&self, question: Question<'_>, timeout: Duration) -> Answer {
-        let event = question_event(self.pid, question);
+        let event = question_event(self.process.pid(), question);
         let (elapsed, reply) = self.timed(event, timeout);
         let value = reply.and_then(|reply| direct(&reply));
         Answer {
@@ -211,9 +211,12 @@ impl MailProcess {
     /// Ask Mail to quit, as its own menu does. The reply may be lost when Mail
     /// ends before it answers, so the caller checks whether the process is gone.
     pub fn ask_to_quit(&self, timeout: Duration) -> Result<(), MailError> {
-        self.timed(Desc::event(self.pid, code(b"aevt"), code(b"quit")), timeout)
-            .1
-            .map(drop)
+        self.timed(
+            Desc::event(self.process.pid(), code(b"aevt"), code(b"quit")),
+            timeout,
+        )
+        .1
+        .map(drop)
     }
 
     fn timed(
@@ -244,7 +247,7 @@ fn by_position(position: i32) -> Result<Desc, i32> {
 }
 
 fn integer(value: i32) -> Result<Desc, i32> {
-    Desc::data(super::native::INTEGER, &value.to_ne_bytes())
+    Desc::data(INTEGER, &value.to_ne_bytes())
 }
 
 /// The object that a filter is looking at.
@@ -414,7 +417,7 @@ pub(super) fn raw_value(value: &Desc) -> RawValue {
             part.as_ref().map_or_else(|_| missing(), raw_value)
         });
         (Vec::new(), parts.into())
-    } else if let Some(entries) = value.entries() {
+    } else if let Some(entries) = value.keyed_entries() {
         let entry = |(key, value): &(Code, Desc)| RawValue {
             kind: key.to_be_bytes(),
             bytes: Vec::new(),

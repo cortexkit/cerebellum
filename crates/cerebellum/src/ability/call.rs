@@ -39,18 +39,18 @@ pub(crate) trait AbilityCall: Call {
     #[cfg(ability_package_host_reviewed)]
     fn scope_block(self: Arc<Self>, block: BlockFuture) -> BlockFuture;
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn stop_cause(&self) -> Option<cerebellum_core::call::TerminalCause>;
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn request_identity(&self) -> (u16, u32, u64);
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn check_mutation(
         self: Arc<Self>,
         cutoff: tokio::time::Instant,
     ) -> crate::terminal_arbiter::CheckedMutation;
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn ordinary_grants_live(&self) -> bool;
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn rule_save(&self) -> &crate::mail_rule_save::RuleSave;
     #[cfg(all(test, mail_reviewed))]
     fn mail_evidence_for_test(&self) -> (bool, bool);

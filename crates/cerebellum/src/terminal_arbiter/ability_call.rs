@@ -71,17 +71,17 @@ impl AbilityCall for TerminalArbiter {
         Box::pin(super::scope_call(self, block))
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn stop_cause(&self) -> Option<cerebellum_core::call::TerminalCause> {
         TerminalArbiter::stop_cause(self)
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn request_identity(&self) -> (u16, u32, u64) {
         TerminalArbiter::request_identity(self)
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn check_mutation(
         self: std::sync::Arc<Self>,
         cutoff: tokio::time::Instant,
@@ -89,12 +89,12 @@ impl AbilityCall for TerminalArbiter {
         TerminalArbiter::check_mutation(self, cutoff)
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn ordinary_grants_live(&self) -> bool {
         self.gate.ordinary_grants_live()
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn rule_save(&self) -> &crate::mail_rule_save::RuleSave {
         &self.rule_save
     }

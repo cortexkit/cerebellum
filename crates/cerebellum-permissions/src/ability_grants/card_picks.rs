@@ -253,6 +253,24 @@ impl OfferedPicks {
             })
     }
 
+    /// Whether app commands are all the ability offers.
+    pub(crate) fn offers_only_app_commands(&self) -> bool {
+        let mut targets = self.targets.values().flat_map(BTreeMap::values).peekable();
+        targets.peek().is_some() && targets.all(|target| matches!(target, Target::AppCommand(_)))
+    }
+
+    /// Whether commands for Photoshop are offered, which only macOS does.
+    pub(crate) fn commands_photoshop(&self) -> bool {
+        self.targets
+            .values()
+            .flat_map(BTreeMap::values)
+            .any(|target| {
+                matches!(target, Target::AppCommand(declared)
+                    if declared.matches(AppCommand::PhotoshopDocuments)
+                        || declared.matches(AppCommand::PhotoshopExport))
+            })
+    }
+
     /// Preselect nothing in the sections of `tokens`. Used for scopes a saved
     /// grant already named: the person picks there, rather than starting from
     /// a default such as "All chats".
@@ -462,7 +480,7 @@ impl Sections {
         let (key, kind, max) = match section_kind {
             SectionKind::Apps => ("apps", "ability.apps".into(), options.len()),
             SectionKind::Sites => ("sites", "ability.sites".into(), options.len()),
-            SectionKind::AppCommands => {
+            SectionKind::AppCommands | SectionKind::PhotoshopCommands => {
                 ("app_commands", "ability.app_commands".into(), options.len())
             }
             SectionKind::Store(token) => {
@@ -728,6 +746,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         }
     }
     let mut commands = Vec::new();
+    let mut last = None;
     for declaration in &reach.app_commands {
         let Some(command) = AppCommand::ALL
             .into_iter()
@@ -735,9 +754,12 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         else {
             return Err(PickError::NothingToPick);
         };
+        last = Some(command);
         let label = match command {
             AppCommand::MailCreateDraft => Phrase::CreateDraftInMail,
             AppCommand::MailSend => Phrase::SendEmailInMail,
+            AppCommand::PhotoshopDocuments => Phrase::SeePhotoshopDocuments,
+            AppCommand::PhotoshopExport => Phrase::ExportPhotoshopDocument,
         };
         commands.push((
             PickOption {
@@ -754,8 +776,18 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         min: commands.len(),
         ..SectionShape::default()
     };
-    if !sections.add(SectionKind::AppCommands, shape, commands.into_iter()) {
-        return Err(PickError::NothingToPick);
+    // Only built-in abilities name commands, and each keeps to one app, so any
+    // of the commands gives the section its heading.
+    if let Some(command) = last {
+        let kind = match command {
+            AppCommand::MailCreateDraft | AppCommand::MailSend => SectionKind::AppCommands,
+            AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport => {
+                SectionKind::PhotoshopCommands
+            }
+        };
+        if !sections.add(kind, shape, commands.into_iter()) {
+            return Err(PickError::NothingToPick);
+        }
     }
     sections.finish(surface, saved_mail, platform)
 }

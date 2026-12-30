@@ -22,6 +22,7 @@ pub(super) struct MacReviewRevisions {
     picture: Option<String>,
     commands: Option<String>,
     mail_address: Option<String>,
+    photoshop: Option<String>,
 }
 
 impl MacReviewRevisions {
@@ -31,6 +32,7 @@ impl MacReviewRevisions {
             picture: review_env(picture_text_review::KEY),
             commands: review_env(app_commands_review::COMMANDS.binding.key),
             mail_address: review_env(app_commands_review::ADDRESS.binding.key),
+            photoshop: review_env(app_commands_review::PHOTOSHOP.binding.key),
         }
     }
 
@@ -42,6 +44,7 @@ impl MacReviewRevisions {
             (picture_text_review::BINDING, &self.picture),
             (app_commands_review::COMMANDS.binding, &self.commands),
             (app_commands_review::ADDRESS.binding, &self.mail_address),
+            (app_commands_review::PHOTOSHOP.binding, &self.photoshop),
         ];
         all.into_iter()
             .filter(|(binding, _)| !own.contains(&binding.key))
@@ -58,94 +61,115 @@ impl MacReviewRevisions {
 /// [`readers_review_binding::without_bound_lines`].
 type OtherBindings<'a> = Vec<(Binding, &'a str)>;
 
-pub(super) struct MailReviews {
+pub(super) struct CommandReviews {
     pub(super) commands: bool,
     pub(super) address: bool,
+    pub(super) photoshop: bool,
     pub(super) fixture: bool,
 }
 
-impl MailReviews {
+impl CommandReviews {
     pub(super) fn bound_host_builtins(&self) -> String {
-        use app_commands_review::{ADDRESS, COMMANDS};
+        use app_commands_review::{ADDRESS, COMMANDS, PHOTOSHOP};
 
-        let bound = [(COMMANDS, self.commands), (ADDRESS, self.address)];
+        let bound = [
+            (COMMANDS, self.commands),
+            (ADDRESS, self.address),
+            (PHOTOSHOP, self.photoshop),
+        ];
         let builtins = host_builtins::HOST_BUILTINS.iter().filter_map(|builtin| {
             let key = bound
                 .iter()
                 .find(|(key, _)| key.binding.key == builtin.review_key);
-            let (key, bound) =
-                key.expect("each ability that the host runs has one of the Mail keys");
+            let (key, bound) = key.expect("each ability that the host runs has its own review key");
             bound.then_some(key.binding.key)
         });
         builtins.collect::<Vec<_>>().join(",")
     }
 }
 
-/// The keys of the two Mail abilities. Either brings the code that hands an email
-/// to Mail.
-pub(super) fn check_mail_reviews(
+/// Validate each key independently; only its own ability may use it.
+pub(super) fn check_command_reviews(
     revisions: &MacReviewRevisions,
     module_test_support: bool,
-) -> MailReviews {
-    use app_commands_review::{ADDRESS, COMMANDS};
+) -> CommandReviews {
+    use app_commands_review::{ADDRESS, COMMANDS, PHOTOSHOP};
 
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
-    let commands = mail_key_is_bound(&COMMANDS, &revisions.commands, revisions, release);
-    let address = mail_key_is_bound(&ADDRESS, &revisions.mail_address, revisions, release);
+    let commands = command_key_is_bound(&COMMANDS, &revisions.commands, revisions, release);
+    let address = command_key_is_bound(&ADDRESS, &revisions.mail_address, revisions, release);
+    let photoshop = command_key_is_bound(&PHOTOSHOP, &revisions.photoshop, revisions, release);
 
-    let fixture = app_commands_fixture(
-        revisions.commands.as_deref().unwrap_or_default(),
-        module_test_support,
-        release,
-    )
-    .unwrap_or_else(|message| panic!("{}: {message}", COMMANDS.binding.key));
-    MailReviews {
+    let [mail_fixture, photoshop_fixture] = [
+        (COMMANDS, &revisions.commands),
+        (PHOTOSHOP, &revisions.photoshop),
+    ]
+    .map(|(key, revision)| {
+        app_commands_fixture(
+            revision.as_deref().unwrap_or_default(),
+            module_test_support,
+            release,
+        )
+        .unwrap_or_else(|message| panic!("{}: {message}", key.binding.key))
+    });
+    CommandReviews {
         commands,
         address,
-        fixture,
+        photoshop,
+        fixture: mail_fixture || photoshop_fixture,
     }
 }
 
 /// Whether the build carries this key. A key that names a reviewed commit stops
 /// the build unless the reviewed code is still the code being built.
-fn mail_key_is_bound(
-    mail: &app_commands_review::MailKey,
+fn command_key_is_bound(
+    command: &app_commands_review::CommandsKey,
     revision: &Option<String>,
     revisions: &MacReviewRevisions,
     release: bool,
 ) -> bool {
     use app_commands_review::Revision;
 
-    let key = mail.binding.key;
+    let key = command.binding.key;
     let revision = revision.as_deref().unwrap_or_default();
-    let bound = mail
-        .parse(revision, release)
-        .unwrap_or_else(|message| panic!("{key}: {message}"));
+    let bound =
+        parse_command_key(command, revision, release).unwrap_or_else(|message| panic!("{message}"));
     if let Revision::Reviewed(sha) = bound {
         watch_reviewed_tree(release);
-        if let Err(message) = check_reviewed_mail_commit(&mail.binding, sha, revisions) {
+        if let Err(message) = check_reviewed_command_commit(command, sha, revisions) {
             panic!("{key} ({revision}): {message}");
         }
     }
     bound != Revision::Unbound
 }
 
+fn parse_command_key<'a>(
+    command: &app_commands_review::CommandsKey,
+    revision: &'a str,
+    release: bool,
+) -> Result<app_commands_review::Revision<'a>, String> {
+    command
+        .parse(revision, release)
+        .map_err(|message| format!("{}: {message}", command.binding.key))
+}
+
 /// The rules are those of the readers key: the reviewed commit must be an
 /// ancestor of the commit being built, and none of the reviewed paths may
 /// differ from it apart from the binding lines in release-build.sh.
-fn check_reviewed_mail_commit(
-    binding: &Binding,
+fn check_reviewed_command_commit(
+    command: &app_commands_review::CommandsKey,
     sha: &str,
     revisions: &MacReviewRevisions,
 ) -> Result<(), String> {
     let commit = reviewed_ancestor(sha)?;
     let paths = reviewed_pathspecs();
     let paths: Vec<_> = paths.iter().map(String::as_str).collect();
-    check_index(&paths, "Mail")?;
-    check_reviewed_paths(&commit, &paths, "Mail")?;
+    let binding = command.binding;
+    check_index(&paths, command.subject)?;
+    check_reviewed_paths(&commit, &paths, command.subject)?;
     check_reviewed_release_script(
         &commit,
-        "Mail binding line",
+        &format!("{} binding line", command.subject),
         &revisions.others(&[binding.key]),
         |reviewed, current| binding.script_matches_review(reviewed, current),
     )
@@ -673,8 +697,10 @@ fn check_ability_package_host_review(
 #[cfg(test)]
 mod tests {
     use super::app_commands_fixture;
+    use super::app_commands_review::{Revision, ADDRESS, COMMANDS, PHOTOSHOP};
     use super::check_ability_package_host_review as check;
     use super::permission_notice_reviewed;
+    use super::{host_builtins, parse_command_key, CommandReviews};
 
     #[test]
     fn only_a_well_formed_key_switches_the_permission_notices_on() {
@@ -700,7 +726,11 @@ mod tests {
 
     #[test]
     fn app_commands_fixture_is_disabled_in_release() {
-        for revision in ["app-commands-ci", " arbitrary-review-revision "] {
+        for revision in [
+            "app-commands-ci",
+            "photoshop-export-ci",
+            " arbitrary-review-revision ",
+        ] {
             assert!(
                 app_commands_fixture(revision, true, true).is_err(),
                 "release allowed the fixture with revision {revision:?}"
@@ -709,6 +739,67 @@ mod tests {
             assert_eq!(app_commands_fixture(revision, false, true), Ok(false));
         }
         assert_eq!(app_commands_fixture(" \t", true, true), Ok(false));
+    }
+
+    #[test]
+    fn each_app_command_key_offers_only_its_own_ability() {
+        let keys = [
+            COMMANDS.binding.key,
+            ADDRESS.binding.key,
+            PHOTOSHOP.binding.key,
+        ];
+        for set in 0..8 {
+            let reviews = CommandReviews {
+                commands: set & 1 != 0,
+                address: set & 2 != 0,
+                photoshop: set & 4 != 0,
+                fixture: false,
+            };
+            let bound = reviews.bound_host_builtins();
+            for (index, key) in keys.into_iter().enumerate() {
+                assert_eq!(
+                    bound.split(',').any(|value| value == key),
+                    set & (1 << index) != 0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_app_command_value_stops_the_build_and_names_its_key() {
+        let keys = [COMMANDS, ADDRESS, PHOTOSHOP];
+        for key in &keys {
+            assert_eq!(
+                parse_command_key(key, key.test_value, false),
+                Ok(Revision::Unreviewed)
+            );
+            let refused = |value, release| {
+                assert!(parse_command_key(key, value, release)
+                    .is_err_and(|message| message.starts_with(key.binding.key)));
+            };
+            refused(key.test_value, true);
+            for other in keys
+                .iter()
+                .filter(|other| other.binding.key != key.binding.key)
+            {
+                let revision = format!("{}0123abcd", other.binding.name);
+                for release in [false, true] {
+                    refused(other.test_value, release);
+                    refused(&revision, release);
+                    refused(" ", release);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_app_command_keys_are_those_of_the_built_ins_that_declare_commands() {
+        let keys: Vec<_> = host_builtins::HOST_BUILTINS
+            .iter()
+            .filter(|builtin| builtin.reach == host_builtins::HostReach::AppCommands)
+            .map(|builtin| builtin.review_key)
+            .collect();
+        assert_eq!(keys, [COMMANDS.binding.key, PHOTOSHOP.binding.key]);
     }
 
     #[test]

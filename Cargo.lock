@@ -378,6 +378,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.2.17",
+ "icu_normalizer",
  "jpeg-encoder",
  "p256",
  "png",
