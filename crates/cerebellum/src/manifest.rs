@@ -513,6 +513,17 @@ fn build_with_browser_config_and_provenance(
     browser_configured: bool,
     provenance: Option<ManifestProvenance>,
 ) -> ModuleManifest {
+    // The assigned Mail source is not registered until its reader and the
+    // restriction on ordinary Mail are both available.
+    provider_manifest(module_id, browser_configured, provenance, None)
+}
+
+fn provider_manifest(
+    module_id: &str,
+    browser_configured: bool,
+    provenance: Option<ManifestProvenance>,
+    assigned_mail: Option<Tool>,
+) -> ModuleManifest {
     // Built through the builder rather than a struct literal: the manifest is
     // `#[non_exhaustive]` upstream precisely so a field added there does not
     // break every module's construction site at once. `protocol_ver` and
@@ -560,6 +571,7 @@ fn build_with_browser_config_and_provenance(
                     .chain(crate::mail_address::tool::declared(
                         crate::ability::platform(),
                     ))
+                    .chain(assigned_mail)
                     .chain(
                         browser_configured
                             .then(browser_control_tools)
@@ -642,6 +654,16 @@ fn build_with_browser_config_and_provenance(
             must_never_reach: Vec::new(),
         }))
         .build()
+}
+
+#[cfg(test)]
+pub(crate) fn assigned_provider_sample(browser_configured: bool) -> ModuleManifest {
+    provider_manifest(
+        "cerebellum",
+        browser_configured,
+        None,
+        Some(crate::mail_address::assigned_tool::definition()),
+    )
 }
 
 /// Compose only the browser routes the wire dispatcher admits.

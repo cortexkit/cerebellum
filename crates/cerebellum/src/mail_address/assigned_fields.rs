@@ -16,7 +16,10 @@ pub(super) fn token(value: &Value, limit: usize) -> Option<&str> {
 }
 
 pub(super) fn revision(value: &Value) -> Option<u64> {
-    let decimal = value.as_str()?;
+    decimal_revision(value.as_str()?)
+}
+
+pub(super) fn decimal_revision(decimal: &str) -> Option<u64> {
     if decimal.len() > 20
         || !decimal.bytes().all(|b| b.is_ascii_digit())
         || (decimal.len() > 1 && decimal.starts_with('0'))

@@ -15,6 +15,8 @@ mod assigned_fields;
 #[cfg(test)]
 mod assigned_notice;
 #[cfg(test)]
+mod assigned_rules;
+#[cfg(test)]
 pub(crate) mod assigned_tool;
 #[cfg(test)]
 mod batches;
