@@ -4516,8 +4516,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     ));
     #[cfg(target_os = "linux")]
     let before_read_pins = [
-        "7e31cf93aff05066e6057747b36fb780f6972b37c6eea61c67f5acd17a64289e",
-        "5ccb6b3f6e8eb53cec1b5a5e6e572c43e376d0227b731c8271fb07ede73fa77a",
+        "d7d0e2c03ef8ce1c384bf90b2b7eb63ffc7656ee7683619e28f563a3a0f1ac42",
+        "6ca4142bdd23f75e4a1e866eeb4f431ff1bd2a270d7bd6076261187f6b128b63",
     ];
     #[cfg(target_os = "macos")]
     let before_read_pins = [

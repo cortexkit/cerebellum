@@ -581,7 +581,7 @@ fn doctor_checks_local_calls_and_its_reset_advice_allows_keyed_calls_again() {
         }
         fixture.absent(id, Mode::Quick);
         let report = fixture.only(id, Mode::Full);
-        assert_eq!(report.summary(), format!("{summary} If no order, email or form is pending, delete the `calls` folder and restart Browser and Computer Use."));
+        assert_eq!(report.summary(), format!("{summary} If no order, email or form is pending, delete the `calls` folder and run `ck module restart cerebellum`."));
         assert_eq!(report.fix().class(), FixClass::None);
         assert_eq!(
             evidence(&report, "path"),
@@ -899,6 +899,8 @@ fn every_finding_names_its_cause() {
         (GRANTS_PENDING, "permission_change_interrupted"),
         (PROFILE_UNIDENTIFIED, "fonso_browser_moved"),
         (STORE_UNREADABLE, "data_unreadable"),
+        (CALL_RECORDS_MISSING, "data_unreadable"),
+        (CALL_RECORDS_UNREADABLE, "data_unreadable"),
         (CALENDAR_HELPER_MISSING, "calendar_reader_missing"),
         (MAIL_HELPER_MISSING, "mail_reader_missing"),
         (PERMISSIONS_OPEN, "data_folder_open"),

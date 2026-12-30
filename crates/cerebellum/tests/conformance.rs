@@ -1018,6 +1018,7 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
         "browser.capture_login",
         "browser.clear_launch_recovery",
         "browser.detect",
+        "restore.here",
         "browser.revoke_access",
         "permissions.list",
         "permissions.revoke",

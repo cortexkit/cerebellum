@@ -344,7 +344,7 @@ fn move_keeps_twenty_thousand_complete_rows_byte_for_byte_including_held_calls()
 }
 
 #[test]
-#[ignore = "driven by scripts/test-local-call-records-undo.py with the historical reader"]
+#[ignore = "helper: driven by scripts/test-local-call-records-undo.py with the historical reader"]
 fn move_for_the_historical_reader_trial() {
     let data_home = PathBuf::from(std::env::var_os("CALL_UNDO_FIXTURE").expect("scratch fixture"));
     let temp = fs::canonicalize(std::env::temp_dir()).unwrap();

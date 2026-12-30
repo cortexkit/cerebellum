@@ -353,7 +353,7 @@ test("a field in an open shadow root can be edited", () => {
 });
 
 test("the edit refuses the same field words as cerebellum's classification", async () => {
-  const rust = await readFile(new URL("../../crates/cerebellum/src/classification.rs", import.meta.url), "utf8");
+  const rust = await readFile(new URL("../../crates/cerebellum-permissions/src/classification.rs", import.meta.url), "utf8");
   const quoted = text => [...text.matchAll(/"([^"]+)"/g)].map(([, word]) => word);
   const list = name => quoted(checkedEdit.toString().match(new RegExp(`const ${name} = \\[([\\s\\S]*?)\\];`))[1]);
   assert.deepEqual(list("autofill"), ["CREDENTIAL_TOKENS", "FINANCIAL_TOKENS"].flatMap(name => quoted(rust.match(new RegExp(`const ${name}: &\\[&str\\] = &\\[([\\s\\S]*?)\\];`))[1])));

@@ -878,6 +878,7 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("ability_access.guides", OPERATOR),
         ("ability_access.automations", OPERATOR),
         ("browser.detect", OPERATOR),
+        ("restore.here", OPERATOR),
         ("permission.status", OPERATOR),
         ("permission.request", OPERATOR),
     ]);
