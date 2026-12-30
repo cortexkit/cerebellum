@@ -306,7 +306,13 @@ budget!(
     [("detect", BROWSER_DETECT_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
+budget!(
+    MANAGEMENT_RESTORE_HERE,
+    management::RESTORE_HERE,
+    [("store", STORE_MS, 1)]
+);
+
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 29] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -325,6 +331,7 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
     MANAGEMENT_CAPTURE_LOGIN,
     MANAGEMENT_CLEAR_LAUNCH_RECOVERY,
     MANAGEMENT_DETECT_BROWSER,
+    MANAGEMENT_RESTORE_HERE,
     MANAGEMENT_REVOKE_ACCESS,
     MANAGEMENT_PERMISSIONS_LIST,
     MANAGEMENT_PERMISSIONS_REVOKE,
@@ -480,7 +487,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 29] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -519,6 +526,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
         0,
     ),
     management_limits(MANAGEMENT_DETECT_BROWSER, 0, 0),
+    management_limits(MANAGEMENT_RESTORE_HERE, 0, 0),
     management_limits(MANAGEMENT_REVOKE_ACCESS, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
     management_limits(MANAGEMENT_PERMISSIONS_LIST, 0, 0),
     management_limits(MANAGEMENT_PERMISSIONS_REVOKE, 0, 0),
@@ -854,6 +862,7 @@ mod tests {
             ),
             (MANAGEMENT_REVOKE_ACCESS, STORE_MS + SHARED_STORE_MS),
             (MANAGEMENT_DETECT_BROWSER, 10_000),
+            (MANAGEMENT_RESTORE_HERE, STORE_MS),
             (MANAGEMENT_PERMISSIONS_LIST, STORE_MS + RESOLUTION_LIMIT_MS),
             (MANAGEMENT_PERMISSIONS_REVOKE, SHARED_STORE_MS),
             (MANAGEMENT_PERMISSIONS_RECORD, SHARED_STORE_MS),
@@ -1087,6 +1096,7 @@ mod tests {
             ),
             (management::REVOKE_ACCESS, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
             (management::DETECT_BROWSER, 0, 0),
+            (management::RESTORE_HERE, 0, 0),
             (crate::permissions::LIST, 0, 0),
             (crate::permissions::REVOKE, 0, 0),
             (crate::permissions::RECORD, 0, 0),
