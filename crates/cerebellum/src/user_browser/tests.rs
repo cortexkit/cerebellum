@@ -4090,11 +4090,10 @@ async fn inherited_origin_child_credential_and_payment_fields_stay_guarded() {
 #[tokio::test]
 async fn child_classification_failure_names_step_scheme_node_resolution_and_remedy() {
     for missing in [true, false] {
-        let fixture = Fixture::new();
+        let (fixture, _, _) = frame_privacy::with_child_origin_grant();
         let tab = fixture.claim(1).await;
         fixture.state.lock().unwrap().child_url_override =
             Some("https://ungranted.example/private?token=private-value".into());
-        frame_privacy::seed_child(&fixture, authorization::OBSERVE);
         let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
         let mut capture = dom(false, false, false, false);
         let nodes = capture["nodes"].as_array_mut().unwrap();
@@ -4156,9 +4155,8 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
 
 #[tokio::test]
 async fn cross_origin_child_typing_requires_its_own_origin_card() {
-    let fixture = Fixture::new();
+    let (fixture, _, _) = frame_privacy::with_child_origin_grant();
     fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
-    frame_privacy::seed_child(&fixture, authorization::OBSERVE);
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let (reply, cards) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Child message"),"text":"hello"}), "deny").await;

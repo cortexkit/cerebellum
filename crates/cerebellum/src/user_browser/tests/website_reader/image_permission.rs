@@ -76,28 +76,16 @@ async fn a_saved_picture_expires_with_its_site_while_the_handle_is_still_young()
 
 #[tokio::test]
 async fn ending_only_the_embedded_sites_permission_withholds_the_saved_picture() {
-    let fixture = Fixture::new();
+    let (fixture, store, child) = frame_privacy::with_child_origin_grant();
     fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
-    let store = fixture
-        .planes
-        .management
-        .websites
-        .unified_agent_grants()
-        .unwrap();
-    let child = agent_enforcement::seed_level(
-        store,
-        BrowserTarget::UserBrowser,
-        GrantSubject::Origin("https://ungranted.example".into()),
-        authorization::OBSERVE,
-    );
     let tab = fixture.claim(1).await;
     let handle = picture(&fixture, &tab, SITE).await;
-    assert_eq!(rows(store).len(), 2);
+    assert_eq!(rows(&store).len(), 2);
     let (tx, mut sent) = mpsc::channel(4);
     assert!(fixture.planes.scopes.control.connect(&tx));
     assert!(fetch(&fixture, &mut sent, &handle, || {}).await);
     assert!(store.revoke(&child, store.now_ms()).unwrap());
-    let [remaining] = rows(store).try_into().unwrap();
+    let [remaining] = rows(&store).try_into().unwrap();
     assert_ne!(remaining.id, child);
     assert!(!fetch(&fixture, &mut sent, &handle, || {}).await);
 }

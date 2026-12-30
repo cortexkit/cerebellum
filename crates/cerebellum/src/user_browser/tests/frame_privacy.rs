@@ -1,22 +1,25 @@
 use super::*;
-use crate::agent_grants::{BrowserTarget, GrantSubject};
+use crate::agent_grants::{frame_samples::Example, AgentGrants};
 use base64::Engine as _;
 
 pub(super) const CHILD_URL: &str = "https://ungranted.example/secret";
 const MARKER: &str = "[Embedded content from ungranted.example — not approved]";
 
-pub(super) fn seed_child(fixture: &Fixture, level: u8) {
-    agent_enforcement::seed_level(
-        fixture
-            .planes
-            .management
-            .websites
-            .unified_agent_grants()
-            .unwrap(),
-        BrowserTarget::UserBrowser,
-        GrantSubject::Origin("https://ungranted.example".into()),
-        level,
-    );
+fn with_grant_sample(example: Example) -> (Fixture, Arc<AgentGrants>) {
+    let (store, wall) = example.open();
+    let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
+    *fixture.site.clock.lock().unwrap() = Some(wall);
+    (fixture, store)
+}
+
+pub(super) fn with_child_origin_grant() -> (Fixture, Arc<AgentGrants>, String) {
+    let (fixture, store) = with_grant_sample(Example::ChildOrigin);
+    let [child] = store
+        .live_rows(None, store.now_ms())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    (fixture, store, child.id)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -215,20 +218,8 @@ async fn unapproved_frame_is_hidden_across_text_modes_and_filters() {
 
 #[tokio::test]
 async fn action_readback_never_repeats_a_frame_whose_approval_was_revoked() {
-    let fixture = Fixture::new();
+    let (fixture, store, child) = with_child_origin_grant();
     fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
-    let store = fixture
-        .planes
-        .management
-        .websites
-        .unified_agent_grants()
-        .unwrap();
-    let child = agent_enforcement::seed_level(
-        store,
-        BrowserTarget::UserBrowser,
-        GrantSubject::Origin("https://ungranted.example".into()),
-        authorization::OBSERVE,
-    );
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     assert!(snapshot["state_text"]
@@ -253,20 +244,8 @@ async fn action_readback_never_repeats_a_frame_whose_approval_was_revoked() {
 #[tokio::test]
 async fn a_ref_in_an_embedded_page_scrolls_only_while_that_page_is_approved() {
     for revoked in [false, true] {
-        let fixture = Fixture::new();
+        let (fixture, store, child) = with_child_origin_grant();
         fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
-        let store = fixture
-            .planes
-            .management
-            .websites
-            .unified_agent_grants()
-            .unwrap();
-        let child = agent_enforcement::seed_level(
-            store,
-            BrowserTarget::UserBrowser,
-            GrantSubject::Origin("https://ungranted.example".into()),
-            authorization::OBSERVE,
-        );
         let tab = fixture.claim(1).await;
         let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
         let target = reference(&snapshot, "Child go");
@@ -290,9 +269,8 @@ async fn a_ref_in_an_embedded_page_scrolls_only_while_that_page_is_approved() {
 
 #[tokio::test]
 async fn separately_approved_cross_origin_fields_are_readable_and_zoomable() {
-    let fixture = Fixture::new();
+    let (fixture, _) = with_grant_sample(Example::ChildOrigin);
     fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
-    seed_child(&fixture, authorization::OBSERVE);
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
@@ -324,34 +302,19 @@ async fn separately_approved_cross_origin_fields_are_readable_and_zoomable() {
 
 #[tokio::test]
 async fn public_and_domain_grants_cover_only_their_approved_frame_origins() {
-    for (subject, origin, visible) in [
-        (
-            GrantSubject::Domain("example.com".into()),
-            "https://child.example.com",
-            true,
-        ),
-        (GrantSubject::AllSites, "https://example.net", true),
-        (GrantSubject::AllSites, "https://192.168.1.1", false),
-        (GrantSubject::AllSites, "https://example.net:8443", false),
+    for (example, origin, visible) in [
+        (Example::MainDomain, "https://child.example.com", true),
+        (Example::PublicSites, "https://example.net", true),
+        (Example::PublicSites, "https://192.168.1.1", false),
+        (Example::PublicSites, "https://example.net:8443", false),
     ] {
-        let fixture = Fixture::new();
+        let (fixture, _) = with_grant_sample(example);
         {
             let mut state = fixture.state.lock().unwrap();
             state.child_url_override = Some(origin.into());
             state.main_peer = Some("8.8.8.8");
             state.child_peer = Some("8.8.4.4");
         }
-        agent_enforcement::seed_level(
-            fixture
-                .planes
-                .management
-                .websites
-                .unified_agent_grants()
-                .unwrap(),
-            BrowserTarget::UserBrowser,
-            subject,
-            authorization::OBSERVE,
-        );
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
         assert!(cards.is_empty());
@@ -369,40 +332,18 @@ async fn public_and_domain_grants_cover_only_their_approved_frame_origins() {
 
 const MIXED_CHILD_ORIGIN: &str = "https://example.org";
 
-fn mixed_site_fixture() -> Fixture {
-    let fixture = Fixture::new();
-    let store = fixture
-        .planes
-        .management
-        .websites
-        .unified_agent_grants()
-        .unwrap();
-    for subject in [
-        GrantSubject::Origin("https://example.com".into()),
-        GrantSubject::AllSites,
-    ] {
-        agent_enforcement::seed_level(store, BrowserTarget::UserBrowser, subject, 1);
-    }
+fn mixed_site_fixture(explicit_child: bool) -> Fixture {
+    let (fixture, _) = with_grant_sample(if explicit_child {
+        Example::MainOriginAndPublicSitesWithChild
+    } else {
+        Example::MainOriginAndPublicSites
+    });
     {
         let mut state = fixture.state.lock().unwrap();
         state.child_url_override = Some(format!("{MIXED_CHILD_ORIGIN}/secret"));
         state.main_peer = Some("8.8.8.8");
     }
     fixture
-}
-
-fn approve_mixed_child(fixture: &Fixture) {
-    agent_enforcement::seed_level(
-        fixture
-            .planes
-            .management
-            .websites
-            .unified_agent_grants()
-            .unwrap(),
-        BrowserTarget::UserBrowser,
-        GrantSubject::Origin(MIXED_CHILD_ORIGIN.into()),
-        authorization::OBSERVE,
-    );
 }
 
 #[tokio::test]
@@ -414,10 +355,7 @@ async fn mixed_site_grants_filter_child_snapshot_text_by_its_own_peer() {
         (Some("10.0.0.4"), true, true),
         (None, true, true),
     ] {
-        let fixture = mixed_site_fixture();
-        if explicit {
-            approve_mixed_child(&fixture);
-        }
+        let fixture = mixed_site_fixture(explicit);
         fixture.state.lock().unwrap().child_peer = peer;
         let tab = fixture.claim(1).await;
         let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
@@ -460,23 +398,11 @@ async fn land_after_a_click(
     peer: Option<&'static str>,
     approve_landing: bool,
 ) -> (Value, Vec<String>) {
-    let fixture = Fixture::new();
-    let store = fixture
-        .planes
-        .management
-        .websites
-        .unified_agent_grants()
-        .unwrap();
-    let mut subjects = vec![
-        (GrantSubject::Origin("https://example.com".into()), 2),
-        (GrantSubject::AllSites, 1),
-    ];
-    if approve_landing {
-        subjects.push((GrantSubject::Origin(LANDED_ORIGIN.into()), 1));
-    }
-    for (subject, level) in subjects {
-        agent_enforcement::seed_level(store, BrowserTarget::UserBrowser, subject, level);
-    }
+    let (fixture, _) = with_grant_sample(if approve_landing {
+        Example::ClickableMainOriginAndPublicSitesWithLanding
+    } else {
+        Example::ClickableMainOriginAndPublicSites
+    });
     {
         let mut state = fixture.state.lock().unwrap();
         state.top_level_only = true;
@@ -557,7 +483,7 @@ async fn a_landed_page_whose_peer_changes_while_it_is_read_is_left_out_of_the_re
         (None, false),
         (Some("8.8.4.4"), true),
     ] {
-        let fixture = mixed_site_fixture();
+        let fixture = mixed_site_fixture(false);
         let tab = fixture.claim(1).await;
         {
             let mut state = fixture.state.lock().unwrap();
@@ -645,21 +571,7 @@ async fn a_child_frame_cannot_claim_an_origin_its_url_does_not_have() {
         ("data:text/html,hello", "https://approved.example", false),
     ] {
         let case = format!("{url} reported as {reported}");
-        let fixture = Fixture::new();
-        let store = fixture
-            .planes
-            .management
-            .websites
-            .unified_agent_grants()
-            .unwrap();
-        for origin in ["https://example.com", "https://approved.example"] {
-            agent_enforcement::seed_level(
-                store,
-                BrowserTarget::UserBrowser,
-                GrantSubject::Origin(origin.into()),
-                authorization::OBSERVE,
-            );
-        }
+        let (fixture, _) = with_grant_sample(Example::MainAndApprovedChildOrigins);
         {
             let mut state = fixture.state.lock().unwrap();
             state.child_url_override = Some(url.into());
@@ -751,10 +663,7 @@ async fn mixed_site_grants_filter_child_screenshot_pixels_by_its_own_peer() {
         (Some("10.0.0.4"), true, [255, 0, 0]),
         (None, true, [255, 0, 0]),
     ] {
-        let fixture = mixed_site_fixture();
-        if explicit {
-            approve_mixed_child(&fixture);
-        }
+        let fixture = mixed_site_fixture(explicit);
         {
             let mut state = fixture.state.lock().unwrap();
             state.screenshot_metrics = Some(image_frames::screenshot_metrics(100, 100));
