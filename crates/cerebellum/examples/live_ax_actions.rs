@@ -203,7 +203,7 @@ mod macos_probe {
         use cerebellum::computer_grants::{ComputerGrants, GrantNeed};
         // The probe's Cingulate stamps an answer with the computer's own uptime, so
         // the store has to count the 30 minutes with it, too.
-        let grants = cerebellum::agent_grants::AgentGrants::in_memory(None)
+        let grants = cerebellum::agent_grants::AgentGrants::in_memory(Some("isolated".into()))
             .with_lease_clock(Arc::new(cerebellum_core::clock::SystemClock::new()));
         let grants = Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(grants)));
         let mut context = consent();
