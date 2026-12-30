@@ -3,3 +3,4 @@
 Test (ubuntu)
 Test (ubuntu, review keys)
 Test (ubuntu, native desktop)
+Test (ubuntu, shared permission undo)

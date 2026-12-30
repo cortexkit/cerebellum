@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-fda"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "cerebellum-ability",
  "cerebellum-macos",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-host"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde_json",
  "wasmi",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-pim"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "cerebellum-ability",
  "cerebellum-macos",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-bridge-protocol"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "cerebellum-linux",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-computer"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "cerebellum-core",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "cerebellum-macos",
  "cerebellum-windows",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-linux"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "jpeg-encoder",
  "libc",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-macos"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "block2",
  "libc",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-native-host"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "cerebellum-bridge-protocol",
  "cerebellum-core",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-windows"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "cortexkit-lease",
  "cortexkit-windows-program-info",
@@ -915,9 +915,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fleet-guard"
-version = "0.3.9"
+version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65ea140ce0a722f402a9c89b779a41c5740011075658b344a24c8109e3bcec76"
+checksum = "41610d6ad6e83bbdf0d5e8be141cd42e9aa31e289d42fb4e5190992f7d4215c0"
 dependencies = [
  "base64 0.22.1",
  "cingulate-grant",

@@ -28,8 +28,12 @@
 //! or a snapshot of one, because everything in it is as it was. And a program that writes
 //! the old content into the two files that are there, in place of making new ones.
 //!
-//! An older version of this program reads a mark in this form as none and pauses once, as
-//! this one does with a mark in the older form.
+//! An older version reads a mark in this form as none and pauses once, as
+//! this one does with a mark in the older form. This matters on undo: a
+//! reader from before recovery could use a saved permission before hearing
+//! about a pause that started while the program was off. An unrecognized
+//! mark makes it wait for confirmation that every removal was delivered
+//! again. Connected Devices withholds that confirmation during recovery.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -419,7 +423,7 @@ impl Place {
             hash.update((part.len() as u64).to_be_bytes());
             hash.update(part);
         }
-        Ok(format!("{:x}", hash.finalize()))
+        Ok(format!("v2:{:x}", hash.finalize()))
     }
 
     /// Write the mark, but only into a folder that is known to stay out of

@@ -333,7 +333,7 @@ export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-rev
 # with Ufuk's acceptance of the same-user tampering limit. The build commit
 # must have 0bf971070 as an ancestor, and any later change to those paths goes
 # back to SUBC.
-export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-review/v1@c0a9fd2e5"
+export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-review/v1@0bf971070"
 
 # Desktop control on Windows. The keys are deliberately UNSET until SUBC has
 # reviewed their parts. Every action needs the app identity key, and every one
@@ -352,14 +352,6 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # docs/windows-desktop.md states what they don't cover, and the keys depend on
 # that page shipping with them. Bind each with a line of this form:
 #   export CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION="windows-app-identity-review/v1@<sha>"
-export CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION="windows-app-identity-review/v1@c0a9fd2e5"
-export CEREBELLUM_WINDOWS_APP_LAUNCH_REVIEW_REVISION="windows-app-launch-review/v1@c0a9fd2e5"
-export CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION="windows-app-state-review/v1@c0a9fd2e5"
-export CEREBELLUM_WINDOWS_CAPTURE_REVIEW_REVISION="windows-capture-review/v1@c0a9fd2e5"
-export CEREBELLUM_WINDOWS_ELEMENT_ADDRESSED_REVIEW_REVISION="windows-element-addressed-review/v1@c0a9fd2e5"
-export CEREBELLUM_WINDOWS_FRONTING_REVIEW_REVISION="windows-fronting-review/v1@c0a9fd2e5"
-export CEREBELLUM_WINDOWS_INPUT_BRACKET_REVIEW_REVISION="windows-input-bracket-review/v1@c0a9fd2e5"
-export CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION="windows-takeover-review/v1@c0a9fd2e5"
 
 # The macOS built-in readers (Calendar, Reminders, Contacts, Mail, Messages):
 # the two signed helpers, their launch and caller checks, and the read-only
@@ -387,14 +379,12 @@ export CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION="windows-takeover-review/v1@c
 # (minted by SUBC after its source reviews;
 # audits/macos-ability-readers-review-key-eee514ae.md).
 # The readers binding line goes directly below this line.
-export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@4951c9cbb
 
 # Private picture text on macOS is compiled out unless the reviewed source
 # matches. After review, insert one unquoted export directly below the anchor,
 # with 7 to 40 lowercase hex digits for the reviewed ancestor's Git SHA:
 #   export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@<sha>
 # macOS picture-text review binding (leave unbound until reviewed).
-export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@4951c9cbb
 
 # The Apple Mail commands: making a draft and sending an email in Mail. The
 # key is deliberately UNSET until its review is issued. It covers the same
@@ -415,7 +405,6 @@ export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v
 # another value makes the keys stale (crates/cerebellum/readers_review_binding.rs,
 # app_commands_review.rs).
 # The app commands binding line goes directly below this line.
-export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=macos-app-commands-review/v1@4951c9cbb
 
 # Notices about macOS's permission windows: one accessibility observer on
 # Apple's UserNotificationCenter, which the module starts when it isn't there,
@@ -425,7 +414,6 @@ export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=macos-app-commands-review/v1@4951
 # reviewed commit. A build without it has none of these. build.rs accepts this
 # form:
 #   export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@<sha>
-export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@c0a9fd2e5
 
 # Mail to one address, with replies: the key is UNSET until its review is issued,
 # and without it the ability is compiled out. It has the same form and the same
@@ -434,7 +422,6 @@ export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@
 # block:
 #   export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-review/v1@<sha>
 # Mail address review binding (leave unbound until reviewed).
-export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-review/v1@4951c9cbb
 
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",

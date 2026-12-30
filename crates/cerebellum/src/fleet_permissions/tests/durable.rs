@@ -55,9 +55,17 @@ async fn a_record_counts_from_its_delivery_on_and_after_a_restart() {
     assert!(!desk.allows(SITE, COMPOSE));
     desk.deliver(&permission(1)).await.unwrap();
     assert!(desk.allows(SITE, COMPOSE));
-    // The keys can't be read during a start, and what was proven needs none.
+    // A previous run's proof cannot tell whether the computer is still a member.
     desk.devices.go_silent();
     desk.restart();
+    desk.hear().await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.devices.say(|_| {});
+    desk.hear().await;
+    assert!(desk.allows(SITE, COMPOSE));
+    // Losing the watch after this run learned its membership is different.
+    desk.devices.go_silent();
+    desk.hear().await;
     assert!(desk.allows(SITE, COMPOSE));
 }
 
@@ -91,6 +99,9 @@ async fn no_row_of_a_record_ever_reaches_the_file_of_this_computers_answers() {
     clean(&desk, "the clean-up at the stop");
     desk.restart();
     clean(&desk, "a restart");
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.hear().await;
+    clean(&desk, "the first membership check");
     assert!(desk.allows(SITE, COMPOSE), "the record still counts");
 
     // Even a copy of such a row is refused at the file.
@@ -158,8 +169,11 @@ async fn a_removal_that_comes_first_wins_and_a_second_delivery_changes_nothing()
     }
     desk.restart();
     assert!(!desk.allows(SITE, COMPOSE));
+    desk.hear().await;
+    assert!(!desk.allows(SITE, COMPOSE));
 
     desk.deliver(&permission(2)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
     let saved = std::fs::read(desk.file()).unwrap();
     desk.deliver(&permission(2)).await.unwrap();
     assert_eq!(std::fs::read(desk.file()).unwrap(), saved);
@@ -204,6 +218,7 @@ async fn a_stop_between_saving_and_reporting_loses_no_answer() {
     desk.restart();
     assert!(!desk.allows(SITE, COMPOSE));
     desk.outbox(false).await;
+    assert!(!desk.allows(SITE, COMPOSE));
     let mut reported: Vec<_> = desk
         .devices
         .calls_of(carrier::REPORT)
@@ -278,6 +293,11 @@ async fn a_remote_removal_saved_just_before_a_stop_holds_back_an_older_answer() 
     assert!(
         !desk.allows(SITE, COMPOSE),
         "the removed permission came back"
+    );
+    desk.hear().await;
+    assert!(
+        !desk.allows(SITE, COMPOSE),
+        "the late answer survived startup"
     );
 }
 
@@ -373,6 +393,10 @@ async fn a_copy_of_the_whole_folder_pauses_until_every_removal_was_delivered_aga
         desk.restart();
         assert_eq!(desk.grants.shared_rows().len(), 2, "{restored:?}");
         assert!(!desk.allows(SITE, COMPOSE), "{restored:?}");
+        // Confirming membership ends the startup wait, not the restore pause.
+        desk.hear().await;
+        assert!(desk.grants.fleet.records().paused, "{restored:?}");
+        assert!(!desk.allows(SITE, COMPOSE), "{restored:?}");
         if restored != OnAnotherComputer {
             desk.deliver(&removal(20, 1)).await.unwrap();
             desk.deliver(&removal(21, 2)).await.unwrap();
@@ -386,6 +410,12 @@ async fn a_copy_of_the_whole_folder_pauses_until_every_removal_was_delivered_aga
         // One pause is enough.
         desk.restart();
         assert!(!desk.grants.fleet.records().paused, "{restored:?}");
+        desk.hear().await;
+        assert_eq!(
+            desk.allows(SITE, COMPOSE),
+            restored == OnAnotherComputer,
+            "{restored:?}"
+        );
     }
 }
 
@@ -395,31 +425,60 @@ async fn a_start_and_another_name_of_the_volume_dont_pause() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.hear().await;
     assert!(desk.allows(SITE, COMPOSE));
     let renamed = desk.module.with_extension("renamed");
     std::fs::rename(&desk.module, &renamed).unwrap();
     desk.module = renamed;
     desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.hear().await;
     assert!(desk.allows(SITE, COMPOSE));
 }
 
 #[tokio::test]
-async fn a_mark_of_the_version_before_pauses_once_and_that_version_reads_none_in_this_one() {
+async fn a_mark_without_the_file_binding_pauses_once_and_cannot_read_as_this_version() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     let text = std::fs::read_to_string(desk.mark()).unwrap();
-    // The version before gives the whole text to the library, and so does the library's
-    // own reader.
+    // Before marks were bound to a file, readers passed the whole file to the library.
     assert_eq!(cortexkit_fleet_guard::Mark::parse(&text), None);
     let (before, _) = text.split_once(' ').unwrap();
     assert!(cortexkit_fleet_guard::Mark::parse(before).is_some());
     std::fs::write(desk.mark(), before).unwrap();
     desk.restart();
+    desk.hear().await;
     assert!(!desk.allows(SITE, COMPOSE));
     desk.caught_up().await;
     assert!(desk.allows(SITE, COMPOSE));
     desk.restart();
+    desk.hear().await;
     assert!(desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn the_same_bound_file_from_before_recovery_needs_one_fresh_replay() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let current = std::fs::read_to_string(desk.mark()).unwrap();
+    let (mark, bound) = current.split_once(" v2:").unwrap();
+    assert_eq!(bound.len(), 64);
+    let old = format!("{mark} {bound}");
+    // Write in place. Replacing the file itself would force a replay even
+    // if the reader failed to distinguish the two versions.
+    std::fs::write(desk.mark(), &old).unwrap();
+    desk.restart();
+    desk.outbox(true).await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    desk.answered(FLEET).await;
+    assert!(desk.allows(SITE, COMPOSE));
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.outbox(true).await;
+    assert!(desk.allows(SITE, COMPOSE));
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
 }
 
 /// Each save puts a new file in the place of the one before.
@@ -461,12 +520,14 @@ async fn a_mark_is_written_only_into_a_folder_that_no_backup_holds() {
     assert!(desk.mark().exists());
     desk.time_machine.leaves_out.store(false, Ordering::SeqCst);
     desk.restart();
+    desk.hear().await;
     assert!(desk.allows(SITE, COMPOSE));
     desk.deliver(&removal(20, 1)).await.unwrap();
     assert!(!desk.mark().exists(), "neither a new mark nor the old one");
     desk.deliver(&permission(2)).await.unwrap();
     assert!(desk.allows(SITE, COMPOSE));
     desk.restart();
+    desk.hear().await;
     assert!(!desk.allows(SITE, COMPOSE), "each start waits once");
     desk.caught_up().await;
     assert!(desk.allows(SITE, COMPOSE));
@@ -581,9 +642,11 @@ async fn a_slow_proof_holds_up_no_email_and_no_website_and_no_mark_comes_before_
     assert_eq!(time_machine.asked.load(Ordering::SeqCst), asked + 1);
     proof.abort();
 
-    // The next start has the mark, so nothing pauses.
+    // With the mark intact, confirming membership is enough. Connected
+    // Devices does not have to deliver the permissions and removals again.
     desk.deliver(&permission(2)).await.unwrap();
     desk.restart();
+    desk.hear().await;
     assert!(desk.allows(SITE, COMPOSE));
 }
 
@@ -596,10 +659,12 @@ async fn a_start_after_one_without_a_proof_pauses() {
         .proven_at_start
         .store(false, Ordering::SeqCst);
     desk.restart();
+    desk.hear().await;
     assert!(desk.allows(SITE, COMPOSE), "the old mark still fits");
     desk.deliver(&removal(20, 5)).await.unwrap();
     assert!(!desk.mark().exists());
     desk.restart();
+    desk.hear().await;
     assert!(!desk.allows(SITE, COMPOSE));
     desk.caught_up().await;
     assert!(desk.allows(SITE, COMPOSE));
@@ -754,6 +819,10 @@ async fn an_older_version_beside_the_new_file_works_as_before() {
     assert_eq!(std::fs::read(desk.file()).unwrap(), saved);
     assert_eq!(std::fs::read(desk.mark()).unwrap(), mark);
     desk.restart();
+    assert!(desk.allows("https://example.org", COMPOSE));
+    assert!(desk.allows("https://example.net", COMPOSE));
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.hear().await;
     for origin in ["https://example.org", "https://example.net", SITE] {
         assert!(desk.allows(origin, COMPOSE), "{origin}");
     }

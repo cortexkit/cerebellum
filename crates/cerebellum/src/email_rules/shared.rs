@@ -70,8 +70,11 @@ impl SharedAllow {
     /// from the address that they named. The account checks of a send prove that
     /// no other switched-on account here has that address.
     fn covers(&self, scope: SendScope<'_>) -> bool {
-        !self.paused
-            && self.agent_id == scope.agent_id
+        !self.paused && self.matches(scope)
+    }
+
+    fn matches(&self, scope: SendScope<'_>) -> bool {
+        self.agent_id == scope.agent_id
             && self.sender.eq_ignore_ascii_case(scope.sender)
             && !scope.recipients.is_empty()
             && scope
@@ -341,6 +344,17 @@ pub(crate) struct SharedRules {
 }
 
 impl SharedRules {
+    #[cfg(any(mail_command_worker, test))]
+    pub(crate) async fn waiting_for_book(&self, scope: SendScope<'_>) -> bool {
+        let state = self.state.lock().await;
+        let shared = &state.shared;
+        !shared.denied(scope.agent_id, scope.recipients)
+            && shared
+                .allows
+                .iter()
+                .any(|row| row.paused && row.matches(scope))
+    }
+
     pub(crate) async fn lock(&self) -> Publisher<'_> {
         Publisher {
             state: self.state.lock().await,
@@ -396,6 +410,16 @@ pub(crate) struct Publisher<'a> {
 }
 
 impl Publisher<'_> {
+    /// Keep all known refusals when a recovery pause cannot yet be saved.
+    pub(crate) fn pause_shared_rows(&mut self) {
+        let mut next = self.state.shared.clone();
+        next.paused = true;
+        for allow in &mut next.allows {
+            allow.paused = true;
+        }
+        self.publish(next);
+    }
+
     /// Ask about each email while a refusal may be missing after a restore.
     pub(crate) fn pause_allows(&mut self) {
         self.state.shared.paused = true;
