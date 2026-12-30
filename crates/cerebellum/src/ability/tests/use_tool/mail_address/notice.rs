@@ -109,19 +109,54 @@ async fn catalog_row(f: &Fixture, channel: u16) -> Option<Value> {
 
 #[cfg(mail_address_reviewed)]
 pub(in super::super) async fn incoming_notice(f: &Fixture) -> Value {
-    incoming_notice_with_key(f, None).await
+    bind_flow(f, FLOW, flow_stamp(Some(AGENT), true)).await;
+    let (ty, reply) = send(f, FLOW, &json!({"name": NAME, "arguments": {}})).await;
+    assert_eq!(ty, FrameType::Response);
+    reply
 }
 
 #[cfg(mail_address_reviewed)]
-pub(in super::super) async fn incoming_notice_with_key(f: &Fixture, key: Option<&str>) -> Value {
+pub(in super::super) async fn incoming_notice_with_key(
+    f: &Fixture,
+    key: &str,
+    deadline: tokio::time::Instant,
+) -> Value {
     bind_flow(f, FLOW, flow_stamp(Some(AGENT), true)).await;
-    let mut request = json!({"name": NAME, "arguments": {}});
-    if let Some(key) = key {
-        request["call_key"] = json!(key);
-    }
-    let (ty, reply) = send(f, FLOW, &request).await;
-    assert_eq!(ty, FrameType::Response);
-    reply
+    static NEXT_CORR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let corr = NEXT_CORR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let frame = Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        FLOW,
+        1,
+        corr,
+        serde_json::to_vec(&json!({"name": NAME, "arguments": {}, "call_key": key})).unwrap(),
+    )
+    .unwrap();
+    let (writer, mut outgoing) = mpsc::channel(1);
+    let terminal = std::sync::Arc::new(crate::TerminalArbiter::new(frame.clone()));
+    let cancel = f.planes.cancellations.register((FLOW, 1, corr));
+    cancel.bind_call(&terminal);
+    let guard = std::sync::Arc::new(f.planes.health.enter_request());
+    let (proxy, pending) = mpsc::channel(1);
+    let planes = f.planes.clone();
+    crate::run_arbitrated_route(
+        async move { crate::handle_route_request(frame, &proxy, &planes).await },
+        pending,
+        writer,
+        f.planes.clone(),
+        cancel,
+        guard,
+        terminal,
+        deadline,
+        deadline,
+    )
+    .await;
+    crate::call_record_supervisor::settled_in_order(&f.planes).await;
+    let reply = outgoing.try_recv().unwrap();
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert!(outgoing.try_recv().is_err(), "one terminal reply");
+    serde_json::from_slice(&reply.body).unwrap()
 }
 
 /// A rig with an automation that acts for the Fonso.

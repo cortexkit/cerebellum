@@ -146,13 +146,27 @@ async fn mail_release_old_frame_cannot_change_a_new_call_under_the_same_key() {
         calls.mail_payload(&key(), &replay.mail, Some(&hold)),
         MailPayload::Full(_)
     ));
-    // Evict the key and its associated cache allocation, not the held frame.
-    {
-        let mut inner = calls.lock();
-        let evicted = inner.entries.remove(&key()).unwrap();
-        inner.cached_bytes -= evicted.reply_bytes;
-        inner.cached.retain(|key_to_keep| key_to_keep != &key());
+    // Reach the normal key-count bound with newer calls. The old settled key
+    // can go while its separate delivery still owns a hold.
+    for i in 0..MAX_RECORDS {
+        assert!(matches!(
+            calls.begin_tool(
+                PRINCIPAL,
+                &format!("other-test-key-{i}"),
+                "test-conversation",
+                CallScope::Recorded(None),
+                CallOriginRecord::Absent,
+                3,
+                None,
+            ),
+            Begin::Execute(_)
+        ));
     }
+    if matches!(calls.lookup(PRINCIPAL, KEY), Lookup::Own(_)) {
+        let mut inner = calls.lock();
+        assert!(CallRecords::apply_retention(&mut inner, 3, None));
+    }
+    assert!(matches!(calls.lookup(PRINCIPAL, KEY), Lookup::Unknown));
     let new = admitted(&store).await;
     let Begin::Execute(ticket) = begin(&calls) else {
         panic!("evicted key can run again")
@@ -251,4 +265,35 @@ fn mail_release_an_ordinary_ability_replays_its_original_bytes() {
         panic!("ordinary replay is unchanged")
     };
     assert_eq!(reply.readdressed(1, 1, 1, 7).body, frame.body);
+}
+
+#[tokio::test]
+async fn mail_release_retained_reading_is_not_a_late_result_or_a_withdraw_body() {
+    let store = Arc::new(AbilityGrants::in_memory());
+    let mail = admitted(&store).await;
+    let calls = CallRecords::in_memory();
+    let Begin::Execute(ticket) = begin(&calls) else {
+        panic!("expected a new call")
+    };
+    calls.bind_mail_admission(PRINCIPAL.into(), KEY.into(), mail);
+    settle(
+        &calls,
+        ticket,
+        &make_frame(json!({"result": {"count": 17}}), FrameType::Response),
+    );
+    assert!(matches!(begin(&calls), Begin::MailReplay(_)));
+
+    let Lookup::Own(snapshot) = calls.lookup(PRINCIPAL, KEY) else {
+        panic!("the call is still known")
+    };
+    assert!(snapshot.reply.is_none());
+    assert!(withdraw_answer(&snapshot).get("result").is_none());
+    let results = calls
+        .late_results(
+            PRINCIPAL,
+            &cortexkit_role_tool_provider::late_results::LateResultsRequest::new(),
+            3,
+        )
+        .unwrap();
+    assert!(results.entries.is_empty());
 }

@@ -451,11 +451,10 @@ pub(super) async fn handle<'a, 'services>(
             .expect("admitted Mail store");
         let call_facts = mail.recorded();
         let command = audit.command.map(|_| {
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            let rule = Some(call.gate.rule_save());
-            #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
-            let rule = None;
-            release::mail::CommandSummary::from_typed_reply(&reply, audit.command_text, rule)
+            release::mail::CommandSummary::from_typed_reply(&reply, audit.command_text, |_safe| {
+                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+                call.gate.rule_save().disclose(_safe);
+            })
         });
         let policy =
             release::mail::Policy::ability(audit.progress, command).preserves_refusal(&reply);

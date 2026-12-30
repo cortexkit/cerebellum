@@ -69,12 +69,7 @@ impl IncomingMail {
     }
 
     pub(crate) async fn keyed_notice(&self, key: &str, deadline: tokio::time::Instant) -> Value {
-        crate::call_context::CALL_DEADLINE
-            .scope(
-                deadline,
-                mail_address::incoming_notice_with_key(&self.fixture, Some(key)),
-            )
-            .await
+        mail_address::incoming_notice_with_key(&self.fixture, key, deadline).await
     }
 
     pub(crate) fn pause_release_after_answer(

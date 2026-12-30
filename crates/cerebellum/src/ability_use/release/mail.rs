@@ -141,7 +141,7 @@ impl CommandSummary {
     pub(crate) fn from_typed_reply(
         full: &Value,
         text: CommandText,
-        rule: Option<&crate::mail_rule_save::RuleSave>,
+        disclose_rule: impl FnOnce(&mut Value),
     ) -> Self {
         let mut safe = json!({});
         for field in [
@@ -181,9 +181,7 @@ impl CommandSummary {
         if !sentences.is_empty() {
             safe["message"] = json!(sentences.join(" "));
         }
-        if let Some(rule) = rule {
-            rule.disclose(&mut safe);
-        }
+        disclose_rule(&mut safe);
         Self(safe)
     }
 

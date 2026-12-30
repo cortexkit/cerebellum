@@ -37,21 +37,25 @@ impl TerminalArbiter {
         let call = command.admission.recorded();
         let full = serde_json::from_slice::<serde_json::Value>(&frame.body).ok()?;
         let full = full.get("structuredContent").unwrap_or(&full);
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        let rule = Some(&self.rule_save);
-        #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
-        let rule = None;
+        let mut sentence = None;
+        if full["effect_status"] == "effect_indeterminate" {
+            if command.sends {
+                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+                {
+                    sentence = Some(crate::mail_rule_save::MAY_HAVE_GONE);
+                }
+            } else {
+                sentence = Some("A draft may exist in Apple Mail.");
+            }
+        }
         let text = mail::CommandText {
-            sentence: (full["effect_status"] == "effect_indeterminate").then_some(
-                if command.sends {
-                    crate::mail_rule_save::MAY_HAVE_GONE
-                } else {
-                    "A draft may exist in Apple Mail."
-                },
-            ),
+            sentence,
             ..Default::default()
         };
-        let summary = mail::CommandSummary::from_typed_reply(full, text, rule);
+        let summary = mail::CommandSummary::from_typed_reply(full, text, |_safe| {
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            self.rule_save.disclose(_safe);
+        });
         let policy = mail::Policy::ability(Default::default(), Some(summary));
         let safe =
             policy.safe(crate::ability_grants::GuardRefusal::MailLimitUnknown { retryable: false });
