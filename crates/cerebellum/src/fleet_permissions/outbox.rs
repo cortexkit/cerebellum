@@ -330,12 +330,12 @@ impl super::Fleet {
         self.records().unsaved.clone()
     }
 
-    /// Only when a minute has passed since the last question and the last delivery. The
+    /// Retry after a minute without a question or delivery on this watch. The
     /// records that come as the answer wake the outbox one by one, and none of them may
     /// start the delivery from the beginning.
     fn may_ask_for_all(&self) -> bool {
         let mut records = self.records();
-        if records.book.hold().is_some() {
+        if records.no_book_since.is_some() || records.book.hold().is_some() {
             return false;
         }
         let may = records

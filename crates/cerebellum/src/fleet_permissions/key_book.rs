@@ -117,6 +117,9 @@ impl Fleet {
         records.current_group = false;
         records.group_changes += 1;
         records.asked = None;
+        // The lost watch invalidated the question. Its retry delay must not
+        // postpone the first question on the replacement watch.
+        records.asked_for_all = None;
         records.no_book_since.get_or_insert_with(Instant::now);
         self.show_health(&records);
     }
