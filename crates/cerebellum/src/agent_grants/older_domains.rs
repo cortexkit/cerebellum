@@ -83,7 +83,7 @@ impl Case {
         let store = Arc::new(
             AgentGrants::in_memory(Some(machine.into()))
                 .with_clock(wall)
-                .with_lease_clock(uptime.clone()),
+                .with_fixture_clock(uptime.clone()),
         );
         let time = store.observe_website_time();
         let now = time.moment().wall_ms;
