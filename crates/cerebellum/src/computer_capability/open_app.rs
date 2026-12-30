@@ -19,6 +19,8 @@ use std::time::Duration;
 
 #[cfg(any(windows, test))]
 mod packaged;
+#[cfg(all(test, not(windows)))]
+mod reopen_effect_tests;
 #[cfg(windows)]
 mod windows;
 #[cfg(all(windows, test))]
@@ -426,7 +428,7 @@ where
                     }
                 }
                 // The worker can itself queue or spend time revalidating the
-                // app. Check again before either launch or URL delivery.
+                // app. Check again before any open request.
                 if !launch_live(&launch_work, &launch_cancel, launch_deadline) {
                     #[cfg(windows)]
                     if worker_launch
@@ -461,18 +463,23 @@ where
                         "launch.pre_create",
                         "target already running; no creation requested"
                     );
-                    // A URL is still an instruction when the app is running. Bind
-                    // delivery to the selected path and generation, and disclose
-                    // any replacement instead of claiming it was already running.
+                    // Bind a URL or window request to the selected generation.
                     return if let Some(url) = url {
                         source.open_app_guarded(
                             &launching,
                             OpenAppRequest::RunningUrl(process, &url),
                             bounds,
+                            launch_deadline,
                             &mut run,
                         )
                     } else {
-                        source.opened_running_app(&launching, process)
+                        source.open_app_guarded(
+                            &launching,
+                            OpenAppRequest::Running(process),
+                            bounds,
+                            launch_deadline,
+                            &mut run,
+                        )
                     };
                 }
                 // URL revalidation can refuse before any launch call. Keep that
@@ -488,7 +495,7 @@ where
                 let request = url
                     .as_deref()
                     .map_or(OpenAppRequest::Launch, OpenAppRequest::Url);
-                source.open_app_guarded(&launching, request, bounds, &mut run)
+                source.open_app_guarded(&launching, request, bounds, launch_deadline, &mut run)
             };
             let opened = launch();
             launch_latch.complete();
@@ -543,6 +550,13 @@ where
             // window may have been hidden; the front below is then refused.
             work.screen_locked();
         }
+        let may_reopen = cfg!(target_os = "macos") && request.url.is_none();
+        let reopened = may_reopen
+            && (opened.as_ref().is_ok_and(|opened| opened.already_running)
+                || matches!(
+                    opened,
+                    Err(OpenAppError::RunningChanged | OpenAppError::ReopenFailed)
+                ));
         let mut observation = Observation::default();
         match &opened {
             Ok(opened) => {
@@ -565,6 +579,7 @@ where
             }
             Err(
                 OpenAppError::Failed
+                | OpenAppError::ReopenFailed
                 | OpenAppError::RunningChanged
                 | OpenAppError::ElevationRequired
                 | OpenAppError::IdentityMismatch,
@@ -578,10 +593,16 @@ where
             ) => {}
         }
         let mut reply = match opened {
-            Ok(opened) => json!({
-                "outcome": if opened.already_running { "already_running" } else if opened.has_window { "launched" } else { "launched_no_window" },
-                "pid": opened.pid, "has_window": opened.has_window, "frontmost": opened.frontmost,
-            }),
+            Ok(opened) => {
+                let mut reply = json!({
+                    "outcome": if opened.already_running { "already_running" } else if opened.has_window { "launched" } else { "launched_no_window" },
+                    "pid": opened.pid, "has_window": opened.has_window, "frontmost": opened.frontmost,
+                });
+                if reopened && !opened.has_window {
+                    reply["remedy"] = json!("The app is running without a window and didn't open one when asked. Ask the person to open its window.");
+                }
+                reply
+            }
             #[cfg(windows)]
             Err(OpenAppError::TimedOut) if guarded_windows_launch => json!({
                 "outcome":"launch_failed", "detail":{"dispatched":false},
@@ -609,10 +630,15 @@ where
                 let remedy = "On macOS, LaunchServices could not open the application; list_apps before retrying because the application may still start";
                 json!({"outcome":"launch_failed", "remedy":remedy})
             }
+            Err(OpenAppError::ReopenFailed) => json!({
+                "outcome":"launch_failed", "remedy":"The app is running, but its window couldn't be requested. Ask the person to open its window."
+            }),
             Err(OpenAppError::RunningChanged) => {
                 let mut remedy = "The running application changed or an additional process appeared while delivering the URL. The URL may have been delivered and another copy may have started; use list_apps and read_state before retrying.";
                 if native_windows_app(&app) {
                     remedy = "The running application changed; use list_apps before retrying.";
+                } else if may_reopen {
+                    remedy = "The running application changed while checking or opening its window. Use list_apps and read_state before retrying.";
                 }
                 json!({"outcome":"launch_failed", "remedy":remedy})
             }
@@ -696,7 +722,7 @@ where
             change.apply(&mut reply);
         }
         let history_advice = if let (true, Some(key), Some(outcome)) = (
-            attempted.load(Ordering::Acquire),
+            attempted.load(Ordering::Acquire) && !reopened,
             history_key,
             Outcome::from_reply(reply["outcome"].as_str().unwrap_or("")),
         ) {

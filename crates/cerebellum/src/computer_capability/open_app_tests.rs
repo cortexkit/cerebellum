@@ -18,6 +18,9 @@ mod support {
     ));
 }
 
+#[cfg(target_os = "macos")]
+mod reopen;
+
 fn installed(name: &str, bundle: &str) -> InstalledApp {
     InstalledApp {
         name: name.into(),
