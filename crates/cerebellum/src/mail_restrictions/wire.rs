@@ -188,10 +188,6 @@ pub(super) async fn read_inventory(
 }
 
 /// A lost or rejected confirmation is not an observation of Mail authority.
-#[allow(
-    dead_code,
-    reason = "the acknowledgment sender will check the unwrapped reply"
-)]
 pub(super) fn acknowledged(value: &Value, requested: NonZeroU64) -> bool {
     value.get("acked").and_then(Value::as_bool) == Some(true)
         && value.get("restriction_revision").and_then(decimal) == Some(requested.get())

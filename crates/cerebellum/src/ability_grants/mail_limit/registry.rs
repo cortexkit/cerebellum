@@ -1,15 +1,21 @@
 //! Publish registry evidence under the grant lock, separately from route and
 //! filesystem work. A pair is tied to the exact inventory that witnessed it.
 
-use std::{io, sync::Arc};
+use std::{io, num::NonZeroU64, sync::Arc};
 
-use tokio::sync::watch;
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
 
 use super::{
     disk::{Lift, Rebuild},
     AbilityGrants, Applied, FreshAnswers, GuardRefusal, Limits, Permit, StoreError,
 };
-use crate::mail_restrictions::wire::{Access, Inventory, Residence};
+use crate::{
+    ability_catalog::route::AckHandoff,
+    mail_restrictions::wire::{Access, Inventory, Residence},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WatchStamp {
@@ -40,6 +46,37 @@ pub(crate) struct Evidence<'a> {
     pub(crate) stamp: WatchStamp,
     pub(crate) inventory: &'a Arc<Inventory>,
     pub(crate) access: &'a CheckedAccess,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ConfirmationWork {
+    watch: WatchStamp,
+    row: Option<(NonZeroU64, bool)>,
+    highest: u64,
+    decision_generation: u64,
+    writable: bool,
+    drained: bool,
+    records_open: bool,
+    publication: super::disk::Proof,
+}
+
+impl ConfirmationWork {
+    pub(crate) fn same_registry_evidence(&self, prior: &Self) -> bool {
+        self.watch == prior.watch && self.row == prior.row && self.highest == prior.highest
+    }
+}
+
+pub(crate) enum AckCheck {
+    Retry,
+    Wait,
+    Done(ConfirmationWork),
+    Write,
+    Send(NonZeroU64),
+}
+
+pub(crate) struct SentAck {
+    decision: Applied,
+    connection: u64,
 }
 
 impl Limits {
@@ -77,6 +114,9 @@ impl Limits {
         if revision > state.highest {
             state.highest = revision;
             state.restriction_changed();
+            if let Some(work) = &self.registry_work {
+                work.notify_one();
+            }
         }
     }
 
@@ -132,11 +172,22 @@ impl Limits {
     }
 
     fn paired(&self, owner: &str, evidence: &Evidence<'_>) -> Option<Option<Applied>> {
+        let watch = self.watch.as_ref()?.borrow();
+        self.pair_at(owner, evidence, *watch)
+    }
+
+    fn pair_at(
+        &self,
+        owner: &str,
+        evidence: &Evidence<'_>,
+        stamp: WatchStamp,
+    ) -> Option<Option<Applied>> {
         let checked = evidence.access;
         let access = &checked.answer;
         let state = self.owners.get(owner)?;
-        if !self.watch_current()
-            || evidence.stamp != self.seen_watch
+        if !stamp.open
+            || stamp != self.seen_watch
+            || evidence.stamp != stamp
             || self
                 .inventory
                 .as_ref()
@@ -170,6 +221,32 @@ impl Limits {
             _ => None,
         }
     }
+
+    fn confirmation_work(&self, owner: &str, facts: &super::Owner) -> ConfirmationWork {
+        ConfirmationWork {
+            watch: self.seen_watch,
+            // A position-only reread must not turn a failed confirmation into
+            // an immediate retry or wake owners whose evidence did not change.
+            row: self
+                .inventory
+                .as_ref()
+                .and_then(|inventory| inventory.row(owner))
+                .map(|row| (row.restriction_revision, row.restricted)),
+            highest: facts.highest,
+            decision_generation: facts.decision_generation,
+            writable: facts.applied.is_some_and(|row| {
+                self.disk.durable(owner, row)
+                    || facts.confirmed == Some((self.seen_watch.connection, row))
+            }),
+            drained: facts.earlier.iter().all(|drain| drain.clear())
+                && (facts
+                    .applied
+                    .is_some_and(|row| !row.restricted && facts.highest == row.revision.get())
+                    || facts.generation.clear()),
+            records_open: self.records == super::RecordOpen::Open,
+            publication: self.disk.row_proof(owner),
+        }
+    }
 }
 
 impl AbilityGrants {
@@ -178,12 +255,16 @@ impl AbilityGrants {
         reader: impl FreshAnswers + 'static,
         watch: watch::Receiver<WatchStamp>,
         machine_id: Option<&str>,
+        work: Arc<Notify>,
+        write: Arc<Notify>,
     ) -> Result<bool, StoreError> {
         let mut state = self.lock()?;
         if self.mail_answers.set(Box::new(reader)).is_err() {
             return Ok(false);
         }
         state.mail.watch = Some(watch);
+        state.mail.registry_work = Some(work);
+        state.mail.registry_write = Some(write);
         state.mail.service_identified =
             machine_id.is_some_and(|id| subc_protocol::MachineId::parse(id).is_ok());
         Ok(true)
@@ -319,10 +400,21 @@ impl AbilityGrants {
     }
 
     /// Stage only a positive verified lift; no route or drain wait is done by the writer.
-    pub(crate) fn prepare_mail_lift(&self, owner: &str, evidence: &Evidence<'_>) -> bool {
-        let Ok(mut state) = self.lock() else {
+    pub(crate) fn prepare_mail_lift(
+        &self,
+        owner: &str,
+        evidence: &Evidence<'_>,
+        cutoff: Instant,
+    ) -> bool {
+        let Some(mut state) = self
+            .grants
+            .lock_within(cutoff.saturating_duration_since(Instant::now()))
+        else {
             return false;
         };
+        if Instant::now() >= cutoff {
+            return false;
+        }
         let mail = &mut state.mail;
         let Some(Some(row)) = mail.paired(owner, evidence) else {
             return false;
@@ -372,26 +464,29 @@ impl AbilityGrants {
         )
     }
 
-    pub(crate) fn mail_registry_owners(&self) -> Vec<String> {
+    pub(crate) fn mail_registry_owners(&self) -> Vec<(String, ConfirmationWork)> {
         self.lock().map_or_else(
             |_| Vec::new(),
             |state| {
-                state
-                    .mail
-                    .owners
+                let mail = &state.mail;
+                mail.owners
                     .iter()
                     .filter(|(_, row)| row.highest != 0)
-                    .map(|(owner, _)| owner.clone())
+                    .map(|(owner, row)| {
+                        if let Some(work) = &mail.registry_work {
+                            row.generation.notify_on_completion(work);
+                            for drain in &row.earlier {
+                                drain.notify_on_completion(work);
+                            }
+                        }
+                        (owner.clone(), mail.confirmation_work(owner, row))
+                    })
                     .collect()
             },
         )
     }
 
-    /// Readiness is not a receipt. The sender must recheck it at the locked handoff.
-    #[allow(
-        dead_code,
-        reason = "the acknowledgment sender will recheck the paired row at handoff"
-    )]
+    #[cfg(test)]
     pub(crate) fn mail_confirmation_ready(&self, owner: &str, evidence: &Evidence<'_>) -> bool {
         self.grants.try_lock().is_some_and(|state| {
             let mail = &state.mail;
@@ -401,5 +496,136 @@ impl AbilityGrants {
                     .flatten()
                     .is_some_and(|row| mail.locally_confirmable(owner, row))
         })
+    }
+
+    pub(crate) fn check_mail_confirmation(&self, owner: &str, evidence: &Evidence<'_>) -> AckCheck {
+        let Ok(state) = self.lock() else {
+            return AckCheck::Retry;
+        };
+        let mail = &state.mail;
+        let Some(facts) = mail.owners.get(owner) else {
+            return AckCheck::Retry;
+        };
+        if !mail.service_identified {
+            return AckCheck::Done(mail.confirmation_work(owner, facts));
+        }
+        let Some(row) = mail.paired(owner, evidence).flatten() else {
+            return AckCheck::Retry;
+        };
+        if facts.applied != Some(row) {
+            return if let Some(lift) = mail.lifts.get(owner) {
+                if mail.lift_ready(lift) {
+                    AckCheck::Write
+                } else {
+                    AckCheck::Wait
+                }
+            } else {
+                AckCheck::Retry
+            };
+        }
+        if !mail.drained(owner, row) {
+            return AckCheck::Wait;
+        }
+        if facts.confirmed == Some((evidence.stamp.connection, row)) {
+            // A fault can end the file proof, not a receipt for the same decision.
+            // The writer repairs the files independently of this confirmation.
+            return AckCheck::Done(mail.confirmation_work(owner, facts));
+        }
+        if !mail.disk.durable(owner, row) {
+            return if mail.disk.fault().is_some() {
+                AckCheck::Wait
+            } else {
+                AckCheck::Write
+            };
+        }
+        AckCheck::Send(row.revision)
+    }
+
+    pub(crate) fn handoff_mail_ack(
+        &self,
+        owner: &str,
+        evidence: &Evidence<'_>,
+        revision: NonZeroU64,
+        proof: Option<super::disk::Proof>,
+        cutoff: Instant,
+        handoff: AckHandoff,
+    ) -> Option<SentAck> {
+        let state = self
+            .grants
+            .lock_within(cutoff.saturating_duration_since(Instant::now()))?;
+        let mail = &state.mail;
+        // Keep the watch read guard through the enqueue. An invalidation either
+        // wins before this guard or follows the transfer of the frame.
+        let watch = mail.watch.as_ref()?.borrow();
+        let decision = mail.pair_at(owner, evidence, *watch).flatten()?;
+        let connection = watch.connection;
+        if !mail.service_identified
+            || revision != decision.revision
+            || !mail.locally_confirmable(owner, decision)
+            || mail.owners[owner].confirmed == Some((connection, decision))
+            || proof.is_none()
+            || proof != mail.disk.proof(owner)
+            || Instant::now() >= cutoff
+            || !handoff.send()
+        {
+            return None;
+        }
+        Some(SentAck {
+            decision,
+            connection,
+        })
+    }
+
+    pub(crate) fn settle_mail_ack(
+        &self,
+        owner: &str,
+        sent: SentAck,
+        evidence: &Evidence<'_>,
+        cutoff: Instant,
+    ) -> Result<Option<ConfirmationWork>, ()> {
+        let Some(mut state) = self
+            .grants
+            .lock_within(cutoff.saturating_duration_since(Instant::now()))
+        else {
+            return Err(());
+        };
+        let mail = &mut state.mail;
+        let Some(watch) = &mail.watch else {
+            return Err(());
+        };
+        let stamp = watch.borrow();
+        let Some(facts) = mail.owners.get_mut(owner) else {
+            return Err(());
+        };
+        if Instant::now() >= cutoff
+            || !stamp.open
+            || stamp.connection != sent.connection
+            || facts.applied != Some(sent.decision)
+            || facts.highest != sent.decision.revision.get()
+        {
+            return Err(());
+        }
+        facts.confirmed = Some((sent.connection, sent.decision));
+        Ok(mail
+            .pair_at(owner, evidence, *stamp)
+            .flatten()
+            .is_some()
+            .then(|| mail.confirmation_work(owner, &mail.owners[owner])))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mail_ack_confirmed_for_test(&self, owner: &str, revision: u64) -> bool {
+        let state = self.lock().unwrap();
+        let mail = &state.mail;
+        let stamp = *mail.watch.as_ref().unwrap().borrow();
+        stamp.open
+            && mail.owners.get(owner).is_some_and(|facts| {
+                facts.confirmed.is_some_and(|(connection, row)| {
+                    connection == stamp.connection
+                        && row.revision.get() == revision
+                        && facts.applied == Some(row)
+                        && facts.highest == revision
+                })
+            })
     }
 }

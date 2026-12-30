@@ -2,7 +2,7 @@
 //! module identity claim or a legacy launch nonce. Each check drops its own
 //! route after the last read.
 
-use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
+use std::{future::Future, num::NonZeroU64, path::PathBuf, pin::Pin, time::Duration};
 
 use cerebellum_ability::package::parse_json_with_unique_members;
 use cortexkit_role_agent_data::waiting_for::METHOD;
@@ -10,7 +10,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, ErrorBody, Flags, Frame, FrameType, Priority, RouteTarget};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    sync::oneshot,
+    task::JoinHandle,
+    time::{timeout_at, Instant},
+};
 
 use super::reader::{CallError, CatalogReadReply, CatalogReadRoute};
 use crate::mail_restrictions::{ACCESS, ACK, RESTRICTIONS};
@@ -23,6 +28,74 @@ pub(crate) type OpenedRoute<'a> =
 
 pub(crate) trait CatalogOpener: Send + Sync {
     fn open(&self) -> OpenedRoute<'_>;
+
+    fn open_mail_ack<'a>(
+        &'a self,
+        _owner: &'a str,
+        _revision: NonZeroU64,
+        _cutoff: Instant,
+    ) -> OpenedAck<'a> {
+        Box::pin(async { Err(CallError::Transport) })
+    }
+}
+
+pub(crate) type OpenedAck<'a> =
+    Pin<Box<dyn Future<Output = Result<PreparedAck, CallError>> + Send + 'a>>;
+
+pub(crate) struct AckHandoff(oneshot::Sender<Frame>, Frame);
+
+impl AckHandoff {
+    /// Called only at the grant owner's locked handoff. No stream work happens here.
+    pub(crate) fn send(self) -> bool {
+        self.0.send(self.1).is_ok()
+    }
+}
+
+pub(crate) struct PreparedAck {
+    handoff: Option<AckHandoff>,
+    reply: JoinHandle<Result<Value, CallError>>,
+}
+
+impl PreparedAck {
+    pub(crate) fn new<F>(
+        frame: Frame,
+        cutoff: Instant,
+        write_and_receive: impl FnOnce(Frame) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<Value, CallError>> + Send + 'static,
+    {
+        let (send, receive) = oneshot::channel();
+        let reply = tokio::spawn(async move {
+            timeout_at(cutoff, async move {
+                let frame = receive.await.map_err(|_| CallError::Transport)?;
+                if Instant::now() >= cutoff {
+                    return Err(CallError::Transport);
+                }
+                write_and_receive(frame).await
+            })
+            .await
+            .map_err(|_| CallError::Transport)?
+        });
+        Self {
+            handoff: Some(AckHandoff(send, frame)),
+            reply,
+        }
+    }
+
+    pub(crate) fn handoff(&mut self) -> AckHandoff {
+        self.handoff.take().expect("only one frame per Mail route")
+    }
+
+    pub(crate) async fn reply(mut self) -> Result<Value, CallError> {
+        (&mut self.reply).await.map_err(|_| CallError::Transport)?
+    }
+}
+
+impl Drop for PreparedAck {
+    fn drop(&mut self) {
+        self.reply.abort();
+    }
 }
 
 pub(crate) struct DaemonCatalog {
@@ -90,6 +163,15 @@ impl CatalogOpener for DaemonCatalog {
     fn open(&self) -> OpenedRoute<'_> {
         Box::pin(async move { Ok(Box::new(self.connect().await?) as Box<dyn CatalogReadRoute>) })
     }
+
+    fn open_mail_ack<'a>(
+        &'a self,
+        owner: &'a str,
+        revision: NonZeroU64,
+        cutoff: Instant,
+    ) -> OpenedAck<'a> {
+        Box::pin(async move { self.connect().await?.prepare_ack(owner, revision, cutoff) })
+    }
 }
 
 struct DaemonRoute {
@@ -131,37 +213,70 @@ impl DaemonRoute {
             next_correlation: 1,
         })
     }
+
+    fn prepare_ack(
+        mut self,
+        owner: &str,
+        revision: NonZeroU64,
+        cutoff: Instant,
+    ) -> Result<PreparedAck, CallError> {
+        let frame = self.request(
+            ACK,
+            json!({"agent_id": owner, "restriction_revision": revision.to_string()}),
+        )?;
+        Ok(PreparedAck::new(frame, cutoff, move |frame| async move {
+            self.exchange(ACK, frame).await
+        }))
+    }
+
+    fn request(&mut self, method: &'static str, params: Value) -> Result<Frame, CallError> {
+        let corr = self.next_correlation;
+        self.next_correlation += 1;
+        let body = serde_json::to_vec(&json!({"method": method, "params": params}))
+            .map_err(|_| CallError::Transport)?;
+        Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Background, false),
+            self.channel,
+            self.epoch,
+            corr,
+            body,
+        )
+        .map_err(|_| CallError::Transport)
+    }
+
+    async fn exchange(&mut self, method: &str, request: Frame) -> Result<Value, CallError> {
+        write_frame(&mut self.stream, &request)
+            .await
+            .map_err(|_| CallError::Transport)?;
+        let reply = receive(
+            &mut self.stream,
+            self.channel,
+            self.epoch,
+            request.header.corr,
+        )
+        .await?;
+        match reply.header.ty {
+            FrameType::Response => decode_response(method, &reply.body),
+            FrameType::Error => {
+                let error: ErrorBody =
+                    serde_json::from_slice(&reply.body).map_err(|_| CallError::Transport)?;
+                Err(CallError::Refused(error.code, error.detail))
+            }
+            _ => Err(CallError::Transport),
+        }
+    }
 }
 
 impl CatalogReadRoute for DaemonRoute {
     fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
         Box::pin(async move {
-            let corr = self.next_correlation;
-            self.next_correlation += 1;
-            let body = serde_json::to_vec(&json!({"method": method, "params": params}))
-                .map_err(|_| CallError::Transport)?;
-            let request = Frame::build(
-                FrameType::Request,
-                Flags::new(false, Priority::Background, false),
-                self.channel,
-                self.epoch,
-                corr,
-                body,
-            )
-            .map_err(|_| CallError::Transport)?;
-            write_frame(&mut self.stream, &request)
-                .await
-                .map_err(|_| CallError::Transport)?;
-            let reply = receive(&mut self.stream, self.channel, self.epoch, corr).await?;
-            match reply.header.ty {
-                FrameType::Response => decode_response(method, &reply.body),
-                FrameType::Error => {
-                    let error: ErrorBody =
-                        serde_json::from_slice(&reply.body).map_err(|_| CallError::Transport)?;
-                    Err(CallError::Refused(error.code, error.detail))
-                }
-                _ => Err(CallError::Transport),
+            if method == ACK {
+                // Acknowledgments must go through the grant owner's synchronous handoff.
+                return Err(CallError::Transport);
             }
+            let request = self.request(method, params)?;
+            self.exchange(method, request).await
         })
     }
 }

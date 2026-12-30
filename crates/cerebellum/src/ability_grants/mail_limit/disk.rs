@@ -92,7 +92,7 @@ impl View {
         self.condition.allows().then(|| self.row_proof(owner))
     }
 
-    fn row_proof(&self, owner: &str) -> Proof {
+    pub(super) fn row_proof(&self, owner: &str) -> Proof {
         Proof {
             closure: self.closure,
             row: self.row_versions.get(owner).copied().unwrap_or(0),
@@ -121,6 +121,13 @@ impl View {
 
     pub(super) fn durable(&self, owner: &str, applied: Applied) -> bool {
         self.condition == Condition::Good && self.durable.get(owner) == Some(&applied)
+    }
+
+    fn needs_repair(&self) -> bool {
+        matches!(
+            self.condition,
+            Condition::Prove | Condition::Floor | Condition::Rewrite | Condition::Rebuild
+        )
     }
 }
 
@@ -157,6 +164,7 @@ fn fault(snapshot: &Snapshot) -> Option<Fault> {
 impl Limits {
     fn observe_disk(&mut self, snapshot: Snapshot) -> Option<Snapshot> {
         let old = self.disk.snapshot.take();
+        let prior_condition = self.disk.condition;
         let floor = snapshot.identity(Kind::Floor);
         let limits = snapshot.identity(Kind::Limits);
         let same_tree = old.as_ref().is_some_and(|old| old.same_tree(&snapshot));
@@ -275,6 +283,18 @@ impl Limits {
                 owner.signal();
             }
         }
+        if condition != prior_condition {
+            if let Some(write) = self
+                .registry_write
+                .as_ref()
+                .filter(|_| self.disk.needs_repair())
+            {
+                write.notify_one();
+            }
+            if let Some(work) = &self.registry_work {
+                work.notify_one();
+            }
+        }
         self.disk.snapshot = Some(snapshot);
         old
     }
@@ -289,6 +309,8 @@ pub(in crate::ability_grants) struct Disk {
     fault: Mutex<Option<TestFault>>,
     #[cfg(test)]
     after_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    scans: std::sync::atomic::AtomicUsize,
 }
 
 impl Disk {
@@ -302,6 +324,8 @@ impl Disk {
             fault: Mutex::default(),
             #[cfg(test)]
             after_sync: Mutex::default(),
+            #[cfg(test)]
+            scans: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -326,6 +350,9 @@ impl Disk {
     }
 
     fn observe(&self, mail: &mut Limits, snapshot: Snapshot) -> io::Result<Option<Snapshot>> {
+        #[cfg(test)]
+        self.scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let old = mail.observe_disk(snapshot);
         *lock(&self.health_fault)? = mail.disk.fault();
         Ok(old)
@@ -477,6 +504,26 @@ impl Limits {
             })
     }
 
+    fn abandon_lift(&mut self, lift: &Lift) {
+        if self.lifts.get(&lift.row.agent_id).is_some_and(|staged| {
+            staged.observations != lift.observations || staged.retirement != lift.retirement
+        }) {
+            return;
+        }
+        let owner = self
+            .owners
+            .get_mut(&lift.row.agent_id)
+            .expect("staged Mail owner");
+        if owner.staged == Some(lift.row.restriction_revision)
+            && owner.retirement == lift.retirement
+        {
+            // A waiting writer may already have copied this lift. It must not
+            // reuse the abandoned proof or restore the unpublished false row.
+            owner.staged = None;
+        }
+        self.lifts.remove(&lift.row.agent_id);
+    }
+
     fn observe_inventory_for_rebuild(&mut self, rebuild: &Rebuild<'_>) {
         for row in rebuild.rows {
             if row.restricted {
@@ -509,6 +556,15 @@ impl AbilityGrants {
     }
 
     #[cfg(test)]
+    pub(crate) fn mail_file_scans_for_test(&self) -> usize {
+        self.mail_disk
+            .as_ref()
+            .unwrap()
+            .scans
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_mail_limits_bytes(rows: Vec<Decision>) -> Vec<u8> {
         limits_file::encode(rows).unwrap()
     }
@@ -523,13 +579,19 @@ impl AbilityGrants {
 
     pub(crate) fn mail_file_proof(&self, owner: &str) -> io::Result<(Option<Proof>, bool)> {
         self.mail_disk.as_ref().map_or(Ok((None, false)), |disk| {
-            disk.refresh_and(self, |view| {
-                let needs_repair = matches!(
-                    view.condition,
-                    Condition::Prove | Condition::Floor | Condition::Rewrite | Condition::Rebuild
-                );
-                (view.proof(owner), needs_repair)
-            })
+            disk.refresh_and(self, |view| (view.proof(owner), view.needs_repair()))
+        })
+    }
+
+    pub(crate) fn mail_write_pending(&self) -> bool {
+        self.lock().is_ok_and(|state| {
+            let mail = &state.mail;
+            mail.disk.needs_repair()
+                || mail.disk.condition.allows()
+                    && mail.owners.iter().any(|(id, owner)| {
+                        owner.applied.is_some_and(|row| !mail.disk.durable(id, row))
+                    })
+                || mail.lifts.values().any(|lift| mail.lift_ready(lift))
         })
     }
 
@@ -559,68 +621,83 @@ impl AbilityGrants {
             Plan::new(&state.mail, rebuild.as_ref(), lifts)
         };
         let Some(mut plan) = plan else { return Ok(()) };
+        // A failed write must not become a lift on the writer's next pass.
+        // Waiters may have copied these staged rows before acquiring the turn.
+        let result = plan.write(disk, self);
+        if result.is_err() {
+            let mut state = self.lock().map_err(store_unavailable)?;
+            for lift in &plan.lifts {
+                state.mail.abandon_lift(lift);
+            }
+        }
+        result
+    }
+}
+
+impl Plan {
+    fn write(&mut self, disk: &Disk, store: &AbilityGrants) -> io::Result<()> {
         let tree = Tree::ensure(&disk.path)?;
-        disk.refresh(self)?;
+        disk.refresh(store)?;
         let floor_bytes = format_floor::mail_restriction_floor_bytes(
             &disk.path.join(format_floor::FORMAT_FLOOR_FILE),
-            plan.floor.as_ref().map(|floor| floor.bytes.as_ref()),
+            self.floor.as_ref().map(|floor| floor.bytes.as_ref()),
         )
         .map_err(io::Error::other)?;
         if cfg!(windows)
-            || plan
+            || self
                 .floor
                 .as_ref()
                 .is_none_or(|floor| *floor.bytes != floor_bytes)
         {
-            plan.floor = Some(disk.replace(
-                self,
+            self.floor = Some(disk.replace(
+                store,
                 &tree,
                 Kind::Floor,
                 floor_bytes,
-                plan.floor.as_ref(),
-                plan.limits.as_ref(),
+                self.floor.as_ref(),
+                self.limits.as_ref(),
             )?);
         } else {
             disk.sync(&tree, Kind::Floor)?;
         }
-        let limits_bytes = if let Some(empty) = plan
+        let limits_bytes = if let Some(empty) = self
             .limits
             .as_ref()
-            .filter(|_| plan.rows.is_empty() && plan.rebuilding_at.is_none())
+            .filter(|_| self.rows.is_empty() && self.rebuilding_at.is_none())
         {
             // Proving an existing empty rebuild does not create another one.
             empty.bytes.to_vec()
         } else {
-            limits_file::encode(plan.rows.values().cloned().collect())?
+            limits_file::encode(self.rows.values().cloned().collect())?
         };
         if cfg!(windows)
-            || plan
+            || self
                 .limits
                 .as_ref()
                 .is_none_or(|limits| *limits.bytes != limits_bytes)
             || matches!(
-                plan.condition,
+                self.condition,
                 Condition::Good | Condition::First | Condition::Rewrite | Condition::Rebuild
             )
         {
-            plan.limits = Some(disk.replace(
-                self,
+            self.limits = Some(disk.replace(
+                store,
                 &tree,
                 Kind::Limits,
                 limits_bytes,
-                plan.floor.as_ref(),
-                plan.limits.as_ref(),
+                self.floor.as_ref(),
+                self.limits.as_ref(),
             )?);
         } else {
             disk.sync(&tree, Kind::Limits)?;
         }
-        disk.refresh(self)?;
+        disk.refresh(store)?;
         #[cfg(test)]
         if let Some(after_sync) = lock(&disk.after_sync)?.take() {
             after_sync();
         }
-        let mut state = self.lock().map_err(store_unavailable)?;
-        plan.publish(&mut state.mail, &tree);
+        let mut state = store.lock().map_err(store_unavailable)?;
+        self.publish(&mut state.mail, &tree);
         Ok(())
     }
 }
@@ -710,7 +787,7 @@ impl Plan {
         })
     }
 
-    fn publish(self, mail: &mut Limits, tree: &Tree) {
+    fn publish(&mut self, mail: &mut Limits, tree: &Tree) {
         // Keep the observed epoch through publication; a watch update that won
         // the race before this step makes the staged write unusable.
         let watch = mail.watch.clone();
@@ -725,22 +802,30 @@ impl Plan {
                 .rebuilding_at
                 .is_some_and(|epoch| !current || mail.observations != epoch)
         {
+            for lift in &self.lifts {
+                mail.abandon_lift(lift);
+            }
             return;
         }
         mail.disk.first = false;
         mail.disk.set_condition(Condition::Good);
-        mail.disk.durable = self
-            .rows
+        mail.disk.durable = std::mem::take(&mut self.rows)
             .into_iter()
             .map(|(owner, row)| (owner, applied(&row)))
             .collect();
-        for lift in self.lifts {
+        for lift in std::mem::take(&mut self.lifts) {
             if current && mail.lift_locally_ready(&lift) {
                 mail.owners
                     .get_mut(&lift.row.agent_id)
                     .expect("staged Mail owner")
                     .apply(applied(&lift.row));
+                mail.lifts.remove(&lift.row.agent_id);
+            } else {
+                mail.abandon_lift(&lift);
             }
+        }
+        if let Some(work) = &mail.registry_work {
+            work.notify_one();
         }
     }
 }

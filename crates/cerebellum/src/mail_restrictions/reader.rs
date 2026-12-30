@@ -5,8 +5,8 @@ use std::sync::{
 
 use tokio::{
     sync::{watch, Notify},
-    task::{spawn_blocking, JoinSet},
-    time::{sleep, timeout_at, Instant},
+    task::spawn_blocking,
+    time::Instant,
 };
 
 use crate::{
@@ -27,6 +27,7 @@ use super::{
     wire::{self, Inventory},
 };
 
+mod confirmation;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +46,10 @@ struct Reader {
     refresh: Notify,
     wanted: AtomicU64,
     write: Arc<Notify>,
+    confirm: Arc<Notify>,
+    writes_done: watch::Sender<u64>,
+    #[cfg(test)]
+    attempts_done: AtomicU64,
     order: AtomicU64,
     limit: Option<usize>,
 }
@@ -123,11 +128,21 @@ impl Reader {
             refresh: Notify::new(),
             wanted: AtomicU64::new(0),
             write: Arc::new(Notify::new()),
+            confirm: Arc::new(Notify::new()),
+            writes_done: watch::channel(0).0,
+            #[cfg(test)]
+            attempts_done: AtomicU64::new(0),
             order: AtomicU64::new(0),
             limit,
         });
         if !store
-            .install_mail_reader(Arc::clone(&reader), events, machine_id)
+            .install_mail_reader(
+                Arc::clone(&reader),
+                events,
+                machine_id,
+                Arc::clone(&reader.confirm),
+                Arc::clone(&reader.write),
+            )
             .ok()?
         {
             return None;
@@ -218,7 +233,17 @@ impl Reader {
                 let inventory = result.map(Arc::new);
                 let checked = inventory.clone();
                 if !matches!(
-                    spawn_blocking(move || store.publish_mail_inventory(stamp, checked)).await,
+                    spawn_blocking({
+                        let write = Arc::clone(&self.write);
+                        move || {
+                            let published = store.publish_mail_inventory(stamp, checked);
+                            if published && store.mail_write_pending() {
+                                write.notify_one();
+                            }
+                            published
+                        }
+                    })
+                    .await,
                     Ok(true)
                 ) {
                     if *lease.borrow() == stamp {
@@ -235,7 +260,7 @@ impl Reader {
                     inventory,
                 };
                 published.send_replace(last.clone());
-                self.write.notify_one();
+                self.confirm.notify_one();
                 retry_at = Instant::now() + RETRY_DELAY;
                 continue;
             }
@@ -253,44 +278,35 @@ impl Reader {
     }
 
     async fn drive_writer(&self) {
+        let mut retry = None;
         loop {
+            tokio::select! {
+                () = self.write.notified() => {},
+                () = wait_for_retry(retry) => {},
+            }
             let Some(store) = self.store.upgrade() else {
                 return;
             };
-            let _ = spawn_blocking(move || store.write_mail_registry_state()).await;
-            tokio::select! {
-                () = self.write.notified() => {},
-                () = sleep(RETRY_DELAY) => {},
-            }
+            let Ok(pending) = spawn_blocking(move || {
+                store.write_mail_registry_state().is_err() || store.mail_write_pending()
+            })
+            .await
+            else {
+                return;
+            };
+            self.writes_done.send_modify(|done| {
+                *done = done.checked_add(1).expect("Mail writer attempts exhausted")
+            });
+            retry = pending.then(|| Instant::now() + RETRY_DELAY);
         }
     }
+}
 
-    async fn retry_owners(self: &Arc<Self>) {
-        let mut attempts = JoinSet::new();
-        let mut active = std::collections::BTreeSet::new();
-        let mut ticks = tokio::time::interval(RETRY_DELAY);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                result = attempts.join_next(), if !attempts.is_empty() => {
-                    if let Some(Ok(owner)) = result { active.remove(&owner); }
-                }
-                _ = ticks.tick() => {
-                    if self.inventory.borrow().inventory.is_none() || !self.lease.borrow().open { continue; }
-                    let Some(store) = self.store.upgrade() else { return };
-                    let Ok(owners) = spawn_blocking(move || store.mail_registry_owners()).await else { return };
-                    for owner in owners {
-                        if !active.insert(owner.clone()) { continue; }
-                        let reader = Arc::clone(self);
-                        attempts.spawn(async move {
-                            let cutoff = Instant::now() + CHECK_READ_BUDGET;
-                            let _ = timeout_at(cutoff, reader.lookup(&owner, cutoff)).await;
-                            owner
-                        });
-                    }
-                }
-            }
-        }
+async fn wait_for_retry(at: Option<Instant>) {
+    if let Some(at) = at {
+        tokio::time::sleep_until(at).await;
+    } else {
+        std::future::pending().await
     }
 }
 
@@ -320,17 +336,41 @@ impl Reader {
         let store = self.store.upgrade()?;
         let owner = owner.to_owned();
         let arrived = self.next_order();
-        let restricted = answer.restricted;
-        let checked = spawn_blocking(move || {
-            store.publish_mail_access(&owner, stamp, answer, began, arrived)
-        })
-        .await
-        .ok()
-        .flatten();
-        if restricted && checked.is_some() {
-            self.write.notify_one();
+        spawn_blocking(move || store.publish_mail_access(&owner, stamp, answer, began, arrived))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn pair(
+        &self,
+        stamp: WatchStamp,
+        owner: &str,
+        cutoff: Instant,
+    ) -> Option<(Arc<Inventory>, CheckedAccess)> {
+        // A live limit does not have to wait for the other reply to finish.
+        let (mut inventory, mut access) = tokio::join!(
+            self.get_inventory(stamp, None),
+            self.live(stamp, owner, cutoff)
+        );
+        if *self.lease.borrow() != stamp {
+            return None;
         }
-        checked
+        if let Some(snapshot) = &inventory {
+            if access
+                .as_ref()
+                .is_some_and(|live| snapshot.position != live.position())
+            {
+                inventory = self.get_inventory(stamp, Some(snapshot)).await;
+                access = self.live(stamp, owner, cutoff).await;
+            } else if access
+                .as_ref()
+                .is_none_or(CheckedAccess::residence_conflict)
+            {
+                access = self.live(stamp, owner, cutoff).await;
+            }
+        }
+        Some((inventory?, access?))
     }
 
     async fn lookup(&self, owner: &str, cutoff: Instant) -> Result<Permit, GuardRefusal> {
@@ -360,32 +400,11 @@ impl Reader {
             if !stamp.open || stamp.hard_end != first.hard_end || Instant::now() >= cutoff {
                 return Err(refusal().await);
             }
-            // A live limit does not have to wait for the other reply to finish.
-            let (mut inventory, mut access) = tokio::join!(
-                self.get_inventory(stamp, None),
-                self.live(stamp, owner, cutoff)
-            );
+            let pair = self.pair(stamp, owner, cutoff).await;
             if *self.lease.borrow() != stamp {
                 continue;
             }
-            if let Some(snapshot) = &inventory {
-                if access
-                    .as_ref()
-                    .is_some_and(|live| snapshot.position != live.position())
-                {
-                    inventory = self.get_inventory(stamp, Some(snapshot)).await;
-                    access = self.live(stamp, owner, cutoff).await;
-                } else if access
-                    .as_ref()
-                    .is_none_or(CheckedAccess::residence_conflict)
-                {
-                    access = self.live(stamp, owner, cutoff).await;
-                }
-            }
-            if *self.lease.borrow() != stamp {
-                continue;
-            }
-            let (Some(inventory), Some(access)) = (inventory, access) else {
+            let Some((inventory, access)) = pair else {
                 return Err(refusal().await);
             };
             let store = Arc::clone(&store);
@@ -407,7 +426,7 @@ impl Reader {
                     inventory: &inventory,
                     access: &access,
                 };
-                if Instant::now() < cutoff && store.prepare_mail_lift(&owner, &evidence) {
+                if store.prepare_mail_lift(&owner, &evidence, cutoff) {
                     let _ = store.write_mail_registry_state();
                     proof = scan()?;
                 }

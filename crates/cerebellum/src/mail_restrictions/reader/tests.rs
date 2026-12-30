@@ -9,16 +9,19 @@ use std::{
 use cortexkit_test_support::ScratchDir;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::time::{sleep, timeout_at};
 
 use crate::{
     ability_catalog::{
         reader::{CallError, CatalogReadReply, CatalogReadRoute},
-        route::{decode_response, OpenedRoute},
+        route::{decode_response, OpenedAck, OpenedRoute, PreparedAck},
     },
     mail_restrictions::{ACCESS, ACK, RESTRICTIONS},
 };
 
 use super::*;
+
+mod confirmations;
 
 const ID: &str = "01010101010101010101010101010101";
 const A: &str = "agent_0123456789abcdef";
@@ -34,6 +37,8 @@ enum Reply {
     Refused,
     Silent,
     Held(Arc<Notify>, Value),
+    Lost,
+    Envelope(Value),
 }
 
 #[derive(Default)]
@@ -41,6 +46,9 @@ struct Script {
     inventory: VecDeque<(Value, Reply)>,
     default_inventory: Option<Reply>,
     access: BTreeMap<String, Reply>,
+    ack: BTreeMap<String, Reply>,
+    ack_open_gate: Option<Arc<Notify>>,
+    ack_opened: usize,
     calls: Vec<(&'static str, Value)>,
     dropped_routes: usize,
 }
@@ -76,6 +84,44 @@ impl CatalogOpener for Peer {
     fn open(&self) -> OpenedRoute<'_> {
         Box::pin(async { Ok(Box::new(Route(self.clone())) as Box<dyn CatalogReadRoute>) })
     }
+
+    fn open_mail_ack<'a>(
+        &'a self,
+        owner: &'a str,
+        revision: NonZeroU64,
+        cutoff: Instant,
+    ) -> OpenedAck<'a> {
+        Box::pin(async move {
+            let frame = subc_protocol::Frame::build(
+                subc_protocol::FrameType::Request,
+                crate::control_flags(),
+                2,
+                1,
+                1,
+                serde_json::to_vec(&json!({"method": ACK, "params": {
+                    "agent_id": owner, "restriction_revision": revision.to_string()
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+            let peer = self.clone();
+            let mut route = Route(peer);
+            let prepared = PreparedAck::new(frame, cutoff, move |frame| async move {
+                let request: Value = serde_json::from_slice(&frame.body).unwrap();
+                assert_eq!(request["method"], ACK);
+                route.call(ACK, request["params"].clone()).await
+            });
+            let gate = {
+                let mut script = self.0.lock().unwrap();
+                script.ack_opened += 1;
+                script.ack_open_gate.take()
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(prepared)
+        })
+    }
 }
 
 struct Route(Peer);
@@ -107,7 +153,12 @@ impl CatalogReadRoute for Route {
                         .cloned()
                         .unwrap_or(Reply::Refused)
                 }
-                _ => panic!("the verdict reader must not send {method}"),
+                ACK => peer
+                    .ack
+                    .get(params["agent_id"].as_str().unwrap())
+                    .cloned()
+                    .unwrap_or(Reply::Refused),
+                _ => panic!("the Mail reader must not send {method}"),
             }
         };
         Box::pin(async move {
@@ -115,6 +166,10 @@ impl CatalogReadRoute for Route {
                 Reply::Body(value) => Ok(value),
                 Reply::Refused => Err(CallError::Refused("unknown_method".into(), None)),
                 Reply::Silent => pending().await,
+                Reply::Lost => Err(CallError::Transport),
+                Reply::Envelope(body) => {
+                    decode_response(method, &serde_json::to_vec(&body).unwrap())
+                }
                 Reply::Held(gate, value) => {
                     gate.notified().await;
                     Ok(value)
@@ -142,7 +197,7 @@ fn cutoff() -> Instant {
 }
 
 struct Rig {
-    home: ScratchDir,
+    home: Arc<ScratchDir>,
     store: Arc<AbilityGrants>,
     reader: Arc<Reader>,
     lease: Lease,
@@ -151,12 +206,22 @@ struct Rig {
 
 impl Rig {
     fn new(peer: Peer, hardware: bool, identity: Option<&str>, limit: Option<usize>) -> Self {
-        let home = ScratchDir::new("mail-reader");
+        Self::with_records(peer, hardware, identity, limit, true)
+    }
+
+    fn with_records(
+        peer: Peer,
+        hardware: bool,
+        identity: Option<&str>,
+        limit: Option<usize>,
+        records_opened: bool,
+    ) -> Self {
+        let home = Arc::new(ScratchDir::new("mail-reader"));
         let store = Arc::new(AbilityGrants::at_data_home(
             home.path(),
             hardware.then(|| "synthetic-hardware".into()),
         ));
-        store.mail_call_records_opened(true).unwrap();
+        store.mail_call_records_opened(records_opened).unwrap();
         let (reader, lease, published) =
             Reader::attach(&store, Arc::new(peer.clone()), identity, limit).unwrap();
         let task = tokio::spawn({
@@ -568,7 +633,7 @@ async fn u10_u11_lower_true_and_unpaired_high_false_retire_earlier_work() {
     let peer = Peer::default();
     peer.inventory(inventory(1, &[(A, 1, false)]));
     peer.access(A, access(1, 1, false, "here", 0));
-    let rig = Rig::new(peer.clone(), true, Some(ID), None);
+    let mut rig = Rig::new(peer.clone(), true, Some(ID), None);
     let original = rig
         .store
         .admit_registry_test(rig.result(A).await.ok().unwrap())
@@ -599,9 +664,14 @@ async fn u10_u11_lower_true_and_unpaired_high_false_retire_earlier_work() {
     peer.access(A, access(2, 3, false, "here", 0));
     assert!(rig.result(A).await.is_ok());
 
+    // Close the first owner's file handles before the restarted owner can replace the files.
+    let home = Arc::clone(&rig.home);
+    rig.task.abort();
+    let _ = (&mut rig.task).await;
+    drop(rig);
     // The restarted grant owner proves its sole row, not a permission from disk.
     let store = Arc::new(AbilityGrants::at_data_home(
-        rig.home.path(),
+        home.path(),
         Some("hardware".into()),
     ));
     store.mail_call_records_opened(true).unwrap();
@@ -832,12 +902,16 @@ async fn d3_and_d9_quiet_repair_and_first_writer_identity() {
     assert!(rig.ready(A).await);
     writer.abort();
     let _ = writer.await;
-    // Keep the entire tree under the scratch home but replace the published path.
-    std::fs::rename(rig.files(), rig.home.path().join("old-mail-files")).unwrap();
-    assert_eq!(rig.result(B).await.err(), Some(UNKNOWN));
-    assert_eq!(rig.result(A).await.err(), Some(LIMITED));
-    rig.persist();
-    assert!(rig.result(B).await.is_ok());
+    // Windows disallows renaming the pinned directory. The floor replacement
+    // and repair above exercise loss of the file proof there.
+    #[cfg(unix)]
+    {
+        std::fs::rename(rig.files(), rig.home.path().join("old-mail-files")).unwrap();
+        assert_eq!(rig.result(B).await.err(), Some(UNKNOWN));
+        assert_eq!(rig.result(A).await.err(), Some(LIMITED));
+        rig.persist();
+        assert!(rig.result(B).await.is_ok());
+    }
     assert_eq!(peer.count(RESTRICTIONS), 1);
     assert_eq!(peer.count(ACK), 0);
 }
@@ -872,6 +946,8 @@ async fn d11_watch_loss_abandons_a_written_lift_without_forgetting_highest_seen(
     let reopened = AbilityGrants::at_data_home(rig.home.path(), None);
     reopened.check_mail_files().unwrap();
     assert_eq!(reopened.mail_refusal(A), UNKNOWN);
+    // This probe pins its own limits snapshot. Close it before the live owner writes again.
+    drop(reopened);
 
     peer.inventory(inventory(3, &[(A, 3, true)]));
     peer.access(A, access(3, 3, true, "here", 0));

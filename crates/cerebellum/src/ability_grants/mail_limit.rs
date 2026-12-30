@@ -13,7 +13,7 @@ mod tests;
 pub(in crate::ability_grants) use disk::Disk;
 pub(crate) use limits_file::Decision;
 pub(crate) use limits_file::FORMAT;
-pub(crate) use registry::{CheckedAccess, Evidence, WatchStamp};
+pub(crate) use registry::{AckCheck, CheckedAccess, ConfirmationWork, Evidence, WatchStamp};
 
 use std::{collections::BTreeMap, future::Future, num::NonZeroU64, pin::Pin, sync::Arc};
 
@@ -126,6 +126,7 @@ struct Owner {
     generation: Arc<Drain>,
     earlier: Vec<Arc<Drain>>,
     staged: Option<NonZeroU64>,
+    confirmed: Option<(u64, Applied)>,
     signals: Vec<std::sync::Weak<Notify>>,
     #[cfg(any(test, feature = "test-support"))]
     fixture: bool,
@@ -172,6 +173,7 @@ impl Owner {
             .checked_add(1)
             .expect("Mail decision generation exhausted");
         self.applied = Some(decision);
+        self.confirmed = None;
         self.staged = None;
     }
 }
@@ -189,6 +191,8 @@ pub(super) struct Limits {
     service_identified: bool,
     inventory: Option<Arc<Inventory>>,
     lifts: BTreeMap<String, disk::Lift>,
+    registry_work: Option<Arc<Notify>>,
+    registry_write: Option<Arc<Notify>>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -305,6 +309,7 @@ impl Limits {
     /// replace the applied decision.
     fn observe_limit(&mut self, owner: &str, revision: NonZeroU64) {
         let state = self.owners.entry(owner.into()).or_default();
+        let before = (state.highest, state.applied);
         state.restriction_changed();
         state.highest = state.highest.max(revision.get());
         if state
@@ -317,6 +322,14 @@ impl Limits {
                 restricted: true,
             });
         }
+        if before != (state.highest, state.applied) {
+            if let Some(work) = &self.registry_work {
+                work.notify_one();
+            }
+            if let Some(write) = &self.registry_write {
+                write.notify_one();
+            }
+        }
     }
 
     fn records_opened(&mut self, opened: bool) {
@@ -326,6 +339,9 @@ impl Limits {
             } else {
                 RecordOpen::Failed
             };
+            if let Some(work) = &self.registry_work {
+                work.notify_one();
+            }
         }
     }
 
@@ -427,6 +443,17 @@ impl AbilityGrants {
             .unwrap()
             .mail
             .admit(permit, &Arc::new(Notify::new()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_mail_registry_test(
+        &self,
+        permit: &Permit,
+    ) -> Result<CommandReservation, GuardRefusal> {
+        self.lock()
+            .unwrap()
+            .mail
+            .reserve_command(&permit.owner, permit)
     }
 }
 

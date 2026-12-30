@@ -1,6 +1,6 @@
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 
 /// A decision generation. New holds are taken under the store lock, so once
@@ -9,6 +9,7 @@ use std::sync::{
 pub(super) struct Drain {
     in_flight: AtomicUsize,
     unsettled: AtomicBool,
+    completed: OnceLock<Arc<tokio::sync::Notify>>,
 }
 
 impl Drain {
@@ -21,6 +22,10 @@ impl Drain {
         self.in_flight.load(Ordering::Acquire) == 0 && !self.unsettled.load(Ordering::Acquire)
     }
 
+    pub(super) fn notify_on_completion(&self, notify: &Arc<tokio::sync::Notify>) {
+        self.completed.get_or_init(|| Arc::clone(notify));
+    }
+
     #[cfg(test)]
     pub(super) fn in_flight_for_test(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
@@ -31,7 +36,11 @@ pub(crate) struct Flight(Arc<Drain>);
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::Release);
+        if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(notify) = self.0.completed.get() {
+                notify.notify_one();
+            }
+        }
     }
 }
 

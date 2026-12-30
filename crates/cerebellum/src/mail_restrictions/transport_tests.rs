@@ -116,7 +116,7 @@ async fn round_trip(
     let params = match method {
         RESTRICTIONS => json!({}),
         ACCESS => json!({"agent_id":"synthetic-a","fresh":true}),
-        ACK => json!({"agent_id":"synthetic-a","restriction_revision":"1"}),
+        ACK => json!({"agent_id":"agent_0123456789abcdef","restriction_revision":"1"}),
         _ => unreachable!(),
     };
     let client = async {
@@ -140,7 +140,19 @@ async fn round_trip(
         let mut route = DaemonRoute::open(stream, supervised_open_body())
             .await
             .unwrap();
-        route.call(method, params.clone()).await
+        if method == ACK {
+            let mut prepared = route
+                .prepare_ack(
+                    params["agent_id"].as_str().unwrap(),
+                    NonZeroU64::MIN,
+                    Instant::now() + crate::test_support::HANG_GUARD,
+                )
+                .unwrap();
+            assert!(prepared.handoff().send());
+            prepared.reply().await
+        } else {
+            route.call(method, params.clone()).await
+        }
     };
     let peer = async {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -211,6 +223,53 @@ async fn round_trip(
     .await
     .unwrap();
     result
+}
+
+#[tokio::test]
+async fn r1_attested_handoff_receives_the_recorded_cerebellum_ack() {
+    let recording: Value = serde_json::from_slice(include_bytes!(
+        "reader/fixtures/restriction-ack-cerebellum.json"
+    ))
+    .unwrap();
+    assert_eq!(recording["caller"], STAMP);
+    let reply = serde_json::to_vec(&recording["reply"]).unwrap();
+    assert_eq!(
+        round_trip(ACK, DECLARED, &reply).await,
+        Ok(recording["reply"]["result"].clone())
+    );
+}
+
+#[tokio::test]
+async fn k3_a_silent_tcp_peer_sees_eof_after_the_ack_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, peer) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept(),
+    );
+    let route = DaemonRoute {
+        stream: client.unwrap(),
+        channel: 2,
+        epoch: 1,
+        next_correlation: 1,
+    };
+    let (mut peer, _) = peer.unwrap();
+    let budget = Duration::from_secs(2);
+    let mut prepared = route
+        .prepare_ack("synthetic-a", NonZeroU64::MIN, Instant::now() + budget)
+        .unwrap();
+    assert!(prepared.handoff().send());
+    let serve = async {
+        let frame = read_frame(&mut peer).await.unwrap().expect("the ack frame");
+        let request: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(request["method"], ACK);
+        assert!(read_frame(&mut peer).await.unwrap().is_none());
+    };
+    let (result, ()) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        tokio::join!(prepared.reply(), serve)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(CallError::Transport));
 }
 
 async fn send(stream: &mut TcpStream, request: &Frame, kind: FrameType, body: Vec<u8>) {
