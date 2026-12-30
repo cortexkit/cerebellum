@@ -59,7 +59,7 @@ impl Condition {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Proof {
+pub(crate) struct Proof {
     closure: u64,
     row: u64,
 }
@@ -119,7 +119,7 @@ impl View {
         closed
     }
 
-    fn durable(&self, owner: &str, applied: Applied) -> bool {
+    pub(super) fn durable(&self, owner: &str, applied: Applied) -> bool {
         self.condition == Condition::Good && self.durable.get(owner) == Some(&applied)
     }
 }
@@ -229,7 +229,7 @@ impl Limits {
                         let owner = self.owners.entry(row.agent_id.clone()).or_default();
                         if owner.highest < row.restriction_revision.get() {
                             owner.highest = row.restriction_revision.get();
-                            owner.retire();
+                            owner.restriction_changed();
                         }
                         if startup && owner.applied.is_none() {
                             owner.apply(applied(row));
@@ -306,11 +306,23 @@ impl Disk {
     }
 
     fn refresh(&self, store: &AbilityGrants) -> io::Result<()> {
+        self.refresh_and(store, |_| ())
+    }
+
+    fn refresh_and<T>(
+        &self,
+        store: &AbilityGrants,
+        read: impl FnOnce(&View) -> T,
+    ) -> io::Result<T> {
         let _scan = lock(&self.scan)?;
         let snapshot = Snapshot::read(&self.path);
-        let old = self.observe(&mut store.lock().map_err(store_unavailable)?.mail, snapshot)?;
+        let (old, value) = {
+            let mut state = store.lock().map_err(store_unavailable)?;
+            let old = self.observe(&mut state.mail, snapshot)?;
+            (old, read(&state.mail.disk))
+        };
         drop(old);
-        Ok(())
+        Ok(value)
     }
 
     fn observe(&self, mail: &mut Limits, snapshot: Snapshot) -> io::Result<Option<Snapshot>> {
@@ -426,10 +438,6 @@ pub(super) struct Rebuild<'a> {
 }
 
 impl Limits {
-    #[allow(
-        dead_code,
-        reason = "the Mail reader stages lifts only after matching current views"
-    )]
     pub(super) fn stage_lift(&mut self, row: Decision) -> Option<Lift> {
         let owner = self.owners.entry(row.agent_id.clone()).or_default();
         let revision = row.restriction_revision;
@@ -453,7 +461,11 @@ impl Limits {
         })
     }
 
-    fn lift_ready(&self, lift: &Lift) -> bool {
+    pub(super) fn lift_ready(&self, lift: &Lift) -> bool {
+        self.watch_current() && self.lift_locally_ready(lift)
+    }
+
+    fn lift_locally_ready(&self, lift: &Lift) -> bool {
         self.records == super::RecordOpen::Open
             && self.observations == lift.observations
             && self.owners.get(&lift.row.agent_id).is_some_and(|owner| {
@@ -479,26 +491,46 @@ impl Limits {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "the Mail reader uses this in its synchronous acknowledgment handoff"
-    )]
     pub(super) fn locally_confirmable(&self, owner: &str, row: Applied) -> bool {
         self.drained(owner, row) && self.disk.durable(owner, row)
     }
 }
 
 impl AbilityGrants {
+    #[cfg(test)]
+    pub(crate) fn fail_first_mail_limits_write(&self, fail: bool) {
+        *self.mail_disk.as_ref().unwrap().fault.lock().unwrap() =
+            fail.then_some(TestFault::BeforeLimits);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_mail_sync_for_test(&self, action: impl FnOnce() + Send + 'static) {
+        *self.mail_disk.as_ref().unwrap().after_sync.lock().unwrap() = Some(Box::new(action));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_mail_limits_bytes(rows: Vec<Decision>) -> Vec<u8> {
+        limits_file::encode(rows).unwrap()
+    }
+
     /// Make a filesystem observation without the grant lock, then publish its
     /// result under that lock. An isolated store does not inspect a data home.
-    #[allow(
-        dead_code,
-        reason = "the Mail reader checks the files outside its final locked step"
-    )]
     pub(crate) fn check_mail_files(&self) -> io::Result<()> {
         self.mail_disk
             .as_ref()
             .map_or(Ok(()), |disk| disk.refresh(self))
+    }
+
+    pub(crate) fn mail_file_proof(&self, owner: &str) -> io::Result<(Option<Proof>, bool)> {
+        self.mail_disk.as_ref().map_or(Ok((None, false)), |disk| {
+            disk.refresh_and(self, |view| {
+                let needs_repair = matches!(
+                    view.condition,
+                    Condition::Prove | Condition::Floor | Condition::Rewrite | Condition::Rebuild
+                );
+                (view.proof(owner), needs_repair)
+            })
+        })
     }
 
     /// Read the last published fault without taking the grant lock or touching disk.
@@ -506,10 +538,6 @@ impl AbilityGrants {
         *lock(&self.mail_disk.as_ref()?.health_fault).ok()?
     }
 
-    #[allow(
-        dead_code,
-        reason = "the Mail reader drives disk repair and lifts after checking the registry"
-    )]
     pub(super) fn persist_mail_decisions(
         &self,
         rebuild: Option<Rebuild<'_>>,
@@ -520,7 +548,7 @@ impl AbilityGrants {
         };
         if let Some(rebuild) = &rebuild {
             let mut state = self.lock().map_err(store_unavailable)?;
-            if state.mail.observations == rebuild.observations {
+            if state.mail.watch.is_none() && state.mail.observations == rebuild.observations {
                 state.mail.observe_inventory_for_rebuild(rebuild);
             }
         }
@@ -635,7 +663,9 @@ impl Plan {
             Some(
                 rebuild
                     .filter(|input| {
-                        !input.rows.is_empty() && input.observations == mail.observations
+                        !input.rows.is_empty()
+                            && input.observations == mail.observations
+                            && mail.watch_current()
                     })?
                     .observations,
             )
@@ -681,12 +711,19 @@ impl Plan {
     }
 
     fn publish(self, mail: &mut Limits, tree: &Tree) {
+        // Keep the observed epoch through publication; a watch update that won
+        // the race before this step makes the staged write unusable.
+        let watch = mail.watch.clone();
+        let stamp = watch.as_ref().map(|watch| watch.borrow());
+        let current = stamp
+            .as_deref()
+            .is_none_or(|stamp| stamp.open && *stamp == mail.seen_watch);
         if !mail.disk.snapshot.as_ref().is_some_and(|snapshot| {
             matches_publication(snapshot, tree, self.floor.as_ref(), self.limits.as_ref())
         }) || mail.disk.foreign != self.foreign
             || self
                 .rebuilding_at
-                .is_some_and(|epoch| mail.observations != epoch)
+                .is_some_and(|epoch| !current || mail.observations != epoch)
         {
             return;
         }
@@ -698,7 +735,7 @@ impl Plan {
             .map(|(owner, row)| (owner, applied(&row)))
             .collect();
         for lift in self.lifts {
-            if mail.lift_ready(&lift) {
+            if current && mail.lift_locally_ready(&lift) {
                 mail.owners
                     .get_mut(&lift.row.agent_id)
                     .expect("staged Mail owner")
