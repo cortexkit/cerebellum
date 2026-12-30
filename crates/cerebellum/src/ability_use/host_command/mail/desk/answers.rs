@@ -287,6 +287,10 @@ impl Replies {
             cancel: None,
         };
         let mut audit = Audit::default();
+        audit.command_activity = Some(host_command::HandlerActivity::new(
+            audit.call_log(&call),
+            Arc::clone(&call.gate),
+        ));
         let counted = Arc::new(self.planes.health.enter_request());
         let run = move |context| run(context, request);
         let command = host_command::start(&call, true, &guard, &mut audit, run);

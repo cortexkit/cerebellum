@@ -331,7 +331,7 @@ async fn u1_mail_address_new_sends_a_count_only_with_current_authority() {
 
 #[cfg(all(feature = "test-support", app_commands_reviewed))]
 #[tokio::test]
-async fn b4_reach_fields_block_and_registry_permits_cannot_use_unwired_cards_or_commands() {
+async fn b4_reach_fields_block_and_a_registry_permit_admits_only_the_command() {
     for (revision, restricted, reason) in [(0, false, UNKNOWN), (1, true, LIMITED)] {
         let peer = Peer::default();
         let rows = [(OWNER, revision, restricted)];
@@ -340,7 +340,13 @@ async fn b4_reach_fields_block_and_registry_permits_cannot_use_unwired_cards_or_
         let rig = Rig::new(peer.clone(), true, Some(ID), None);
         let mut call = IncomingMail::new(rig.store.clone());
         let answers = call.package_calls().await;
-        assert_eq!(answers, vec![expected(reason); 4]);
+        assert_eq!(answers[..3], vec![expected(reason); 3]);
+        if restricted {
+            // The limit is said before anything about the call's input.
+            assert_eq!(answers[3], expected(LIMITED));
+        } else {
+            assert_eq!(answers[3]["outcome"], "ability_input_invalid");
+        }
         if restricted {
             assert_eq!(call.list().await, expected(LIMITED));
             let reads = peer.count(ACCESS);
