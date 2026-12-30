@@ -6,6 +6,7 @@ mod catalog;
 mod coverage;
 mod deleted;
 pub(crate) mod invocation;
+pub(crate) mod mail_limit;
 mod publication;
 mod removal;
 mod row;

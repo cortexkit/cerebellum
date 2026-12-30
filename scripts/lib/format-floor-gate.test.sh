@@ -37,6 +37,8 @@ check_floor() {
 # Set older_format to make the report look like one from a build that reads
 # only version 1 of that format.
 older_format=""
+old_mail_report=""
+report_case=""
 as_older_build() {
   python3 -c '
 import json, sys
@@ -44,8 +46,30 @@ report = json.load(sys.stdin)
 if sys.argv[1]:
     assert report["supported"][sys.argv[1]] > 1
     report["supported"][sys.argv[1]] = 1
-json.dump(report, sys.stdout)
-' "$older_format"
+if sys.argv[2]:
+    del report["supported"]["mail-restriction"]
+    del report["floor_paths"]["mail-restrictions"]
+paths = report["floor_paths"]
+case = sys.argv[3]
+if case == "wrong-journal":
+    paths["journal"] = paths["journal"].replace("/journal/", "/not-journal/")
+elif case == "no-journal":
+    del paths["journal"]
+elif case == "conflicting-mail":
+    paths["mail-restrictions"] = "/wrong/cortexkit/cerebellum/mail-restrictions/format-floor.json"
+elif case == "same-journal-twice":
+    paths["extra-tree"] = paths["journal"]
+elif case == "boolean-ceiling":
+    report["supported"]["mail-restriction"] = True
+encoded = json.dumps(report)
+if case == "duplicate-supported":
+    encoded = encoded.replace("\"supported\": {", "\"supported\": {\"mail-restriction\": 2, ", 1)
+elif case == "duplicate-journal":
+    encoded = encoded.replace("\"floor_paths\": {", "\"floor_paths\": {\"journal\": \"/wrong\", ", 1)
+elif case == "duplicate-report-field":
+    encoded = "{\"floor_paths\": {}, " + encoded[1:]
+print(encoded)
+' "$older_format" "$old_mail_report" "$report_case"
 }
 
 # expect <case> <exit status> <data home> [text the output must contain]
@@ -187,6 +211,81 @@ expect "a newer floor file is refused by name" 1 "$home" "newer_writer"
 new_data_home
 printf 'not json' >"$home/cortexkit/cerebellum/journal/format-floor.json"
 expect "an unreadable floor file stops the gate" 2 "$home" "cannot be read"
+
+# A candidate predating the Mail tree omits both its reported path and its
+# reader. The staging script still finds its floor, without borrowing this
+# checkout's ceiling or looking anywhere outside the reported home.
+new_data_home
+old_mail_report=1
+expect "old report accepts a home with no Mail floor or limits" 0 "$home"
+mail_tree="$home/cortexkit/cerebellum/mail-restrictions"
+mkdir "$mail_tree"
+echo '{"version":1,"floors":{"mail-restriction":1}}' > "$mail_tree/format-floor.json"
+expect "old report refuses the unreported Mail floor" 1 "$home" \
+  "mail-restriction: on disk at version 1, this build reads up to 0"
+old_mail_report=""
+expect "current report covers the version 1 Mail floor" 0 "$home" \
+  '"mail-restriction": 1'
+echo '{"version":1,"floors":{"mail-restriction":2}}' > "$mail_tree/format-floor.json"
+expect "current report refuses a newer Mail floor" 1 "$home" \
+  "mail-restriction: on disk at version 2, this build reads up to 1"
+
+new_data_home
+mail_tree="$home/cortexkit/cerebellum/mail-restrictions"
+mkdir "$mail_tree"
+for old_mail_report in "" 1; do
+  for floors in '{}' '{"ability-grants":1}' '{"mail-restriction":0}' \
+    '{"mail-restriction":-1}' '{"mail-restriction":true}' '{"mail-restriction":1.0}'; do
+    printf '{"version":1,"floors":%s}\n' "$floors" > "$mail_tree/format-floor.json"
+    expect "ineffective Mail floor $floors refused (old report: ${old_mail_report:-no})" 2 "$home" \
+      'mail-restrictions/format-floor.json'
+  done
+  rm "$mail_tree/format-floor.json"
+  touch "$mail_tree/limits.json"
+  expect "limits without their floor refused (old report: ${old_mail_report:-no})" 2 "$home" \
+    'no effective mail-restriction floor'
+  rm "$mail_tree/limits.json"
+done
+old_mail_report=""
+
+new_data_home
+for report_case in wrong-journal no-journal conflicting-mail same-journal-twice boolean-ceiling \
+  duplicate-supported duplicate-journal duplicate-report-field; do
+  expect "malformed candidate report: $report_case" 2 "$home" 'format_versions printed no usable'
+done
+report_case=""
+for malformed in '{"version":2,"version":1,"floors":{}}' \
+  '{"version":1,"floors":{"ability-grants":2,"ability-grants":1}}' \
+  '{"version":true,"floors":{}}' '{"version":1,"floors":{"ability-grants":true}}'; do
+  printf '%s\n' "$malformed" > "$home/cortexkit/cerebellum/journal/format-floor.json"
+  expect "malformed floor: $malformed" 2 "$home" 'the format floor'
+done
+
+new_data_home
+mail_tree="$home/cortexkit/cerebellum/mail-restrictions"
+outside="$TMP_DIR/link-target"
+mkdir "$outside"
+echo '{"version":1,"floors":{"mail-restriction":1}}' > "$outside/format-floor.json"
+touch "$outside/limits.json"
+old_mail_report=1
+for target in "$outside" "$outside/missing"; do
+  ln -s "$target" "$mail_tree"
+  expect "old report refuses a linked Mail tree ($target)" 2 "$home" 'not a link or special entry'
+  rm "$mail_tree"
+done
+mkdir "$mail_tree"
+for entry in format-floor.json limits.json; do
+  for target in "$outside/$entry" "$outside/missing"; do
+    ln -s "$target" "$mail_tree/$entry"
+    expect "old report refuses a linked Mail $entry ($target)" 2 "$home" 'not a link or special entry'
+    rm "$mail_tree/$entry"
+  done
+done
+old_mail_report=""
+cp "$outside/format-floor.json" "$mail_tree/format-floor.json"
+ln -s "$home" "$TMP_DIR/linked-data-home"
+expect "data home reached through a link works" 0 "$TMP_DIR/linked-data-home" \
+  '"mail-restriction": 1'
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]

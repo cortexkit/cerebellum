@@ -415,6 +415,47 @@ fn a_newer_format_floor_is_present_and_absent() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_finds_a_real_mail_floor_but_does_not_read_linked_mail_entries() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let relative = "mail-restrictions/format-floor.json";
+    let bytes = br#"{"version":1,"floors":{"mail-restriction":1,"agent-grants":99}}"#;
+    fixture.write(relative, bytes);
+    let found = fixture.only(FORMAT_NEWER, Mode::Quick);
+    assert_eq!(
+        evidence(&found, "format"),
+        &EvidenceValue::Code("agent-grants".into())
+    );
+
+    let alias = fixture.root.join("linked-data-home");
+    symlink(&fixture.doctor.data_home, &alias).unwrap();
+    let via_alias = Doctor::new(&fixture.root.join("config"), &alias);
+    let found = format_floor_finding(&via_alias).expect("data home links do not hide a real floor");
+    assert_eq!(
+        evidence(&found, "format"),
+        &EvidenceValue::Code("agent-grants".into())
+    );
+
+    let target = fixture.root.join("elsewhere");
+    let tree = fixture.path("mail-restrictions");
+    fs::rename(&tree, &target).unwrap();
+    for dest in [&target, &fixture.root.join("missing")] {
+        symlink(dest, &tree).unwrap();
+        fixture.absent(FORMAT_NEWER, Mode::Quick);
+        fs::remove_file(&tree).unwrap();
+    }
+    fs::create_dir(&tree).unwrap();
+    for dest in [target.join("format-floor.json"), target.join("missing")] {
+        symlink(dest, fixture.path(relative)).unwrap();
+        fixture.absent(FORMAT_NEWER, Mode::Quick);
+        fixture.remove(relative);
+    }
+    assert_eq!(fs::read(target.join("format-floor.json")).unwrap(), bytes);
+}
+
 #[test]
 fn an_interrupted_grant_change_is_present_and_absent() {
     let fixture = Fixture::new();

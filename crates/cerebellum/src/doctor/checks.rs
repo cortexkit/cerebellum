@@ -282,6 +282,8 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
 }
 
 fn format_floor_finding(doctor: &Doctor) -> Option<Finding> {
+    use cerebellum_core::format_floor::{mail_restrictions_file_exists, MAIL_RESTRICTIONS_TREE};
+
     let supported: std::collections::BTreeMap<_, _> = crate::durable_formats::readable_formats()
         .into_iter()
         .map(|format| (format.name, format.version))
@@ -292,7 +294,22 @@ fn format_floor_finding(doctor: &Doctor) -> Option<Finding> {
             .join(tree)
             .join(cerebellum_core::format_floor::FORMAT_FLOOR_FILE);
         let path = doctor.data_home.join(&relative);
-        let Ok(bytes) = read_data_file(&doctor.data_home, &relative, FLOOR_LIMIT) else {
+        let canonical_home;
+        let data_home = if tree == MAIL_RESTRICTIONS_TREE {
+            if mail_restrictions_file_exists(&path) != Ok(true) {
+                continue;
+            }
+            // Only the data home may be linked. The bounded reader still opens
+            // the tree and file without following either entry.
+            let Ok(resolved) = doctor.data_home.canonicalize() else {
+                continue;
+            };
+            canonical_home = resolved;
+            canonical_home.as_path()
+        } else {
+            &doctor.data_home
+        };
+        let Ok(bytes) = read_data_file(data_home, &relative, FLOOR_LIMIT) else {
             continue;
         };
         match cerebellum_core::format_floor::decode_floors(&path, &bytes) {

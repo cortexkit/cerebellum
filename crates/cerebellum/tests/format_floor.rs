@@ -48,6 +48,108 @@ impl Scratch {
     }
 }
 
+mod mail_restrictions {
+    use super::*;
+    use cerebellum_core::format_floor::{
+        confirm_mail_restriction_floor, floor_path, read_mail_restriction_floor, FloorError,
+        MAIL_RESTRICTIONS_TREE,
+    };
+
+    #[test]
+    fn mail_floor_repairs_only_a_missing_entry_and_preserves_unrelated_entries() {
+        let home = Scratch::new("mail-entry");
+        let path = floor_path(home.path(), MAIL_RESTRICTIONS_TREE);
+        let tree = path.parent().unwrap();
+        fs::create_dir_all(tree).unwrap();
+        let limits = tree.join("limits.json");
+        let limits_bytes = br#"{"version":1,"decisions":[{"agent_id":"synthetic-a","restriction_revision":"2","restricted":true}],"sha256":"3447ba1f8bd58bf95973355243235bb2fd27027c36389ffef52b819f60ad78e3"}"#;
+        fs::write(&limits, limits_bytes).unwrap();
+        for (bytes, expected_unrelated) in [
+            (br#"{"version":1,"floors":{}}"#.as_slice(), None),
+            (br#"{"version":1,"floors":{"unrelated":7}}"#, Some(7)),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(read_mail_restriction_floor(home.path()), Ok(None));
+            confirm_mail_restriction_floor(home.path()).unwrap();
+            assert_eq!(read_mail_restriction_floor(home.path()), Ok(Some(1)));
+            assert_eq!(
+                read_floors(&path).unwrap().get("unrelated").copied(),
+                expected_unrelated
+            );
+            assert_eq!(fs::read(&limits).unwrap(), limits_bytes);
+        }
+        for bytes in [
+            br#"{}"#.as_slice(),
+            br#"{"version":1,"floors":{"mail-restriction":0}}"#,
+            br#"{"version":1,"floors":{"mail-restriction":-1}}"#,
+            br#"{"version":1,"floors":{"mail-restriction":true}}"#,
+            br#"{"version":1,"floors":{"mail-restriction":1.0}}"#,
+            br#"{"version":1,"floors":{"mail-restriction":null}}"#,
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                read_mail_restriction_floor(home.path()),
+                Err(FloorError::Corrupt { .. })
+            ));
+            assert!(matches!(
+                confirm_mail_restriction_floor(home.path()),
+                Err(FloorError::Corrupt { .. })
+            ));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read(&limits).unwrap(), limits_bytes);
+        }
+        let newer = br#"{"version":1,"floors":{"mail-restriction":2}}"#;
+        fs::write(&path, newer).unwrap();
+        assert!(matches!(
+            read_mail_restriction_floor(home.path()),
+            Err(FloorError::NewerWriter { .. })
+        ));
+        assert!(matches!(
+            confirm_mail_restriction_floor(home.path()),
+            Err(FloorError::NewerWriter { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), newer);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mail_floor_rejects_live_and_dangling_file_links_but_allows_a_linked_data_home() {
+        use std::os::unix::fs::symlink;
+
+        let home = Scratch::new("mail-floor-links");
+        let outside = Scratch::new("mail-floor-link-target");
+        let path = floor_path(home.path(), MAIL_RESTRICTIONS_TREE);
+        let tree = path.parent().unwrap();
+        fs::create_dir_all(tree).unwrap();
+        let original = br#"{"version":1,"floors":{"mail-restriction":1}}"#;
+        fs::write(outside.floor(), original).unwrap();
+        for target in [outside.floor(), outside.path().join("not-present")] {
+            symlink(target, &path).unwrap();
+            assert!(matches!(
+                read_mail_restriction_floor(home.path()),
+                Err(FloorError::Corrupt { .. })
+            ));
+            assert!(matches!(
+                confirm_mail_restriction_floor(home.path()),
+                Err(FloorError::Corrupt { .. })
+            ));
+            assert_eq!(fs::read(outside.floor()).unwrap(), original);
+            assert!(!outside.path().join("not-present").exists());
+            fs::remove_file(&path).unwrap();
+        }
+        let linked_home = outside.path().join("linked-home");
+        symlink(home.path(), &linked_home).unwrap();
+        confirm_mail_restriction_floor(&linked_home).unwrap();
+        assert_eq!(read_mail_restriction_floor(home.path()), Ok(Some(1)));
+        let store = tree.canonicalize().unwrap().join("limits.json");
+        let governing = FormatFloor::governing_under(&store, Some(&linked_home));
+        assert_eq!(
+            governing.path(),
+            Some(floor_path(&linked_home, MAIL_RESTRICTIONS_TREE).as_path())
+        );
+    }
+}
+
 // ---- computer grant store ----
 
 #[test]

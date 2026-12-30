@@ -32,25 +32,30 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
+use serde_json::Value;
 
 /// The floor file's name, directly inside each data tree it governs.
 pub const FORMAT_FLOOR_FILE: &str = "format-floor.json";
 
 /// The data trees under the module's directory that each keep a floor: every
 /// durable store this module writes to the operator's disk lives in one.
-pub const FLOOR_TREES: [&str; 5] = [
+pub const FLOOR_TREES: [&str; 6] = [
     "journal",
     "browser",
     "private-content",
     "agent-data",
     "restore-latency",
+    MAIL_RESTRICTIONS_TREE,
 ];
+
+pub const MAIL_RESTRICTIONS_TREE: &str = "mail-restrictions";
+pub const MAIL_RESTRICTION_FORMAT: DurableFormat = DurableFormat::new("mail-restriction", 1);
 
 /// The floor file's own format. It is read by staging as well as by the
 /// module, so it is versioned and refused by name like every other record.
@@ -221,39 +226,239 @@ struct FloorDocument {
     floors: BTreeMap<String, u64>,
 }
 
+// Checking after a Value is built would silently keep only the last value of
+// a repeated key, including a lower version replacing a higher one.
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Unique;
+        impl<'de> de::Visitor<'de> for Unique {
+            type Value = UniqueJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("JSON without duplicate members")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some((key, UniqueJson(value))) = access.next_entry()? {
+                    if object.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate JSON member"));
+                    }
+                }
+                Ok(UniqueJson(Value::Object(object)))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(UniqueJson(value)) = access.next_element()? {
+                    items.push(value);
+                }
+                Ok(UniqueJson(Value::Array(items)))
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Bool(value)))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::from(value)))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+        }
+        deserializer.deserialize_any(Unique)
+    }
+}
+
 /// The floors recorded at `path`. A missing file is floor zero for every
 /// format: nothing that raises a floor has written there yet.
 pub fn read_floors(path: &Path) -> Result<BTreeMap<String, u64>, FloorError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(io_error("read", path, error)),
-    };
-    decode_floors(path, &bytes)
+    read_floor_bytes(path)?.map_or_else(|| Ok(BTreeMap::new()), |bytes| decode_floors(path, &bytes))
 }
 
-/// Decode an existing floor snapshot. `path` is diagnostic only and is never opened.
-pub fn decode_floors(path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, u64>, FloorError> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|error| FloorError::Corrupt {
+fn read_floor_bytes(path: &Path) -> Result<Option<Vec<u8>>, FloorError> {
+    if is_mail_floor(path) {
+        return read_mail_restrictions_file(path);
+    }
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error("read", path, error)),
+    }
+}
+
+fn is_mail_floor(path: &Path) -> bool {
+    path.parent().and_then(Path::file_name) == Some(MAIL_RESTRICTIONS_TREE.as_ref())
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+fn mail_entry_exists(path: &Path, expected: fn(&fs::Metadata) -> bool) -> Result<bool, FloorError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !is_link(&metadata) && expected(&metadata) => Ok(true),
+        Ok(_) => Err(FloorError::Corrupt {
             path: path.to_path_buf(),
-            detail: error.to_string(),
-        })?;
-    // The version is read before the rest, so a floor file from a newer build
-    // is refused by name rather than as a shape this build does not know.
-    let version = value
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
+            detail: "expected a regular entry, not a link or special file".into(),
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error("inspect", path, error)),
+    }
+}
+
+/// Check a direct file of the Mail restrictions tree and the tree itself
+/// without following either entry. Ancestors such as a linked data home are allowed.
+pub fn mail_restrictions_file_exists(path: &Path) -> Result<bool, FloorError> {
+    let tree = path
+        .parent()
+        .filter(|tree| tree.file_name() == Some(MAIL_RESTRICTIONS_TREE.as_ref()))
         .ok_or_else(|| FloorError::Corrupt {
             path: path.to_path_buf(),
-            detail: "version is missing or is not an unsigned integer".to_string(),
+            detail: "expected a direct Mail restrictions file".into(),
         })?;
-    FORMAT_FLOOR_FORMAT
+    Ok(mail_entry_exists(tree, fs::Metadata::is_dir)?
+        && mail_entry_exists(path, fs::Metadata::is_file)?)
+}
+
+/// Read a direct file of the Mail restrictions tree, distinguishing only a
+/// missing entry from damage. Neither the tree nor its file may be linked.
+pub fn read_mail_restrictions_file(path: &Path) -> Result<Option<Vec<u8>>, FloorError> {
+    if !mail_restrictions_file_exists(path)? {
+        return Ok(None);
+    }
+    match read_mail_without_links(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error("read", path, error)),
+    }
+}
+
+#[cfg(unix)]
+fn read_mail_without_links(path: &Path) -> io::Result<Vec<u8>> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+
+    let tree = open(
+        path.parent().expect("a checked Mail tree"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut file = fs::File::from(openat(
+        tree,
+        path.file_name().expect("a checked Mail file"),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    read_regular(&mut file)
+}
+
+#[cfg(windows)]
+fn read_mail_without_links(path: &Path) -> io::Result<Vec<u8>> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    // Keep the checked tree from being replaced while opening its file. The
+    // file itself may still be replaced and is opened without following links.
+    let tree = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path.parent().expect("a checked Mail tree"))?;
+    let metadata = tree.metadata()?;
+    if is_link(&metadata) || !metadata.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    read_regular(&mut file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_mail_without_links(path: &Path) -> io::Result<Vec<u8>> {
+    read_regular(&mut fs::File::open(path)?)
+}
+
+fn read_regular(file: &mut fs::File) -> io::Result<Vec<u8>> {
+    let metadata = file.metadata()?;
+    if is_link(&metadata) || !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read the floor for Mail specifically. No file or no entry in a valid floor
+/// means the floor is absent. Newer or damaged evidence is not absence.
+pub fn read_mail_restriction_floor(data_home: &Path) -> Result<Option<u64>, FloorError> {
+    let path = floor_path(data_home, MAIL_RESTRICTIONS_TREE);
+    let recorded = read_floors(&path)?
+        .get(MAIL_RESTRICTION_FORMAT.name)
+        .copied();
+    if let Some(recorded) = recorded {
+        refuse_newer(&path, MAIL_RESTRICTION_FORMAT, recorded)?;
+    }
+    Ok(recorded)
+}
+
+fn refuse_newer(path: &Path, format: DurableFormat, version: u64) -> Result<(), FloorError> {
+    format
         .refuse_newer(version)
         .map_err(|newer| FloorError::NewerWriter {
             path: path.to_path_buf(),
             newer,
+        })
+}
+
+/// Decode an existing floor snapshot. `path` is diagnostic only and is never opened.
+pub fn decode_floors(path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, u64>, FloorError> {
+    let UniqueJson(value) = serde_json::from_slice(bytes).map_err(|error| FloorError::Corrupt {
+        path: path.to_path_buf(),
+        detail: error.to_string(),
+    })?;
+    // The version is read before the rest, so a floor file from a newer build
+    // is refused by name rather than as a shape this build does not know.
+    let version = value
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| FloorError::Corrupt {
+            path: path.to_path_buf(),
+            detail: "version is missing or is not an unsigned integer".to_string(),
         })?;
+    refuse_newer(path, FORMAT_FLOOR_FORMAT, version)?;
     if version != FORMAT_FLOOR_FORMAT.version {
         return Err(FloorError::Corrupt {
             path: path.to_path_buf(),
@@ -265,6 +470,12 @@ pub fn decode_floors(path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, u64>,
             path: path.to_path_buf(),
             detail: error.to_string(),
         })?;
+    if document.floors.values().any(|version| *version == 0) {
+        return Err(FloorError::Corrupt {
+            path: path.to_path_buf(),
+            detail: "floor entries must be positive".into(),
+        });
+    }
     Ok(document.floors)
 }
 
@@ -388,9 +599,12 @@ impl FormatFloor {
             // Also compared canonically: a store opened through its canonical
             // path (the profile registry holds its root that way) is still
             // under a data home reached through a symlink.
+            let may_follow = tree != MAIL_RESTRICTIONS_TREE
+                || mail_entry_exists(&tree_directory, fs::Metadata::is_dir) == Ok(true);
             let inside = store_path.starts_with(&tree_directory)
-                || fs::canonicalize(&tree_directory)
-                    .is_ok_and(|canonical| store_path.starts_with(canonical));
+                || (may_follow
+                    && fs::canonicalize(&tree_directory)
+                        .is_ok_and(|canonical| store_path.starts_with(canonical)));
             if inside {
                 return Self::shared(tree_directory.join(FORMAT_FLOOR_FILE));
             }
@@ -425,10 +639,32 @@ impl FormatFloor {
         {
             return Ok(());
         }
-        raise_on_disk(path, format)?;
+        raise_on_disk(path, format, false, sync_directory)?;
         raised.insert(format.name.to_string(), format.version);
         Ok(())
     }
+}
+
+/// Establish and confirm the Mail floor without consulting the in-process
+/// cache. On Unix an existing floor still needs a directory sync: the last
+/// writer may have completed the rename without syncing it.
+pub fn confirm_mail_restriction_floor(data_home: &Path) -> Result<(), FloorError> {
+    confirm_mail_floor_with(data_home, sync_directory)
+}
+
+fn confirm_mail_floor_with(
+    data_home: &Path,
+    sync: fn(&Path) -> Result<(), FloorError>,
+) -> Result<(), FloorError> {
+    let path = floor_path(data_home, MAIL_RESTRICTIONS_TREE);
+    raise_on_disk(&path, MAIL_RESTRICTION_FORMAT, true, sync)?;
+    if read_mail_restriction_floor(data_home)?.is_none() {
+        return Err(FloorError::Corrupt {
+            path,
+            detail: "the Mail floor is missing after confirmation".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Raise one floor in the file, never lowering any.
@@ -437,7 +673,32 @@ impl FormatFloor {
 /// file is rewritten whole: two processes raising different formats at once
 /// would each write back what they read, and the second rename would lower
 /// the floor the first one just raised.
-fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
+fn raise_on_disk(
+    path: &Path,
+    format: DurableFormat,
+    confirm: bool,
+    sync: fn(&Path) -> Result<(), FloorError>,
+) -> Result<(), FloorError> {
+    let mail_floor = is_mail_floor(path);
+    if mail_floor {
+        mail_restrictions_file_exists(path)?;
+    }
+    // The Windows private writer refuses reparse ancestors. Resolve only the
+    // ancestors of the checked Mail tree so a linked data home still works.
+    #[cfg(windows)]
+    let resolved = if mail_floor {
+        path.ancestors().skip(2).find_map(|ancestor| {
+            let canonical = fs::canonicalize(ancestor).ok()?;
+            Some(canonical.join(path.strip_prefix(ancestor).ok()?))
+        })
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let path = resolved.as_deref().unwrap_or(path);
+    if mail_floor {
+        mail_restrictions_file_exists(path)?;
+    }
     let directory = path
         .parent()
         .map(Path::to_path_buf)
@@ -454,18 +715,17 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
     lock.lock()
         .map_err(|error| io_error("lock", &lock_path, error))?;
 
-    let existing = match fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(io_error("read", path, error)),
-    };
+    let existing = read_floor_bytes(path)?;
     let mut floors = match &existing {
         Some(bytes) => decode_floors(path, bytes)?,
         None => BTreeMap::new(),
     };
     let current = floors.get(format.name).copied().unwrap_or(0);
+    if confirm {
+        refuse_newer(path, format, current)?;
+    }
     if current >= format.version && !cfg!(windows) {
-        return Ok(());
+        return if confirm { sync(&directory) } else { Ok(()) };
     }
     let bytes = match existing {
         // Windows confirms an already sufficient floor by installing it
@@ -497,6 +757,9 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
         TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     let written = (|| {
+        if mail_floor {
+            mail_restrictions_file_exists(path)?;
+        }
         let mut file = crate::private_fs::create_new_file(&temporary)
             .map_err(|error| io_error("temporary write", &temporary, error))?;
         file.write_all(&bytes)
@@ -504,6 +767,9 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
         file.sync_all()
             .map_err(|error| io_error("temporary sync", &temporary, error))?;
         drop(file);
+        if mail_floor {
+            mail_restrictions_file_exists(path)?;
+        }
         // On Windows a previous write-through move may have installed the
         // floor but returned an error. Replacing an already sufficient floor
         // through a fresh flushed temp confirms it before the caller writes.
@@ -512,7 +778,7 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
         #[cfg(not(windows))]
         let renamed = fs::rename(&temporary, path);
         renamed.map_err(|error| io_error("replace", path, error))?;
-        sync_directory(&directory)
+        sync(&directory)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -572,6 +838,80 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn floor_reader_refuses_duplicates_and_boolean_versions_without_rewriting() {
+        let scratch = Scratch::new("strict");
+        let path = scratch.floor_path();
+        for bytes in [
+            br#"{"version":1,"floors":{"alpha":9,"alpha":1}}"#.as_slice(),
+            br#"{"version":2,"version":1,"floors":{}}"#,
+            br#"{"version":2,"future":[{"extra":1,"extra":2}]}"#,
+            br#"{"version":1,"floors":{},"floors":{}}"#,
+            br#"{"version":true,"floors":{}}"#,
+            br#"{"version":1,"floors":{"alpha":true}}"#,
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                read_floors(&path),
+                Err(FloorError::Corrupt { .. })
+            ));
+            assert!(FormatFloor::at(&path).raise(BETA).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mail_floor_rechecks_directory_sync_after_a_rename_whose_sync_failed() {
+        fn fail_sync(directory: &Path) -> Result<(), FloorError> {
+            Err(io_error(
+                "directory sync",
+                directory,
+                io::Error::other("injected failure"),
+            ))
+        }
+        let scratch = Scratch::new("mail-sync");
+        let path = floor_path(&scratch.0, MAIL_RESTRICTIONS_TREE);
+        let floor = FormatFloor::at(&path);
+        floor.raise(ALPHA).unwrap();
+        assert!(confirm_mail_floor_with(&scratch.0, fail_sync).is_err());
+        let unproven = fs::read(&path).unwrap();
+        assert_eq!(read_floors(&path).unwrap()[MAIL_RESTRICTION_FORMAT.name], 1);
+        // The failed sync has left the new bytes visible. That is not proof.
+        assert!(confirm_mail_floor_with(&scratch.0, fail_sync).is_err());
+        confirm_mail_restriction_floor(&scratch.0).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), unproven);
+        assert_eq!(read_floors(&path).unwrap()[ALPHA.name], ALPHA.version);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn linked_mail_tree_does_not_govern_a_store_inside_its_target() {
+        let scratch = Scratch::new("mail-tree-link");
+        let target = Scratch::new("mail-tree-target");
+        let path = floor_path(&scratch.0, MAIL_RESTRICTIONS_TREE);
+        let tree = path.parent().unwrap();
+        fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target.0, tree).unwrap();
+        #[cfg(windows)]
+        cerebellum_windows::create_test_junction(tree, &target.0).unwrap();
+        let target_path = target.0.canonicalize().unwrap().join("isolated-store.json");
+        let governed = FormatFloor::governing_under(&target_path, Some(&scratch.0));
+        assert_eq!(governed, FormatFloor::isolated());
+        governed.raise(ALPHA).unwrap();
+        assert_eq!(fs::read_dir(&target.0).unwrap().count(), 0);
+        assert!(matches!(
+            read_mail_restriction_floor(&scratch.0),
+            Err(FloorError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            confirm_mail_restriction_floor(&scratch.0),
+            Err(FloorError::Corrupt { .. })
+        ));
+        assert_eq!(fs::read_dir(&target.0).unwrap().count(), 0);
     }
 
     #[test]
