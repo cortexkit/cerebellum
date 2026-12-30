@@ -210,11 +210,9 @@ impl ImageMapping {
     pub fn pixel_to_desktop(&self, x_px: f64, y_px: f64) -> (f64, f64) {
         (
             self.window_origin_x + (self.crop_origin_x + x_px / self.scale) / self.backing_scale,
-            self.desktop_per_image_y.map_or_else(
-                || {
-                    self.window_origin_y
-                        + (self.crop_origin_y + y_px / self.scale) / self.backing_scale
-                },
+            self.desktop_per_image_y.map_or(
+                self.window_origin_y
+                    + (self.crop_origin_y + y_px / self.scale) / self.backing_scale,
                 |scale| {
                     self.window_origin_y + self.crop_origin_y / self.backing_scale + y_px * scale
                 },

@@ -965,6 +965,8 @@ mod call_record_deadline_tests {
         cancelled.abort();
         assert!(cancelled.await.unwrap_err().is_cancelled());
         {
+            // The future is large, and a test's stack is small.
+            #[allow(clippy::unnecessary_box_pin)]
             let mut dropped = Box::pin(handle_keyed_tool_request(request(2), &writer, &planes));
             assert!(poll_once(dropped.as_mut()).is_pending());
         }

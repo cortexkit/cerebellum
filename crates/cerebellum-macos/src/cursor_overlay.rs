@@ -1381,6 +1381,7 @@ fn run_cursor_loop(
     }
     app.disableRelaunchOnLogin();
     app.finishLaunching();
+    let pointer_ready = std::cell::OnceCell::new();
     let mut pictures = CursorSchedule::<Picture>::new();
     let mut previews = Previews::<PreviewWindow>::new();
     let mut activity = AnimationActivity {
@@ -1396,9 +1397,12 @@ fn run_cursor_loop(
             for _ in 0..MESSAGE_BUDGET {
                 match events.messages.try_recv() {
                     Ok(OverlayMessage::Ready { reply }) => {
-                        // The first of these in a process takes much longer than
-                        // any later one, so it happens while there is time.
-                        let _ = crate::pointer_window_at(0.0, 0.0);
+                        // Warm AppKit once. Reading the window list for each
+                        // Ready message can delay the actual query behind it.
+                        // Cache no window: each PointerWindow reads it afresh.
+                        pointer_ready.get_or_init(|| {
+                            let _ = crate::pointer_window_at(0.0, 0.0);
+                        });
                         let _ = reply.try_send(());
                     }
                     Ok(OverlayMessage::PointerWindow { point, reply }) => {

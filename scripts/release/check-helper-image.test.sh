@@ -185,11 +185,16 @@ cat > "$scratch/cargo" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 "$REAL_CARGO" "$@"
-printf 'unlisted-fixture v1.2.3\n'
+if [[ " $* " == *" --target $EXTRA_TARGET "* ]]; then
+  printf 'unlisted-fixture v1.2.3\n'
+fi
 SH
 chmod +x "$scratch/cargo"
 for role in pim fda; do
   "$checker" --cargo-tree "$role"
-  PATH="$scratch:$PATH" refuses "$role with an unlisted package" '+unlisted-fixture v1.2.3' --cargo-tree "$role"
+  for arch in aarch64 x86_64; do
+    EXTRA_TARGET="$arch-apple-darwin" PATH="$scratch:$PATH" \
+      refuses "$role with an unlisted package on $arch" '+unlisted-fixture v1.2.3' --cargo-tree "$role"
+  done
 done
 finished=1

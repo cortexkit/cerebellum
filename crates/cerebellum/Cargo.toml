@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cortexkit/cerebellum"
@@ -116,7 +116,7 @@ cerebellum-windows = { path = "../cerebellum-windows" }
 cortexkit-doctor = "=0.7.7"
 
 [build-dependencies]
-cortexkit-windows-program-info = "=0.1.1"
+cortexkit-windows-program-info = "=0.1.2"
 
 [dev-dependencies]
 cerebellum-native-host = { path = "../cerebellum-native-host" }
@@ -154,7 +154,7 @@ cerebellum-linux = { path = "../cerebellum-linux", features = ["atspi-test-suppo
 rustix = { version = "1.1.4", features = ["net"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-cortexkit-windows-program-info = "=0.1.1"
+cortexkit-windows-program-info = "=0.1.2"
 cerebellum-windows = { path = "../cerebellum-windows", features = ["picture-text-fixture", "spawn-test-fixtures"] }
 cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }
 

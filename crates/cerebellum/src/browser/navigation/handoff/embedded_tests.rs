@@ -2,6 +2,7 @@
 //! token without a cookie, so its address is all that shows it was there.
 
 use super::*;
+use std::io::{Cursor, Read};
 
 const SHOP: &str = "https://shop.example.com/checkout";
 const PAY: &str = "https://login.pay.example.net/embed";
@@ -12,7 +13,7 @@ struct Chrome {
     targets: Vec<Value>,
     /// The frames inside `main` that share its process.
     frames: Vec<Value>,
-    replies: VecDeque<Vec<u8>>,
+    replies: VecDeque<Cursor<Vec<u8>>>,
     /// How often Chrome still refuses to read a tab, and why.
     refuses: usize,
     refusal: &'static str,
@@ -30,7 +31,7 @@ impl Chrome {
     fn send(&mut self, message: Value) {
         let mut message = serde_json::to_vec(&message).unwrap();
         message.push(0);
-        self.replies.push_back(message);
+        self.replies.push_back(Cursor::new(message));
     }
 }
 
@@ -77,14 +78,16 @@ impl CdpPipeIo for Chrome {
     }
 
     fn read(&mut self, destination: &mut [u8]) -> std::io::Result<PipeRead> {
-        let Some(mut reply) = self.replies.pop_front() else {
+        let Some(reply) = self.replies.front_mut() else {
             return Ok(PipeRead::WouldBlock);
         };
-        if reply.len() > destination.len() {
-            self.replies.push_front(reply.split_off(destination.len()));
+        // A large frame tree spans hundreds of reads. Copy only the requested
+        // bytes, not the whole remaining reply on each read.
+        let count = reply.read(destination)?;
+        if reply.position() == reply.get_ref().len() as u64 {
+            self.replies.pop_front();
         }
-        destination[..reply.len()].copy_from_slice(&reply);
-        Ok(PipeRead::Bytes(reply.len()))
+        Ok(PipeRead::Bytes(count))
     }
 
     fn wait_readable(&mut self, _: Duration) -> std::io::Result<()> {

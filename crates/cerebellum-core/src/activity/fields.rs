@@ -116,30 +116,6 @@ fn reduce_url_to_origin(url: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::reduce_url_to_origin;
-
-    #[test]
-    fn origin_drops_login_material_path_query_and_fragment() {
-        assert_eq!(
-            reduce_url_to_origin(
-                "https://user:password@HOST.example:8443/private?code=secret#fragment"
-            ),
-            "https://host.example:8443"
-        );
-        assert_eq!(
-            reduce_url_to_origin("https://host.example:443/private"),
-            "https://host.example"
-        );
-        assert_eq!(
-            reduce_url_to_origin("http://[::1]:80/private"),
-            "http://[::1]"
-        );
-        assert_eq!(reduce_url_to_origin("file:///private"), "null");
-    }
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct Who(Box<Attribution>);
 #[derive(Clone, Debug, Serialize)]
@@ -218,5 +194,29 @@ impl Detail {
             Self::Reason(value) => ("reason", json!(value)),
             Self::Cause(value) => ("cause", json!(value)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reduce_url_to_origin;
+
+    #[test]
+    fn origin_drops_login_material_path_query_and_fragment() {
+        assert_eq!(
+            reduce_url_to_origin(
+                "https://user:password@HOST.example:8443/private?code=secret#fragment"
+            ),
+            "https://host.example:8443"
+        );
+        assert_eq!(
+            reduce_url_to_origin("https://host.example:443/private"),
+            "https://host.example"
+        );
+        assert_eq!(
+            reduce_url_to_origin("http://[::1]:80/private"),
+            "http://[::1]"
+        );
+        assert_eq!(reduce_url_to_origin("file:///private"), "null");
     }
 }

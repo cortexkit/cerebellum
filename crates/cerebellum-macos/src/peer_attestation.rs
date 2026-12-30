@@ -992,8 +992,7 @@ mod tests {
         assert!(local_socket_peer_pid(&file).is_err());
     }
 
-    /// An executable built by Cargo has no trusted signing credential. On
-    /// Apple Silicon it has only the ad-hoc signature required to execute.
+    /// The linker's ad hoc signature gives the test binary no trusted signer.
     /// The separate client process also distinguishes LOCAL_PEERPID from a
     /// mistaken getpid call; the client checks the listener's pid in turn.
     #[test]
@@ -1025,7 +1024,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "aarch64")]
     fn a_matching_peer_requirement_reports_its_kernel_generation() {
         let peer = SocketPeer::start();
         let requirement = crate::code_signing_identity(peer.child.id(), BOUND)

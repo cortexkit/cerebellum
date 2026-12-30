@@ -16,6 +16,8 @@ mod build_provenance;
 #[allow(dead_code)]
 #[path = "../cerebellum-ability/src/package/builtin/host.rs"]
 mod host_builtins;
+#[path = "../cerebellum-macos/program_linking.rs"]
+mod macos_program_linking;
 mod picture_text_review;
 mod readers_review_binding;
 mod readers_review_paths;
@@ -68,6 +70,7 @@ type OtherBindings<'a> = Vec<(Binding, &'a str)>;
 fn main() {
     refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();
+    macos_program_linking::sign_on_intel();
     for arg in windows_program_linking::program_link_args() {
         println!("cargo:rustc-link-arg-bins={arg}");
     }

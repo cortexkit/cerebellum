@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum-computer"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -22,7 +22,6 @@ cerebellum-core = { path = "../cerebellum-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tokio = { version = "1", default-features = false, features = ["sync"] }
 
 # The framework readings live in their own crate so this one can keep
 # #![forbid(unsafe_code)], which cannot be overridden from inside a crate and so
@@ -35,6 +34,7 @@ cerebellum-macos = { path = "../cerebellum-macos" }
 [target.'cfg(target_os = "windows")'.dependencies]
 cerebellum-windows = { path = "../cerebellum-windows" }
 subc-os = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync"] }
 unicode-segmentation = "=1.12.0"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
