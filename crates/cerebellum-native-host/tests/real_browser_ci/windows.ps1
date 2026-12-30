@@ -57,10 +57,14 @@ function Get-OptimizedUnitTests {
     if ($artifacts.Count -ne 1) { throw 'Expected one module unit test executable.' }
     $artifact = $artifacts[0]
     $path = [System.IO.FileInfo]::new($artifact.executable)
+    # Cargo places this executable under build/<crate>/<hash>/out in the
+    # profile directory. Check the profile, not Cargo's internal layout.
+    $target = [System.IO.DirectoryInfo]::new($env:CARGO_TARGET_DIR)
+    $relative = [System.IO.Path]::GetRelativePath($target.FullName, $path.FullName)
     if (!$artifact.profile.test -or $artifact.profile.opt_level -cne '3' -or
         $artifact.profile.debug_assertions -ne $false -or $artifact.target.kind -cnotcontains 'lib' -or
-        !$path.Exists -or $path.Directory.Name -cne 'deps' -or $path.Directory.Parent.Name -cne 'test-optimized') {
-        throw 'Not the optimized library test executable.'
+        !$path.Exists -or !$relative.StartsWith('test-optimized\', [StringComparison]::Ordinal)) {
+        throw "Not the optimized library test executable: $relative, $($artifact.profile | ConvertTo-Json -Compress)"
     }
     return $path.FullName
 }
