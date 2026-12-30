@@ -360,7 +360,7 @@
     {
       "code": "records_not_moved",
       "group": "disk",
-      "about": "The record of recent actions on this computer can't be read or moved, so nothing is brought back from a backup, and everything stays as it is. The person can check that the disk isn't full, restart Browser and Computer Use and try again."
+      "about": "The record of recent actions on this computer can't be read or moved, so nothing is brought back from a backup, and everything stays as it is. The person can check that the disk isn't full, restart Browser and Computer Use with `ck module restart cerebellum` and try again."
     },
     {
       "code": "reminders_missing",
