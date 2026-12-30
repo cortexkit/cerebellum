@@ -305,10 +305,7 @@ mod macos_probe {
             None => CANDIDATES.iter().map(ToString::to_string).collect(),
         };
         let resolved = candidates.iter().find_map(|bundle| {
-            match cerebellum_computer::platform::native::resolve_target(
-                bundle,
-                Duration::from_secs(3),
-            ) {
+            match cerebellum_computer::platform::native::resolve_target(bundle) {
                 TargetResolution::Resolved(grant) => Some(grant),
                 _ => None,
             }

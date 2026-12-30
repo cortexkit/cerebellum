@@ -975,7 +975,7 @@ fn resolve_listed(
         .collect();
     let matches: Vec<_> = if by_id.is_empty() {
         apps.iter()
-            .filter(|app| app.name.trim().eq_ignore_ascii_case(wanted))
+            .filter(|app| super::target_resolution::same_name(&app.name, wanted))
             .collect()
     } else {
         by_id

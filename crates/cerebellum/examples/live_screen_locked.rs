@@ -67,12 +67,12 @@ mod macos_probe {
             Some(bundle) => vec![bundle.clone()],
             None => CANDIDATES.iter().map(ToString::to_string).collect(),
         };
-        let running = candidates.iter().find_map(|bundle| {
-            match resolve_target(bundle, Duration::from_secs(3)) {
+        let running = candidates
+            .iter()
+            .find_map(|bundle| match resolve_target(bundle) {
                 TargetResolution::Resolved(grant) => Some(grant),
                 _ => None,
-            }
-        });
+            });
         let Some(target) = running else {
             println!("FAILED: none of {candidates:?} is running as exactly one process");
             return 1;

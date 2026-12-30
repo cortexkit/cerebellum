@@ -32,7 +32,7 @@ pub fn post_observed_pointer(
             super::super::macos_synthetic::synthetic_event_steps(action)
                 .expect("test action constructs native pointer events"),
         )],
-        transport: MacOsPerProcessEventTransport::new(Duration::from_millis(50)),
+        transport: MacOsPerProcessEventTransport::new(),
         visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
         pointer: Some(MacPointerUnit {
             guard,

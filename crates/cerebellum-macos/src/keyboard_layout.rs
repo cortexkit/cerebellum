@@ -304,6 +304,42 @@ pub fn select_keyboard_layout_for_probe(identifier: &str, disable: Option<&str>)
     selected && disabled
 }
 
+/// The process and application name of every window the window server lists,
+/// also of windows that aren't on screen. Needs no permission, and reads no
+/// titles or content. Actions that send input use it instead of
+/// ScreenCaptureKit's list, which fails without Screen Recording and makes
+/// macOS ask the person for it. `None` when the window server gives no list
+/// or an entry without an owner.
+pub fn window_owners() -> Option<Vec<(u32, String)>> {
+    let windows = CGWindowListCopyWindowInfo(CGWindowListOption::OptionAll, 0)?;
+    // SAFETY: the window list is documented as an array of dictionaries keyed
+    // by strings; the cast only names that element type for reading.
+    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
+    // Every session has some window, at least the menu bar.
+    if windows.is_empty() {
+        return None;
+    }
+    let pid_key = CFString::from_static_str("kCGWindowOwnerPID");
+    let name_key = CFString::from_static_str("kCGWindowOwnerName");
+    windows
+        .iter()
+        .map(|window| {
+            let pid = window
+                .get(&pid_key)?
+                .downcast::<CFNumber>()
+                .ok()?
+                .as_i64()?;
+            // An application without a name has no such entry.
+            let name = window
+                .get(&name_key)
+                .and_then(|name| name.downcast::<CFString>().ok())
+                .map(|name| name.to_string())
+                .unwrap_or_default();
+            Some((u32::try_from(pid).ok()?, name))
+        })
+        .collect()
+}
+
 /// The window-server layer of every on-screen window the process owns. Needs
 /// no permission. `None` when the window server gives no list or an entry
 /// without an owner or layer: that says nothing about this process's windows.

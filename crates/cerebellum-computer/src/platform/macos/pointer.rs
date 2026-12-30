@@ -338,7 +338,7 @@ mod tests {
                     )
                     .unwrap(),
                 )],
-                transport: MacOsPerProcessEventTransport::new(Duration::from_millis(50)),
+                transport: MacOsPerProcessEventTransport::new(),
                 visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
                 pointer: Some(MacPointerUnit {
                     guard: super::super::super::GlobalPointerGuard(Arc::new(move |deadline| {

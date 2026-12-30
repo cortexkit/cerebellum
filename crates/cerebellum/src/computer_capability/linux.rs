@@ -1566,7 +1566,7 @@ fn select_inventory_app<'a>(
                     .is_some_and(|grant| grant.bundle_identity == target)
             } else {
                 // "gnome-clocks" is the package of the app that calls itself Clocks.
-                app.name.eq_ignore_ascii_case(target)
+                super::target_resolution::same_name(&app.name, target)
                     || app.grant.as_ref().is_some_and(|grant| {
                         cerebellum_linux::identity::is_package_subject(&grant.bundle_identity)
                             && grant.bundle_identity.split_once(':').map(|(_, name)| name)

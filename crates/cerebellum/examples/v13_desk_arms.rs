@@ -322,7 +322,7 @@ mod desk {
         format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
     }
     fn resolve(app: &str) -> Result<ProcessGrant, String> {
-        match resolve_target(app, Duration::from_secs(3)) {
+        match resolve_target(app) {
             TargetResolution::Resolved(grant) => Ok(grant),
             other => Err(format!("cannot uniquely resolve {app}: {other:?}")),
         }

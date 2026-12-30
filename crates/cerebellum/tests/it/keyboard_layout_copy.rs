@@ -139,6 +139,19 @@ fn the_identifier_read_in_this_process_names_the_current_layout() {
 }
 
 #[test]
+fn the_list_of_window_owners_names_other_programs_or_isn_t_there_at_all() {
+    let Some(owners) = cerebellum_macos::window_owners() else {
+        println!("no window list: there is no login session");
+        return;
+    };
+    assert!(owners.iter().all(|(pid, _)| *pid != std::process::id()));
+    assert!(
+        owners.iter().any(|(_, name)| !name.is_empty()),
+        "{owners:?}"
+    );
+}
+
+#[test]
 fn the_window_list_answers_for_every_layer_or_not_at_all() {
     let started = Instant::now();
     let layers = cerebellum_macos::on_screen_window_layers(std::process::id());
