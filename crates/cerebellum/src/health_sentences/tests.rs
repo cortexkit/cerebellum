@@ -164,6 +164,10 @@ fn of_several_reasons_the_person_reads_the_one_that_matters_most() {
         // Something doesn't work.
         Sentence::CortexKitTooOld,
         Sentence::SettingsRefused,
+        Sentence::CardsUnreadable,
+        Sentence::MailLimitsDamaged,
+        Sentence::MailLimitsNewer,
+        Sentence::ChromeNotListened,
         Sentence::SharedNearlyFull,
         // Something is slow.
         Sentence::ActionDoesntEnd,
