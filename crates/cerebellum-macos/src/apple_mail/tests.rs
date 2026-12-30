@@ -1,13 +1,20 @@
 //! On-wire descriptor fixtures transcribed from Mail.sdef and the Apple Event
 //! Manager record layout. All events are built or decoded locally, never sent.
 
-use super::native::{code, Desc, Ticks};
 use super::wire::{ID, RECEIVED};
 use super::*;
+use crate::apple_events::native::{self, code, Desc, Ticks};
 
 const PID: i32 = 172;
 const FIRST: i32 = 13;
 const SECOND: i32 = 59;
+
+fn mail_process(pid: i32, started: u64) -> MailProcess {
+    MailProcess {
+        process: RunningProcess::fixture(BUNDLE, pid, started),
+        may_ask: true,
+    }
+}
 
 fn assert_event(event: &Desc, class: &[u8; 4], kind: &[u8; 4]) {
     for (attr, expected) in [(b"evcl", class), (b"evid", kind)] {
@@ -563,11 +570,7 @@ fn a_filter_can_name_the_recipients_and_be_counted() {
 #[cfg(feature = "desk-probe")]
 #[test]
 fn processor_time_grows_with_work_and_is_unknown_without_a_process() {
-    let process = |pid| MailProcess {
-        pid,
-        started: 0,
-        may_ask: true,
-    };
+    let process = |pid| mail_process(pid, 0);
     let own = process(std::process::id() as i32);
     let before = own.processor_time().unwrap();
     let started = Instant::now();
@@ -1097,17 +1100,9 @@ fn timeouts_round_down_to_whole_ticks() {
 #[test]
 fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
     // Stale or closed handles and an exhausted window need no process lookup or event.
-    let mail = MailProcess {
-        pid: PID,
-        started: 12,
-        may_ask: true,
-    };
+    let mail = mail_process(PID, 12);
     let mut stale = OutgoingMessage {
-        process: MailProcess {
-            pid: PID,
-            started: 11,
-            may_ask: true,
-        },
+        process: mail_process(PID, 11),
         id: FIRST,
         is_reply: false,
         gone: false,
@@ -1317,11 +1312,7 @@ fn a_list_of_many_mails_is_read_in_a_moment() {
 #[test]
 fn a_test_build_cannot_read_or_ask_for_the_permission() {
     open_events_for_module();
-    let mail = MailProcess {
-        pid: std::process::id() as i32,
-        started: 0,
-        may_ask: true,
-    };
+    let mail = mail_process(std::process::id() as i32, 0);
     assert_eq!(mail.permission(), Err(MailError::EventsClosed));
     assert_eq!(mail.ask_permission(), Err(MailError::EventsClosed));
 }
@@ -1332,11 +1323,7 @@ fn only_work_that_nobody_waits_for_forbids_macos_to_ask_the_person() {
     // kAEDontRecord, and of kAEDoNotPromptForUserConsent.
     assert_eq!(native::send_mode(true), 0x1093);
     assert_eq!(native::send_mode(false), 0x2_1093);
-    let mail = MailProcess {
-        pid: PID,
-        started: 12,
-        may_ask: true,
-    };
+    let mail = mail_process(PID, 12);
     assert!(!mail.never_asking().may_ask);
 }
 
@@ -1350,7 +1337,7 @@ fn a_restart_asks_only_the_checked_process_and_never_says_how_to_save() {
     assert!(matches!(quit.get(code(b"----")), Err(native::NOT_FOUND)));
     // kAEWaitReply, kAECanInteract, kAEDontReconnect, kAEDontRecord and
     // kAEDoNotPromptForUserConsent. Without kAECanSwitchLayer (0x40).
-    assert_eq!(native::SendMode::QUIT.0, 0x2_10a3);
+    assert_eq!(native::SendMode::QUIT.flags(), 0x2_10a3);
 
     // `id of every window` and `id of window of every message viewer`
     let windows = restart::window_ids(PID).unwrap();
@@ -1402,11 +1389,7 @@ fn the_ids_of_windows_are_all_numbers_or_not_read() {
 #[test]
 fn a_process_that_is_not_the_checked_mail_is_never_asked_to_quit() {
     // This process isn't Mail, so nothing is sent to it.
-    let other = MailProcess {
-        pid: std::process::id() as i32,
-        started: 0,
-        may_ask: true,
-    };
+    let other = mail_process(std::process::id() as i32, 0);
     assert_eq!(
         other.quit(Duration::from_secs(1)),
         Err(MailError::IdentityChanged)

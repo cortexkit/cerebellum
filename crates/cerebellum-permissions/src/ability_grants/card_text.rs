@@ -70,6 +70,7 @@ pub enum SectionKind {
     Sites,
     Store(Token),
     AppCommands,
+    PhotoshopCommands,
 }
 
 pub struct SectionText {
@@ -91,6 +92,7 @@ impl SectionKind {
                 Phrase::NounMailCommand,
                 "mail_command",
             ),
+            Self::PhotoshopCommands => (Phrase::PhotoshopCommands, Phrase::NounCommand, "command"),
             Self::Store(Token::Calendar) => {
                 (Phrase::CalendarsItMayRead, Phrase::NounCalendar, "calendar")
             }
@@ -201,13 +203,14 @@ pub fn summary(ability_title: &str, name: Option<&str>) -> String {
     format!("Turn on {ability_title} for {}", alfonso_name(name))
 }
 
-pub(crate) fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<Phrase> {
+/// Photoshop lists its commands directly, so its card omits the generic acts line.
+pub(crate) fn prompt(publisher_scope: &str, version: &str, acts: Option<bool>) -> Vec<Phrase> {
     let mut lines = vec![Phrase::PublisherAndVersion {
         publisher: Name::new(publisher_scope),
         version: Name::new(version),
     }];
     lines.extend(audit_sentence(publisher_scope));
-    lines.push(acts_sentence(acts));
+    lines.extend(acts.map(acts_sentence));
     lines
 }
 

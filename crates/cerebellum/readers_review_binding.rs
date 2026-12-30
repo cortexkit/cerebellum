@@ -14,7 +14,7 @@
 //! fixed anchor comment. The anchor itself is compared like every other line,
 //! so it stays where the review saw it.
 //!
-//! The two Mail keys follow the same rules with anchors of their own
+//! Both Mail keys and the Photoshop export key follow the same rules with anchors of their own
 //! (`app_commands_review.rs`), so the comparison takes the key as a [`Binding`].
 //! Keys bound in one build set each other's lines aside
 //! ([`without_bound_lines`]), so they can be bound in any order.

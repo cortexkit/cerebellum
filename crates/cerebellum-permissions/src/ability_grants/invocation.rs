@@ -114,7 +114,7 @@ impl InvocationGuard {
 
     #[cfg(any(
         mail_command_worker,
-        all(any(test, permission_fixtures), mail_reviewed)
+        all(any(test, permission_fixtures), any_app_commands_reviewed)
     ))]
     pub fn ability(&self) -> &str {
         &self.pair.ability
@@ -219,7 +219,7 @@ impl InvocationGuard {
     /// Mail handoffs.
     #[cfg(any(
         mail_command_worker,
-        all(any(test, permission_fixtures), mail_reviewed)
+        all(any(test, permission_fixtures), any_app_commands_reviewed)
     ))]
     pub fn with_checked_grant<T>(
         &self,

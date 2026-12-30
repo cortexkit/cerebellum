@@ -50,7 +50,7 @@ impl Bind {
 }
 
 impl Context {
-    pub(super) fn check_pre_make(&self) -> Result<(), Refusal> {
+    pub(in super::super) fn check_pre_make(&self) -> Result<(), Refusal> {
         self.check_running()?;
         self.check_bind()
     }
@@ -64,7 +64,7 @@ impl Context {
 
     /// Also refuse once the ability is off, so building a message stops at the
     /// next event after a withdrawal.
-    pub(super) fn check_before_write(&self) -> Result<(), Refusal> {
+    pub(in super::super) fn check_before_write(&self) -> Result<(), Refusal> {
         self.check_running()?;
         self.guard.check_grant().map_err(grant_refusal)
     }
@@ -124,7 +124,7 @@ impl Commit {
         }
         let before = Arc::clone(context);
         bounded_read(cutoff, move || {
-            #[cfg(all(test, mail_reviewed))]
+            #[cfg(all(test, any_app_commands_reviewed))]
             if let Some(hook) = &before.test_checks.read_grant {
                 hook();
             }
@@ -145,10 +145,10 @@ impl Commit {
             return Err(Refusal::new("cancelled"));
         }
         let terminal = Arc::clone(&context.terminal);
-        #[cfg(all(test, mail_reviewed))]
+        #[cfg(all(test, any_app_commands_reviewed))]
         let before_mark_check = context.test_checks.before_mark_check.clone();
         let checked = bounded_read(cutoff, move || {
-            #[cfg(all(test, mail_reviewed))]
+            #[cfg(all(test, any_app_commands_reviewed))]
             if let Some(hook) = before_mark_check {
                 hook();
             }
@@ -156,7 +156,7 @@ impl Commit {
             Ok(terminal.check_mutation(cutoff))
         })
         .await?;
-        #[cfg(all(test, mail_reviewed))]
+        #[cfg(all(test, any_app_commands_reviewed))]
         if let Some(hook) = &context.test_checks.after_mark_check {
             hook();
         }
@@ -180,7 +180,7 @@ impl MarkedCommit {
     ) -> Result<AuthorizedCommit, Refusal> {
         let context = Arc::clone(context);
         bounded_read(cutoff, move || {
-            #[cfg(all(test, mail_reviewed))]
+            #[cfg(all(test, any_app_commands_reviewed))]
             if let Some(hook) = &context.test_checks.after_mark {
                 hook();
             }
@@ -278,7 +278,7 @@ async fn bounded_read<T: Send + 'static>(
     }
 }
 
-#[cfg(all(test, mail_reviewed))]
+#[cfg(all(test, any_app_commands_reviewed))]
 #[derive(Clone, Default)]
 pub(crate) struct TestChecks {
     pub(crate) read_grant: Option<Arc<dyn Fn() + Send + Sync>>,

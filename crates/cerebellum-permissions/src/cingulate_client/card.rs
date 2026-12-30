@@ -254,12 +254,20 @@ pub fn ability_turn_on(
         id: ability.to_owned(),
         title: title.to_owned(),
     };
-    let mut prompt = card_text::prompt(publisher, version, acts);
+    let shows_photoshop = offer.commands_photoshop();
+    let show_acts = !(shows_photoshop && offer.offers_only_app_commands());
+    let mut prompt = card_text::prompt(publisher, version, show_acts.then_some(acts));
     if offer.covers_a_whole_store() {
         // The card can't list people, so it says where they can be picked.
         prompt.push(Phrase::ChoosePeopleInAbilities {
             ability: named.clone(),
         });
+    }
+    if shows_photoshop {
+        prompt.extend([
+            Phrase::PhotoshopExportLocation,
+            Phrase::PhotoshopPermissionPrompt,
+        ]);
     }
     let prompt = Said::lines(prompt.into_iter().map(Said::from));
     let fonso = alfonso_name.map(|name| Fonso {

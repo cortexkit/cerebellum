@@ -20,6 +20,7 @@ pub struct HostBuiltin {
 
 pub const MAIL_DRAFTS: &str = "@cortexkit/ability-mail-drafts";
 pub const MAIL_ADDRESS: &str = "@cortexkit/ability-mail-address";
+pub const PHOTOSHOP_EXPORT: &str = "@cortexkit/ability-photoshop-export";
 
 pub(super) const MAIL_DRAFTS_BUILTIN: HostBuiltin = HostBuiltin {
     name: MAIL_DRAFTS,
@@ -41,5 +42,14 @@ pub static HOST_BUILTINS: &[HostBuiltin] = &[
         review_key: "CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION",
         automation: Some("@cortexkit/flow-mail-address"),
         reach: HostReach::MailAddress,
+    },
+    HostBuiltin {
+        name: PHOTOSHOP_EXPORT,
+        manifest: include_bytes!("photoshop_export.json"),
+        guide: include_str!("photoshop_export.md"),
+        platform: "macos",
+        review_key: "CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION",
+        automation: None,
+        reach: HostReach::AppCommands,
     },
 ];

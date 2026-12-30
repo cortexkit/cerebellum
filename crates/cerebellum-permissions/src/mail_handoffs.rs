@@ -71,7 +71,7 @@ pub struct Signal(watch::Sender<bool>);
 
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 impl Default for Signal {
     fn default() -> Self {
@@ -81,7 +81,7 @@ impl Default for Signal {
 
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 impl Signal {
     pub fn is_unknown(&self) -> bool {
@@ -100,7 +100,7 @@ enum NativeCall {
     TimedOut,
     /// It returned with an answer or any other error.
     #[cfg_attr(
-        not(any(mail_command_worker, all(test, mail_reviewed))),
+        not(any(mail_command_worker, all(test, any_app_commands_reviewed))),
         allow(dead_code, reason = "only a build that can call Mail ends a call")
     )]
     Returned,
@@ -130,13 +130,13 @@ struct Removed {
 /// waiting for its reply. Dropping the async task cannot end the handoff.
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 pub struct Token(Arc<Entry>);
 
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 impl Token {
     /// End the handoff of a native call whose own result was a timeout.
@@ -147,7 +147,7 @@ impl Token {
 
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 impl Drop for Token {
     fn drop(&mut self) {
@@ -173,7 +173,7 @@ pub struct Registry(Mutex<HashMap<String, Vec<Weak<Entry>>>>);
 impl Registry {
     #[cfg(any(
         mail_command_worker,
-        all(any(test, permission_fixtures), mail_reviewed)
+        all(any(test, permission_fixtures), any_app_commands_reviewed)
     ))]
     pub fn register_for(
         &self,

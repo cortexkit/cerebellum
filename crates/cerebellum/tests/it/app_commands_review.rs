@@ -1,4 +1,4 @@
-//! The review keys of the two Apple Mail abilities: their forms, their lines in
+//! The review keys of both Apple Mail abilities and Photoshop export: their forms, their lines in
 //! release-build.sh and the files they cover. These call the code build.rs
 //! uses, without Git. scripts/test-reader-review-key-cache.sh runs the build
 //! script itself.
@@ -13,15 +13,17 @@ use super::readers_review_inventory::readers_review_paths;
 mod review;
 
 use readers_review_binding::{without_bound_lines, Binding, READERS};
-use review::{MailKey, Revision, ADDRESS, COMMANDS};
+use review::{CommandsKey, Revision, ADDRESS, COMMANDS, PHOTOSHOP};
 
 const RELEASE_SCRIPT: &str = include_str!("../../../../scripts/release-build.sh");
 const REVISION: &str = "macos-app-commands-review/v1@012abcd";
 const ADDRESS_REVISION: &str = "mail-address-review/v1@345abcd";
-/// Each Mail key with its line, and the value that other tests bind it with.
-const MAIL_KEYS: [(MailKey, &str, &str); 2] = [
+const PHOTOSHOP_REVISION: &str = "macos-photoshop-export-review/v1@456abcd";
+/// Each command key with its line, and the value that other tests bind it with.
+const MAIL_KEYS: [(CommandsKey, &str, &str); 3] = [
     (COMMANDS, REVISION, "app-commands-ci"),
     (ADDRESS, ADDRESS_REVISION, "mail-address-ci"),
+    (PHOTOSHOP, PHOTOSHOP_REVISION, "photoshop-export-ci"),
 ];
 
 #[test]
@@ -73,7 +75,7 @@ fn only_the_exact_form_binds_an_optimised_build() {
 }
 
 /// Every key whose reviewed commit build.rs compares with the tree, with a value.
-fn all_keys() -> [(Binding, &'static str); 4] {
+fn all_keys() -> [(Binding, &'static str); 5] {
     [
         (READERS, "macos-ability-readers-review/v1@789abcd"),
         (
@@ -82,6 +84,7 @@ fn all_keys() -> [(Binding, &'static str); 4] {
         ),
         (COMMANDS.binding, REVISION),
         (ADDRESS.binding, ADDRESS_REVISION),
+        (PHOTOSHOP.binding, PHOTOSHOP_REVISION),
     ]
 }
 
@@ -144,7 +147,7 @@ fn keys_bound_together_do_not_make_each_other_stale() {
     };
     let unbound = unbound_script();
     let script = bind(unbound.clone(), &all);
-    for (binding, _) in [all[2], all[3]] {
+    for &(binding, _) in &all[2..] {
         let others: Vec<_> = all
             .into_iter()
             .filter(|(other, _)| other.key != binding.key)
@@ -156,8 +159,8 @@ fn keys_bound_together_do_not_make_each_other_stale() {
             assert_eq!(binding.script_matches_review(&reviewed, &current), Ok(()));
         }
     }
-    // The readers and picture-text keys pass their common check with both Mail
-    // lines set aside.
+    // The readers and picture-text keys pass their common check with the Mail and
+    // Photoshop lines set aside.
     let pair = without_bound_lines(script, &all[2..]).unwrap();
     let [(_, readers), (_, picture), ..] = all;
     assert_eq!(
@@ -171,7 +174,7 @@ fn keys_bound_together_do_not_make_each_other_stale() {
 #[test]
 fn any_other_line_of_another_key_makes_the_review_stale() {
     let unbound = unbound_script();
-    for mine in [COMMANDS.binding, ADDRESS.binding] {
+    for mine in [COMMANDS.binding, ADDRESS.binding, PHOTOSHOP.binding] {
         for (other, revision) in all_keys() {
             if other.key == mine.key {
                 continue;
@@ -195,22 +198,24 @@ fn any_other_line_of_another_key_makes_the_review_stale() {
     }
 }
 
-/// What a file that takes part in the Mail commands names.
+/// What a file that takes part in the Mail commands or in Photoshop export
+/// names. Text is compared in lower case.
 const MARKERS: &[&str] = &[
     "com.apple.mail",
     "apple_mail",
-    "AppCommand",
+    "apple_events",
+    "appcommand",
     "app_command",
-    "APP_COMMANDS",
     "app-commands",
     "mail-events",
-    "MailDraft",
-    "MAIL_DRAFTS",
+    "maildraft",
+    "mail_drafts",
     "mail_handoffs",
     "email_rules",
+    "photoshop",
 ];
 
-/// Files that name the Mail commands but can't change what a build does.
+/// Files that name either ability but can't change what a build does.
 const NOT_IN_A_BUILD: &[(&str, &str)] = &[
     (
         "scripts/desk-build-mail-speed.sh",
@@ -289,6 +294,18 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "tests the judge of that reader",
     ),
     (
+        "scripts/desk/run-photoshop-check.sh",
+        "starts the attended check of Photoshop",
+    ),
+    (
+        "scripts/desk/test-photoshop-check.sh",
+        "tests that script with pretend programs",
+    ),
+    (
+        "scripts/desk/test-photoshop-scripts.mjs",
+        "runs the scripts of that check in a pretend Photoshop",
+    ),
+    (
         "scripts/lib/fast-gate-plan.sh",
         "chooses the tests to run before a merge",
     ),
@@ -319,48 +336,56 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
     ),
 ];
 
-fn is_mail_source(path: &str, text: &str) -> bool {
-    path.to_lowercase().contains("mail") || MARKERS.iter().any(|name| text.contains(name))
+fn is_command_source(path: &str, text: &str) -> bool {
+    let path = path.to_lowercase();
+    let text = text.to_lowercase();
+    path.contains("mail")
+        || path.contains("photoshop")
+        || path.contains("apple_events")
+        || MARKERS.iter().any(|name| text.contains(name))
 }
 
 fn is_reviewed(path: &str) -> bool {
     readers_review_paths::reviewed_paths().any(|reviewed| Path::new(path).starts_with(reviewed))
 }
 
-fn mail_sources(root: &Path, directory: &Path, found: &mut Vec<String>) {
+fn command_sources(root: &Path, directory: &Path, found: &mut Vec<String>) {
     for entry in std::fs::read_dir(directory).expect("list sources") {
         let path = entry.expect("source entry").path();
         if path.is_dir() {
             // Build output and installed packages are not in the repository.
             if !path.ends_with("target") && !path.ends_with("node_modules") {
-                mail_sources(root, &path, found);
+                command_sources(root, &path, found);
             }
             continue;
         }
         let bytes = std::fs::read(&path).expect("read source");
         let relative = path.strip_prefix(root).expect("workspace file");
         let relative = relative.to_string_lossy().replace('\\', "/");
-        if is_mail_source(&relative, &String::from_utf8_lossy(&bytes)) {
+        if is_command_source(&relative, &String::from_utf8_lossy(&bytes)) {
             found.push(relative);
         }
     }
 }
 
-/// A new Mail source file outside the reviewed paths could change after the
-/// review without making the key stale.
+/// A new source file of either ability outside the reviewed paths could change
+/// after the review without making its key stale. Both keys cover the same paths.
 #[test]
-fn every_mail_source_file_is_covered_by_the_review() {
+fn every_app_command_source_file_is_covered_by_the_reviews() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = root.canonicalize().unwrap();
     let mut sources = Vec::new();
     for directory in ["crates", "scripts", "extension", "abilities", ".github"] {
-        mail_sources(&root, &root.join(directory), &mut sources);
+        command_sources(&root, &root.join(directory), &mut sources);
     }
     for known in [
         "crates/cerebellum-ability/src/app_command/mod.rs",
-        "crates/cerebellum-macos/src/apple_mail/native.rs",
+        "crates/cerebellum-macos/src/apple_events/native.rs",
+        "crates/cerebellum-macos/src/apple_mail/mod.rs",
+        "crates/cerebellum-macos/src/photoshop/requests.rs",
         "crates/cerebellum/src/ability_use/host_command/mail/send.rs",
         "crates/cerebellum-permissions/src/email_rules.rs",
+        "crates/cerebellum/src/photoshop_export/command.rs",
         "scripts/desk-build-mail.sh",
         "scripts/release/signing-inputs.sh",
     ] {
@@ -372,7 +397,7 @@ fn every_mail_source_file_is_covered_by_the_review() {
     let allowed: Vec<_> = NOT_IN_A_BUILD.iter().map(|(path, _)| *path).collect();
     assert_eq!(
         uncovered, allowed,
-        "add new Mail files to readers_review_paths.rs, or say here why a build never uses them"
+        "add new Mail or Photoshop files to readers_review_paths.rs, or say here why a build never uses them"
     );
 
     // A crate of its own, or a script beside the listed ones, is found.
@@ -383,7 +408,12 @@ fn every_mail_source_file_is_covered_by_the_review() {
             "use crate::email_rules;",
         ),
         ("scripts/build-mail.sh", ""),
+        ("crates/cerebellum-photoshop/src/lib.rs", ""),
+        ("scripts/pictures.sh", "open -a \"Adobe Photoshop\""),
     ] {
-        assert!(is_mail_source(path, text) && !is_reviewed(path), "{path}");
+        assert!(
+            is_command_source(path, text) && !is_reviewed(path),
+            "{path}"
+        );
     }
 }

@@ -14,7 +14,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 #[cfg(any(
     mail_command_worker,
-    all(any(test, permission_fixtures), mail_reviewed)
+    all(any(test, permission_fixtures), any_app_commands_reviewed)
 ))]
 use std::{
     sync::TryLockError,
@@ -202,7 +202,7 @@ impl GrantCell {
     /// thread of the async runtime.
     #[cfg(any(
         mail_command_worker,
-        all(any(test, permission_fixtures), mail_reviewed)
+        all(any(test, permission_fixtures), any_app_commands_reviewed)
     ))]
     pub(super) fn lock_within(&self, wait: Duration) -> Option<MutexGuard<'_, ProcessState>> {
         const BETWEEN_TRIES: Duration = Duration::from_millis(5);

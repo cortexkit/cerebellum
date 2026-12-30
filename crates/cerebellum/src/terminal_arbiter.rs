@@ -54,10 +54,10 @@ const BLOCK_MUTATION_BEGUN: u8 = 4;
 
 /// A checked attempt belongs to one arbiter and may take the mark only once.
 /// The caller can discard it if a blocking check outlasts its cleanup cutoff.
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 pub(crate) struct CheckedMutation(Arc<TerminalArbiter>, Result<(), MutationDenied>);
 
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 impl CheckedMutation {
     pub(crate) fn begin_mutation_checked(
         self,
@@ -150,7 +150,7 @@ impl DispatchGate {
         }
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) fn ordinary_grants_live(&self) -> bool {
         let grants = self.1.lock().unwrap().clone();
         grants.is_none_or(|grants| grants.ordinary_grants_live())
@@ -291,7 +291,7 @@ pub struct TerminalArbiter {
     pub(crate) route_namespace: std::sync::atomic::AtomicUsize,
     host_command: std::sync::atomic::AtomicBool,
     /// Whether this call's Mail card saved a rule, which its reply must say.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) rule_save: crate::mail_rule_save::RuleSave,
     #[cfg(test)]
     pub(crate) picture_text_boundary_bytes_for_test: std::sync::OnceLock<usize>,
@@ -460,7 +460,7 @@ impl TerminalArbiter {
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
             host_command: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             rule_save: Default::default(),
             #[cfg(test)]
             picture_text_boundary_bytes_for_test: std::sync::OnceLock::new(),
@@ -479,17 +479,17 @@ impl TerminalArbiter {
         self.host_command.store(true, Ordering::Release);
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) fn stop_cause(&self) -> Option<TerminalCause> {
         self.state.lock().unwrap().cause
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) fn request_identity(&self) -> (u16, u32, u64) {
         request_id(&self.request)
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) fn check_mutation(self: Arc<Self>, cutoff: tokio::time::Instant) -> CheckedMutation {
         let result = self.gate.check_mutation(Some(cutoff));
         CheckedMutation(self, result)
@@ -1260,7 +1260,7 @@ pub(crate) async fn run_arbitrated_route(
         }
         // The Mail worker says it in its own reply. A stop chose this one
         // without knowing about the rule.
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         if terminal.state.lock().unwrap().cause.is_some() {
             chosen = rebuild_body(chosen, |body| terminal.rule_save.disclose(body));
         }

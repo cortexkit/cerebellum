@@ -389,18 +389,17 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # The Apple Mail commands: making a draft and sending an email in Mail. The
 # key is deliberately UNSET until its review is issued. It covers the same
 # paths as the readers key above, and build.rs refuses to build when any of
-# them changed after the reviewed commit. Only a build with this key or with the
-# one for Mail to one address below signs the module with the Apple Events
-# entitlement (see --mail-events-bound below).
+# them changed after the reviewed commit. This key calls for the Apple Events
+# entitlement (see --app-commands-bound below).
 #
 # Bind it with exactly one line of this form, unquoted, with nothing after the
 # value, placed directly below the anchor line that closes this block:
 #   export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=macos-app-commands-review/v1@<sha>
 #
 # Binding lines may go in after a reviewed commit, in any order, and several keys
-# may name the same commit. build.rs compares the tree with the commits of four
-# keys: the readers, picture text, the Mail commands and Mail to one address. For
-# each it sets aside the key's own line and the exact lines of the other three
+# may name the same commit. build.rs compares the tree with the commits of five
+# keys: the readers, picture text, the Mail commands, Mail to one address and Photoshop export. For
+# each it sets aside the key's own line and the exact lines of the other four
 # that this build is bound with. A line in another place, a second one or one with
 # another value makes the keys stale (crates/cerebellum/readers_review_binding.rs,
 # app_commands_review.rs).
@@ -422,6 +421,19 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # block:
 #   export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-review/v1@<sha>
 # Mail address review binding (leave unbound until reviewed).
+
+# Photoshop export: saving a picture of an open Photoshop document. The key is
+# deliberately UNSET until its review is issued. It follows the rules of the
+# Mail commands key above: it covers the same paths, which hold the Photoshop
+# files too, and a build with it signs the module with the Apple Events
+# entitlement as well.
+#
+# Bind it with exactly one line of this form, unquoted, with nothing after the
+# value, placed directly below the anchor line that closes this block:
+#   export CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION=macos-photoshop-export-review/v1@<sha>
+# build.rs sets that one line aside, for this key and the other reviewed keys
+# listed above.
+# The Photoshop export binding line goes directly below this line.
 
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
@@ -469,6 +481,16 @@ if [[ $# == 1 && $1 == --mail-events-bound ]]; then
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
+# The signers need Apple Events whenever any of the three commands keys is bound.
+if [[ $# == 1 && $1 == --app-commands-bound ]]; then
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION:-}${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION:-} ]]; then
+    echo yes
+  else
+    echo no
+  fi
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
+  exit 0
+fi
 readers_bound=no
 [[ -z ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]] || readers_bound=yes
 
@@ -498,7 +520,7 @@ elif [[ $# == 2 && $1 == --output-dir ]]; then
     exit 1
   fi
 else
-  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --readers-bound | --mail-events-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
+  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --readers-bound | --mail-events-bound | --app-commands-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
   exit 1
 fi
 

@@ -1,13 +1,13 @@
 //! Questions about the messages in Mail's drafts. They change nothing in Mail.
 
 use super::inbox::MAX_TEXT_BYTES;
-use super::native::{Desc, INTEGER};
 use super::{direct, wire, EventWindow, MailError, MailProcess};
+use crate::apple_events::native::{Desc, INTEGER};
 
 impl MailProcess {
     /// Mail's number of every message in the drafts of all accounts.
     pub fn draft_numbers(&self, window: &mut EventWindow) -> Result<Vec<i32>, MailError> {
-        wire::numbers_of_every(self.plain_exchange(window, numbers_event(self.pid)))
+        wire::numbers_of_every(self.plain_exchange(window, numbers_event(self.process.pid())))
     }
 
     /// The subject of the draft with this number and the addresses in its To.
@@ -16,9 +16,9 @@ impl MailProcess {
         window: &mut EventWindow,
         number: i32,
     ) -> Result<(String, Vec<String>), MailError> {
-        let subject = self.plain_exchange(window, subject_event(self.pid, number))?;
+        let subject = self.plain_exchange(window, subject_event(self.process.pid(), number))?;
         let subject = wire::text_or_nothing(&direct(&subject)?).ok_or(MailError::BadReply)?;
-        let to = self.plain_exchange(window, recipients_event(self.pid, number));
+        let to = self.plain_exchange(window, recipients_event(self.process.pid(), number));
         Ok((subject.unwrap_or_default(), wire::texts_of_every(to)?))
     }
 
@@ -30,7 +30,7 @@ impl MailProcess {
         number: i32,
     ) -> Result<String, MailError> {
         let limit = window.remaining();
-        let event = content_event(self.pid, number);
+        let event = content_event(self.process.pid(), number);
         let reply = self.exchange(window, limit, false, event, || Ok(|| Ok(())))?;
         direct(&reply)?
             .text_within(MAX_TEXT_BYTES)

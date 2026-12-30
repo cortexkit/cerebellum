@@ -60,14 +60,14 @@ pub(crate) type SendStored<'a> = dyn Fn(
 pub(crate) struct Services<'a> {
     pub(crate) lookup: LookupServices<'a>,
     pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) agent_data: &'a crate::agent_data::Participant,
     pub(crate) calls: &'a Arc<crate::journal::call_records::CallRecords>,
     pub(crate) cancellations: &'a crate::request_cancellations::RequestCancellations,
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
     pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
     pub(crate) mail_address: &'a Option<Arc<crate::mail_address::MailWorker>>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
     pub(crate) permission_setup: &'a Arc<crate::permission_setup::Signals>,
     pub(crate) routes: &'a Arc<crate::RouteBindings>,
@@ -109,8 +109,11 @@ pub(super) fn is_request(frame: &Frame) -> bool {
 pub struct KeptGrant {
     ability: String,
     stamp: Stamp,
-    /// The call was a command to another app, such as sending an email. Its
-    /// reply holds only the command's status, never anything read from the app.
+    /// The call was a command that does something, such as sending an email or
+    /// exporting a picture. Its reply says what was done, so it is always
+    /// delivered. This depends on what the command does: one that only reads
+    /// from its app, such as listing the open documents, is a reading like any
+    /// other (see `AppCommand::only_reads`).
     command: bool,
     /// What the call had done, so that a refusal in place of its reply can say
     /// so. Set once the call finished.
@@ -185,8 +188,9 @@ fn covers(
 /// names no ability, but its message can still repeat what the ability read.
 /// A reply without a kept grant is a refusal with a fixed text.
 ///
-/// A command's reply is delivered whether or not the grant still covers it.
-/// Hiding that an email went out could make the agent send it again.
+/// The reply of a command that did something is delivered whether or not the
+/// grant still covers it. Hiding that an email went out could make the agent
+/// send it again.
 pub(super) async fn check_delivery(
     planes: LookupServices<'_>,
     agent: &str,
@@ -276,7 +280,7 @@ pub(super) async fn handle<'a, 'services>(
         gate,
         arbitrated,
         ingress,
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         started: Instant::now(),
         deadline: crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok(),
         cancel: planes.cancellations.get((
@@ -292,7 +296,8 @@ pub(super) async fn handle<'a, 'services>(
     // An installed ability made the same check when its program finished, and
     // every reply is checked once more as it is sent.
     let read = matches!(&result, Ok(reply)
-        if audit.command.is_none() && reply["ability"].as_str().is_some_and(reconcile::builtin));
+        if audit.grant.as_ref().is_none_or(|kept| !kept.command)
+            && reply["ability"].as_str().is_some_and(reconcile::builtin));
     if read {
         result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
     }
@@ -432,7 +437,7 @@ struct Call<'a, 'services> {
     gate: Arc<dyn AbilityCall>,
     arbitrated: bool,
     ingress: Ingress<'a>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     started: Instant,
     deadline: Option<Instant>,
     cancel: Option<CancelHandle>,
@@ -637,7 +642,7 @@ impl Call<'_, '_> {
         audit.grant = Some(KeptGrant {
             ability: version.ability.clone(),
             stamp,
-            command: audit.command.is_some(),
+            command: replies || command.is_some_and(|command| !command.command().only_reads()),
             progress: Progress::default(),
         });
         let guard = InvocationGuard::bind(

@@ -1089,6 +1089,9 @@ phrases! {
     EndsEarlyAfterARestart = "ends_early_after_a_restart", SENTENCE,
         "Below an answer for a while: it ends before its time if this part of CortexKit restarts.":
         "Ends early if Browser and Computer Use restarts.",
+    ExportPhotoshopDocument = "export_photoshop_document", LABEL,
+        "A command that saves an open Photoshop document as a picture in the named folder.":
+        "Export an open Photoshop document to Pictures › Alfonso",
     FixTheFonsoBrowser = "fix_the_fonso_browser", TITLE,
         "The title of the card for when the Fonso browser doesn't open, because it may still be running since before a restart.":
         "Fix the Fonso browser",
@@ -1183,6 +1186,9 @@ phrases! {
     NounChat = "noun_chat", VALUE,
         "One chat, as it stands in a sentence such as \"Choose at least one … first\".":
         "chat",
+    NounCommand = "noun_command", VALUE,
+        "A single command that can be sent to another app.":
+        "command",
     NounContactGroup = "noun_contact_group", VALUE,
         "One contact group, as it stands in a sentence such as \"Choose at least one … first\".":
         "contact group",
@@ -1222,6 +1228,15 @@ phrases! {
     PermissionCatchingUp = "permission_catching_up", SENTENCE,
         "On the Permissions page, below a shared permission that is on hold while this computer checks for changes.":
         "This permission is on hold while this computer checks for changes.",
+    PhotoshopCommands = "photoshop_commands", LABEL,
+        "Above the commands the person may allow the ability to send to Photoshop.":
+        "Photoshop commands",
+    PhotoshopExportLocation = "photoshop_export_location", SENTENCE,
+        "Where the Photoshop export ability saves the pictures it exports.":
+        "Saves an open Photoshop document as a picture in Pictures › Alfonso.",
+    PhotoshopPermissionPrompt = "photoshop_permission_prompt", SENTENCE,
+        "What macOS asks the first time a command reaches Photoshop.":
+        "macOS asks once whether Browser and Computer Use may control Photoshop.",
     Privacy = "privacy", LABEL,
         "In front of the sentence that no Fonso reads the login that is copied.":
         "Privacy",
@@ -1252,6 +1267,9 @@ phrases! {
     SaveALogin = "save_a_login", TITLE,
         "The title of the card before the person signs in to a site so that the login can be saved.":
         "Save a login",
+    SeePhotoshopDocuments = "see_photoshop_documents", LABEL,
+        "A command that lists the names of open Photoshop documents.":
+        "See the names of documents open in Photoshop",
     Send = "send", BUTTON,
         "On the card with a whole email: the answer that sends it.":
         "Send",

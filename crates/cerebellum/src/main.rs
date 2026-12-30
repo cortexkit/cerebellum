@@ -3,11 +3,11 @@
 //! The library (`lib.rs`) owns all module logic; this file is the thin OS entry
 //! point that delegates to [`cerebellum::run_entry`] on the tokio runtime.
 
-// A released macOS module that can't send Mail events refuses every draft and
-// email, so refuse to build one. Tests, desk checks and CI builds that carry
-// the test features use the dev profile, which keeps debug assertions on. The
-// release profile turns them off, and nothing here builds this binary with
-// both the release profile and the test features.
+// A released macOS module that can't send Apple Events refuses every draft,
+// email and Photoshop export, so refuse to build one. Tests, desk checks and CI
+// builds that carry the test features use the dev profile, which keeps debug
+// assertions on. The release profile turns them off, and nothing here builds
+// this binary with both the release profile and the test features.
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 const _: () = assert!(
     cerebellum_macos::apple_mail::MODULE_CAN_SEND,

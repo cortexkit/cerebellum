@@ -16,7 +16,7 @@ use cerebellum_ability::{
 use tokio::sync::mpsc;
 
 mod automations_discovery;
-#[cfg(app_commands_reviewed)]
+#[cfg(any_app_commands_reviewed)]
 mod commands;
 mod mail_address;
 mod native;
@@ -841,7 +841,7 @@ async fn keyed_replay_cannot_cross_alfonso_scopes_or_a_revoke() {
     );
     assert_eq!(fixture.source.scopes.lock().unwrap().len(), 1);
 }
-#[cfg(mail_reviewed)]
+#[cfg(any(mail_reviewed, all(unix, photoshop_export_reviewed)))]
 fn activity_endings(export: &str, actions: &[&str]) -> Vec<Value> {
     let mut effects = std::collections::BTreeMap::new();
     export

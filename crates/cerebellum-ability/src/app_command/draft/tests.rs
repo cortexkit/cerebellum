@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use crate::{
     app_command::{
-        check_body, decode, AppCommand, CommandArgs, DraftReason, DraftReason::*, MailDraft,
+        check_body, decode, AppCommand, CommandArgs, CommandReason, CommandReason::*, MailDraft,
     },
     label::is_invisible,
     package::review_manifest,
@@ -19,7 +19,7 @@ fn accepted(raw: impl AsRef<[u8]>) -> MailDraft {
     draft
 }
 
-fn assert_refusal(command: AppCommand, raw: &[u8], field: &str, reason: DraftReason) {
+fn assert_refusal(command: AppCommand, raw: &[u8], field: &str, reason: CommandReason) {
     let error = decode(command, raw).err().expect("expected draft refusal");
     for text in [&error.field, &error.to_string(), &format!("{error:?}")] {
         assert!(!text.contains(PRIVATE));
@@ -28,7 +28,7 @@ fn assert_refusal(command: AppCommand, raw: &[u8], field: &str, reason: DraftRea
     assert_eq!((error.field.as_str(), error.reason), (field, reason));
 }
 
-fn refused(raw: impl AsRef<[u8]>, field: &str, reason: DraftReason) {
+fn refused(raw: impl AsRef<[u8]>, field: &str, reason: CommandReason) {
     assert_refusal(COMMAND, raw.as_ref(), field, reason);
 }
 

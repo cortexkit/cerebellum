@@ -13,3 +13,6 @@ pub mod mail_privacy;
 
 #[cfg(test)]
 pub(crate) use cerebellum_permissions::test_support::{contains_uuid, head_website_facts};
+pub mod photoshop_vectors;
+#[cfg(all(unix, photoshop_export_reviewed))]
+pub(crate) mod pretend_photoshop;

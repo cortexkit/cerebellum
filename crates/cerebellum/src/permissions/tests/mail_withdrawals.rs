@@ -368,10 +368,13 @@ mod outstanding {
         let get = f.whole_settings(ability_access::GET, &of).await;
         drop(outstanding);
         let after = f.settings(ability_access::LIST, &params).await;
-        // A build with the mail for one address lists that ability, too.
+        // The recording covers Mail Drafts, not the other reviewed abilities.
         let [during, after] = [during, after].map(|mut list| {
             let abilities = list["result"]["abilities"].as_array_mut().unwrap();
-            abilities.retain(|row| row["ability"] != cerebellum_ability::package::MAIL_ADDRESS);
+            abilities.retain(|row| {
+                row["ability"] != cerebellum_ability::package::MAIL_ADDRESS
+                    && row["ability"] != cerebellum_ability::package::PHOTOSHOP_EXPORT
+            });
             list
         });
         for (name, reply) in [("list", &during), ("get", &get)] {

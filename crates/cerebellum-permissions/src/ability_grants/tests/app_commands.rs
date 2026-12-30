@@ -1,5 +1,7 @@
 use cerebellum_ability::{
-    package::{builtin_mail_drafts_manifest, builtin_manifest, load_dir, parse_builtin},
+    package::{
+        builtin_mail_drafts_manifest, builtin_manifest, load_dir, parse_builtin, PHOTOSHOP_EXPORT,
+    },
     Token,
 };
 use cerebellum_core::file_replace::directory_faults;
@@ -9,12 +11,12 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::ability_grants::turn_on::AbilityVersion;
 
-fn version() -> AbilityVersion {
-    AbilityVersion::from_package(&parse_builtin(builtin_mail_drafts_manifest()).unwrap())
+pub(super) fn command_row() -> GrantRow {
+    command_row_of(builtin_mail_drafts_manifest())
 }
 
-pub(super) fn command_row() -> GrantRow {
-    let version = version();
+fn command_row_of(manifest: &[u8]) -> GrantRow {
+    let version = AbilityVersion::from_package(&parse_builtin(manifest).unwrap());
     GrantRow {
         ability: version.ability,
         reach: version.reach,
@@ -150,6 +152,59 @@ fn legacy_grant_bytes_and_floor_stay_unchanged_until_a_command_grant() {
     store.revoke(AGENT, &command.ability).unwrap();
     assert_eq!(fs::read(home.path()).unwrap(), legacy_bytes);
     assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 2);
+}
+
+/// The store knows no review keys, so this holds in builds with and without
+/// Photoshop's: its commands are plain text that every reader of format 2 keeps.
+#[test]
+fn a_photoshop_permission_survives_loading_and_saving_beside_mail_permissions() {
+    let photoshop = command_row_of(
+        cerebellum_ability::package::HOST_BUILTINS
+            .iter()
+            .find(|builtin| builtin.name == PHOTOSHOP_EXPORT)
+            .unwrap()
+            .manifest,
+    );
+    assert_eq!(photoshop.reach.app_commands.len(), 2);
+    let mail = [
+        command_row(),
+        GrantRow::for_mail_address(AGENT, "ada@example.com", MACHINE),
+    ];
+    // Mail to one address already needs format 3. Photoshop never does.
+    for (mail, format) in [(&mail[..0], 2), (&mail[..1], 2), (&mail[..], 3)] {
+        let home = DataHome::new();
+        let store = home.store(Some(MACHINE));
+        let saved = [mail, std::slice::from_ref(&photoshop)].concat();
+        for row in &saved {
+            save(&store, row.clone());
+        }
+        assert_eq!(document(&home)["format"], json!(format));
+        assert_eq!(
+            read_floors(&floor_path(&home)).unwrap()["ability-grants"],
+            format
+        );
+        let before = fs::read(home.path()).unwrap();
+        drop(store);
+
+        let reopened = home.store(Some(MACHINE));
+        let assert_kept = |rows: &[GrantRow]| {
+            for row in rows {
+                let kept = reopened.snapshot(AGENT, &row.ability).unwrap().row;
+                assert_eq!(kept.as_ref(), Some(row));
+            }
+        };
+        assert_kept(&saved);
+        // Each of these changes writes the whole file again.
+        save(&reopened, row());
+        assert_kept(&saved);
+        reopened.revoke(AGENT, ABILITY).unwrap().unwrap();
+        assert_eq!(fs::read(home.path()).unwrap(), before);
+
+        reopened.revoke(AGENT, PHOTOSHOP_EXPORT).unwrap().unwrap();
+        let left = home.store(Some(MACHINE)).rows_for_agent(AGENT).unwrap();
+        assert_eq!(left.len(), mail.len());
+        assert_kept(mail);
+    }
 }
 
 /// An early Mail build could have saved a command row in a format 1 file. Such

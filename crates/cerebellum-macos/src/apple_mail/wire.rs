@@ -1,5 +1,7 @@
-use super::native::{code, Code, Desc, DIRECT, ENUM, NOT_FOUND, NULL, OBJECT, TYPE};
 use super::MailError;
+use crate::apple_events::native::{
+    self, code, Code, Desc, ReplyError, DIRECT, ENUM, INTEGER, NULL, OBJECT, TYPE,
+};
 
 // Mail terminology: /System/Applications/Mail.app/Contents/Resources/Mail.sdef,
 // macOS 27.2.1, SHA-256 111b9291c502354106a320f6ba0a7e38ed29f09e443404679fb57778708b0722.
@@ -53,7 +55,6 @@ const COUNT: Code = code(b"cnte");
 const WITH_DATA: Code = code(b"data");
 const WITH_PROPERTIES: Code = code(b"prdt");
 const OBJECT_CLASS: Code = code(b"kocl");
-const ERROR_NUMBER: Code = code(b"errn");
 const CONTAINER: Code = code(b"from");
 const FORM: Code = code(b"form");
 const WANT: Code = code(b"want");
@@ -90,7 +91,7 @@ pub(super) fn message(id: i32) -> Result<Desc, i32> {
         OUTGOING,
         root()?,
         ID,
-        Desc::data(super::native::INTEGER, &id.to_ne_bytes())?,
+        Desc::data(INTEGER, &id.to_ne_bytes())?,
     )
 }
 
@@ -207,19 +208,11 @@ pub(super) fn command(pid: i32, id: i32, (class, event): (Code, Code)) -> Result
 }
 
 pub(super) fn reply_status(reply: &Desc) -> Result<(), MailError> {
-    if reply.kind() != code(b"aevt") {
-        return Err(MailError::BadReply);
-    }
-    match reply.get(ERROR_NUMBER) {
-        Err(NOT_FOUND) => Ok(()),
-        Ok(number) => match number.as_i32() {
-            Some(0) => Ok(()),
-            Some(-1728) => Err(MailError::ObjectGone),
-            Some(n) => Err(MailError::Reply(n)),
-            None => Err(MailError::BadReply),
-        },
-        Err(_) => Err(MailError::BadReply),
-    }
+    native::reply_status(reply).map_err(|error| match error {
+        ReplyError::Malformed => MailError::BadReply,
+        ReplyError::Status(-1728) => MailError::ObjectGone,
+        ReplyError::Status(n) => MailError::Reply(n),
+    })
 }
 
 pub(super) fn send_confirmed(reply: &Desc) -> bool {

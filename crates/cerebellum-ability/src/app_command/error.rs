@@ -2,27 +2,36 @@ use std::fmt;
 
 /// A refusal containing only a fixed field pointer and reason, never input text.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DraftError {
+pub struct CommandError {
     pub field: String,
-    pub reason: DraftReason,
+    pub reason: CommandReason,
 }
 
-impl fmt::Display for DraftError {
+impl CommandError {
+    pub(super) fn new(field: impl Into<String>, reason: CommandReason) -> Self {
+        Self {
+            field: field.into(),
+            reason,
+        }
+    }
+}
+
+impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "draft argument at {:?}: {}",
+            "command argument at {:?}: {}",
             self.field,
             self.reason.as_str()
         )
     }
 }
 
-impl std::error::Error for DraftError {}
+impl std::error::Error for CommandError {}
 
-/// The closed set of reasons returned by the draft decoder.
+/// The closed set of reasons returned by the command decoders.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DraftReason {
+pub enum CommandReason {
     TooLarge,
     NotJson,
     DuplicateMember,
@@ -36,9 +45,12 @@ pub enum DraftReason {
     LengthOutOfRange,
     TextControl,
     Blank,
+    NumberOutOfRange,
+    ValueNotAllowed,
+    NameInvalid,
 }
 
-impl DraftReason {
+impl CommandReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::TooLarge => "too_large",
@@ -54,6 +66,9 @@ impl DraftReason {
             Self::LengthOutOfRange => "length_out_of_range",
             Self::TextControl => "text_control",
             Self::Blank => "blank",
+            Self::NumberOutOfRange => "number_out_of_range",
+            Self::ValueNotAllowed => "value_not_allowed",
+            Self::NameInvalid => "name_invalid",
         }
     }
 }

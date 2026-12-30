@@ -51,7 +51,7 @@ use crate::{
 use super::{Context, Outcome};
 pub(super) use authority::Bind;
 pub(super) use authority::Commit;
-#[cfg(all(test, mail_reviewed))]
+#[cfg(all(test, any_app_commands_reviewed))]
 pub(crate) use authority::TestChecks;
 use kind::{Kind, NewEmail};
 #[cfg(mail_address_reviewed)]
