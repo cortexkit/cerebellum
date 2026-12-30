@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::apple_events::{ProcessError, RunningProcess};
+use crate::ax_actions::AX_ERROR_CANNOT_COMPLETE;
 use crate::AxElementActionError;
 
 #[cfg(feature = "desk-probe")]
@@ -115,8 +116,14 @@ impl NotesProcess {
 
     fn wait_for_window(&self, deadline: Instant) -> Result<(), NotesError> {
         loop {
-            if self.has_window(deadline)? {
-                return Ok(());
+            match self.has_window(deadline) {
+                Ok(true) => return Ok(()),
+                // Notes doesn't answer Accessibility yet while it starts.
+                Ok(false)
+                | Err(NotesError::Ax(AxElementActionError::Failed {
+                    ax_error: AX_ERROR_CANNOT_COMPLETE,
+                })) => {}
+                Err(error) => return Err(error),
             }
             pause(deadline).map_err(|_| NotesError::NoWindow)?;
         }
