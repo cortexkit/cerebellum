@@ -129,6 +129,19 @@ pub(crate) struct ClassificationUpgrade {
 }
 
 impl ClassificationUpgrade {
+    /// A closed card can refuse a waiter even though the read still qualifies.
+    /// Let the caller test that distinction without taking an upgrade away.
+    #[cfg(test)]
+    pub(crate) fn can_arm_for_test(
+        read: &Arc<ClassificationUse>,
+        store: &AgentGrants,
+        card: &str,
+        action: GrantDemand,
+        cancel: CancelHandle,
+    ) -> bool {
+        Self::arm(read, store, card, action, cancel).is_some()
+    }
+
     pub(crate) fn arm(
         read: &Arc<ClassificationUse>,
         store: &AgentGrants,

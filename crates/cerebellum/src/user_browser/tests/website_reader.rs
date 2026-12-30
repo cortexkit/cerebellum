@@ -1404,7 +1404,7 @@ async fn a_settled_desk_offer_refuses_a_late_classification_waiter_with_a_live_r
             .hold_website_classification(&card, &store, &late, action.clone(), cancel.clone())
             .is_none());
         assert!(
-            ClassificationUpgrade::arm(&late, &store, ID, action, cancel).is_some(),
+            ClassificationUpgrade::can_arm_for_test(&late, &store, ID, action, cancel),
             "the desk must refuse the settled card even when the store can still arm this read"
         );
         drop(pending);
