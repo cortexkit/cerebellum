@@ -438,12 +438,11 @@ async fn a_start_and_another_name_of_the_volume_dont_pause() {
 }
 
 #[tokio::test]
-async fn a_mark_of_the_version_before_pauses_once_and_that_version_reads_none_in_this_one() {
+async fn a_mark_without_the_file_binding_pauses_once_and_cannot_read_as_this_version() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     let text = std::fs::read_to_string(desk.mark()).unwrap();
-    // The version before gives the whole text to the library, and so does the library's
-    // own reader.
+    // Before marks were bound to a file, readers passed the whole file to the library.
     assert_eq!(cortexkit_fleet_guard::Mark::parse(&text), None);
     let (before, _) = text.split_once(' ').unwrap();
     assert!(cortexkit_fleet_guard::Mark::parse(before).is_some());
@@ -456,6 +455,30 @@ async fn a_mark_of_the_version_before_pauses_once_and_that_version_reads_none_in
     desk.restart();
     desk.hear().await;
     assert!(desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn the_same_bound_file_from_before_recovery_needs_one_fresh_replay() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let current = std::fs::read_to_string(desk.mark()).unwrap();
+    let (mark, bound) = current.split_once(" v2:").unwrap();
+    assert_eq!(bound.len(), 64);
+    let old = format!("{mark} {bound}");
+    // Write in place. Replacing the file itself would force a replay even
+    // if the reader failed to distinguish the two versions.
+    std::fs::write(desk.mark(), &old).unwrap();
+    desk.restart();
+    desk.outbox(true).await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    desk.answered(FLEET).await;
+    assert!(desk.allows(SITE, COMPOSE));
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.outbox(true).await;
+    assert!(desk.allows(SITE, COMPOSE));
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
 }
 
 /// Each save puts a new file in the place of the one before.

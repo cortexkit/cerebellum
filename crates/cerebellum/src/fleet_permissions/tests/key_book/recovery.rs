@@ -80,6 +80,62 @@ async fn only_a_question_after_the_hold_can_restore_the_two_permissions() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn returning_to_an_older_book_does_not_by_itself_end_a_saved_pause() {
+    let mut desk = Desk::new();
+    let original = recorded()
+        .into_iter()
+        .find(|case| case["name"] == "before_the_removal")
+        .unwrap()["reply"]
+        .clone();
+    assert!(original.get("hold").is_none());
+    assert!(original["membership"].is_string());
+    desk.devices.book.send_replace(Some(original.clone()));
+    let phone = SigningKey::from_slice(&[42; 32]).unwrap();
+    for (number, row) in [
+        (1, site(CEDAR, EXAMPLE, "browse")),
+        (2, signed_mail::sending(CEDAR, "ada@work.example", "anyone")),
+    ] {
+        let mut permission = Permission::new(number, vec![row]);
+        permission.fleet_id = GROUP.into();
+        desk.deliver(&permission.sign_with(&phone)).await.unwrap();
+    }
+    desk.outbox(false).await;
+    desk.answered(GROUP).await;
+    assert_eq!(counts(&desk).await, (true, 1));
+    let before = desk.devices.last_question().unwrap();
+
+    let mut held = original.clone();
+    held["hold"] = json!(HOLD);
+    desk.devices.book.send_replace(Some(held));
+    desk.outbox(false).await;
+    let notices = acks(&desk);
+    assert_eq!(notices.len(), 1);
+    let during = notices[0]["request"].as_str().unwrap();
+    assert_eq!(counts(&desk).await, (false, 0));
+
+    // Go back to the exact earlier book, including its unchanged membership.
+    // Neither that book nor a delayed answer proves all removals have arrived.
+    desk.devices.go_silent();
+    desk.restart();
+    desk.devices.book.send_replace(Some(original));
+    desk.outbox(false).await;
+    assert_eq!(counts(&desk).await, (false, 0));
+    assert_eq!(acks(&desk), notices);
+    let after = desk.devices.last_question().unwrap();
+    for stale in [before.as_str(), during] {
+        assert_ne!(after, stale);
+        desk.grants
+            .shared_caught_up(1, Some(GROUP), Some(stale))
+            .await
+            .unwrap();
+        assert_eq!(counts(&desk).await, (false, 0));
+    }
+    desk.answered(GROUP).await;
+    assert_eq!(counts(&desk).await, (true, 1));
+    assert_eq!(acks(&desk), notices);
+}
+
+#[tokio::test(start_paused = true)]
 async fn old_permissions_do_not_count_before_the_first_authoritative_book() {
     let mut desk = granted().await;
     desk.restart();

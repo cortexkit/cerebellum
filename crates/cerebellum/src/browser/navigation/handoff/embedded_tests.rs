@@ -11,8 +11,7 @@ const PROFILE: &str = "default";
 /// Chrome with the Fonso's own tab, `main`, and what else the test adds.
 struct Chrome {
     targets: Vec<Value>,
-    /// The frames inside `main` that share its process.
-    frames: Vec<Value>,
+    main_tree: Option<String>,
     replies: VecDeque<Cursor<Vec<u8>>>,
     /// How often Chrome still refuses to read a tab, and why.
     refuses: usize,
@@ -28,6 +27,15 @@ fn frame(url: &str) -> Value {
 }
 
 impl Chrome {
+    /// Encode the simulated browser's frame tree before the timed read. On a
+    /// busy runner, building a 24 MB reply can itself take the entire deadline.
+    /// The driver still reads and decodes every byte under its usual deadline.
+    fn set_frames(&mut self, frames: Vec<Value>) {
+        let mut tree = frame(SHOP);
+        tree["childFrames"] = Value::Array(frames);
+        self.main_tree = Some(tree.to_string());
+    }
+
     fn send(&mut self, message: Value) {
         let mut message = serde_json::to_vec(&message).unwrap();
         message.push(0);
@@ -64,11 +72,19 @@ impl CdpPipeIo for Chrome {
                 json!({"currentIndex":0,"entries":[{"id":1,"url":tab.unwrap()["url"]}]})
             }
             "Page.getFrameTree" => {
-                let mut tree = frame(tab.unwrap()["url"].as_str().unwrap());
-                if session == "session-main" && !self.frames.is_empty() {
-                    tree["childFrames"] = json!(self.frames);
+                if let Some(tree) = self
+                    .main_tree
+                    .as_ref()
+                    .filter(|_| session == "session-main")
+                {
+                    let reply = format!(
+                        "{{\"id\":{},\"sessionId\":{},\"result\":{{\"frameTree\":{tree}}}}}\0",
+                        command["id"], command["sessionId"]
+                    );
+                    self.replies.push_back(Cursor::new(reply.into_bytes()));
+                    return Ok(());
                 }
-                json!({ "frameTree": tree })
+                json!({"frameTree":frame(tab.unwrap()["url"].as_str().unwrap())})
             }
             "Storage.getCookies" => json!({"cookies":[]}),
             _ => json!({}),
@@ -103,7 +119,7 @@ fn soon() -> Instant {
 fn with_the_fonso() -> CdpNavigationDriver<Chrome> {
     let chrome = Chrome {
         targets: vec![target("main", "page", SHOP)],
-        frames: Vec::new(),
+        main_tree: None,
         replies: VecDeque::new(),
         refuses: 0,
         refusal: TAB_IS_CHANGING_PAGES,
@@ -163,7 +179,7 @@ fn an_embedded_page_in_the_tabs_own_process_still_asks_after_the_handback() {
     let mut driver = handed_over();
     let mut around = frame("https://frame.example.info/");
     around["childFrames"] = json!([frame(PAY)]);
-    driver.pipe.frames = vec![frame("about:blank"), around];
+    driver.pipe.set_frames(vec![frame("about:blank"), around]);
     assert_eq!(
         asks_after_handback(driver, [PAY, "https://frame.example.info/", ELSEWHERE]),
         [true, true, false]
@@ -178,11 +194,11 @@ fn an_embedded_page_that_was_there_during_one_look_still_asks() {
             let embedded = target("embedded", "iframe", PAY);
             driver.pipe.targets.push(embedded);
         } else {
-            driver.pipe.frames.push(frame(PAY));
+            driver.pipe.set_frames(vec![frame(PAY)]);
         }
         driver.sample_handoff_evidence(soon()).unwrap();
         driver.pipe.targets.truncate(1);
-        driver.pipe.frames.clear();
+        driver.pipe.main_tree = None;
         assert_eq!(
             asks_after_handback(driver, [PAY, ELSEWHERE]),
             [true, false],
@@ -224,6 +240,7 @@ fn an_embedded_page_of_another_profile_says_nothing_about_this_one() {
 #[test]
 fn a_page_full_of_advertising_is_read_completely() {
     let mut driver = handed_over();
+    let mut frames = Vec::new();
     let long = "x".repeat(200 * 1024);
     for ad in 0..60 {
         let url = format!("https://ad-{ad}.example/?{long}");
@@ -231,10 +248,7 @@ fn a_page_full_of_advertising_is_read_completely() {
             .pipe
             .targets
             .push(target(&format!("ad-{ad}"), "iframe", &url));
-        driver
-            .pipe
-            .frames
-            .push(frame(&format!("https://in-page-{ad}.example/?{long}")));
+        frames.push(frame(&format!("https://in-page-{ad}.example/?{long}")));
     }
     for nameless in [
         "",
@@ -243,33 +257,31 @@ fn a_page_full_of_advertising_is_read_completely() {
         "chrome-error://chromewebdata/",
         &format!("data:text/html,{long}"),
     ] {
-        driver.pipe.frames.push(frame(nameless));
+        frames.push(frame(nameless));
     }
-    assert_eq!(
-        asks_after_handback(
-            driver,
-            [
-                "https://ad-0.example/",
-                "https://ad-59.example/",
-                "https://in-page-59.example/",
-                ELSEWHERE
-            ]
-        ),
-        [true, true, true, false]
-    );
+    driver.pipe.set_frames(frames);
+    let pages: [String; 121] = std::array::from_fn(|i| match i {
+        0..60 => format!("https://ad-{i}.example/"),
+        60..120 => format!("https://in-page-{}.example/", i - 60),
+        _ => ELSEWHERE.to_owned(),
+    });
+    let asks = asks_after_handback(driver, pages.each_ref().map(String::as_str));
+    for (page, asked) in pages.iter().zip(asks) {
+        assert_eq!(asked, page != ELSEWHERE, "{page}");
+    }
 }
 
 #[test]
 fn more_embedded_pages_than_can_be_read_make_every_site_ask() {
     for own_process in [true, false] {
         let mut driver = handed_over();
-        for _ in 0..=MAX_EMBEDDED {
-            if own_process {
-                let embedded = target("embedded", "iframe", PAY);
-                driver.pipe.targets.push(embedded);
-            } else {
-                driver.pipe.frames.push(frame(PAY));
-            }
+        if own_process {
+            driver
+                .pipe
+                .targets
+                .extend(vec![target("embedded", "iframe", PAY); MAX_EMBEDDED + 1]);
+        } else {
+            driver.pipe.set_frames(vec![frame(PAY); MAX_EMBEDDED + 1]);
         }
         assert_eq!(asks_after_handback(driver, [ELSEWHERE]), [true]);
     }
