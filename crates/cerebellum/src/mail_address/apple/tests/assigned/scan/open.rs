@@ -215,7 +215,11 @@ async fn empty_and_unusable_source_are_different_and_fallback_uses_its_own_check
             Body::Undecodable => assert!(matches!(opened.body, Body::Undecodable)),
             Body::Text(text) => assert_eq!(shown(&opened.body), Some(text.as_str())),
         }
-        assert_eq!(trial.events(), checked_open_requests(requests), "{source:?}");
+        assert_eq!(
+            trial.events(),
+            checked_open_requests(requests),
+            "{source:?}"
+        );
     }
 }
 
