@@ -385,6 +385,9 @@ cerebellum-macos = { path = "crates/cerebellum-macos" }
 [target.'cfg(target_os = "linux")'.dependencies]
 cerebellum-linux = { path = "crates/cerebellum-linux" }
 
+[target.'cfg(windows)'.dependencies]
+cerebellum-windows = { path = "crates/cerebellum-windows" }
+
 [dev-dependencies]
 cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
 cerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }
@@ -403,6 +406,7 @@ write_crate cerebellum-computer $'[features]\ntest-support = []\n\n[dependencies
 write_crate cerebellum-permissions $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-macos $'[features]\ntest-support = []'
 write_crate cerebellum-linux $'[features]\natspi-test-support = []\nx11-test-support = []'
+write_crate cerebellum-windows $'[features]\nspawn-test-fixtures = []'
 cat > native-host/Cargo.toml <<'EOF'
 [package]
 name = "cerebellum-native-host"
@@ -468,10 +472,12 @@ fi
 # picture-text values from the Cargo commands without compiling the shipping binaries.
 mkdir "$scratch/review-cargo" "$scratch/review-output"
 {
-  printf '#!/usr/bin/env bash\nreal_rustc=%q\n' "$(PATH="$release_path" command -v rustc)"
+  printf '#!/usr/bin/env bash\nreal_rustc=%q\nhost_tuple=%q\n' \
+    "$(PATH="$release_path" command -v rustc)" "$scratch/host-tuple"
   cat <<'EOF'
 if [[ $# == 2 && $1 == --print && $2 == host-tuple ]]; then
-  echo aarch64-apple-darwin
+  # A case that is about another system names it in this file.
+  if [[ -f $host_tuple ]]; then cat "$host_tuple"; else echo aarch64-apple-darwin; fi
 else
   exec "$real_rustc" "$@"
 fi
@@ -735,11 +741,8 @@ unplant() {
   git commit -qam 'Remove the planted change'
 }
 normal_dependency='/^\[dependencies\]/,/^\[dev-dependencies\]/'
-platform_features=('cerebellum-linux atspi-test-support' 'cerebellum-linux x11-test-support')
-[[ $OSTYPE != darwin* ]] || platform_features=('cerebellum-macos test-support')
 for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions module-test-support' \
-  'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support' \
-  "${platform_features[@]}"; do
+  'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support'; do
   read -r package feature <<< "$planted"
   plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
   expected="$package has the feature $feature, which must not ship"
@@ -750,6 +753,19 @@ for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions mod
   unplant
 done
 release_arguments=(--check-features)
+# Cargo lists the features for any system, so these run on every one.
+for planted in 'aarch64-apple-darwin cerebellum-macos test-support' \
+  'x86_64-unknown-linux-gnu cerebellum-linux atspi-test-support' \
+  'aarch64-unknown-linux-gnu cerebellum-linux x11-test-support' \
+  'x86_64-pc-windows-msvc cerebellum-windows spawn-test-fixtures'; do
+  read -r tuple package feature <<< "$planted"
+  printf '%s\n' "$tuple" > "$scratch/host-tuple"
+  expect_release "the feature check of a clean workspace on $tuple" 0 'no test feature is on in the release' '-vV tree'
+  plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
+  expect_release "$feature of $package on $tuple" 1 "$package has the feature $feature, which must not ship" '-vV tree'
+  unplant
+done
+rm "$scratch/host-tuple"
 plant 's|^test-support = .*|default = ["test-support"]\ntest-support = []|'
 expect_release "cerebellum's own test-support" 1 'cerebellum has the feature test-support, which must not ship' '-vV tree'
 unplant
