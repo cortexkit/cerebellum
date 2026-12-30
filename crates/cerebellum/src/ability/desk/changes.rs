@@ -315,11 +315,11 @@ impl<W: Write> Run<'_, W> {
         let (change, bound) = inspect.decode().map_err(refusal)?;
         let gate = gate();
         let deadline = ChangeDeadline::new(Instant::now() + CHANGE_LIMIT);
-        let turn = self.helpers.change_turns().take(deadline, &gate);
-        let session = turn.await.map_err(debug)?.open_session(&gate);
+        let turn = self.helpers.change_turns().take(deadline, &*gate);
+        let session = turn.await.map_err(debug)?.open_session(&*gate);
         let mut session = session.await.map_err(debug)?;
         let frame = InspectFrame::new(&inspect).map_err(debug)?;
-        let approved = match session.inspect(&frame, &gate).await.map_err(debug)? {
+        let approved = match session.inspect(&frame, &*gate).await.map_err(debug)? {
             InspectReply::Inspected { inspection } => *inspection,
             InspectReply::Refused { code } => return Err(refusal(code)),
         };
