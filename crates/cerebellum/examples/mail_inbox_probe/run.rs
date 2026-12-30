@@ -19,9 +19,8 @@ use cerebellum_macos::apple_mail::{open_events_for_attended_check, MailError, Ma
 #[cfg(mail_address_reviewed)]
 use crate::answers::Answers;
 use crate::decode::{self, Reply, Value};
-use crate::guard::{held_back, only_the_made_up_account, ADDRESS};
+use crate::guard::{has_room, held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
-use crate::limit_case::has_room;
 use crate::order::{direction, newest_end, End, Tag};
 #[cfg(mail_address_reviewed)]
 use crate::restart_case::Case;
@@ -457,6 +456,17 @@ impl Probe {
             )),
             Err(error) => failed(format!("Mail did not answer {question:?}: {error:?}")),
         }
+    }
+
+    // Checking whether Mail can create more messages also needs this count
+    // in builds without the tests for reading mail sent to one address.
+    pub fn made(&self) -> Outcome<mail_desk::Made> {
+        mail_desk::made_by_programs(&self.process).or_else(|tried| {
+            failed(format!(
+                "macOS didn't report Mail's worker threads in {} ms of trying",
+                tried.as_millis()
+            ))
+        })
     }
 
     /// Whether a step that makes this many messages keeps Mail far enough from

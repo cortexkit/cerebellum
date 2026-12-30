@@ -53,7 +53,7 @@ mod ids;
 #[cfg(all(target_os = "macos", mail_address_reviewed))]
 #[path = "mail_inbox_probe/limit.rs"]
 mod limit;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", mail_address_reviewed), test))]
 #[path = "mail_inbox_probe/limit_case.rs"]
 mod limit_case;
 #[cfg(any(target_os = "macos", test))]
@@ -68,7 +68,7 @@ mod reply;
 #[cfg(all(target_os = "macos", mail_address_reviewed))]
 #[path = "mail_inbox_probe/restart.rs"]
 mod restart;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", mail_address_reviewed), test))]
 #[path = "mail_inbox_probe/restart_case.rs"]
 mod restart_case;
 #[cfg(target_os = "macos")]
