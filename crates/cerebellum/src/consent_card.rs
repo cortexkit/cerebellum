@@ -69,16 +69,16 @@ impl ConsentOption {
         }
     }
     /// Offer the choice as a signed permission. Approvals takes the two only together.
-    pub fn signed(mut self, grant: Value, local_label: impl Into<Said>) -> Self {
+    pub(crate) fn signed(mut self, grant: Value, local_label: impl Into<Said>) -> Self {
         self.grant = Some(grant);
         self.local_label = Some(local_label.into());
         self
     }
-    pub fn with_detail(mut self, detail: impl Into<Said>) -> Self {
+    pub(crate) fn with_detail(mut self, detail: impl Into<Said>) -> Self {
         self.detail = Some(detail.into());
         self
     }
-    pub fn danger(mut self) -> Self {
+    pub(crate) fn danger(mut self) -> Self {
         self.group = Some("danger");
         self
     }

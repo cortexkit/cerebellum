@@ -677,14 +677,13 @@ pub(crate) async fn revoke_without_device_check(
     id: &str,
     requested_at_ms: Option<u64>,
 ) -> Result<(crate::permission_revoke::RevokeOutcome, bool), StoreError> {
-    crate::permission_revoke::revoke(
+    crate::permission_revoke::revoke_without_device_check(
         planes.management.agent_grants(),
         &planes.management.abilities.email_rules,
         planes.management.apps.computer_grants(),
         planes.lease_clock.as_ref(),
         id,
         requested_at_ms,
-        crate::email_rules::DenialCheck::Absent,
     )
     .await
 }

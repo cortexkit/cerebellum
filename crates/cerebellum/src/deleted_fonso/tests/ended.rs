@@ -345,9 +345,25 @@ async fn allow_more(planes: &Planes, agent: &str) {
         grants.upsert(row, grants.now_ms()).unwrap();
     }
     let rules = &planes.management.abilities.email_rules;
+    let approvals = crate::cingulate_client::ScriptedCingulate::new();
+    approvals.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
+        deny_revoke_check: true,
+        ..Default::default()
+    }));
+    let desk = crate::cingulate_client::desk::ConsentDesk::new(std::sync::Arc::new(approvals));
     for rule in rules.list(Some(agent)).await.unwrap() {
         if rule.effect == Effect::Block {
-            assert!(rules.revoke(&rule.rule_id).await.unwrap());
+            let (outcome, _) = crate::permission_revoke::revoke_direct(
+                grants,
+                rules,
+                planes.management.apps.computer_grants(),
+                planes.lease_clock.as_ref(),
+                &desk,
+                &rule.rule_id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, crate::permission_revoke::RevokeOutcome::Revoked);
         }
     }
 }

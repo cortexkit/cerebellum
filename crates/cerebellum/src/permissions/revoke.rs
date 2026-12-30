@@ -145,6 +145,28 @@ pub(crate) async fn revoke_direct(
     revoke(store, rules, grants, lease_clock, id, None, check).await
 }
 
+/// Service tests may model a missing device check, never assert a successful one.
+#[cfg(test)]
+pub(crate) async fn revoke_without_device_check(
+    store: &AgentGrants,
+    rules: &email_rules::Store,
+    grants: &ComputerGrants,
+    lease_clock: &impl MonotonicClock,
+    id: &str,
+    requested_at_ms: Option<u64>,
+) -> Result<(RevokeOutcome, bool), StoreError> {
+    revoke(
+        store,
+        rules,
+        grants,
+        lease_clock,
+        id,
+        requested_at_ms,
+        DenialCheck::Absent,
+    )
+    .await
+}
+
 /// Revoke one listed row. `check` says whether the person passed the device
 /// check; only a "Don't allow" rule for emails depends on it. The request time
 /// also lets the removal account for older answers that installed related rows.
