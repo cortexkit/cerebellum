@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
-use crate::cingulate_client::desk::{ConsentDesk, UserBrowserGrant};
+use crate::isolated_grants_tests::accept_site;
 use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{Flags, FrameType, Priority};
@@ -1149,115 +1149,11 @@ async fn user_navigate_terminal_reply_is_tool_result_v1_after_an_origin_refusal(
     );
 }
 
-/// A checked receipt can wait to be applied while its elapsed lease runs down.
-struct AcceptedSite<'a> {
-    store: &'a AgentGrants,
-    desk: ConsentDesk,
-    card: RaisedCard,
-    record: wire::Record,
-    subject: GrantSubject,
-}
-
-impl AcceptedSite<'_> {
-    fn settle(self, remaining_ms: u64) -> AgentGrant {
-        let settlement = self.desk.settlement_lock(&self.card.session);
-        let _guard = settlement.try_lock().unwrap();
-        assert!(self
-            .desk
-            .settle_website(&self.card, &self.record, self.store, false)
-            .unwrap());
-        let row = self
-            .store
-            .live_rows(None, self.store.now_ms())
-            .unwrap()
-            .into_iter()
-            .find(|row| {
-                row.subject == self.subject
-                    && row.card_ref.as_deref() == Some(self.card.elicitation_id.as_str())
-            })
-            .unwrap();
-        assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + remaining_ms));
-        row
-    }
-}
-
-/// Issue and read a real site card on a separate desk, so setting up an
-/// approval doesn't add calls or card activity to the fixture under test.
-async fn accept_site<'a>(store: &'a AgentGrants, origin: &str) -> AcceptedSite<'a> {
-    use crate::cingulate_client::{card::GrantCardRequest, subject};
-    use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
-    use crate::website_grants::BrowserGrantChoice::SiteThirtyMinutes;
-
-    let script = ScriptedCingulate::new().advertise_answer_uptime();
-    let desk = ConsentDesk::new(Arc::new(script.clone())).with_store_clock(store);
-    let stamp = ScopeStamp::new(core(), "fixture-approval", 1, ScopeKind::Head)
-        .with_attributes(ScopeAttributes::new().with_agent_id(Some("test-project".into())))
-        .with_owner_authorized(true);
-    let (live, _guard) = crate::test_support::live_call::inbound_call(Some(&stamp));
-    let intent = UserBrowserGrant {
-        holder: GrantHolder::Head {
-            agent_id: "test-project".into(),
-        },
-        origin: origin.into(),
-        severity: crate::website_access::WebsiteAccessOffer::Edit.severity(),
-        hazards: Default::default(),
-        first_insert_choices: Vec::new(),
-    };
-    let choice = SiteThirtyMinutes.option_id();
-    let ids = vec![choice.into()];
-    let subject = encode(
-        &subject::user_browser_site(origin),
-        ids.clone(),
-        WebsiteGrantTerms {
-            severity: intent.severity,
-            hazards: intent.hazards.clone(),
-        },
-        false,
-    )
-    .unwrap();
-    let body = crate::user_browser::website_offer::requested_site_question(
-        origin,
-        intent.severity.tier,
-        &intent.hazards,
-        &[SiteThirtyMinutes],
-    );
-    let request =
-        GrantCardRequest::user_browser_site(&body, Duration::from_secs(60), None, None).unwrap();
-    let observed = desk
-        .begin_website_raise(live.session(), &subject, &ids, &intent, store)
-        .unwrap();
-    script.then(
-        wire::CONSENT_REQUEST,
-        Reply::Result(json!({"elicitation_id":"fixture-card"})),
-    );
-    let mut session = desk.session(&live).await.unwrap();
-    let id = session
-        .raise_with_grant_ids(request, &subject, &ids, store)
-        .await
-        .unwrap();
-    let card = observed
-        .register(&desk.raised(&id).unwrap(), store)
-        .unwrap();
-    let answer = super::website_reader::answer_accepted(store, &id, choice, Some(store.now_ms()));
-    script.then(wire::CONSENT_GET, Reply::Result(answer));
-    let record = session.get(&id).await.unwrap();
-    drop(session);
-    AcceptedSite {
-        store,
-        desk,
-        card,
-        record,
-        subject: GrantSubject::Origin(origin.into()),
-    }
-}
-
 /// A fixture whose head already holds a site grant in the person's Chrome,
 /// so a run's reads there need no card.
 async fn granted_fixture() -> Fixture {
-    let store = Arc::new(
-        crate::agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
-            .with_test_website_clock(),
-    );
+    let store =
+        Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_test_website_clock());
     accept_site(&store, ROOT).await.settle(LEASE);
     Fixture::with_agent_grants(None, Some(store))
 }
