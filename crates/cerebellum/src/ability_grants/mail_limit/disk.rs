@@ -28,6 +28,7 @@ pub(crate) enum Fault {
 
 impl Fault {
     /// Doctor reads the same file states as enforcement, without opening the grant store.
+    #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
     pub(crate) fn inspect(data_home: &Path) -> Option<Self> {
         fault(&Snapshot::read(&tree_path(data_home)))
     }
