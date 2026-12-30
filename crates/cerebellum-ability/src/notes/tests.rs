@@ -172,7 +172,6 @@ impl Fake {
                 old: "tail",
                 new: "end",
             },
-            WriteMethod::SelectedText,
             || true,
         )
     }
@@ -235,13 +234,7 @@ impl NotesDesk for Fake {
         self.positioned = true;
         Ok(())
     }
-    fn write_once(
-        &mut self,
-        _: &(),
-        _: WriteMethod,
-        plan: &EditPlan,
-        _: Instant,
-    ) -> Result<(), DeskError> {
+    fn write_once(&mut self, _: &(), plan: &EditPlan, _: Instant) -> Result<(), DeskError> {
         self.writes += 1;
         let mut after = field(&plan.expected_text, Some(7));
         after.identifier.clone_from(&self.note.identifier);

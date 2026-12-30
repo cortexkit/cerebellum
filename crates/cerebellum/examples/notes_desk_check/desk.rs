@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use cerebellum_ability::notes::{
     Attachment, DeskError, EditPlan, Field, Format, ListItem, ListKind, NotesDesk, Position, Run,
-    Shown, TextRange, WriteMethod,
+    Shown, TextRange,
 };
 use cerebellum_macos::apple_notes::{FieldElement, NotesError, NotesProcess};
 use cerebellum_macos::{
@@ -57,14 +57,22 @@ impl NotesDesk for NativeDesk<'_> {
                 .runs
                 .into_iter()
                 .map(|run| {
-                    let list = list(run.list_prefix.as_deref(), run.list_level);
+                    let button = run
+                        .attachment
+                        .as_ref()
+                        .filter(|attachment| attachment.role.as_deref() == Some("AXButton"));
+                    let list = list(
+                        run.list_prefix.as_deref(),
+                        run.list_level,
+                        button.map(|button| button.selected),
+                    );
                     // The checklist's button is a control for the item, not
                     // an attachment embedded in the edited text.
+                    let is_box = list
+                        .as_ref()
+                        .is_some_and(|item| item.kind == ListKind::Checklist);
                     let attachment = run.attachment.filter(|attachment| {
-                        !list
-                            .as_ref()
-                            .is_some_and(|item| item.kind == ListKind::Checklist)
-                            || attachment.role.as_deref() != Some("AXButton")
+                        !is_box || attachment.role.as_deref() != Some("AXButton")
                     });
                     Run {
                         range: range(run.range),
@@ -127,32 +135,12 @@ impl NotesDesk for NativeDesk<'_> {
     fn write_once(
         &mut self,
         element: &FieldElement,
-        method: WriteMethod,
         plan: &EditPlan,
         deadline: Instant,
     ) -> Result<(), DeskError> {
-        match method {
-            WriteMethod::SelectedText => self
-                .0
-                .write_selected_text(element, &plan.replacement, deadline)
-                .map_err(error),
-            WriteMethod::ReplaceRange => {
-                let result = self
-                    .0
-                    .replace_range(
-                        element,
-                        (plan.range.start, plan.range.len),
-                        &plan.replacement,
-                        deadline,
-                    )
-                    .map_err(error)?;
-                if result == Some(false) {
-                    Err(DeskError::Unavailable)
-                } else {
-                    Ok(())
-                }
-            }
-        }
+        self.0
+            .write_selected_text(element, &plan.replacement, deadline)
+            .map_err(error)
     }
 }
 
@@ -160,16 +148,25 @@ fn range((start, len): (usize, usize)) -> TextRange {
     TextRange { start, len }
 }
 
-fn list(prefix: Option<&str>, level: Option<u32>) -> Option<ListItem> {
-    let (kind, checked) = match prefix.map(str::trim) {
-        Some("checklist item, incomplete") => (ListKind::Checklist, Some(false)),
-        Some("checklist item, completed") => (ListKind::Checklist, Some(true)),
-        Some("•" | "◦" | "▪" | "-" | "–") => (ListKind::Bulleted, None),
-        Some(prefix) if prefix.trim_end_matches(['.', ')']).parse::<u32>().is_ok() => {
+/// `checkbox` is the button that Notes puts before a checklist item, with its
+/// state. Notes words the item's mark in the app's language, so it can't tell.
+fn list(
+    prefix: Option<&str>,
+    level: Option<u32>,
+    checkbox: Option<Option<bool>>,
+) -> Option<ListItem> {
+    let prefix = prefix.map(str::trim);
+    if prefix.is_none() && level.is_none() {
+        return None;
+    }
+    let (kind, checked) = match (checkbox, prefix) {
+        (Some(Some(checked)), Some(_)) => (ListKind::Checklist, Some(checked)),
+        (Some(_), _) => (ListKind::Unknown, None),
+        (None, Some("•" | "◦" | "▪" | "-" | "–")) => (ListKind::Bulleted, None),
+        (None, Some(prefix)) if prefix.trim_end_matches(['.', ')']).parse::<u32>().is_ok() => {
             (ListKind::Numbered, None)
         }
-        None if level.is_none() => return None,
-        _ => (ListKind::Unknown, None),
+        (None, _) => (ListKind::Unknown, None),
     };
     Some(ListItem {
         kind,

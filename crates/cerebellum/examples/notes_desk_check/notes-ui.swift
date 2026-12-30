@@ -105,9 +105,11 @@ func tick(_ root: AXUIElement) -> Bool {
           let attributes = answer as? NSAttributedString else { return false }
     var unchecked: AXUIElement?
     attributes.enumerateAttributes(in: NSRange(location: 0, length: attributes.length)) { dict, _, stop in
-        if dict[NSAttributedString.Key("AXListItemPrefix")] as? String == "checklist item, incomplete",
+        // The mark's words come in the app's language, so take the button's state.
+        if dict[NSAttributedString.Key("AXListItemPrefix")] != nil,
            let attachment = dict[NSAttributedString.Key("AXAttachment")],
-           let button = element(attachment as CFTypeRef), string(button, "AXRole") == "AXButton" {
+           let button = element(attachment as CFTypeRef), string(button, "AXRole") == "AXButton",
+           value(button, "AXSelected") as? Bool != true {
             unchecked = button
             stop.pointee = true
         }
@@ -129,84 +131,8 @@ func prepare(_ app: NSRunningApplication, _ root: AXUIElement) -> Bool {
     return true
 }
 
-func key(_ code: CGKeyCode, _ flags: CGEventFlags, _ pid: pid_t) {
-    guard frontIsNotes() else { return }
-    for down in [true, false] {
-        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
-        event?.flags = flags
-        event?.postToPid(pid)
-    }
-}
-
-func attachPicture(_ app: NSRunningApplication, _ root: AXUIElement, _ path: String) -> Bool {
-    func fixture() -> Bool {
-        walk(children(root, "AXWindows")) {
-            guard isNoteField($0),
-                  let text = string($0, "AXValue") else { return false }
-            return text.hasPrefix("cereb formats\n") && text.contains("bold-token") && text.contains("remove-this")
-        } != nil
-    }
-    guard until(2, fixture), app.activate(options: []), until(2, frontIsNotes), fixture(),
-          let attach = menu(root, "File", { $0.hasPrefix("Attach File") }),
-          let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGNQa32MFTEMLQkAscJjgXEJm8EAAAAASUVORK5CYII=") else { return false }
-    let url = URL(fileURLWithPath: path)
-    guard url.lastPathComponent == "cereb-notes-picture.png", tryOrFalse({ try png.write(to: url, options: .withoutOverwriting) }),
-          press(attach) else { return false }
-    func picker() -> AXUIElement? {
-        walk(children(root, "AXWindows")) { node in
-            string(node, "AXRole") == "AXSheet" || string(node, "AXSubrole") == "AXDialog"
-        }
-    }
-    guard until(2, { picker() != nil }) else { return false }
-    var completed = false
-    defer { if !completed, picker() != nil { key(53, [], app.processIdentifier) } }
-    key(5, [.maskCommand, .maskShift], app.processIdentifier)
-    var input: AXUIElement?
-    guard until(2, {
-        input = picker().flatMap { pane in walk(children(pane)) { string($0, "AXRole") == "AXTextField" && (value($0, "AXFocused") as? Bool == true) } }
-        return input != nil
-    }), let input,
-          AXUIElementSetAttributeValue(input, "AXValue" as CFString, path as CFString) == .success,
-          string(input, "AXValue") == path else { return false }
-    key(36, [], app.processIdentifier)
-    guard until(2, {
-        guard let pane = picker() else { return false }
-        return walk(children(pane)) { node in
-            let selected = value(node, "AXSelected") as? Bool == true
-            return selected && walk([node], { string($0, "AXValue") == url.lastPathComponent || string($0, "AXTitle") == url.lastPathComponent }) != nil
-        } != nil
-    }), let pane = picker(), let open = walk(children(pane), { node in
-        string(node, "AXRole") == "AXButton" && ["Open", "Attach", "Insert"].contains(string(node, "AXTitle") ?? "")
-    }), press(open) else { return false }
-    completed = until(2, { picker() == nil })
-    return completed
-}
-
-func tryOrFalse(_ work: () throws -> Void) -> Bool {
-    do { try work(); return true } catch { return false }
-}
-
 func mark(_ path: String) {
     FileManager.default.createFile(atPath: path, contents: Data())
-}
-
-func trashRow(_ root: AXUIElement, _ language: String) -> Bool {
-    let name = language == "de" ? "Zuletzt gelöscht" : "Recently Deleted"
-    guard let label = walk(children(root, "AXWindows"), { node in
-        ["AXTitle", "AXValue", "AXDescription"].contains(where: { string(node, $0) == name })
-    }) else { return false }
-    var item = label
-    for _ in 0..<8 {
-        if string(item, "AXRole") == "AXRow" { break }
-        guard let parent = element(value(item, "AXParent")) else { break }
-        item = parent
-    }
-    let identifier = string(item, "AXRole") == "AXRow" ? string(item, "AXIdentifier") : nil
-    let safe = identifier.flatMap { id in
-        id.utf8.count <= 200 && id.rangeOfCharacter(from: .newlines) == nil ? id : nil
-    }
-    print("name \(name); AXRow identifier \(safe ?? "absent")")
-    return true
 }
 
 func run() -> Int32 {
@@ -242,9 +168,6 @@ func run() -> Int32 {
     AXUIElementSetMessagingTimeout(root, 0.3)
     switch args[1] {
     case "checklist": return prepare(app, root) ? 0 : 1
-    case "attach-picture":
-        guard args.count == 4 else { return 2 }
-        return attachPicture(app, root, args[3]) ? 0 : 1
     case "shape":
         // Roles and identifiers only, for a version of Notes that is built differently.
         var seen = 0
@@ -261,7 +184,10 @@ func run() -> Int32 {
         return 0
     case "items": return until(1, { shoppingField(root) != nil }) && describeItems(root) ? 0 : 1
     case "tick-background": return !frontIsNotes() && until(1, { shoppingField(root) != nil }) && tick(root) ? 0 : 1
-    case "hide": return !frontIsNotes() && app.hide() && until(2, { app.isHidden }) ? 0 : 1
+    case "hide":
+        guard !frontIsNotes(),
+              AXUIElementSetAttributeValue(root, "AXHidden" as CFString, kCFBooleanTrue) == .success else { return 1 }
+        return until(2, { value(root, "AXHidden") as? Bool == true }) ? 0 : 1
     case "close-windows":
         guard !frontIsNotes() else { return 1 }
         let windows = children(root, "AXWindows")
@@ -273,9 +199,6 @@ func run() -> Int32 {
         guard !frontIsNotes(), let undo = menu(root, "Edit", { $0.hasPrefix("Undo") }),
               value(undo, "AXEnabled") as? Bool == false else { return 1 }
         return 0
-    case "trash-row":
-        guard args.count == 4 else { return 2 }
-        return trashRow(root, args[3]) ? 0 : 1
     default: return 2
     }
 }

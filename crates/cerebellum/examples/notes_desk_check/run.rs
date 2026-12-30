@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerebellum_ability::notes::{
     change_field, read_field, AddedAs, Change, ChangeResult, DeskError, ListKind, NotesDesk,
-    PlanError, WriteMethod, UNNAMED_FIELD,
+    PlanError, UNNAMED_FIELD,
 };
 use cerebellum_macos::apple_notes::{self, Container, Folder, NotesError, NotesProcess};
 
@@ -16,7 +16,7 @@ use super::desk::NativeDesk;
 
 const CHECKLIST: &str = "cereb shopping\nmilk\napples";
 const SAME: &str = "cereb twins\nidentical";
-const RICH: &str = "<h1>cereb formats</h1><div>😀 é left <b>bold-token</b> right</div><div>remove-this</div><div>tail</div><table><tr><td>red</td><td>blue</td></tr></table>";
+const RICH: &str = "<h1>cereb formats</h1><div>😀 é left <b>bold-token</b> right</div><div>remove-this</div><div>tail</div><table><tr><td>red</td><td>blue</td></tr></table><div><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGNQa32MFTEMLQkAscJjgXEJm8EAAAAASUVORK5CYII=\"></div>";
 
 const ROWS: &[&str] = &[
     "Background selection and exact selection id",
@@ -43,12 +43,9 @@ const ROWS: &[&str] = &[
     "Unknown id replies -1728",
     "What tells a tick in English",
     "What tells a tick in German",
-    "Recently Deleted in English",
-    "Recently Deleted in German",
+    "Folder of a deleted note in English",
+    "Folder of a deleted note in German",
     "Deleted note by recorded id",
-    "One-step range replacement advertised",
-    "One-step range replacement changes text",
-    "One-step range replacement preserves runs",
     "Locked note answers",
     "Shared note answers",
     "No Notes activation while watching",
@@ -215,12 +212,6 @@ impl Kit {
         let second = self.note(&notes, &folder, SAME, false)?;
         let checklist = self.note(&notes, &folder, CHECKLIST, false)?;
         let rich = self.note(&notes, &folder, RICH, true)?;
-        let single = self.note(
-            &notes,
-            &folder,
-            &RICH.replacen("cereb formats", "cereb single", 1),
-            true,
-        )?;
         let large_text = format!("cereb large\n{}", "z".repeat(200_000));
         let big = self.note(&notes, &folder, &large_text, false)?;
         let escape = self.note(&notes, &folder, "cereb special\n& < > \" '", false)?;
@@ -244,12 +235,6 @@ impl Kit {
         notes.set_selection(std::slice::from_ref(&checklist), wait())?;
         let made_checklist = self.ui("checklist", &[&notes.pid().to_string()]).is_ok();
         self.guard()?;
-        notes.set_selection(std::slice::from_ref(&rich), wait())?;
-        let picture_path = self.scratch.join("cereb-notes-picture.png");
-        let made_picture = picture_path.to_str().is_some_and(|path| {
-            self.ui("attach-picture", &[&notes.pid().to_string(), path])
-                .is_ok()
-        });
         self.ui("finder", &[])?;
         self.start_watch()?;
         self.guard()?;
@@ -309,13 +294,7 @@ impl Kit {
         self.guard()?;
         let attachments_before = attachments(&mut desk, &rich);
         let before = desk.position(wait()).ok().flatten();
-        let changed = edit(
-            &mut desk,
-            &rich,
-            "bold-token",
-            "bold-updated",
-            WriteMethod::SelectedText,
-        );
+        let changed = edit(&mut desk, &rich, "bold-token", "bold-updated");
         let after = desk.position(wait()).ok().flatten();
         let bold_preserved = field_styles(&mut desk, &rich, "bold-updated").is_some_and(|s| {
             s.iter()
@@ -324,7 +303,10 @@ impl Kit {
         report.result(
             "Replacement in bold text after emoji",
             done(&changed) && bold_preserved,
-            format!("UTF-16 range and bold run read back; {changed:?}"),
+            format!(
+                "UTF-16 range and bold run read back; {changed:?}; {:?}",
+                field_styles(&mut desk, &rich, "bold-updated")
+            ),
         );
         report.result(
             "Caret and selection restored",
@@ -334,13 +316,7 @@ impl Kit {
                 }),
             "previous note id and range",
         );
-        let mixed = edit(
-            &mut desk,
-            &rich,
-            "left bold-updated",
-            "mixed",
-            WriteMethod::SelectedText,
-        );
+        let mixed = edit(&mut desk, &rich, "left bold-updated", "mixed");
         report.result(
             "Mixed formatting refused before writing",
             mixed == Err(DeskError::Change(PlanError::MixedFormatting)),
@@ -348,13 +324,7 @@ impl Kit {
         );
         report.result(
             "Delete an exact line",
-            done(&edit(
-                &mut desk,
-                &rich,
-                "remove-this\n",
-                "",
-                WriteMethod::SelectedText,
-            )),
+            done(&edit(&mut desk, &rich, "remove-this\n", "")),
             "one deletion",
         );
 
@@ -373,26 +343,14 @@ impl Kit {
                 pressed && checked != 0 && checked == unchanged_ticks,
                 "tick count before and after the background press",
             );
-            let added = change_field(
-                &mut desk,
-                &checklist,
-                Change::Append("bread"),
-                WriteMethod::SelectedText,
-                || true,
-            );
+            let added = change_field(&mut desk, &checklist, Change::Append("bread"), || true);
             report.result(
                 "Append, preserving checked and unchecked items",
                 added == Ok(ChangeResult::Done(AddedAs::UncheckedItem))
                     && list_count(&mut desk, &checklist, true) == checked,
                 format!("old ticks remain; new item is unchecked; {added:?}"),
             );
-            let inserted = edit(
-                &mut desk,
-                &checklist,
-                "apples",
-                "apples\npears",
-                WriteMethod::SelectedText,
-            );
+            let inserted = edit(&mut desk, &checklist, "apples", "apples\npears");
             report.result(
                 "Insertion inside a list adds an unchecked item",
                 inserted == Ok(ChangeResult::Done(AddedAs::UncheckedItem)),
@@ -401,16 +359,9 @@ impl Kit {
         }
 
         self.guard()?;
-        self.measure_single(&notes, &single, report)?;
         self.measure_events(&notes, &folder, &big, &large_text, &escape, report)?;
         let hidden = self.ui("hide", &[&notes.pid().to_string()]).is_ok();
-        let hidden_edit = edit(
-            &mut desk,
-            &rich,
-            "tail",
-            "saved in background",
-            WriteMethod::SelectedText,
-        );
+        let hidden_edit = edit(&mut desk, &rich, "tail", "saved in background");
         report.result(
             "Range then selected text in a hidden window",
             hidden && done(&hidden_edit),
@@ -430,8 +381,7 @@ impl Kit {
         );
         report.result(
             "Picture stays",
-            made_picture
-                && done(&changed)
+            done(&changed)
                 && done(&hidden_edit)
                 && attachments_before.as_ref().is_some_and(|attachments| {
                     attachments.iter().any(|a| {
@@ -439,7 +389,14 @@ impl Kit {
                     })
                 })
                 && attachments_before == attachments_after,
-            "an image attachment is present on both field reads",
+            format!(
+                "an image attachment is present on both field reads; kinds {:?}",
+                attachments_before
+                    .iter()
+                    .flatten()
+                    .map(|a| &a.kind)
+                    .collect::<Vec<_>>()
+            ),
         );
         report.result(
             "Undo unavailable in background",
@@ -452,6 +409,8 @@ impl Kit {
         self.delete(&notes, &trash)?;
         let (answered, detail) = deleted_answers(&notes, &trash);
         report.result("Deleted note by recorded id", answered, detail);
+        let (known, detail) = deleted_folder(&notes, &trash);
+        report.result("Folder of a deleted note in English", known, detail);
         measure_items(
             &self.ui,
             &notes,
@@ -459,7 +418,6 @@ impl Kit {
             "What tells a tick in English",
             report,
         )?;
-        measure_deleted_ui(&self.ui, notes.pid(), "en", report);
         self.guard()?;
         let closed = self
             .ui("close-windows", &[&notes.pid().to_string()])
@@ -500,7 +458,8 @@ impl Kit {
             "What tells a tick in German",
             report,
         )?;
-        measure_deleted_ui(&self.ui, notes.pid(), "de", report);
+        let (known, detail) = deleted_folder(&notes, &trash);
+        report.result("Folder of a deleted note in German", known, detail);
         self.guard()
     }
 }
@@ -552,55 +511,6 @@ impl Kit {
         notes.delete_note(id, wait())?;
         self.deleted.push(id.to_owned());
         self.record("deleted", id)
-    }
-
-    fn measure_single(
-        &self,
-        notes: &NotesProcess,
-        id: &str,
-        report: &mut Report,
-    ) -> Result<(), Failed> {
-        let previous = notes.selection(wait())?;
-        notes.set_selection(&[id.to_owned()], wait())?;
-        let mut desk = NativeDesk(notes);
-        let field = await_fixture(&mut desk, id, "bold-token");
-        let advertised = field.as_ref().is_some_and(|shown| {
-            notes
-                .range_replacement_advertised(&shown.element, wait())
-                .unwrap_or(false)
-        });
-        report.result(
-            "One-step range replacement advertised",
-            advertised,
-            "AXReplaceRangeWithText",
-        );
-        if field.is_some() {
-            let before = notes.plaintext(id, wait())?;
-            let bold_before = field_styles(&mut desk, id, "bold-token");
-            let outcome = edit(
-                &mut desk,
-                id,
-                "bold-token",
-                "one-step",
-                WriteMethod::ReplaceRange,
-            );
-            let exact = notes
-                .plaintext(id, wait())
-                .is_ok_and(|text| text == before.replace("bold-token", "one-step"));
-            report.result(
-                "One-step range replacement changes text",
-                exact,
-                "one call; no selected-text fallback",
-            );
-            let bold_after = field_styles(&mut desk, id, "one-step");
-            report.result(
-                "One-step range replacement preserves runs",
-                done(&outcome) && bold_before.is_some() && bold_before == bold_after,
-                format!("all outside runs plus the replacement font; {outcome:?}"),
-            );
-        }
-        notes.set_selection(&previous, wait())?;
-        Ok(())
     }
 
     fn measure_events(
@@ -767,12 +677,11 @@ impl Kit {
         for folder in self.folders.iter().rev() {
             // A folder name is not ownership. Even an owned folder must be
             // left alone if a note or folder was put in it during the run.
-            let empty = notes
-                .note_flags(Some(folder), wait())
-                .is_ok_and(|notes| notes.is_empty())
-                && notes
-                    .folders(Some(&Container::Folder(folder.clone())), wait())
-                    .is_ok_and(|rows| rows.is_empty());
+            let inside = notes.note_flags(Some(folder), wait()).map(|n| n.len());
+            let below = notes
+                .folders(Some(&Container::Folder(folder.clone())), wait())
+                .map(|rows| rows.len());
+            let empty = matches!((&inside, &below), (Ok(0), Ok(0)));
             let deleted = if empty {
                 notes.delete_fixture_folder(folder, wait())
             } else {
@@ -780,7 +689,9 @@ impl Kit {
             };
             if let Err(error) = deleted {
                 live_removed = false;
-                kept.push(format!("folder, empty {empty}: {error:?}"));
+                kept.push(format!(
+                    "folder with {inside:?} notes and {below:?} folders: {error:?}"
+                ));
             }
         }
         let mut left = 0;
@@ -875,9 +786,8 @@ fn edit(
     id: &str,
     old: &str,
     new: &str,
-    method: WriteMethod,
 ) -> Result<ChangeResult, DeskError> {
-    change_field(desk, id, Change::Replace { old, new }, method, || true)
+    change_field(desk, id, Change::Replace { old, new }, || true)
 }
 
 fn field_styles(
@@ -923,25 +833,6 @@ fn list_count(desk: &mut NativeDesk<'_>, id: &str, checked: bool) -> usize {
     })
 }
 
-fn await_fixture(
-    desk: &mut NativeDesk<'_>,
-    id: &str,
-    marker: &str,
-) -> Option<cerebellum_ability::notes::Shown<apple_notes::FieldElement>> {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < deadline {
-        if desk.selection(deadline).ok()? == [id] {
-            if let Some(shown) = desk.shown(deadline).ok()? {
-                if shown.field.text.contains(marker) {
-                    return Some(shown);
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    None
-}
-
 fn wait_for_exit(notes: &NotesProcess) -> Result<(), Failed> {
     let request = notes.quit_for_probe(wait());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -981,18 +872,57 @@ fn measure_items(
     Ok(())
 }
 
-fn measure_deleted_ui(ui: &Path, pid: u32, language: &str, report: &mut Report) {
-    let row = if language == "de" {
-        "Recently Deleted in German"
-    } else {
-        "Recently Deleted in English"
-    };
-    let detail = ui_answer(ui, &["trash-row", &pid.to_string(), language]);
-    report.result(
-        row,
-        detail.is_some(),
-        detail.unwrap_or_else(|| "localized row not found".into()),
-    );
+/// Where Notes says a deleted note is, and whether its own word for that folder,
+/// in whatever language, names the same one.
+fn deleted_folder(notes: &NotesProcess, id: &str) -> (bool, String) {
+    let names = trash_names();
+    let container = notes.note_container(id, wait());
+    let accounts = notes.accounts(wait()).unwrap_or_default();
+    let mut top = Vec::new();
+    for account in accounts {
+        top.extend(
+            notes
+                .folders(Some(&Container::Account(account.id)), wait())
+                .unwrap_or_default(),
+        );
+    }
+    let named: Vec<_> = top.iter().filter(|f| names.contains(&f.name)).collect();
+    let same = matches!(&container, Ok(Some(Container::Folder(id)))
+        if named.len() == 1 && named[0].id == *id);
+    (
+        same,
+        format!(
+            "{} names known; {} top folders, named {:?}; same folder {same}; container {}",
+            names.len(),
+            top.len(),
+            named.iter().map(|f| &f.name).collect::<Vec<_>>(),
+            match &container {
+                Ok(Some(Container::Folder(_))) => "a folder".to_owned(),
+                Ok(Some(_)) => "an account".to_owned(),
+                Ok(None) => "none".to_owned(),
+                Err(error) => format!("{error:?}"),
+            }
+        ),
+    )
+}
+
+/// Notes' own word for "Recently Deleted" in every language it speaks.
+fn trash_names() -> HashSet<String> {
+    let table =
+        "/System/Library/PrivateFrameworks/NotesShared.framework/Resources/Localizable.loctable";
+    Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-", table])
+        .output()
+        .ok()
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+        .and_then(|table| table.as_object().cloned())
+        .map(|table| {
+            table
+                .values()
+                .filter_map(|words| Some(words.get("Recently Deleted")?.as_str()?.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn deleted_answers(notes: &NotesProcess, id: &str) -> (bool, String) {

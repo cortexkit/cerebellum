@@ -28,12 +28,6 @@ pub enum ChangeResult {
     Uncertain,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WriteMethod {
-    SelectedText,
-    ReplaceRange,
-}
-
 pub struct Shown<E> {
     pub element: E,
     pub field: Field,
@@ -85,7 +79,6 @@ pub trait NotesDesk {
     fn write_once(
         &mut self,
         element: &Self::Element,
-        method: WriteMethod,
         plan: &EditPlan,
         deadline: Instant,
     ) -> Result<(), DeskError>;
@@ -109,24 +102,19 @@ pub fn change_field<D: NotesDesk>(
     desk: &mut D,
     id: &str,
     change: Change<'_>,
-    method: WriteMethod,
     commit: impl FnOnce() -> bool,
 ) -> Result<ChangeResult, DeskError> {
     in_field(desk, id, |desk, before, already_selected| {
         let plan = plan_change(&before.field, change).map_err(DeskError::Change)?;
         let deadline = desk.now() + FIELD_TIME;
         let current = unchanged(desk, id, &before.field, deadline)?;
-        let element = if method == WriteMethod::SelectedText {
-            allow_use(desk, already_selected)?;
-            desk.set_range(&current.element, plan.range, deadline)?;
-            let selected = unchanged(desk, id, &before.field, deadline)?;
-            if selected.field.caret != Some(plan.range) {
-                return Err(DeskError::FieldChanged);
-            }
-            selected.element
-        } else {
-            current.element
-        };
+        allow_use(desk, already_selected)?;
+        desk.set_range(&current.element, plan.range, deadline)?;
+        let selected = unchanged(desk, id, &before.field, deadline)?;
+        if selected.field.caret != Some(plan.range) {
+            return Err(DeskError::FieldChanged);
+        }
+        let element = selected.element;
         allow_use(desk, already_selected)?;
         if desk.now() >= deadline {
             return Err(DeskError::Unavailable);
@@ -134,7 +122,7 @@ pub fn change_field<D: NotesDesk>(
         if !commit() {
             return Err(DeskError::NoCommit);
         }
-        if desk.write_once(&element, method, &plan, deadline).is_err() {
+        if desk.write_once(&element, &plan, deadline).is_err() {
             return Ok(ChangeResult::Uncertain);
         }
         Ok(

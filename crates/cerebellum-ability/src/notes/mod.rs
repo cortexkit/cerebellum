@@ -5,8 +5,7 @@ mod desk;
 
 pub use change::{plan_change, AddedAs, Change, EditPlan, PlanError};
 pub use desk::{
-    change_field, read_field, ChangeResult, DeskError, NotesDesk, Position, Shown, WriteMethod,
-    UNNAMED_FIELD,
+    change_field, read_field, ChangeResult, DeskError, NotesDesk, Position, Shown, UNNAMED_FIELD,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

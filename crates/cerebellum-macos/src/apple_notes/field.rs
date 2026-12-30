@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFString, CFType};
+use objc2_core_foundation::{
+    CFAttributedString, CFBoolean, CFDictionary, CFNumber, CFString, CFType,
+};
 
 use super::{remaining, NotesError, NotesProcess};
 use crate::ax_actions::{
@@ -45,6 +47,8 @@ pub struct Attachment {
     pub role: Option<String>,
     pub subrole: Option<String>,
     pub kind_description: Option<String>,
+    /// Whether a button counts as on. Only read for buttons.
+    pub selected: Option<bool>,
     pub cells: Option<Vec<Vec<String>>>,
 }
 
@@ -218,35 +222,6 @@ impl NotesProcess {
         )?)
     }
 
-    pub fn range_replacement_advertised(
-        &self,
-        field: &FieldElement,
-        deadline: Instant,
-    ) -> Result<bool, NotesError> {
-        let _budget = bound_messages_until(deadline);
-        self.field_identity(field, deadline)?;
-        Ok(ax_actions::has_range_replacement(&field.element)?)
-    }
-
-    /// Send a single parameterized edit. The Boolean reply, when returned, is
-    /// not proof that the target changed or that formatting survived.
-    pub fn replace_range(
-        &self,
-        field: &FieldElement,
-        range: (usize, usize),
-        text: &str,
-        deadline: Instant,
-    ) -> Result<Option<bool>, NotesError> {
-        let _budget = bound_messages_until(deadline);
-        self.field_identity(field, deadline)?;
-        remaining(deadline)?;
-        Ok(ax_actions::replace_range_with_text(
-            &field.element,
-            range,
-            text,
-        )?)
-    }
-
     fn field_identity(&self, field: &FieldElement, deadline: Instant) -> Result<(), NotesError> {
         remaining(deadline)?;
         self.process.same_process()?;
@@ -259,8 +234,23 @@ impl NotesProcess {
     }
 }
 
+/// Notes gives the mark of a list item as formatted text.
 fn attr_text(value: &CFType) -> Option<String> {
+    if let Some(text) = value.downcast_ref::<CFAttributedString>() {
+        return text.string().map(|text| text.to_string());
+    }
     value.downcast_ref::<CFString>().map(ToString::to_string)
+}
+
+fn attr_bool(value: &CFType) -> Option<bool> {
+    if let Some(value) = value.downcast_ref::<CFBoolean>() {
+        return Some(value.as_bool());
+    }
+    match value.downcast_ref::<CFNumber>()?.as_i32()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 fn appearance(value: &CFType, depth: usize) -> Option<String> {
@@ -304,6 +294,7 @@ fn read_attachment(
         role: None,
         subrole: None,
         kind_description: None,
+        selected: None,
         cells: None,
     };
     if let Some(element) = element {
@@ -311,6 +302,10 @@ fn read_attachment(
         attachment.role = element_string(&element, "AXRole")?;
         attachment.subrole = element_string(&element, "AXSubrole")?;
         attachment.kind_description = element_string(&element, "AXRoleDescription")?;
+        if attachment.role.as_deref() == Some("AXButton") {
+            attachment.selected = ax_actions::element_attribute(&element, "AXSelected")?
+                .and_then(|value| attr_bool(&value));
+        }
         let mut tables = Vec::new();
         if attachment.role.as_deref() == Some("AXTable") {
             tables.push(element);

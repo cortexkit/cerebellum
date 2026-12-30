@@ -61,8 +61,6 @@ extern "C" {
         parameter: CfTypeRef,
         value: *mut CfTypeRef,
     ) -> i32;
-    fn AXUIElementCopyParameterizedAttributeNames(element: CfTypeRef, value: *mut CfTypeRef)
-        -> i32;
     fn AXUIElementSetAttributeValue(
         element: CfTypeRef,
         attribute: CfTypeRef,
@@ -265,45 +263,6 @@ pub(crate) fn attributed_text_in_range(
         .ok_or(AxElementActionError::Unsupported)?
         .to_string();
     Ok((plain, runs))
-}
-
-pub(crate) fn has_range_replacement(
-    element: &AxRetainedElement,
-) -> Result<bool, AxElementActionError> {
-    require_trust()?;
-    let pointer = element.as_ptr();
-    bound_messages(pointer);
-    let mut names = std::ptr::null();
-    // SAFETY: pointer is retained and names is writable storage for the reply.
-    let code = unsafe { AXUIElementCopyParameterizedAttributeNames(pointer, &mut names) };
-    if code != AX_ERROR_SUCCESS {
-        return Err(classify(code));
-    }
-    // SAFETY: Copy returns one owned reference to a CFArray of CFStrings.
-    let names = unsafe { owned(names) }
-        .and_then(|value| value.downcast::<CFArray>().ok())
-        .ok_or(AxElementActionError::Unsupported)?;
-    let names = unsafe { names.cast_unchecked::<CFType>() };
-    let target = CFString::from_static_str("AXReplaceRangeWithText");
-    Ok(names
-        .iter()
-        .any(|name| name.downcast_ref::<CFString>() == Some(&*target)))
-}
-
-pub(crate) fn replace_range_with_text(
-    element: &AxRetainedElement,
-    range: (usize, usize),
-    text: &str,
-) -> Result<Option<bool>, AxElementActionError> {
-    let location = text_range_value(range)?;
-    let text = CFString::from_str(text);
-    let range_key = CFString::from_static_str("AXReplacementRange");
-    let text_key = CFString::from_static_str("AXReplacementText");
-    let parameter =
-        CFDictionary::from_slices(&[&*range_key, &*text_key], &[&*location, text.as_ref()]);
-    parameterized(element, "AXReplaceRangeWithText", parameter.as_ref()).map(|result| {
-        result.and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
-    })
 }
 
 fn parameterized(
