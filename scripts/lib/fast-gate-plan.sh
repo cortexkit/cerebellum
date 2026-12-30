@@ -382,7 +382,7 @@ permission_source_origins = {
     "health_sentences.rs": ("deleted_fonso.rs", "control.rs"),
     "tests/grant_recovery.rs": ("agent_grants/tests/pending_write.rs",),
     "management.rs": ("browser_consent.rs",),
-    "isolated_grants_tests.rs": ("browser/agent_enforcement_tests.rs", "browser_consent/tests/website_reader.rs", "browser_consent/tests/website_writer.rs", "user_browser/tests/permission_cards.rs", "website_access/acceptance_tests.rs"),
+    "isolated_grants_tests.rs": ("browser/agent_enforcement_tests.rs", "browser_consent/tests/website_reader.rs", "browser_consent/tests/website_writer.rs", "user_browser/tests/permission_cards.rs", "user_browser/tests/codemode.rs", "user_browser/tests/codemode/replay_release.rs", "website_access/acceptance_tests.rs"),
     "permission_cards.rs": ("user_browser.rs",),
     "permission_scope/dispatch.rs": ("permission_scope.rs",),
     "permission_scope/dispatch_tests.rs": ("permission_scope/prefrontal_alias_tests.rs",),

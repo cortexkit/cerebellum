@@ -85,7 +85,7 @@ pub(crate) async fn approve_website(
     })
     .await
     .unwrap();
-    let id = WORKER_HOLDER
+    let row = WORKER_HOLDER
         .scope(worker, async {
             assert_eq!(minting_holder(&facts).as_ref(), Some(holder));
             let (_, guard) = inbound_call(facts.scope.as_ref());
@@ -100,20 +100,29 @@ pub(crate) async fn approve_website(
                     assert!(replacing.is_none());
                     let mut websites = Websites::isolated();
                     websites.use_agent_grants(store.clone());
-                    answer_profile(&websites, &facts, &live, origin, vec![], Some(tier)).await
+                    let id =
+                        answer_profile(&websites, &facts, &live, origin, vec![], Some(tier)).await;
+                    store
+                        .live_rows(Some(agent), store.now_ms())
+                        .unwrap()
+                        .into_iter()
+                        .find(|row| row.card_ref.as_ref() == Some(&id))
+                        .unwrap()
                 }
-                BrowserTarget::UserBrowser => {
-                    answer_chrome(store, &facts, &live, origin, tier, choice, replacing).await
-                }
+                BrowserTarget::UserBrowser => ask_chrome(
+                    store,
+                    holder.clone(),
+                    &live,
+                    origin,
+                    tier,
+                    choice,
+                    replacing,
+                )
+                .await
+                .settle(crate::cingulate_client::answer_time::THIRTY_MINUTES_MS),
             }
         })
         .await;
-    let row = store
-        .live_rows(Some(agent), store.now_ms())
-        .unwrap()
-        .into_iter()
-        .find(|row| row.card_ref.as_ref() == Some(&id))
-        .unwrap();
     assert_eq!(&row.holder, holder);
     assert_eq!(row.subject, subject);
     assert_eq!(row.browser_target, Some(target));
@@ -122,15 +131,67 @@ pub(crate) async fn approve_website(
     row
 }
 
-async fn answer_chrome(
-    store: &AgentGrants,
-    facts: &crate::AcceptedBindFacts,
+/// Read the approval now. A replay test can let its lease age before settlement.
+pub(crate) async fn accept_site<'a>(store: &'a AgentGrants, origin: &str) -> ChromeReceipt<'a> {
+    let stamp = crate::computer_grants::tests::stamp("test-project");
+    let (live, _guard) = inbound_call(Some(&stamp));
+    ask_chrome(
+        store,
+        GrantHolder::Head {
+            agent_id: "test-project".into(),
+        },
+        &live,
+        origin,
+        3,
+        BrowserGrantChoice::SiteThirtyMinutes,
+        None,
+    )
+    .await
+}
+
+pub(crate) struct ChromeReceipt<'a> {
+    store: &'a AgentGrants,
+    desk: ConsentDesk,
+    card: crate::cingulate_client::desk::RaisedCard,
+    record: Record,
+    subject: GrantSubject,
+}
+
+impl ChromeReceipt<'_> {
+    pub(crate) fn settle(self, expected_remaining_ms: u64) -> AgentGrant {
+        let settlement = self.desk.settlement_lock(&self.card.session);
+        let _guard = settlement.try_lock().unwrap();
+        assert!(self
+            .desk
+            .settle_website(&self.card, &self.record, self.store, false)
+            .unwrap());
+        let row = self
+            .store
+            .live_rows(None, self.store.now_ms())
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.subject == self.subject
+                    && row.card_ref.as_ref() == Some(&self.card.elicitation_id)
+            })
+            .unwrap();
+        assert_eq!(
+            row.expires_at_ms,
+            Some(row.granted_at_ms + expected_remaining_ms)
+        );
+        row
+    }
+}
+
+async fn ask_chrome<'a>(
+    store: &'a AgentGrants,
+    holder: GrantHolder,
     live: &LiveCall,
     origin: &str,
     tier: u8,
     choice: BrowserGrantChoice,
     replacing: Option<&ManualWallClock>,
-) -> String {
+) -> ChromeReceipt<'a> {
     use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
     use crate::website_access::WebsiteAccessOffer;
     let offer = match tier {
@@ -145,7 +206,7 @@ async fn answer_chrome(
         vec![choice]
     };
     let intent = UserBrowserGrant {
-        holder: crate::permission_scope::minting_holder(facts).unwrap(),
+        holder,
         origin: origin.into(),
         severity: offer.severity(),
         hazards: offer.hazards().iter().copied().collect(),
@@ -188,7 +249,7 @@ async fn answer_chrome(
         "consent.request",
         Reply::Result(json!({"elicitation_id":id})),
     );
-    let desk = ConsentDesk::new(Arc::new(service)).with_store_clock(store);
+    let desk = ConsentDesk::new(Arc::new(service.clone())).with_store_clock(store);
     let mut session = desk.session(live).await.unwrap();
     let observed = desk
         .begin_website_raise(live.session(), &subject, &ids, &intent, store)
@@ -198,10 +259,9 @@ async fn answer_chrome(
         .await
         .unwrap();
     assert_eq!(raised, id);
-    observed
+    let current = observed
         .register(&desk.raised(&id).unwrap(), store)
         .unwrap();
-    let current = desk.raised(&id).unwrap();
     if let Some(clock) = replacing {
         // The store must be able to order a replacement strictly after the
         // request that observed its predecessor. Two equal stamps prove nothing.
@@ -209,20 +269,29 @@ async fn answer_chrome(
         clock.advance_ms(1);
         assert_eq!(store.now_ms(), before + 1);
     }
-    let lock = desk.settlement_lock(live.session());
-    let _hold = lock.lock().await;
-    assert!(desk
-        .settle_website(&current, &accepted(store, &id, choice), store, false)
-        .unwrap());
-    id
+    service.then(
+        crate::cingulate_client::wire::CONSENT_GET,
+        Reply::Result(answer(store, &id, choice)),
+    );
+    let record = session.get(&id).await.unwrap();
+    drop(session);
+    ChromeReceipt {
+        store,
+        desk,
+        card: current,
+        record,
+        subject: if choice.all_sites() {
+            GrantSubject::AllSites
+        } else {
+            GrantSubject::Origin(origin.into())
+        },
+    }
 }
 
-fn accepted(store: &AgentGrants, id: &str, choice: BrowserGrantChoice) -> Record {
-    Record::parse(json!({"elicitation_id":id,"state":"answered",
+fn answer(store: &AgentGrants, id: &str, choice: BrowserGrantChoice) -> serde_json::Value {
+    json!({"elicitation_id":id,"state":"answered",
         "answered_choice_id":choice.option_id(),"answered_at_ms":store.now_ms(),
-        "answered_uptime_ms":store.accepted_uptime_ms()}))
-    .unwrap()
-    .received_at(store.arrival_uptime_ns())
+        "answered_uptime_ms":store.accepted_uptime_ms()})
 }
 
 async fn answer_profile(
@@ -272,7 +341,9 @@ async fn answer_profile(
         .register_agent_website(&question.pending, desk.raised(&id).unwrap(), observed)
         .unwrap();
     // Accepted on this computer now, by the clock the grant store reads.
-    let record = accepted(store, &id, BrowserGrantChoice::SiteThirtyMinutes);
+    let record = Record::parse(answer(store, &id, BrowserGrantChoice::SiteThirtyMinutes))
+        .unwrap()
+        .received_at(store.arrival_uptime_ns());
     assert_eq!(
         websites
             .settle_browser_grant_sync(
