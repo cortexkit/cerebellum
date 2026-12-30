@@ -314,7 +314,8 @@ async fn a_presented_page_is_checked_for_a_prompt_only_if_its_peer_allows_it() {
             subjects.push(GrantSubject::Origin(SITE.into()));
         }
         for subject in subjects {
-            super::agent_enforcement::seed_level(store, BrowserTarget::UserBrowser, subject, 2);
+            super::agent_enforcement::approve_level(store, BrowserTarget::UserBrowser, subject, 2)
+                .await;
         }
         let tab = f.claim(1).await;
         page(&f, "Go", &["type", "password"], true);

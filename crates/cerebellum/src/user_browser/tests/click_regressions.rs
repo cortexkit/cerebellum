@@ -25,12 +25,13 @@ async fn native_field_pointer_grant(kind: &str, action: &str, level: u8, allowed
         // or clear button returns the input's node id, not the internal control.
         state.hit_backend = Some(4);
     }
-    super::agent_enforcement::seed_level(
+    super::agent_enforcement::approve_level(
         &store,
         BrowserTarget::UserBrowser,
         GrantSubject::Origin(ORIGIN.into()),
         level,
-    );
+    )
+    .await;
     let tab = fixture.claim(1).await;
     let args = if action == "click_point" {
         let (image, cards) = fixture

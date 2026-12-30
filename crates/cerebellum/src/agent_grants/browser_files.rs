@@ -159,3 +159,59 @@ impl BrowserFiles {
         files
     }
 }
+
+/// A pre-existing temporary domain grant for the restart tests. Current
+/// Chrome cards only offer the domain with a permanent answer.
+pub(crate) enum PreviousDomain {
+    BeforeRegistration,
+    BeforeRevocation,
+}
+
+impl PreviousDomain {
+    pub(crate) fn open(
+        self,
+    ) -> (
+        Arc<AgentGrants>,
+        Arc<ManualWallClock>,
+        Arc<TestWebsiteClock>,
+        String,
+    ) {
+        let now = match self {
+            Self::BeforeRegistration => 7_200_000 - 1,
+            Self::BeforeRevocation => 7_200_000 + 2,
+        };
+        let wall = Arc::new(ManualWallClock::at(now));
+        let uptime = TestWebsiteClock::new();
+        let store = AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(wall.clone())
+            .with_fixture_clock(uptime.clone());
+        let time = store.observe_website_time();
+        let deadline = time
+            .deadline(&time, time.arrival_ns(), now, time.accepted_ms())
+            .unwrap();
+        let row = AgentGrant {
+            id: String::new(),
+            holder: GrantHolder::Head {
+                agent_id: "test-project".into(),
+            },
+            subject: GrantSubject::Domain("example.com".into()),
+            browser_target: Some(BrowserTarget::UserBrowser),
+            machine_uuid: "test-machine".into(),
+            granted_at_ms: now,
+            expires_at_ms: Some(deadline.wall_ms()),
+            card_ref: Some("card".into()),
+            max_level: 3,
+            hazards: vec![],
+            team_id: None,
+            designated_requirement: None,
+        };
+        let id = store
+            .upsert_rows(vec![row], now, Some(&deadline))
+            .unwrap()
+            .remove(0);
+        let [live] = store.live_rows(None, now).unwrap().try_into().unwrap();
+        assert_eq!(live.id, id);
+        assert_eq!(live.expires_at_ms, Some(now + 1_800_000));
+        (Arc::new(store), wall, uptime, id)
+    }
+}
