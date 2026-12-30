@@ -42,6 +42,8 @@ pub(crate) use enforcement_tests::ChangingSigner;
 #[cfg(test)]
 pub(crate) mod fenced_fixture;
 #[cfg(test)]
+pub(crate) mod frame_samples;
+#[cfg(test)]
 pub(crate) mod older_domains;
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+use crate::agent_grants::{AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::OBSERVE;
 
 fn store() -> Arc<AgentGrants> {
@@ -21,36 +21,6 @@ pub(super) async fn approve_level(
     crate::isolated_grants_tests::approve_website(store, &holder, target, subject, level, None)
         .await
         .id
-}
-
-pub(super) fn seed_level(
-    store: &Arc<AgentGrants>,
-    target: BrowserTarget,
-    subject: GrantSubject,
-    level: u8,
-) -> String {
-    let now = store.now_ms();
-    store
-        .seed_grant(
-            AgentGrant {
-                id: String::new(),
-                holder: GrantHolder::Head {
-                    agent_id: "test-project".into(),
-                },
-                subject,
-                browser_target: Some(target),
-                machine_uuid: "test-machine".into(),
-                granted_at_ms: now,
-                expires_at_ms: Some(now + 1_800_000),
-                card_ref: Some("card".into()),
-                max_level: level,
-                hazards: vec![],
-                team_id: None,
-                designated_requirement: None,
-            },
-            now,
-        )
-        .unwrap()
 }
 
 async fn all_sites_fixture(strict: bool) -> (Fixture, Arc<AgentGrants>) {
