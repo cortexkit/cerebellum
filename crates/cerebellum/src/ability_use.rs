@@ -693,12 +693,6 @@ impl Call<'_, '_> {
             audit.command =
                 Some(command.map_or("reply", |command| command.command().spec().command));
         }
-        let row = grant
-            .row
-            .filter(|row| row.covers(&version.reach, version.acts));
-        // Approval cards cannot take a typed address. Only settings can turn on
-        // this ability.
-        let only_in_settings = version.reach.mail_address && row.is_none();
         if mail_limit::broad(&version.reach) {
             let deadline_ended = || self.deadline.is_some_and(|end| Instant::now() >= end);
             if deadline_ended() {
@@ -713,14 +707,7 @@ impl Call<'_, '_> {
             if deadline_ended() {
                 return Err(GuardRefusal::Deadline.into());
             }
-            let mail = match mail {
-                // Nothing would be read anyway, so whether a limit applies doesn't
-                // matter here, and the person's next step does.
-                Err(GuardRefusal::MailLimitUnknown { .. }) if only_in_settings => {
-                    return Err(grant_required());
-                }
-                mail => mail?,
-            };
+            let mail = mail?;
             if let Some(key) = self
                 .ingress
                 .key
@@ -742,7 +729,12 @@ impl Call<'_, '_> {
             }
             audit.mail = Some(mail);
         }
-        if only_in_settings {
+        let row = grant
+            .row
+            .filter(|row| row.covers(&version.reach, version.acts));
+        if version.reach.mail_address && row.is_none() {
+            // Approval cards cannot take a typed address. Only settings can
+            // turn on this ability.
             return Err(grant_required());
         }
         // A reply is a command to Mail like any other: its result says only

@@ -288,7 +288,7 @@ impl Limits {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "desk-probe"))]
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "linux")))]
     pub(super) fn admit(
         &mut self,
         permit: Permit,
