@@ -328,6 +328,11 @@ async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Result<(
         .await
 }
 
+pub(crate) async fn answer_empty_catalog(install: &Arc<Reconciler>, revision: u64) {
+    let empty = Route::new(view(revision, Value::Null, vec![], &[]), vec![]);
+    run(install, &empty, "empty").await.unwrap();
+}
+
 fn assert_no_pending(home: &Home) {
     assert!(
         !home.file(PENDING_FILE).exists(),

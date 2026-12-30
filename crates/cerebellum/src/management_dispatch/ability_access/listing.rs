@@ -68,6 +68,7 @@ fn list(
         })
         .collect();
     let applied = catalog.map(Reconciler::applied_snapshot);
+    let checking_empty = summarize_mail && catalog.is_some_and(Reconciler::checking_empty);
     let mail_access = |row: &GrantRow| {
         if let Some((_, version)) = builtins.iter().find(|(_, v)| v.ability == row.ability) {
             return AppleMailAccess::from_grant(allows_apple_mail(
@@ -76,15 +77,24 @@ fn list(
                 version.acts,
             ));
         }
-        let Some((catalog, installed)) = catalog.zip(
-            applied
-                .as_ref()
-                .and_then(|snapshot| snapshot.packages.get(&row.ability)),
-        ) else {
+        // A catalog entry can never serve a name reserved for a built-in,
+        // even on builds that don't offer that built-in.
+        if reconcile::builtin(&row.ability) {
+            return AppleMailAccess::None;
+        }
+        let Some((catalog, applied)) = catalog.zip(applied.as_deref()) else {
             return AppleMailAccess::None;
         };
-        if reconcile::builtin(&row.ability)
-            || !installed.is_root()
+        let Some(installed) = applied.packages.get(&row.ability) else {
+            // A restore can bring back grants without bringing back the catalog.
+            // Until the first refresh, the saved reach can only signal uncertainty.
+            return if applied.never_refreshed() && allows_apple_mail(row, &row.reach, false) {
+                AppleMailAccess::Unknown
+            } else {
+                AppleMailAccess::None
+            };
+        };
+        if !installed.is_root()
             || installed.revoked
             || installed.unsupported.is_some()
             || !catalog_covers(row, &installed.reach_digest, installed.acts)
@@ -92,7 +102,7 @@ fn list(
         {
             return AppleMailAccess::None;
         }
-        if catalog.unavailable(installed).is_some() {
+        if checking_empty || catalog.unavailable(installed).is_some() {
             AppleMailAccess::Unknown
         } else {
             AppleMailAccess::Granted
