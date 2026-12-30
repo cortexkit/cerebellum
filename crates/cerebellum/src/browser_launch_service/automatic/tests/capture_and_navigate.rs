@@ -14,7 +14,7 @@ fn capture_env(fixture: &test_support::Fixture) -> CaptureEnv {
         platform_supported: true,
         exclusion: fixture.exclusion.clone(),
         fs: fixture.fs.clone(),
-        ..CaptureEnv::production_with_root(10_000, Some(PathBuf::from(test_support::ROOT)))
+        ..CaptureEnv::production_with_root(10_000, Some(fixture.fs.on_disk()))
     }
 }
 
