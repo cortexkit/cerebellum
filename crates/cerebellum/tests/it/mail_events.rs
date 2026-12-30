@@ -281,9 +281,13 @@ fn automation_is_read_only_while_open_and_never_prompts() {
     let read = function_body(&native, "pub(super) fn automation_status");
     let checked = read.find("if !events_open()").expect("the closed check");
     let called = read
-        .find("AEDeterminePermissionToAutomateTarget(&target.0, WILDCARD, WILDCARD, 0)")
-        .expect("the app-wide check with prompting disabled");
+        .find("permission_for(&target, false)")
+        .expect("the check with prompting disabled");
     assert!(checked < called);
+    let shared = function_body(&native, "fn permission_for(");
+    assert!(shared.contains(
+        "AEDeterminePermissionToAutomateTarget(&target.0, WILDCARD, WILDCARD, u8::from(may_ask))"
+    ));
 }
 
 /// Every code that the Photoshop module can put into a request, in the order of
@@ -577,11 +581,16 @@ fn the_scripts_of_the_attended_check_do_only_what_each_is_for() {
 fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
     // The declaration and one call.
     let asks = "AEDeterminePermissionToAutomateTarget";
-    assert_eq!(uses(asks), [(SENDER.to_owned(), 2)]);
-    let sender = code(SENDER);
-    let permission = function_body(&sender, "pub(super) fn permission(");
+    assert_eq!(uses(asks), [(NATIVE.to_owned(), 2)]);
+    let sender = code(NATIVE);
+    let permission = function_body(&sender, "pub(crate) fn permission(");
     let checked = permission.find("if !events_open()").expect("the check");
-    assert!(checked < permission.find(asks).expect("the call"));
+    assert!(
+        checked
+            < permission
+                .find("permission_for(&target, may_ask)")
+                .expect("the call")
+    );
 
     let seam = code(SEAM);
     let quiet = function_body(&seam, "pub fn never_asking(");
@@ -591,10 +600,12 @@ fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
 
     let inbox = code("crates/cerebellum-macos/src/apple_mail/inbox.rs");
     let status = function_body(&inbox, "pub fn permission(");
-    assert!(status.contains("native::permission(self.pid, false)"));
+    assert!(status.contains("self.permission_with(false)"));
     let ask = function_body(&inbox, "pub fn ask_permission(");
-    assert!(ask.contains("native::permission(self.pid, true)"));
-    assert_eq!(inbox.matches("native::permission(").count(), 2);
+    assert!(ask.contains("self.permission_with(true)"));
+    let permission = function_body(&inbox, "fn permission_with(");
+    assert!(permission.contains("native::permission(self.process.pid(), may_ask)"));
+    assert_eq!(inbox.matches("native::permission(").count(), 1);
     let read = function_body(&inbox, "fn read_received(");
     assert!(read.contains("let quiet = self.never_asking();"));
     assert!(read.contains("quiet.exchange("));

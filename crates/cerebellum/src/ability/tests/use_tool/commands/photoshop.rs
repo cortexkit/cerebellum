@@ -190,7 +190,15 @@ impl Desk {
 
     /// The step that turns the ability off, for a hook in the middle of a call.
     fn turns_off(&self) -> impl Fn() + Send + Sync + 'static {
-        let store = Arc::clone(self.f.store());
+        let store = Arc::clone(
+            self.f
+                .planes
+                .management
+                .abilities
+                .ability_grants
+                .as_ref()
+                .unwrap(),
+        );
         move || {
             store.revoke(AGENT, PHOTOSHOP_EXPORT).unwrap().unwrap();
         }
@@ -1187,8 +1195,7 @@ fn without_ability(mut reply: Value) -> Value {
 
 #[tokio::test]
 async fn a_lost_worker_leaves_no_mark_or_an_uncertain_answer() {
-    let mut uncertain = uncertain();
-    uncertain["recorded"] = json!(false);
+    let uncertain = uncertain();
     let refused = json!({"outcome": "internal_error"});
     for (moment, expected, pictures) in [
         (Moment::Staged, &refused, &[][..]),
@@ -1207,7 +1214,7 @@ async fn a_lost_worker_leaves_no_mark_or_an_uncertain_answer() {
         drop(release);
         desk.file_work_ended().await;
         assert_eq!(desk.pictures(), pictures, "{moment:?}");
-        assert!(audit(&desk.f).await.is_empty());
+        assert_eq!(desk.outcomes(1).await, ["not_finished"]);
     }
 }
 
@@ -1270,7 +1277,6 @@ async fn a_lost_mail_worker_keeps_its_answers() {
             json!({
                 "result": {"status": "uncertain"},
                 "effect_status": "effect_indeterminate",
-                "recorded": false,
             }),
         ),
     ] {
@@ -1278,8 +1284,10 @@ async fn a_lost_mail_worker_keeps_its_answers() {
         seed(&f);
         let adapter: TestAdapter = Arc::new(move |context, _| {
             if marked {
-                assert!(context.terminal.gate.begin_mutation());
-                context.terminal.witness.mark_committed();
+                let cutoff = Instant::now() + HANG_GUARD;
+                let checked = Arc::clone(&context.terminal).check_mutation(cutoff);
+                assert!(checked.begin_mutation_checked(cutoff).is_ok());
+                context.terminal.witness().mark_committed();
             }
             panic!("the worker is lost")
         });
@@ -1584,8 +1592,7 @@ async fn the_activity_log_names_each_command_and_nothing_that_identifies_its_doc
     }
 
     let activity = desk.f.planes.activity_lines_for_test();
-    let journal = desk.f.planes.browser.journal_export_for_test().await;
-    assert!(!journal.contains(r#""event":"ability_use""#), "{journal}");
+    assert!(!activity.contains(r#""event":"ability_use""#), "{activity}");
     for private in [
         "private-document-marker",
         named,
@@ -1595,7 +1602,6 @@ async fn the_activity_log_names_each_command_and_nothing_that_identifies_its_doc
         desk.person.to_str().unwrap(),
         "Pictures",
     ] {
-        assert!(!journal.contains(private), "{private} is in the journal");
         assert!(
             !activity.contains(private),
             "{private} is in the activity log"

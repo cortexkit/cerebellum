@@ -236,11 +236,13 @@ mod recorded {
             .await
             .unwrap();
             assert!(activity.contains(PHOTOSHOP), "{outcome}: {activity}");
-            let journal = self.f.planes.browser.journal_export_for_test().await;
-            assert!(!journal.contains(r#""event":"ability_use""#), "{journal}");
+            // The old ability-use journal is gone. The only persisted fixture
+            // data for the call is its call record, not another activity row.
             let records = self.f.call_file.contents().unwrap();
-            assert!(String::from_utf8_lossy(&records).contains(KEY));
-            self.excludes("journal", journal.as_bytes());
+            let saved = String::from_utf8_lossy(&records);
+            assert!(saved.contains(KEY));
+            assert!(!saved.contains(r#""event":"ability_use""#), "{saved}");
+            assert!(!activity.contains(r#""event":"ability_use""#), "{activity}");
             self.excludes("activity log", activity.as_bytes());
             self.excludes("saved call records", &records);
         }

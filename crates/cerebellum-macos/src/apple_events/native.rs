@@ -148,8 +148,8 @@ fn permission_for(target: &Desc, may_ask: bool) -> i32 {
 /// How an event is sent. `may_ask` says whether macOS may ask the person if this
 /// program may control the application.
 pub(crate) const fn send_mode(may_ask: bool) -> i32 {
-    // Wait for a reply, without requesting interaction, switching layers, reconnecting,
-    // or recording the event in a script recorder.
+    // Wait for a reply without requesting interaction, switching layers,
+    // reconnecting to the target app, or recording the event in a script recorder.
     const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
     // kAEDoNotPromptForUserConsent: the send fails with -1744 instead.
     const DO_NOT_ASK: i32 = 0x0002_0000;

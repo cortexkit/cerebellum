@@ -78,8 +78,8 @@ pub(crate) struct Context {
     all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
 ))]
 impl Context {
-    /// The permission, the connection, a stop and the call's own time. An error
-    /// is the code to refuse with.
+    /// Check the permission, route, cancellation, and deadline. Return the
+    /// refusal code if any of them has ended the call.
     pub(crate) fn check_live(&self) -> Result<(), &'static str> {
         self.check_before_write().map_err(|refusal| refusal.code)?;
         // Reading the permission can take a while, so the rest comes last.
