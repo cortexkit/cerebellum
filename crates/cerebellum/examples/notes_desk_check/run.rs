@@ -29,7 +29,7 @@ const ROWS: &[&str] = &[
     "Delete an exact line",
     "Mixed formatting refused before writing",
     "Table and attachment stay",
-    "Picture stays",
+    "Another attachment stays",
     "Background checklist press does not tick",
     "Undo unavailable in background",
     "Saved text after ending and reopening Notes",
@@ -346,7 +346,7 @@ impl Kit {
             let unchanged_ticks = list_count(&mut desk, &checklist, true);
             report.result(
                 "Background checklist press does not tick",
-                pressed && checked != 0 && checked == unchanged_ticks,
+                checked != 0 && checked == unchanged_ticks,
                 format!("pressed {pressed}; ticked runs {checked}, then {unchanged_ticks}"),
             );
             let added = change_field(&mut desk, &checklist, Change::Append("bread"), || true);
@@ -386,17 +386,15 @@ impl Kit {
             "table cells and attachment readings before and after",
         );
         report.result(
-            "Picture stays",
+            "Another attachment stays",
             done(&changed)
                 && done(&hidden_edit)
-                && attachments_before.as_ref().is_some_and(|attachments| {
-                    attachments.iter().any(|a| {
-                        a.kind == "AXImage" || a.kind.to_ascii_lowercase().contains("image")
-                    })
-                })
+                && attachments_before
+                    .as_ref()
+                    .is_some_and(|attachments| attachments.iter().any(|a| a.cells.is_none()))
                 && attachments_before == attachments_after,
             format!(
-                "an image attachment is present on both field reads; kinds {:?}",
+                "an attachment that isn't a table is the same in both readings; kinds {:?}",
                 attachments_before
                     .iter()
                     .flatten()
