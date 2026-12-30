@@ -19,9 +19,7 @@ use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 use crate::cingulate_client::features::CingulateFeatures;
 use crate::cingulate_client::{wire, Reply};
 use crate::fleet_permissions::tests::action;
-use crate::fleet_permissions::tests::cards::{
-    choice, domain, option, permission, CARD, FONSO, SITE,
-};
+use crate::fleet_permissions::tests::cards::{domain, option, permission, CARD, FONSO, SITE};
 use crate::fleet_permissions::tests::choice::{
     bytes, enclosed, read, removal_by_row, rows_of, signed_by_the_phone, signed_with,
 };
