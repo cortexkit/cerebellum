@@ -147,7 +147,7 @@ async fn organizer_apply_does_not_depend_on_the_activity_writer() {
         let (_release, wait) = signal::channel();
         let guard = crate::test_support::HANG_GUARD;
         let rig = ready_with(|rig| {
-            rig.planes.activity =
+            rig.f.planes.activity =
                 ActivityLog::with_test_writer(Sink(writing, hung.then_some(wait)));
             rig.planes.activity.note(
                 Who::module(None),
@@ -183,13 +183,11 @@ async fn organizer_apply_is_refused_when_the_keyed_call_cannot_be_saved() {
         }
     }
 
-    let rig = ready_with(|rig| {
-        rig.planes.calls = Arc::new(CallRecords::open(
-            Box::new(Unwritable),
-            crate::wall_clock_ms(),
-        ));
-    })
-    .await;
+    let mut rig = ready().await;
+    rig.f.planes.calls = Arc::new(CallRecords::open(
+        Box::new(Unwritable),
+        crate::wall_clock_ms(),
+    ));
     let (kind, reply) = rig
         .call(CHANNEL, REMINDERS, COMPLETE, task("home", "1"), Some("key"))
         .await;
