@@ -2150,7 +2150,7 @@ fn target_names_application(
     match source.running_apps() {
         Ok(apps) => apps
             .iter()
-            .any(|app| app.pid == pid && app.name.trim().eq_ignore_ascii_case(wanted)),
+            .any(|app| app.pid == pid && super::target_resolution::same_name(&app.name, wanted)),
         Err(_) => !syntax.is_identity(wanted),
     }
 }

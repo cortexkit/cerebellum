@@ -844,9 +844,8 @@ pub struct SequencePostFailure {
 
 /// Public CoreGraphics transport readings for production macOS callers.
 #[cfg(target_os = "macos")]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MacOsPerProcessEventTransport {
-    window_list_timeout: Duration,
     keyboard: Option<super::input_route::KeyboardRoute>,
     recovery: bool,
     pub evidence: super::input_route::InputRouteEvidence,
@@ -854,18 +853,12 @@ pub struct MacOsPerProcessEventTransport {
 
 #[cfg(target_os = "macos")]
 impl MacOsPerProcessEventTransport {
-    pub fn new(window_list_timeout: Duration) -> Self {
-        Self {
-            window_list_timeout,
-            keyboard: None,
-            recovery: false,
-            evidence: Default::default(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn for_keyboard(window_list_timeout: Duration) -> Self {
+    pub fn for_keyboard() -> Self {
         Self {
-            window_list_timeout,
             keyboard: Some(super::input_route::KeyboardRoute {
                 reviewed: super::input_route::private_route_review_bound(),
                 symbol_available: cerebellum_macos::skylight_available(),
@@ -913,23 +906,20 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
     }
 
     fn window_server_visibility(&mut self, pid: u32) -> WindowServerVisibility {
-        let enumerate = || {
-            super::native::enumerate_windows_for(
-                "sck_enumeration_for_window_server_visibility",
-                self.window_list_timeout,
-            )
-        };
         #[cfg(feature = "desk-probe")]
-        let windows = keyboard_probe_timing::measure(Phase::EnumerateWindows, enumerate);
+        let owners = keyboard_probe_timing::measure(
+            Phase::EnumerateWindows,
+            cerebellum_macos::window_owners,
+        );
         #[cfg(not(feature = "desk-probe"))]
-        let windows = enumerate();
-        match windows {
-            Ok(windows) if windows.iter().any(|window| window.owner_pid == pid) => {
+        let owners = cerebellum_macos::window_owners();
+        match owners {
+            Some(owners) if owners.iter().any(|(owner, _)| *owner == pid) => {
                 WindowServerVisibility::Visible
             }
             // A running application can receive menu-bar commands before it
             // opens its first window. Generation is still checked per post.
-            Ok(_) => {
+            Some(_) => {
                 if cerebellum_macos::workspace_running_applications()
                     .is_ok_and(|apps| apps.iter().any(|app| app.pid == pid))
                 {
@@ -938,7 +928,7 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
                     WindowServerVisibility::NotVisible
                 }
             }
-            Err(reason) => WindowServerVisibility::Unreadable(reason),
+            None => WindowServerVisibility::Unreadable("the window list could not be read".into()),
         }
     }
 

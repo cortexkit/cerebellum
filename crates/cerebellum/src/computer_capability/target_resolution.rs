@@ -148,11 +148,29 @@ impl TargetSyntax {
     }
 }
 
+/// A name as a person sees it. Some apps put invisible characters in theirs:
+/// WhatsApp's begins with a text-direction mark, which nobody types.
+fn visible(name: &str) -> String {
+    let visible: String = name
+        .chars()
+        .filter(|&c| !cerebellum_ability::label::is_invisible(c))
+        .collect();
+    visible.trim().to_owned()
+}
+
+/// Whether `wanted` is an app's whole name, ignoring case and invisible
+/// characters. Two apps that differ only in those look the same to a person,
+/// so both match and the caller refuses to choose.
+pub(super) fn same_name(name: &str, wanted: &str) -> bool {
+    let wanted = visible(wanted);
+    !wanted.is_empty() && visible(name).eq_ignore_ascii_case(&wanted)
+}
+
 /// A prefix or consecutive whole words, for refusals and suggestions only.
 /// Even a unique match can be the wrong app: "Editor" fits "Registry Editor".
 pub(super) fn names_in_part(name: &str, wanted: &str) -> bool {
-    let name = name.trim().to_lowercase();
-    let wanted = wanted.trim().to_lowercase();
+    let name = visible(name).to_lowercase();
+    let wanted = visible(wanted).to_lowercase();
     if wanted.is_empty() {
         return false;
     }
@@ -239,7 +257,7 @@ pub(super) fn match_target_name(
     }
     let named: Vec<&RunningApp> = apps
         .iter()
-        .filter(|app| app.name.trim().eq_ignore_ascii_case(wanted))
+        .filter(|app| same_name(&app.name, wanted))
         .collect();
     match target_matches(syntax, &named).as_slice() {
         [only] => return Ok((*only).to_owned()),
@@ -357,6 +375,31 @@ mod name_match_tests {
         assert_eq!(refusal["outcome"], "no_running_app_named");
         assert_eq!(refusal["target"], "Editor");
         assert!(refusal["remedy"].as_str().unwrap().contains("list_apps"));
+    }
+
+    #[test]
+    fn a_name_is_found_without_its_invisible_characters() {
+        let whatsapp = app("\u{200e}WhatsApp", "net.whatsapp.WhatsApp", 5);
+        for wanted in ["WhatsApp", "whatsapp ", "\u{200e}WhatsApp"] {
+            assert_eq!(
+                match_target_name(TargetSyntax::Bundle, wanted, &[whatsapp.clone()]).unwrap(),
+                "net.whatsapp.WhatsApp",
+                "{wanted:?}"
+            );
+        }
+        // An app that only looks like another one is never chosen for it.
+        let twins = [whatsapp, app("WhatsApp", "com.example.lookalike", 6)];
+        for wanted in ["WhatsApp", "\u{200e}WhatsApp"] {
+            let refusal = match_target_name(TargetSyntax::Bundle, wanted, &twins).unwrap_err();
+            assert_eq!(refusal["outcome"], "ambiguous_app", "{wanted:?}");
+        }
+        let blank = [app("\u{200e}", "com.example.blank", 7)];
+        for wanted in ["", "\u{200e}", "\u{200f}"] {
+            assert!(
+                match_target_name(TargetSyntax::Bundle, wanted, &blank).is_err(),
+                "{wanted:?}"
+            );
+        }
     }
 
     #[test]

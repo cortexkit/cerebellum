@@ -5,7 +5,7 @@
 //! other miss, and any lookup that fails or runs out of time, keeps the
 //! inventory's own reply.
 
-use super::super::target_resolution::names_in_part;
+use super::super::target_resolution::{names_in_part, same_name};
 use cerebellum_computer::app_state::source::InstalledApp;
 use cerebellum_computer::platform::windows_principal::Principal;
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ pub(super) fn packaged_refusal(target: &str) -> Value {
 /// A name matches the way the installed inventory matches names: exactly,
 /// ignoring case, or as a whole part of the name.
 fn name_matches(name: &str, wanted: &str) -> bool {
-    name.trim().eq_ignore_ascii_case(wanted) || names_in_part(name, wanted)
+    same_name(name, wanted) || names_in_part(name, wanted)
 }
 
 fn names_a_package(target: &str) -> bool {

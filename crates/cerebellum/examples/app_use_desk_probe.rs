@@ -2754,10 +2754,7 @@ mod desk {
             }
             pinned => pinned,
         };
-        match cerebellum_computer::platform::native::resolve_target(
-            TEXTEDIT_BUNDLE,
-            Duration::from_secs(3),
-        ) {
+        match cerebellum_computer::platform::native::resolve_target(TEXTEDIT_BUNDLE) {
             TargetResolution::NotRunning => {}
             other => {
                 eprintln!(

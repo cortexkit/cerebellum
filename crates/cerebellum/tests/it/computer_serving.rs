@@ -274,7 +274,7 @@ async fn an_unreadable_reason_reaches_the_wire_with_its_own_remedy() {
         ),
         (
             UnreadableReason::WindowListUnavailable,
-            "window-reading permission",
+            "the window list could not be read",
         ),
         (
             UnreadableReason::RunningAppListUnavailable,

@@ -479,7 +479,7 @@ fn resolve_entries<'a>(
             if let Some(canonical) = &canonical {
                 return canonical == &principal;
             }
-            app.name.trim().eq_ignore_ascii_case(wanted)
+            super::super::target_resolution::same_name(&app.name, wanted)
                 || entry
                     .executable_name
                     .is_some_and(|name| name.eq_ignore_ascii_case(wanted))

@@ -1,6 +1,6 @@
 use super::{
     operator_apps,
-    target_resolution::names_in_part,
+    target_resolution::{names_in_part, same_name},
     windows_identity_card::{
         package_card_name, package_provenance, program_card_name, program_provenance,
         publisher_by_machine_root,
@@ -96,7 +96,7 @@ fn refused_package(target: &str, inventory: &IdentityInventory) -> Option<Value>
             None => refused
                 .names
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(target) || names_in_part(name, target)),
+                .any(|name| same_name(name, target) || names_in_part(name, target)),
         })
         .map(|refused| package_refused(refused.refusal))
 }
@@ -120,10 +120,7 @@ fn program_matches(name: &str, target: &str) -> bool {
 }
 
 fn matching_names(app: &RunningIdentity, target: &str) -> bool {
-    app.identity
-        .display_name
-        .trim()
-        .eq_ignore_ascii_case(target)
+    same_name(&app.identity.display_name, target)
         || program_matches(&app.identity.image_name, target)
         || app
             .identity

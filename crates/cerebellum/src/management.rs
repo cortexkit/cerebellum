@@ -449,7 +449,6 @@ fn proven_names(
 /// would be a claim rather than a reading.
 #[derive(Debug, Default)]
 pub struct PlatformResolver {
-    timeout: Duration,
     #[cfg(target_os = "linux")]
     linux_identity: Option<Arc<cerebellum_linux::identity::IdentityReader>>,
 }
@@ -473,7 +472,6 @@ impl PlatformResolver {
 
     pub fn new() -> Self {
         Self {
-            timeout: Duration::from_secs(10),
             #[cfg(target_os = "linux")]
             linux_identity: cerebellum_linux::identity::IdentityReader::new()
                 .ok()
@@ -499,8 +497,7 @@ pub(crate) fn unreadable_remedy(
         }
         UnreadableReason::WindowListUnavailable => {
             "the window list could not be read, so nothing is known about this application; \
-             retry, and if it persists check that the process that launched this module still \
-             holds the platform's window-reading permission (screen recording on macOS)"
+             nothing was done, retry shortly"
         }
         UnreadableReason::SessionNotInteractive { .. } => {
             "this module is running in a session that cannot see the user's desktop, so \
@@ -526,12 +523,12 @@ pub(crate) fn unreadable_remedy(
 impl TargetResolver for PlatformResolver {
     #[cfg(target_os = "macos")]
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
-        cerebellum_computer::platform::native::resolve_target(bundle_identity, self.timeout)
+        cerebellum_computer::platform::native::resolve_target(bundle_identity)
     }
 
     #[cfg(target_os = "macos")]
     fn display_name(&self, grant: &ProcessGrant) -> Option<String> {
-        cerebellum_computer::platform::native::application_name(grant.pid, self.timeout)
+        cerebellum_computer::platform::native::application_name(grant.pid)
     }
 
     #[cfg(target_os = "macos")]
@@ -549,7 +546,7 @@ impl TargetResolver for PlatformResolver {
 
     #[cfg(target_os = "macos")]
     fn listed_name(&self, grant: &ProcessGrant) -> Result<Option<String>, ListedNameUnreadable> {
-        cerebellum_computer::platform::native::listed_application_name(grant.pid, self.timeout)
+        cerebellum_computer::platform::native::listed_application_name(grant.pid)
             .map_err(|_| ListedNameUnreadable)
     }
 
@@ -560,7 +557,7 @@ impl TargetResolver for PlatformResolver {
 
     #[cfg(target_os = "macos")]
     fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
-        cerebellum_computer::platform::native::grant_for_pid(pid, self.timeout)
+        cerebellum_computer::platform::native::grant_for_pid(pid)
     }
 
     #[cfg(target_os = "macos")]
@@ -580,7 +577,6 @@ impl TargetResolver for PlatformResolver {
 
     #[cfg(windows)]
     fn resolve_with_policy(&self, target: &str) -> Result<TargetResolution, Value> {
-        let _ = self.timeout;
         if !Self::HAS_APP_IDENTITY_READER {
             return Ok(cerebellum_computer::platform::windows::resolve_target(
                 target,
@@ -668,7 +664,6 @@ impl TargetResolver for PlatformResolver {
     // machine nobody inspected.
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
-        let _ = self.timeout;
         TargetResolution::Unreadable(
             cerebellum_computer::platform::UnreadableReason::WindowListUnavailable,
         )
