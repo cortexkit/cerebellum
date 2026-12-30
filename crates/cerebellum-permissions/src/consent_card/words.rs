@@ -1216,6 +1216,9 @@ phrases! {
     OpenedAfterSignIn = "opened_after_sign_in", LABEL,
         "In front of the page that is opened as the person once they have signed in, to see whether the login works.":
         "Opened after sign-in",
+    OrganizerTurnOnReadOnly = "organizer_turn_on_read_only", SENTENCE,
+        "On the permission card that turns on a personal store which also has change operations.":
+        "This gives the Fonso read access only. Making changes is a separate setting.",
     OriginalEmail = "original_email", LABEL,
         "In front of what happens to the email that is answered.":
         mail::REPLY_ORIGINAL,

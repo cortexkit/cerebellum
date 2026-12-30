@@ -22,6 +22,8 @@ pub use builtin::{
     host::{HostBuiltin, HOST_BUILTINS, MAIL_ADDRESS, MAIL_DRAFTS, PHOTOSHOP_EXPORT},
     mail_address_texts,
 };
+#[cfg(any(organizer_changes_reviewed, test))]
+pub use builtin::{builtin_organizer_changes_guide, builtin_organizer_changes_manifest};
 pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
     RESERVED_NAMESPACES,
@@ -51,13 +53,26 @@ fn builtin_names() -> impl Iterator<Item = &'static str> {
 enum Grammar {
     Builtin,
     HostBuiltin(HostReach),
+    #[cfg(any(organizer_changes_reviewed, test))]
+    BuiltinOrganizerChanges,
     Installed,
     Review,
 }
 
 impl Grammar {
     fn is_builtin(self) -> bool {
-        matches!(self, Self::Builtin | Self::HostBuiltin(_))
+        matches!(self, Self::Builtin | Self::HostBuiltin(_)) || self.allows_changes()
+    }
+
+    fn allows_changes(self) -> bool {
+        #[cfg(any(organizer_changes_reviewed, test))]
+        {
+            self == Self::BuiltinOrganizerChanges
+        }
+        #[cfg(not(any(organizer_changes_reviewed, test)))]
+        {
+            false
+        }
     }
 
     fn allows_commands(self) -> bool {
@@ -301,7 +316,7 @@ fn parse(
         // The reserved name alone does not identify the compiled-in manifest.
         Grammar::HostBuiltin(builtin.reach)
     } else {
-        Grammar::Builtin
+        builtin_grammar(bytes)
     };
     let manifest = read_manifest(bytes, module.as_ref().map_or(0, Vec::len), grammar)?;
     let checked = check_manifest(&manifest, grammar)?;
@@ -337,6 +352,14 @@ fn parse(
         package_digest,
         reach_digest,
     })
+}
+
+fn builtin_grammar(_bytes: &[u8]) -> Grammar {
+    #[cfg(any(organizer_changes_reviewed, test))]
+    if builtin::is_organizer_changes_manifest(_bytes) {
+        return Grammar::BuiltinOrganizerChanges;
+    }
+    Grammar::Builtin
 }
 
 fn read_manifest(bytes: &[u8], module_len: usize, grammar: Grammar) -> Result<Value, PackageError> {

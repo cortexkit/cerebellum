@@ -28,6 +28,10 @@ impl PressFixture for HeldPress {
 pub trait HeldInputFixture {
     fn unconfirmed(&self) -> bool;
     fn global_send_outstanding(&self) -> bool;
+    #[allow(
+        clippy::result_unit_err,
+        reason = "observe the existing release lookup failure"
+    )]
     fn pending_release(&self) -> Result<Option<PendingRelease>, ()>;
     fn is_clear(&self) -> bool;
     fn discharge_exited(&self, alive: impl Fn(u32, &str) -> bool);

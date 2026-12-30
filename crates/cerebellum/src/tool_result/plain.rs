@@ -691,8 +691,14 @@ pub(super) fn facts(
     let mut lines = Vec::new();
     let outcome = text(object, "outcome");
     let failed = sent_unconfirmed.is_none() && outcome.is_some_and(|code| !super::is_success(code));
-    let login_notice_absent = login_notice.is_none();
-    if sent_unconfirmed == Some(super::Posted::Keys) {
+    #[cfg(any(test, organizer_changes_reviewed))]
+    let own_text = crate::ability_use::organizer::replies::own_text(object);
+    #[cfg(not(any(test, organizer_changes_reviewed)))]
+    let own_text: Option<&str> = None;
+    let worded = login_notice.is_some() || own_text.is_some();
+    if let Some(own_text) = own_text {
+        lines.push(own_text.into());
+    } else if sent_unconfirmed == Some(super::Posted::Keys) {
         lines.push("Keys were sent to the app, but their effect couldn't be confirmed.".into());
         lines.push("Call read_state to see the result before you send them again.".into());
     } else if sent_unconfirmed == Some(super::Posted::Text) {
@@ -720,7 +726,7 @@ pub(super) fn facts(
         {
             lines.push(cause.into());
         }
-    } else if failed && login_notice_absent {
+    } else if failed && !worded {
         lines.extend(refusal_text::text(object));
     }
     if let Some(name) = text(object, "matched_app") {
@@ -735,7 +741,10 @@ pub(super) fn facts(
         _ => {}
     }
     if let Some(line) = text(object, "effect_status")
-        .filter(|status| sent_unconfirmed.is_none() || *status != "effect_indeterminate")
+        .filter(|status| {
+            // The text above already says so.
+            !(sent_unconfirmed.is_some() || own_text.is_some()) || *status != "effect_indeterminate"
+        })
         .and_then(|status| effect_line(status, object))
     {
         lines.push(line);

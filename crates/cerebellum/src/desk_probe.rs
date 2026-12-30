@@ -495,7 +495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_terminal_cleanup_releases_before_restoring_an_undecided_front() {
+    async fn probe_terminal_cleanup_releases_and_reports_a_front_that_nobody_decided() {
         let screen = Arc::new(Mutex::new(Screen {
             front: 200,
             events: Vec::new(),
@@ -525,9 +525,11 @@ mod tests {
                 json!({"outcome": "completed"})
             })
             .await;
-        assert_eq!(reply["fronting"]["restore"], "restored");
+        // Only the thread that fronted may restore. Its call ended without
+        // doing so, so the reply says that the target was left in front.
+        assert_eq!(reply["fronting"]["restore"], "failed");
         let screen = screen.lock().unwrap();
-        assert_eq!(screen.front, 100);
-        assert_eq!(screen.events, ["release", "restore"]);
+        assert_eq!(screen.front, 200);
+        assert_eq!(screen.events, ["release"]);
     }
 }

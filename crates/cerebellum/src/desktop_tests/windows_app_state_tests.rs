@@ -11,6 +11,7 @@ use cerebellum_computer::platform::{
     StartupCapabilityProbe, TargetResolution, VocabularyDigestInputs, WindowsElevation,
     COMPUTER_ACTION_VOCABULARY_SHA256,
 };
+use cerebellum_desktop::for_tests::windows_identity;
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicUsize, Ordering},
@@ -283,11 +284,13 @@ fn rig(
     .with_takeover_pointer_fronting_admitted(pointer)
     .with_session_lock_for_test(Some(false));
     let app_state_admitted = app_state_block(context).is_none();
-    plane.windows_background_restore_admitted =
+    pretend_windows_background_restore_is_admitted(
+        &mut plane,
         cerebellum_computer::platform::windows::fronting::background_restore_admitted(
             &context.inputs,
             context.startup.windows_elevation,
-        );
+        ),
+    );
     let launch_admitted = launch::launch_block(context).is_none();
     if let Some(source) = override_source {
         plane = plane
@@ -527,7 +530,7 @@ impl crate::computer_capability::apps::TargetResolver for NativeFixture {
         (pid == self.0.pid).then(|| self.0.clone())
     }
     fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn crate::computer_grants::AppCode> {
-        Arc::new(windows_identity::RunningCode(grant.clone()))
+        windows_identity::running_code(grant)
     }
 }
 

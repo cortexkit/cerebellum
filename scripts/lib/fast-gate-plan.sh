@@ -387,6 +387,9 @@ desktop_source_origins = {
     "computer_capability/probe_observations.rs": ("desk_probe.rs",),
     "computer_capability/startup.rs": ("lib.rs",),
     "computer_capability/stop_reply.rs": ("terminal_arbiter.rs", "terminal_arbiter/computer_stop.rs"),
+    "desktop_tests/release.rs": ("runtime/release.rs",),
+    "desktop_tests/read_state/picture_text/custody_tests.rs": ("computer_capability/read_state/picture_text/tests.rs",),
+    "runtime/release/fixtures.rs": ("runtime/release.rs",),
 }
 for path in module_sources & desktop_source_origins.keys():
     module_sources.update(desktop_source_origins[path])

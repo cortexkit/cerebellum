@@ -7,6 +7,8 @@ pub(crate) mod live_call;
 #[cfg(test)]
 pub(crate) mod mail_address_samples;
 pub(crate) mod mail_vectors;
+#[cfg(test)]
+pub(crate) mod organizer_vectors;
 
 #[cfg(app_commands_test_support)]
 pub mod mail_privacy;

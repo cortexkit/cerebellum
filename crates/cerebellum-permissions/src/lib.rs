@@ -36,6 +36,8 @@ pub mod ability_catalog {
     pub mod verify;
     pub mod wording;
 }
+#[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+mod ability_changes;
 pub mod ability_grants;
 pub mod agent_grants;
 pub mod authorization;
@@ -51,6 +53,8 @@ pub mod cingulate_client {
     pub mod double;
     pub mod features;
     pub mod live_call;
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    pub mod preview_card;
     pub mod route;
     pub mod subject;
     pub mod wire;

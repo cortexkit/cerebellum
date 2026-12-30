@@ -8,33 +8,41 @@ use cerebellum_desktop::for_tests::{
 };
 use for_tests::app_use::LiveAppUseFixture;
 use for_tests::cursor::CursorFixture;
-use for_tests::fronting::{FrontingLockFixture, FrontingReplyFixture};
+#[cfg(not(windows))]
+use for_tests::fronting::FrontingLockFixture;
+use for_tests::fronting::FrontingReplyFixture;
 use for_tests::held_input::*;
 use for_tests::keystrokes::FocusRefusalFixture;
 use for_tests::preview::{
     PreviewGaugesFixture, PreviewPlaneFixture, PreviewWindowFixture, PreviewWorkerFixture,
 };
-use for_tests::quarantine::{CallWorkFixture, QuarantineFixture, WorkerFixture};
+use for_tests::quarantine::CallWorkFixture;
+#[cfg(not(windows))]
+use for_tests::quarantine::{QuarantineFixture, WorkerFixture};
 use for_tests::read_image_background::PicturePlanFixture;
 use for_tests::restore::{ReadHoldFixture, RestoreFixture};
 use for_tests::root::*;
 
+#[cfg(not(windows))]
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::person::ActsOn;
-use cerebellum_computer::app_state::source::{AppStateSource, InstalledApp, RunningApp};
+#[cfg(not(windows))]
+use cerebellum_computer::app_state::source::InstalledApp;
+use cerebellum_computer::app_state::source::{AppStateSource, RunningApp};
 use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::dispatch::post_condition::PostCondition;
 use cerebellum_computer::dispatch::{DispatchError, WaitEvidence, WaitOutcome, WaitResult};
 use cerebellum_computer::platform::vocabulary::validate_capability_result;
 use cerebellum_computer::platform::{
-    AccessibilityElementName, HeldStateDisposition, PermissionLiveness, PlatformDriver,
-    SyntheticAction, SyntheticKeyModifiers,
+    AccessibilityElementName, HeldStateDisposition, SyntheticAction, SyntheticKeyModifiers,
 };
+#[cfg(not(windows))]
+use cerebellum_computer::platform::{PermissionLiveness, PlatformDriver};
 use cerebellum_core::activity::ActivityLog;
 use cerebellum_core::reply_notes::STATE_TEXT_FIELD;
 use cerebellum_permissions::computer_grants::ConsentRefusal;
@@ -58,10 +66,11 @@ mod foreground_cursor_tests;
 mod fronting_tests;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(windows))]
 mod open_app {
+    #[cfg(not(windows))]
     use super::*;
     pub(super) use cerebellum_desktop::for_tests::open_app::*;
+    #[cfg(not(windows))]
     mod reopen_effect_tests;
 }
 mod open_app_tests;
@@ -70,16 +79,21 @@ mod outcome_tests;
 mod permission_tests;
 mod preview_wire_tests;
 mod refusal_text_tests;
+#[cfg(windows)]
+mod release;
 #[cfg(target_os = "macos")]
 mod serialize_tests;
 mod read_state {
+    #[cfg(target_os = "linux")]
     use super::*;
+    #[cfg(target_os = "linux")]
     use for_tests::read_image::ImageReadPlan;
     mod picture_text {
+        #[cfg(target_os = "linux")]
         use super::*;
+        #[cfg(target_os = "linux")]
         use cerebellum_desktop::for_tests::picture_text::*;
         #[cfg(target_os = "linux")]
-        #[path = "tests.rs"]
         mod custody_tests;
         mod terminal_wait;
     }

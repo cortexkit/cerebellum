@@ -92,7 +92,7 @@ impl crate::computer_capability::apps::TargetResolver for FixtureResolver {
         &self,
         grant: &ProcessGrant,
     ) -> Arc<dyn cerebellum_permissions::computer_grants::AppCode> {
-        Arc::new(windows_identity::RunningCode(grant.clone()))
+        windows_identity::running_code(grant)
     }
 }
 

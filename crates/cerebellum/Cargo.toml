@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cortexkit/cerebellum"
@@ -155,6 +155,10 @@ cortexkit-test-support = "=0.1.20"
 [target.'cfg(unix)'.dev-dependencies]
 cortexkit-doctor-conformance = "=0.7.8"
 rustix = { version = "1.1.4", features = ["pty"] }
+
+# The real Calendar, Reminders and Contacts helper over stores in memory.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+cerebellum-ability-pim = { path = "../cerebellum-ability-pim", features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 cerebellum-linux = { path = "../cerebellum-linux", features = ["atspi-test-support", "x11-test-support"] }

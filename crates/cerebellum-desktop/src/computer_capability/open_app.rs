@@ -27,7 +27,7 @@ mod packaged;
 #[cfg(windows)]
 mod windows;
 #[cfg(all(windows, any(test, desktop_fixtures)))]
-pub(super) use windows::{daemon_resume_gate, LaunchScript};
+pub(super) use windows::LaunchScript;
 #[cfg(windows)]
 pub use windows::{DaemonLaunch, LaunchRoute};
 

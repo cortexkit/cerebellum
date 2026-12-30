@@ -29,7 +29,7 @@ mod transport;
 pub use mark::FORMAT as UNREAD_FORMAT;
 #[cfg(not(test))]
 pub use transport::run_bus;
-#[cfg(all(any(test, permission_fixtures), app_commands_reviewed))]
+#[cfg(any(test, permission_fixtures))]
 pub mod mail_test_feed;
 #[cfg(any(test, permission_fixtures))]
 #[cfg_attr(
@@ -473,6 +473,7 @@ async fn bounded<T>(future: impl Future<Output = BusResult<T>>) -> BusResult<T> 
 #[derive(Clone, Copy)]
 pub struct Stores<'a> {
     pub agents: &'a AgentGrants,
+    pub abilities: Option<&'a crate::ability_grants::AbilityGrants>,
     pub mail: &'a email_rules::Store,
     pub computers: &'a ComputerGrants,
     pub lease_clock: &'a SystemClock,
@@ -674,16 +675,57 @@ async fn read_one(
             }
         }
         None => {
-            let revoked = revoke(
-                store,
-                stores.mail,
-                stores.computers,
-                stores.lease_clock,
-                &event.grant_id,
-                Some(event.requested_at_ms),
-                event.check,
-            );
-            match revoked.await {
+            #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+            let standing = crate::ability_grants::standing_rules::is_rule_id(&event.grant_id);
+            #[cfg(not(any(test, permission_fixtures, organizer_changes_reviewed)))]
+            let standing = false;
+            let revoked = if standing {
+                #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+                {
+                    use crate::ability_grants::{
+                        organizer::WithdrawalSettlement, standing_rules::Removal,
+                    };
+                    match stores
+                        .abilities
+                        .ok_or(StoreError::StandingRules)
+                        .and_then(|store| {
+                            store
+                                .remove_standing_rule(&event.grant_id, || true)
+                                .map_err(|_| StoreError::StandingRules)
+                        }) {
+                        Ok((removal, drain)) => {
+                            if drain.wait().await == WithdrawalSettlement::Unsettled {
+                                Err(StoreError::ChangeOutstanding)
+                            } else {
+                                Ok((
+                                    match removal {
+                                        Removal::NotFound => RevokeOutcome::NotFound,
+                                        Removal::Removed
+                                        | Removal::AllRemoved
+                                        | Removal::RemovedEarlier => RevokeOutcome::Revoked,
+                                    },
+                                    false,
+                                ))
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                #[cfg(not(any(test, permission_fixtures, organizer_changes_reviewed)))]
+                unreachable!("organizer changes are not compiled in")
+            } else {
+                revoke(
+                    store,
+                    stores.mail,
+                    stores.computers,
+                    stores.lease_clock,
+                    &event.grant_id,
+                    Some(event.requested_at_ms),
+                    event.check,
+                )
+                .await
+            };
+            match revoked {
                 Ok((outcome, _)) => (outcome, None),
                 // The "Don't allow" stays until a device of the person lifts it. The
                 // request would come again for ever if it weren't answered.

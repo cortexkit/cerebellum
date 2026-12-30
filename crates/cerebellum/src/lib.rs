@@ -183,6 +183,7 @@ mod module_runtime;
 pub mod network;
 pub use cerebellum_desktop::open_app_history;
 mod open_work;
+mod organizer_wording;
 pub mod outlook_guard;
 #[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
 #[cfg_attr(test, allow(dead_code, reason = "no test watches the real Mac"))]
@@ -247,8 +248,6 @@ mod website_access_tests;
 pub mod wire;
 
 use std::collections::BTreeMap;
-#[cfg(all(test, target_os = "macos"))]
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -3,6 +3,8 @@ use cerebellum_computer::platform::{
     PermissionLiveness, PermissionLivenessReport, PermissionProbeResult, PermissionService,
     StartupCapabilityProbe, VocabularyDigestInputs, COMPUTER_ACTION_VOCABULARY_SHA256,
 };
+#[cfg(any(target_os = "macos", windows))]
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 use cerebellum_desktop::for_tests::{
     permissions::PermissionReadingsFixture, root::pretend_permission_readings,
 };

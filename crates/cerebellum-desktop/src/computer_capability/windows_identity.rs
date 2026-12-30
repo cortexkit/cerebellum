@@ -44,7 +44,7 @@ fn runs_other_apps(identity: &LiveIdentity) -> bool {
     shared_runtime(&identity.principal, identity.original_filename.as_deref())
 }
 
-pub(super) fn blocked(identity: &LiveIdentity) -> bool {
+pub fn blocked(identity: &LiveIdentity) -> bool {
     shell_image(&identity.image_name)
         // A running command or script host is refused like a launch of one:
         // agents have their own shell tools.
@@ -65,7 +65,7 @@ pub(super) fn blocked(identity: &LiveIdentity) -> bool {
 
 /// The refusal of an app whose identity can't be confirmed. The agent isn't
 /// told what stood in the way; `_cause` puts it in the desk check's trace.
-pub(crate) fn unreadable(_cause: impl std::fmt::Debug) -> Value {
+pub fn unreadable(_cause: impl std::fmt::Debug) -> Value {
     cerebellum_windows::desk_note!("target.identity_unreadable", "{_cause:?}");
     json!({
         "outcome": "consent_unavailable",
@@ -137,7 +137,7 @@ fn matching_names(app: &RunningIdentity, target: &str) -> bool {
 /// seems to mean. The approval is then looked up for the package that was
 /// found, by its family, application id and publisher, and a missing approval
 /// raises a question that names that package.
-pub(crate) fn resolve_in_inventory(
+pub fn resolve_in_inventory(
     target: &str,
     inventory: &IdentityInventory,
 ) -> Result<TargetResolution, Value> {
@@ -249,7 +249,7 @@ pub(crate) fn resolve_in_inventory(
     }
 }
 
-pub(crate) fn resolve_target(target: &str) -> Result<TargetResolution, Value> {
+pub fn resolve_target(target: &str) -> Result<TargetResolution, Value> {
     if shell_target(target) || operator_apps::identity_blocked(target) {
         return Err(operator_apps::refusal());
     }
@@ -303,7 +303,7 @@ fn read(grant: &ProcessGrant) -> Result<LiveIdentity, AppIdentityUnreadable> {
     Ok(identity)
 }
 
-pub(crate) fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
+pub fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
     let identity = live_identity(pid, Instant::now() + IDENTITY_BOUND).ok()?;
     (!blocked(&identity)).then(|| identity.grant(pid))
 }
@@ -405,7 +405,7 @@ fn checked_name(identity: &LiveIdentity) -> String {
 
 /// The name a person sees for an app: on consent cards, in the list of
 /// permissions and beside the agent's cursor.
-pub(crate) fn card_name(identity: &LiveIdentity) -> String {
+pub fn card_name(identity: &LiveIdentity) -> String {
     if let (Some(_), Principal::Packaged { family, .. }) = (&identity.package, &identity.principal)
     {
         return package_card_name(&identity.display_name, family);
@@ -414,7 +414,7 @@ pub(crate) fn card_name(identity: &LiveIdentity) -> String {
 }
 
 /// The publisher and the program that an approval binds, for the app's card.
-pub(crate) fn provenance(identity: &LiveIdentity) -> AppProvenance {
+pub fn provenance(identity: &LiveIdentity) -> AppProvenance {
     if let (Some(package), Principal::Packaged { family, .. }) =
         (&identity.package, &identity.principal)
     {
@@ -532,7 +532,7 @@ impl AppCode for RunningCode {
     }
 }
 
-pub(crate) fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnreadable> {
+pub fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnreadable> {
     if let Some(package) = &identity.package {
         let requirement =
             package_requirement(&identity.principal, &package.publisher).ok_or_else(|| {
@@ -567,6 +567,11 @@ pub(crate) fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppId
         ad_hoc: unsigned || bound_to_process(identity),
         apple_anchored: false,
     })
+}
+
+#[cfg(any(test, desktop_fixtures))]
+pub fn running_code(grant: &ProcessGrant) -> Arc<dyn AppCode> {
+    Arc::new(RunningCode(grant.clone()))
 }
 
 /// The digest of a root certificate that this computer trusts, for a fixture

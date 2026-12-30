@@ -12,6 +12,8 @@ pub mod cursor {
 }
 
 pub mod release {
+    #[cfg(windows)]
+    pub use crate::runtime::release::fixtures::windows_review_bindings;
     pub use crate::runtime::release::{release_inputs_from_build_bindings, BuildReleaseBindings};
 }
 
@@ -168,6 +170,16 @@ pub mod open_app {
     #[cfg(windows)]
     pub use super::computer_capability::open_app::fixtures::*;
     pub use super::computer_capability::open_app::BEFORE_OPEN_APP_EFFECT;
+    #[cfg(any(target_os = "macos", windows))]
+    pub use crate::open_app_history::fixtures::*;
+}
+
+#[cfg(windows)]
+pub mod windows_identity {
+    pub use crate::computer_capability::windows_identity::{
+        app_identity, blocked, card_name, grant_for_pid, provenance, resolve_in_inventory,
+        resolve_target, running_code, unreadable,
+    };
 }
 
 pub mod preview {

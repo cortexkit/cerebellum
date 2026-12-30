@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum-macos"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -12,12 +12,19 @@ default = ["computer-use"]
 # Keep desktop frameworks out of helpers that build without default features.
 computer-use = ["dep:block2", "objc2/exception", "dep:objc2-app-kit", "dep:objc2-core-graphics", "objc2-foundation/default", "dep:objc2-screen-capture-kit", "objc2-core-foundation/default"]
 ability-pim = ["dep:block2", "dep:objc2", "dep:objc2-contacts", "dep:objc2-event-kit", "dep:objc2-foundation"]
+organizer-readings = ["ability-pim", "objc2-contacts/CNPostalAddress", "objc2-event-kit/EKAlarm", "objc2-event-kit/EKParticipant", "objc2-event-kit/EKStructuredLocation"]
+# The bindings that save and remove organizer items. The code that uses them is
+# compiled only when CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION and
+# CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION are both set at build time.
+organizer-changes = ["organizer-readings", "objc2-contacts/CNError", "objc2-contacts/CNMutableContact", "objc2-contacts/CNMutablePostalAddress", "objc2-contacts/CNSaveRequest", "objc2-event-kit/EKError"]
 ability-fda = ["dep:rusqlite"]
 file-acl = []
 # Exposes permission-skip helpers only when a dependent test target opts in.
 test-support = []
 # Manually started desk probes only; forbidden with a signing-topology revision.
-desk-probe = []
+# A helper that can make changes can then also create and remove the calendar,
+# the list and the group that its desk driver works in.
+desk-probe = ["objc2-contacts?/CNMutableGroup"]
 # Acceptance probes only. release-build.sh binds the signing-topology revision,
 # which makes compilation reject this weaker parent identity in shipped builds.
 chrome-for-testing-parent-probe = []

@@ -22,8 +22,8 @@ pub fn preview_request(
     }
 }
 
-pub trait PreviewWindowFixture {
-    fn new(id: u32, bounds: [f64; 4]) -> Option<PreviewWindow>;
+pub trait PreviewWindowFixture: Sized {
+    fn new(id: u32, bounds: [f64; 4]) -> Option<Self>;
     fn id(&self) -> u32;
 }
 

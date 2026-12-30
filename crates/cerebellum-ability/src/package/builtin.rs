@@ -4,6 +4,13 @@ use crate::Token;
 pub(super) mod host;
 #[path = "builtin/mail_address_texts.rs"]
 pub mod mail_address_texts;
+#[cfg(any(organizer_changes_reviewed, test))]
+#[path = "builtin/organizer_changes.rs"]
+mod organizer_changes;
+#[cfg(any(organizer_changes_reviewed, test))]
+pub(super) use organizer_changes::is_organizer_changes_manifest;
+#[cfg(any(organizer_changes_reviewed, test))]
+pub use organizer_changes::{builtin_organizer_changes_guide, builtin_organizer_changes_manifest};
 
 /// The compiled-in package manifest for a personal-store reader.
 pub fn builtin_manifest(token: Token) -> &'static [u8] {

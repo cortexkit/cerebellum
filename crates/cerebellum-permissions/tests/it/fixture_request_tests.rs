@@ -73,9 +73,10 @@ fn only_the_exact_test_values_leave_the_fixtures_on() {
             "CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION",
             "windows-user-browser-review-test",
         ),
+        // The check programs for a real desk name their commit here.
         (
             "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION",
-            "desk-check-only/ci",
+            "desk-check-only/12345678",
         ),
         ("CEREBELLUM_REVIEW_COPY_DRIVER", "agent"),
     ] {

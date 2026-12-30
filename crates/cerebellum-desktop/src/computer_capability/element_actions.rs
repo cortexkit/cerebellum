@@ -362,6 +362,10 @@ pub enum PersonCheck {
 /// frontmost, the hardware-input observer has covered the whole interval
 /// since the marks were taken without a gap, and it saw no key, button or
 /// scroll input in that interval. Anything less refuses as before.
+#[allow(
+    clippy::result_unit_err,
+    reason = "the caller supplies the refusal reply"
+)]
 pub fn person_check_before_action(
     source: &dyn AppStateSource,
     sessions: &AppStateSessions,

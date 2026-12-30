@@ -339,13 +339,14 @@ dependencies = [
 
 [[package]]
 name = "cerebellum"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-nats",
  "async-trait",
  "base64 0.22.1",
  "cerebellum-ability",
  "cerebellum-ability-host",
+ "cerebellum-ability-pim",
  "cerebellum-bridge-protocol",
  "cerebellum-computer",
  "cerebellum-core",
@@ -404,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -419,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-fda"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cerebellum-ability",
  "cerebellum-macos",
@@ -430,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-host"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "wasmi",
@@ -439,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-ability-pim"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cerebellum-ability",
  "cerebellum-macos",
@@ -450,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-bridge-protocol"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "cerebellum-linux",
@@ -466,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-computer"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "cerebellum-core",
@@ -490,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-core"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cerebellum-macos",
  "cerebellum-windows",
@@ -509,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-desktop"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cerebellum-ability",
  "cerebellum-computer",
@@ -534,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-linux"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "jpeg-encoder",
  "libc",
@@ -548,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-macos"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "block2",
  "libc",
@@ -566,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-native-host"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cerebellum-bridge-protocol",
  "cerebellum-core",
@@ -582,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-permissions"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-nats",
  "base64 0.22.1",
@@ -613,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "cerebellum-windows"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cortexkit-lease",
  "cortexkit-windows-program-info",

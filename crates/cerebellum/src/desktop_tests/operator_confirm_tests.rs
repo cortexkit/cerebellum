@@ -1,7 +1,9 @@
 use crate::agent_grants::app_use_approval::operator_confirm::{scope, Call};
 use crate::agent_grants::app_use_approval::Approval;
 use cerebellum_core::config::AppUse;
-use cerebellum_desktop::for_tests::app_use::{resolve, LiveAppUseFixture};
+use cerebellum_desktop::for_tests::app_use::resolve;
+#[cfg(unix)]
+use cerebellum_desktop::for_tests::app_use::LiveAppUseFixture;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;

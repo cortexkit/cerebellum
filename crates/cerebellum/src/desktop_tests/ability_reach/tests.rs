@@ -155,7 +155,7 @@ fn guard_until(pick: AppReach, deadline: Option<tokio::time::Instant>) -> Arc<In
 }
 
 fn context<'a>(
-    management: &'a Arc<ManagementPlane>,
+    management: &'a Arc<crate::ManagementPlane>,
     consent: ConsentContext,
     clock: &'a FakeClock,
 ) -> ServeContext<'a, FakeClock> {
@@ -555,7 +555,7 @@ async fn launch_checks_the_selected_path_and_signer_again_after_app_consent() {
 
 #[tokio::test]
 async fn open_app_rechecks_a_withdrawn_grant_before_the_effect() {
-    use crate::computer_capability::open_app::BEFORE_OPEN_APP_EFFECT;
+    use cerebellum_desktop::for_tests::open_app::BEFORE_OPEN_APP_EFFECT;
 
     let (plane, desk) = rig();
     let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
@@ -594,7 +594,7 @@ async fn open_app_rechecks_a_withdrawn_grant_before_the_effect() {
 
 #[tokio::test]
 async fn open_app_cancelled_at_the_effect_boundary_does_not_launch() {
-    use crate::computer_capability::{open_app::BEFORE_OPEN_APP_EFFECT, quarantine::CallWork};
+    use cerebellum_desktop::for_tests::{open_app::BEFORE_OPEN_APP_EFFECT, quarantine::CallWork};
     for with_expected_app in [false, true] {
         let (plane, desk) = rig();
         let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));

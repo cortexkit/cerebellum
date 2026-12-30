@@ -171,10 +171,10 @@ async fn served_windows_scroll_is_non_fronting_and_requires_cursor_bracket_and_t
         let count = Arc::clone(&driver_calls);
         let plane = Arc::get_mut(planes.computer.as_mut().unwrap()).unwrap();
         assert_eq!(
-            plane.takeover_pointer_fronting_admitted,
+            takeover_pointer_fronting_is_admitted(plane),
             has_bracket && bind_fronting
         );
-        plane.make_synthetic_driver = Arc::new(move || {
+        make_scripted_driver(plane, move || {
             let count = Arc::clone(&count);
             WindowsPlatformDriver::default().with_pointer_dispatch_fixture(
                 move |request, hwnd, guard| {

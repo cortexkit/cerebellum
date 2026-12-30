@@ -17,6 +17,10 @@ mod contacts;
 #[cfg(feature = "ability-pim")]
 mod event_kit;
 
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+pub use contacts::{
+    ContactDetails, ContactItem, ContactNameDetails, MembershipPlace, PostalAddressReading,
+};
 #[cfg(feature = "ability-pim")]
 pub use contacts::{ContactReading, ContactsStore, ContainerReading, GroupReading, LabeledValue};
 #[cfg(feature = "ability-pim")]
@@ -24,6 +28,16 @@ pub use event_kit::{
     event_date_bounds, CalendarReading, DueDateComponents, EventCalendar, EventReading, EventStore,
     ReminderList, ReminderReading,
 };
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+pub use event_kit::{
+    AlertReading, CalendarDetails, EventDetails, EventOccurrence, ParticipantReading,
+    ReminderDetails, ReminderItem, StructuredLocationReading,
+};
+
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+pub use contacts::{ContactGroup, ContactWrite};
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+pub use event_kit::{EventSpanWrite, EventWrite, ReminderWrite};
 
 #[cfg(feature = "ability-pim")]
 use std::sync::mpsc;
@@ -51,6 +65,16 @@ impl FrameworkError {
             code: error.code(),
         }
     }
+}
+
+/// Why a save returned without success.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+pub enum SaveError {
+    /// A value could not be built, so the framework save was never called.
+    NotStarted,
+    /// The framework save was called and reported this error.
+    Reported(FrameworkError),
 }
 
 #[derive(Debug, PartialEq, Eq)]

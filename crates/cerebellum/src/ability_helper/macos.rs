@@ -3,7 +3,7 @@ use crate::ability_source::UnitKind;
 use cerebellum_macos::{
     code_satisfies_requirement, current_process_leaf_sha1, process_executable_path,
     process_start_time_micros, spawn_barred_socket, terminate_exact_generation, ProcessGeneration,
-    ReleasedChild, RequirementCheck,
+    ReleasedChild, RequirementCheck, TerminationOutcome,
 };
 use std::{
     fmt::{Debug, Write},
@@ -229,10 +229,24 @@ impl Process for SocketProcess {
             }
             // Await by reference so cancellation leaves the running wait in
             // the process, where a later reap or exit check can find it.
-            let result = self.reaping.as_mut().expect("reap task started").await;
-            self.reaping = None;
-            self.exited = true;
-            result.map_err(launch_error)?
+            if let Some(reaping) = self.reaping.as_mut() {
+                let result = reaping.await;
+                self.reaping = None;
+                if matches!(result, Ok(Ok(()))) {
+                    self.exited = true;
+                    return Ok(());
+                }
+            }
+            // The wait failed or was already used up. That says nothing about
+            // the helper, so count it as gone only if the kernel no longer has
+            // this process. Otherwise it is signalled again.
+            match terminate_exact_generation(self.generation).map_err(launch_error)? {
+                TerminationOutcome::AlreadyGoneOrReplaced => {
+                    self.exited = true;
+                    Ok(())
+                }
+                TerminationOutcome::Signalled => Err(launch_error("helper exit not observed")),
+            }
         })
     }
 }

@@ -1011,7 +1011,7 @@ async fn native_x11_grab_safe_session_recheck_rereads_the_published_serial() {
             // A newer epoch is published while the retained session is read.
             let session = bump.get().unwrap();
             let serial = published_keyboard_serial(session);
-            pretend_keyboard_session_serial(&session, serial + 1);
+            pretend_keyboard_session_serial(session, serial + 1);
         }
     })))
     .await;

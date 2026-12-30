@@ -291,6 +291,10 @@ impl TurnOnSettlement<'_> {
             )));
         };
         let name = &filing.version.ability;
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        if result == Settlement::StoreUnavailable && self.grants.organizer_ability(name).is_some() {
+            return CallAnswer::Denied(Some(result));
+        }
         if let Some(identity) = &filing.identity {
             if result != Settlement::Saved {
                 return CallAnswer::Denied(Some(result));
@@ -488,13 +492,32 @@ impl TurnOnSettlement<'_> {
     ) -> Result<(Settlement, Option<CommittedChange>), SettleError> {
         // First identify which store owns the offer; never take the commit lock
         // while holding the grant-store lock. Recheck the offer under both locks.
-        let is_catalog = self.grants.lock()?.offers.0.get(id).is_some_and(|offer| {
-            !builtin(&offer.filing.pair.ability)
-                && &offer.filing.session == session.session_key()
-                && Arc::ptr_eq(&offer.filing.offered, mapping)
-        });
+        let ability = self
+            .grants
+            .lock()?
+            .offers
+            .0
+            .get(id)
+            .filter(|offer| {
+                &offer.filing.session == session.session_key()
+                    && Arc::ptr_eq(&offer.filing.offered, mapping)
+            })
+            .map(|offer| offer.filing.pair.ability.clone());
+        let is_catalog = ability.as_deref().is_some_and(|name| !builtin(name));
         let catalog = self.catalog.filter(|_| is_catalog);
         let commit = catalog.map(Reconciler::serving).transpose()?;
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        let organizer = ability
+            .as_deref()
+            .and_then(|name| self.grants.organizer_ability(name));
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        let mut changes = organizer.filter(|_| picks.is_ok()).and_then(|_| {
+            self.grants
+                .organizer_changes
+                .as_ref()?
+                .load(|| session.is_held())
+                .ok()
+        });
         let mut state = self.grants.lock()?;
         state.offers.prune();
         if !session.is_held() {
@@ -558,13 +581,55 @@ impl TurnOnSettlement<'_> {
                     granted_at_ms: crate::wall_clock_ms(),
                     machine_uuid: None,
                 };
-                match self
-                    .grants
-                    .commit_settings_grant_locked(&mut state, row, stamp, || session.is_held())?
-                {
-                    GrantCommit::Saved(change) => (Settlement::Saved, Some(change)),
-                    GrantCommit::Stale => (Settlement::AbilityChanged, None),
-                    GrantCommit::Stopped => return Err(SettleError::Stopped),
+                #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+                let committed = if let Some(ability) = organizer {
+                    let agent_id = row.agent_id.clone();
+                    // This card doesn't tell the person that changes would
+                    // be turned off for every Fonso. Refuse rather than empty
+                    // the store if just this pair cannot be removed.
+                    // This also refuses changes started under the old grant.
+                    // One already handed over isn't waited for: this answer
+                    // confirms the new access, not that changes are off.
+                    changes
+                        .as_mut()
+                        .and_then(|store| {
+                            store
+                                .replace_grants(
+                                    &[(&agent_id, ability)],
+                                    || {},
+                                    || {
+                                        self.grants.commit_settings_grant_locked(
+                                            &mut state,
+                                            row,
+                                            stamp,
+                                            || session.is_held(),
+                                        )
+                                    },
+                                )
+                                .ok()
+                        })
+                        .transpose()?
+                } else {
+                    Some(self.grants.commit_settings_grant_locked(
+                        &mut state,
+                        row,
+                        stamp,
+                        || session.is_held(),
+                    )?)
+                };
+                #[cfg(not(any(test, permission_fixtures, organizer_changes_reviewed)))]
+                let committed = Some(self.grants.commit_settings_grant_locked(
+                    &mut state,
+                    row,
+                    stamp,
+                    || session.is_held(),
+                )?);
+                match committed {
+                    Some(GrantCommit::Saved(change)) => (Settlement::Saved, Some(change)),
+                    Some(GrantCommit::Stale) => (Settlement::AbilityChanged, None),
+                    Some(GrantCommit::Stopped) => return Err(SettleError::Stopped),
+                    None if !session.is_held() => return Err(SettleError::Stopped),
+                    None => (Settlement::StoreUnavailable, None),
                 }
             }
         };
@@ -575,6 +640,8 @@ impl TurnOnSettlement<'_> {
             .expect("looked up under lock")
             .finish(result);
         drop(state);
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        drop(changes);
         if let (Some(catalog), Some(identity), Some(change)) = (catalog, &identity, &change) {
             // The row is saved, so a failed marker write must not be reported as unsaved.
             let _ = catalog.granted(&change.agent_id, identity);

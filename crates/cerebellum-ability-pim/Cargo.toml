@@ -1,6 +1,6 @@
 [package]
 name = "cerebellum-ability-pim"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cortexkit/cerebellum"
@@ -9,8 +9,13 @@ description = "macOS Calendar, Reminders and Contacts ability helper"
 
 [features]
 # Desk builds only: the helper accepts the desk driver's identifier instead of
-# ck-cerebellum's. build.rs refuses it in a release build.
-desk-probe = []
+# ck-cerebellum's. A build that can make changes also makes them only in places
+# that the same helper process created. build.rs refuses it in a release build.
+desk-probe = ["cerebellum-macos/desk-probe"]
+# Lets another crate's tests run this helper's code over EventKit and Contacts
+# stores in memory. The real store types are then left out. The helper program
+# refuses to compile with it in a release build.
+test-support = []
 
 [[bin]]
 name = "ck-cerebellum-pim"
@@ -18,7 +23,7 @@ path = "src/main.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cerebellum-ability = { path = "../cerebellum-ability" }
-cerebellum-macos = { path = "../cerebellum-macos", default-features = false, features = ["ability-pim"] }
+cerebellum-macos = { path = "../cerebellum-macos", default-features = false, features = ["organizer-changes"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 cortexkit-cli-output = { workspace = true }
 serde_json = { workspace = true }

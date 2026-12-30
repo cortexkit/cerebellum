@@ -63,7 +63,7 @@ async fn windows_exact_process_admission_does_not_depend_on_principal_inventory(
         fn prove_exact_process(&self, expected: &ProcessGrant) -> Result<(), Value> {
             assert_eq!(
                 Some(expected.clone()),
-                self.fixture.process_approval().unwrap()
+                self.fixture.0.process_approval().unwrap()
             );
             self.exact_reads.fetch_add(1, Relaxed);
             Ok(())

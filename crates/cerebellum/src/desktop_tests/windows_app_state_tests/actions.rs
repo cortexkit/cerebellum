@@ -910,7 +910,7 @@ impl crate::computer_capability::apps::TargetResolver for RestartingResolver {
     }
 
     fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn AppCode> {
-        Arc::new(windows_identity::RunningCode(grant.clone()))
+        windows_identity::running_code(grant)
     }
 }
 

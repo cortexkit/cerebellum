@@ -394,7 +394,7 @@ impl Fake {
     }
 
     /// Removes temporary signatures outside a call, as the module does.
-    #[cfg(test)]
+    #[cfg(all(test, mail_reviewed))]
     pub(crate) fn remover(&self) -> crate::mail_leftovers::Remover {
         let fake = self.clone();
         Arc::new(move |leftovers, named_none| {

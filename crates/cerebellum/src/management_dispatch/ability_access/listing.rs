@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
@@ -26,8 +26,20 @@ pub(crate) fn listed_abilities(
     catalog: Option<&Reconciler>,
     agent: &str,
     view: ListView,
+    request_live: impl Fn() -> bool,
 ) -> Result<Vec<Value>, StoreError> {
-    let rows = store.rows_for_agent(agent)?;
+    let (rows, changes_on): (Vec<_>, Vec<_>) = match view {
+        ListView::Settings => store
+            .rows_with_changes(agent, request_live)?
+            .into_iter()
+            .unzip(),
+        ListView::Unknown => (store.rows_for_agent(agent)?, Vec::new()),
+    };
+    let changes_on: BTreeSet<_> = rows
+        .iter()
+        .zip(changes_on)
+        .filter_map(|(row, on)| on.then_some(row.ability.as_str()))
+        .collect();
     let rows: BTreeMap<_, _> = rows.iter().map(|row| (row.ability.as_str(), row)).collect();
     let mut entries = BTreeMap::new();
     for package in builtins(&planes.management.abilities.abilities) {
@@ -53,6 +65,11 @@ pub(crate) fn listed_abilities(
         add_namespace(view, &mut entry, package.namespace());
         if matches!(view, ListView::Settings) {
             mark_withdrawal(planes, agent, &version.ability, row, &mut entry);
+            // A client reads a missing member as "not supported here".
+            if store.supports_changes(&version.ability) {
+                let on = row.is_some() && changes_on.contains(version.ability.as_str());
+                entry["changes"] = json!(on);
+            }
         }
         entries.insert(version.ability, entry);
     }

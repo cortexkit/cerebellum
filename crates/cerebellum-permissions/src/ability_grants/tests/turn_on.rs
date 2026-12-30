@@ -1,5 +1,6 @@
 use std::future::{pending, ready};
 mod catalog;
+mod organizer_changes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

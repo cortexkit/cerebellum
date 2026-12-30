@@ -67,6 +67,7 @@ picture_key=CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
 commands_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
 mail_address_key=CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
 photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
+changes_key=CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION
 unset "$readers_key" "$picture_key"
 set_macos_exports() {
   git show "$review_commit:scripts/release-build.sh" | awk -v readers="$1" -v picture="$2" '
@@ -372,12 +373,19 @@ members = ["native-host", "crates/cerebellum-*"]
 
 [features]
 test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
+test-observer = []
 
 [dependencies]
 cerebellum-computer = { path = "crates/cerebellum-computer" }
 cerebellum-core = { path = "crates/cerebellum-core" }
 cerebellum-desktop = { path = "crates/cerebellum-desktop" }
 cerebellum-permissions = { path = "crates/cerebellum-permissions" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cerebellum-macos = { path = "crates/cerebellum-macos" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cerebellum-linux = { path = "crates/cerebellum-linux" }
 
 [dev-dependencies]
 cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
@@ -397,6 +405,8 @@ write_crate cerebellum-core $'[features]\ntest-support = []\ntest-support-notes 
 write_crate cerebellum-computer $'[features]\ntest-support = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-desktop $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-permissions $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
+write_crate cerebellum-macos $'[features]\ntest-support = []'
+write_crate cerebellum-linux $'[features]\natspi-test-support = []\nx11-test-support = []'
 cat > native-host/Cargo.toml <<'EOF'
 [package]
 name = "cerebellum-native-host"
@@ -462,10 +472,15 @@ fi
 # picture-text values from the Cargo commands without compiling the shipping binaries.
 mkdir "$scratch/review-cargo" "$scratch/review-output"
 {
-  printf '#!/usr/bin/env bash\nreal_rustc=%q\n' "$(PATH="$release_path" command -v rustc)"
+  printf '#!/usr/bin/env bash\nreal_rustc=%q\nhost_override=%q\n' \
+    "$(PATH="$release_path" command -v rustc)" "$scratch/release-host"
   cat <<'EOF'
 if [[ $# == 2 && $1 == --print && $2 == host-tuple ]]; then
-  echo aarch64-apple-darwin
+  if [[ -f $host_override ]]; then
+    printf '%s\n' "$(<"$host_override")"
+  else
+    echo aarch64-apple-darwin
+  fi
 else
   exec "$real_rustc" "$@"
 fi
@@ -490,12 +505,13 @@ if [[ $1 == run && ${10-} == what_ships ]]; then
 fi
 [[ $# == 9 && $1 == build && $2 == --release && $3 == --locked &&
    $4 == --target-dir && $6 == -p && $8 == --bin ]] || exit 1
-printf 'release-build-env %s %s %s %s %s %s\n' "$7" \
+printf 'release-build-env %s %s %s %s %s %s %s\n' "$7" \
   "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION-<unset>}" \
-  "${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION-<unset>}"
+  "${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION-<unset>}" \
+  "${CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION-<unset>}"
 mkdir -p "$5/release"
 state=ordinary
 if [[ $7 == cerebellum && -f $program_state ]]; then state=$(<"$program_state"); fi
@@ -524,11 +540,11 @@ check_build_env() {
   observed=$(awk '/^release-build-env /' <<< "$output")
   expected=$(
     for package in cerebellum cerebellum-native-host; do
-      printf 'release-build-env %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop"
+      printf 'release-build-env %s %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop" '<unset>'
     done
     if [[ $readers != '<unset>' ]]; then
       for package in cerebellum-ability-pim cerebellum-ability-fda; do
-        printf 'release-build-env %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop"
+        printf 'release-build-env %s %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop" '<unset>'
       done
     fi
   )
@@ -544,10 +560,11 @@ fixture_readers="macos-ability-readers-review/v1@$review_commit"
 fixture_picture="macos-picture-text-review/v1@$review_commit"
 ambient_readers="$readers_key=macos-ability-readers-review/v1@$build_commit"
 ambient_picture="$picture_key=macos-picture-text-review/v1@$build_commit"
-# The Mail commands key must also come only from the script's own export.
+# These keys must also come only from the script's own export.
 ambient_commands="$commands_key=macos-app-commands-review/v1@$build_commit"
 ambient_mail_address="$mail_address_key=mail-address-review/v1@$build_commit"
 ambient_photoshop="$photoshop_key=macos-photoshop-export-review/v1@$build_commit"
+ambient_changes="$changes_key=organizer-changes-review/v1@$build_commit"
 commands=$(sed -n "s/^export $commands_key=//p" scripts/release-build.sh | tr -d '"')
 commands=${commands:-<unset>}
 mail_address=$(sed -n "s/^export $mail_address_key=//p" scripts/release-build.sh | tr -d '"')
@@ -564,7 +581,7 @@ for readers in '<unset>' "$fixture_readers"; do
     check_build_env "$readers" "$picture" empty "$readers_key=" "$picture_key="
     check_build_env "$readers" "$picture" readers-only "$ambient_readers"
     check_build_env "$readers" "$picture" picture-only "$ambient_picture"
-    check_build_env "$readers" "$picture" combined "$ambient_readers" "$ambient_picture" "$ambient_commands" "$ambient_mail_address" "$ambient_photoshop"
+    check_build_env "$readers" "$picture" combined "$ambient_readers" "$ambient_picture" "$ambient_commands" "$ambient_mail_address" "$ambient_photoshop" "$ambient_changes"
   done
 done
 set_macos_exports '' ''
@@ -642,6 +659,10 @@ done
 commands='<unset>' mail_address='<unset>'
 set_mail_exports "export $commands_key=macos-app-commands-review/v1@$later_commit" ''
 refuses "$commands_key (macos-app-commands-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports '' ''
+bind_at '# Organizer changes review binding (leave unbound until reviewed).' \
+  "export $changes_key=organizer-changes-review/v1@$later_commit"
+refuses "$changes_key (organizer-changes-review/v1@$later_commit) does not name an ancestor"
 set_macos_exports '' ''
 
 # Only the argument stage.sh passes names the agent that may drive the desktop
@@ -729,10 +750,16 @@ unplant() {
   git commit -qam 'Remove the planted change'
 }
 normal_dependency='/^\[dependencies\]/,/^\[dev-dependencies\]/'
+platform_features=('cerebellum-linux atspi-test-support' 'cerebellum-linux x11-test-support')
+[[ $OSTYPE != darwin* ]] || platform_features=('cerebellum-macos test-support')
 for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions module-test-support' \
   'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support' \
-  'cerebellum-desktop test-support' 'cerebellum-desktop module-test-support' 'cerebellum-desktop desk-probe'; do
+  'cerebellum-desktop test-support' 'cerebellum-desktop module-test-support' 'cerebellum-desktop desk-probe' \
+  "${platform_features[@]}"; do
   read -r package feature <<< "$planted"
+  if [[ $package == cerebellum-linux ]]; then
+    printf '%s\n' x86_64-unknown-linux-gnu > "$scratch/release-host"
+  fi
   plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
   expected="$package has the feature $feature, which must not ship"
   release_arguments=(--check-features)
@@ -740,10 +767,14 @@ for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions mod
   release_arguments=(--output-dir "$scratch/review-output")
   expect_release "$planted in a release" 1 "$expected" '-vV tree'
   unplant
+  rm -f "$scratch/release-host"
 done
 release_arguments=(--check-features)
 plant 's|^test-support = .*|default = ["test-support"]\ntest-support = []|'
 expect_release "cerebellum's own test-support" 1 'cerebellum has the feature test-support, which must not ship' '-vV tree'
+unplant
+plant 's|^test-observer = .*|default = ["test-observer"]\ntest-observer = []|'
+expect_release "cerebellum's own test-observer" 1 'cerebellum has the feature test-observer, which must not ship' '-vV tree'
 unplant
 plant 's|^\[dev-dependencies\]|[build-dependencies]\ncerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }\n\n&|'
 expect_release 'a test feature for a build script alone' 1 'cerebellum-core has the feature test-support, which must not ship' '-vV tree'
@@ -778,8 +809,8 @@ PATH="$release_path" rustc --edition=2021 "$scratch/test-inputs.rs" -o "$scratch
 test_inputs=()
 while IFS= read -r line; do test_inputs+=("$line"); done < <("$scratch/test-inputs")
 checks=$((checks + 1))
-if [[ ${#test_inputs[@]} != 18 || $(printf '%s\n' "${test_inputs[@]}" | sort -u | grep -c .) != 18 ]]; then
-  printf 'Expected the 18 approved test values of review keys, got %s:\n%s\n' \
+if [[ ${#test_inputs[@]} != 20 || $(printf '%s\n' "${test_inputs[@]}" | sort -u | grep -c .) != 20 ]]; then
+  printf 'Expected the 20 approved test values of review keys, got %s:\n%s\n' \
     "${#test_inputs[@]}" "${test_inputs[*]}" >&2
   failures=$((failures + 1))
 fi

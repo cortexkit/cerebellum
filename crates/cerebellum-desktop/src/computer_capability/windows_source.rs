@@ -58,7 +58,7 @@ impl<B, D> ComputerPlane<B, D>
 where
     D: PlatformDriver + 'static,
 {
-    pub(crate) fn configure_windows_desktop(
+    pub fn configure_windows_desktop(
         &mut self,
         permissions: cerebellum_computer::platform::PermissionLivenessReport,
         launch_admitted: bool,

@@ -358,6 +358,11 @@
       ]
     },
     {
+      "code": "records_not_moved",
+      "group": "disk",
+      "about": "The record of recent actions on this computer can't be read or moved, so nothing is brought back from a backup, and everything stays as it is. The person can check that the disk isn't full, restart Browser and Computer Use and try again."
+    },
+    {
       "code": "reminders_missing",
       "group": "not_found",
       "about": "Linux only: there's no task list on this computer that could be read. The person can install Evolution and add one."
@@ -1633,6 +1638,11 @@
       "code": "opened_after_sign_in",
       "as": "label",
       "about": "In front of the page that is opened as the person once they have signed in, to see whether the login works."
+    },
+    {
+      "code": "organizer_turn_on_read_only",
+      "as": "sentence",
+      "about": "On the permission card that turns on a personal store which also has change operations."
     },
     {
       "code": "original_email",

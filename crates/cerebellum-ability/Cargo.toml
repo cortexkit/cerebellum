@@ -1,12 +1,11 @@
 [package]
 name = "cerebellum-ability"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 publish = false
 description = "Platform-neutral personal-data ability contracts and normalization"
-# Cargo would run a new build.rs here by itself, so this crate says it has none.
-build = false
+build = "build.rs"
 
 [dependencies]
 serde = { workspace = true }

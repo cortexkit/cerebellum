@@ -17,6 +17,8 @@ use cerebellum_computer::platform::{
     PermissionLiveness, PermissionLivenessReport, PermissionProbeResult, PermissionService,
     ProcessGrant, TargetResolution,
 };
+#[cfg(any(target_os = "macos", windows))]
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use subc_protocol::session::OperatorConfirmRequest;
 

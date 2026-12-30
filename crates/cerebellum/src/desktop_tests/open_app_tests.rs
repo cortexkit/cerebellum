@@ -6,6 +6,9 @@ use super::*;
 use cerebellum_computer::app_state::source::{InstalledApp, OpenAppError};
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
+use cerebellum_desktop::for_tests::open_app::{
+    flush_launch_history, launch_history_at, stalled_launch_history, usual_launch_ready_ms,
+};
 use std::time::Duration;
 use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
 
@@ -95,9 +98,7 @@ async fn wire(planes: &crate::Planes, action: &str, arguments: Value) -> (Value,
 }
 
 async fn flush_history(planes: &crate::Planes) {
-    launch_history_for(planes.computer.as_ref().unwrap())
-        .flush_for_test()
-        .await;
+    flush_launch_history(launch_history_for(planes.computer.as_ref().unwrap())).await;
 }
 
 async fn wire_with_decision(
@@ -1359,7 +1360,7 @@ async fn open_app_launch_failure_has_platform_remedy() {
 #[tokio::test]
 async fn open_app_replies_while_the_readiness_writer_is_stalled() {
     let (history, release) =
-        crate::open_app_history::LaunchHistory::in_memory().with_stalled_writer_for_test();
+        stalled_launch_history(crate::open_app_history::LaunchHistory::in_memory());
     let (planes, desk, _) = rig_with_history(false, history);
     desk.state().opened.first_window_ms = Some(30_000);
 
@@ -1373,13 +1374,12 @@ async fn open_app_replies_while_the_readiness_writer_is_stalled() {
     assert_eq!(reply["outcome"], "launched", "{reply}");
     assert_eq!(desk.state().opens.len(), 1);
     flush_history(&planes).await;
-    let app = crate::open_app_history::AppKey::verified(
+    let usual_ready_ms = usual_launch_ready_ms(
+        launch_history_for(planes.computer.as_ref().unwrap()),
         "com.apple.Safari",
         &support::team_identity(support::FIXTURE_TEAM),
-    )
-    .unwrap();
-    let advice = launch_history_for(planes.computer.as_ref().unwrap()).advice(&app);
-    assert_eq!(advice.usual_ready_ms, Some(30_000));
+    );
+    assert_eq!(usual_ready_ms, Some(30_000));
 }
 
 #[tokio::test]
@@ -1459,10 +1459,7 @@ async fn open_app_history_real_recording_path_excludes_planted_display_text_and_
         crate::wall_clock_ms()
     ));
     let path = root.join("launches.json");
-    let (planes, desk, _) = rig_with_history(
-        false,
-        crate::open_app_history::LaunchHistory::at(path.clone()),
-    );
+    let (planes, desk, _) = rig_with_history(false, launch_history_at(path.clone()));
     {
         let mut state = desk.state();
         state.installed.apps[0].name = format!("Editor-{SECRET}");
@@ -1513,10 +1510,7 @@ async fn open_app_history_read_and_write_failures_never_block_or_surface_on_wire
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("history.json");
     std::fs::write(&path, b"corrupt history").unwrap();
-    let (planes, desk, _) = rig_with_history(
-        false,
-        crate::open_app_history::LaunchHistory::at(path.clone()),
-    );
+    let (planes, desk, _) = rig_with_history(false, launch_history_at(path.clone()));
     let (reply, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(reply["outcome"], "launched", "{reply}");
     assert!(reply.get("usual_ready_ms").is_none());
@@ -1527,7 +1521,7 @@ async fn open_app_history_read_and_write_failures_never_block_or_surface_on_wire
     flush_history(&planes).await;
     assert_eq!(std::fs::read(&path).unwrap(), b"corrupt history");
     std::fs::remove_file(&path).unwrap();
-    let history = crate::open_app_history::LaunchHistory::at(path.clone());
+    let history = launch_history_at(path.clone());
     // A directory planted after load makes the first atomic replacement fail.
     std::fs::create_dir(&path).unwrap();
     let (planes, desk, _) = rig_with_history(false, history);
@@ -1554,10 +1548,7 @@ async fn open_app_refusals_do_not_create_or_replace_launch_history() {
         crate::wall_clock_ms()
     ));
     let path = root.join("history.json");
-    let (planes, desk, _) = rig_with_history(
-        false,
-        crate::open_app_history::LaunchHistory::at(path.clone()),
-    );
+    let (planes, desk, _) = rig_with_history(false, launch_history_at(path.clone()));
     let (refused, _) = wire(
         &planes,
         "open_app",
@@ -1588,10 +1579,7 @@ async fn open_app_refusals_do_not_create_or_replace_launch_history() {
         flush_history(&planes).await;
         assert_eq!(std::fs::read(&path).unwrap(), recorded);
     }
-    let (denied_planes, denied_desk, _) = rig_with_history(
-        false,
-        crate::open_app_history::LaunchHistory::at(path.clone()),
-    );
+    let (denied_planes, denied_desk, _) = rig_with_history(false, launch_history_at(path.clone()));
     let (denied, questions) = wire_with_decision(
         &denied_planes,
         "open_app",
@@ -1624,10 +1612,7 @@ async fn open_app_url_readmission_failure_is_not_a_launch_history_sample() {
         crate::wall_clock_ms()
     ));
     let path = root.join("history.json");
-    let (planes, desk, _) = rig_with_history(
-        false,
-        crate::open_app_history::LaunchHistory::at(path.clone()),
-    );
+    let (planes, desk, _) = rig_with_history(false, launch_history_at(path.clone()));
     let (ready, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(ready["outcome"], "launched", "{ready}");
     flush_history(&planes).await;

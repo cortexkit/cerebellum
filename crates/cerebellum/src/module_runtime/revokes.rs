@@ -8,6 +8,7 @@ pub(crate) fn stores<'a>(
 ) -> Stores<'a> {
     Stores {
         agents: management.agent_grants(),
+        abilities: management.abilities.ability_grants.as_deref(),
         mail: &management.abilities.email_rules,
         computers: management.apps.computer_grants(),
         lease_clock,
@@ -102,11 +103,12 @@ pub(crate) mod test_feed {
     }
 }
 
-#[cfg(all(test, app_commands_reviewed))]
+#[cfg(test)]
 pub(crate) mod mail_test_feed {
     use super::{stores, Planes};
     use crate::grant_revokes::mail_test_feed;
 
+    #[cfg(app_commands_reviewed)]
     pub(crate) async fn revoke(planes: &Planes, rule_id: &str) -> serde_json::Value {
         mail_test_feed::revoke(stores(&planes.management, &planes.lease_clock), rule_id).await
     }

@@ -796,7 +796,7 @@ desktop_check > /dev/null 2>&1
 expect_fresh 'desktop build before the review copy driver changes' desktop_check
 driver=$(CEREBELLUM_REVIEW_COPY_DRIVER=agent_00112233 desktop_check --message-format=json)
 if ! jq -e 'select(.reason == "build-script-executed") |
-    select(any(.env[]; . == ["CEREBELLUM_BUILD_REVIEW_COPY_DRIVER", "agent_00112233"]))' \
+    select(.env | map(. == ["CEREBELLUM_BUILD_REVIEW_COPY_DRIVER", "agent_00112233"]) | any)' \
     <<< "$driver" > /dev/null; then
   printf 'FAIL a warm desktop build did not bind the new review copy driver\n' >&2
   failures=$((failures + 1))

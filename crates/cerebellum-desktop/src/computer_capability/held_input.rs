@@ -519,7 +519,7 @@ impl BookedKeys {
     /// What to run when the session was unlocked, or when another desktop or
     /// window came to the front. It never blocks.
     #[cfg(any(windows, test))]
-    pub(crate) fn waker(&self) -> impl Fn() + Send + Sync + 'static {
+    pub fn waker(&self) -> impl Fn() + Send + Sync + 'static {
         let held = Arc::clone(&self.held);
         move || held.wake.notify_one()
     }
@@ -528,7 +528,7 @@ impl BookedKeys {
     /// key whose state can't be read, as on a locked screen, stays booked until
     /// the next wake; unlocking causes one.
     #[cfg(any(windows, test))]
-    pub(crate) async fn release_whenever_woken(self) {
+    pub async fn release_whenever_woken(self) {
         loop {
             self.held.wake.notified().await;
             self.release_until(None).await;
@@ -542,7 +542,7 @@ where
     D: PlatformDriver + 'static,
 {
     /// This plane's bookings, for whoever releases them outside a call.
-    pub(crate) fn booked_keys(&self) -> BookedKeys {
+    pub fn booked_keys(&self) -> BookedKeys {
         let make_driver = Arc::clone(&self.make_synthetic_driver);
         BookedKeys::new(Arc::clone(&self.held_input), move |press| {
             release_booked_one(press, &mut make_driver())

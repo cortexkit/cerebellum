@@ -15,6 +15,10 @@ const JOURNAL: &str = "a journal says what was done";
 const GRANTS: &str = "AgentGrants::remove_agent";
 
 const FORMATS: &[(&str, Then)] = &[
+    (
+        "ability-changes",
+        Removed("AbilityGrants::remove_changes_of"),
+    ),
     ("ability-grants", Removed("AbilityGrants::remove_agent")),
     (
         "ability-install-applied",

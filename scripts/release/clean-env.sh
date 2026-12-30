@@ -39,6 +39,8 @@ readonly ATTESTATIONS=(
   CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
   # Built-in macOS readers; leave unset until the review is issued.
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
+  # Changes by those readers' abilities; leave unset until the review is issued.
+  CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION
   # App commands (Mail drafts and send); leave unset until the review is issued.
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
   CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION

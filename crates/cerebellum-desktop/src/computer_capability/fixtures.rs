@@ -90,6 +90,32 @@ pub fn withholding_detail(stage: image_withholding::ImageWithholding) -> Value {
 }
 
 #[cfg(windows)]
+pub fn wire_dispatch_is_scripted<B, D>(plane: &ComputerPlane<B, D>) -> bool {
+    plane.wire_dispatch_for_test
+}
+
+#[cfg(windows)]
+pub fn takeover_pointer_fronting_is_admitted<B, D>(plane: &ComputerPlane<B, D>) -> bool {
+    plane.takeover_pointer_fronting_admitted
+}
+
+#[cfg(windows)]
+pub fn pretend_windows_background_restore_is_admitted<B, D>(
+    plane: &mut ComputerPlane<B, D>,
+    admitted: bool,
+) {
+    plane.windows_background_restore_admitted = admitted;
+}
+
+#[cfg(windows)]
+pub fn make_scripted_driver<B, D>(
+    plane: &mut ComputerPlane<B, D>,
+    make: impl Fn() -> D + Send + Sync + 'static,
+) {
+    plane.make_synthetic_driver = Arc::new(make);
+}
+
+#[cfg(windows)]
 pub fn read_native_app_state<B, D>(
     plane: &ComputerPlane<B, D>,
     grant: &ProcessGrant,

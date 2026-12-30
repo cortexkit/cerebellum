@@ -67,7 +67,7 @@ fn fixture_with(
     f
 }
 
-fn grant_frame(corr: u64, params: &Value) -> Frame {
+pub(super) fn grant_frame(corr: u64, params: &Value) -> Frame {
     Frame::build(
         FrameType::Request,
         crate::control_flags(),
@@ -79,14 +79,14 @@ fn grant_frame(corr: u64, params: &Value) -> Frame {
     .unwrap()
 }
 
-async fn start(f: &Fixture, writer: &mpsc::Sender<Frame>, corr: u64, params: &Value) {
+pub(super) async fn start(f: &Fixture, writer: &mpsc::Sender<Frame>, corr: u64, params: &Value) {
     crate::handle_frame(grant_frame(corr, params), writer, &f.planes)
         .await
         .unwrap();
 }
 
 /// The reply without its causes, which the recorded samples check.
-async fn reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
+pub(super) async fn reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
     let reply = whole_reply(outgoing, corr).await;
     assert!(outgoing.try_recv().is_err(), "unexpected extra frame");
     without_causes(reply)
@@ -129,7 +129,7 @@ fn rows(f: &Fixture, abilities: &[&str]) -> Vec<bool> {
         .collect()
 }
 
-fn notices(f: &Fixture) -> Vec<Value> {
+pub(super) fn notices(f: &Fixture) -> Vec<Value> {
     f.planes.calls.events.drain_queued_access_changes()
 }
 
@@ -506,9 +506,8 @@ async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_s
     mark_withdrawn(&catalog, AGENT);
     fail_marker_writes(&catalog);
     let params = items(&f, &picks).await;
+    // The same choices once more need no confirmation.
     start(&f, &writer, 9, &params).await;
-    let check = confirmation(&mut outgoing, summary).await;
-    allow(&f, check);
     assert_eq!(reply(&mut outgoing, 9).await, granted_reply);
     assert_eq!(rows(&f, &order), [true; 3]);
     assert_eq!(notices(&f), order.map(granted));

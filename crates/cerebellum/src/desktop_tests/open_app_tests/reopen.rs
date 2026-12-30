@@ -122,10 +122,7 @@ async fn running_app_that_does_not_open_a_window_gives_the_model_a_remedy() {
 async fn plain_running_app_reopen_wait_does_not_enter_launch_history() {
     let root = std::env::temp_dir().join(format!("ck-reopen-history-{}", std::process::id()));
     let path = root.join("history.json");
-    let (planes, desk, _) = rig_with_history(
-        false,
-        crate::open_app_history::LaunchHistory::at(path.clone()),
-    );
+    let (planes, desk, _) = rig_with_history(false, launch_history_at(path.clone()));
     let (cold, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(cold["outcome"], "launched", "{cold}");
     flush_history(&planes).await;

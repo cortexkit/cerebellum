@@ -380,7 +380,7 @@ impl LaunchHistory {
         Self::with_document(document, Some(path), floor, production)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(desktop_fixtures, any(target_os = "macos", windows))))]
     pub(crate) fn at(path: PathBuf) -> Self {
         Self::open(path, false)
     }
@@ -527,6 +527,33 @@ impl LaunchHistory {
             self.note_write_failure();
         }
         saved
+    }
+}
+
+#[cfg(all(any(test, desktop_fixtures), any(target_os = "macos", windows)))]
+pub(crate) mod fixtures {
+    use super::*;
+
+    pub fn launch_history_at(path: PathBuf) -> LaunchHistory {
+        LaunchHistory::at(path)
+    }
+
+    pub fn stalled_launch_history(history: LaunchHistory) -> (LaunchHistory, mpsc::Sender<()>) {
+        history.with_stalled_writer_for_test()
+    }
+
+    pub async fn flush_launch_history(history: &LaunchHistory) {
+        history.flush_for_test().await;
+    }
+
+    pub fn usual_launch_ready_ms(
+        history: &LaunchHistory,
+        bundle: &str,
+        identity: &AppIdentity,
+    ) -> Option<u64> {
+        history
+            .advice(&AppKey::verified(bundle, identity).unwrap())
+            .usual_ready_ms
     }
 }
 

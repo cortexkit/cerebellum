@@ -181,14 +181,14 @@ async fn a_forged_display_name_selects_another_package_but_grants_it_nothing() {
 /// identity and card name that the test above uses.
 #[cfg(windows)]
 fn assert_name_resolves_to(package: &Principal, need: &GrantNeed) {
-    use crate::computer_capability::windows_identity::{
-        app_identity, card_name, provenance, resolve_in_inventory,
-    };
     use cerebellum_computer::platform::windows::identity::{
         packaged::SIGNATURE_KIND_STORE, IdentityInventory, LiveIdentity, PackagePublisher,
         RunningIdentity,
     };
     use cerebellum_computer::platform::TargetResolution;
+    use cerebellum_desktop::for_tests::windows_identity::{
+        app_identity, card_name, provenance, resolve_in_inventory,
+    };
 
     let live = LiveIdentity {
         principal: package.clone(),

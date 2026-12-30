@@ -86,6 +86,11 @@ pub(super) async fn grant(f: &Fixture, corr: u64, mut params: Value) -> Value {
     without_causes(grant::whole_reply(&mut outgoing, corr).await)
 }
 
+async fn withdraw(f: &Fixture, mut params: Value) -> Value {
+    params["agent_id"] = json!(AGENT);
+    super::organizer_saves::unasked(f, &params).await
+}
+
 fn labels(f: &Fixture) -> Vec<String> {
     pending(f)
         .iter()
@@ -149,7 +154,7 @@ async fn unchanged_reordered_picks_create_no_press_file() {
     let f = choices_fixture();
     f.seed(true, &["kept", "work"]);
     let picks = choose(&f, ABILITY, &["Work", "Family"]).await;
-    assert_eq!(grant(&f, 20, picks).await["result"]["state"], "granted");
+    assert_eq!(withdraw(&f, picks).await["result"]["state"], "granted");
     assert!(pending(&f).is_empty());
     assert!(!f
         .home
@@ -333,7 +338,7 @@ async fn messages_reductions_send_chat_counts_or_all_chats_without_contact_data(
         };
         assert_eq!(labels(&f), [initial]);
         let picks = choose_options(&f, MESSAGES, &[KEPT], by_address).await;
-        assert_eq!(grant(&f, 21, picks).await["result"]["state"], "granted");
+        assert_eq!(withdraw(&f, picks).await["result"]["state"], "granted");
         let bytes = queue_bytes(&f);
         let body = sent_reduction(&f, MESSAGES, label).await;
         for secret in [NAME, KEPT, FIRST, SECOND, THIRD] {
@@ -485,28 +490,17 @@ async fn switching_off_reports_the_title_once_and_never_claims_an_earlier_check(
 }
 
 #[tokio::test]
-async fn fewer_calendar_picks_name_only_removed_picks_including_a_count_for_missing_options() {
-    for (before, picked, expected) in [
-        (
-            &["kept", "work", "home"][..],
-            &["Family"][..],
-            "Calendar: Work and Home",
-        ),
-        (
-            &["kept", "work", "lost"][..],
-            &["Family"][..],
-            "Calendar: Work and 1 more",
-        ),
-        (
-            &["kept", "lost", "also-lost"][..],
-            &["Family"][..],
-            "Calendar: 2 calendars",
-        ),
+async fn a_calendar_withdrawal_counts_removed_picks_even_without_their_names() {
+    for before in [
+        ["kept", "work", "home"],
+        ["kept", "work", "lost"],
+        ["kept", "lost", "also-lost"],
     ] {
         let f = choices_fixture();
-        f.seed(true, before);
-        let picked = choose(&f, ABILITY, picked).await;
-        assert_eq!(grant(&f, 20, picked).await["result"]["state"], "granted");
+        f.seed(true, &before);
+        let picked = choose(&f, ABILITY, &["Family"]).await;
+        assert_eq!(withdraw(&f, picked).await["result"]["state"], "granted");
+        let expected = "Calendar: 2 calendars";
         assert_eq!(labels(&f), [expected]);
         let report = &pending(&f)[0];
         assert_eq!(report["pressed"], "ability_reduced");
@@ -515,6 +509,26 @@ async fn fewer_calendar_picks_name_only_removed_picks_including_a_count_for_miss
             json!({"place":"this_computer","verified":true})
         );
         sent_reduction(&f, ABILITY, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_save_that_enables_changes_can_name_calendar_or_reminder_picks_it_removes() {
+    for (ability, expected) in [
+        (ABILITY, "Calendar: Work and 1 more"),
+        (grant_items::REMINDERS, "Reminders: Work and 1 more"),
+    ] {
+        let f = super::organizer_saves::rig_on(
+            choices_fixture(),
+            Platform::Linux,
+            &[(ability, &["kept", "work", "lost"], false)],
+        );
+        let mut picked = choose(&f, ability, &["Family"]).await;
+        picked["changes"] = json!(true);
+        let reply = grant(&f, 20, picked).await;
+        assert_eq!(reply["result"]["changes"], true, "{reply}");
+        assert_eq!(labels(&f), [expected]);
+        sent_reduction(&f, ability, expected).await;
     }
 }
 
@@ -551,7 +565,7 @@ async fn dropping_the_right_to_act_is_reported_with_unchanged_picks() {
         .clone();
     f.set_bytes(&serde_json::to_vec(&json!({"format":format,"rows":[before]})).unwrap());
     let picks = choose(&f, ABILITY, &["Family"]).await;
-    assert_eq!(grant(&f, 20, picks).await["result"]["state"], "granted");
+    assert_eq!(withdraw(&f, picks).await["result"]["state"], "granted");
     assert_eq!(labels(&f), ["Calendar: Press, fill and type"]);
 }
 
@@ -575,7 +589,7 @@ async fn a_batch_groups_all_narrowed_abilities_in_one_removal_in_request_order()
     let first = choose(&f, ABILITY, &["Family"]).await;
     let second = choose(&f, reminders, &["Family"]).await;
     assert_eq!(
-        grant(&f, 21, json!({"items":[second, first]})).await["result"]["items"]
+        withdraw(&f, json!({"items":[second, first]})).await["result"]["items"]
             .as_array()
             .unwrap()
             .len(),
@@ -603,7 +617,10 @@ async fn a_batch_groups_all_narrowed_abilities_in_one_removal_in_request_order()
             removed,
             "ability_reduced",
             "removed_at_ms",
-            &[(reminders, "Reminders: Home"), (ABILITY, "Calendar: Work")]
+            &[
+                (reminders, "Reminders: 1 reminder list"),
+                (ABILITY, "Calendar: 1 calendar")
+            ]
         )
     );
 }
