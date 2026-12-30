@@ -24,12 +24,14 @@ const RPM: &str = "/usr/bin/rpm";
 #[derive(Debug, Default)]
 pub(super) struct Database {
     dpkg: Option<DpkgIndex>,
+    rpm_desktop: Option<rpm_reader::DesktopPaths>,
 }
 
 #[derive(Debug)]
 struct DpkgIndex {
     stamp: ImageKey,
     paths: HashMap<PathBuf, Vec<String>>,
+    desktop_paths: HashMap<String, Vec<PathBuf>>,
 }
 
 /// The recorded and observed checksums for a package-owned file.
@@ -189,12 +191,7 @@ impl Database {
         let bytes = inventory.read_status()?;
         let status = DpkgStatus::read(&bytes)?;
         let info = Path::new(DPKG).join("info");
-        let stamp = inventory.info_stamp;
-        if self.dpkg.as_ref().is_none_or(|index| index.stamp != stamp) {
-            self.dpkg =
-                Some(DpkgIndex::read(&inventory.info, stamp).map_err(|_| AppIdentityUnproven)?);
-        }
-        let index = self.dpkg.as_ref().ok_or(AppIdentityUnproven)?;
+        let index = self.dpkg_index(&inventory)?;
         let mut found: Option<PackageFile> = None;
         for candidate in candidates {
             for package in index.paths.get(candidate).into_iter().flatten() {
@@ -234,11 +231,42 @@ impl Database {
         inventory.check_current(root)?;
         Ok(found)
     }
+
+    fn dpkg_index(&mut self, inventory: &DpkgInventory) -> Result<&DpkgIndex, Refusal> {
+        let stamp = inventory.info_stamp;
+        if self.dpkg.as_ref().is_none_or(|index| index.stamp != stamp) {
+            self.dpkg =
+                Some(DpkgIndex::read(&inventory.info, stamp).map_err(|_| AppIdentityUnproven)?);
+        }
+        self.dpkg.as_ref().ok_or(AppIdentityUnproven)
+    }
+
+    /// Shortlist desktop entries by package name. The index is not evidence
+    /// of current ownership; the selected files still need their own proof.
+    pub(super) fn dpkg_desktop_paths(
+        &mut self,
+        root: &File,
+        name: &str,
+    ) -> Result<Vec<PathBuf>, Refusal> {
+        let Some(inventory) = DpkgInventory::open(root)? else {
+            self.dpkg = None;
+            return Ok(Vec::new());
+        };
+        let paths = self
+            .dpkg_index(&inventory)?
+            .desktop_paths
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        inventory.check_current(root)?;
+        Ok(paths)
+    }
 }
 
 impl DpkgIndex {
     fn read(dir: &File, stamp: ImageKey) -> io::Result<Self> {
         let mut paths = HashMap::<PathBuf, Vec<String>>::new();
+        let mut desktop_paths = HashMap::<String, Vec<PathBuf>>::new();
         for entry in fs::read_dir(fd_path(dir))? {
             let name = entry?.file_name();
             let Some(stem) = name.as_encoded_bytes().strip_suffix(b".list") else {
@@ -261,16 +289,24 @@ impl DpkgIndex {
                 if !line.starts_with(b"/") {
                     return Err(invalid());
                 }
-                paths
-                    .entry(PathBuf::from(OsStr::from_bytes(line)))
-                    .or_default()
-                    .push(package.to_owned());
+                let path = PathBuf::from(OsStr::from_bytes(line));
+                if path.extension().is_some_and(|ext| ext == "desktop") {
+                    desktop_paths
+                        .entry(name_part.to_ascii_lowercase())
+                        .or_default()
+                        .push(path.clone());
+                }
+                paths.entry(path).or_default().push(package.to_owned());
             }
         }
         if image_key(&dir.metadata()?) != stamp {
             return Err(invalid());
         }
-        Ok(Self { stamp, paths })
+        Ok(Self {
+            stamp,
+            paths,
+            desktop_paths,
+        })
     }
 }
 
@@ -295,7 +331,7 @@ fn merge_record(found: &mut Option<PackageFile>, record: PackageFile) -> Result<
     Ok(())
 }
 
-fn package_name(name: &str) -> bool {
+pub(super) fn package_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -1476,6 +1512,28 @@ mod tests {
         .unwrap_or_else(|cause| panic!("reading the native fixture RPM record: {cause}"))
         .expect("rpm exited 0 with empty stderr, but the populated fixture database did not list /mnt/ck-fixture/proof");
         assert_eq!(record.name, "ck-fixture");
+        assert_eq!(
+            query_rpm(
+                &root,
+                system_db,
+                RpmQuery::InstalledNames,
+                Instant::now() + RPM_QUERY_LIMIT
+            )
+            .unwrap()
+            .unwrap(),
+            b"ck-fixture\n"
+        );
+        assert_eq!(
+            query_rpm(
+                &root,
+                system_db,
+                RpmQuery::DesktopPaths("ck-fixture"),
+                Instant::now() + RPM_QUERY_LIMIT
+            )
+            .unwrap()
+            .unwrap(),
+            b"'/mnt/ck-fixture/proof'\n"
+        );
         assert_eq!(record.algorithm, Algorithm::Sha256);
         assert_eq!(
             record.sum,

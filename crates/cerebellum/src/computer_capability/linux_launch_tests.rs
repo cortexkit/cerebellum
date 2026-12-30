@@ -580,6 +580,7 @@ async fn native_open_app_checks_package_grant_scope_lock_and_release() {
     assert!(Path::new(MARKER).exists());
     rig.reaped().await;
     fs::remove_file(MARKER).unwrap();
+    verified_launch_names(&mut rig).await;
 
     for (mode, reason) in [
         (LOCK, "screen_locked"),
@@ -643,6 +644,60 @@ async fn native_open_app_checks_package_grant_scope_lock_and_release() {
         .unwrap();
 }
 
+async fn verified_launch_names(rig: &mut Rig) {
+    let subject = format!("dpkg:{PROGRAM_PACKAGE}");
+    for open_by in ["LAUNCH FIXTURE", "CK-LAUNCH-PROGRAM"] {
+        let opened = rig.no_question(open_by).await;
+        assert_eq!(
+            opened["outcome"], "launched_no_window",
+            "{open_by}: {opened}"
+        );
+        let pid = rig.stopped_pid.load(Ordering::Acquire);
+        let reader = IdentityReader::new().unwrap();
+        let proof = reader.prove(pid).unwrap();
+        assert_eq!(proof.subject, subject);
+        let names = desktop_entry::DiscoveryCache::default()
+            .running_names(
+                &reader,
+                &desktop().environment,
+                &[&proof],
+                &|| false,
+                semantic::launch::program_from_readings,
+            )
+            .unwrap();
+        let apps = [semantic::Application {
+            name: "claimed-by-the-app".into(),
+            pid,
+            proof: Ok(proof),
+            grant: Some(ProcessGrant {
+                pid,
+                bundle_identity: subject.clone(),
+                process_generation_evidence: "fixture".into(),
+            }),
+        }];
+        for read_by in [
+            "Launch Fixture",
+            PROGRAM_PACKAGE,
+            "org.example.Fixture.desktop",
+            &subject,
+        ] {
+            let (_, grant) = select_inventory_app(&apps, &names, read_by)
+                .unwrap()
+                .unwrap();
+            assert_eq!(grant.pid, pid, "open by {open_by}, read by {read_by}");
+        }
+        for read_by in ["Launch", "claimed-by-the-app"] {
+            assert!(select_inventory_app(&apps, &names, read_by)
+                .unwrap()
+                .is_none());
+        }
+        rig.reaped().await;
+        fs::remove_file(MARKER).unwrap();
+    }
+    let partial = rig.no_question("Launch").await;
+    assert_eq!(partial["outcome"], "no_installed_app_named", "{partial}");
+}
+
 async fn entry_refusals(rig: &mut Rig, working: &str) {
     set_exec(working);
     let not_installed = rig.no_question("No Such App").await;
@@ -664,11 +719,55 @@ async fn entry_refusals(rig: &mut Rig, working: &str) {
         snapshot.is_ok(),
         "NoDisplay helper must not count in a subject match"
     );
-    fs::write(HELPER, entry_text(working)).unwrap();
+    fs::write(HELPER, entry_text("true")).unwrap();
     update_app_package(&[ENTRY, HELPER]);
     let ambiguous = rig.no_question("Launch Fixture").await;
     assert_eq!(ambiguous["outcome"], "ambiguous_app", "{ambiguous}");
+    let package_ambiguous = rig.no_question(PROGRAM_PACKAGE).await;
+    assert_eq!(
+        package_ambiguous["outcome"], "ambiguous_app",
+        "{package_ambiguous}"
+    );
+    let ids = ["helper.desktop", "org.example.Fixture.desktop"];
+    for id in ids {
+        assert!(package_ambiguous["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate["bundle_identity"] == id));
+        assert!(
+            desktop_entry::resolve(
+                &IdentityReader::new().unwrap(),
+                &desktop().environment,
+                id,
+                &|| false,
+                semantic::launch::program_from_readings,
+            )
+            .is_ok(),
+            "retry ID {id} did not resolve"
+        );
+    }
+    let other_program = "/mnt/ck-launch-fixture/other-program";
+    fs::copy(PROGRAM, other_program).unwrap();
+    fs::write(HELPER, entry_text(other_program)).unwrap();
+    update_app_package(&[ENTRY]);
+    update_package(
+        WRAPPER_PACKAGE,
+        &[
+            HELPER,
+            other_program,
+            WRAPPER_ALIAS,
+            "/usr/bin/env",
+            "/bin/dash",
+        ],
+    );
+    let same_name = rig.no_question("Launch Fixture").await;
+    assert_eq!(same_name["outcome"], "ambiguous_app", "{same_name}");
     fs::remove_file(HELPER).unwrap();
+    update_package(
+        WRAPPER_PACKAGE,
+        &[WRAPPER_ALIAS, "/usr/bin/env", "/bin/dash"],
+    );
 
     let wrapper = "/mnt/ck-launch-fixture/wrapper";
     let unowned = "/mnt/ck-launch-fixture/unowned";

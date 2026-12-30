@@ -7,11 +7,14 @@ use std::sync::Arc;
 
 #[path = "desktop_entry/discovery.rs"]
 mod discovery;
+#[path = "desktop_entry/names.rs"]
+mod names;
 #[path = "desktop_entry/system_helper.rs"]
 mod system_helper;
 
 pub use discovery::DiscoveryCache;
 use discovery::{CachedScan, Capture, DesktopFiles, ParsedEntry};
+pub use names::{AppNames, DesktopName, TargetMatch};
 
 const ENTRY_LIMIT: u64 = 1024 * 1024;
 // Count all directory entries, not just launchable files: nested directories
@@ -22,11 +25,11 @@ const DISCOVERY_ENTRIES: usize = 4096;
 const DISCOVERY_BYTES: u64 = 16 * 1024 * 1024;
 const INCOMPLETE_SCAN: LaunchRefusal = LaunchRefusal::Identity(AppIdentityUnproven);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LaunchRefusal {
     Unsupported,
     Identity(Refusal),
-    Ambiguous,
+    Ambiguous(Vec<DesktopName>),
     NotInstalled,
 }
 
@@ -35,7 +38,7 @@ impl LaunchRefusal {
         match self {
             Self::Unsupported => "launch_entry_unsupported",
             Self::Identity(reason) => reason.reason(),
-            Self::Ambiguous => "ambiguous_app",
+            Self::Ambiguous(_) => "ambiguous_app",
             Self::NotInstalled => "no_installed_app_named",
         }
     }
@@ -123,7 +126,7 @@ pub type ProgramPolicy = fn(ProgramReader<'_>, &ExecArguments) -> Result<Program
 /// A consent answer is for one resolved entry and one program. Hold both
 /// original descriptors so unlinking their paths cannot recycle their inodes.
 pub struct Snapshot {
-    name: String,
+    name: DesktopName,
     entry_path: PathBuf,
     entry_key: ImageKey,
     entry_sha256: sha2::digest::Output<Sha256>,
@@ -135,7 +138,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn name(&self) -> &str {
-        &self.name
+        &self.name.name
     }
     pub fn subject(&self) -> &str {
         &self.program.subject
@@ -279,11 +282,227 @@ fn resolve_at(
     scan: &mut Scan<'_>,
     program_policy: ProgramPolicy,
 ) -> Result<Snapshot, LaunchRefusal> {
-    let qualified = is_subject(target);
+    let subject = target.to_ascii_lowercase();
+    let qualified = is_subject(&subject);
+    let package_paths = match subject.split_once(':') {
+        Some((scheme @ ("dpkg" | "rpm"), name)) => package_paths(reader, root, Some(scheme), name),
+        None => package_paths(reader, root, None, &subject),
+        _ => HashSet::new(),
+    };
+    let mut matched = LaunchMatches::default();
+    let mut problem = None;
+    scan_entries(root, env, scan, Some(target), |candidate, scan| {
+        let direct = (!qualified)
+            .then(|| names::desktop_match(candidate.id, candidate.parsed.name.as_deref(), target))
+            .flatten();
+        if direct.is_none() && !package_paths.contains(candidate.path) {
+            return Ok(());
+        }
+        let (entry, name) = candidate.read(scan)?;
+        match scan.proof(|| snapshot(reader, root, entry, name, program_policy))? {
+            Ok(snapshot) => {
+                let aliases = AppNames {
+                    subject: snapshot.subject(),
+                    desktop: std::slice::from_ref(&snapshot.name),
+                };
+                if let Some(rank) = aliases.matches(target) {
+                    matched.add(rank, snapshot);
+                }
+            }
+            Err(reason) => {
+                if let Some(rank) =
+                    direct.filter(|rank| problem.as_ref().is_none_or(|(prior, _)| rank > prior))
+                {
+                    problem = Some((rank, reason));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if let Some((_, reason)) =
+        problem.filter(|(rank, _)| matched.rank.is_none_or(|matched| *rank > matched))
+    {
+        return Err(reason);
+    }
+    matched.finish()
+}
+
+fn package_paths(
+    reader: &IdentityReader,
+    root: &File,
+    scheme: Option<&str>,
+    name: &str,
+) -> HashSet<PathBuf> {
+    if !packages::package_name(name) {
+        return HashSet::new();
+    }
+    let Ok(mut packages) = reader.packages.lock() else {
+        return HashSet::new();
+    };
+    let mut paths = HashSet::new();
+    if scheme != Some("rpm") {
+        paths.extend(packages.dpkg_desktop_paths(root, name).unwrap_or_default());
+    }
+    if scheme != Some("dpkg") {
+        paths.extend(
+            packages
+                .rpm_desktop_paths(root, name, |file, key, algorithm| {
+                    reader.digest(file, key, algorithm)
+                })
+                .unwrap_or_default(),
+        );
+    }
+    paths
+}
+
+#[derive(Default)]
+struct LaunchMatches {
+    rank: Option<TargetMatch>,
+    first: Option<Snapshot>,
+    candidates: Vec<DesktopName>,
+    programs: HashSet<LaunchKey>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct LaunchKey {
+    subject: String,
+    device: u64,
+    inode: u64,
+    path: PathBuf,
+    argv: Vec<OsString>,
+    has_field_codes: bool,
+}
+
+impl LaunchMatches {
+    fn add(&mut self, rank: TargetMatch, snapshot: Snapshot) {
+        let Some(current) = self.rank.filter(|current| *current >= rank) else {
+            *self = Self {
+                rank: Some(rank),
+                ..Self::default()
+            };
+            self.insert(snapshot);
+            return;
+        };
+        if current == rank {
+            self.insert(snapshot);
+        }
+    }
+
+    fn insert(&mut self, snapshot: Snapshot) {
+        // Different entries can supply different arguments to the same
+        // program. Do not pick one invocation on the caller's behalf.
+        let key = LaunchKey {
+            subject: snapshot.subject().to_owned(),
+            device: snapshot.program.key.dev,
+            inode: snapshot.program.key.ino,
+            path: snapshot.executable().to_owned(),
+            argv: snapshot.arguments().to_vec(),
+            has_field_codes: snapshot.arguments.has_field_codes,
+        };
+        if self.programs.insert(key) {
+            self.candidates.push(snapshot.name.clone());
+            if self.first.is_none() {
+                self.first = Some(snapshot);
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Snapshot, LaunchRefusal> {
+        if self.candidates.len() > 1 {
+            return Err(LaunchRefusal::Ambiguous(self.candidates));
+        }
+        self.first.ok_or(LaunchRefusal::NotInstalled)
+    }
+}
+
+fn running_names_at(
+    reader: &IdentityReader,
+    root: &File,
+    env: &Environment,
+    apps: &[&VerifiedApp],
+    scan: &mut Scan<'_>,
+    program_policy: ProgramPolicy,
+) -> Result<Vec<Vec<DesktopName>>, LaunchRefusal> {
+    let mut names = vec![Vec::new(); apps.len()];
+    let mut programs = HashMap::<_, Vec<usize>>::new();
+    for (index, app) in apps.iter().enumerate() {
+        if app.subject.starts_with("dpkg:") || app.subject.starts_with("rpm:") {
+            programs
+                .entry((app.exe_device, app.exe_inode))
+                .or_default()
+                .push(index);
+        }
+    }
+    if programs.is_empty() {
+        return Ok(names);
+    }
+    scan_entries(root, env, scan, None, |candidate, scan| {
+        let Some(exec) = &candidate.parsed.exec else {
+            return Ok(());
+        };
+        // Check the file before querying package records. Most installed
+        // entries are for programs that are not in the running inventory.
+        let path = program_path(root, exec);
+        let Ok(image) = walk(root, &path, true).and_then(|leaf| leaf.metadata()) else {
+            return Ok(());
+        };
+        let Some(indices) = programs.get(&(image.dev(), image.ino())) else {
+            return Ok(());
+        };
+        let (entry, name) = candidate.read(scan)?;
+        if let Ok(snapshot) = scan.proof(|| snapshot(reader, root, entry, name, program_policy))? {
+            for &index in indices {
+                let app = apps[index];
+                if snapshot.program.key.dev == app.exe_device
+                    && snapshot.program.key.ino == app.exe_inode
+                    && snapshot.subject() == app.subject
+                {
+                    names[index].push(snapshot.name.clone());
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+struct Candidate<'a> {
+    id: &'a str,
+    path: &'a Path,
+    parsed: ParsedEntry,
+    leaf: File,
+    entry: Option<Entry>,
+}
+
+impl Candidate<'_> {
+    fn read(self, scan: &mut Scan<'_>) -> Result<(Entry, DesktopName), LaunchRefusal> {
+        // A cache hit is a shortlist, not proof: reopen and reread the entry.
+        let entry = match self.entry {
+            Some(entry) => entry,
+            None => scan
+                .read_entry(self.path, &self.leaf)?
+                .filter(|entry| entry.key == self.parsed.key)
+                .ok_or(INCOMPLETE_SCAN)?,
+        };
+        Ok((
+            entry,
+            DesktopName {
+                name: self.parsed.name.unwrap_or_else(|| self.id.to_owned()),
+                id: self.id.to_owned(),
+            },
+        ))
+    }
+}
+
+fn scan_entries(
+    root: &File,
+    env: &Environment,
+    scan: &mut Scan<'_>,
+    launch_target: Option<&str>,
+    mut visit: impl FnMut(Candidate<'_>, &mut Scan<'_>) -> Result<(), LaunchRefusal>,
+) -> Result<(), LaunchRefusal> {
+    let target = launch_target.filter(|target| !is_subject(&target.to_ascii_lowercase()));
     let mut seen = HashSet::new();
-    let mut named = Vec::new();
-    let mut by_id = Vec::new();
-    let mut found = None;
     for data in data_dirs(env)
         .split(':')
         .map(Path::new)
@@ -306,13 +525,13 @@ fn resolve_at(
         for (id, path) in application_files(&applications, &directory, scan)?.iter() {
             scan.check()?;
             let id_match =
-                !qualified && (id == target || id.strip_suffix(".desktop") == Some(target));
+                target.is_some_and(|target| names::desktop_match(id, None, target).is_some());
             if export && id_match {
                 return Err(FlatpakApp.into());
             }
             let (leaf, protected_path) = match walk(root, path, true) {
                 Ok(leaf) => (leaf, true),
-                Err(_) if !qualified => {
+                Err(_) if target.is_some() => {
                     scan.check()?;
                     let Ok(leaf) = walk(root, path, false) else {
                         scan.capture = None;
@@ -340,13 +559,10 @@ fn resolve_at(
                     (parsed, Some(entry))
                 }
             };
-            let name_match = !qualified
-                && parsed
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(target));
             if export || parsed.flatpak {
-                if id_match || name_match {
+                if target.is_some_and(|target| {
+                    names::desktop_match(id, parsed.name.as_deref(), target).is_some()
+                }) {
                     return Err(FlatpakApp.into());
                 }
                 continue;
@@ -354,69 +570,21 @@ fn resolve_at(
             if !protected_path || !seen.insert(id.clone()) || parsed.hidden {
                 continue;
             }
-            if !(id_match || name_match || qualified) {
-                continue;
-            }
-            // Reopen/read a selected entry on a cache hit. The held file,
-            // bytes and every package/program check belong to this launch.
-            let entry = match entry {
-                Some(entry) => entry,
-                None => scan
-                    .read_entry(path, &leaf)?
-                    .filter(|entry| entry.key == parsed.key)
-                    .ok_or(INCOMPLETE_SCAN)?,
-            };
-            let name = parsed.name.unwrap_or_else(|| id.clone());
-            if id_match {
-                by_id.push((entry, name));
-            } else if name_match {
-                named.push((entry, name));
-            } else {
-                scan.check()?;
-                let candidate = snapshot(reader, root, entry, name, program_policy);
-                scan.check()?;
-                if let Ok(snapshot) = candidate {
-                    if snapshot.subject() == target && found.replace(snapshot).is_some() {
-                        return Err(LaunchRefusal::Ambiguous);
-                    }
-                }
-            }
-        }
-    }
-    if !by_id.is_empty() {
-        named = by_id;
-    }
-    finish_candidates(found, named, scan, |(entry, name)| {
-        snapshot(reader, root, entry, name, program_policy)
-    })
-}
-
-fn finish_candidates<C, S>(
-    mut found: Option<S>,
-    candidates: impl IntoIterator<Item = C>,
-    scan: &mut Scan<'_>,
-    mut prove: impl FnMut(C) -> Result<S, LaunchRefusal>,
-) -> Result<S, LaunchRefusal> {
-    let mut problem = None;
-    for candidate in candidates {
-        scan.check()?;
-        let candidate = prove(candidate);
-        scan.check()?;
-        match candidate {
-            Ok(snapshot) => {
-                if found.is_some() {
-                    return Err(LaunchRefusal::Ambiguous);
-                }
-                found = Some(snapshot);
-            }
-            Err(reason) => {
-                problem.get_or_insert(reason);
-            }
+            visit(
+                Candidate {
+                    id,
+                    path,
+                    parsed,
+                    leaf,
+                    entry,
+                },
+                scan,
+            )?;
         }
     }
     scan.check()?;
     scan.finished = true;
-    found.ok_or(problem.unwrap_or(LaunchRefusal::NotInstalled))
+    Ok(())
 }
 
 fn data_dirs(env: &Environment) -> &str {
@@ -456,6 +624,13 @@ impl<'a> Scan<'a> {
             return Err(INCOMPLETE_SCAN);
         }
         Ok(())
+    }
+
+    fn proof<T>(&self, read: impl FnOnce() -> T) -> Result<T, LaunchRefusal> {
+        self.check()?;
+        let result = read();
+        self.check()?;
+        Ok(result)
     }
 
     fn count_entry(&mut self) -> Result<(), LaunchRefusal> {
@@ -628,7 +803,7 @@ fn snapshot(
     reader: &IdentityReader,
     root: &File,
     mut entry: Entry,
-    name: String,
+    name: DesktopName,
     program_policy: ProgramPolicy,
 ) -> Result<Snapshot, LaunchRefusal> {
     let fields = fields(&entry.bytes);
@@ -638,18 +813,8 @@ fn snapshot(
     let exec = fields.get("Exec").map(|exec| exec_line(exec));
     let entry_subject = entry_subject(reader, root, &mut entry)?;
     let (path, arguments) = exec.ok_or(LaunchRefusal::Unsupported)??;
-    let read = |path| program_policy(ProgramReader::new(reader, root, path), &arguments);
-    let program = if path.is_absolute() {
-        read(&path)?
-    } else {
-        let usr = Path::new("/usr/bin").join(&path);
-        match walk(root, &usr, true) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                read(&Path::new("/bin").join(path))?
-            }
-            _ => read(&usr)?,
-        }
-    };
+    let path = program_path(root, &path);
+    let program = program_policy(ProgramReader::new(reader, root, &path), &arguments)?;
     // A grant for the executable's package must not let other packages
     // launch their desktop entries through a shared executable.
     if program.subject != entry_subject {
@@ -665,6 +830,17 @@ fn snapshot(
         arguments,
         program_policy,
     })
+}
+
+fn program_path(root: &File, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_owned();
+    }
+    let usr = Path::new("/usr/bin").join(path);
+    match walk(root, &usr, true) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Path::new("/bin").join(path),
+        _ => usr,
+    }
 }
 
 fn entry_subject(
@@ -1058,15 +1234,20 @@ mod tests {
         let now = Cell::new(Instant::now());
         let deadline = now.get() + Duration::from_secs(2);
         let stopped = || now.get() >= deadline;
-        let mut scan = Scan::new(&stopped);
+        let scan = Scan::new(&stopped);
         let mut proofs = Vec::new();
-        let result = finish_candidates(None, ["earlier", "later"], &mut scan, |candidate| {
-            proofs.push(candidate);
-            if candidate == "later" {
-                now.set(deadline);
-            }
-            Ok(candidate)
-        });
+        let result: Result<Vec<_>, _> = ["earlier", "later"]
+            .into_iter()
+            .map(|candidate| {
+                scan.proof(|| {
+                    proofs.push(candidate);
+                    if candidate == "later" {
+                        now.set(deadline);
+                    }
+                    candidate
+                })
+            })
+            .collect();
         assert_eq!(proofs, ["earlier", "later"]);
         assert_eq!(result, Err(INCOMPLETE_SCAN));
         assert!(!scan.finished);

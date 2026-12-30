@@ -1120,13 +1120,15 @@ where
         };
         let view = parse_state_view(arguments.as_object().expect("parsed object"))
             .expect("validated view");
-        parsed.target = match self
-            .resolve_expected_target_name(&parsed.target, &context.consent)
-            .await
-        {
-            Ok(bundle_identity) => bundle_identity,
-            Err(refusal) => return unposted(refusal),
-        };
+        if !self.uses_linux_semantics() {
+            parsed.target = match self
+                .resolve_expected_target_name(&parsed.target, &context.consent)
+                .await
+            {
+                Ok(bundle_identity) => bundle_identity,
+                Err(refusal) => return unposted(refusal),
+            };
+        }
 
         let ServeContext {
             cancel,

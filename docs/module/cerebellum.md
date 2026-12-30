@@ -101,6 +101,8 @@ On the Permissions page, a website row names the site and access level, for exam
 
 An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Allow** the app **for 30 minutes** or **Allow once, only for this one action**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
 
+On Linux, an app's name on the screen and the exact name of its package both work.
+
 When a Microsoft Store app closes, the Permissions page may show its registered name, such as **Microsoft.WindowsCalculator** instead of **Calculator**. If Windows can’t verify the app and its publisher, or the package contains several apps, the page shows the full app ID. The details always include that ID.
 
 Some programs run many different apps, such as Python, Java or Node. For those there's no **Always allow**, because one yes would count for every app that runs in them: on Windows the permission lasts until the program closes, on macOS 30 minutes. On Linux a Fonso can't use them as apps.

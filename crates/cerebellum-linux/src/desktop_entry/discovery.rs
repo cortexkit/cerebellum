@@ -31,6 +31,32 @@ impl DiscoveryCache {
         scan: &mut Scan<'_>,
         program_policy: ProgramPolicy,
     ) -> Result<Snapshot, LaunchRefusal> {
+        self.with_scan(env, scan, |scan| {
+            super::resolve_scanned(reader, env, target, scan, program_policy)
+        })
+    }
+
+    pub fn running_names(
+        &self,
+        reader: &IdentityReader,
+        env: &Environment,
+        apps: &[&VerifiedApp],
+        stopped: &dyn Fn() -> bool,
+        program_policy: ProgramPolicy,
+    ) -> Result<Vec<Vec<DesktopName>>, LaunchRefusal> {
+        let mut scan = Scan::new(stopped);
+        self.with_scan(env, &mut scan, |scan| {
+            let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
+            super::running_names_at(reader, &root, env, apps, scan, program_policy)
+        })
+    }
+
+    fn with_scan<T>(
+        &self,
+        env: &Environment,
+        scan: &mut Scan<'_>,
+        read: impl FnOnce(&mut Scan<'_>) -> Result<T, LaunchRefusal>,
+    ) -> Result<T, LaunchRefusal> {
         let dirs = data_dirs(env);
         let cached = self.slot.lock().ok().and_then(|slot| {
             let (cached_dirs, cached) = slot.as_ref()?;
@@ -45,7 +71,7 @@ impl DiscoveryCache {
             scan.capture = Capture::new();
         }
 
-        let result = super::resolve_scanned(reader, env, target, scan, program_policy);
+        let result = read(scan);
         if scan.finished {
             scan.check()?;
             if let Some(capture) = scan.capture.take() {
@@ -64,6 +90,7 @@ pub(super) struct ParsedEntry {
     pub(super) hidden: bool,
     pub(super) flatpak: bool,
     pub(super) key: ImageKey,
+    pub(super) exec: Option<PathBuf>,
 }
 
 impl ParsedEntry {
@@ -74,6 +101,10 @@ impl ParsedEntry {
             hidden: flag(&fields, "Hidden") || flag(&fields, "NoDisplay"),
             flatpak: fields.contains_key("X-Flatpak"),
             key: entry.key,
+            exec: fields
+                .get("Exec")
+                .and_then(|line| exec_line(line).ok())
+                .map(|(path, _)| path),
         }
     }
 }

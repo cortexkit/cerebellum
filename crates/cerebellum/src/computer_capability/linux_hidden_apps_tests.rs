@@ -172,7 +172,8 @@ fn a_full_name_shared_by_two_running_instances_is_ambiguous() {
     };
     let apps = [app(10), app(11)];
 
-    let refusal = select_inventory_app(&apps, "Semantic Editor", false).unwrap_err();
+    let names = apps.iter().map(fixture_desktop_names).collect::<Vec<_>>();
+    let refusal = select_inventory_app(&apps, &names, "Semantic Editor").unwrap_err();
     assert_eq!(refusal["outcome"], "ambiguous", "{refusal}");
     assert_eq!(refusal["reason"], "ambiguous_app", "{refusal}");
 }
@@ -197,7 +198,10 @@ async fn an_open_app_is_found_by_the_name_of_its_package() {
         false,
         Environment::new(),
         false,
-        |session| session.proof_for_test = Some(packaged_proof),
+        |session| {
+            session.proof_for_test = Some(packaged_proof);
+            session.desktop_names_for_test = None;
+        },
     );
     let read = wire_observing_consent(
         &planes,
@@ -211,4 +215,107 @@ async fn an_open_app_is_found_by_the_name_of_its_package() {
     assert!(state_text(&qualified).contains("Message"), "{qualified}");
     let other = wire(&planes, "read_state", json!({"target":"gnome-clock"})).await;
     assert_eq!(other["outcome"], "no_running_app_named", "{other}");
+}
+
+#[tokio::test]
+async fn every_verified_alias_reads_the_same_app_with_one_permission() {
+    let bus = TestAtspiBus::start().await;
+    let _peer = bus.app("another-app-package").await;
+    let (planes, _) = rig_with(
+        SessionKind::Wayland,
+        bus.selected.clone(),
+        false,
+        Environment::new(),
+        false,
+        |session| {
+            session.proof_for_test = Some(packaged_proof);
+            session.desktop_names_for_test = Some(|_| {
+                vec![DesktopName {
+                    name: "Clocks".into(),
+                    id: "org.gnome.clocks.desktop".into(),
+                }]
+            });
+        },
+    );
+    let read =
+        wire_observing_consent(&planes, "read_state", json!({"target":"Clocks"}), || {}).await;
+    assert!(state_text(&read).contains("Message"), "{read}");
+    for target in [
+        "clocks",
+        "GNOME-CLOCKS",
+        "dpkg:gnome-clocks",
+        "org.gnome.clocks.desktop",
+    ] {
+        let reply = wire(&planes, "read_state", json!({"target":target})).await;
+        assert!(state_text(&reply).contains("Message"), "{target}: {reply}");
+    }
+    for target in ["Clock", "another-app-package"] {
+        let reply = wire(&planes, "read_state", json!({"target":target})).await;
+        assert_eq!(
+            reply["outcome"], "no_running_app_named",
+            "{target}: {reply}"
+        );
+        if target == "Clock" {
+            assert_eq!(
+                reply["candidates"][0]["name"], "org.gnome.clocks.desktop",
+                "{reply}"
+            );
+        }
+    }
+}
+
+#[test]
+fn different_running_programs_suggest_desktop_ids_not_their_shared_package_or_name() {
+    let app = |pid, subject: &str| semantic::Application {
+        name: "untrusted".into(),
+        pid,
+        proof: Ok(VerifiedApp {
+            generation: ProcessGeneration {
+                pid,
+                boot_id: [0; 16],
+                start_ticks: 1,
+            },
+            exe_device: 1,
+            exe_inode: pid.into(),
+            path: format!("/usr/bin/test-program-{pid}").into(),
+            subject: subject.into(),
+        }),
+        grant: Some(ProcessGrant {
+            pid,
+            bundle_identity: subject.into(),
+            process_generation_evidence: "fixture".into(),
+        }),
+    };
+    let names = [
+        vec![DesktopName {
+            id: "test-first.desktop".into(),
+            name: "Shared Name".into(),
+        }],
+        vec![DesktopName {
+            id: "test-second.desktop".into(),
+            name: "Shared Name".into(),
+        }],
+    ];
+    for (second, target) in [
+        ("dpkg:test-pkg", "TEST-PKG"),
+        ("dpkg:test-other", "Shared Name"),
+    ] {
+        let apps = [app(10, "dpkg:test-pkg"), app(11, second)];
+        let refusal = select_inventory_app(&apps, &names, target).unwrap_err();
+        assert_eq!(refusal["outcome"], "ambiguous_app", "{refusal}");
+        for (index, candidate) in refusal["candidates"].as_array().unwrap().iter().enumerate() {
+            let id = candidate["bundle_identity"].as_str().unwrap();
+            let (_, grant) = select_inventory_app(&apps, &names, id).unwrap().unwrap();
+            assert_eq!(grant.pid, apps[index].pid);
+        }
+    }
+    let apps = [app(10, "snap:test-pkg"), app(11, "snap:test-other")];
+    assert_eq!(
+        select_inventory_app(&apps, &[vec![], vec![]], "snap:test-pkg")
+            .unwrap()
+            .unwrap()
+            .1
+            .pid,
+        10
+    );
 }
