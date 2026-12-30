@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerebellum_ability::notes::{
     change_field, read_field, AddedAs, Change, ChangeResult, DeskError, ListKind, NotesDesk,
-    PlanError, WriteMethod,
+    PlanError, WriteMethod, UNNAMED_FIELD,
 };
 use cerebellum_macos::apple_notes::{self, Container, Folder, NotesError, NotesProcess};
 
@@ -293,11 +293,12 @@ impl Kit {
         let field_two = read_field(&mut desk, &second);
         report.result(
             "Field identifier and duplicate note texts",
-            field_one
-                .as_ref()
-                .ok()
-                .zip(field_two.as_ref().ok())
-                .is_some_and(|(a, b)| a.identifier != b.identifier && a.text == b.text),
+            match (&field_one, &field_two) {
+                (Ok(a), Ok(b)) => a.identifier != b.identifier && a.text == b.text,
+                // Nothing tells the two notes apart, so the second one is refused.
+                (Ok(a), Err(DeskError::FieldNotFound)) => a.identifier == UNNAMED_FIELD,
+                _ => false,
+            },
             format!(
                 "same title and plaintext in two fixture folders; {:?} {:?}",
                 field_one.as_ref().err(),

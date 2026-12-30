@@ -48,7 +48,27 @@ pub struct Attachment {
     pub cells: Option<Vec<Vec<String>>>,
 }
 
+/// The name of every note's text field before macOS 27.
+const UNNAMED_FIELD: &str = "Note Body Text View";
+
+impl FieldElement {
+    /// Whether the field's name leaves open which note it shows.
+    pub fn is_unnamed(&self) -> bool {
+        self.identifier == UNNAMED_FIELD
+    }
+}
+
 impl NotesProcess {
+    pub fn field_text(
+        &self,
+        field: &FieldElement,
+        deadline: Instant,
+    ) -> Result<String, NotesError> {
+        let _budget = bound_messages_until(deadline);
+        self.field_identity(field, deadline)?;
+        element_text_value(&field.element)?.ok_or(NotesError::BadReply)
+    }
+
     pub fn has_window(&self, deadline: Instant) -> Result<bool, NotesError> {
         let _budget = bound_messages_until(deadline);
         remaining(deadline)?;
@@ -88,7 +108,7 @@ impl NotesProcess {
             }
             if element_string(&element, "AXRole")?.as_deref() == Some("AXTextArea") {
                 if let Some(identifier) = element_identifier(&element)? {
-                    if identifier.starts_with("Note[id=") {
+                    if identifier.starts_with("Note[id=") || identifier == UNNAMED_FIELD {
                         if found.is_some() {
                             return Ok(None);
                         }

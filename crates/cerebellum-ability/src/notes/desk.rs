@@ -2,6 +2,10 @@ use std::time::{Duration, Instant};
 
 use super::{plan_change, AddedAs, Change, EditPlan, Field, PlanError, TextRange};
 
+/// What Notes calls the text field of every note before macOS 27. From macOS 27
+/// on the name is `Note[id=…]` and says which note the field shows.
+pub const UNNAMED_FIELD: &str = "Note Body Text View";
+
 const POLL: Duration = Duration::from_millis(20);
 const FIELD_TIME: Duration = Duration::from_secs(1);
 const READBACK_TIME: Duration = Duration::from_secs(3);
@@ -38,7 +42,23 @@ pub struct Shown<E> {
 pub struct Position<E> {
     pub element: E,
     pub identifier: String,
+    /// The field's text, only where its identifier is [`UNNAMED_FIELD`]. It tells
+    /// one note from the next there, is compared and dropped, and is never returned.
+    pub unnamed_text: Option<String>,
     pub caret: Option<TextRange>,
+}
+
+impl<E> Position<E> {
+    fn names_a_note(&self) -> bool {
+        self.identifier
+            .strip_prefix("Note[id=")
+            .and_then(|value| value.strip_suffix(']'))
+            .is_some_and(|value| !value.is_empty())
+    }
+
+    fn same_note(&self, other: &Self) -> bool {
+        self.identifier == other.identifier && self.unnamed_text == other.unnamed_text
+    }
 }
 
 pub trait NotesDesk {
@@ -48,7 +68,8 @@ pub trait NotesDesk {
     fn select(&mut self, ids: &[String], deadline: Instant) -> Result<(), DeskError>;
     /// Ask whether the note is locked before fetching its text.
     fn plaintext(&mut self, id: &str, deadline: Instant) -> Result<String, DeskError>;
-    /// Remember the previous field without reading its contents.
+    /// Remember the previous field. Its contents are read only where its
+    /// identifier doesn't say which note it shows.
     fn position(&mut self, deadline: Instant)
         -> Result<Option<Position<Self::Element>>, DeskError>;
     /// The note text field in the current window, or none if it is ambiguous.
@@ -135,16 +156,14 @@ fn in_field<D: NotesDesk, T>(
     let selection = desk.selection(deadline)?;
     let already_selected = only_id(&selection, id);
     allow_use(desk, already_selected)?;
-    let remembered = desk
-        .position(deadline)?
-        .map(|shown| (shown.identifier, shown.caret));
+    let remembered = desk.position(deadline)?;
     let text = desk.plaintext(id, desk.now() + FIELD_TIME)?;
     allow_use(desk, already_selected && remembered.is_some())?;
     if !already_selected {
         desk.select(&[id.to_owned()], desk.now() + FIELD_TIME)?;
     }
     let deadline = desk.now() + FIELD_TIME;
-    let prior = remembered.as_ref().map(|(id, _)| id.as_str());
+    let prior = remembered.as_ref();
     let result = poll_field(desk, id, &text, prior, already_selected, deadline)
         .and_then(|shown| work(desk, shown, already_selected));
     restore(desk, id, &selection, remembered, already_selected);
@@ -155,7 +174,7 @@ fn poll_field<D: NotesDesk>(
     desk: &mut D,
     id: &str,
     plaintext: &str,
-    prior: Option<&str>,
+    prior: Option<&Position<D::Element>>,
     already_selected: bool,
     deadline: Instant,
 ) -> Result<Shown<D::Element>, DeskError> {
@@ -166,12 +185,22 @@ fn poll_field<D: NotesDesk>(
                 continue;
             };
             let candidate = &position.identifier;
-            let note_field = candidate
-                .strip_prefix("Note[id=")
-                .and_then(|value| value.strip_suffix(']'))
-                .is_some_and(|value| !value.is_empty());
-            let corresponds = prior.is_none_or(|prior| (candidate == prior) == already_selected);
-            if note_field && corresponds {
+            let corresponds = if position.names_a_note() {
+                prior.is_none_or(|prior| (*candidate == prior.identifier) == already_selected)
+            } else if candidate == UNNAMED_FIELD {
+                // Only a text that changed with the selection shows that the field has
+                // followed it. If the note shown before has the same text, nothing does.
+                already_selected
+                    || prior.is_none_or(|prior| {
+                        prior
+                            .unnamed_text
+                            .as_ref()
+                            .is_some_and(|before| !same_text(before, plaintext))
+                    })
+            } else {
+                false
+            };
+            if corresponds {
                 allow_use(desk, already_selected)?;
                 if let Some(shown) = desk.shown(deadline)? {
                     if shown.field.identifier == *candidate
@@ -242,7 +271,7 @@ fn restore<D: NotesDesk>(
     desk: &mut D,
     id: &str,
     selection: &[String],
-    remembered: Option<(String, Option<TextRange>)>,
+    remembered: Option<Position<D::Element>>,
     already_selected: bool,
 ) {
     let deadline = desk.now() + FIELD_TIME;
@@ -255,10 +284,15 @@ fn restore<D: NotesDesk>(
     if !already_selected && desk.select(selection, deadline).is_err() {
         return;
     }
-    if let Some((identifier, Some(caret))) = remembered {
+    if let Some((before, caret)) =
+        remembered.and_then(|before| before.caret.map(|caret| (before, caret)))
+    {
         while desk.now() < deadline {
             if let Ok(Some(shown)) = desk.position(deadline) {
-                if shown.identifier == identifier {
+                // The changed note itself has another text now.
+                if already_selected && shown.identifier == before.identifier
+                    || shown.same_note(&before)
+                {
                     if shown.caret != Some(caret) && allow_use(desk, already_selected).is_ok() {
                         let _ = desk.set_range(&shown.element, caret, deadline);
                     }

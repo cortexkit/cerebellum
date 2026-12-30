@@ -137,6 +137,8 @@ struct Fake {
     note: Field,
     selection: Vec<String>,
     keep_old_field: bool,
+    /// The note that is not shown, on a Notes whose field has no name of its own.
+    unnamed: Option<Field>,
     front_after_range: bool,
     change_after_range: bool,
     change_on_write: bool,
@@ -152,6 +154,7 @@ impl Fake {
             note: field("heading tail", Some(7)),
             selection: vec!["one".into()],
             keep_old_field: false,
+            unnamed: None,
             front_after_range: false,
             change_after_range: false,
             change_on_write: false,
@@ -189,18 +192,29 @@ impl NotesDesk for Fake {
     }
     fn select(&mut self, ids: &[String], _: Instant) -> Result<(), DeskError> {
         self.selection = ids.to_owned();
-        if !self.keep_old_field {
+        if let Some(others) = &mut self.unnamed {
+            // The field gets the other note's text and keeps its name.
+            if !self.keep_old_field {
+                std::mem::swap(&mut self.note, others);
+            }
+        } else if !self.keep_old_field {
             self.note.identifier = format!("Note[id={}]", ids[0]);
         }
         Ok(())
     }
-    fn plaintext(&mut self, _: &str, _: Instant) -> Result<String, DeskError> {
+    fn plaintext(&mut self, id: &str, _: Instant) -> Result<String, DeskError> {
+        if let Some(other) = &self.unnamed {
+            if !self.selection.iter().any(|shown| shown == id) {
+                return Ok(other.text.clone());
+            }
+        }
         Ok(self.note.text.clone())
     }
     fn position(&mut self, _: Instant) -> Result<Option<Position<()>>, DeskError> {
         Ok(Some(Position {
             element: (),
             identifier: self.note.identifier.clone(),
+            unnamed_text: (self.note.identifier == UNNAMED_FIELD).then(|| self.note.text.clone()),
             caret: self.note.caret,
         }))
     }
@@ -252,6 +266,45 @@ fn switched_selection_with_equal_text_needs_a_different_field_identifier() {
     assert_eq!(fake.replace("two"), Err(DeskError::FieldNotFound));
     assert_eq!(fake.writes, 0);
     assert_eq!(fake.selection, ["one"]);
+}
+
+/// Before macOS 27 the field of every note has the same name.
+fn before_27(other: &str) -> Fake {
+    let mut fake = Fake::new();
+    let mut note = field(other, Some(7));
+    note.identifier = UNNAMED_FIELD.into();
+    fake.note.identifier = UNNAMED_FIELD.into();
+    fake.unnamed = Some(note);
+    fake
+}
+
+#[test]
+fn an_unnamed_field_that_changed_its_text_with_the_selection_is_written() {
+    let mut fake = before_27("another tail");
+    let caret = fake.note.caret;
+    assert_eq!(fake.replace("two"), Ok(ChangeResult::Done(AddedAs::Text)));
+    assert_eq!(fake.selection, ["one"]);
+    assert_eq!(fake.note.text, "heading tail");
+    assert_eq!(fake.note.caret, caret);
+    assert_eq!(fake.unnamed.unwrap().text, "another end");
+}
+
+#[test]
+fn an_unnamed_field_is_not_written_when_both_notes_have_the_same_text() {
+    let mut fake = before_27("heading tail");
+    assert_eq!(fake.replace("two"), Err(DeskError::FieldNotFound));
+    assert_eq!(fake.writes, 0);
+    assert_eq!(fake.selection, ["one"]);
+}
+
+#[test]
+fn an_unnamed_field_that_still_shows_the_previous_note_is_not_written() {
+    let mut fake = Fake {
+        keep_old_field: true,
+        ..before_27("another tail")
+    };
+    assert_eq!(fake.replace("two"), Err(DeskError::FieldNotFound));
+    assert_eq!(fake.writes, 0);
 }
 
 #[test]

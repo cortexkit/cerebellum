@@ -33,9 +33,14 @@ impl NotesDesk for NativeDesk<'_> {
         };
         let identifier = element.identifier().to_owned();
         let caret = self.0.caret(&element, deadline).map_err(error)?.map(range);
+        let unnamed_text = element
+            .is_unnamed()
+            .then(|| self.0.field_text(&element, deadline).map_err(error))
+            .transpose()?;
         Ok(Some(Position {
             element,
             identifier,
+            unnamed_text,
             caret,
         }))
     }

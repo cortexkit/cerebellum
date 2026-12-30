@@ -56,10 +56,16 @@ func press(_ element: AXUIElement) -> Bool {
     AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
 }
 
+/// The text field of a note. Before macOS 27 it has the same name for every note.
+func isNoteField(_ node: AXUIElement) -> Bool {
+    let id = string(node, "AXIdentifier") ?? ""
+    return id.hasPrefix("Note[id=") || id == "Note Body Text View"
+}
+
 func shoppingField(_ root: AXUIElement) -> AXUIElement? {
     walk(children(root, "AXWindows")) {
         guard string($0, "AXRole") == "AXTextArea",
-              string($0, "AXIdentifier")?.hasPrefix("Note[id=") == true,
+              isNoteField($0),
               let text = string($0, "AXValue") else { return false }
         return text.trimmingCharacters(in: .newlines) == "cereb shopping\nmilk\napples"
             || text.trimmingCharacters(in: .newlines) == "cereb shopping\nmilk\napples\npears\nbread"
@@ -135,7 +141,7 @@ func key(_ code: CGKeyCode, _ flags: CGEventFlags, _ pid: pid_t) {
 func attachPicture(_ app: NSRunningApplication, _ root: AXUIElement, _ path: String) -> Bool {
     func fixture() -> Bool {
         walk(children(root, "AXWindows")) {
-            guard string($0, "AXIdentifier")?.hasPrefix("Note[id=") == true,
+            guard isNoteField($0),
                   let text = string($0, "AXValue") else { return false }
             return text.hasPrefix("cereb formats\n") && text.contains("bold-token") && text.contains("remove-this")
         } != nil
