@@ -98,6 +98,16 @@ where
             crate::tool_display::app(target);
             return Ok(target.to_string());
         }
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self.linux_session {
+            return session
+                .select_visible_holding(target, hold)
+                .await
+                .map(|(grant, _)| {
+                    crate::tool_display::app(&grant.bundle_identity);
+                    grant.bundle_identity
+                });
+        }
         let source = self.app_state_source.clone();
         let listed = tokio::task::spawn_blocking(move || {
             let _permit = hold;

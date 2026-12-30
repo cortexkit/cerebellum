@@ -42,6 +42,15 @@ fn fixture_daemon_image(pid: u32) -> Result<atspi::DaemonImage, IdentityRefusal>
     })
 }
 
+// Most semantic fixtures test effects or consent, not installation. Supply
+// their desktop names without installing packages in the operator's database.
+fn fixture_desktop_names(app: &semantic::Application) -> Vec<DesktopName> {
+    vec![DesktopName {
+        name: app.name.clone(),
+        id: format!("fixture-{}.desktop", app.pid),
+    }]
+}
+
 type SessionControl = Arc<Mutex<Option<DesktopSession>>>;
 
 fn rig(
@@ -124,6 +133,7 @@ fn rig_with(
     session.identity = Some(Arc::new(IdentityReader::new().unwrap()));
     if !native_proof {
         session.proof_for_test = Some(fixture_proof);
+        session.desktop_names_for_test = Some(fixture_desktop_names);
         // The portable build runner mounts its root nosuid and does not ship
         // the dbus-daemon package record. Native fixtures use the real proof.
         session.daemon_proof_for_test = Some(Arc::new(fixture_daemon_image));
@@ -1706,6 +1716,7 @@ async fn native_gtk_semantic_actions() {
     wait_for_gtk_registry(&bus, kind).await;
     let (planes, _) = rig_with(kind, selected, true, Environment::new(), false, |session| {
         session.trace_atspi_daemon_for_test = true;
+        session.desktop_names_for_test = Some(fixture_desktop_names);
     });
     let target_file = required("CK_SEMANTIC_TARGET");
     let other_file = required("CK_SEMANTIC_OTHER");

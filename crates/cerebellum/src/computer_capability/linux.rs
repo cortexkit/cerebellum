@@ -16,7 +16,7 @@ use cerebellum_computer::platform::linux::input::{self, bracket, keyboard, Seat,
 use cerebellum_computer::platform::linux::{self as semantic, picture, pointer, Source};
 use cerebellum_computer::platform::*;
 use cerebellum_linux::atspi;
-use cerebellum_linux::desktop_entry::{self, LaunchRefusal};
+use cerebellum_linux::desktop_entry::{self, AppNames, DesktopName, LaunchRefusal, TargetMatch};
 use cerebellum_linux::identity::{
     IdentityReader, PidNamespace, Refusal as IdentityRefusal, VerifiedApp,
 };
@@ -448,6 +448,10 @@ pub(super) struct LinuxSession {
     #[cfg(test)]
     proof_for_test: Option<fn(u32) -> Result<VerifiedApp, IdentityRefusal>>,
     #[cfg(test)]
+    desktop_names_for_test: Option<fn(&semantic::Application) -> Vec<DesktopName>>,
+    #[cfg(test)]
+    inventory_for_test: Option<fn() -> Vec<semantic::Application>>,
+    #[cfg(test)]
     daemon_proof_for_test: Option<Arc<DaemonProofForTest>>,
     #[cfg(test)]
     daemon_readings: Option<Arc<DaemonReadings>>,
@@ -598,10 +602,16 @@ impl LinuxSession {
                     hidden_app_remedy(self.accessibility_switch().await, can_ask, false)
                 {
                     refusal["remedy"] = json!(note);
-                } else if !cerebellum_linux::identity::is_subject(target.trim()) {
+                } else if !cerebellum_linux::identity::is_subject(
+                    &target.trim().to_ascii_lowercase(),
+                ) {
                     // Nothing says that an app of this name exists, so "start
                     // it" would send the agent the wrong way.
+                    let candidates = refusal.get("candidates").cloned();
                     *refusal = super::target_resolution::not_named(target.trim());
+                    if let Some(candidates) = candidates {
+                        refusal["candidates"] = candidates;
+                    }
                 }
             }
         }
@@ -612,22 +622,31 @@ impl LinuxSession {
         self: &Arc<Self>,
         target: &str,
     ) -> Result<(ProcessGrant, String), Value> {
+        self.select_visible_holding(target, None).await
+    }
+
+    pub(super) async fn select_visible_holding(
+        self: &Arc<Self>,
+        target: &str,
+        hold: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<(ProcessGrant, String), Value> {
         let source = Source(self.clone());
         let session = self.clone();
         let target = target.trim().to_owned();
-        let (epoch, _) = self
-            .refresh()
+        let (epoch, _, environment) = self
+            .refresh_with_environment()
             .await
             .map_err(|failure| failure.reply(ComputerCapability::ReadState))?;
         traced_blocking(move || {
+            let _permit = hold;
             let apps = desk_step!(
                 "LinuxSession::select",
                 "read AT-SPI inventory",
-                source.inventory()
+                session.target_inventory(&source)
             )
             .map_err(semantic_read_refusal)?;
-            let qualified = cerebellum_linux::identity::is_subject(&target);
-            if let Some((app, grant)) = select_inventory_app(&apps, &target, qualified)? {
+            let names = session.inventory_names(&apps, &environment, &target)?;
+            if let Some((app, grant)) = select_inventory_app(&apps, &names, &target)? {
                 desk_step!(
                     "LinuxSession::select",
                     "verify selected AT-SPI target",
@@ -637,6 +656,7 @@ impl LinuxSession {
                 let proof = app.proof.as_ref().expect("a semantic grant has a proof");
                 return Ok((grant.clone(), describe_app(proof, Some(&app.name))));
             }
+            let qualified = cerebellum_linux::identity::is_subject(&target.to_ascii_lowercase());
             if epoch.key.kind == SessionKind::X11 {
                 let desktop = epoch
                     .x11
@@ -649,7 +669,7 @@ impl LinuxSession {
                 for pid in pids {
                     if let Ok(app) = session.prove_process(pid, None) {
                         let matches = if qualified {
-                            app.subject == target
+                            app.subject.eq_ignore_ascii_case(&target)
                         } else {
                             app.path
                                 .file_name()
@@ -665,11 +685,98 @@ impl LinuxSession {
                     }
                 }
             }
-            Err(json!({"outcome": "not_running", "bundle_identity": target,
-                "remedy": "start the application, then retry"}))
+            let mut reply = json!({"outcome": "not_running", "bundle_identity": target,
+                "remedy": "start the application, then retry"});
+            let candidates: BTreeSet<_> = names
+                .iter()
+                .flatten()
+                .filter(|entry| {
+                    super::target_resolution::names_in_part(&entry.name, &target)
+                        || super::target_resolution::names_in_part(&entry.id, &target)
+                })
+                .filter_map(|entry| {
+                    let (_, grant) = select_inventory_app(&apps, &names, &entry.id).ok()??;
+                    Some((&entry.id, grant.pid))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                reply["candidates"] = json!(candidates
+                    .into_iter()
+                    .map(|(id, pid)| running_candidate(id, id, pid))
+                    .collect::<Vec<_>>());
+            }
+            Err(reply)
         })
         .await
         .unwrap_or_else(|_| Err(semantic_read_refusal("backend_unavailable")))
+    }
+
+    fn target_inventory(
+        &self,
+        source: &Source,
+    ) -> Result<Vec<semantic::Application>, &'static str> {
+        #[cfg(test)]
+        if let Some(inventory) = self.inventory_for_test {
+            return Ok(inventory());
+        }
+        source.inventory()
+    }
+
+    fn inventory_names(
+        &self,
+        apps: &[semantic::Application],
+        environment: &Environment,
+        target: &str,
+    ) -> Result<Vec<Vec<DesktopName>>, Value> {
+        #[cfg(test)]
+        if let Some(names) = self.desktop_names_for_test {
+            return Ok(apps.iter().map(names).collect());
+        }
+        // A package or executable ID needs desktop names only if several
+        // matches might need to be listed with a more specific ID.
+        if cerebellum_linux::identity::is_subject(&target.to_ascii_lowercase())
+            && apps
+                .iter()
+                .filter(|app| {
+                    app.grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.bundle_identity.eq_ignore_ascii_case(target))
+                })
+                .take(2)
+                .count()
+                <= 1
+        {
+            return Ok(vec![Vec::new(); apps.len()]);
+        }
+        let Some(identity) = &self.identity else {
+            return Ok(vec![Vec::new(); apps.len()]);
+        };
+        let proved = apps
+            .iter()
+            .filter_map(|app| app.proof.as_ref().ok())
+            .collect::<Vec<_>>();
+        let deadline = Instant::now() + LAUNCH_DISCOVERY_TIMEOUT;
+        let mut names = self
+            .launch_discovery
+            .running_names(
+                identity,
+                environment,
+                &proved,
+                &|| Instant::now() >= deadline,
+                semantic::launch::program_from_readings,
+            )
+            .map_err(|refusal| semantic_read_refusal(refusal.reason()))?
+            .into_iter();
+        Ok(apps
+            .iter()
+            .map(|app| {
+                if app.proof.is_ok() {
+                    names.next().expect("desktop names for every proof")
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect())
     }
 
     pub(super) async fn admit_named(
@@ -682,7 +789,12 @@ impl LinuxSession {
         let (grant, display_name) = self
             .select(target, consent.can_ask_for_grants())
             .await
-            .map_err(AppRefusal::Resolution)?;
+            .map_err(|refusal| {
+                if consent.expects_process() {
+                    let _ = consent.check_process(None);
+                }
+                AppRefusal::Resolution(refusal)
+            })?;
         self.admit_bound(management, grant, Some(display_name), consent, cancel)
             .await
     }
@@ -834,6 +946,10 @@ impl LinuxSession {
             pointer_fronting_interval_ms_for_test: None,
             #[cfg(test)]
             proof_for_test: None,
+            #[cfg(test)]
+            desktop_names_for_test: None,
+            #[cfg(test)]
+            inventory_for_test: None,
             #[cfg(test)]
             daemon_proof_for_test: None,
             #[cfg(test)]
@@ -1552,72 +1668,129 @@ fn trace_atspi_daemon(enabled: bool, message: std::fmt::Arguments<'_>) {
     }
 }
 
+fn running_candidate(name: &str, bundle_identity: &str, pid: u32) -> Value {
+    json!({"name": name, "bundle_identity": bundle_identity, "pid": pid})
+}
+
 fn select_inventory_app<'a>(
     apps: &'a [semantic::Application],
+    desktop_names: &[Vec<DesktopName>],
     target: &str,
-    qualified: bool,
 ) -> Result<Option<(&'a semantic::Application, &'a ProcessGrant)>, Value> {
-    let matches: Vec<_> = apps
-        .iter()
-        .filter(|app| {
-            if qualified {
-                app.grant
-                    .as_ref()
-                    .is_some_and(|grant| grant.bundle_identity == target)
-            } else {
-                // "gnome-clocks" is the package of the app that calls itself Clocks.
-                super::target_resolution::same_name(&app.name, target)
-                    || app.grant.as_ref().is_some_and(|grant| {
-                        cerebellum_linux::identity::is_package_subject(&grant.bundle_identity)
-                            && grant.bundle_identity.split_once(':').map(|(_, name)| name)
-                                == Some(target)
-                    })
-            }
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Rank {
+        Registered,
+        Verified(TargetMatch),
+    }
+
+    let qualified = cerebellum_linux::identity::is_subject(&target.to_ascii_lowercase());
+    let mut rank = None;
+    let mut matched = Vec::new();
+    for (app, desktop) in apps.iter().zip(desktop_names) {
+        let (Ok(proof), Some(grant)) = (&app.proof, &app.grant) else {
+            continue;
+        };
+        let aliases = AppNames {
+            subject: &proof.subject,
+            desktop,
+        };
+        // The running list shows the peer's registered name. Accept it only
+        // after proving the program, and never over a verified alias.
+        let current = if let Some(verified) = aliases.matches(target) {
+            Rank::Verified(verified)
+        } else if !qualified && super::target_resolution::same_name(&app.name, target) {
+            Rank::Registered
+        } else {
+            continue;
+        };
+        if rank.is_none_or(|rank| current > rank) {
+            matched.clear();
+            rank = Some(current);
+        }
+        if rank == Some(current) {
+            matched.push((app, grant, proof, desktop));
+        }
+    }
+    if !qualified
+        && !matches!(rank, Some(Rank::Verified(_)))
+        && apps.iter().any(|app| {
+            app.proof == Err(IdentityRefusal::OperatorAppBlocked)
+                && super::target_resolution::same_name(&app.name, target)
         })
-        .collect();
-    if matches.is_empty() && !qualified {
-        // Partial names can explain a refusal, but can never select an app.
-        // A blocked app's refusal takes precedence over other proof failures.
+    {
+        return Err(semantic_read_refusal("operator_app_blocked"));
+    }
+    if matched.is_empty() && !qualified {
+        // An unproved peer's name can explain a refusal, but cannot select
+        // a program. Keep the more specific proof refusal when known.
         let refusal = apps
             .iter()
             .filter_map(|app| {
-                app.proof
-                    .as_ref()
-                    .err()
-                    .copied()
-                    .filter(|_| super::target_resolution::names_in_part(&app.name, target))
+                app.proof.as_ref().err().copied().filter(|_| {
+                    super::target_resolution::same_name(&app.name, target)
+                        || super::target_resolution::names_in_part(&app.name, target)
+                })
             })
             .min_by_key(|reason| *reason != IdentityRefusal::OperatorAppBlocked);
         if let Some(reason) = refusal {
             return Err(semantic_read_refusal(reason.reason()));
         }
     }
-    if matches
+    let Some(&(app, grant, _, _)) = matched.first() else {
+        return Ok(None);
+    };
+    let mut seen = BTreeSet::new();
+    let programs = matched
         .iter()
-        .any(|app| app.proof == Err(IdentityRefusal::OperatorAppBlocked))
-    {
-        return Err(semantic_read_refusal("operator_app_blocked"));
+        .filter(|(_, _, proof, _)| seen.insert((&proof.subject, proof.exe_device, proof.exe_inode)))
+        .collect::<Vec<_>>();
+    if programs.len() > 1 {
+        let mut all_have_ids = true;
+        let candidates = programs
+            .into_iter()
+            .map(|(_, grant, proof, desktop)| {
+                let entry = desktop.iter().find(|entry| {
+                    apps.iter()
+                        .zip(desktop_names)
+                        .filter(|(other, _)| {
+                            other.proof.as_ref().is_ok_and(|other| {
+                                other.exe_device != proof.exe_device
+                                    || other.exe_inode != proof.exe_inode
+                                    || other.subject != proof.subject
+                            })
+                        })
+                        .all(|(_, entries)| entries.iter().all(|other| other.id != entry.id))
+                });
+                match entry {
+                    Some(entry) => running_candidate(&entry.name, &entry.id, grant.pid),
+                    None => {
+                        all_have_ids = false;
+                        running_candidate(
+                            &describe_app(proof, None),
+                            &grant.bundle_identity,
+                            grant.pid,
+                        )
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut reply = json!({"outcome": "ambiguous_app", "reason": "ambiguous_app", "target": target,
+            "candidates": candidates});
+        if all_have_ids {
+            reply["remedy"] = json!("use a unique desktop file ID");
+        }
+        return Err(reply);
     }
-    let verified: Vec<_> = matches
+    if matched
         .iter()
-        .filter_map(|app| app.grant.as_ref().map(|grant| (*app, grant)))
-        .collect();
-    if verified
-        .iter()
-        .any(|(_, first)| verified.iter().any(|(_, other)| first.pid != other.pid))
+        .any(|(_, other, _, _)| grant.pid != other.pid)
     {
         return Err(
             json!({"outcome": "ambiguous", "reason": "ambiguous_app", "bundle_identity": target,
             "remedy": "quit all but one matching instance, then retry"}),
         );
     }
-    if let Some(selected) = verified.first() {
-        return Ok(Some(*selected));
-    }
-    if let Some(reason) = matches.iter().find_map(|app| app.proof.as_ref().err()) {
-        return Err(semantic_read_refusal(reason.reason()));
-    }
-    Ok(None)
+    Ok(Some((app, grant)))
 }
 
 /// What the person sees a proven program called: the name it registered, or
@@ -1761,8 +1934,12 @@ where
             Ok(Err(LaunchRefusal::NotInstalled)) => {
                 return json!({"outcome":"no_installed_app_named", "target":request.target, "remedy":"use an exact desktop file ID, display name, or verified package identity"})
             }
-            Ok(Err(LaunchRefusal::Ambiguous)) => {
-                return json!({"outcome":"ambiguous_app", "target":request.target, "remedy":"use a unique desktop file ID"})
+            Ok(Err(LaunchRefusal::Ambiguous(candidates))) => {
+                let candidates = candidates
+                    .into_iter()
+                    .map(|entry| json!({"name":entry.name, "bundle_identity":entry.id}))
+                    .collect::<Vec<_>>();
+                return json!({"outcome":"ambiguous_app", "target":request.target, "candidates":candidates, "remedy":"use a unique desktop file ID"});
             }
             Ok(Err(LaunchRefusal::Identity(IdentityRefusal::OperatorAppBlocked))) => {
                 return super::operator_apps::refusal();

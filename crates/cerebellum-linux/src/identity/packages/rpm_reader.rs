@@ -43,6 +43,8 @@ impl RpmBrowser {
 
 pub(super) enum RpmQuery<'a> {
     FileOwner(&'a Path),
+    InstalledNames,
+    DesktopPaths(&'a str),
     BrowserStatus(RpmBrowser),
     BrowserImageOwners(RpmBrowser),
 }
@@ -58,6 +60,10 @@ impl RpmQuery<'_> {
                     "-qf",
                 ])
                 .arg(path),
+            Self::InstalledNames => command.args(["-qa", "--qf", "%{NAME}\\n"]),
+            Self::DesktopPaths(package) => {
+                command.args(["-q", "--qf", "[%{FILENAMES:shescape}\\n]", "--", package])
+            }
             // rpm cannot report ownership for some missing paths. Ask only
             // about the exact supported package, without accepting a name from callers.
             Self::BrowserStatus(browser) => {
@@ -75,9 +81,9 @@ impl RpmQuery<'_> {
             && stderr.is_empty()
             && match self {
                 Self::FileOwner(path) => rpm_reports_unowned(stdout, path),
-                Self::BrowserStatus(browser) => {
-                    stdout == format!("package {} is not installed\n", browser.package()).as_bytes()
-                }
+                Self::InstalledNames => false,
+                Self::DesktopPaths(package) => not_installed(stdout, package),
+                Self::BrowserStatus(browser) => not_installed(stdout, browser.package()),
                 Self::BrowserImageOwners(browser) => {
                     rpm_reports_unowned(stdout, Path::new(browser.image()))
                 }
@@ -85,7 +91,96 @@ impl RpmQuery<'_> {
     }
 }
 
+fn not_installed(stdout: &[u8], package: &str) -> bool {
+    stdout == format!("package {package} is not installed\n").as_bytes()
+}
+
+#[derive(Debug)]
+pub(super) struct DesktopPaths {
+    db: PathBuf,
+    stamp: Vec<RpmDbEntry>,
+    by_name: HashMap<String, Vec<PathBuf>>,
+}
+
+fn desktop_db_stamp(root: &File, db: &Path) -> Result<Vec<RpmDbEntry>, Refusal> {
+    let dir = walk(root, db, true).map_err(|_| AppIdentityUnproven)?;
+    rpm_db_files(&dir, "read desktop path cache stamp", db).map_err(|_| AppIdentityUnproven)
+}
+
 impl Database {
+    pub(in crate::identity) fn rpm_desktop_paths(
+        &mut self,
+        root: &File,
+        name: &str,
+        digest: impl Fn(&mut File, ImageKey, Algorithm) -> Result<String, Refusal>,
+    ) -> Result<Vec<PathBuf>, Refusal> {
+        if !package_name(name) {
+            return Ok(Vec::new());
+        }
+        let Some(db) = rpm_database(root)? else {
+            self.rpm_desktop = None;
+            return Ok(Vec::new());
+        };
+        let stamp = desktop_db_stamp(root, &db)?;
+        if self
+            .rpm_desktop
+            .as_ref()
+            .is_none_or(|cache| cache.db != db || cache.stamp != stamp)
+        {
+            self.rpm_desktop = Some(DesktopPaths {
+                db: db.clone(),
+                stamp: stamp.clone(),
+                by_name: HashMap::new(),
+            });
+        }
+        let name = name.to_ascii_lowercase();
+        if let Some(paths) = self
+            .rpm_desktop
+            .as_ref()
+            .and_then(|cache| cache.by_name.get(&name))
+        {
+            return Ok(paths.clone());
+        }
+        let deadline = self.verify_rpm_reader(root, &db, &digest, None)?;
+        let query = |query| query_rpm(root, &db, query, deadline).map_err(|_| AppIdentityUnproven);
+        let names = query(RpmQuery::InstalledNames)?.unwrap_or_default();
+        let names = std::str::from_utf8(&names).map_err(|_| AppIdentityUnproven)?;
+        let mut paths = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for package in names
+            .lines()
+            .filter(|package| package.eq_ignore_ascii_case(&name))
+        {
+            if !seen.insert(package) {
+                continue;
+            }
+            let output = query(RpmQuery::DesktopPaths(package))?.unwrap_or_default();
+            let mut output = output.as_slice();
+            while !output.is_empty() {
+                check_rpm_time(deadline).map_err(|_| AppIdentityUnproven)?;
+                if !output.starts_with(b"'") {
+                    return Err(AppIdentityUnproven);
+                }
+                let path = rpm_path(&mut output)?;
+                output = output.strip_prefix(b"\n").ok_or(AppIdentityUnproven)?;
+                if path.ends_with(b".desktop") {
+                    paths.push(PathBuf::from(OsString::from_vec(path)));
+                }
+            }
+        }
+        if desktop_db_stamp(root, &db)? != stamp {
+            return Err(AppIdentityUnproven);
+        }
+        if let Some(cache) = &mut self.rpm_desktop {
+            // A sequence of unmatched targets must not grow the cache forever.
+            if cache.by_name.len() >= 128 {
+                cache.by_name.clear();
+            }
+            cache.by_name.insert(name, paths.clone());
+        }
+        Ok(paths)
+    }
+
     pub(in crate::identity) fn rpm_chrome_stable_status(
         &mut self,
         root: &File,
