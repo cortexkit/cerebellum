@@ -12,6 +12,7 @@ members = [
     "crates/cerebellum-linux",
     "crates/cerebellum-macos",
     "crates/cerebellum-native-host",
+    "crates/cerebellum-permissions",
     "crates/cerebellum-windows",
 ]
 

@@ -15,7 +15,6 @@
 //! it again too; see [`RETRIES`].
 
 mod browser;
-mod ended;
 mod identity;
 mod permissions;
 
@@ -34,7 +33,10 @@ use tokio::time::Instant;
 use crate::{ability_catalog::route::CatalogOpener, browser_session::BrowserSessions, Planes};
 use identity::Fate;
 
-pub(crate) use ended::{Counts, EndedAgents, FILE as ENDED_FILE, FORMAT as ENDED_FORMAT};
+use cerebellum_permissions::deleted_fonso::ended;
+pub(crate) use cerebellum_permissions::deleted_fonso::{
+    Counts, EndedAgents, ENDED_FILE, ENDED_FORMAT,
+};
 pub(crate) use identity::RESOLVE;
 
 /// How long to wait before each new attempt while something is left to do. The

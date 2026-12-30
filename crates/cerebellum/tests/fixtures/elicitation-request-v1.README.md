@@ -10,7 +10,7 @@ Prefrontal core decodes the `params` of every consent `elicitation/create`
 cerebellum sends with `ConsentRequest::decode`. A body core refuses is never
 shown to the person: core answers `not_put_to_anyone`. These vectors pin what
 core accepts and refuses. Cerebellum's tests use them in two ways, both in
-`crates/cerebellum/src/consent_card.rs`:
+`crates/cerebellum-permissions/src/consent_card.rs`:
 
 - `the_request_vectors_are_the_ones_prefrontal_published` recomputes the
   SHA-256 of every file against the copied `SHA256SUMS`, checks that the

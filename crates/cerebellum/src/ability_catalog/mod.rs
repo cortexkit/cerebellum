@@ -1,30 +1,24 @@
 //! Admit only daemon-stamped Entorhinal callers on the catalog-consumer service.
 
 mod check;
-pub(crate) mod copy_store;
 pub(crate) mod lookup;
 pub(crate) mod marker_watch;
-mod module_load;
-mod package_health;
 mod prefetch;
-pub(crate) mod reconcile;
-mod report_intent;
-pub(crate) mod route;
-pub(crate) mod verify;
-pub(crate) mod wording;
-
-pub(crate) mod reader;
 mod review;
+pub(crate) mod route;
 
 #[cfg(test)]
 mod check_tests;
 #[cfg(test)]
 pub(crate) mod service_fixture;
 #[cfg(test)]
-mod test_packages;
-#[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use cerebellum_permissions::ability_catalog::test_packages;
+pub(crate) use cerebellum_permissions::ability_catalog::{
+    copy_store, module_load, reader, reconcile, verify, wording,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};

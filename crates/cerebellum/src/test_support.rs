@@ -1,5 +1,4 @@
-mod hang_guard;
-pub use hang_guard::HANG_GUARD;
+pub use cerebellum_permissions::test_support::HANG_GUARD;
 
 #[cfg(test)]
 pub(crate) mod cause_samples;
@@ -13,6 +12,4 @@ pub(crate) mod mail_vectors;
 pub mod mail_privacy;
 
 #[cfg(test)]
-mod permission;
-#[cfg(test)]
-pub(crate) use permission::{contains_uuid, head_website_facts};
+pub(crate) use cerebellum_permissions::test_support::{contains_uuid, head_website_facts};

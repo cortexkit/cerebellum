@@ -7,11 +7,10 @@ use crate::cingulate_client::live_call::{LiveCall, NotLive, SessionKey};
 use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use crate::{AcceptedBindFacts, BoundRoute, Frame, Planes};
 
-mod answers;
 pub(crate) mod arrivals;
 pub(crate) mod own_cards;
 
-pub use answers::{AppliedSettlement, ConsentDrain, ConsentEffects};
+pub use cerebellum_permissions::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
 
 /// How long a withdrawal waits for the consent service before it answers its
 /// caller anyway.

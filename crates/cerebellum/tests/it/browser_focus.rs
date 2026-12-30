@@ -202,11 +202,16 @@ fn outside_present(relative: &str, source: &str) -> (usize, Vec<(usize, &'static
 #[test]
 fn browser_only_present_fronts() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let files = production_sources(&root);
-    assert!(
-        files.len() > 50,
-        "the scan must cover all production sources, including browser code outside its module directory"
-    );
+    let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cerebellum-permissions/src");
+    let mut files = Vec::new();
+    for root in [&root, &rules] {
+        let found = production_sources(root);
+        assert!(
+            found.len() > 50,
+            "the scan must cover all production sources, including browser code outside its module directory"
+        );
+        files.extend(found);
+    }
     let test_files = source_scan::test_only_module_files(&files);
     let mut violations = Vec::new();
     let mut handoffs = 0;
@@ -215,7 +220,7 @@ fn browser_only_present_fronts() {
         scanned += 1;
         let relative = file
             .strip_prefix(&root)
-            .unwrap()
+            .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
         let source = std::fs::read_to_string(file).expect("read browser production source");

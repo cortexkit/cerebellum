@@ -12,6 +12,10 @@ mod kind;
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(target_os = "macos")]
+#[cfg_attr(
+    not(all(mail_reviewed, not(test))),
+    allow(dead_code, reason = "only a module with a Mail key restarts Mail")
+)]
 mod native_restart;
 #[cfg(mail_address_reviewed)]
 mod place;

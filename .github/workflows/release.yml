@@ -90,6 +90,13 @@ jobs:
             echo "::error::Both reader programs need the module's version $crate, got: $readers"
             exit 1
           fi
+          # A removal that a build left unread is tried again by a newer version. The
+          # permission rules compare their own package's version for that.
+          rules=$(jq -er '.packages[] | select(.name == "cerebellum-permissions") | .version' <<< "$versions")
+          if [[ "$rules" != "$crate" ]]; then
+            echo "::error::cerebellum-permissions needs the module's version $crate, got: $rules"
+            exit 1
+          fi
           commit=$(git rev-parse HEAD)
           printf '%s\n' "commit=$commit" "host_version=$host_version" "version=$crate" >> "$GITHUB_OUTPUT"
 

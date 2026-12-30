@@ -22,11 +22,11 @@ use crate::support::source_scan;
 /// as paths under the workspace's `crates` directory.
 const ALLOWED_CALLS: &[(&str, &str)] = &[
     (
-        "cerebellum/src/computer_grants.rs",
+        "cerebellum-permissions/src/computer_grants.rs",
         "ComputerGrants::require_takeover_dispatch_inner, after ordinary takeover admission",
     ),
     (
-        "cerebellum/src/computer_grants/timed_takeover.rs",
+        "cerebellum-permissions/src/computer_grants/timed_takeover.rs",
         "ComputerGrants::require_takeover_dispatch_for_process, after finding live timed approval",
     ),
 ];

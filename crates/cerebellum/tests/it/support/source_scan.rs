@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 /// string literal marks nothing, and brackets inside either do not count
 /// towards an item's extent. `cfg(test)` and `cfg(all(test, ..))` mark an item
 /// test-only; `cfg(any(test, ..))` and `cfg(not(test))` code ships and is kept.
+/// The cfg `permission_fixtures` counts as `test`, because the build script of
+/// cerebellum-permissions sets it for the tests of other crates only.
 ///
 /// An out-of-line test module (`#[cfg(test)] mod tests;`) loads a whole file;
 /// [`test_only_module_files`] finds those files so a walk can leave them out.
@@ -318,18 +320,23 @@ fn test_attribute_end(code: &[char], index: usize) -> Option<usize> {
 }
 
 /// Whether a `cfg` predicate, whitespace removed, can hold only in a test
-/// build: `test` itself, or an `all(..)` with such a predicate among its
-/// arguments. `any(test, ..)` holds in a feature build too, and `not(test)` in
+/// build: `test` or `permission_fixtures` itself, an `all(..)` with such a
+/// predicate among its arguments, or an `any(..)` of such predicates alone.
+/// `any(test, feature = "..")` holds in a feature build too, and `not(test)` in
 /// every shipped one, so neither qualifies.
 fn is_test_only(predicate: &str) -> bool {
-    if predicate == "test" {
+    if matches!(predicate, "test" | "permission_fixtures") {
         return true;
     }
-    let Some(arguments) = predicate
-        .strip_prefix("all(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    else {
-        return false;
+    let list = |name| {
+        predicate
+            .strip_prefix(name)
+            .and_then(|rest: &str| rest.strip_suffix(')'))
+    };
+    let (arguments, needs_all) = match (list("all("), list("any(")) {
+        (Some(arguments), _) => (arguments, false),
+        (None, Some(arguments)) => (arguments, true),
+        (None, None) => return false,
     };
     let mut depth = 0;
     let mut start = 0;
@@ -346,7 +353,12 @@ fn is_test_only(predicate: &str) -> bool {
         }
     }
     parts.push(&arguments[start..]);
-    parts.into_iter().any(is_test_only)
+    let mut parts = parts.into_iter().filter(|part| !part.is_empty());
+    if needs_all {
+        parts.clone().count() > 0 && parts.all(is_test_only)
+    } else {
+        parts.any(is_test_only)
+    }
 }
 
 /// Where the item an attribute applies to ends, scanning from just after the
@@ -686,6 +698,18 @@ const SKIPPER_CASES: &[SkipperCase] = &[
         &[1, 2],
     ),
     (
+        "a double that another crate's tests get too",
+        &[
+            "#[cfg(any(test, permission_fixtures))]",
+            "fn double() {}",
+            "#[cfg(all(any(test, permission_fixtures), unix))]",
+            "fn unix_double() {}",
+            "fn shipped() {}",
+        ],
+        &[5],
+        &[1, 2, 3, 4],
+    ),
+    (
         "a brace and a quote in literals inside a marked module",
         &[
             "#[cfg(test)]",
@@ -741,6 +765,17 @@ const SKIPPER_CASES: &[SkipperCase] = &[
             "mod fixtures {",
             "    fn f() {}",
             "}",
+        ],
+        &[1, 2, 3, 4],
+        &[],
+    ),
+    (
+        "checked logic of Windows, which the tests of other crates compile too",
+        &[
+            "#[cfg(any(windows, test, permission_fixtures))]",
+            "fn windows_logic() {}",
+            "#[cfg(not(any(test, permission_fixtures)))]",
+            "fn shipped() {}",
         ],
         &[1, 2, 3, 4],
         &[],

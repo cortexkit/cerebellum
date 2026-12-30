@@ -24,26 +24,24 @@
 //! - [`subject`]: the one subject string per card kind that a card is filed
 //!   under, so a second call asking the same thing joins the open card.
 
-pub(crate) mod answer_time;
-pub mod card;
-pub mod desk;
-pub mod features;
-pub mod live_call;
-#[path = "route.rs"]
-mod route_rules;
-pub mod subject;
-pub mod wire;
+#[cfg(test)]
+pub(crate) use cerebellum_permissions::cingulate_client::answer_time;
+pub use cerebellum_permissions::cingulate_client::{
+    card, desk, features, live_call, subject, wire,
+};
 
 /// Routes the consent rules can open and use.
 pub mod route {
-    pub use super::route_rules::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
     pub use crate::cingulate_daemon::DaemonCingulate;
+    pub use cerebellum_permissions::cingulate_client::route::{
+        BoxFuture, CallError, CingulateOpener, CingulateRoute,
+    };
 }
 
 #[doc(hidden)]
-pub mod double;
-#[doc(hidden)]
-pub use double::{vector, Reply, ScriptedAnswer, ScriptedCingulate};
+pub use cerebellum_permissions::cingulate_client::{
+    double, vector, Reply, ScriptedAnswer, ScriptedCingulate,
+};
 #[cfg(test)]
 pub(crate) mod own_cards_vectors;
 #[cfg(test)]

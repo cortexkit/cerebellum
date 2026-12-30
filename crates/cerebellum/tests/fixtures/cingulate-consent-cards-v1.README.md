@@ -2,7 +2,7 @@
 
 The exact `consent.request` params cerebellum sends Cingulate for each of its
 card kinds, one file per kind, built by the production card builders and
-mapped by `crates/cerebellum/src/cingulate_client/card.rs`. `SHA256SUMS`
+mapped by `crates/cerebellum-permissions/src/cingulate_client/card.rs`. `SHA256SUMS`
 pins each file.
 
 `every_legacy_card_kind_matches_its_golden` (in

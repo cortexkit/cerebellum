@@ -14,6 +14,7 @@ pub(crate) const WORKSPACE_CRATES: &[&str] = &[
     "crates/cerebellum-computer",
     "crates/cerebellum-core",
     "crates/cerebellum-macos",
+    "crates/cerebellum-permissions",
 ];
 
 /// Release inputs outside the crate trees. `engram-catalog.json` is compiled

@@ -284,6 +284,28 @@ cerebellum = next((package for package in packages if package["name"] == "cerebe
 cerebellum_tests = {
     target["name"] for target in cerebellum["targets"] if "test" in target["kind"]
 }
+# cerebellum's library builds on the permission rules, so a change that can affect
+# them selects the library tests of both crates.
+permission_root = "crates/cerebellum-permissions/"
+
+
+def select_module():
+    selected_packages.add("cerebellum")
+    if "cerebellum-permissions" in test_targets:
+        selected_packages.add("cerebellum-permissions")
+
+
+# Its build script compiles cerebellum's validators of the review keys, and its
+# tests read cerebellum's vectors and fixtures where they are.
+permission_inputs = tuple("crates/cerebellum/" + path for path in (
+    "app_commands_review.rs", "picture_text_review.rs", "readers_review_binding.rs",
+    "readers_review_paths.rs", "review_keys.rs",
+    "resources/", "test-vectors/", "tests/fixtures/", "tests/vectors/",
+))
+if any(path.startswith(permission_inputs) or
+       (path.startswith(permission_root) and not path.startswith(permission_root + "tests/"))
+       for path in files) and cerebellum_tests:
+    select_module()
 # These common helpers also exercise cerebellum's dispatch and lifecycle suites.
 core_lifecycle = {"runtime/clock.rs", "runtime/error.rs", "runtime/result_schema.rs"}
 core_dispatch = core_lifecycle | {"blocking_permits.rs", "call.rs", "call_context.rs", "call_queue.rs"}
@@ -293,7 +315,7 @@ core_sources = {
 }
 if core_sources & (core_dispatch | {"thread_entry.rs"}):
     if cerebellum_tests:
-        selected_packages.add("cerebellum")
+        select_module()
         selected_suites.add(("cerebellum", "conformance"))
 if core_sources & core_dispatch:
     selected_suites.update(("cerebellum", suite) for suite in (
@@ -303,9 +325,14 @@ if core_sources & core_lifecycle:
     selected_suites.update(("cerebellum", suite) for suite in (
         "scope_revocation_live", "shutdown_endings",
     ) if suite in cerebellum_tests)
-all_cerebellum_suites = workspace_wide or "crates/cerebellum/Cargo.toml" in files
-module_prefix = "crates/cerebellum/src/"
-module_sources = {path.removeprefix(module_prefix) for path in files if path.startswith(module_prefix)}
+all_cerebellum_suites = workspace_wide or any(
+    path in files for path in ("crates/cerebellum/Cargo.toml", permission_root + "Cargo.toml")
+)
+# A moved permission source kept its path below src/, and with it its suites.
+module_sources = {
+    path.removeprefix(prefix) for path in files
+    for prefix in ("crates/cerebellum/src/", permission_root + "src/") if path.startswith(prefix)
+}
 # A change at an extracted path must still exercise the suites of its former
 # module sources. Keep each origin here so their ordinary rules stay in force.
 core_source_origins = {
@@ -318,7 +345,7 @@ core_source_origins = {
     "wall_time.rs": ("browser_session.rs",),
 }
 if core_sources & core_source_origins.keys() and cerebellum_tests:
-    selected_packages.add("cerebellum")
+    select_module()
     for path in core_sources & core_source_origins.keys():
         module_sources.update(core_source_origins[path])
 if "cingulate_daemon.rs" in module_sources:

@@ -7,11 +7,11 @@ const STORE_FILES: &[&str] = &[
     "crates/cerebellum-core/src/format_floor.rs",
     "crates/cerebellum-core/src/engram_catalog.rs",
     "crates/cerebellum-core/src/journal/storage.rs",
-    "crates/cerebellum/src/computer_grants.rs",
-    "crates/cerebellum/src/browser_standing_grants.rs",
+    "crates/cerebellum-permissions/src/computer_grants.rs",
+    "crates/cerebellum-permissions/src/browser_standing_grants.rs",
     "crates/cerebellum/src/journal/call_records.rs",
     "crates/cerebellum/src/profile_custody/holder_lock.rs",
-    "crates/cerebellum/src/removal_reports/store.rs",
+    "crates/cerebellum-permissions/src/removal_reports/store.rs",
 ];
 
 #[test]
@@ -224,7 +224,7 @@ fn obsolete_parallel_policy_implementations_are_absent() {
     }
     for (file, definitions) in [
         (
-            "authorization.rs",
+            "../../cerebellum-permissions/src/authorization.rs",
             &[
                 "struct DecisionBindings",
                 "struct AuthorizationCommitGuard",

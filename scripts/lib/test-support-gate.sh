@@ -4,8 +4,9 @@
 # The normal --lib run already covers everything that is not feature-gated,
 # so this phase runs the Mail privacy integration test and the library tests
 # that exist only under the test-support feature. The library set is derived:
-# scripts/lib/test-support-filters.py lists the lib tests with and without
-# the feature and prints the difference, one exact test path per line. That
+# scripts/lib/test-support-filters.py lists the lib tests of cerebellum and
+# cerebellum-permissions with and without the feature and prints the difference:
+# the package, its name for the feature, and one exact test path per line. That
 # covers a gated test in an already-gated module (for example a new test in
 # ability_runtime::tests outside own_browser, or inside terminal_arbiter) as
 # well as a new gated file, because the comparison is on test names rather
@@ -26,6 +27,31 @@ run_cerebellum_build_script_tests() {
   CARGO_PKG_VERSION=0.0.0 rustc --edition=2021 --test "$root/crates/cerebellum/build.rs" \
     --extern "cortexkit_windows_program_info=$info" -o "$binary" || return $?
   "$binary"
+}
+
+# The tests of one library that exist only with its feature, in batches.
+run_gated_library_tests() {
+  local package="$1" feature="$2" log="$3" list_file="$4"
+  shift 4
+  local names=() listed_package listed_feature name
+  while read -r listed_package listed_feature name; do
+    if [ "$listed_package $listed_feature" = "$package $feature" ] && [ -n "$name" ]; then
+      names+=("$name")
+    fi
+  done <"$list_file"
+  local total="${#names[@]}" batch="$TEST_SUPPORT_BATCH" start=0 status
+  echo "test-support gate: $total tests of $package exist only with $feature"
+  while [ "$start" -lt "$total" ]; do
+    local chunk=("${names[@]:$start:$batch}")
+    "$root/scripts/lib/gate-cargo-test.sh" \
+      --locked -p "$package" --features "$feature" --lib -- "${chunk[@]}" --exact "$@" 2>&1 | tee -a "$log"
+    status="${PIPESTATUS[0]}"
+    if [ "$status" -ne 0 ]; then
+      return "$status"
+    fi
+    start=$((start + batch))
+  done
+  gated_tests=$((gated_tests + total))
 }
 
 run_test_support_checks() {
@@ -59,27 +85,23 @@ run_test_support_checks() {
     rm -f "$list_file"
     return 1
   fi
-  local names=()
-  while IFS= read -r line; do
-    if [ -n "$line" ]; then
-      names+=("$line")
-    fi
-  done <"$list_file"
-  rm -f "$list_file"
-  if [ "${#names[@]}" -eq 0 ]; then
+  local listed gated_tests=0 status=0
+  listed="$(grep -c . "$list_file" || true)"
+  if [ "$listed" -eq 0 ]; then
+    rm -f "$list_file"
     echo "test-support gate: the derived test list is empty; refusing to pass nothing" >&2
     return 1
   fi
-  cargo clippy --locked -p cerebellum --all-targets --features test-support -- -D warnings || return 1
-  local total="${#names[@]}" batch="$TEST_SUPPORT_BATCH" start=0 status
-  while [ "$start" -lt "$total" ]; do
-    local chunk=("${names[@]:$start:$batch}")
-    "$root/scripts/lib/gate-cargo-test.sh" \
-      --locked -p cerebellum --features test-support --lib -- "${chunk[@]}" --exact "$@" 2>&1 | tee -a "$log"
-    status="${PIPESTATUS[0]}"
-    if [ "$status" -ne 0 ]; then
-      return "$status"
-    fi
-    start=$((start + batch))
-  done
+  {
+    cargo clippy --locked -p cerebellum --all-targets --features test-support -- -D warnings &&
+      cargo clippy --locked -p cerebellum-permissions --all-targets --features module-test-support -- -D warnings &&
+      run_gated_library_tests cerebellum test-support "$log" "$list_file" "$@" &&
+      run_gated_library_tests cerebellum-permissions module-test-support "$log" "$list_file" "$@"
+  } || status=$?
+  rm -f "$list_file"
+  [ "$status" -eq 0 ] || return "$status"
+  if [ "$gated_tests" -ne "$listed" ]; then
+    echo "test-support gate: ran $gated_tests of the $listed derived tests; a listed library has no run" >&2
+    return 1
+  fi
 }

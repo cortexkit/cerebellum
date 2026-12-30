@@ -43,15 +43,12 @@ pub use ability_use::host_command::mail::desk as mail_desk;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub use mail_address::desk as mail_address_desk;
 mod ability_catalog;
-pub mod ability_grants;
 pub mod ability_helper;
 mod ability_runtime;
 pub mod ability_source;
 mod ability_use;
 mod action_result_line;
 mod agent_data;
-pub mod agent_grants;
-pub mod authorization;
 pub mod browser;
 mod browser_choice;
 pub mod browser_config;
@@ -101,32 +98,24 @@ pub mod windows_launch {
 }
 mod browser_queue;
 pub mod browser_session;
-pub mod browser_signed_in;
-pub mod browser_standing_grants;
 pub mod browser_type;
 pub mod budgets;
 #[cfg(test)]
 mod call_mode_tests;
 mod call_record_supervisor;
-mod cancel_handle;
 pub mod capability;
 #[cfg(test)]
 mod card_recordings;
-mod causes;
 pub use causes::printed_list as printed_causes;
 pub mod cdp;
 pub mod cingulate_client;
 mod cingulate_daemon;
-pub mod classification;
 mod codemode;
 pub mod computer_capability;
-pub mod computer_grants;
 pub mod connector_evidence;
-mod consent_card;
 pub mod consent_drain;
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub mod doctor;
-mod removal_reports;
 // The doctor library is a plain Windows dependency so that the review key, an
 // environment variable read by build.rs, can switch the Windows doctor on
 // without a Cargo feature. Builds without the key compile no doctor code.
@@ -153,18 +142,13 @@ pub mod desk_probe;
 mod dispatch_reply_tests;
 pub mod durable_formats;
 mod egress;
-mod email_rules;
 mod event_publish;
 pub mod flat_tools;
-mod fleet_permissions;
 #[path = "fleet_permissions/route.rs"]
 mod fleet_permissions_route;
 #[cfg(test)]
 mod fleet_permissions_wire_tests;
 mod fleet_transport;
-mod grant_enforcement;
-mod grant_revokes;
-mod health_sentences;
 mod image_handles;
 #[cfg(test)]
 mod isolated_grants_tests;
@@ -176,12 +160,6 @@ pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
 mod mail_address;
-mod mail_handoffs;
-#[allow(dead_code, reason = "the Mail commands run on macOS and in tests")]
-mod mail_leftovers;
-mod mail_replies;
-#[allow(dead_code, reason = "the Mail commands run on macOS and in tests")]
-mod mail_restart;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 mod mail_rule_save;
 mod mail_threads;
@@ -196,16 +174,12 @@ pub mod network;
 mod open_app_history;
 mod open_work;
 pub mod outlook_guard;
-mod permission_cards;
-mod permission_files;
 #[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
 #[cfg_attr(test, allow(dead_code, reason = "no test watches the real Mac"))]
 mod permission_notice;
-mod permission_scope;
 #[path = "permission_scope/dispatch.rs"]
 mod permission_scope_dispatch;
 mod permission_setup;
-pub mod website_grants;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use computer_capability::keyboard_layout::{
@@ -214,8 +188,6 @@ pub use computer_capability::keyboard_layout::{
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use permission_setup::restart::preflight_entry;
-#[path = "permissions/revoke.rs"]
-mod permission_revoke;
 mod permissions;
 mod private_content;
 #[cfg(test)]
@@ -223,7 +195,6 @@ mod private_content;
 mod private_content_marks_tests;
 pub mod profile;
 pub mod profile_custody;
-pub mod public_suffix;
 mod registration;
 mod request_cancellations;
 pub use runtime::release::{ComputerReleaseInputs, ABILITY_PACKAGE_HOST_REVIEW_REVISION};
@@ -256,7 +227,6 @@ mod turn_stop_vectors;
 mod user_browser;
 pub mod user_browser_bridge;
 mod webp;
-mod website_access;
 #[cfg(test)]
 mod website_access_tests;
 pub mod wire;
@@ -273,6 +243,18 @@ use serde_json::json;
 use serde_json::Value;
 
 pub use cerebellum_computer as computer;
+// The permission rules live in their own crate. The re-exports keep their paths in
+// this one, which tests and examples use.
+pub use cerebellum_permissions::{
+    ability_grants, agent_grants, authorization, browser_signed_in, browser_standing_grants,
+    classification, computer_grants, public_suffix, website_grants,
+};
+use cerebellum_permissions::{
+    cancel_handle, causes, consent_card, email_rules, fleet_permissions, grant_enforcement,
+    grant_revokes, health_sentences, mail_handoffs, mail_leftovers, mail_replies, mail_restart,
+    permission_cards, permission_files, permission_revoke, permission_scope, removal_reports,
+    website_access,
+};
 
 use crate::call_record_supervisor::{
     begin_call_record, call_record_unavailable, settle_call_record, CallRecordWorkers,

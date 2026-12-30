@@ -22,7 +22,7 @@ mod ability_source {
 
 // The Mail fixtures in the library's test support depend on its private modules.
 // The standalone launcher needs only the shared timeout.
-#[path = "../src/test_support/hang_guard.rs"]
+#[path = "../../cerebellum-permissions/src/test_support/hang_guard.rs"]
 mod test_support;
 
 #[path = "../src/ability_helper/paths.rs"]

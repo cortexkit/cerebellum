@@ -1332,11 +1332,39 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     for (source, spawns, blocking, sleeps, sleeps_until) in [
         (include_str!("../marker_watch.rs"), 1, 0, 2, 1),
         (include_str!("../mod.rs"), 0, 0, 0, 0),
-        (include_str!("../reconcile/mod.rs"), 0, 0, 0, 1),
-        (include_str!("../reconcile/commit.rs"), 1, 1, 1, 0),
-        (include_str!("../reconcile/stage.rs"), 0, 1, 0, 1),
+        (
+            include_str!("../../../../cerebellum-permissions/src/ability_catalog/reconcile/mod.rs"),
+            0,
+            0,
+            0,
+            1,
+        ),
+        (
+            include_str!(
+                "../../../../cerebellum-permissions/src/ability_catalog/reconcile/commit.rs"
+            ),
+            1,
+            1,
+            1,
+            0,
+        ),
+        (
+            include_str!(
+                "../../../../cerebellum-permissions/src/ability_catalog/reconcile/stage.rs"
+            ),
+            0,
+            1,
+            0,
+            1,
+        ),
         (include_str!("../prefetch.rs"), 0, 2, 0, 0),
-        (include_str!("../module_load.rs"), 0, 1, 0, 0),
+        (
+            include_str!("../../../../cerebellum-permissions/src/ability_catalog/module_load.rs"),
+            0,
+            1,
+            0,
+            0,
+        ),
     ] {
         let code: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(code.matches("spawn(").count(), spawns);

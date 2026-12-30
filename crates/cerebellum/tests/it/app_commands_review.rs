@@ -360,7 +360,7 @@ fn every_mail_source_file_is_covered_by_the_review() {
         "crates/cerebellum-ability/src/app_command/mod.rs",
         "crates/cerebellum-macos/src/apple_mail/native.rs",
         "crates/cerebellum/src/ability_use/host_command/mail/send.rs",
-        "crates/cerebellum/src/email_rules.rs",
+        "crates/cerebellum-permissions/src/email_rules.rs",
         "scripts/desk-build-mail.sh",
         "scripts/release/signing-inputs.sh",
     ] {

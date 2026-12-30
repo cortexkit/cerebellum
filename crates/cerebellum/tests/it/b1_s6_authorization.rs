@@ -303,7 +303,8 @@ fn missing_grant_is_opaque_and_observations_have_an_empty_hazard_floor() {
 #[test]
 fn production_action_grant_mint_carries_disclosure_scope() {
     let management = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/website_grants/mod.rs"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../cerebellum-permissions/src/website_grants/mod.rs"),
     )
     .expect("read the production browser grant mint");
     for required in [

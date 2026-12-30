@@ -152,7 +152,7 @@ jobs:
         env:
           CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION: takeover-timed-approval-ci
         run: |
-          cargo test --locked -p cerebellum --lib -- timed_takeover takeover_setting_only_offers_timed settings_startup_serves_review_and_waits_for_the_effective_view settings::tests::
+          cargo test --locked -p cerebellum -p cerebellum-permissions --lib -- timed_takeover takeover_setting_only_offers_timed settings_startup_serves_review_and_waits_for_the_effective_view settings::tests::
           cargo test --locked -p cerebellum --test it computer_takeover::timed::
 
       # Without its key a build has no trace of the notice, so the gate's unkeyed
@@ -161,7 +161,7 @@ jobs:
         env:
           CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION: permission-notice-ci
         run: |
-          cargo test --locked -p cerebellum --lib -- permission_notice permission_windows settings:: module_runtime lifecycle
+          cargo test --locked -p cerebellum -p cerebellum-permissions --lib -- permission_notice permission_windows settings:: module_runtime lifecycle
 
       - name: Installed abilities across updates and undo
         run: bash scripts/lib/ability-host-crossing.sh
@@ -172,8 +172,9 @@ jobs:
         env:
           CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION: ability-package-host-ci
         run: |
-          cargo test --locked -p cerebellum --lib -- ability
+          cargo test --locked -p cerebellum -p cerebellum-permissions --lib -- ability
           cargo test --locked -p cerebellum --features test-support --lib -- ability
+          cargo test --locked -p cerebellum-permissions --features module-test-support --lib -- ability
 
       # Sending email and mail for one address compile only with their review keys,
       # so the gate's unkeyed build never runs them. The `-ci` values are refused
@@ -183,8 +184,8 @@ jobs:
           CEREBELLUM_APP_COMMANDS_REVIEW_REVISION: app-commands-ci
           CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION: mail-address-ci
         run: |
-          cargo clippy --locked -p cerebellum --all-targets -- -D warnings
-          cargo test --locked -p cerebellum --lib -- mail email ability
+          cargo clippy --locked -p cerebellum -p cerebellum-permissions --all-targets -- -D warnings
+          cargo test --locked -p cerebellum -p cerebellum-permissions --lib -- mail email ability
 
       # Run cerebellum's build script with the review keys release-build.sh
       # exports, without packaging anything, so a key that no longer matches
@@ -446,7 +447,17 @@ jobs:
           $filters = @( & python scripts/lib/test-support-filters.py )
           if ($LASTEXITCODE -ne 0) { throw 'deriving the test-support-only tests failed' }
           if (-not $filters -or $filters.Count -eq 0) { throw 'the derived test-support-only list is empty; refusing to pass nothing' }
-          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'test-support', '--lib') -TestArgs ($filters + @('--exact'))
+          # Each line names a package, its feature and a test. Run each library's own tests.
+          $ran = 0
+          foreach ($library in @(@('cerebellum', 'test-support'), @('cerebellum-permissions', 'module-test-support'))) {
+            $package, $feature = $library
+            $names = @($filters | Where-Object { $_ -cmatch "^$package $feature (\S+)$" } | ForEach-Object { ($_ -csplit ' ')[2] })
+            $ran += $names.Count
+            if ($names.Count -eq 0) { continue }
+            ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', $package, '--features', $feature, '--lib') -TestArgs ($names + @('--exact'))
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($ran -ne $filters.Count) { throw "ran $ran of the $($filters.Count) test-support-only tests" }
 
       - name: Windows production admission tests
         if: ${{ !cancelled() && matrix.desk_phase == 'desk-x64' }}

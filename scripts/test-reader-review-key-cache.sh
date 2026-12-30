@@ -22,7 +22,7 @@ grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COM
   "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
-members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim"]
+members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-permissions"]
 resolver = "2"
 EOF
 cat > crates/cerebellum/Cargo.toml <<'EOF'
@@ -32,6 +32,7 @@ version = "0.0.0"
 edition = "2021"
 [features]
 desk-probe = []
+test-support = []
 [lib]
 path = "fixture.rs"
 [build-dependencies]
@@ -50,6 +51,20 @@ cat > crates/cerebellum/fixture.rs <<'EOF'
 #[cfg(not(macos_ability_readers_reviewed))]
 compile_error!("the fixture did not bind the reader review key");
 EOF
+cat > crates/cerebellum-permissions/Cargo.toml <<'EOF'
+[package]
+name = "cerebellum-permissions"
+version = "0.0.0"
+edition = "2021"
+autotests = false
+[features]
+desk-probe = []
+module-test-support = []
+test-support = []
+[lib]
+path = "fixture.rs"
+EOF
+: > crates/cerebellum-permissions/fixture.rs
 for role in fda pim; do
   cat > "crates/cerebellum-ability-$role/Cargo.toml" <<EOF
 [package]
@@ -78,7 +93,7 @@ build_output="$PWD/build-output"
 ambient_build="$scratch/ambient-build"
 reader_build() {
   CARGO_BUILD_BUILD_DIR="$build_output" CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$key" \
-    cargo check --color never --target-dir "$build_output" --lib --offline --locked --verbose "$@"
+    cargo check --color never --target-dir "$build_output" -p reader-key-fixture --lib --offline --locked --verbose "$@"
 }
 reject_stale_reader_build() {
   local description=$1 output
@@ -477,6 +492,173 @@ for flag in assume-unchanged skip-worktree; do
 done
 address_build
 
+# The permission rules are a package of their own, whose build script compiles the
+# same validators. Build each of the two alone, so that neither hides behind the other.
+rules_check() {
+  CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo check --color never --target-dir "$build_output" -p cerebellum-permissions --lib --offline --locked --verbose "$@"
+}
+expect_fresh() {
+  local label=$1 output
+  shift
+  output=$("$@" 2>&1)
+  if [[ $output != *"Fresh "* || $output == *"Checking "* ]]; then
+    printf 'FAIL %s: expected a build that reuses everything:\n%s\n' "$label" "$output" >&2
+    failures=$((failures + 1))
+  else
+    printf 'ok   %s\n' "$label"
+  fi
+}
+# Bind keys at one reviewed commit: the lines go in after it, all naming it.
+bind_line() {
+  awk -v a="$1" -v line="$2" '{ print } $0 == a { print line }' "$release_script" > "$scratch/bound-script"
+  cat "$scratch/bound-script" > "$release_script"
+  grep -Fqx -- "$2" "$release_script"
+}
+joint_tip=$(git rev-parse HEAD)
+git reset -q --hard "$tip"
+joint_readers="macos-ability-readers-review/v1@$tip"
+joint_commands="macos-app-commands-review/v1@$tip"
+joint_address="mail-address-review/v1@$tip"
+joint() {
+  CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$joint_readers" \
+    CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="$joint_commands" \
+    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION="$joint_address" "$@"
+}
+module_check() {
+  CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo check --color never --target-dir "$build_output" -p reader-key-fixture --lib --offline --locked --verbose "$@"
+}
+both_accept() {
+  local label=$1 package
+  for package in module_check rules_check; do
+    if joint "$package" > /dev/null 2>&1; then
+      printf 'ok   %s: %s\n' "$package" "$label"
+    else
+      printf 'FAIL %s: %s\n' "$package" "$label" >&2
+      joint "$package" >&2 || true
+      failures=$((failures + 1))
+    fi
+  done
+}
+both_refuse() {
+  local label=$1 expected=$2 package
+  for package in module_check rules_check; do
+    expect_refused "$package: $label" "$expected" joint "$package"
+  done
+}
+bind_line "$anchor" "export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=$joint_readers"
+bind_line "$commands_anchor" "export $commands_key=$joint_commands"
+git commit -qam 'Bind the readers and the Mail commands at one commit'
+joint_address='' both_accept 'Mail with the readers'
+bind_line "$address_anchor" "export $address_key=$joint_address"
+git commit -qam 'Bind both Mail keys at one commit'
+both_accept 'both Mail keys and the readers'
+stale="$commands_key ($joint_commands): scripts/release-build.sh changed after"
+joint_readers='' both_refuse 'the readers key unset beside its line' "$stale"
+joint_readers="macos-ability-readers-review/v1@$(git rev-parse --short=12 "$tip")" \
+  both_refuse 'the readers key changed beside its line' "$stale"
+joint_address='' both_refuse 'the Mail address key unset beside its line' "$stale"
+joint_commands='' both_refuse 'the Mail commands key unset beside its line' \
+  "$address_key ($joint_address): scripts/release-build.sh changed after"
+both_accept 'every companion key restored'
+for package in module_check rules_check; do
+  # The edits below for the other package changed a file that this one compiles too.
+  joint "$package" > /dev/null 2>&1
+  expect_fresh "$package: a second build of the bound keys" joint "$package"
+  for edited in crates/cerebellum-permissions/src/computer_grants.rs crates/cerebellum/review_keys.rs; do
+    printf '\n// unreviewed edit\n' >> "$edited"
+    expect_refused "$package: an edit of $edited" 'the key is stale' joint "$package"
+    git restore -- "$edited"
+    joint "$package" > /dev/null 2>&1
+    expect_fresh "$package: $edited restored" joint "$package"
+  done
+done
+expect_refused 'the permission rules in a release with the desk-probe feature' "$desk_refusal" \
+  rules_check --release --features desk-probe
+expect_refused 'the permission rules in a release with the desk-probe cfg' "$desk_refusal" \
+  effective_desk_probe rules_check --release
+
+# What a build script tells the code about the keys that both packages consult.
+key_state() {
+  "$@" --message-format=json 2> "$scratch/key-state" |
+    jq -r 'select(.reason == "build-script-executed") | (.cfgs[], (.env[] | join("=")))' |
+    grep -E '^(takeover_timed_approval_reviewed|ability_package_host_reviewed|windows_agent_browser_reviewed|(app_commands|mail_address|mail)_reviewed|app_commands_test_support|mail_command_worker|CEREBELLUM_(BOUND_HOST_BUILTINS|BUILD_REV|BUILD_TREE)=.*)$' |
+    LC_ALL=C sort
+}
+same_state() {
+  local label=$1 expected=$2 module rules
+  module=$(key_state module_check "${module_args[@]+"${module_args[@]}"}")
+  rules=$(key_state rules_check "${rules_args[@]+"${rules_args[@]}"}")
+  if [[ $module != "$rules" || $module != *'CEREBELLUM_BUILD_REV='* ]] ||
+    { [[ -n $expected ]] && ! grep -Fqx -- "$expected" <<< "$rules"; }; then
+    printf 'FAIL %s: cerebellum has\n%s\nand the permission rules have\n%s\n' "$label" "$module" "$rules" >&2
+    failures=$((failures + 1))
+  else
+    printf 'ok   %s\n' "$label"
+  fi
+}
+module_args=() rules_args=()
+# The fixture's own program insists on the readers key; no review is bound here.
+export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=desk-check-only/fixture
+same_state 'no key' ''
+unkeyed=$(key_state rules_check)
+for keyed in \
+  'TAKEOVER_TIMED_APPROVAL takeover-timed-approval-ci takeover_timed_approval_reviewed' \
+  'ABILITY_PACKAGE_HOST ability-package-host-ci ability_package_host_reviewed' \
+  'APP_COMMANDS app-commands-ci app_commands_reviewed' \
+  'MAIL_ADDRESS mail-address-ci mail_address_reviewed' \
+  'WINDOWS_AGENT_BROWSER windows-browser-ci '; do
+  read -r name value cfg <<< "$keyed"
+  name="CEREBELLUM_${name}_REVIEW_REVISION"
+  export "$name=$value"
+  same_state "$name=$value" "$cfg"
+  unset "$name"
+  same_state "$name unset again" ''
+  if [[ $(key_state rules_check) != "$unkeyed" ]]; then
+    printf 'FAIL the permission rules keep something of %s\n' "$name" >&2
+    failures=$((failures + 1))
+  fi
+done
+module_args=(--features test-support) rules_args=(--features module-test-support)
+CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci same_state 'the Mail fixture of the module switch' app_commands_test_support
+for package in "module_check --features test-support" "rules_check --features module-test-support"; do
+  # shellcheck disable=SC2086
+  CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@$tip" \
+    expect_refused "$package with a reviewed package host" \
+    'test-support cannot be combined with a reviewed ability package host' $package
+done
+
+# The feature only asks for the fixtures of the permission rules.
+expect_fixtures() {
+  local wanted=$1 label=$2 found=no
+  shift 2
+  if rules_check --features test-support --message-format=json "$@" 2> /dev/null |
+    jq -e 'select(.reason == "build-script-executed") | select(.cfgs | index("permission_fixtures"))' > /dev/null; then
+    found=yes
+  fi
+  if [[ $found != "$wanted" ]]; then
+    printf 'FAIL %s: expected fixtures=%s\n' "$label" "$wanted" >&2
+    failures=$((failures + 1))
+  else
+    printf 'ok   %s: fixtures=%s\n' "$label" "$found"
+  fi
+}
+unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
+expect_fixtures yes 'an unoptimized development build that asks'
+expect_fixtures no 'a release that asks' --release
+CARGO_PROFILE_RELEASE_OPT_LEVEL=0 expect_fixtures no 'a release without optimization' --release
+CARGO_PROFILE_DEV_OPT_LEVEL=1 expect_fixtures no 'an optimized development build'
+CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION="private-input-route-review/v1@$tip" \
+  expect_fixtures no 'a real review of another key'
+CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci expect_fixtures yes 'a key of the tests'
+CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
+  CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION="private-input-route-review/v1@$tip" \
+  expect_fixtures no 'a key of the tests beside a real review'
+expect_fixtures yes 'the same build again, without any key'
+git reset -q --hard "$joint_tip"
+address_build
+
 # A submodule can ask Git to leave it out of every comparison.
 submodule=crates/cerebellum/src/fixture_module
 mkdir "$submodule"
@@ -600,5 +782,5 @@ commands='' expect_refused 'committed Mail source edit, with only the Mail addre
   "$address_key ($address): the reviewed Mail paths changed after" address_build
 
 if [ "$failures" -ne 0 ]; then exit 1; fi
-echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired and both Mail reviews checked'
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired and both Mail reviews, and the permission rules checked'
 finished=1

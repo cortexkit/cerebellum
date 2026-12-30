@@ -84,7 +84,7 @@ fn no_file_names_the_reverse_lane() {
     let crates = crates_root();
     let this_file = crates.join("cerebellum/tests/it/no_reverse_lane.rs");
     let mut files = Vec::new();
-    for member in ["cerebellum", "cerebellum-core"] {
+    for member in ["cerebellum", "cerebellum-core", "cerebellum-permissions"] {
         files_under(&crates.join(member), &mut files);
     }
     let mut found = Vec::new();
@@ -99,7 +99,7 @@ fn no_file_names_the_reverse_lane() {
             found.push(format!("{}: {name}", file.display()));
         }
     }
-    // Both crates hold hundreds of files, so a small count means the walk
+    // The crates hold hundreds of files, so a small count means the walk
     // looked in the wrong place and proved nothing.
     assert!(
         scanned > 200,
@@ -125,7 +125,7 @@ fn shipped_code_sends_no_reverse_lane_question() {
     let crates = crates_root();
     let mut found = Vec::new();
     let mut scanned = 0;
-    for member in ["cerebellum", "cerebellum-core"] {
+    for member in ["cerebellum", "cerebellum-core", "cerebellum-permissions"] {
         let mut files = Vec::new();
         files_under(&crates.join(member).join("src"), &mut files);
         files.retain(|file| file.extension().is_some_and(|ext| ext == "rs"));
@@ -151,7 +151,8 @@ fn shipped_code_sends_no_reverse_lane_question() {
 
     // Planted in the card renderer, a lane request body is seen; the same
     // text in a doc comment or in a test-only item is not.
-    let card = std::fs::read_to_string(crates.join("cerebellum/src/consent_card.rs")).unwrap();
+    let card =
+        std::fs::read_to_string(crates.join("cerebellum-permissions/src/consent_card.rs")).unwrap();
     let anchor = r#"json!({ "params": params })"#;
     assert!(card.contains(anchor), "the planted control lost its anchor");
     assert!(lane_sends(&card).is_empty());
@@ -165,8 +166,8 @@ fn shipped_code_sends_no_reverse_lane_question() {
         "a planted lane send was not seen"
     );
     let documented = card.replace(
-        "pub(crate) struct ConsentCard {",
-        "/// Once sent as `elicitation/create`.\npub(crate) struct ConsentCard {",
+        "pub struct ConsentCard {",
+        "/// Once sent as `elicitation/create`.\npub struct ConsentCard {",
     );
     assert!(lane_sends(&documented).is_empty());
     let tested = format!(

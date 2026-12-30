@@ -12,7 +12,7 @@ SCANNER = Path(__file__).with_name("call-scope-scan.py")
 OWNER = "crates/cerebellum/src/terminal_arbiter.rs"
 READER = "crates/another-crate/src/platform/nested/reader.rs"
 ABILITY = "crates/cerebellum/src/ability/call.rs"
-PERMISSIONS = "crates/cerebellum/src/grant_enforcement.rs"
+PERMISSIONS = "crates/cerebellum-permissions/src/grant_enforcement.rs"
 
 OWNER_SOURCE = """\
 use cerebellum_core::call::CURRENT_CALL;

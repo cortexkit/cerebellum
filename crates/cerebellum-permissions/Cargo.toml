@@ -1,0 +1,72 @@
+[package]
+name = "cerebellum-permissions"
+# Always the version of cerebellum: a retried removal compares it between builds.
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The permission rules, grant stores and approval cards of ck-cerebellum."
+
+[features]
+default = []
+# Requests this crate's fixtures for the tests of another crate. build.rs alone
+# decides whether a build gets them (cfg permission_fixtures): Cargo also passes
+# the features of development dependencies to examples and release checks.
+test-support = [
+    "cerebellum-computer/test-support",
+    "cerebellum-core/test-support",
+    "dep:cortexkit-test-support",
+    "dep:ed25519-dalek",
+    "dep:p256",
+    "tokio/test-util",
+]
+# cerebellum's own test-support: lets its tests load ability fixtures from a folder.
+module-test-support = []
+desk-probe = ["cerebellum-windows/desk-probe"]
+
+[lib]
+name = "cerebellum_permissions"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+cerebellum-ability = { path = "../cerebellum-ability" }
+cerebellum-ability-host = { path = "../cerebellum-ability-host" }
+cerebellum-computer = { path = "../cerebellum-computer" }
+cerebellum-core = { path = "../cerebellum-core" }
+cingulate-grant = { workspace = true }
+cortexkit-bus-client = "=0.7.5"
+cortexkit-bus-naming = "=0.5.36"
+cortexkit-causes = "=0.1.3"
+cortexkit-fleet-guard = { workspace = true }
+cortexkit-test-support = { version = "=0.1.20", optional = true }
+ed25519-dalek = { version = "=2.2.0", optional = true }
+getrandom = "=0.2.17"
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"], optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subc-control = { workspace = true }
+subc-protocol = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cerebellum-macos = { path = "../cerebellum-macos" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cerebellum-linux = { path = "../cerebellum-linux" }
+
+[target.'cfg(windows)'.dependencies]
+cerebellum-windows = { path = "../cerebellum-windows" }
+
+[dev-dependencies]
+async-nats = { version = "=0.50.0", default-features = false, features = ["jetstream", "kv", "nkeys", "nuid", "ring", "server_2_10"] }
+cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
+cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
+cortexkit-test-support = "=0.1.20"
+ed25519-dalek = "=2.2.0"
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"] }
+tokio = { workspace = true, features = ["test-util"] }

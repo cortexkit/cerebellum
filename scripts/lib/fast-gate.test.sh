@@ -160,7 +160,7 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum-windows/src/devtools_pipe/reader.rs windows_chrome_devtools_pipe || return 1
   expect_source_suites crates/cerebellum-windows/src/writability.rs doctor_windows || return 1
   expect_source_suites crates/cerebellum-windows/src/process_rights.rs windows_closed_program || return 1
-  expect_source_suites crates/cerebellum/src/computer_grants.rs \
+  expect_source_suites crates/cerebellum-permissions/src/computer_grants.rs \
     computer_grant_store_health conformance durable_permissions flow_live format_floor it || return 1
   expect_source_suites crates/cerebellum/src/computer_capability/mod.rs \
     conformance flow_live hardware_observer_health it || return 1
@@ -176,7 +176,7 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/planes.rs \
     browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor hardware_observer_health it mail_privacy scope_revocation_live shutdown_endings || return 1
-  expect_source_suites crates/cerebellum/src/website_grants/mod.rs \
+  expect_source_suites crates/cerebellum-permissions/src/website_grants/mod.rs \
     conformance flow_live it scope_revocation_live || return 1
   expect_source_suites crates/cerebellum/src/profile/managed/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live format_floor it scope_revocation_live || return 1
@@ -199,7 +199,7 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum/src/ability_helper/macos_tests/shared_fixture.rs \
     ability_helper_signing conformance it || return 1
   expect_source_suites crates/cerebellum/tests/ability_helper_signing.rs ability_helper_signing it || return 1
-  expect_source_suites crates/cerebellum/src/test_support/hang_guard.rs \
+  expect_source_suites crates/cerebellum-permissions/src/test_support/hang_guard.rs \
     ability_helper_signing conformance it mail_privacy || return 1
   expect_source_suites crates/cerebellum-macos/src/code_signing.rs ability_helper_signing || return 1
   expect_source_suites crates/cerebellum-macos/src/launch.rs ability_helper_signing it || return 1
@@ -217,6 +217,40 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum/tests/browser_session_wire.rs browser_session_wire it
 }
 
+expect_permission_library() {
+  if ! { grep -Fxq 'P|cerebellum-permissions' <<< "$2" && grep -Fxq 'L|cerebellum-permissions' <<< "$2" &&
+    grep -Fxq 'T|cerebellum-permissions|it' <<< "$2"; }; then
+    echo "$1 did not select all tests of cerebellum-permissions"
+    return 1
+  fi
+}
+
+# Inputs of the permission library that live in other crates.
+permission_input_plans() {
+  local metadata plan path
+  metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
+  for path in crates/cerebellum/review_keys.rs \
+    crates/cerebellum/readers_review_paths.rs \
+    crates/cerebellum/resources/public-mail-domains.txt \
+    crates/cerebellum/test-vectors/catalog-install-consumers-v1/consumers.json \
+    crates/cerebellum/tests/fixtures/elicitation-request-v1/SHA256SUMS \
+    crates/cerebellum/tests/vectors/consent-requester-v2/SHA256SUMS \
+    crates/cerebellum-core/src/file_replace.rs \
+    crates/cerebellum-core/src/runtime/clock.rs \
+    crates/cerebellum-permissions/Cargo.toml \
+    crates/cerebellum-permissions/build.rs; do
+    plan="$(cd "$repo_root" && plan_for_files "$path" "$metadata")" || return 1
+    expect_permission_library "$path" "$plan" || return 1
+    if ! { grep -Fxq 'P|cerebellum' <<< "$plan" && grep -Fxq 'L|cerebellum' <<< "$plan"; }; then
+      echo "$path did not select the library tests of cerebellum"
+      return 1
+    fi
+  done
+  # Its manifest decides the features of every cerebellum suite.
+  plan="$(cd "$repo_root" && plan_for_files crates/cerebellum-permissions/Cargo.toml "$metadata")" || return 1
+  grep -Fxq 'T|cerebellum|registration_live' <<< "$plan"
+}
+
 extracted_source_plans() {
   local metadata plan row path
   metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
@@ -228,6 +262,9 @@ extracted_source_plans() {
       grep -Fxq 'P|cerebellum-core' <<< "$plan" && grep -Fxq 'L|cerebellum-core' <<< "$plan" &&
         grep -Fxq 'T|cerebellum-core|it' <<< "$plan" || return 1
     fi
+    if [[ "$path" = crates/cerebellum-permissions/* ]]; then
+      expect_permission_library "$path" "$plan" || return 1
+    fi
   done <<'EOF'
 crates/cerebellum-core/src/artifact_bytes.rs conformance it
 crates/cerebellum-core/src/backup_exclusion.rs ability_helper_signing browser_own_golden browser_session_wire conformance flow_live it vault_deposit_live
@@ -238,58 +275,58 @@ crates/cerebellum-core/src/person_wait.rs conformance it registration_live
 crates/cerebellum-core/src/wall_time.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/cingulate_daemon.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
 crates/cerebellum/src/ability/choices.rs conformance it mail_privacy
-crates/cerebellum/src/ability_catalog/reader.rs conformance it
+crates/cerebellum-permissions/src/ability_catalog/reader.rs conformance it
 crates/cerebellum/src/ability_catalog/service_fixture.rs conformance it
-crates/cerebellum/src/ability_catalog/test_packages.rs conformance it
-crates/cerebellum/src/ability_catalog/reconcile/mod.rs browser_own_golden browser_session_wire conformance flow_live it manifest_flag scope_revocation_live shutdown_endings
-crates/cerebellum/src/ability_catalog/reconcile/resolve.rs conformance it
-crates/cerebellum/src/ability_catalog/reconcile/resolve/packaged.rs conformance it
-crates/cerebellum/src/ability_grants/invocation/commit.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy
-crates/cerebellum/src/ability_grants/tests/invocation.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum-permissions/src/ability_catalog/test_packages.rs conformance it
+crates/cerebellum-permissions/src/ability_catalog/reconcile/mod.rs browser_own_golden browser_session_wire conformance flow_live it manifest_flag scope_revocation_live shutdown_endings
+crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve.rs conformance it
+crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve/packaged.rs conformance it
+crates/cerebellum-permissions/src/ability_grants/invocation/commit.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy
+crates/cerebellum-permissions/src/ability_grants/tests/invocation.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/ability_access/managed.rs conformance flow_live it mail_privacy scope_revocation_live
-crates/cerebellum/src/agent_grants/agent_names.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
-crates/cerebellum/src/agent_grants/app_use_approval.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
-crates/cerebellum/src/agent_grants/app_use_approval/operator_confirm.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
-crates/cerebellum/src/agent_grants/app_use_approval/operator_confirm/tests.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
-crates/cerebellum/src/authorization/address_policy.rs browser_own_golden browser_session_wire conformance flow_live it
-crates/cerebellum/src/authorization/declined_sites.rs browser_own_golden browser_session_wire conformance flow_live it
-crates/cerebellum/src/authorization/keys.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum-permissions/src/agent_grants/agent_names.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
+crates/cerebellum-permissions/src/agent_grants/app_use_approval.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
+crates/cerebellum-permissions/src/agent_grants/app_use_approval/operator_confirm.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
+crates/cerebellum-permissions/src/agent_grants/app_use_approval/operator_confirm/tests.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
+crates/cerebellum-permissions/src/authorization/address_policy.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum-permissions/src/authorization/declined_sites.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum-permissions/src/authorization/keys.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/card_recordings.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/card_recordings/every_card_kind.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/card_recordings/samples.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/card_recordings/samples/abilities.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/card_recordings/samples/websites.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/card_recordings/words.rs browser_own_golden browser_session_wire conformance flow_live it
-crates/cerebellum/src/cingulate_client/desk/test_support.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
-crates/cerebellum/src/cingulate_client/desk/tests.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
-crates/cerebellum/src/cingulate_client/desk/website/effect.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
-crates/cerebellum/src/cingulate_client/live_call.rs ability_helper_signing bridge_peer_ci browser_own_golden browser_session_wire computer_grant_store_health conformance doctor doctor_windows durable_permissions flow_live format_floor hardware_observer_health it mail_privacy manifest_flag registration_live scope_revocation_live shutdown_endings vault_deposit_live windows_chrome_devtools_pipe
-crates/cerebellum/src/computer_grants/approval_settings.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
+crates/cerebellum-permissions/src/cingulate_client/desk/test_support.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
+crates/cerebellum-permissions/src/cingulate_client/desk/tests.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
+crates/cerebellum-permissions/src/cingulate_client/desk/website/effect.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
+crates/cerebellum-permissions/src/cingulate_client/live_call.rs ability_helper_signing bridge_peer_ci browser_own_golden browser_session_wire computer_grant_store_health conformance doctor doctor_windows durable_permissions flow_live format_floor hardware_observer_health it mail_privacy manifest_flag registration_live scope_revocation_live shutdown_endings vault_deposit_live windows_chrome_devtools_pipe
+crates/cerebellum-permissions/src/computer_grants/approval_settings.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/mod.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/process.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/windows_package_signer.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_capability/hidden_apps.rs computer_grant_store_health conformance durable_permissions flow_live format_floor hardware_observer_health it
-crates/cerebellum/src/consent_card/offer.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
-crates/cerebellum/src/consent_drain/answers.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
-crates/cerebellum/src/consent_drain/answers/own_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
+crates/cerebellum-permissions/src/consent_card/offer.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
+crates/cerebellum-permissions/src/consent_drain/answers.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
+crates/cerebellum-permissions/src/consent_drain/answers/own_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/consent_drain/tests/passes.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
-crates/cerebellum/src/deleted_fonso/ended.rs conformance it
-crates/cerebellum/src/email_rules.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy
-crates/cerebellum/src/email_rules/mail_threads.rs conformance it mail_privacy
-crates/cerebellum/src/fleet_permissions/budgets.rs browser_own_golden browser_session_wire conformance flow_live it
-crates/cerebellum/src/fleet_permissions/operations.rs conformance it
+crates/cerebellum-permissions/src/deleted_fonso/ended.rs conformance it
+crates/cerebellum-permissions/src/email_rules.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy
+crates/cerebellum-permissions/src/email_rules/mail_threads.rs conformance it mail_privacy
+crates/cerebellum-permissions/src/fleet_permissions/budgets.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum-permissions/src/fleet_permissions/operations.rs conformance it
 crates/cerebellum/src/fleet_permissions/route.rs conformance it
-crates/cerebellum/src/fleet_permissions/tests/choice.rs conformance it
+crates/cerebellum-permissions/src/fleet_permissions/tests/choice.rs conformance it
 crates/cerebellum/src/fleet_permissions_wire_tests.rs conformance it
 crates/cerebellum/src/fleet_permissions_wire_tests/cards/settling.rs conformance it
 crates/cerebellum/src/fleet_permissions_wire_tests/operations.rs conformance it
 crates/cerebellum/src/restored/mail_tests.rs conformance it
-crates/cerebellum/src/grant_revokes.rs conformance flow_live it
-crates/cerebellum/src/grant_revokes/tests.rs conformance flow_live it
-crates/cerebellum/src/permission_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
-crates/cerebellum/src/grant_revokes/transport.rs conformance flow_live it
+crates/cerebellum-permissions/src/grant_revokes.rs conformance flow_live it
+crates/cerebellum-permissions/src/grant_revokes/tests.rs conformance flow_live it
+crates/cerebellum-permissions/src/permission_cards.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
+crates/cerebellum-permissions/src/grant_revokes/transport.rs conformance flow_live it
 crates/cerebellum/src/control/health_tests.rs conformance it
-crates/cerebellum/src/health_sentences.rs conformance it
+crates/cerebellum-permissions/src/health_sentences.rs conformance it
 crates/cerebellum/src/tests/grant_recovery.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live it scope_revocation_live
 crates/cerebellum/src/management.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
 crates/cerebellum/src/module_runtime.rs conformance flow_live it
@@ -299,15 +336,15 @@ crates/cerebellum/src/permission_scope/dispatch.rs browser_own_golden browser_se
 crates/cerebellum/src/permission_scope/dispatch_tests.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/website_access_tests.rs conformance it
 crates/cerebellum/src/website_access_tests/removed.rs conformance it
-crates/cerebellum/src/permission_scope/correlations.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
-crates/cerebellum/src/permission_scope/key.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
-crates/cerebellum/src/permissions/revoke.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum-permissions/src/permission_scope/correlations.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
+crates/cerebellum-permissions/src/permission_scope/key.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
+crates/cerebellum-permissions/src/permissions/revoke.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/terminal_arbiter/permission_tests.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it scope_revocation_live shutdown_endings
 crates/cerebellum/src/durable_formats.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it scope_revocation_live
 crates/cerebellum/src/test_support/live_call.rs browser_own_golden browser_session_wire conformance flow_live format_floor it mail_privacy scope_revocation_live
-crates/cerebellum/src/test_support/permission.rs ability_helper_signing conformance it mail_privacy
-crates/cerebellum/src/website_grants/mod.rs conformance flow_live it scope_revocation_live
-crates/cerebellum/src/website_grants/website_offer.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
+crates/cerebellum-permissions/src/test_support/permission.rs ability_helper_signing conformance it mail_privacy
+crates/cerebellum-permissions/src/website_grants/mod.rs conformance flow_live it scope_revocation_live
+crates/cerebellum-permissions/src/website_grants/website_offer.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
 EOF
   # A core file without a module origin must not select module tests.
   expect_source_suites crates/cerebellum-core/src/private_fs.rs
@@ -542,12 +579,12 @@ PY
 mac_mode() {
   uname() { echo Darwin; }
   require_part_host mac && ! require_part_host linux || return 1
-  packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-macos cerebellum-native-host)
-  lib_packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-macos)
+  packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-macos cerebellum-native-host cerebellum-permissions)
+  lib_packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-macos cerebellum-permissions)
   suites=(cerebellum-core:it cerebellum:it cerebellum-ability:model cerebellum-macos:preview_hide)
   select_mac_plan
-  [ "${packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-macos cerebellum-native-host' ] || return 1
-  [ "${lib_packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-macos' ] || return 1
+  [ "${packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-macos cerebellum-native-host cerebellum-permissions' ] || return 1
+  [ "${lib_packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-macos cerebellum-permissions' ] || return 1
   [ "${suites[*]}" = 'cerebellum:it cerebellum-ability:model cerebellum-macos:preview_hide' ] || return 1
   packages=(cerebellum-linux)
   lib_packages=(cerebellum-core)
@@ -847,9 +884,10 @@ calls = Path(sys.argv[1]).read_text().splitlines()
 lint = calls.index('clippy --locked -p cerebellum --all-targets -- -D warnings')
 probe = calls.index('clippy --locked -p cerebellum --example app_use_desk_probe --features desk-probe -- -D warnings')
 probe_lib = calls.index('test --locked -p cerebellum --features desk-probe --lib --no-run')
+probe_rules = calls.index('test --locked -p cerebellum-permissions --features desk-probe --lib --no-run')
 tests = next(i for i, line in enumerate(calls) if line.startswith('test --locked -p cerebellum --lib'))
-if not lint < probe < probe_lib < tests:
-    sys.exit(f'Cargo call indexes: Mac Clippy={lint}, probe Clippy={probe}, probe build={probe_lib}, tests={tests}')
+if not lint < probe < probe_lib < probe_rules < tests:
+    sys.exit(f'Cargo call indexes: Mac Clippy={lint}, probe Clippy={probe}, probe build={probe_lib}, rules probe build={probe_rules}, tests={tests}')
 PY
 
   prepare_fixture_phase 'Linux-only exclusion' mac-linux-only
@@ -946,6 +984,7 @@ PY
     ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-vm-local" 2>&1 || { cat "$scratch/mac-vm-local"; exit 1; }
     grep -Fq 'test --locked -p cerebellum-macos --test preview_hide' "$CALL_LOG" || exit 1
     grep -Fq 'desk-probe' "$CALL_LOG" || exit 1
+    grep -Fxq 'test --locked -p cerebellum-permissions --features desk-probe --lib --no-run' "$CALL_LOG" || exit 1
     # VM form: the same diff skips the desk suite and the probe example
     # build with NOT VERIFIED, never silently, but still compiles the
     # desk-probe lib tests, which need no signing identity or desk.
@@ -954,6 +993,7 @@ PY
     ! grep -Fq -- '--test preview_hide' "$CALL_LOG" || exit 1
     ! grep -Fq 'app_use_desk_probe' "$CALL_LOG" || exit 1
     grep -Fq 'test --locked -p cerebellum --features desk-probe --lib --no-run' "$CALL_LOG" || exit 1
+    grep -Fxq 'test --locked -p cerebellum-permissions --features desk-probe --lib --no-run' "$CALL_LOG" || exit 1
     grep -Fq 'clippy --locked -p cerebellum-macos --all-targets -- -D warnings' "$CALL_LOG" || exit 1
     grep -Fq 'test --locked -p cerebellum-macos --lib' "$CALL_LOG" || exit 1
     grep -Fq '==> SKIP: cerebellum-macos:preview_hide (no window-server session in the macOS VM; local only)' "$scratch/mac-vm-remote" || exit 1
@@ -991,6 +1031,7 @@ check 'a release-build.sh change selects probe_release_isolation' release_script
 check 'Rust includes select their targets and unknown paths select the whole crate' rust_include_plans
 check 'standalone source areas select their binaries without unrelated suites' standalone_source_plans
 check 'each extracted source retains the libraries and suites of its origins' extracted_source_plans
+check 'the inputs of the permission rules select their library and cerebellum' permission_input_plans
 check 'every standalone cerebellum binary has source coverage or an unconditional phase' standalone_source_coverage
 check 'a stale lock naming a reused live pid is not refused' reused_pid_lock
 check 'a live holder keeps its advisory lock after the helper exits' live_pid_lock

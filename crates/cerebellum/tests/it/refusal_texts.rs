@@ -109,6 +109,16 @@ fn crate_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// The sources of the crates that word replies to an agent.
+fn source_roots() -> [PathBuf; 2] {
+    let rules = crate_root().join("../cerebellum-permissions/src");
+    assert!(
+        rules.is_dir(),
+        "the permission rules are gone; update source_roots"
+    );
+    [crate_root().join("src"), rules]
+}
+
 fn rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -282,17 +292,18 @@ fn successes() -> BTreeSet<String> {
 
 #[test]
 fn every_refusal_reason_has_its_own_remedy_or_a_text() {
-    let source_root = crate_root().join("src");
     let mut files = Vec::new();
     for module in REPLY_MODULES {
-        let file = source_root.join(format!("{module}.rs"));
-        let directory = source_root.join(module);
+        let before = files.len();
+        for source_root in source_roots() {
+            let file = source_root.join(format!("{module}.rs"));
+            files.extend(Some(file).filter(|file| file.is_file()));
+            rust_files(&source_root.join(module), &mut files);
+        }
         assert!(
-            file.is_file() || directory.is_dir(),
+            files.len() > before,
             "{module} is gone; update REPLY_MODULES"
         );
-        files.extend(Some(file).filter(|file| file.is_file()));
-        rust_files(&directory, &mut files);
     }
     let test_files = source_scan::test_only_module_files(&files);
     let mut found = BTreeMap::<String, BTreeSet<String>>::new();
@@ -384,7 +395,9 @@ fn every_sentence_that_asks_for_a_restart_names_the_command() {
         ": `ck module restart cerebellum`",
     ];
     let mut files = Vec::new();
-    rust_files(&crate_root().join("src"), &mut files);
+    for source_root in source_roots() {
+        rust_files(&source_root, &mut files);
+    }
     let test_files = source_scan::test_only_module_files(&files);
     let mut sentences = 0;
     let mut without = Vec::new();

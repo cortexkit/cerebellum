@@ -34,7 +34,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the module's own lease clock, built once in Planes::new and shared by Arc",
     ),
     (
-        "src/computer_grants.rs",
+        "../cerebellum-permissions/src/computer_grants.rs",
         "let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());",
         "ComputerGrants::open, whose store in memory serves tests and isolated planes: \
          a grant store reads only the computer's uptime, which is the same for every \
@@ -42,8 +42,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The fewest `.rs` files the real-tree walk may read and still pass. The crate
-/// had 66 under `src` when this was set; the floor sits well below that so
+/// The crates whose code runs in the module, seen from this one.
+const CRATES: &[&str] = &["", "../cerebellum-permissions/"];
+
+/// The fewest `.rs` files the real-tree walk may read in each crate and still
+/// pass. This crate had 66 under `src` when this was set; the floor sits well below that so
 /// ordinary churn never trips it, while a walk pointed at the wrong root, or
 /// one that stopped descending, falls under it even if it still reaches the
 /// file holding the allowed site.
@@ -54,9 +57,11 @@ fn only_the_module_lease_clock_is_constructed_on_production_paths() {
     let scan = scan_crate(Path::new(env!("CARGO_MANIFEST_DIR")));
 
     assert!(
-        scan.files_scanned >= MIN_FILES_SCANNED,
-        "the scan read {} files under src, below the floor of {MIN_FILES_SCANNED}, \
-         so it is not looking at the whole crate and a clean result proves nothing",
+        scan.files_scanned
+            .iter()
+            .all(|scanned| *scanned >= MIN_FILES_SCANNED),
+        "the scan read {:?} files under the src of {CRATES:?}, and {MIN_FILES_SCANNED} is the \
+         floor for each, so it is not looking at a whole crate and a clean result proves nothing",
         scan.files_scanned
     );
     // The module's own clock has to be built somewhere, so not finding it means
@@ -87,42 +92,48 @@ fn only_the_module_lease_clock_is_constructed_on_production_paths() {
     );
 }
 
-/// What one walk over a crate's `src` found.
+/// What one walk over the `src` of all [`CRATES`] found.
 struct TreeScan {
-    files_scanned: usize,
+    files_scanned: Vec<usize>,
     /// Allowed sites, as `path: line`, that the walk did not find.
     missing_allowed: Vec<String>,
     /// Forbidden construction sites, as `path:line: text`.
     violations: Vec<String>,
 }
 
-/// Walks every `.rs` file under `crate_root/src` and runs the detector on each,
-/// with paths reported relative to `crate_root`. Files an out-of-line test
+/// Walks every `.rs` file under the `src` of all [`CRATES`] and runs the detector
+/// on each, with paths reported relative to `crate_root`. Files an out-of-line test
 /// module loads are test code throughout and are left out.
 fn scan_crate(crate_root: &Path) -> TreeScan {
     let mut scan = TreeScan {
-        files_scanned: 0,
+        files_scanned: Vec::new(),
         missing_allowed: Vec::new(),
         violations: Vec::new(),
     };
     let mut allowed_found = vec![false; ALLOWED.len()];
-    let files = rust_sources(&crate_root.join("src"));
-    let test_files = source_scan::test_only_module_files(&files);
-    for file in files.iter().filter(|file| !test_files.contains(file)) {
-        scan.files_scanned += 1;
-        let relative = file
-            .strip_prefix(crate_root)
-            .expect("sources live under the crate root")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let source = std::fs::read_to_string(file).expect("read a crate source file");
-        let sites = construction_sites(&source);
-        for (found, (path, line, _)) in allowed_found.iter_mut().zip(ALLOWED) {
-            if *path == relative && sites.iter().any(|(_, text)| text == line) {
-                *found = true;
+    for prefix in CRATES {
+        let root = crate_root.join(prefix);
+        let files = rust_sources(&root.join("src"));
+        let test_files = source_scan::test_only_module_files(&files);
+        let mut scanned = 0;
+        for file in files.iter().filter(|file| !test_files.contains(file)) {
+            scanned += 1;
+            let within = file
+                .strip_prefix(&root)
+                .expect("sources live under the crate root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let relative = format!("{prefix}{within}");
+            let source = std::fs::read_to_string(file).expect("read a crate source file");
+            let sites = construction_sites(&source);
+            for (found, (path, line, _)) in allowed_found.iter_mut().zip(ALLOWED) {
+                if *path == relative && sites.iter().any(|(_, text)| text == line) {
+                    *found = true;
+                }
             }
+            scan.violations.extend(clock_violations(&relative, &source));
         }
-        scan.violations.extend(clock_violations(&relative, &source));
+        scan.files_scanned.push(scanned);
     }
     for (found, (path, line, _)) in allowed_found.iter().zip(ALLOWED) {
         if !found {
@@ -651,8 +662,9 @@ fn the_clock_detector_passes_every_planted_non_construction() {
     );
 }
 
-/// The walk's control: the real-tree scan's own walk, run over a copy of this
-/// crate's `src` with one violating file planted two directories down.
+/// The walk's control: the real-tree scan's own walk, run over a copy of the
+/// `src` of all [`CRATES`] with one violating file planted in each, two
+/// directories down.
 ///
 /// The snippet controls exercise the detector on text handed to it, and the
 /// premise check only proves the walk reaches `src/planes.rs`. Neither notices a
@@ -662,21 +674,34 @@ fn the_clock_detector_passes_every_planted_non_construction() {
 fn the_tree_walk_reports_a_planted_file_in_a_nested_module() {
     let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let scratch = scratch_directory("lease-clock-walk");
-    copy_tree(&crate_root.join("src"), &scratch.join("src"));
-    let nested = scratch.join("src/planted/deeper");
-    std::fs::create_dir_all(&nested).expect("create the planted module directory");
-    let planted = "pub fn second() { let _ = SystemClock::new(); }\n";
-    std::fs::write(nested.join("second_clock.rs"), planted).expect("plant the violation");
-    // The same text in a file that is not Rust source must not be read.
-    std::fs::write(nested.join("second_clock.txt"), planted).expect("plant the decoy");
+    let copy = scratch.join("cerebellum");
+    std::fs::create_dir_all(&copy).expect("create the copied crate");
+    for prefix in CRATES {
+        copy_tree(
+            &crate_root.join(prefix).join("src"),
+            &copy.join(prefix).join("src"),
+        );
+        let nested = copy.join(prefix).join("src/planted/deeper");
+        std::fs::create_dir_all(&nested).expect("create the planted module directory");
+        let planted = "pub fn second() { let _ = SystemClock::new(); }\n";
+        std::fs::write(nested.join("second_clock.rs"), planted).expect("plant the violation");
+        // The same text in a file that is not Rust source must not be read.
+        std::fs::write(nested.join("second_clock.txt"), planted).expect("plant the decoy");
+    }
 
-    let scan = scan_crate(&scratch);
+    let scan = scan_crate(&copy);
     let _ = std::fs::remove_dir_all(&scratch);
 
     assert_eq!(
         scan.violations,
-        ["src/planted/deeper/second_clock.rs:1: pub fn second() { let _ = SystemClock::new(); }"],
-        "the walk must report the planted .rs file by path, and only it"
+        CRATES
+            .iter()
+            .map(|prefix| format!(
+                "{prefix}src/planted/deeper/second_clock.rs:1: \
+                 pub fn second() {{ let _ = SystemClock::new(); }}"
+            ))
+            .collect::<Vec<_>>(),
+        "the walk must report the planted .rs files by path, and only them"
     );
     assert!(
         scan.missing_allowed.is_empty(),

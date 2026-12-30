@@ -10,7 +10,7 @@ require_part_host() {
 
 mac_package() {
   case "$1" in
-    cerebellum|cerebellum-ability|cerebellum-computer|cerebellum-macos|cerebellum-native-host) return 0 ;;
+    cerebellum|cerebellum-ability|cerebellum-computer|cerebellum-macos|cerebellum-native-host|cerebellum-permissions) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -45,7 +45,7 @@ run_mac_clippy() {
   local args=(--locked)
   for package in "${packages[@]}"; do
     args+=(-p "$package")
-    case "$package" in cerebellum|cerebellum-computer|cerebellum-macos) probe=1 ;; esac
+    case "$package" in cerebellum|cerebellum-computer|cerebellum-macos|cerebellum-permissions) probe=1 ;; esac
   done
   args+=(--all-targets -- -D warnings)
   run_phase "cargo clippy --locked ${packages[*]} --all-targets -- -D warnings (macOS)" \
@@ -70,7 +70,7 @@ run_mac_clippy() {
 run_mac_desk_probe_build() {
   local package probe=0
   for package in "${packages[@]+${packages[@]}}"; do
-    case "$package" in cerebellum|cerebellum-computer|cerebellum-macos) probe=1 ;; esac
+    case "$package" in cerebellum|cerebellum-computer|cerebellum-macos|cerebellum-permissions) probe=1 ;; esac
   done
   if [ "$probe" -eq 0 ]; then
     echo '==> SKIP: desk-probe lib test build (no touched probe package)'
@@ -82,6 +82,9 @@ run_mac_desk_probe_build() {
   # person-present desk.
   run_phase "cargo test --locked -p cerebellum --features desk-probe --lib --no-run (macOS)" \
     cargo test --locked -p cerebellum --features desk-probe --lib --no-run || return 1
+  # The permission rules have probe tests of their own in their library.
+  run_phase "cargo test --locked -p cerebellum-permissions --features desk-probe --lib --no-run (macOS)" \
+    cargo test --locked -p cerebellum-permissions --features desk-probe --lib --no-run || return 1
 }
 
 run_linux_part() {

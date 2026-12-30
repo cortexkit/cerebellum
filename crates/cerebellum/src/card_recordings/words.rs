@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cerebellum_ability::label::{app_name_or_identity, ANOTHER_MAIL_ACCOUNT, UNNAMED_APP};
@@ -8,7 +6,7 @@ use serde_json::{json, Value};
 use super::samples;
 use crate::cingulate_client::card::fixtures::FixtureCard;
 use crate::cingulate_client::features::CingulateFeatures;
-use crate::consent_card::words::{assert_words_cover, NAMES};
+use crate::consent_card::words::assert_words_cover;
 use crate::consent_card::{Name, Phrase, Said};
 
 #[test]
@@ -129,53 +127,6 @@ fn a_mixed_list_of_sites_changes_its_order_only_in_the_texts() {
             "where": "this_computer"
         })
     );
-}
-
-/// Our sources without the tests and the list of phrases itself, by their path in `src`.
-fn sources() -> BTreeMap<String, String> {
-    fn read(root: &Path, folder: PathBuf, found: &mut BTreeMap<String, String>) {
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.strip_prefix(root).unwrap().to_string_lossy();
-            let name = name.replace('\\', "/");
-            let last = name.rsplit('/').next().unwrap();
-            if path.is_dir() {
-                if last != "tests" && !last.ends_with("_tests") && name != "card_recordings" {
-                    read(root, path, found);
-                }
-            } else if last.ends_with(".rs")
-                && !last.ends_with("tests.rs")
-                && !name.starts_with("consent_card/")
-                && name != "card_recordings.rs"
-            {
-                found.insert(name, std::fs::read_to_string(&path).unwrap());
-            }
-        }
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut found = BTreeMap::new();
-    read(&root, root.clone(), &mut found);
-    assert!(found.len() > 100);
-    found
-}
-
-/// The translators work on each entry, so none stands there for nothing.
-#[test]
-fn every_phrase_of_the_list_is_used_on_a_card_or_permission_row() {
-    let mut sources = sources();
-    // The type itself uses one of them. In the list the names stand without `Phrase::`.
-    let own = include_str!("../consent_card/words.rs");
-    sources.insert("consent_card/words.rs".into(), own.to_owned());
-    for name in NAMES {
-        let used = format!("Phrase::{name}");
-        let is_used = |text: &String| {
-            text.match_indices(&used).any(|(at, _)| {
-                let next = text[at + used.len()..].chars().next();
-                !next.is_some_and(|next| next.is_alphanumeric())
-            })
-        };
-        assert!(sources.values().any(is_used), "{name}");
-    }
 }
 
 /// The words that stand for a missing name are ours. They're never sent as a name,
