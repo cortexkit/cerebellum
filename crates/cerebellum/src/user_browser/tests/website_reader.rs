@@ -391,7 +391,7 @@ pub(super) fn timed_store_at(
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     (store, clock, uptime)
 }
@@ -538,7 +538,7 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
         let store = Arc::new(
             AgentGrants::in_memory(Some("test-machine".into()))
                 .with_clock(clock.clone())
-                .with_lease_clock(uptime.clone()),
+                .with_fixture_clock(uptime.clone()),
         );
         let granted = if choice == SITE_DENY { SITE } else { choice };
         let card = saved_card("el_receipt", origin, offer, &[granted]);
@@ -2064,7 +2064,7 @@ async fn same_service_detached_answer_keeps_only_the_time_left_on_the_card() {
         let store = Arc::new(
             AgentGrants::in_memory(Some("test-machine".into()))
                 .with_clock(clock.clone())
-                .with_lease_clock(uptime.clone()),
+                .with_fixture_clock(uptime.clone()),
         );
         let card = saved_card("el_writer", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
         let fixture = detach_offers(&store, &[card], None).await;
@@ -2211,7 +2211,7 @@ async fn held_and_fresh_input_refuse_after_timed_clock_discontinuity_or_suspend(
         let store = Arc::new(
             AgentGrants::in_memory(Some("test-machine".into()))
                 .with_clock(clock.clone())
-                .with_lease_clock(uptime.clone()),
+                .with_fixture_clock(uptime.clone()),
         );
         let fixture = detach_offers(
             &store,
@@ -2289,7 +2289,7 @@ async fn navigation_policy_drops_expired_public_authority_but_keeps_an_always_si
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     let public = saved_card("el_public", ORIGIN, WebsiteAccessOffer::Edit, &[PUBLIC]);
     let permanent = saved_card("el_site", ORIGIN, WebsiteAccessOffer::Edit, &[ALWAYS]);
@@ -2920,7 +2920,7 @@ async fn an_answer_that_expires_while_its_row_is_written_records_not_applied() {
             Some("test-machine".into()),
         )
         .with_clock(clock.clone())
-        .with_lease_clock(uptime.clone()),
+        .with_fixture_clock(uptime.clone()),
     );
     let card = saved_card("el_late", ORIGIN, WebsiteAccessOffer::Edit, &[SITE, ALWAYS]);
     let fixture = detach_offers(&store, &[card], None).await;
@@ -3289,7 +3289,7 @@ fn elapsed_store() -> (
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     (store, clock, uptime)
 }

@@ -830,7 +830,7 @@ pub(super) mod effect {
                 Some("test-machine".into()),
             )
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
         );
         let card = saved_card("el_late", ORIGIN, WebsiteAccessOffer::Edit, &[SITE, ALWAYS]);
         let fixture = detach_offers(&store, &[card], None).await;

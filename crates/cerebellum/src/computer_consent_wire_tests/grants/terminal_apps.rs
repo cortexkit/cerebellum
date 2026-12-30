@@ -108,14 +108,13 @@ fn the_stores_of_the_module_run_on_the_modules_own_clock() {
         None,
         crate::JournalPersistence::Isolated,
     );
-    let own = Arc::as_ptr(planes.lease_clock()).cast::<()>();
     for store in [
         planes.management.agent_grants(),
         planes.management.apps.computer_grants().agent_grants(),
         planes.management.websites.unified_agent_grants().unwrap(),
     ] {
-        let clock = store.website_clock().unwrap();
-        assert_eq!(Arc::as_ptr(&clock).cast::<()>(), own);
+        assert!(store.uses_lease_clock(planes.lease_clock()));
+        assert!(!store.uses_lease_clock(&Arc::new(cerebellum_core::clock::SystemClock::new())));
     }
 }
 

@@ -74,7 +74,7 @@ impl Time {
         Arc::new(
             AgentGrants::open(self.storage.clone(), &NoLegacy, Some(machine.into()))
                 .with_clock(self.clock.clone())
-                .with_lease_clock(self.uptime.clone()),
+                .with_fixture_clock(self.uptime.clone()),
         )
     }
 

@@ -424,7 +424,7 @@ impl Session {
         let wall = Arc::new(ManualWallClock::at(100_000 * MINUTE));
         let store = AgentGrants::in_memory(Some("machine".into()))
             .with_clock(wall.clone())
-            .with_lease_clock(uptime.clone());
+            .with_fixture_clock(uptime.clone());
         let code = Arc::new(Changeable {
             app,
             open: AtomicBool::new(true),
@@ -619,7 +619,7 @@ impl Clocks {
             Some("machine".into()),
         )
         .with_clock(wall.clone())
-        .with_lease_clock(uptime.clone());
+        .with_fixture_clock(uptime.clone());
         let store = change(store);
         let service = CardService::new();
         Self {

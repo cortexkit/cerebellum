@@ -36,7 +36,7 @@ impl Computer {
         let storage = FilesystemAgentGrantStorage::new(self.scratch.0.join(AGENT_GRANT_STORE_FILE));
         AgentGrants::open_filesystem(storage, Some(MACHINE.into()))
             .with_clock(self.wall.clone())
-            .with_lease_clock(self.uptime.clone())
+            .with_fixture_clock(self.uptime.clone())
     }
 
     fn removals(&self) -> PathBuf {

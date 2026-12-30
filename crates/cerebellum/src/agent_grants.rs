@@ -487,7 +487,16 @@ impl AgentGrants {
 
     /// Attach the same clock as the service before issuing timed approvals.
     /// Reattaching invalidates existing leases and pending clock samples.
-    pub(crate) fn with_lease_clock(mut self, clock: Arc<WebsiteClock>) -> Self {
+    pub(crate) fn with_lease_clock(self, clock: Arc<cerebellum_core::clock::SystemClock>) -> Self {
+        self.attach_lease_clock(clock)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fixture_clock(self, clock: Arc<TestWebsiteClock>) -> Self {
+        self.attach_lease_clock(clock)
+    }
+
+    fn attach_lease_clock(mut self, clock: Arc<WebsiteClock>) -> Self {
         if self.lease_clock.is_some() {
             self.state.clear_websites();
         }
@@ -514,7 +523,7 @@ impl AgentGrants {
 
     #[cfg(test)]
     pub(crate) fn with_test_website_clock(self) -> Self {
-        self.with_lease_clock(TestWebsiteClock::new())
+        self.with_fixture_clock(TestWebsiteClock::new())
     }
 
     /// The rows that allow something now, for enforcement and for the lists a

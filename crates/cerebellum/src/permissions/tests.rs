@@ -196,7 +196,7 @@ fn fixture_with_uptime(
     let store = Arc::new(
         AgentGrants::open(backend.clone(), &Empty, Some(MACHINE.into()))
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     // The listing and revoke tests exercise permissions issued by the running
     // service. Issue the temporary fixtures here with their fixed IDs.

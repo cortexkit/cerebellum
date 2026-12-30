@@ -1051,7 +1051,7 @@ async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
                 Some("machine-test".into()),
             )
             .with_clock(fixture.clock.clone())
-            .with_lease_clock(fixture.uptime.clone()),
+            .with_fixture_clock(fixture.uptime.clone()),
         );
         fixture.planes.management = Arc::new(
             ManagementPlane::new(Arc::new(

@@ -728,7 +728,7 @@ fn start(
     between(&fleet);
     let grants = AgentGrants::open_filesystem(storage, Some(machine.to_owned()))
         .with_clock(clock.clone())
-        .with_lease_clock(uptime.clone())
+        .with_fixture_clock(uptime.clone())
         .with_ended_agents(ended.clone())
         .with_fleet(fleet, &rules);
     grants.fleet.set_carrier(Arc::new(Line(devices.clone())));

@@ -13,7 +13,7 @@ const ALWAYS: &str = "allow_origin_always";
 fn store() -> Arc<AgentGrants> {
     Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
-            .with_lease_clock(TestWebsiteClock::new()),
+            .with_fixture_clock(TestWebsiteClock::new()),
     )
 }
 
@@ -275,7 +275,7 @@ async fn after_a_restart_an_older_site_answer_doesnt_bring_back_what_was_removed
         .advertise_answer_uptime();
     let clock = TestWebsiteClock::new();
     let store = Arc::new(
-        AgentGrants::in_memory(Some("test-machine".into())).with_lease_clock(clock.clone()),
+        AgentGrants::in_memory(Some("test-machine".into())).with_fixture_clock(clock.clone()),
     );
     let before = fixture(&script, &store, &[]).await;
     raises(&script);

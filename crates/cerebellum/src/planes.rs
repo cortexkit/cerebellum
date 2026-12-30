@@ -380,18 +380,11 @@ impl Planes {
         // website answer is bounded on the same clock as its lease. The desk
         // keeps the clock, not the store. Unit tests may give the store a
         // test clock before installing the desk; the desk then shares it.
-        #[cfg(not(test))]
-        let receipt_clock = Some(self.lease_clock.clone());
+        let desk = cingulate_client::desk::ConsentDesk::with_store(opener, store)
+            .with_receipt_clock(self.lease_clock.clone());
         #[cfg(test)]
-        let receipt_clock = self
-            .management
-            .agent_grants()
-            .website_clock()
-            .or_else(|| Some(self.lease_clock.clone() as Arc<agent_grants::WebsiteClock>));
-        self.consent = Arc::new(
-            cingulate_client::desk::ConsentDesk::with_store(opener, store)
-                .with_receipt_clock(receipt_clock),
-        );
+        let desk = desk.with_store_clock(self.management.agent_grants());
+        self.consent = Arc::new(desk);
         self.management
             .apps
             .computer_grants()

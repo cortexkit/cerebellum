@@ -213,7 +213,7 @@ async fn an_in_call_site_answer_on_coherent_clocks_expires_exactly_thirty_minute
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     let fixture = Fixture::with_stores(None, Some(store), false);
     *fixture.site.clock.lock().unwrap() = Some(clock);
@@ -832,7 +832,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     let fixture = Fixture::with_agent_grants(None, Some(store));
     *fixture.site.clock.lock().unwrap() = Some(clock.clone());
@@ -994,7 +994,7 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
         let store = Arc::new(
             AgentGrants::in_memory(Some("test-machine".into()))
                 .with_clock(clock)
-                .with_lease_clock(uptime.clone()),
+                .with_fixture_clock(uptime.clone()),
         );
         let script = ScriptedCingulate::new()
             .accept_execution_reports()
