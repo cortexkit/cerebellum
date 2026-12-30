@@ -66,7 +66,7 @@ pub(crate) struct Services<'a> {
     pub(crate) calls: &'a Arc<crate::journal::call_records::CallRecords>,
     pub(crate) cancellations: &'a crate::request_cancellations::RequestCancellations,
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
-    pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
+    pub(crate) consent_drain: &'a Arc<crate::consent_drain::ConsentDrain>,
     pub(crate) mail_address: &'a Option<Arc<crate::mail_address::MailWorker>>,
     pub(crate) management: &'a Arc<crate::management::ManagementPlane>,
     pub(crate) permission_setup: &'a Arc<crate::permission_setup::Signals>,
@@ -617,16 +617,20 @@ impl Call<'_, '_> {
         let live = if self.facts.flow_id.is_none() {
             crate::consent_drain::live_call_with_routes(self.frame, self.facts, self.planes.routes)
                 .ok()
+                .map(Arc::new)
         } else {
             None
         };
         if let Some(live) = &live {
             settlement
-                .drain_before_lookup(
-                    self.planes.consent_drain,
-                    self.planes.consent,
-                    live,
+                .drain_for_mail_lookup(
+                    (self.planes.consent_drain, self.planes.consent, live),
                     Some(self.planes.calls),
+                    store,
+                    arguments
+                        .and_then(|arguments| arguments.get("ability"))
+                        .and_then(Value::as_str),
+                    mail_limit::hold_cutoff(self.started, self.deadline),
                 )
                 .await
                 .map_err(desk_failure)?;
@@ -787,15 +791,19 @@ impl Call<'_, '_> {
             Some(row) => (Box::new(row), grant.stamp),
             None if self.facts.flow_id.is_some() => return Err(grant_required()),
             None => {
-                if let Some(mail) = &audit.mail {
-                    mail.refuse_unwired(store)?;
-                }
                 let live = live
                     .as_ref()
                     .ok_or_else(|| desk_failure(Ending::NoCard(NoCard::NoAgentSession)))?;
                 let identity = selected.map(|selected| &selected.identity);
-                Box::pin(self.turn_on(live, &settlement, package, &version, agent, identity))
-                    .await?
+                Box::pin(self.turn_on(
+                    live,
+                    &settlement,
+                    package,
+                    &version,
+                    agent,
+                    (identity, audit.mail.as_ref()),
+                ))
+                .await?
             }
         };
         audit.grant = Some(KeptGrant {
@@ -1005,13 +1013,23 @@ impl Call<'_, '_> {
 
     async fn turn_on(
         &self,
-        live: &crate::cingulate_client::live_call::LiveCall,
+        live: &Arc<crate::cingulate_client::live_call::LiveCall>,
         settlement: &TurnOnSettlement<'_>,
         package: &Package,
         version: &AbilityVersion,
         agent: &str,
-        identity: Option<&CatalogIdentity>,
+        (identity, mail): (Option<&CatalogIdentity>, Option<&Arc<AdmittedCall>>),
     ) -> Result<(Box<GrantRow>, Stamp), Failure> {
+        let store = self
+            .planes
+            .lookup
+            .abilities
+            .ability_grants
+            .as_ref()
+            .expect("turn-on grant store");
+        if let Some(mail) = mail {
+            store.prepare_mail_review(mail, false).await?;
+        }
         let mut session = self
             .planes
             .consent
@@ -1035,14 +1053,25 @@ impl Call<'_, '_> {
         if let Some(catalog) = reconcile::catalog(self.planes.lookup.catalog, &version.ability)? {
             catalog.check_serving()?;
         }
-        let filing = settlement
-            .grants
-            .file_turn_on_with_identity(&mut session, package, picks, name.as_deref(), identity)
-            .await
-            .map_err(|error| match error {
-                FilingError::Store(error) => error.into(),
-                FilingError::Desk(ending) => desk_failure(ending),
-            })?;
+        let filed = if let Some(mail) = mail {
+            tokio::select! {
+                biased;
+                _ = self.gate.watch_reply() => return Err(Failure::Stopped),
+                filing = store.file_mail_turn_on(
+                    (self.planes.consent, self.planes.consent_drain, live), package, picks, name.as_deref(), identity, mail.clone(),
+                ) => filing,
+            }
+        } else {
+            settlement
+                .grants
+                .file_turn_on_with_identity(&mut session, package, picks, name.as_deref(), identity)
+                .await
+        };
+        let filing = filed.map_err(|error| match error {
+            FilingError::Store(error) => error.into(),
+            FilingError::Desk(ending) => desk_failure(ending),
+            FilingError::Mail(reason) => reason.into(),
+        })?;
 
         let context = (self.planes.consent_context)();
         let _parked = context
@@ -1064,9 +1093,22 @@ impl Call<'_, '_> {
                 }
             }
         };
-        let answer = settlement
-            .await_filed(&mut session, &filing, context.park_limit, cancelled)
-            .await;
+        let answer = if let Some(mail) = mail {
+            settlement
+                .await_mail_filed(
+                    &mut session,
+                    &filing,
+                    context.park_limit,
+                    cancelled,
+                    store,
+                    mail,
+                )
+                .await
+        } else {
+            settlement
+                .await_filed(&mut session, &filing, context.park_limit, cancelled)
+                .await
+        };
         if let Some(reply) = answer.denial_reply() {
             return Err(Failure::Reply(reply));
         }
@@ -1081,7 +1123,7 @@ impl Call<'_, '_> {
                 Err(desk_failure(ending))
             }
             CallAnswer::Desk(InCall::Cancelled | InCall::RouteClosed) => Err(Failure::Stopped),
-            CallAnswer::Denied(_) => unreachable!("denials carry a reply"),
+            CallAnswer::Denied(_) | CallAnswer::Mail(_) => unreachable!("denials carry a reply"),
         }
     }
 }

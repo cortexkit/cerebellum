@@ -240,14 +240,24 @@ impl Services {
                 always,
             },
             expires,
+            Arc::clone(&context.guard),
         )?;
         let (grant, registered) =
             wait_for_decision(context, review, stop, decision, expires).await?;
         if let card::Grant::Always(containers) = grant {
+            // The rule path checks Mail before saving or using the choice. If
+            // the device already signed it, that path also reports the retained rule.
             return Ok(Approval::Save(rule::Answer {
                 signed: containers.map(|containers| rule::Signed { containers, choice }),
                 applied: registered,
             }));
+        }
+        tokio::select! {
+            biased;
+            _ = &mut *stop => return Err(stopped(context)),
+            _ = review.withdrawn() => return Err(Refusal::new("withdrawn")),
+            checked = context.guard.prepare_mail_command(expires, true, false) =>
+                checked.map_err(super::authority::grant_refusal)?,
         }
         tokio::select! {
             biased;

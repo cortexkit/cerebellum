@@ -1,5 +1,6 @@
 //! Process-local filings for attended ability turn-on cards.
 
+mod mail_filing;
 mod settlement;
 
 pub use settlement::{
@@ -49,9 +50,10 @@ impl AbilityVersion {
 }
 
 #[derive(Debug)]
-pub enum FilingError {
+pub(crate) enum FilingError {
     Store(StoreError),
     Desk(Ending),
+    Mail(super::GuardRefusal),
 }
 
 #[derive(Clone, Debug)]
@@ -68,7 +70,6 @@ impl FiledTurnOn {
     }
 }
 
-#[derive(Debug)]
 struct Filing {
     machine: Option<String>,
     session: SessionKey,
@@ -77,12 +78,50 @@ struct Filing {
     identity: Option<CatalogIdentity>,
     offered: Arc<OfferedPicks>,
     stamp: Stamp,
+    mail: Option<super::mail_limit::Permit>,
 }
 
 struct Offer {
     filing: Filing,
     expires: Instant,
     settled: Option<Settlement>,
+    provisional: bool,
+    ending: Option<Arc<MailOfferEnd>>,
+}
+
+#[derive(Default)]
+pub(super) struct MailOfferEnd {
+    state: std::sync::atomic::AtomicU8,
+    wake: tokio::sync::Notify,
+}
+
+impl MailOfferEnd {
+    fn ended(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == 1
+    }
+
+    pub(super) fn retire(&self) {
+        self.end_as(1);
+    }
+
+    fn finish(&self) {
+        self.end_as(2);
+    }
+
+    fn end_as(&self, ending: u8) {
+        if self
+            .state
+            .compare_exchange(
+                0,
+                ending,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.wake.notify_one();
+        }
+    }
 }
 
 impl Offer {
@@ -96,8 +135,15 @@ impl Offer {
     }
 
     fn finish(&mut self, result: Settlement) {
+        if let Some(ending) = &self.ending {
+            ending.finish();
+        }
         self.settled = Some(result);
         self.expires = Instant::now() + SETTLED_CAP;
+    }
+
+    fn retired(&self) -> bool {
+        self.ending.as_ref().is_some_and(|ending| ending.ended())
     }
 }
 
@@ -116,6 +162,11 @@ impl Offers {
         self.0.retain(|_, offer| {
             if offer.filing.pair.ability == ability && offer.settled.is_none() {
                 agents.insert(offer.filing.pair.agent_id.clone());
+                if let Some(ending) = &offer.ending {
+                    ending.retire();
+                    offer.finish(Settlement::AbilityChanged);
+                    return true;
+                }
                 false
             } else {
                 // Keep completed results until delivery is acknowledged.
@@ -126,16 +177,40 @@ impl Offers {
     }
 
     pub(super) fn remove_agent(&mut self, agent: &str) {
-        self.0
-            .retain(|_, offer| offer.filing.pair.agent_id != agent || offer.settled.is_some());
+        self.0.retain(|_, offer| {
+            if offer.filing.pair.agent_id != agent || offer.settled.is_some() {
+                return true;
+            }
+            if let Some(ending) = &offer.ending {
+                ending.retire();
+                offer.finish(Settlement::AbilityChanged);
+                return true;
+            }
+            false
+        });
     }
 }
 
 impl AbilityGrants {
+    fn pair_filing_lock(&self, pair: &Pair) -> Result<Arc<tokio::sync::Mutex<()>>, FilingError> {
+        let mut locks = self
+            .filings
+            .lock()
+            .map_err(|_| FilingError::Store(StoreError::Poisoned))?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let weak = locks.entry(pair.clone()).or_default();
+        Ok(weak.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *weak = Arc::downgrade(&lock);
+            lock
+        }))
+    }
+
     /// File the checked card when an attended call has no covering grant.
     /// Hold a per-pair filing lock across the RPC, but never hold the store
     /// lock during desk I/O. A revoke can run there and invalidate the stamp.
-    pub async fn file_turn_on(
+    #[cfg(test)]
+    pub(crate) async fn file_turn_on(
         &self,
         session: &mut DeskSession<'_>,
         package: &Package,
@@ -159,20 +234,11 @@ impl AbilityGrants {
             .ok_or(FilingError::Desk(Ending::NoCard(NoCard::NoAgentSession)))?
             .to_owned();
         let version = Arc::new(AbilityVersion::from_package(package));
+        if super::mail_limit::broad(&version.reach) {
+            return Err(FilingError::Mail(self.mail_refusal(&agent_id)));
+        }
         let pair = Pair::new(&agent_id, &version.ability);
-        let lock = {
-            let mut locks = self
-                .filings
-                .lock()
-                .map_err(|_| FilingError::Store(StoreError::Poisoned))?;
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            let weak = locks.entry(pair.clone()).or_default();
-            weak.upgrade().unwrap_or_else(|| {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                *weak = Arc::downgrade(&lock);
-                lock
-            })
-        };
+        let lock = self.pair_filing_lock(&pair)?;
         let _filing_lock = lock.lock().await;
         // A drain must not see the desk's registry entry before the returned
         // id is bound to the offer that supplies its picks.
@@ -196,6 +262,7 @@ impl AbilityGrants {
                 version,
                 identity: identity.cloned(),
                 offered: Arc::new(offered),
+                mail: None,
             }
         };
         let id = session
@@ -224,6 +291,8 @@ impl AbilityGrants {
             filing: staged,
             expires: Instant::now() + Duration::from_millis(ABILITY_TURN_ON_EXPIRES_MS),
             settled: None,
+            provisional: false,
+            ending: None,
         };
         let filed = offer.filed(id.clone());
         state.offers.0.insert(id, offer);

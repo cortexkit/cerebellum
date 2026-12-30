@@ -30,6 +30,169 @@ fn listing() -> Vec<ScopeChoice> {
     ]
 }
 
+#[tokio::test]
+async fn mail_c17_a_batch_cannot_list_or_save_and_withdrawal_stays_open() {
+    use crate::ability_grants::GuardRefusal;
+    use std::{num::NonZeroU64, sync::atomic::Ordering};
+
+    for limited in [false, true] {
+        let f = Fixture::on(Platform::MacOs, listing());
+        let mut items = Vec::new();
+        for ability in [ABILITY, MAIL] {
+            let offer = call(
+                &f.planes,
+                CHOICES,
+                json!({"agent_id":AGENT, "ability":ability}),
+            )
+            .await;
+            let section = &offer["result"]["sections"][0];
+            items.push(
+                json!({"ability":ability, "reach_digest":offer["result"]["reach_digest"],
+                "picks": {section["key"].as_str().unwrap(): [section["options"][0]["id"]]}}),
+            );
+        }
+        let expected = if limited {
+            f.store()
+                .observe_mail_limit(AGENT, NonZeroU64::MIN)
+                .unwrap();
+            GuardRefusal::MailLimited
+        } else {
+            GuardRefusal::MailLimitUnknown { retryable: true }
+        };
+        let before = f.source_calls.load(Ordering::SeqCst);
+        let (_, reply) = exchange_whole(
+            &f.planes,
+            request(json!({"method":GRANT,
+            "params":{"agent_id":AGENT,"items":items}})),
+        )
+        .await;
+        assert_eq!(reply["outcome"], expected.code());
+        assert_eq!(reply["detail"]["ability"], MAIL);
+        assert!(reply.get("causes").is_none());
+        assert_eq!(f.source_calls.load(Ordering::SeqCst), before);
+        assert!(f.store().snapshot(AGENT, ABILITY).unwrap().row.is_none());
+        assert!(f.store().snapshot(AGENT, MAIL).unwrap().row.is_none());
+
+        let mut calendar = items[0].clone();
+        calendar["agent_id"] = json!(AGENT);
+        let (writer, mut outgoing) = mpsc::channel(8);
+        crate::handle_frame(
+            request(json!({"method":GRANT,"params":calendar})),
+            &writer,
+            &f.planes,
+        )
+        .await
+        .unwrap();
+        let check = grant::recv(&mut outgoing).await;
+        assert_eq!(check.header.channel, 0, "Calendar still asks the operator");
+        grant::allow(&f, check.header.corr);
+        assert_eq!(
+            grant::whole_reply(&mut outgoing, 7).await["result"]["state"],
+            "granted"
+        );
+        assert!(f.store().snapshot(AGENT, ABILITY).unwrap().row.is_some());
+
+        f.set_earlier_macos_grant(Token::Mail, &[INBOX]);
+        let reply = call(&f.planes, REVOKE, json!({"agent_id":AGENT,"ability":MAIL})).await;
+        assert!(reply.get("outcome").is_none(), "{reply}");
+        assert!(f.store().snapshot(AGENT, MAIL).unwrap().row.is_none());
+    }
+}
+
+#[tokio::test]
+async fn mail_c17_a_limit_after_confirmation_wins_the_locked_save() {
+    let mut f = Fixture::on(Platform::MacOs, listing());
+    f.store().enable_unrestricted_mail_fixture(AGENT);
+    let management = Arc::get_mut(&mut f.planes.management).unwrap();
+    let store = management
+        .abilities
+        .ability_grants
+        .as_ref()
+        .unwrap()
+        .clone();
+    management
+        .abilities
+        .ability_access_fixture
+        .before_grant_commit = Some(Arc::new(move || {
+        let store = store.clone();
+        Box::pin(async move {
+            store
+                .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+                .unwrap();
+        })
+    }));
+    let offer = call(
+        &f.planes,
+        CHOICES,
+        json!({"agent_id":AGENT, "ability":MAIL}),
+    )
+    .await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    crate::handle_frame(
+        request(json!({"method":GRANT,"params":{
+            "agent_id":AGENT,"ability":MAIL,"reach_digest":offer["result"]["reach_digest"],
+            "picks":{"mailbox":[option(&offer["result"], "iCloud · Inbox")]}
+        }})),
+        &writer,
+        &f.planes,
+    )
+    .await
+    .unwrap();
+    let check = grant::confirmation(
+        &mut outgoing,
+        "Turn on Mail for this Fonso: “iCloud · Inbox”",
+    )
+    .await;
+    grant::allow(&f, check);
+    let reply = grant::whole_reply(&mut outgoing, 7).await;
+    assert_eq!(
+        reply,
+        json!({"outcome": crate::ability_grants::GuardRefusal::MailLimited.code(),
+        "detail":{"ability":MAIL}})
+    );
+    assert!(f.store().snapshot(AGENT, MAIL).unwrap().row.is_none());
+}
+
+#[tokio::test]
+async fn mail_c17_a_waiting_operator_does_not_hold_the_limit_drain() {
+    let f = Fixture::on(Platform::MacOs, listing());
+    f.store().enable_unrestricted_mail_fixture(AGENT);
+    f.store().mail_call_records_opened(true).unwrap();
+    let offer = call(
+        &f.planes,
+        CHOICES,
+        json!({"agent_id":AGENT, "ability":MAIL}),
+    )
+    .await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    crate::handle_frame(
+        request(json!({"method":GRANT,"params":{
+            "agent_id":AGENT,"ability":MAIL,"reach_digest":offer["result"]["reach_digest"],
+            "picks":{"mailbox":[option(&offer["result"], "iCloud · Inbox")]}
+        }})),
+        &writer,
+        &f.planes,
+    )
+    .await
+    .unwrap();
+    let check = grant::confirmation(
+        &mut outgoing,
+        "Turn on Mail for this Fonso: “iCloud · Inbox”",
+    )
+    .await;
+    let revision = std::num::NonZeroU64::MIN;
+    f.store().observe_mail_limit(AGENT, revision).unwrap();
+    assert!(f.store().mail_limit_drained_for_test(AGENT, revision));
+    grant::allow(&f, check);
+    let reply = grant::whole_reply(&mut outgoing, 7).await;
+    assert_eq!(
+        reply,
+        json!({"outcome": crate::ability_grants::GuardRefusal::MailLimited.code(),
+        "detail":{"ability":MAIL}})
+    );
+    assert!(f.store().snapshot(AGENT, MAIL).unwrap().row.is_none());
+}
+
 fn record(case: &str, phase: &str, bytes: &[u8]) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ability-access-layers-v1");
     let path = dir.join(format!("{case}.{phase}.json"));
