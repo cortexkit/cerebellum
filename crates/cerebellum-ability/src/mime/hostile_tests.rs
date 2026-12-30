@@ -17,9 +17,9 @@ const LARGEST: usize = 4 * 1024 * 1024;
 /// Almost the largest header block that is read at all, with room for the few
 /// other headers of each email here.
 const LARGE_BLOCK: usize = fields::MAX_BLOCK_BYTES - 4 * 1024;
-/// Each email here takes far less than a second, also on a busy computer without
-/// optimization. Without the limits they take minutes to days.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// The slowest email here takes about two seconds without optimization, and more
+/// than ten on a busy Intel Mac. Without the limits they take minutes to days.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Fails instead of waiting for a parser that doesn't come back.
 fn read(email: impl Into<Vec<u8>>) -> Result<Message, ParseError> {
