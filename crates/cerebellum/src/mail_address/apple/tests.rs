@@ -1084,6 +1084,7 @@ const CALLS: &[(&str, Call)] = &[
         let worker = mail.worker();
         let reader = Reader {
             worker: &worker,
+            guard: None,
             address: ADDRESS,
             grant: GrantDigest::new("a test", ADDRESS, 1),
             call_end: None,
@@ -1769,6 +1770,7 @@ async fn mails_whose_details_take_long_together_never_hold_a_list_at_the_same_pl
     };
     let reader = Reader {
         worker: &worker,
+        guard: None,
         address: ADDRESS,
         grant: GrantDigest::new("a test", ADDRESS, 1),
         call_end: None,

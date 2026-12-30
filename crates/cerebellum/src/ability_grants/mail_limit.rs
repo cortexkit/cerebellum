@@ -1,5 +1,6 @@
 //! Local evidence for enforcing the registry's Apple Mail limits.
 
+mod admission;
 mod delivery;
 pub(crate) mod disk;
 mod disk_files;
@@ -22,6 +23,8 @@ use tokio::{sync::Notify, time::Instant};
 
 use super::{AbilityGrants, GuardRefusal, Reach, StoreError};
 use crate::mail_restrictions::wire::{Inventory, Residence};
+pub(crate) use admission::hold_cutoff;
+pub(super) use admission::{left, ReadProof};
 use delivery::DeliveryDecision;
 pub(crate) use delivery::SafeReply;
 pub(crate) use drain::Flight;
@@ -29,7 +32,7 @@ use drain::{CommandReservation, Drain};
 
 const APPLE_MAIL: &str = "com.apple.mail";
 
-pub(super) fn broad(reach: &Reach) -> bool {
+pub(crate) fn broad(reach: &Reach) -> bool {
     reach.mail_address
         || reach
             .stores
@@ -61,19 +64,41 @@ pub(crate) struct Permit {
 }
 
 pub(crate) struct AdmittedCall {
-    permit: Permit,
+    recorded: RecordedMail,
+    current: std::sync::Mutex<Permit>,
     _in_flight: Flight,
+    pub(super) changed: Arc<Notify>,
+    pub(super) cutoff: Instant,
+}
+
+/// A kept reply records the original owner, counters and call identity, but
+/// does not keep the admission's in-flight hold.
+#[derive(Clone)]
+pub(crate) struct RecordedMail(Arc<CallFacts>);
+
+struct CallFacts {
+    permit: Permit,
     decision: DeliveryDecision,
+}
+
+impl std::fmt::Debug for RecordedMail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordedMail").finish_non_exhaustive()
+    }
 }
 
 impl AdmittedCall {
     pub(super) fn permit(&self) -> &Permit {
-        &self.permit
+        &self.recorded.0.permit
+    }
+
+    pub(crate) fn recorded(&self) -> RecordedMail {
+        self.recorded.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn in_flight_for_test(&self) -> usize {
-        self.permit.generation.in_flight_for_test()
+        self.permit().generation.in_flight_for_test()
     }
 
     #[allow(
@@ -81,7 +106,7 @@ impl AdmittedCall {
         reason = "the reply handoff will keep the chosen safe reply"
     )]
     pub(crate) fn latch_reply(&self, reply: SafeReply) -> SafeReply {
-        self.decision.choose(reply)
+        self.recorded.0.decision.choose(reply)
     }
 
     #[allow(
@@ -89,7 +114,7 @@ impl AdmittedCall {
         reason = "the replay handoff will read the safe reply without the store"
     )]
     pub(crate) fn safe_reply(&self) -> Option<SafeReply> {
-        self.decision.safe()
+        self.recorded.0.decision.safe()
     }
 }
 
@@ -274,7 +299,17 @@ impl Limits {
         permit: Permit,
         signal: &Arc<Notify>,
     ) -> Result<AdmittedCall, GuardRefusal> {
-        self.check(&permit.owner, &permit)?;
+        self.admit_before(permit, signal, hold_cutoff(Instant::now(), None))
+    }
+
+    fn admit_before(
+        &mut self,
+        permit: Permit,
+        signal: &Arc<Notify>,
+        cutoff: Instant,
+    ) -> Result<AdmittedCall, GuardRefusal> {
+        let watch = self.watch.as_ref().map(|watch| watch.borrow());
+        self.check_at(&permit.owner, &permit, watch.as_deref().copied())?;
         let state = self
             .owners
             .get_mut(&permit.owner)
@@ -283,13 +318,21 @@ impl Limits {
         state.signals.push(Arc::downgrade(signal));
         Ok(AdmittedCall {
             _in_flight: state.generation.hold(),
-            permit,
-            decision: DeliveryDecision::default(),
+            current: std::sync::Mutex::new(permit.clone()),
+            recorded: RecordedMail(Arc::new(CallFacts {
+                permit,
+                decision: DeliveryDecision::default(),
+            })),
+            changed: Arc::clone(signal),
+            cutoff,
         })
     }
 
     pub(super) fn hold(&self, owner: &str, permit: &Permit) -> Result<Flight, GuardRefusal> {
-        self.check(owner, permit)?;
+        // A watch change must order against reservation, not just against a
+        // check that returned before the flight was counted.
+        let watch = self.watch.as_ref().map(|watch| watch.borrow());
+        self.check_at(owner, permit, watch.as_deref().copied())?;
         Ok(permit.generation.hold())
     }
 
@@ -362,10 +405,6 @@ impl Limits {
 impl AbilityGrants {
     /// Ask for one matching live answer, started by this request. A cached
     /// permissive verdict is not a substitute for a fresh answer.
-    #[allow(
-        dead_code,
-        reason = "admission, issue and delivery will request fresh answers"
-    )]
     pub(crate) async fn fresh_mail_answer(
         &self,
         owner: &str,
@@ -415,16 +454,16 @@ impl AbilityGrants {
         let Some(state) = self.grants.try_lock() else {
             return Ok(None);
         };
-        let owner = &call.permit.owner;
+        let owner = &call.permit().owner;
         if state.ended(owner) {
             return Err(GuardRefusal::GrantChanged);
         }
-        state.mail.check_observation(owner, &call.permit)?;
+        state.mail.check_observation(owner, call.permit())?;
         let watch = state.mail.watch.as_ref().map(|watch| watch.borrow());
         state
             .mail
             .check_at(owner, fresh, watch.as_deref().copied())?;
-        Ok(Some(call.decision.enqueue(full, enqueue)))
+        Ok(Some(call.recorded.0.decision.enqueue(full, enqueue)))
     }
 
     /// One synthetic owner in an isolated test store. It uses the same fresh

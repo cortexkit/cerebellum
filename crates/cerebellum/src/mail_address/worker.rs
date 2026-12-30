@@ -196,12 +196,9 @@ impl MailWorker {
         }
     }
 
-    /// The same, and waits for the answer. False without one before `end`.
+    #[cfg(test)]
     pub(super) async fn ask_permission_and_wait(&self, end: Option<Instant>) -> bool {
-        match &self.permission {
-            Some(permission) => permission.ask_and_wait(end).await,
-            None => false,
-        }
+        self.questions(None).ask_permission(end).await.unwrap()
     }
 
     /// Wait until macOS isn't asking and nothing is about to make it ask.
@@ -242,79 +239,138 @@ impl MailWorker {
             .ok()
     }
 
-    pub(crate) async fn state(&self, deadline: Instant) -> Result<State, SourceError> {
-        if self.permission_is_open() {
-            return Ok(State::NotAskedYet);
+    pub(crate) fn questions<'a>(
+        &'a self,
+        guard: Option<&'a Arc<crate::ability_grants::InvocationGuard>>,
+    ) -> Questions<'a> {
+        Questions {
+            worker: self,
+            guard,
         }
-        self.run(deadline, true, |source, deadline| source.state(deadline))
-            .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn state(&self, deadline: Instant) -> Result<State, SourceError> {
+        self.questions(None)
+            .state(deadline)
+            .await
+            .map_err(ReadError::unguarded_source_error)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn page(
         &self,
         query: PageQuery,
         deadline: Instant,
     ) -> Result<Page, SourceError> {
-        self.run(deadline, true, move |source, deadline| {
-            let page = source.page(query, deadline)?;
-            if !page.answers(query) {
-                return Err(SourceError::Internal);
-            }
-            Ok(page)
-        })
-        .await
+        self.questions(None)
+            .page(query, deadline)
+            .await
+            .map_err(ReadError::unguarded_source_error)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Questions<'a> {
+    worker: &'a MailWorker,
+    guard: Option<&'a Arc<crate::ability_grants::InvocationGuard>>,
+}
+
+impl Questions<'_> {
+    pub(super) async fn state(self, deadline: Instant) -> Result<State, ReadError> {
+        if self.worker.permission_is_open() {
+            return Ok(State::NotAskedYet);
+        }
+        self.worker
+            .run_question(deadline, true, self.guard, |source, deadline| {
+                source.state(deadline)
+            })
+            .await
     }
 
-    pub(crate) async fn details(
-        &self,
+    pub(super) async fn ask_permission(self, end: Option<Instant>) -> Result<bool, ReadError> {
+        let Some(permission) = &self.worker.permission else {
+            return Ok(false);
+        };
+        let flight = match self.guard {
+            Some(guard) => guard
+                .reserve_read(end.map(Into::into))
+                .await
+                .map_err(ReadError::Guard)?,
+            None => None,
+        };
+        Ok(permission
+            .ask_and_wait(end, self.guard.cloned(), flight)
+            .await)
+    }
+
+    pub(super) async fn page(self, query: PageQuery, deadline: Instant) -> Result<Page, ReadError> {
+        self.worker
+            .run_question(deadline, true, self.guard, move |source, deadline| {
+                let page = source.page(query, deadline)?;
+                if !page.answers(query) {
+                    return Err(SourceError::Internal);
+                }
+                Ok(page)
+            })
+            .await
+    }
+
+    pub(super) async fn details(
+        self,
         keys: Vec<MailKey>,
         address: String,
         deadline: Instant,
-    ) -> Result<Vec<Found<Details>>, SourceError> {
-        self.run(deadline, true, move |source, deadline| {
-            let details = source.details(&keys, &address, deadline)?;
-            // An answer without a mail would let its caller ask the same forever.
-            if details.len() > keys.len() || details.is_empty() != keys.is_empty() {
-                return Err(SourceError::Internal);
-            }
-            Ok(details)
-        })
-        .await
+    ) -> Result<Vec<Found<Details>>, ReadError> {
+        self.worker
+            .run_question(deadline, true, self.guard, move |source, deadline| {
+                let details = source.details(&keys, &address, deadline)?;
+                // An answer without a mail would let its caller ask the same forever.
+                if details.len() > keys.len() || details.is_empty() != keys.is_empty() {
+                    return Err(SourceError::Internal);
+                }
+                Ok(details)
+            })
+            .await
     }
 
-    pub(crate) async fn one(
-        &self,
+    pub(super) async fn one(
+        self,
         lookup: Lookup,
         address: String,
         deadline: Instant,
     ) -> Result<Option<FullMail>, ReadError> {
-        self.run(deadline, true, move |source, deadline| {
-            Ok(source.one(lookup, &address, deadline))
-        })
-        .await?
+        self.worker
+            .run_question(deadline, true, self.guard, move |source, deadline| {
+                Ok(source.one(lookup, &address, deadline))
+            })
+            .await?
     }
 
     /// `take` works on what the sender of the mail wrote, so it runs on this worker's
     /// thread, whose panics never quote a mail. It gets the original and `address`.
-    pub(crate) async fn original<T: Send + 'static>(
-        &self,
+    pub(super) async fn original<T: Send + 'static>(
+        self,
         lookup: Lookup,
         address: String,
         deadline: Instant,
         take: impl FnOnce(&Original, &str) -> T + Send + 'static,
     ) -> Result<Option<(Original, T)>, ReadError> {
-        self.run(deadline, true, move |source, deadline| {
-            let found = source.original(lookup, &address, deadline);
-            Ok(found.map(|found| {
-                found.map(|original| {
-                    let taken = take(&original, &address);
-                    (original, taken)
-                })
-            }))
-        })
-        .await?
+        self.worker
+            .run_question(deadline, true, self.guard, move |source, deadline| {
+                let found = source.original(lookup, &address, deadline);
+                Ok(found.map(|found| {
+                    found.map(|original| {
+                        let taken = take(&original, &address);
+                        (original, taken)
+                    })
+                }))
+            })
+            .await?
     }
+}
 
+impl MailWorker {
     /// Use the same absolute deadline for waiting, running, and accepting the
     /// answer. The caller chooses it no later than its own call deadline.
     async fn run<T: Send + 'static>(
@@ -323,8 +379,23 @@ impl MailWorker {
         wait: bool,
         question: impl FnOnce(&mut dyn MailSource, Instant) -> Result<T, SourceError> + Send + 'static,
     ) -> Result<T, SourceError> {
+        self.run_question(deadline, wait, None, question)
+            .await
+            .map_err(|error| match error {
+                ReadError::Source(error) => error,
+                _ => unreachable!("unguarded source question"),
+            })
+    }
+
+    async fn run_question<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        wait: bool,
+        guard: Option<&Arc<crate::ability_grants::InvocationGuard>>,
+        question: impl FnOnce(&mut dyn MailSource, Instant) -> Result<T, SourceError> + Send + 'static,
+    ) -> Result<T, ReadError> {
         if Instant::now() >= deadline {
-            return Err(SourceError::Deadline);
+            return Err(SourceError::Deadline.into());
         }
         let at = tokio::time::Instant::from_std(deadline);
         let permit = if wait {
@@ -344,9 +415,17 @@ impl MailWorker {
                     TryAcquireError::Closed => SourceError::Internal,
                 })?
         };
+        let flight = match guard {
+            Some(guard) => guard
+                .reserve_read(Some(at))
+                .await
+                .map_err(ReadError::Guard)?,
+            None => None,
+        };
         let (reply, result) = oneshot::channel();
         self.sender
             .send(Box::new(move |source| {
+                let _flight = flight;
                 // Hold the only permit until the blocking question really returns,
                 // even if its async caller timed out or was cancelled long ago.
                 if reply.is_closed() {
@@ -366,9 +445,9 @@ impl MailWorker {
             .map_err(|_| SourceError::Deadline)?
             .map_err(|_| SourceError::Internal)?;
         if Instant::now() >= deadline {
-            return Err(SourceError::Deadline);
+            return Err(SourceError::Deadline.into());
         }
-        answer
+        answer.map_err(Into::into)
     }
 }
 
@@ -396,7 +475,9 @@ mod tests {
         assert_eq!(silent.await, Ok(true));
         // What a reply takes from the email's headers is worked out there, too.
         let address = "billing@example.com".to_owned();
-        let taken = worker.original(lookup, address, deadline, |_, _| READS_MAIL.get());
+        let taken = worker
+            .questions(None)
+            .original(lookup, address, deadline, |_, _| READS_MAIL.get());
         let (_, silent) = taken.await.unwrap().unwrap();
         assert!(silent);
         assert!(!READS_MAIL.get());

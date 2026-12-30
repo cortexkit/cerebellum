@@ -800,7 +800,7 @@ impl Driver {
         token: Token,
         op: &str,
         args: Value,
-        guard: &InvocationGuard,
+        guard: &Arc<InvocationGuard>,
     ) -> Verdict<Value> {
         let call = StoreCall::prepare(token, op, &args, None).map_err(|(code, _)| code)?;
         self.ability
@@ -880,7 +880,11 @@ impl Driver {
 
     /// Counts-only diagnostics from the desk helper: the step at which each
     /// opened Mail body stopped.
-    async fn diagnose_bodies(&self, guard: &InvocationGuard, counts: &ReadCounts) -> BodyTally {
+    async fn diagnose_bodies(
+        &self,
+        guard: &Arc<InvocationGuard>,
+        counts: &ReadCounts,
+    ) -> BodyTally {
         let mut tally = BodyTally::default();
         for (id, state) in &counts.opened {
             let reply = self
@@ -1014,7 +1018,7 @@ impl Driver {
         &self,
         now_ms: i64,
         chat: &str,
-        guard: &InvocationGuard,
+        guard: &Arc<InvocationGuard>,
         name: &str,
         out: &mut impl Write,
         why_totals: &mut WhyTotals,
@@ -1064,7 +1068,7 @@ impl Driver {
         token: Token,
         now_ms: i64,
         id: &str,
-        guard: &InvocationGuard,
+        guard: &Arc<InvocationGuard>,
         counts: &mut ReadCounts,
     ) -> Verdict {
         let (list, args, get) = match token {
@@ -1134,7 +1138,7 @@ impl Driver {
         Ok(())
     }
 
-    async fn mail_index_count(&self, guard: &InvocationGuard) -> Verdict<u64> {
+    async fn mail_index_count(&self, guard: &Arc<InvocationGuard>) -> Verdict<u64> {
         // The signed desk helper handles the count itself; the driver never
         // opens the Envelope Index. The regular list/get calls stay unchanged.
         let value = self
@@ -1153,7 +1157,7 @@ impl Driver {
     /// straight to the desk helper. Only desk helper builds answer these.
     async fn desk_call(
         &self,
-        guard: &InvocationGuard,
+        guard: &Arc<InvocationGuard>,
         token: Token,
         op: &str,
         args: Value,
@@ -1203,7 +1207,7 @@ impl Driver {
         token: Token,
         op: &str,
         listed: &Value,
-        guard: &InvocationGuard,
+        guard: &Arc<InvocationGuard>,
     ) -> Verdict<Value> {
         let mut reply = self
             .call(token, op, json!({"id": listed["id"]}), guard)

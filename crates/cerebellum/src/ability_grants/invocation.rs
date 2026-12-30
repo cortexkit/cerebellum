@@ -12,7 +12,7 @@ use tokio::{
 use crate::CancelHandle;
 
 use super::{
-    mail_limit::{self, AdmittedCall, Flight},
+    mail_limit::{self, AdmittedCall, Flight, ReadProof},
     publication::ProcessState,
     turn_on::AbilityVersion,
     AbilityGrants, AllowedReach, GrantRow, Pair, Stamp,
@@ -38,6 +38,11 @@ impl GuardRefusal {
             Self::MailLimited => "ability_mail_limited",
             Self::MailLimitUnknown { .. } => "ability_mail_limit_unknown",
         }
+    }
+
+    pub(crate) fn is_mail_code(code: &str) -> bool {
+        code == Self::MailLimited.code()
+            || code == (Self::MailLimitUnknown { retryable: false }).code()
     }
 }
 
@@ -69,7 +74,8 @@ pub(crate) struct InvocationGuard {
     cancel: Option<CancelHandle>,
     ending: OnceLock<&'static str>,
     changed: Arc<Notify>,
-    mail: Option<AdmittedCall>,
+    mail: Option<Arc<AdmittedCall>>,
+    mail_refresh: tokio::sync::Mutex<()>,
     /// Asked at a launch's last step, which can't wait for the store.
     #[cfg(any(windows, test))]
     ended_agents: crate::deleted_fonso::EndedAgents,
@@ -84,20 +90,70 @@ impl InvocationGuard {
         deadline: Option<Instant>,
         cancel: Option<CancelHandle>,
     ) -> Result<Arc<Self>, GuardRefusal> {
-        let reach = row
-            .allowed_reach(&version.reach, version.acts)
-            .ok_or(GuardRefusal::GrantChanged)?;
-        let mut state = store.lock().map_err(|_| GuardRefusal::StoreUnavailable)?;
-        let changed = Arc::new(Notify::new());
         let mail = if mail_limit::broad(&version.reach) {
-            if state.ended(&row.agent_id) {
-                return Err(GuardRefusal::GrantChanged);
-            }
+            let mut state = store.lock().map_err(|_| GuardRefusal::StoreUnavailable)?;
             let permit = state.mail.entry_permit(&row.agent_id)?;
-            Some(state.mail.admit(permit, &changed)?)
+            Some(Arc::new(
+                state.mail.admit(permit, &Arc::new(Notify::new()))?,
+            ))
         } else {
             None
         };
+        Self::bind_admitted(store, row, stamp, version, deadline, cancel, mail)
+    }
+
+    pub(crate) async fn bind_call(
+        store: &Arc<AbilityGrants>,
+        row: &GrantRow,
+        stamp: Stamp,
+        version: AbilityVersion,
+        deadline: Option<Instant>,
+        cancel: Option<CancelHandle>,
+        mail: Option<Arc<AdmittedCall>>,
+    ) -> Result<Arc<Self>, GuardRefusal> {
+        if mail.is_none() {
+            return Self::bind_admitted(store, row, stamp, version, deadline, cancel, None);
+        }
+        let store = Arc::clone(store);
+        let row = row.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::bind_admitted(&store, &row, stamp, version, deadline, cancel, mail)
+        })
+        .await
+        .map_err(|_| GuardRefusal::StoreUnavailable)?
+    }
+
+    fn bind_admitted(
+        store: &Arc<AbilityGrants>,
+        row: &GrantRow,
+        stamp: Stamp,
+        version: AbilityVersion,
+        deadline: Option<Instant>,
+        cancel: Option<CancelHandle>,
+        mail: Option<Arc<AdmittedCall>>,
+    ) -> Result<Arc<Self>, GuardRefusal> {
+        let reach = row
+            .allowed_reach(&version.reach, version.acts)
+            .ok_or(GuardRefusal::GrantChanged)?;
+        let mut state = match &mail {
+            Some(mail) => store
+                .grants
+                .lock_within(mail_limit::left(mail.cutoff))
+                .ok_or_else(|| store.mail_refusal(mail.owner()))?,
+            None => store.lock().map_err(|_| GuardRefusal::StoreUnavailable)?,
+        };
+        if mail_limit::broad(&version.reach) != mail.is_some() {
+            return Err(state.mail.refusal(&row.agent_id));
+        }
+        if let Some(mail) = &mail {
+            if mail.owner() != row.agent_id || state.ended(&row.agent_id) {
+                return Err(GuardRefusal::GrantChanged);
+            }
+            state.mail.still_same_call(mail.permit())?;
+        }
+        let changed = mail
+            .as_ref()
+            .map_or_else(|| Arc::new(Notify::new()), |mail| Arc::clone(&mail.changed));
         let guard = Arc::new(Self {
             store: Arc::clone(store),
             pair: Pair::from(row),
@@ -110,6 +166,7 @@ impl InvocationGuard {
             ending: OnceLock::new(),
             changed,
             mail,
+            mail_refresh: tokio::sync::Mutex::new(()),
             #[cfg(any(windows, test))]
             ended_agents: state.ended_agents(),
         });
@@ -129,12 +186,8 @@ impl InvocationGuard {
         &self.reach
     }
 
-    #[allow(
-        dead_code,
-        reason = "the reply handoff will use the recorded Mail admission"
-    )]
     pub(crate) fn mail_call(&self) -> Option<&AdmittedCall> {
-        self.mail.as_ref()
+        self.mail.as_deref()
     }
 
     pub(crate) fn agent_id(&self) -> &str {
@@ -246,7 +299,7 @@ impl InvocationGuard {
 
     fn check_mail_locked(&self, state: &ProcessState) -> Result<(), GuardRefusal> {
         if let Some(mail) = &self.mail {
-            state.mail.check(&self.pair.agent_id, mail.permit())?;
+            mail.check(&state.mail)?;
         }
         Ok(())
     }
@@ -259,16 +312,86 @@ impl InvocationGuard {
             return Ok(None);
         };
         self.check_lifetime()?;
-        let mut state = self
-            .store
-            .lock()
-            .map_err(|_| GuardRefusal::StoreUnavailable)?;
+        let Some(mut state) = self.store.grants.lock_within(mail_limit::left(mail.cutoff)) else {
+            return Err(self.store.mail_refusal(mail.owner()));
+        };
         self.check_grant_locked(&mut state)?;
         self.check_lifetime()?;
-        state
-            .mail
-            .hold(&self.pair.agent_id, mail.permit())
-            .map(Some)
+        mail.hold(&state.mail).map(Some)
+    }
+
+    pub(crate) async fn check_read(self: &Arc<Self>) -> Result<(), GuardRefusal> {
+        self.read_step(false, None).await.map(drop)
+    }
+
+    pub(crate) async fn reserve_read(
+        self: &Arc<Self>,
+        question_end: Option<Instant>,
+    ) -> Result<Option<Flight>, GuardRefusal> {
+        self.read_step(true, question_end).await
+    }
+
+    async fn read_step(
+        self: &Arc<Self>,
+        reserve: bool,
+        question_end: Option<Instant>,
+    ) -> Result<Option<Flight>, GuardRefusal> {
+        let Some(mail) = &self.mail else {
+            self.check()?;
+            return Ok(None);
+        };
+        let cutoff = question_end.map_or(mail.cutoff, |end| end.min(mail.cutoff));
+        // The question and its cancellation observer can both notice that the
+        // registry invalidated the answer. Only one of them refreshes it.
+        let _refresh = match self.mail_refresh.try_lock() {
+            Ok(lock) => lock,
+            Err(_) => tokio::time::timeout_at(cutoff, self.mail_refresh.lock())
+                .await
+                .map_err(|_| self.store.mail_refusal(mail.owner()))?,
+        };
+        loop {
+            let guard = Arc::clone(self);
+            let (proof, flight) = tokio::task::spawn_blocking(move || {
+                guard.check_lifetime()?;
+                let mail = guard.mail.as_ref().expect("Mail read");
+                let Some(mut state) = guard.store.grants.lock_within(mail_limit::left(cutoff))
+                else {
+                    return Err(guard.store.mail_refusal(mail.owner()));
+                };
+                guard.check_grant_locked(&mut state)?;
+                guard.check_lifetime()?;
+                let proof = mail.proof(&state.mail)?;
+                if reserve && matches!(proof, ReadProof::Current) {
+                    match mail.hold(&state.mail) {
+                        Ok(flight) => Ok((proof, Some(flight))),
+                        Err(reason) => match mail.proof(&state.mail)? {
+                            ReadProof::Current => Err(reason),
+                            refresh => Ok((refresh, None)),
+                        },
+                    }
+                } else {
+                    Ok((proof, None))
+                }
+            })
+            .await
+            .map_err(|_| GuardRefusal::StoreUnavailable)??;
+            if matches!(proof, ReadProof::Current) {
+                return Ok(flight);
+            }
+            let owner = mail.owner();
+            if Instant::now() >= cutoff {
+                return Err(self.store.mail_refusal(owner));
+            }
+            match proof {
+                ReadProof::Current => unreachable!(),
+                ReadProof::RefreshWatch => {
+                    mail.advance(self.store.fresh_mail_answer(owner, cutoff).await?)
+                }
+                ReadProof::RefreshFiles => {
+                    mail.advance_files(self.store.refresh_read_proof(owner, cutoff).await?);
+                }
+            }
+        }
     }
 
     /// Run a nonblocking issue step against a grant already checked by
@@ -369,18 +492,24 @@ impl AbilityGrants {
 impl InvocationGuard {
     /// Consult before returning a sandbox result. The sandbox can finish
     /// before the async handler processes a revoke.
-    pub(crate) fn grant_loss_code(&self) -> Option<&'static str> {
+    pub(crate) fn grant_loss(&self) -> Option<GuardRefusal> {
         match self.ending.get().copied() {
-            code @ Some("ability_grant_required" | "ability_grants_unavailable") => code,
-            _ => self.check_grant().err().map(GuardRefusal::code),
+            Some("ability_grant_required") => Some(GuardRefusal::GrantChanged),
+            Some("ability_grants_unavailable") => Some(GuardRefusal::StoreUnavailable),
+            _ => self.check_grant().err(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grant_loss_code(&self) -> Option<&'static str> {
+        self.grant_loss().map(GuardRefusal::code)
     }
 
     /// Keep ownership of the action task with the caller so an aborted slot
     /// does not drop the action or its cleanup. On `None` the slot was aborted;
     /// the task is still available for the caller's in-flight wait.
     pub(crate) async fn await_or_abort<S, T>(
-        &self,
+        self: &Arc<Self>,
         slot: S,
         plane: &mut JoinHandle<T>,
         abort: impl FnOnce(S, &'static str),
@@ -397,7 +526,7 @@ impl InvocationGuard {
         }
     }
 
-    pub(crate) async fn wait_for_refusal(&self) -> GuardRefusal {
+    pub(crate) async fn wait_for_refusal(self: &Arc<Self>) -> GuardRefusal {
         let cancel = async {
             match &self.cancel {
                 Some(cancel) => cancel.cancelled().await,
@@ -415,7 +544,7 @@ impl InvocationGuard {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Err(reason) = self.check() {
+            if let Err(reason) = self.check_read().await {
                 return reason;
             }
             tokio::select! {

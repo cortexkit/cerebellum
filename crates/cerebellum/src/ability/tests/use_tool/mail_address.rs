@@ -31,9 +31,11 @@ mod guide;
 mod list_samples;
 mod notice;
 #[cfg(mail_address_reviewed)]
+pub(super) use notice::incoming_notice;
+#[cfg(mail_address_reviewed)]
 mod reply;
 
-const ADDRESS: &str = "invoices@example.com";
+pub(super) const ADDRESS: &str = "invoices@example.com";
 const NEW_ADDRESS: &str = "orders@example.com";
 const KEY: &str = "mail-read-key";
 
@@ -52,7 +54,7 @@ fn required() -> Value {
         "remedy": "Turn on this ability in this Fonso's settings."})
 }
 
-fn save_address(store: &AbilityGrants, address: &str) {
+pub(super) fn save_address(store: &AbilityGrants, address: &str) {
     store.enable_unrestricted_mail_fixture(AGENT);
     let builtin = HOST_BUILTINS
         .iter()

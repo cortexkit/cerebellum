@@ -34,6 +34,7 @@ fn get(id: &Value) -> Request {
 fn reader(worker: &MailWorker) -> Reader<'_> {
     Reader {
         worker,
+        guard: None,
         address: ADDRESS,
         grant: GrantDigest::new("lin", ADDRESS, 1),
         call_end: None,
@@ -249,7 +250,10 @@ async fn a_read_waits_for_the_answer_only_as_long_as_its_call() {
     let asked = fake.questions();
     let soon = Instant::now() + crate::test_support::HANG_GUARD;
     assert_eq!(worker.try_state(soon).await, Some(State::NotAskedYet));
-    let check = reader(&worker).check_state().await;
+    let check = reader(&worker)
+        .check_state()
+        .await
+        .map_err(ReadError::unguarded_source_error);
     assert_eq!(check, Err(SourceError::OsStatus(-1744)));
     assert_eq!(fake.questions(), asked);
 
@@ -261,7 +265,10 @@ async fn a_read_waits_for_the_answer_only_as_long_as_its_call() {
 #[tokio::test]
 async fn a_closed_mail_and_an_automations_check_never_make_macos_ask() {
     let (fake, worker, permission, _answer) = never_asked();
-    let check = reader(&worker).check_state().await;
+    let check = reader(&worker)
+        .check_state()
+        .await
+        .map_err(ReadError::unguarded_source_error);
     assert_eq!(check, Err(SourceError::OsStatus(-1744)));
     fake.set_state(State::NotRunning);
     let reply = run(&worker, list(50)).await.unwrap_err().reply();

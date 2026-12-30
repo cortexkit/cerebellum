@@ -224,7 +224,7 @@ async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source
     .unwrap();
     async fn read(
         fixture: &Fixture,
-        guard: &InvocationGuard,
+        guard: &Arc<InvocationGuard>,
         call: StoreCall<'_>,
     ) -> Result<Option<Value>, (&'static str, &'static str)> {
         fixture

@@ -27,7 +27,9 @@ use tokio::{
 use crate::{
     ability::{self, host_builtin, host_builtin_reviewed},
     ability_catalog::{lookup, reconcile::retryable_error},
-    ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard, StoreError},
+    ability_grants::{
+        mail_limit, turn_on::AbilityVersion, GuardRefusal, InvocationGuard, StoreError,
+    },
     ability_runtime::{refusal, Failure},
     ability_use::{self, KeptGrant},
     AcceptedBindFacts, ModuleError, Planes, TerminalArbiter,
@@ -36,7 +38,7 @@ use crate::{
 use super::{
     cursor::GrantDigest,
     notice::{self, NewMail},
-    reads::{Limits, Reader},
+    reads::{Limits, ReadError, Reader},
     SourceError,
 };
 
@@ -124,6 +126,7 @@ pub(crate) async fn handle(
         planes,
         gate: TerminalArbiter::current()
             .unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone()))),
+        started,
         deadline: crate::call_context::CALL_DEADLINE
             .try_with(|end| *end)
             .unwrap_or(started + CALL_LIMIT),
@@ -252,6 +255,7 @@ struct Call<'a> {
     facts: &'a AcceptedBindFacts,
     planes: &'a Planes,
     gate: Arc<TerminalArbiter>,
+    started: Instant,
     deadline: Instant,
     /// By this computer's clock, which mail's received times are compared with.
     began_second: i64,
@@ -267,7 +271,7 @@ impl Call<'_> {
     ) -> Result<NewMail, Failure> {
         let agent = agent(self.facts).ok_or_else(|| refusal("ability_agent_required"))?;
         let cursor = cursor(arguments)?;
-        let guard = self.permission(agent)?;
+        let guard = self.permission(agent).await?;
         let Some(worker) = self.planes.mail_address.as_ref() else {
             return Err(refusal("internal_error"));
         };
@@ -275,6 +279,7 @@ impl Call<'_> {
         *permission = Some(Arc::clone(&guard));
         let reader = Reader {
             worker,
+            guard: Some(&guard),
             address,
             grant: GrantDigest::new(guard.agent_id(), address, guard.granted_at_ms()),
             call_end: Some(self.deadline.into_std()),
@@ -282,17 +287,38 @@ impl Call<'_> {
         };
         // Dropping the check also gives up its place in front of Mail, so an
         // ended call or a permission taken away never starts another question.
+        let refusal = guard.wait_for_refusal();
+        tokio::pin!(refusal);
         let result = tokio::select! {
             biased;
             _ = self.gate.watch_reply() => return Err(Failure::Stopped),
-            reason = guard.wait_for_refusal() => return Err(ended(reason)),
+            reason = &mut refusal => return Err(ended(reason)),
             result = notice::check(&reader, cursor, self.began_second) => result,
         };
-        guard.check().map_err(ended)?;
+        if let Err(ReadError::Guard(reason)) = result {
+            return Err(ended(reason));
+        }
+        tokio::select! {
+            biased;
+            _ = self.gate.watch_reply() => return Err(Failure::Stopped),
+            reason = &mut refusal => return Err(ended(reason)),
+            check = guard.check_read() => check.map_err(ended)?,
+        }
+        let store = self
+            .planes
+            .management
+            .abilities
+            .ability_grants
+            .as_ref()
+            .expect("bound Mail store");
+        guard
+            .mail_call()
+            .expect("one-address Mail admission")
+            .refuse_unwired(store)?;
         result.map_err(|error| Failure::Reply(error.reply()))
     }
 
-    fn permission(&self, agent: &str) -> Result<Arc<InvocationGuard>, Failure> {
+    async fn permission(&self, agent: &str) -> Result<Arc<InvocationGuard>, Failure> {
         let store = self
             .planes
             .management
@@ -308,20 +334,35 @@ impl Call<'_> {
         .available()
         .ok_or_else(|| refusal("internal_error"))?;
         let version = AbilityVersion::from_package(found.package());
+        let cutoff = mail_limit::hold_cutoff(self.started, Some(self.deadline));
+        let mail = tokio::select! {
+            biased;
+            _ = self.gate.watch_reply() => return Err(Failure::Stopped),
+            mail = store.admit_mail(agent, cutoff) => mail.map_err(ended)?,
+        };
+        if let Some(key) = crate::call_context::current_call_key() {
+            self.planes.calls.bind_mail_admission(
+                crate::journal::call_records::principal_label(self.facts.principal.as_ref()),
+                key,
+                mail.recorded(),
+            );
+        }
         let current = store.snapshot(agent, MAIL_ADDRESS)?;
         let row = current
             .row
             .filter(|row| row.covers(&version.reach, version.acts))
             .ok_or_else(off)?;
         let h = &self.frame.header;
-        let guard = InvocationGuard::bind(
+        let guard = InvocationGuard::bind_call(
             store,
             &row,
             current.stamp,
             version,
             Some(self.deadline),
             self.planes.cancellations.get((h.channel, h.epoch, h.corr)),
+            Some(mail),
         )
+        .await
         .map_err(ended)?;
         crate::grant_enforcement::track_invocation(&guard);
         Ok(guard)

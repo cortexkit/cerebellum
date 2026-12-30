@@ -107,6 +107,14 @@ async fn catalog_row(f: &Fixture, channel: u16) -> Option<Value> {
         .cloned()
 }
 
+#[cfg(mail_address_reviewed)]
+pub(in super::super) async fn incoming_notice(f: &Fixture) -> Value {
+    bind_flow(f, FLOW, flow_stamp(Some(AGENT), true)).await;
+    let (ty, reply) = send(f, FLOW, &json!({"name": NAME, "arguments": {}})).await;
+    assert_eq!(ty, FrameType::Response);
+    reply
+}
+
 /// A rig with an automation that acts for the Fonso.
 async fn automation() -> Option<Rig> {
     let rig = Rig::new()?;

@@ -54,6 +54,7 @@ impl Entry {
         Self {
             replay_tool: None,
             ability_grant: None,
+            mail_admission: None,
             success_unheld: false,
             ability_withheld: false,
             browser_resume: None,

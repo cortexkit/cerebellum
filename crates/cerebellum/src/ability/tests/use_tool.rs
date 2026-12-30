@@ -16,6 +16,10 @@ use cerebellum_ability::{
 use tokio::sync::mpsc;
 
 mod automations_discovery;
+#[cfg(mail_address_reviewed)]
+mod incoming_mail;
+#[cfg(mail_address_reviewed)]
+pub(crate) use incoming_mail::IncomingMail;
 #[cfg(app_commands_reviewed)]
 mod commands;
 mod mail_address;

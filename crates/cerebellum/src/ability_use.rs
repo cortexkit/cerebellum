@@ -25,8 +25,9 @@ use crate::{
     },
     ability_grants::{
         card_picks::OfferedPicks,
+        mail_limit::{self, AdmittedCall},
         turn_on::{AbilityVersion, CallAnswer, CallChoices, FilingError, TurnOnSettlement},
-        GrantRow, InvocationGuard, NamedResolution, Stamp, StoreError,
+        GrantRow, GuardRefusal, InvocationGuard, NamedResolution, Stamp, StoreError,
     },
     ability_runtime::{grant_required, refusal, Failure, Progress},
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
@@ -276,7 +277,6 @@ pub(super) async fn handle<'a, 'services>(
         gate,
         arbitrated,
         ingress,
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         started: Instant::now(),
         deadline: crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok(),
         cancel: planes.cancellations.get((
@@ -387,7 +387,11 @@ pub(super) async fn handle<'a, 'services>(
             .bind_ability_grant(principal.clone(), key.clone(), kept.clone());
     }
     if refused {
-        audit.progress.annotate_failure(&mut reply);
+        if audit.mail.is_some() {
+            audit.progress.annotate_mail_failure(&mut reply);
+        } else {
+            audit.progress.annotate_failure(&mut reply);
+        }
     }
     if let Some(feature) = audit.setup_feature {
         planes.permission_setup.observe(facts, feature, || {
@@ -437,7 +441,6 @@ struct Call<'a, 'services> {
     gate: Arc<dyn AbilityCall>,
     arbitrated: bool,
     ingress: Ingress<'a>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     started: Instant,
     deadline: Option<Instant>,
     cancel: Option<CancelHandle>,
@@ -593,6 +596,44 @@ impl Call<'_, '_> {
                 "detail": {"tool": crate::flat_tools::ABILITY_USE, "mode": "flow", "action": action},
             })));
         }
+        let command = package
+            .commands()
+            .iter()
+            .find(|command| command.operation() == action);
+        let replies = version.reach.mail_address && action == values::REPLY;
+        if command.is_some() || replies {
+            audit.command =
+                Some(command.map_or("reply", |command| command.command().spec().command));
+        }
+        if mail_limit::broad(&version.reach) {
+            let deadline_ended = || self.deadline.is_some_and(|end| Instant::now() >= end);
+            if deadline_ended() {
+                return Err(GuardRefusal::Deadline.into());
+            }
+            let cutoff = mail_limit::hold_cutoff(self.started, self.deadline);
+            let mail = tokio::select! {
+                biased;
+                _ = self.gate.watch_reply() => return Err(Failure::Stopped),
+                mail = store.admit_mail(agent, cutoff) => mail,
+            };
+            if deadline_ended() {
+                return Err(GuardRefusal::Deadline.into());
+            }
+            let mail = mail?;
+            if let Some(key) = self
+                .ingress
+                .key
+                .map(str::to_owned)
+                .or_else(crate::call_context::current_call_key)
+            {
+                self.planes.calls.bind_mail_admission(
+                    crate::journal::call_records::principal_label(self.facts.principal.as_ref()),
+                    key,
+                    mail.recorded(),
+                );
+            }
+            audit.mail = Some(mail);
+        }
         let row = grant
             .row
             .filter(|row| row.covers(&version.reach, version.acts));
@@ -601,19 +642,13 @@ impl Call<'_, '_> {
             // turn on this ability.
             return Err(grant_required());
         }
-        let command = package
-            .commands()
-            .iter()
-            .find(|command| command.operation() == action);
         // A reply is a command to Mail like any other: its result says only
         // whether the email went out, and must reach the Fonso in any case.
-        let replies = version.reach.mail_address && action == values::REPLY;
         let prepared = if command.is_some() || replies {
-            audit.command = Some(match command {
-                Some(command) => command.command().spec().command,
-                None => "reply",
-            });
             self.gate.note_host_command();
+            if let Some(mail) = &audit.mail {
+                mail.refuse_unwired(store)?;
+            }
             if let Some(point) = self.ingress.commit_point {
                 point.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -640,6 +675,9 @@ impl Call<'_, '_> {
             Some(row) => (Box::new(row), grant.stamp),
             None if self.facts.flow_id.is_some() => return Err(grant_required()),
             None => {
+                if let Some(mail) = &audit.mail {
+                    mail.refuse_unwired(store)?;
+                }
                 let live = live
                     .as_ref()
                     .ok_or_else(|| desk_failure(Ending::NoCard(NoCard::NoAgentSession)))?;
@@ -654,14 +692,19 @@ impl Call<'_, '_> {
             command: audit.command.is_some(),
             progress: Progress::default(),
         });
-        let guard = InvocationGuard::bind(
+        let guard = InvocationGuard::bind_call(
             store,
             &row,
             stamp,
             version.clone(),
             self.deadline,
             self.cancel.clone(),
-        )?;
+            audit.mail.clone(),
+        )
+        .await?;
+        if audit.mail.is_some() {
+            guard.check_read().await?;
+        }
         crate::grant_enforcement::track_invocation(&guard);
         if self.planes.management.abilities.abilities.platform
             == cerebellum_ability::tokens::Platform::MacOs
@@ -670,7 +713,20 @@ impl Call<'_, '_> {
                 audit.setup_feature = Some(call.setup_feature());
             }
         }
-        let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await?;
+        let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await;
+        // Until the connection's outgoing queue checks the Mail admission,
+        // only fixed local refusals may leave a call made with registry authority.
+        if let Some(mail) = &audit.mail {
+            if !matches!(&result, Err(Failure::Stopped))
+                && !matches!(&result, Err(Failure::Reply(body)) if body["outcome"].as_str().is_some_and(GuardRefusal::is_mail_code)
+                    || body["outcome"] == GuardRefusal::Deadline.code()
+                    || body["outcome"] == GuardRefusal::GrantChanged.code()
+                    || body["outcome"] == GuardRefusal::StoreUnavailable.code())
+            {
+                mail.refuse_unwired(store)?;
+            }
+        }
+        let result = result?;
         if audit.command.is_none() {
             values::check_output(package, action, &result, self.deadline)?;
             return Ok(
@@ -729,29 +785,51 @@ impl Call<'_, '_> {
     ) -> Result<Value, Failure> {
         match prepared {
             values::PreparedInput::Native(call) => {
-                let result = self
-                    .planes
-                    .management
-                    .abilities
-                    .abilities
-                    .read_guarded(self.gate.clone(), call, guard, || {
-                        audit.progress.host_calls += 1
-                    })
-                    .await;
+                let reading = self.planes.management.abilities.abilities.read_checked(
+                    self.gate.clone(),
+                    call,
+                    guard,
+                    || audit.progress.host_calls += 1,
+                );
+                let result = if guard.mail_call().is_some() {
+                    let refusal = guard.wait_for_refusal();
+                    tokio::pin!(refusal);
+                    let result = tokio::select! {
+                        biased;
+                        reason = &mut refusal => Err(crate::ability::Refusal::Guard(reason)),
+                        result = reading => result,
+                    };
+                    match result {
+                        Err(crate::ability::Refusal::Guard(_)) | Ok(None) => result,
+                        _ => tokio::select! {
+                            biased;
+                            reason = &mut refusal => Err(crate::ability::Refusal::Guard(reason)),
+                            check = guard.check_read() => check.map_err(crate::ability::Refusal::Guard).and(result),
+                        },
+                    }
+                } else {
+                    reading.await
+                };
                 guard.end(match &result {
                     Ok(Some(_)) => "ok",
                     Ok(None) => "cancelled",
-                    Err((code, _)) => code,
+                    Err(error) => error.wire().0,
                 });
                 result
-                    .map_err(|(code, message)| match code {
-                        "ability_grant_required" => grant_required(),
-                        "ability_out_of_reach" => {
-                            Failure::Reply(json!({"outcome": code, "detail": {"kind": "store"}}))
+                    .map_err(|error| {
+                        if let crate::ability::Refusal::Guard(reason) = error {
+                            return reason.into();
                         }
-                        "cancelled" => Failure::Stopped,
-                        _ if message.is_empty() => refusal(code),
-                        _ => Failure::Reply(json!({"outcome": code, "message": message})),
+                        let (code, message) = error.wire();
+                        match code {
+                            "ability_grant_required" => grant_required(),
+                            "ability_out_of_reach" => Failure::Reply(
+                                json!({"outcome": code, "detail": {"kind": "store"}}),
+                            ),
+                            "cancelled" => Failure::Stopped,
+                            _ if message.is_empty() => refusal(code),
+                            _ => Failure::Reply(json!({"outcome": code, "message": message})),
+                        }
                     })?
                     .ok_or(Failure::Stopped)
             }
@@ -934,6 +1012,7 @@ fn operation_names(package: &Package) -> Vec<&Value> {
 
 #[derive(Default)]
 struct Audit {
+    mail: Option<Arc<AdmittedCall>>,
     // Keep the installed copy held through the reply, not just guest execution.
     _copy_hold: Option<Arc<crate::ability_catalog::copy_store::LoadedCopy>>,
     package: Option<String>,

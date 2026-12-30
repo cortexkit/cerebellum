@@ -25,6 +25,9 @@ impl From<StoreError> for Failure {
 
 impl From<GuardRefusal> for Failure {
     fn from(reason: GuardRefusal) -> Self {
+        if matches!(reason, GuardRefusal::MailLimitUnknown { retryable: true }) {
+            return Self::Reply(json!({"outcome": reason.code(), "retryable": true}));
+        }
         match reason.code() {
             "ability_grant_required" => grant_required(),
             "cancelled" => Self::Stopped,
@@ -51,6 +54,15 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
+    pub(crate) fn annotate_mail_failure(&self, reply: &mut Value) {
+        if self.acted {
+            let body = reply.as_object_mut().expect("typed refusal");
+            body.remove("retryable");
+            body.remove("remedy");
+        }
+        self.annotate_failure(reply);
+    }
+
     pub(crate) fn annotate_failure(&self, reply: &mut Value) {
         if self.host_calls != 0 {
             reply["ability_progress"] = json!({"host_calls": self.host_calls, "acted": self.acted});

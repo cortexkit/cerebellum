@@ -54,13 +54,16 @@ pub(super) async fn list(
             after,
             limit: reader.limits.page.min(reader.limits.scan - looked_at),
         };
-        let page = reader.worker.page(query, reader.next_question()).await;
+        let page = reader.questions().page(query, reader.next_question()).await;
         let (whole_page, failure) = match page {
             Err(error) => (false, Some(error)),
             Ok(page) => {
                 let (processed, failure) = take_matches(reader, &page, &mut items).await;
                 items.skipped += page.unreadable(processed);
                 let progress = page.progress(processed)?;
+                if matches!(failure, Some(ReadError::Guard(_))) {
+                    return Err(failure.expect("guard refused the details question"));
+                }
                 if progress.end {
                     return Ok(finished(items));
                 }
@@ -69,8 +72,10 @@ pub(super) async fn list(
                 (processed == page.looked_at(), failure)
             }
         };
-        if let Some(error) = failure.filter(|_| after.is_none() || after == start) {
-            return Err(error.into());
+        if let Some(error) = failure
+            .filter(|err| matches!(err, ReadError::Guard(_)) || after.is_none() || after == start)
+        {
+            return Err(error);
         }
         if !whole_page || looked_at >= reader.limits.scan || !reader.has_time_for(PAGE_QUESTIONS) {
             // Every stop is behind a mail with a position or behind a whole
@@ -98,7 +103,7 @@ async fn take_matches(
     reader: &Reader<'_>,
     page: &Page,
     items: &mut Items,
-) -> (usize, Option<SourceError>) {
+) -> (usize, Option<ReadError>) {
     let entries = page.entries();
     let matching = |entry: &Entry| -> Option<MailKey> {
         match entry {
@@ -126,7 +131,7 @@ async fn take_matches(
                 .take(items.room().min(MOST_DETAILS))
                 .collect();
             let deadline = reader.next_question();
-            found = match details(reader.worker, reader.address, &keys, deadline).await {
+            found = match details(reader.questions(), reader.address, &keys, deadline).await {
                 Ok(details) => details.into(),
                 Err(error) => return (place, Some(error)),
             };

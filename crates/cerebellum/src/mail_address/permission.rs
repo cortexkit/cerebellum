@@ -75,6 +75,14 @@ impl Question {
     /// Makes macOS ask if it never did and Mail runs. Returns at once. The
     /// question gets a thread of its own, because it can stay open for days.
     pub(super) fn ask_if_needed(&self) {
+        self.start(None, None);
+    }
+
+    fn start(
+        &self,
+        guard: Option<Arc<crate::ability_grants::InvocationGuard>>,
+        flight: Option<crate::ability_grants::mail_limit::Flight>,
+    ) {
         let begins = self.phase.send_if_modified(|phase| {
             let idle = *phase == Phase::Idle;
             if idle {
@@ -91,7 +99,15 @@ impl Question {
         let _ = thread::Builder::new()
             .name("mail-permission".into())
             .spawn(move || {
+                let _flight = flight;
                 if mail.state() == State::NotAskedYet {
+                    // This is a separate native question. An ending during
+                    // the state check must not open the permission prompt.
+                    let _ask = match guard.as_ref().map(|guard| guard.reserve_source()) {
+                        Some(Ok(flight)) => flight,
+                        Some(Err(_)) => return,
+                        None => None,
+                    };
                     ends.0.send_replace(Phase::Asking);
                     mail.ask();
                 }
@@ -106,9 +122,14 @@ impl Question {
 
     /// Like `ask_if_needed`, and waits until the question has an answer. False
     /// if `end` comes first; the question stays open then.
-    pub(super) async fn ask_and_wait(&self, end: Option<Instant>) -> bool {
+    pub(super) async fn ask_and_wait(
+        &self,
+        end: Option<Instant>,
+        guard: Option<Arc<crate::ability_grants::InvocationGuard>>,
+        flight: Option<crate::ability_grants::mail_limit::Flight>,
+    ) -> bool {
         let mut phase = self.phase.subscribe();
-        self.ask_if_needed();
+        self.start(guard, flight);
         let answered = phase.wait_for(|phase| *phase == Phase::Idle);
         match end {
             Some(end) => tokio::time::timeout_at(end.into(), answered)
