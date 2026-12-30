@@ -64,41 +64,21 @@ async fn provider_site_labels_explain_access_without_internal_tiers() {
 
 #[tokio::test]
 async fn provider_site_labels_describe_disclosed_form_hazards() {
-    for (hazards, choices, consent) in [
+    for (example, choices, consent) in [
+        (Example::SignIn, vec!["sign_in"], "sign-in forms"),
+        (Example::Payment, vec!["payment"], "payment forms"),
         (
-            vec![HazardClass::CredentialFormSubmit],
-            vec!["sign_in"],
-            "sign-in forms",
-        ),
-        (
-            vec![HazardClass::FinancialFormSubmit],
-            vec!["payment"],
-            "payment forms",
-        ),
-        (
-            vec![HazardClass::UnverifiedFormContents],
+            Example::Unchecked,
             vec!["unchecked"],
             "forms the browser can't fully check",
         ),
         (
-            vec![
-                HazardClass::CredentialFormSubmit,
-                HazardClass::FinancialFormSubmit,
-                HazardClass::UnverifiedFormContents,
-            ],
+            Example::AllForms,
             vec!["sign_in", "payment", "unchecked"],
             "sign-in forms, payment forms and forms the browser can't fully check",
         ),
     ] {
-        let mut grant = row(
-            "site",
-            head("agent-alf"),
-            GrantSubject::Origin("https://github.com".into()),
-            Some(END),
-            "card",
-        );
-        grant.max_level = 4;
-        let (access, access_word) = if hazards.len() == HazardClass::ALL.len() {
+        let (access, access_word) = if choices.len() == HazardClass::ALL.len() {
             ("Full site access", "full")
         } else {
             (
@@ -106,8 +86,7 @@ async fn provider_site_labels_describe_disclosed_form_hazards() {
                 "read_and_change",
             )
         };
-        grant.hazards = hazards;
-        let (planes, _, _, _) = fixture(vec![grant]);
+        let (planes, _, _, _) = live_example(example);
         let (ty, reply) = call(&planes, aggregator(), LIST, json!({})).await;
         assert_eq!(ty, FrameType::Response);
         assert_eq!(

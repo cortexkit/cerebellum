@@ -1,57 +1,5 @@
 use super::*;
 
-fn retained_rows() -> Vec<AgentGrant> {
-    let mut rows = Vec::new();
-    for (suffix, holder, expiry) in [
-        ("head", head("agent-alf"), None),
-        ("one", worker("worker-one"), Some(END)),
-        ("two", worker("worker-two"), Some(END)),
-    ] {
-        rows.push(row(
-            &format!("app-{suffix}"),
-            holder.clone(),
-            GrantSubject::App("editor".into()),
-            expiry,
-            &format!("app-{suffix}"),
-        ));
-        for (target, prefix) in [
-            (BrowserTarget::AgentProfile, "profile"),
-            (BrowserTarget::UserBrowser, "user"),
-        ] {
-            let mut site = row(
-                &format!("{prefix}-{suffix}"),
-                holder.clone(),
-                GrantSubject::Domain("example.com".into()),
-                expiry,
-                &format!("{prefix}-{suffix}"),
-            );
-            site.browser_target = Some(target);
-            rows.push(site);
-        }
-    }
-    rows.push(row(
-        "other-app",
-        head("other"),
-        GrantSubject::App("editor".into()),
-        None,
-        "other-card",
-    ));
-    rows.push(row(
-        "temporary-app",
-        head("agent-alf"),
-        GrantSubject::App("temporary".into()),
-        Some(END),
-        "temporary-card",
-    ));
-    rows.push(row(
-        "whole",
-        head("agent-alf"),
-        GrantSubject::WholeComputer,
-        None,
-        "whole-card",
-    ));
-    rows
-}
 fn ids(store: &AgentGrants) -> Vec<String> {
     let mut ids: Vec<_> = store
         .live_rows(None, NOW)
@@ -70,7 +18,7 @@ fn app_row(agent: &str) -> Value {
 /// agent's rows alone.
 #[tokio::test]
 async fn removing_one_agents_rows_leaves_every_other_row_alone() {
-    let (planes, store, _, backend) = fixture(retained_rows());
+    let (planes, store, _, backend) = live_example(Example::Retained);
     let apps = planes.management.apps.computer_grants();
     assert_eq!(
         apps.list(),
@@ -136,7 +84,7 @@ async fn removing_one_agents_rows_leaves_every_other_row_alone() {
 /// it gets for a name that was never served.
 #[tokio::test]
 async fn the_removed_grant_operations_are_unknown_to_every_caller() {
-    let (planes, _, _, backend) = fixture(retained_rows());
+    let (planes, _, _, backend) = live_example(Example::Retained);
     let before = backend.load().unwrap();
     let mut desktop = facts(Principal::Direct);
     desktop.operator_app = Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42));
@@ -175,7 +123,7 @@ fn worker_facts() -> AcceptedBindFacts {
 
 #[tokio::test]
 async fn retained_self_revoke_only_removes_callers_rows_on_the_called_target() {
-    let (planes, store, _, _) = fixture(retained_rows());
+    let (planes, store, _, _) = live_example(Example::Retained);
     let mut description = crate::permission_scope_dispatch::test_support::live_head();
     description["scope"]["attributes"]["agent_id"] = json!("agent-alf");
     crate::permission_scope_dispatch::test_support::describe(&planes, description);
@@ -258,7 +206,7 @@ async fn assert_revoke_needs_the_agents_authority(planes: &Planes, rows: impl Fn
 
 #[tokio::test]
 async fn self_revoke_without_the_agents_authority_is_refused_and_keeps_its_rows() {
-    let (planes, store, _, _) = fixture(retained_rows());
+    let (planes, store, _, _) = live_example(Example::Retained);
     assert!(planes.management.websites.unified_agent_grants().is_some());
     assert_revoke_needs_the_agents_authority(&planes, || ids(&store).len()).await;
 }
