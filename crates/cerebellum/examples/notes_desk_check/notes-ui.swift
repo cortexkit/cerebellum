@@ -103,6 +103,34 @@ let unticked: Set<String> = {
     return Set(table.values.compactMap { ($0 as? [String: Any])?["checklist item, incomplete"] as? String })
 }()
 
+/// What tells one kind of attachment from another, in the note with the formats.
+func describeAttachments(_ root: AXUIElement) -> Bool {
+    guard let editor = walk(children(root, "AXWindows"), {
+        isNoteField($0) && string($0, "AXValue")?.hasPrefix("cereb formats") == true
+    }), let text = string(editor, "AXValue") else { return false }
+    var range = CFRange(location: 0, length: text.utf16.count)
+    var answer: CFTypeRef?
+    guard let boxed = AXValueCreate(.cfRange, &range),
+          AXUIElementCopyParameterizedAttributeValue(editor, "AXAttributedStringForRange" as CFString, boxed, &answer) == .success,
+          let attributes = answer as? NSAttributedString else { return false }
+    var found: [String] = []
+    attributes.enumerateAttributes(in: NSRange(location: 0, length: attributes.length)) { dict, _, _ in
+        guard let attachment = dict[NSAttributedString.Key("AXAttachment")],
+              let item = element(attachment as CFTypeRef) else { return }
+        for (depth, node) in ([item] + children(item)).enumerated() {
+            var names: CFArray?
+            AXUIElementCopyAttributeNames(node, &names)
+            let values = (names as? [String] ?? []).compactMap { key -> String? in
+                guard let answer = value(node, key), element(answer) == nil else { return nil }
+                return "\(key)=\(String(describing: answer).prefix(120))"
+            }
+            found.append("\(depth == 0 ? "ITEM" : "child") " + values.joined(separator: ", "))
+        }
+    }
+    print(found.joined(separator: " | ").replacingOccurrences(of: "\n", with: " "))
+    return !found.isEmpty
+}
+
 func tick(_ root: AXUIElement) -> Bool {
     guard let editor = shoppingField(root), let text = string(editor, "AXValue") else { return false }
     var range = CFRange(location: 0, length: text.utf16.count)
@@ -189,6 +217,7 @@ func run() -> Int32 {
         print("\(seen) elements; focused window \(value(root, "AXFocusedWindow") != nil)")
         return 0
     case "items": return until(1, { shoppingField(root) != nil }) && describeItems(root) ? 0 : 1
+    case "attachments": return until(1, { describeAttachments(root) }) ? 0 : 1
     case "tick-background": return !frontIsNotes() && until(1, { shoppingField(root) != nil }) && tick(root) ? 0 : 1
     case "hide":
         guard !frontIsNotes(),

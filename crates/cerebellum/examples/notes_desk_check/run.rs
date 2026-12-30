@@ -294,6 +294,11 @@ impl Kit {
 
         self.guard()?;
         let attachments_before = attachments(&mut desk, &rich);
+        let previous = notes.selection(wait())?;
+        notes.set_selection(std::slice::from_ref(&rich), wait())?;
+        let detail = ui_answer(&self.ui, &["attachments", &notes.pid().to_string()]);
+        println!("Attachments as Notes describes them: {detail:?}");
+        notes.set_selection(&previous, wait())?;
         let before = desk.position(wait()).ok().flatten();
         let changed = edit(&mut desk, &rich, "bold-token", "bold-updated");
         let after = desk.position(wait()).ok().flatten();
@@ -342,7 +347,7 @@ impl Kit {
             report.result(
                 "Background checklist press does not tick",
                 pressed && checked != 0 && checked == unchanged_ticks,
-                "tick count before and after the background press",
+                format!("pressed {pressed}; ticked runs {checked}, then {unchanged_ticks}"),
             );
             let added = change_field(&mut desk, &checklist, Change::Append("bread"), || true);
             report.result(
@@ -675,15 +680,17 @@ impl Kit {
                 }
             }
         }
+        let mut gone = HashSet::new();
         for folder in self.folders.iter().rev() {
             // A folder name is not ownership. Even an owned folder must be
             // left alone if a note or folder was put in it during the run.
             let deadline = Instant::now() + Duration::from_secs(5);
             let (inside, below, empty) = loop {
                 let inside = notes.note_flags(Some(folder), wait()).map(|n| n.len());
+                // Notes can go on listing a folder that it has just deleted.
                 let below = notes
                     .folders(Some(&Container::Folder(folder.clone())), wait())
-                    .map(|rows| rows.len());
+                    .map(|rows| rows.iter().filter(|row| !gone.contains(&row.id)).count());
                 let empty = matches!((&inside, &below), (Ok(0), Ok(0)));
                 if empty || Instant::now() >= deadline {
                     break (inside, below, empty);
@@ -695,6 +702,9 @@ impl Kit {
             } else {
                 Err(NotesError::Unavailable)
             };
+            if deleted.is_ok() {
+                gone.insert(folder.clone());
+            }
             if let Err(error) = deleted {
                 live_removed = false;
                 kept.push(format!(

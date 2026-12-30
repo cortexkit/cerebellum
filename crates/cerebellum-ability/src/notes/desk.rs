@@ -140,11 +140,10 @@ fn in_field<D: NotesDesk, T>(
     id: &str,
     work: impl FnOnce(&mut D, Shown<D::Element>, bool) -> Result<T, DeskError>,
 ) -> Result<T, DeskError> {
-    let deadline = desk.now() + FIELD_TIME;
-    let selection = desk.selection(deadline)?;
+    let selection = desk.selection(desk.now() + FIELD_TIME)?;
     let already_selected = only_id(&selection, id);
     allow_use(desk, already_selected)?;
-    let remembered = desk.position(deadline)?;
+    let remembered = desk.position(desk.now() + FIELD_TIME)?;
     let text = desk.plaintext(id, desk.now() + FIELD_TIME)?;
     allow_use(desk, already_selected && remembered.is_some())?;
     if !already_selected {
