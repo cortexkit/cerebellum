@@ -596,6 +596,7 @@ fn d12_rebuild_writes_ready_lifts_without_waiting_for_other_false_rows() {
             decision_generation: owner.decision_generation,
             generation: Arc::clone(&owner.generation),
             disk: state.mail.disk.proof(B),
+            watch: None,
         }
     };
     assert!(store.lock().unwrap().mail.hold(B, &permit).is_ok());

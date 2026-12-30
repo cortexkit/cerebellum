@@ -5,12 +5,15 @@ pub(crate) mod disk;
 mod disk_files;
 mod drain;
 mod limits_file;
+mod registry;
 
 #[cfg(test)]
 mod tests;
 
 pub(in crate::ability_grants) use disk::Disk;
+pub(crate) use limits_file::Decision;
 pub(crate) use limits_file::FORMAT;
+pub(crate) use registry::{CheckedAccess, Evidence, WatchStamp};
 
 use std::{collections::BTreeMap, future::Future, num::NonZeroU64, pin::Pin, sync::Arc};
 
@@ -18,6 +21,7 @@ use cerebellum_ability::tokens::Token;
 use tokio::{sync::Notify, time::Instant};
 
 use super::{AbilityGrants, GuardRefusal, Reach, StoreError};
+use crate::mail_restrictions::wire::{Inventory, Residence};
 use delivery::DeliveryDecision;
 pub(crate) use delivery::SafeReply;
 pub(crate) use drain::Flight;
@@ -53,6 +57,7 @@ pub(crate) struct Permit {
     decision_generation: u64,
     generation: Arc<Drain>,
     disk: Option<disk::Proof>,
+    watch: Option<WatchStamp>,
 }
 
 pub(crate) struct AdmittedCall {
@@ -88,10 +93,11 @@ impl AdmittedCall {
     }
 }
 
-type FreshAnswer<'a> = Pin<Box<dyn Future<Output = Result<Permit, GuardRefusal>> + Send + 'a>>;
+pub(crate) type FreshAnswer<'a> =
+    Pin<Box<dyn Future<Output = Result<Permit, GuardRefusal>> + Send + 'a>>;
 
 /// The reader supplies the answer; callers never use a kept permit as a fresh one.
-pub(super) trait FreshAnswers: Send + Sync {
+pub(crate) trait FreshAnswers: Send + Sync {
     fn answer<'a>(
         &'a self,
         store: &'a AbilityGrants,
@@ -111,6 +117,10 @@ struct Owner {
     applied: Option<Applied>,
     highest: u64,
     residence_revision: u64,
+    residence: Option<Residence>,
+    residence_barrier: u64,
+    elsewhere: bool,
+    restriction_mark: u64,
     retirement: u64,
     decision_generation: u64,
     generation: Arc<Drain>,
@@ -132,6 +142,14 @@ impl Owner {
             .checked_add(1)
             .expect("Mail retirement mark exhausted");
         self.signal();
+    }
+
+    fn restriction_changed(&mut self) {
+        self.restriction_mark = self
+            .restriction_mark
+            .checked_add(1)
+            .expect("Mail restriction mark exhausted");
+        self.retire();
     }
 
     fn signal(&mut self) {
@@ -166,6 +184,11 @@ pub(super) struct Limits {
     records: RecordOpen,
     disk: disk::View,
     observations: u64,
+    watch: Option<tokio::sync::watch::Receiver<WatchStamp>>,
+    seen_watch: WatchStamp,
+    service_identified: bool,
+    inventory: Option<Arc<Inventory>>,
+    lifts: BTreeMap<String, disk::Lift>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -182,15 +205,30 @@ impl Limits {
             GuardRefusal::MailLimited
         } else {
             GuardRefusal::MailLimitUnknown {
-                retryable: self.disk.fault().is_none(),
+                retryable: self.disk.fault().is_none()
+                    && (self.watch.is_none() || self.service_identified)
+                    && !self.owners.get(owner).is_some_and(|state| state.elsewhere),
             }
         }
     }
 
     /// Common final Mail check. No file or registry access belongs here.
     pub(super) fn check(&self, owner: &str, permit: &Permit) -> Result<(), GuardRefusal> {
+        let watch = self.watch.as_ref().map(|watch| watch.borrow());
+        self.check_at(owner, permit, watch.as_deref().copied())
+    }
+
+    fn check_at(
+        &self,
+        owner: &str,
+        permit: &Permit,
+        watch: Option<WatchStamp>,
+    ) -> Result<(), GuardRefusal> {
         self.check_observation(owner, permit)?;
-        if self.disk.proof(owner) == permit.disk && (permit.disk.is_some() || self.fixture(owner)) {
+        if permit.watch == watch
+            && self.disk.proof(owner) == permit.disk
+            && (permit.disk.is_some() || self.fixture(owner))
+        {
             Ok(())
         } else {
             Err(self.refusal(owner))
@@ -210,6 +248,8 @@ impl Limits {
             && self.owners.get(owner).is_some_and(|state| {
                 !state.limited()
                     && state.staged.is_none()
+                    && permit.watch.map(|stamp| stamp.hard_end)
+                        == self.watch.as_ref().map(|_| self.seen_watch.hard_end)
                     && permit.retirement == state.retirement
                     && permit.residence_revision == state.residence_revision
                     && permit.restriction_revision == state.highest
@@ -265,7 +305,7 @@ impl Limits {
     /// replace the applied decision.
     fn observe_limit(&mut self, owner: &str, revision: NonZeroU64) {
         let state = self.owners.entry(owner.into()).or_default();
-        state.retire();
+        state.restriction_changed();
         state.highest = state.highest.max(revision.get());
         if state
             .applied
@@ -292,10 +332,6 @@ impl Limits {
     /// Check only whether local work has finished. Confirmation also needs a
     /// durable row, agreeing current registry answers and an authenticated
     /// connection to the registry.
-    #[allow(
-        dead_code,
-        reason = "the Mail reader will require this before confirming a row"
-    )]
     fn drained(&self, owner: &str, decision: Applied) -> bool {
         self.records == RecordOpen::Open
             && self.owners.get(owner).is_some_and(|state| {
@@ -325,16 +361,10 @@ impl AbilityGrants {
                 return answer;
             }
         }
-        Err(self.grants.try_lock().map_or(
-            GuardRefusal::MailLimitUnknown { retryable: true },
-            |state| state.mail.refusal(owner),
-        ))
+        Err(self.mail_refusal(owner))
     }
 
-    #[allow(
-        dead_code,
-        reason = "the Mail reader and disk owner will report usable true rows"
-    )]
+    #[cfg(test)]
     pub(crate) fn observe_mail_limit(
         &self,
         owner: &str,
@@ -374,7 +404,10 @@ impl AbilityGrants {
             return Err(GuardRefusal::GrantChanged);
         }
         state.mail.check_observation(owner, &call.permit)?;
-        state.mail.check(owner, fresh)?;
+        let watch = state.mail.watch.as_ref().map(|watch| watch.borrow());
+        state
+            .mail
+            .check_at(owner, fresh, watch.as_deref().copied())?;
         Ok(Some(call.decision.enqueue(full, enqueue)))
     }
 
@@ -386,6 +419,14 @@ impl AbilityGrants {
         let mut state = self.lock().unwrap();
         state.mail.owners.entry(owner.into()).or_default().fixture = true;
         self.mail_answers.get_or_init(|| Box::new(FixtureAnswers));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_registry_test(&self, permit: Permit) -> Result<AdmittedCall, GuardRefusal> {
+        self.lock()
+            .unwrap()
+            .mail
+            .admit(permit, &Arc::new(Notify::new()))
     }
 }
 
@@ -403,6 +444,7 @@ impl Limits {
                 decision_generation: state.decision_generation,
                 generation: Arc::clone(&state.generation),
                 disk: self.disk.proof(owner),
+                watch: None,
             };
             self.check(owner, &permit)?;
             return Ok(permit);

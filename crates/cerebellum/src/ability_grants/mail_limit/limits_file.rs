@@ -19,13 +19,14 @@ mod tests;
 
 pub(super) const FILE: &str = "limits.json";
 
+/// A row of data, not proof that the registry or disk is current.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Decision {
-    pub(super) agent_id: String,
+pub(crate) struct Decision {
+    pub(crate) agent_id: String,
     #[serde(serialize_with = "write_revision", deserialize_with = "read_revision")]
-    pub(super) restriction_revision: NonZeroU64,
-    pub(super) restricted: bool,
+    pub(crate) restriction_revision: NonZeroU64,
+    pub(crate) restricted: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
