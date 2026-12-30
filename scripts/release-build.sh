@@ -520,7 +520,7 @@ elif [[ $# == 2 && $1 == --output-dir ]]; then
     exit 1
   fi
 else
-  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --readers-bound | --mail-events-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
+  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --readers-bound | --mail-events-bound | --app-commands-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
   exit 1
 fi
 
