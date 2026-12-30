@@ -58,3 +58,8 @@ opt-level = 3
 # files over 512 MiB. Keep source locations without full DWARF in test builds.
 [profile.test]
 debug = "line-tables-only"
+
+# The Windows Chrome checks exercise private code in the library test
+# executable. Use the same optimizations, but never a packaging directory.
+[profile.test-optimized]
+inherits = "release"
