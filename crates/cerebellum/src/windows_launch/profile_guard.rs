@@ -50,9 +50,13 @@ pub(super) fn check_profile_reparse_points(profile: &Path) -> Result<(), Profile
 /// otherwise be stored in the profile, which any program running as the same
 /// user can read. Only the two password-saving settings change; every other
 /// setting in an existing Preferences file is kept. A file that Chrome couldn't
-/// read either is put aside.
+/// read either is put aside. Logins that Chrome has saved already are removed.
 pub(super) fn disable_password_saving(profile: &Path) -> Result<(), ProfileGuardError> {
     let directory = profile.join(DEFAULT_PROFILE);
+    match password_saving::remove_saved_logins(&directory) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(ProfileGuardError::Io),
+        _ => {}
+    }
     let existing = match read_bounded_no_follow(&directory.join(PREFERENCES), PREFERENCES_LIMIT) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -231,6 +235,8 @@ mod tests {
         let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(written["credentials_enable_service"], false);
         assert_eq!(written["profile"]["password_manager_enabled"], false);
+        let saved = path.with_file_name("Login Data");
+        fs::write(&saved, b"x").unwrap();
         fs::write(&path, b"{\"profile\":").unwrap();
         disable_password_saving(&scratch.profile()).unwrap();
         let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -240,5 +246,6 @@ mod tests {
             b"{\"profile\":",
             "an unreadable file is put aside"
         );
+        assert!(!saved.exists());
     }
 }
