@@ -370,6 +370,7 @@ const DESK_SCRIPTS: &[(&str, &[&str])] = &[
     // It deletes the check's own set of Actions.
     ("actions.js", &["executeAction", "executeActionGet"]),
     ("busy.js", &[]),
+    ("cleanup-status.js", &["executeActionGet"]),
     ("close.js", &["close"]),
     ("common.js", &[]),
     ("count-actions.js", &[]),

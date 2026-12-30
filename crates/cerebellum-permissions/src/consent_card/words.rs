@@ -1267,12 +1267,12 @@ phrases! {
     SaveALogin = "save_a_login", TITLE,
         "The title of the card before the person signs in to a site so that the login can be saved.":
         "Save a login",
-    Send = "send", BUTTON,
-        "On the card with a whole email: the answer that sends it.":
-        "Send",
     SeePhotoshopDocuments = "see_photoshop_documents", LABEL,
         "A command that lists the names of open Photoshop documents.":
         "See the names of documents open in Photoshop",
+    Send = "send", BUTTON,
+        "On the card with a whole email: the answer that sends it.":
+        "Send",
     SendEmail = "send_email", LABEL,
         "On the Permissions page: the heading of a row that allows sending email from one account on this computer.":
         "Send email",

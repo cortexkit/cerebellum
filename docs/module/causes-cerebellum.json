@@ -1354,6 +1354,11 @@
       "about": "Below an answer for a while: it ends before its time if this part of CortexKit restarts."
     },
     {
+      "code": "export_photoshop_document",
+      "as": "label",
+      "about": "A command that saves an open Photoshop document as a picture in the named folder."
+    },
+    {
       "code": "fix_the_fonso_browser",
       "as": "title",
       "about": "The title of the card for when the Fonso browser doesn't open, because it may still be running since before a restart."
@@ -1574,6 +1579,11 @@
       "about": "One chat, as it stands in a sentence such as \"Choose at least one … first\"."
     },
     {
+      "code": "noun_command",
+      "as": "value",
+      "about": "A single command that can be sent to another app."
+    },
+    {
       "code": "noun_contact_group",
       "as": "value",
       "about": "One contact group, as it stands in a sentence such as \"Choose at least one … first\"."
@@ -1645,6 +1655,21 @@
       "about": "On the Permissions page, below a shared permission that is on hold while this computer checks for changes."
     },
     {
+      "code": "photoshop_commands",
+      "as": "label",
+      "about": "Above the commands the person may allow the ability to send to Photoshop."
+    },
+    {
+      "code": "photoshop_export_location",
+      "as": "sentence",
+      "about": "Where the Photoshop export ability saves the pictures it exports."
+    },
+    {
+      "code": "photoshop_permission_prompt",
+      "as": "sentence",
+      "about": "What macOS asks the first time a command reaches Photoshop."
+    },
+    {
       "code": "privacy",
       "as": "label",
       "about": "In front of the sentence that no Fonso reads the login that is copied."
@@ -1703,6 +1728,11 @@
       "code": "save_a_login",
       "as": "title",
       "about": "The title of the card before the person signs in to a site so that the login can be saved."
+    },
+    {
+      "code": "see_photoshop_documents",
+      "as": "label",
+      "about": "A command that lists the names of open Photoshop documents."
     },
     {
       "code": "send",

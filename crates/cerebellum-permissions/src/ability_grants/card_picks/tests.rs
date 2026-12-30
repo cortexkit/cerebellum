@@ -1250,7 +1250,7 @@ It can read, and press, fill and type.",
             "Writing in Apple Mail",
             json!([
                 {"id": "create_draft", "label": "Create draft emails in Mail"},
-                {"id": "send", "label": "Send email in Mail"},
+                {"id": "send", "label": "Send emails with Mail"},
             ]),
         ),
         (
@@ -1279,7 +1279,7 @@ It can read, and press, fill and type.",
                 json!(offer.card_picks),
                 json!({"sections": [{
                     "key": "app_commands", "kind": "ability.app_commands",
-                    "label": heading, "item_noun": if name == MAIL_DRAFTS { "Mail command" } else { "command" }, "min": 2, "max": 2,
+                    "label": heading, "item_noun": "command", "min": 2, "max": 2,
                     "options": options,
                 }]}),
                 "{name}, {surface:?}"

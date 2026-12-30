@@ -1432,7 +1432,8 @@ async fn after_a_restart_a_repeated_key_reports_its_record_until_that_ages_out()
     reached(at_mark).await;
 
     let mut second = desk(&open);
-    second.open_records(&records, crate::wall_clock_ms());
+    let restarted_at = crate::wall_clock_ms();
+    second.open_records(&records, restarted_at);
     for (key, input, code) in [
         ("saved", input("export"), "call_result_not_retained"),
         ("refused", closed, "call_result_not_retained"),
@@ -1445,9 +1446,12 @@ async fn after_a_restart_a_repeated_key_reports_its_record_until_that_ages_out()
     assert!(second.app.sent().is_empty());
     assert_eq!(second.pictures(), [""; 0]);
 
-    let aged_out = crate::wall_clock_ms() + RETENTION.as_millis() as u64 + 1;
-    second.open_records(&records, aged_out);
+    // Time while the host was down does not count towards retention. Compact
+    // the same process's records after a full retention interval has passed.
+    let aged_out = restarted_at + RETENTION.as_millis() as u64 + 1;
+    second.f.planes.calls.compact_at_for_test(aged_out).unwrap();
     let reply = second.keyed_export("saved", input("export")).await;
+    assert!(reply.get("result").is_some(), "{reply}");
     assert_eq!(reply["result"], second.saved("cover.png"));
     drop(release);
 }
@@ -1569,7 +1573,7 @@ async fn the_activity_log_names_each_command_and_nothing_that_identifies_its_doc
     #[cfg(app_commands_reviewed)]
     {
         seed(&desk.f);
-        wire_call(&desk.f, command("create_draft", INPUT, "", None)).await;
+        wire_call(&desk.f, command("create_draft", MAIL, "", None)).await;
         expected.push(("create_draft", "created"));
     }
 

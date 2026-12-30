@@ -1382,6 +1382,13 @@ impl CallRecords {
         dropped
     }
 
+    #[cfg(all(test, unix, photoshop_export_reviewed))]
+    pub(crate) fn compact_at_for_test(&self, now_ms: u64) -> Result<(), CallRecordError> {
+        let mut inner = self.lock();
+        Self::apply_retention(&mut inner, now_ms, None);
+        self.compact_with(&mut inner, None)
+    }
+
     fn check_journal_write(
         &self,
         inner: &mut Inner,
