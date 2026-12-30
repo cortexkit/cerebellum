@@ -96,7 +96,7 @@ fn claimed(fixture: &Fixture, tabs: &[String]) -> bool {
 
 #[tokio::test]
 async fn a_carrier_restart_keeps_the_tabs_of_a_head_with_an_open_route() {
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     bind_direct_head(&fixture, 20).await;
     bind_run_under(&fixture, false, HEAD_REF, 1).await;
     let tabs = program_takes_two_tabs(&fixture).await;
@@ -108,7 +108,7 @@ async fn a_carrier_restart_keeps_the_tabs_of_a_head_with_an_open_route() {
 #[tokio::test]
 async fn a_carrier_restart_keeps_the_tabs_of_a_head_without_an_open_route() {
     for closing in [[RUN, 20], [20, RUN]] {
-        let fixture = granted_fixture();
+        let fixture = granted_fixture().await;
         bind_direct_head(&fixture, 20).await;
         bind_run_under(&fixture, false, HEAD_REF, 1).await;
         let tabs = program_takes_two_tabs(&fixture).await;
@@ -126,7 +126,7 @@ async fn a_carrier_restart_keeps_the_tabs_of_a_head_without_an_open_route() {
 #[tokio::test]
 async fn a_carrier_restart_keeps_the_tabs_of_a_head_that_moved_to_a_newer_epoch() {
     for bind_before_answer in [true, false] {
-        let fixture = granted_fixture();
+        let fixture = granted_fixture().await;
         bind_direct_head(&fixture, 20).await;
         bind_run_under(&fixture, false, HEAD_REF, 1).await;
         let tabs = program_takes_two_tabs(&fixture).await;
@@ -146,7 +146,7 @@ async fn a_carrier_restart_keeps_the_tabs_of_a_head_that_moved_to_a_newer_epoch(
 
 #[tokio::test]
 async fn a_head_that_ends_while_its_carrier_restarts_releases_its_tabs() {
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     bind_direct_head(&fixture, 20).await;
     bind_run_under(&fixture, false, HEAD_REF, 1).await;
     let tabs = program_takes_two_tabs(&fixture).await;
@@ -162,7 +162,7 @@ async fn a_head_that_ends_while_its_carrier_restarts_releases_its_tabs() {
 
 #[tokio::test]
 async fn a_carrier_restart_gives_another_session_none_of_the_heads_tabs() {
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     bind_direct_head(&fixture, 20).await;
     bind_run_under(&fixture, false, HEAD_REF, 1).await;
     let tabs = program_takes_two_tabs(&fixture).await;
@@ -187,7 +187,7 @@ async fn a_carrier_restart_gives_another_session_none_of_the_heads_tabs() {
 /// queue to the extension is short, and a full queue ends the connection.
 #[tokio::test]
 async fn many_carrier_routes_closing_at_once_keep_the_extension_connected() {
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     bind_direct_head(&fixture, 20).await;
     bind_run_under(&fixture, false, HEAD_REF, 1).await;
     let tabs = program_takes_two_tabs(&fixture).await;
@@ -208,7 +208,7 @@ async fn many_carrier_routes_closing_at_once_keep_the_extension_connected() {
 
 #[tokio::test]
 async fn a_carrier_that_stops_during_a_call_keeps_the_heads_tabs() {
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     bind_direct_head(&fixture, 20).await;
     bind_run_under(&fixture, false, HEAD_REF, 1).await;
     let tabs = program_takes_two_tabs(&fixture).await;
@@ -237,7 +237,7 @@ async fn a_carrier_that_stops_during_a_call_keeps_the_heads_tabs() {
 /// A program that names a tab whose handle has expired learns how to go on.
 #[tokio::test]
 async fn an_unknown_handle_names_the_way_back_to_the_tab() {
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     bind_run(&fixture, false).await;
     let claim = json!({"browser":"user","action":"claim_tab","tab":"expired"});
     let reply = run(&fixture, claim).await;
