@@ -109,6 +109,10 @@ pub(crate) struct CopyStore {
 }
 
 impl CopyStore {
+    pub(super) fn health(&self) -> &PackageHealth {
+        &self.health
+    }
+
     #[cfg(test)]
     pub(crate) fn startup(data_home: &Path) -> Self {
         let store = Self::at_data_home(data_home);

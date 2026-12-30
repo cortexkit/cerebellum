@@ -64,10 +64,11 @@ pub(super) async fn check(
         let package = read_loadable_package(&mut reader, pin, deadline).await;
         remaining(deadline)?;
         match package {
-            Ok(package) if matches!(status, PackageStatus::Added) => {
-                let asks_false =
-                    automatic_update(consumer, pin, replaces.as_ref(), &package.package);
-                review.add(&package.package, pin.root, &pin.dependency_of, asks_false);
+            Ok(verified) if matches!(status, PackageStatus::Added) => {
+                let package = verified.package();
+                let asks_false = automatic_update(consumer, pin, replaces.as_ref(), package);
+                let (root, dependency_of) = pin.review_scope();
+                review.add(package, root, dependency_of, asks_false);
             }
             Ok(_) => {}
             Err(error) => refusals.push(error.into_row(pin).map_err(read_rpc_error)?),

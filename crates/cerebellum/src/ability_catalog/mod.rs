@@ -52,7 +52,7 @@ pub(crate) struct Consumer {
 impl Consumer {
     pub(crate) fn add_package_health_metrics(&self, metrics: &mut serde_json::Map<String, Value>) {
         if let Some(copies) = &self.copies {
-            copies.health.add_metrics(metrics);
+            copies.health().add_metrics(metrics);
         }
     }
 

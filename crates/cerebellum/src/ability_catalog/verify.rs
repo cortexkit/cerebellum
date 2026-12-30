@@ -44,6 +44,10 @@ enum Kind {
 }
 
 impl Pin {
+    pub(super) fn review_scope(&self) -> (bool, &[String]) {
+        (self.root, &self.dependency_of)
+    }
+
     pub(super) fn valid(&self) -> bool {
         is_sha256(&self.manifest_sha256) && is_sha256(&self.archive_sha256)
     }
@@ -224,6 +228,12 @@ pub(super) struct VerifiedPackage {
 }
 
 impl VerifiedPackage {
+    /// The install review reads the verified package. Only the copy store
+    /// needs the accompanying manifest, member digests and module location.
+    pub(super) fn package(&self) -> &Package {
+        &self.package
+    }
+
     pub(super) fn validate_module(&self) -> Result<(), VerifyError> {
         // Use the same load checks as invocation, but do not execute guest code.
         cerebellum_ability_host::Module::load(self.package.module_bytes().expect("verified module"))

@@ -45,7 +45,7 @@ pub(super) async fn prefetch(
     for pin in &packages {
         let verified = read_loadable_package(&mut reader, pin, deadline).await;
         if let Err(error) = &verified {
-            store.health.record(pin, error);
+            store.health().record(pin, error);
         }
         remaining(deadline)?;
         match verified {
@@ -86,7 +86,7 @@ pub(super) async fn prefetch(
         .map_err(|_| deadline_exceeded())?
         .map_err(|_| storage_error())??;
     remaining(deadline)?;
-    store.health.clear_staged(&packages);
+    store.health().clear_staged(&packages);
     Ok(json!({"ready": true}))
 }
 
