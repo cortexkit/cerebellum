@@ -10,6 +10,10 @@ use serde_json::{Map, Value};
 /// Chrome keeps a profile's settings here, below the profile directory.
 pub(crate) const DEFAULT_PROFILE: &str = "Default";
 pub(crate) const PREFERENCES: &str = "Preferences";
+/// Where Chrome itself puts a Preferences file it can't read, before it starts
+/// with new settings. Reading it here first must not turn that into a refusal:
+/// a file cut off by a power failure would keep the browser closed for good.
+pub(crate) const SET_ASIDE: &str = "Preferences.bad";
 /// Chrome's Preferences files run to hundreds of kilobytes; refuse anything
 /// far beyond that rather than read an unbounded file.
 pub(crate) const PREFERENCES_LIMIT: u64 = 16 * 1024 * 1024;
@@ -19,8 +23,8 @@ pub(crate) const PREFERENCES_LIMIT: u64 = 16 * 1024 * 1024;
 pub(crate) struct UnreadablePreferences;
 
 /// Return the Preferences bytes with both password-saving settings off, or
-/// `None` when they already are. Every other setting is kept. Refuses a file
-/// that is not a JSON object, rather than overwrite settings it cannot read.
+/// `None` when they already are. Every other setting is kept. For a file that is
+/// not a JSON object, the caller puts it aside and merges into `None` instead.
 pub(crate) fn merge_settings(
     existing: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>, UnreadablePreferences> {
@@ -65,7 +69,7 @@ mod on_disk {
 
     use cerebellum_core::private_fs;
 
-    use super::{merge_settings, DEFAULT_PROFILE, PREFERENCES, PREFERENCES_LIMIT};
+    use super::{merge_settings, DEFAULT_PROFILE, PREFERENCES, PREFERENCES_LIMIT, SET_ASIDE};
 
     /// Turn password saving off in the profile at `profile`. Chrome reads these
     /// settings at its start and writes them on its own while it runs, so call
@@ -82,7 +86,13 @@ mod on_disk {
         }
         let path = directory.join(PREFERENCES);
         let existing = read(&path)?;
-        let merged = merge_settings(existing.as_deref()).map_err(|_| io::ErrorKind::InvalidData)?;
+        let merged = match merge_settings(existing.as_deref()) {
+            Ok(merged) => merged,
+            Err(_) => {
+                fs::rename(&path, directory.join(SET_ASIDE))?;
+                merge_settings(None).map_err(|_| io::ErrorKind::InvalidData)?
+            }
+        };
         let Some(merged) = merged else {
             return Ok(());
         };
@@ -133,7 +143,7 @@ mod tests {
     use cortexkit_test_support::ScratchDir;
     use serde_json::{json, Value};
 
-    use super::{turn_off, DEFAULT_PROFILE, PREFERENCES};
+    use super::{turn_off, DEFAULT_PROFILE, PREFERENCES, SET_ASIDE};
 
     fn saved(profile: &Path) -> Value {
         let path = profile.join(DEFAULT_PROFILE).join(PREFERENCES);
@@ -185,15 +195,16 @@ mod tests {
     }
 
     #[test]
-    fn settings_that_cannot_be_read_are_kept_and_refused() {
-        for unreadable in ["not json", "[]", r#"{"profile": "text"}"#] {
+    fn settings_that_cannot_be_read_are_put_aside() {
+        for unreadable in ["", "not json", "[]", r#"{"profile": "text"}"#] {
             let profile = ScratchDir::new("password-saving");
             let directory = profile.path().join(DEFAULT_PROFILE);
             fs::create_dir(&directory).unwrap();
             fs::write(directory.join(PREFERENCES), unreadable).unwrap();
-            turn_off(profile.path()).unwrap_err();
+            turn_off(profile.path()).unwrap();
+            assert_eq!(saved(profile.path())["credentials_enable_service"], false);
             assert_eq!(
-                fs::read_to_string(directory.join(PREFERENCES)).unwrap(),
+                fs::read_to_string(directory.join(SET_ASIDE)).unwrap(),
                 unreadable
             );
         }
