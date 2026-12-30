@@ -11,7 +11,7 @@ use super::ability_access;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface, TerminalArbiter};
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(super) mod macos;
 
 pub(super) const METHOD: &str = "permission.status";
 const ALL_FEATURES: &[&str] = &[
@@ -68,7 +68,7 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum State {
     #[cfg(any(test, target_os = "macos"))]
@@ -81,6 +81,7 @@ pub(super) enum State {
     Unknown,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Reading {
     pub(super) row: Row,
     pub(super) state: State,
@@ -117,9 +118,9 @@ where
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+struct Request<P> {
     method: String,
-    params: Object<Params>,
+    params: Object<P>,
 }
 
 #[derive(Deserialize)]
@@ -131,9 +132,28 @@ struct Params {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pair {
+pub(super) struct Pair {
     feature: String,
     permission: String,
+}
+
+impl Pair {
+    pub(super) fn row(self, allowed: &[Row]) -> Result<Row, ()> {
+        allowed
+            .iter()
+            .copied()
+            .find(|row| row.pair() == (self.feature.as_str(), self.permission.as_str()))
+            .ok_or(())
+    }
+}
+
+pub(super) fn parse<P: for<'de> Deserialize<'de>>(body: &[u8], method: &str) -> Result<P, ()> {
+    let body = std::str::from_utf8(body).map_err(|_| ())?;
+    let Object(Request {
+        method: actual,
+        params: Object(params),
+    }) = serde_json::from_str::<Object<Request<P>>>(body).map_err(|_| ())?;
+    (actual == method).then_some(params).ok_or(())
 }
 
 fn bounded_rows<'de, D: de::Deserializer<'de>>(
@@ -168,18 +188,10 @@ fn bounded_rows<'de, D: de::Deserializer<'de>>(
 }
 
 fn requested_rows(body: &[u8], supported_features: &[&str]) -> Result<Vec<Row>, ()> {
-    let body = std::str::from_utf8(body).map_err(|_| ())?;
-    let Object(request) = serde_json::from_str::<Object<Request>>(body).map_err(|_| ())?;
-    if request.method != METHOD {
-        return Err(());
-    }
-    let Object(Params { rows: pairs }) = request.params;
+    let Params { rows: pairs } = parse(body, METHOD)?;
     let mut rows = Vec::with_capacity(pairs.len());
     for Object(pair) in pairs {
-        let row = Row::ALL
-            .into_iter()
-            .find(|row| row.pair() == (pair.feature.as_str(), pair.permission.as_str()))
-            .ok_or(())?;
+        let row = pair.row(&Row::ALL)?;
         if !supported_features.contains(&row.pair().0) || rows.contains(&row) {
             return Err(());
         }
@@ -189,7 +201,7 @@ fn requested_rows(body: &[u8], supported_features: &[&str]) -> Result<Vec<Row>, 
 }
 
 #[derive(Serialize)]
-struct StatusRow {
+pub(super) struct StatusRow {
     feature: &'static str,
     permission: &'static str,
     state: State,
@@ -198,7 +210,7 @@ struct StatusRow {
 }
 
 impl StatusRow {
-    fn new(row: Row, state: State, relaunch_required: Option<bool>) -> Self {
+    pub(super) fn new(row: Row, state: State, relaunch_required: Option<bool>) -> Self {
         let (feature, permission) = row.pair();
         Self {
             feature,
@@ -292,6 +304,32 @@ async fn handle<F>(
 where
     F: Future<Output = Result<Vec<Reading>, ()>>,
 {
+    respond_to_desktop(frame, writer, facts, || async {
+        match requested_rows(&frame.body, supported_features) {
+            Err(()) => ability_access::refusal("invalid_request"),
+            Ok(rows) => match probe {
+                Some(probe) => collect_status(rows, probe)
+                    .await
+                    .unwrap_or_else(|()| ability_access::refusal("backend_unavailable")),
+                None => {
+                    let rows: Vec<_> = rows
+                        .into_iter()
+                        .map(|row| StatusRow::new(row, State::Unavailable, None))
+                        .collect();
+                    json!({"result": {"rows": rows}})
+                }
+            },
+        }
+    })
+    .await
+}
+
+pub(super) async fn respond_to_desktop<F: Future<Output = Value>>(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    reply: impl FnOnce() -> F,
+) -> Result<(), ModuleError> {
     if frame.header.ty != FrameType::Request || frame.header.channel == 0 {
         return Ok(());
     }
@@ -309,21 +347,7 @@ where
         {
             ability_access::refusal("operator_authority_required")
         } else {
-            match requested_rows(&frame.body, supported_features) {
-                Err(()) => ability_access::refusal("invalid_request"),
-                Ok(rows) => match probe {
-                    Some(probe) => collect_status(rows, probe)
-                        .await
-                        .unwrap_or_else(|()| ability_access::refusal("backend_unavailable")),
-                    None => {
-                        let rows: Vec<_> = rows
-                            .into_iter()
-                            .map(|row| StatusRow::new(row, State::Unavailable, None))
-                            .collect();
-                        json!({"result": {"rows": rows}})
-                    }
-                },
-            }
+            reply().await
         };
         if stopped() {
             return Ok(());
@@ -344,4 +368,4 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

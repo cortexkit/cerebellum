@@ -218,12 +218,15 @@ fn enclosing_app_bundle(path: &str) -> Option<&str> {
 
 /// Whether screen capture is usable by this process right now.
 ///
-/// This is the non-prompting query. The prompting variant exists and is
-/// deliberately not called: a module spawned by a daemon raising a system
-/// permission dialog on its own initiative is its own defect, and a dialog
-/// nobody is present to answer is worse than a refusal.
+/// This query never asks the person for permission.
 pub fn screen_capture_is_permitted() -> bool {
     objc2_core_graphics::CGPreflightScreenCaptureAccess()
+}
+
+/// Ask macOS from the short-lived module copy launched by the local operator's request.
+#[cfg(not(test))]
+pub fn request_screen_capture_access() -> bool {
+    objc2_core_graphics::CGRequestScreenCaptureAccess()
 }
 
 /// Whether the calling thread is NOT the main thread.

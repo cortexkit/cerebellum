@@ -4,10 +4,102 @@ use std::{
 };
 
 use super::{
-    entry,
-    worker::{read_answer, try_verified, Probe},
-    Grants, ARG,
+    entry, screen_entry,
+    worker::{read_answer, read_screen_answer, release_verified, try_verified, Probe},
+    Grants, ARG, SCREEN_REQUEST_ARG,
 };
+
+#[test]
+fn the_screen_copy_does_not_ask_for_a_grant_it_already_has() {
+    let mut output = Vec::new();
+    let args = [SCREEN_REQUEST_ARG.into()];
+    let success = Some(std::process::ExitCode::SUCCESS);
+    assert_eq!(
+        screen_entry(
+            &args,
+            || true,
+            || panic!("a fresh grant must not be asked for again"),
+            &mut output
+        ),
+        success
+    );
+    assert_eq!(read_screen_answer(&output[..]), Some(true));
+
+    output.clear();
+    let calls = std::cell::Cell::new(0);
+    assert_eq!(
+        screen_entry(
+            &args,
+            || false,
+            || {
+                calls.set(calls.get() + 1);
+                false
+            },
+            &mut output
+        ),
+        success
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(read_screen_answer(&output[..]), Some(false));
+}
+
+#[test]
+fn the_passive_copy_never_asks_and_screen_copy_reply_is_separate_and_bounded() {
+    let mut output = Vec::new();
+    assert_eq!(
+        screen_entry(
+            &[ARG.into()],
+            || unreachable!(),
+            || panic!("status must not ask"),
+            &mut output
+        ),
+        None
+    );
+    assert_eq!(
+        entry(&[SCREEN_REQUEST_ARG.into()], || unreachable!(), &mut output),
+        None
+    );
+    assert_eq!(
+        screen_entry(
+            &[SCREEN_REQUEST_ARG.into(), ARG.into()],
+            || unreachable!(),
+            || unreachable!(),
+            &mut output
+        ),
+        Some(std::process::ExitCode::from(2))
+    );
+    assert!(output.is_empty());
+    assert_eq!(read_screen_answer(&b"CP1111\n"[..]), None);
+    assert_eq!(read_answer(&b"SR11\n"[..]), None);
+    assert_eq!(read_screen_answer(&b"SR12\n"[..]), None);
+    let mut oversized = std::io::Cursor::new(b"SR11\nextra");
+    assert_eq!(read_screen_answer(&mut oversized), None);
+    assert_eq!(oversized.position(), 6);
+}
+
+#[test]
+fn the_suspended_copy_with_a_changed_image_is_not_released() {
+    for (image, responsible, wanted) in [
+        ("changed", true, true),
+        ("same", false, true),
+        ("same", true, false),
+    ] {
+        assert_eq!(
+            release_verified(
+                &"same",
+                || Some(image),
+                || responsible,
+                || wanted,
+                || panic!("an unverified copy must not execute")
+            ),
+            None::<()>
+        );
+    }
+    assert_eq!(
+        release_verified(&"same", || Some("same"), || true, || true, || Some(7)),
+        Some(7)
+    );
+}
 
 #[test]
 fn the_internal_command_accepts_only_the_lone_argument_and_prints_one_closed_answer() {
@@ -72,7 +164,7 @@ fn replaced_or_unverified_file_is_not_launched() {
                 || installed,
                 |_| panic!("never start a different executable"),
             ),
-            None
+            None::<Grants>
         );
     }
     assert_eq!(

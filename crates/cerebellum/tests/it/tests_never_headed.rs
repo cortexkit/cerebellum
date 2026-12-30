@@ -1137,6 +1137,99 @@ fn test_browser_spawns_cannot_bypass_the_headless_helper() {
 }
 
 #[test]
+fn permission_request_has_only_the_management_launch_and_the_copy_prompt() {
+    use std::collections::BTreeMap;
+
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    rust_files(crates, &mut files);
+    assert!(files.len() > 100, "scan must visit the crate sources");
+    let sources: Vec<_> = files
+        .iter()
+        .map(|file| {
+            let relative = file
+                .strip_prefix(crates)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            (relative, std::fs::read_to_string(file).unwrap())
+        })
+        .collect();
+    let module = "cerebellum/src/permission_setup/restart.rs";
+    let worker = "cerebellum/src/permission_setup/restart/worker.rs";
+    let macos = "cerebellum-macos/src/macos.rs";
+    let macos_lib = "cerebellum-macos/src/lib.rs";
+    let request = "cerebellum/src/management_dispatch/permission_request/macos.rs";
+    let arg = concat!("--permission-request-", "screen-copy");
+
+    // Include definitions and reexports so an alias or a second call cannot
+    // become another route to a native question.
+    for (marker, allowed) in [
+        (
+            concat!("CGRequest", "ScreenCaptureAccess"),
+            vec![(macos, 1)],
+        ),
+        (
+            concat!("request_screen_", "capture_access"),
+            vec![(macos, 1), (macos_lib, 1), (module, 1)],
+        ),
+        (arg, vec![(module, 1)]),
+        (
+            concat!("SCREEN_", "REQUEST_ARG"),
+            vec![
+                (module, 2),
+                (worker, 1),
+                ("cerebellum/src/permission_setup/restart/tests.rs", 4),
+            ],
+        ),
+        (
+            concat!("request_screen_", "copy"),
+            vec![(module, 1), (worker, 1), (request, 2)],
+        ),
+        (concat!("permission_prompt", "::ask"), vec![(request, 1)]),
+    ] {
+        let observed: BTreeMap<_, _> = sources
+            .iter()
+            .filter_map(|(path, source)| {
+                let count = source.matches(marker).count();
+                (count != 0).then_some((path.as_str(), count))
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            allowed.into_iter().collect::<BTreeMap<_, _>>(),
+            "{marker}"
+        );
+    }
+
+    // Code can also invoke the binary without going through a Rust launcher.
+    fn scan_scripts(directory: &Path, arg: &str) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                scan_scripts(&path, arg);
+            } else if kind.is_file() {
+                let source = std::fs::read(&path).unwrap();
+                assert!(
+                    !source
+                        .windows(arg.len())
+                        .any(|bytes| bytes == arg.as_bytes()),
+                    "{} runs the screen permission copy outside management",
+                    path.display()
+                );
+            }
+        }
+    }
+    let repo = crates.parent().unwrap();
+    for path in ["scripts", ".github"] {
+        scan_scripts(&repo.join(path), arg);
+    }
+}
+
+#[test]
 fn detects_literal_dynamic_and_barrier_browser_launches() {
     for source in [
         r#"Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").spawn();"#,

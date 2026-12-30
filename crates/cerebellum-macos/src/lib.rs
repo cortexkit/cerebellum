@@ -197,6 +197,8 @@ pub use window_image::{
 };
 #[cfg(target_os = "macos")]
 mod directory_identity;
+#[cfg(all(target_os = "macos", feature = "computer-use", not(test)))]
+pub use macos::request_screen_capture_access;
 #[cfg(target_os = "macos")]
 mod peer_attestation;
 #[cfg(target_os = "macos")]
