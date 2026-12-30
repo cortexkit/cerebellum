@@ -150,11 +150,11 @@ pub(crate) struct Texts<'a> {
 
 /// The texts of one list to pick from.
 pub(crate) struct Section<'a> {
-    pub key: &'a str,
-    pub label: &'a Said,
-    pub item_noun: &'a Said,
+    pub(crate) key: &'a str,
+    pub(crate) label: &'a Said,
+    pub(crate) item_noun: &'a Said,
     /// By the id of the row.
-    pub rows: Vec<(&'a str, Members<'a>)>,
+    pub(crate) rows: Vec<(&'a str, Members<'a>)>,
 }
 
 impl Texts<'_> {
@@ -335,8 +335,8 @@ impl PhraseValue for Names {
 /// A Fonso with its cleaned name. An app prefers the name that it knows for the id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fonso {
-    pub id: String,
-    pub name: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 impl Fonso {
@@ -363,8 +363,8 @@ impl PhraseValue for Fonso {
 /// built-in ones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Ability {
-    pub id: String,
-    pub title: String,
+    pub(crate) id: String,
+    pub(crate) title: String,
 }
 
 impl fmt::Display for Ability {

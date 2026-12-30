@@ -186,11 +186,30 @@ pub(super) async fn detach_offers(
                     store,
                 )
                 .unwrap();
-            let request = crate::cingulate_client::card::fixtures::saved_user_browser_offer(
-                offered.grant_ids.clone(),
-                offered.decline_id.clone(),
-                offered.next_steps.clone(),
-            );
+            // Recreate the saved choices, not today's menu. Some older cards
+            // offered a single answer that a current menu never offers alone.
+            let mut options = offered
+                .grant_ids
+                .iter()
+                .map(|id| json!({"id": id, "label": id, "effect": "grant"}))
+                .collect::<Vec<_>>();
+            options.push(json!({"id": offered.decline_id, "label": "Deny", "effect": "decline"}));
+            let body = json!({"params": {
+                "kind": "consent", "target": {"kind": "site", "label": intent.origin},
+                "scope": {"browser": "user", "origins": [&intent.origin],
+                    "severity_tier": intent.severity.tier, "hazards": intent.hazards},
+                "options": options, "default": offered.decline_id, "on_expiry": "deny"
+            }});
+            let request = crate::cingulate_client::card::GrantCardRequest::user_browser_site(
+                &body,
+                crate::user_browser::CONSENT_DEADLINE,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(request.grant_ids, offered.grant_ids);
+            assert_eq!(request.decline_id, offered.decline_id);
+            assert_eq!(request.next_steps, offered.next_steps);
             let request_id = session
                 .raise_grant(request, &offered.subject, store, false)
                 .await

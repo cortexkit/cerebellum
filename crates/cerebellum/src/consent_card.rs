@@ -107,8 +107,8 @@ pub(crate) struct Target {
 
 #[derive(Serialize)]
 pub(crate) struct Fact {
-    pub label: Said,
-    pub value: Said,
+    label: Said,
+    pub(crate) value: Said,
 }
 impl Fact {
     pub fn new(label: impl Into<Said>, value: impl Into<Said>) -> Self {

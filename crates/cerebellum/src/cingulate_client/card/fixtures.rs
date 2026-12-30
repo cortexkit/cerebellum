@@ -1,7 +1,7 @@
 use super::{CardDetails, CardKind, CardRequest, GrantCardRequest, NotACard};
 use crate::cingulate_client::features::CingulateFeatures;
 use serde_json::Value;
-use std::{collections::BTreeMap, ops::Deref, time::Duration};
+use std::{ops::Deref, time::Duration};
 
 /// A mixed collection of cards for wire comparisons. Each variant still
 /// holds the actual request type accepted by the desk.
@@ -138,23 +138,4 @@ impl Deref for FixtureCard {
             Self::Grant(card) => card,
         }
     }
-}
-
-/// Recreate the wire stub used by the reader tests to register a saved offer.
-/// It only carries the option ids needed by the scripted peer.
-pub(crate) fn saved_user_browser_offer(
-    grant_ids: Vec<String>,
-    decline_id: String,
-    next_steps: BTreeMap<String, String>,
-) -> GrantCardRequest {
-    GrantCardRequest(CardDetails {
-        kind: CardKind::UserBrowserSite,
-        params: serde_json::json!({"options": grant_ids.iter()
-            .map(|id| serde_json::json!({"id":id})).collect::<Vec<_>>()}),
-        grant_ids,
-        decline_id,
-        next_steps,
-        everyday: None,
-        words: None,
-    })
 }
