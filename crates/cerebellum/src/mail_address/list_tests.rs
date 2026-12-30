@@ -87,6 +87,7 @@ impl Inbox {
         request
             .run(&Reader {
                 worker: &self.worker,
+                guard: None,
                 address: ADDRESS,
                 grant: self.grant.clone(),
                 call_end: self.call_end,

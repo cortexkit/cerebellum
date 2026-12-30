@@ -102,6 +102,7 @@ impl MailOfAddress {
     fn reader(&self, envelope_ms: u64, limits: Limits) -> Reader<'_> {
         Reader {
             worker: &self.worker,
+            guard: None,
             address: &self.address,
             grant: self.grant.clone(),
             call_end: Some(Instant::now() + Duration::from_millis(envelope_ms)),

@@ -1050,6 +1050,7 @@ type Key = (String, String);
 struct Entry {
     replay_tool: Option<ReplayTool>,
     ability_grant: Option<KeptGrant>,
+    mail_admission: Option<crate::ability_grants::mail_limit::RecordedMail>,
     /// See [`CallRecords::never_hold_success`].
     success_unheld: bool,
     /// The permission of an ability call ended before its reply left.
@@ -1192,6 +1193,27 @@ pub(crate) fn validate_call_record_snapshot(bytes: &[u8]) -> Result<(), CallReco
 }
 
 impl CallRecords {
+    /// Keep the call's original Mail identity even if no grant was retained.
+    /// A replay will need it before taking a body out of this record.
+    pub(crate) fn bind_mail_admission(
+        &self,
+        principal: String,
+        key: String,
+        mail: crate::ability_grants::mail_limit::RecordedMail,
+    ) {
+        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
+            if entry
+                .replay_tool
+                .as_ref()
+                .is_some_and(ReplayTool::runs_under_grant)
+                && entry.record.state == CallState::Started
+                && entry.mail_admission.is_none()
+            {
+                entry.mail_admission = Some(mail);
+            }
+        }
+    }
+
     pub(crate) fn bind_ability_grant(&self, principal: String, key: String, grant: KeptGrant) {
         if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
             if entry
@@ -1701,6 +1723,7 @@ impl CallRecords {
         let entry = Entry {
             replay_tool,
             ability_grant: None,
+            mail_admission: None,
             success_unheld: false,
             ability_withheld: false,
             browser_resume: None,

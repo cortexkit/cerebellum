@@ -7,7 +7,6 @@ use super::{
     page::{Direction, Entry, PageQuery},
     reads::Reader,
     visible::is_visible,
-    SourceError,
 };
 
 /// How far back a pass must leave room for late mail.
@@ -59,7 +58,7 @@ pub(super) async fn check(
     reader: &Reader<'_>,
     cursor: Option<&str>,
     call_second: i64,
-) -> Result<NewMail, SourceError> {
+) -> Result<NewMail, super::visible::ReadError> {
     let known = cursor
         .and_then(|cursor| Memory::decode(&reader.grant, cursor))
         .filter(|memory| memory.floor <= call_second);
@@ -101,8 +100,9 @@ pub(super) async fn check(
             after: pass.position,
             limit: reader.limits.page.min(reader.limits.scan - looked_at),
         };
-        let page = match reader.worker.page(query, reader.next_question()).await {
+        let page = match reader.questions().page(query, reader.next_question()).await {
             Ok(page) => page,
+            Err(error @ super::visible::ReadError::Guard(_)) => return Err(error),
             Err(error) if pass.position == start => return Err(error),
             Err(_) => break true,
         };

@@ -38,7 +38,7 @@ pub(crate) fn helper_failure_code(error: crate::ability_helper::Failure) -> &'st
 pub(crate) mod activity;
 mod outlook;
 mod serving;
-use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
+use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ReadStage, ScopeChoice};
 
 pub(crate) use cerebellum_ability::package::{MAIL_ADDRESS, MAIL_DRAFTS};
 
@@ -344,13 +344,26 @@ impl AbilityPlane {
             && matches!(token, Token::Calendar | Token::Reminders)
     }
 
+    #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) async fn read_guarded(
         &self,
         gate: Arc<dyn AbilityCall>,
         call: StoreCall<'_>,
-        guard: &InvocationGuard,
+        guard: &Arc<InvocationGuard>,
         on_commit: impl FnOnce(),
     ) -> Result<Option<Value>, (&'static str, &'static str)> {
+        self.read_checked(gate, call, guard, on_commit)
+            .await
+            .map_err(Refusal::wire)
+    }
+
+    pub(crate) async fn read_checked(
+        &self,
+        gate: Arc<dyn AbilityCall>,
+        call: StoreCall<'_>,
+        guard: &Arc<InvocationGuard>,
+        on_commit: impl FnOnce(),
+    ) -> Result<Option<Value>, Refusal> {
         let StoreCall {
             token,
             op,
@@ -360,16 +373,16 @@ impl AbilityPlane {
         let ids = guard
             .reach()
             .store_ids(token.as_str())
-            .map_err(|error| Refusal::UseRefused(error.code()).wire())?;
+            .map_err(|error| Refusal::UseRefused(error.code()))?;
         let picked = validate_scope(token, &json!({token.info().scope_key: ids}))
-            .map_err(|_| Refusal::ScopeInvalid.wire())?;
+            .map_err(|_| Refusal::ScopeInvalid)?;
         let scope = match scope {
             None => picked,
             Some(scope) => {
-                let scope = validate_scope(token, scope)
-                    .map_err(|_| ("ability_request_invalid", Refusal::ScopeInvalid.wire().1))?;
+                let scope =
+                    validate_scope(token, scope).map_err(|_| Refusal::RequestScopeInvalid)?;
                 if !scope.is_subset_of(&picked) {
-                    return Err(Refusal::UseRefused("ability_out_of_reach").wire());
+                    return Err(Refusal::UseRefused("ability_out_of_reach"));
                 }
                 scope
             }
@@ -377,32 +390,27 @@ impl AbilityPlane {
         if let Some(cursor) = args.cursor() {
             CursorContext::for_call(token, op, &args, &scope)
                 .and_then(|context| context.validate(cursor))
-                .map_err(|_| Refusal::ArgsInvalid.wire())?;
+                .map_err(|_| Refusal::ArgsInvalid)?;
         }
         check_message_scope(token, op, &args, &scope)
-            .map_err(|_| Refusal::UseRefused("ability_out_of_reach").wire())?;
+            .map_err(|_| Refusal::UseRefused("ability_out_of_reach"))?;
         if !self.platform.tokens().contains(&token) {
-            return Err(Refusal::TokenUnknown.wire());
+            return Err(Refusal::TokenUnknown);
         }
         if self.os_unsupported(token) {
-            return Err(Refusal::Unavailable("os_unsupported").wire());
+            return Err(Refusal::Unavailable("os_unsupported"));
         }
         let operation = ReadOperation::Call {
             op: op.to_owned(),
             args,
             scope,
         };
-        self.read(token, gate, operation, || {
-            let dispatch = guard
-                .reserve_source()
-                .map_err(GuardRefusal::code)
-                .map_err(Refusal::UseRefused)?;
+        self.read_at_source(token, gate, operation, Some(guard), || {
             on_commit();
-            Ok(dispatch)
+            Ok(())
         })
         .await
         .map(|result| result.map(wire_read))
-        .map_err(Refusal::wire)
     }
 
     pub(crate) async fn offer_choices(
@@ -488,12 +496,24 @@ impl AbilityPlane {
         }
     }
 
-    async fn read<C>(
+    async fn read(
         &self,
         token: Token,
         gate: Arc<dyn AbilityCall>,
         operation: ReadOperation,
-        commit: impl FnOnce() -> Result<C, Refusal>,
+        commit: impl FnOnce() -> Result<(), Refusal>,
+    ) -> ReadResult {
+        self.read_at_source(token, gate, operation, None, commit)
+            .await
+    }
+
+    async fn read_at_source(
+        &self,
+        token: Token,
+        gate: Arc<dyn AbilityCall>,
+        operation: ReadOperation,
+        guard: Option<&Arc<InvocationGuard>>,
+        commit: impl FnOnce() -> Result<(), Refusal>,
     ) -> ReadResult {
         let unit = self.units.for_token(token).expect("declared token unit");
         let lease = match unit.arrive(gate.clone()).map(|ticket| ticket.wait()) {
@@ -511,11 +531,35 @@ impl AbilityPlane {
                 if gate.stopped() {
                     return Ok(None);
                 }
-                let _dispatch = commit()?;
+                let mut stage = ReadStage::Complete;
+                let mut flight = None;
+                if let Some(guard) = guard {
+                    let end = Some(lease.source_deadline());
+                    if token == Token::Mail && guard.mail_call().is_some() {
+                        let preflight = ReadRequest {
+                            token,
+                            gate: Arc::clone(&gate),
+                            operation: ReadOperation::Preflight,
+                            stage: ReadStage::Preflight,
+                            _flight: guard.reserve_read(end).await.map_err(Refusal::Guard)?,
+                        };
+                        if self.serve(&mut lease, preflight).await?.is_none() {
+                            return Ok(None);
+                        }
+                        stage = ReadStage::Data;
+                    }
+                    flight = guard.reserve_read(end).await.map_err(Refusal::Guard)?;
+                }
+                if gate.stopped() {
+                    return Ok(None);
+                }
+                commit()?;
                 let request = ReadRequest {
                     token,
                     gate,
                     operation,
+                    stage,
+                    _flight: flight,
                 };
                 self.serve(&mut lease, request).await
             }
@@ -553,10 +597,11 @@ fn check_message_scope(
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Refusal {
+pub(crate) enum Refusal {
     ArgsInvalid,
     TokenUnknown,
     ScopeInvalid,
+    RequestScopeInvalid,
     OutOfScope,
     SourceFailed,
     SourceTimeout,
@@ -566,9 +611,10 @@ enum Refusal {
     OfferSetupDeclined,
     Unavailable(&'static str),
     UseRefused(&'static str),
+    Guard(GuardRefusal),
 }
 impl Refusal {
-    fn wire(self) -> (&'static str, &'static str) {
+    pub(crate) fn wire(self) -> (&'static str, &'static str) {
         match self {
             Self::ArgsInvalid => ("ability_args_invalid", "the ability arguments are invalid"),
             Self::TokenUnknown => (
@@ -576,6 +622,7 @@ impl Refusal {
                 "the ability token is not declared by this build",
             ),
             Self::ScopeInvalid => ("ability_scope_invalid", "the ability scope is invalid"),
+            Self::RequestScopeInvalid => ("ability_request_invalid", Self::ScopeInvalid.wire().1),
             Self::OutOfScope => (
                 "ability_out_of_scope",
                 "the ability request is outside the bound scope",
@@ -603,6 +650,7 @@ impl Refusal {
             ),
             Self::Unavailable(reason) => (reason, "the ability token is unavailable"),
             Self::UseRefused(code) => (code, ""),
+            Self::Guard(reason) => (reason.code(), ""),
         }
     }
 }
@@ -663,3 +711,5 @@ fn default_ability_helpers_use_the_compiled_review() {
 }
 #[cfg(test)]
 pub(crate) use tests::fake_calendar_plane;
+#[cfg(all(test, mail_address_reviewed))]
+pub(crate) use tests::IncomingMail;

@@ -21,6 +21,8 @@ use crate::{
 
 use super::*;
 
+#[cfg(mail_address_reviewed)]
+mod admission;
 mod confirmations;
 
 const ID: &str = "01010101010101010101010101010101";
@@ -217,6 +219,17 @@ impl Rig {
         records_opened: bool,
     ) -> Self {
         let home = Arc::new(ScratchDir::new("mail-reader"));
+        Self::at_home(home, peer, hardware, identity, limit, records_opened)
+    }
+
+    fn at_home(
+        home: Arc<ScratchDir>,
+        peer: Peer,
+        hardware: bool,
+        identity: Option<&str>,
+        limit: Option<usize>,
+        records_opened: bool,
+    ) -> Self {
         let store = Arc::new(AbilityGrants::at_data_home(
             home.path(),
             hardware.then(|| "synthetic-hardware".into()),

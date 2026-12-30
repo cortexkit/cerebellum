@@ -107,6 +107,19 @@ async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
                 .unwrap()
                 .unwrap_err()
                 .is_cancelled());
+            assert_eq!(
+                call.in_flight_for_test(),
+                2,
+                "the worker still owns the question"
+            );
+            drop(release);
+            tokio::time::timeout(HANG_GUARD, async {
+                while call.in_flight_for_test() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
         } else {
             assert_eq!(
                 tokio::time::timeout(HANG_GUARD, dispatch)

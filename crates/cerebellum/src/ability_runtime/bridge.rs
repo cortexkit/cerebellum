@@ -129,7 +129,7 @@ impl Invocation<'_> {
         input: Value,
         progress: &mut Progress,
     ) -> Result<Value, Failure> {
-        self.guard.check()?;
+        self.guard.check_read().await?;
         let browser = BrowserRun::new(self.services.browser.clone(), self.facts.identity.clone())?;
         let (sender, mut requests) = mpsc::unbounded_channel();
         let cancel = Cancel::new();
@@ -167,6 +167,8 @@ impl Invocation<'_> {
         let mut pending: Option<Pending> = None;
         let mut ending = None;
         let mut marks = InvocationMarks::default();
+        let refusal = self.guard.wait_for_refusal();
+        tokio::pin!(refusal);
 
         let outcome = loop {
             tokio::select! {
@@ -177,9 +179,9 @@ impl Invocation<'_> {
                     self.guard.end("cancelled");
                 }
                 outcome = &mut sandbox => break outcome,
-                refusal = self.guard.wait_for_refusal(), if pending.as_ref().is_some_and(|job| job.slot.is_some()) => {
+                reason = &mut refusal, if pending.as_ref().is_some_and(|job| job.slot.is_some()) => {
                     let job = pending.as_mut().expect("in-flight call");
-                    ending = Some(abort(&self.guard, job.slot.take().expect("unused slot"), refusal.into()));
+                    ending = Some(abort(&self.guard, job.slot.take().expect("unused slot"), reason.into()));
                 }
                 finished = Pending::join(&mut pending), if pending.is_some() => {
                     let mut job = pending.take().expect("in-flight call");
@@ -190,7 +192,19 @@ impl Invocation<'_> {
                     });
                     job.record_result(Some(self.terminal.as_ref()), progress, &result);
                     if let Some(slot) = job.slot.take() {
-                        ending = complete_slot(&self.guard, slot, result.answer);
+                        let authority = if self.guard.mail_call().is_some() {
+                            tokio::select! {
+                                biased;
+                                reason = &mut refusal => Err(reason),
+                                check = self.guard.check_read() => check,
+                            }
+                        } else {
+                            Ok(())
+                        };
+                        ending = match authority {
+                            Err(reason) => Some(abort(&self.guard, slot, reason.into())),
+                            Ok(()) => complete_slot(&self.guard, slot, result.answer),
+                        };
                          if let (None, Some((identity, plane, value))) = (&ending, result.delivered) {
                              marks.delivered(&self.services.host, &identity, plane, &value);
                          }
@@ -202,7 +216,7 @@ impl Invocation<'_> {
                 }
                 request = requests.recv(), if requests_open && pending.is_none() => {
                     match request {
-                        Some(request) => match self.start(request, &browser.0) {
+                        Some(request) => match self.start(request, &browser.0).await {
                             Ok(job) => pending = Some(job),
                             Err((slot, reason)) => ending = Some(abort(&self.guard, slot, reason)),
                         },
@@ -239,8 +253,8 @@ impl Invocation<'_> {
             Ok(Some(Outcome {
                 result: Ok(bytes), ..
             })) => {
-                if let Some(code) = self.guard.grant_loss_code() {
-                    return Err(Ending::from_code(code).failure);
+                if let Some(reason) = self.guard.grant_loss() {
+                    return Err(reason.into());
                 }
                 packaged::envelope(&bytes)
             }
@@ -258,22 +272,27 @@ impl Invocation<'_> {
         }
     }
 
-    fn start(
+    async fn start(
         &self,
         request: Request,
         browser: &Arc<OwnBrowser>,
     ) -> Result<Pending, (Slot, Ending)> {
         let Request { kind, bytes, slot } = request;
-        let prepared = self.guard.check().map_err(Ending::from).and_then(|()| {
-            let args: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Ending::invalid("arguments", "invalid_json"))?;
-            let acting = match kind {
-                CallKind::Computer => request::acting(Kind::Computer, &args, self.acts)?,
-                CallKind::Browser => request::acting(Kind::OwnBrowser, &args, self.acts)?,
-                CallKind::Store => false,
-            };
-            Ok((args, acting))
-        });
+        let prepared = self
+            .guard
+            .check_read()
+            .await
+            .map_err(Ending::from)
+            .and_then(|()| {
+                let args: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| Ending::invalid("arguments", "invalid_json"))?;
+                let acting = match kind {
+                    CallKind::Computer => request::acting(Kind::Computer, &args, self.acts)?,
+                    CallKind::Browser => request::acting(Kind::OwnBrowser, &args, self.acts)?,
+                    CallKind::Store => false,
+                };
+                Ok((args, acting))
+            });
         let (args, acting) = match prepared {
             Ok(prepared) => prepared,
             Err(reason) => return Err((slot, reason)),
@@ -664,7 +683,7 @@ fn plane_reply(
 async fn store(
     stores: &crate::management::ManagementPlane,
     terminal: Arc<dyn AbilityCall>,
-    guard: &InvocationGuard,
+    guard: &Arc<InvocationGuard>,
     args: &Value,
 ) -> Answer {
     let call = match request::store(args) {
@@ -674,20 +693,26 @@ async fn store(
     match stores
         .abilities
         .abilities
-        .read_guarded(terminal, call, guard, || {})
+        .read_checked(terminal, call, guard, || {})
         .await
     {
         Ok(Some(reply)) => Answer::Ok(reply),
         Ok(None) => Answer::Abort(Ending::from_code("ability_suppressed")),
-        Err((code, message)) => match code {
-            "ability_out_of_reach" => Answer::Abort(Ending::out_of_reach("store")),
-            "ability_args_invalid" => Answer::Abort(Ending::invalid("cursor", "invalid_value")),
-            "ability_request_invalid" => Answer::Abort(Ending::invalid("scope", "invalid_value")),
-            "ability_grant_required"
-            | "ability_grants_unavailable"
-            | "ability_deadline"
-            | "cancelled" => Answer::Abort(Ending::from_code(code)),
-            _ => Answer::error(code, message),
-        },
+        Err(crate::ability::Refusal::Guard(reason)) => Answer::Abort(reason.into()),
+        Err(error) => {
+            let (code, message) = error.wire();
+            match code {
+                "ability_out_of_reach" => Answer::Abort(Ending::out_of_reach("store")),
+                "ability_args_invalid" => Answer::Abort(Ending::invalid("cursor", "invalid_value")),
+                "ability_request_invalid" => {
+                    Answer::Abort(Ending::invalid("scope", "invalid_value"))
+                }
+                "ability_grant_required"
+                | "ability_grants_unavailable"
+                | "ability_deadline"
+                | "cancelled" => Answer::Abort(Ending::from_code(code)),
+                _ => Answer::error(code, message),
+            }
+        }
     }
 }
