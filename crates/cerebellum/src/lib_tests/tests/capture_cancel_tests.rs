@@ -205,13 +205,13 @@ impl CallRecordStorage for HoldCaptureSave {
     fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
         self.memory.load()
     }
-    fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+    fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
         self.before_write(bytes);
-        self.memory.append(bytes, version)
+        self.memory.append(bytes)
     }
-    fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+    fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
         self.before_write(bytes);
-        self.memory.replace(bytes, version)
+        self.memory.replace(bytes)
     }
 }
 

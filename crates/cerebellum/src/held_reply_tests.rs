@@ -719,7 +719,7 @@ async fn consent_custody_survives_restart_and_uses_existing_retention_and_ack() 
     );
     let disk = String::from_utf8(storage.contents().unwrap()).unwrap();
     assert!(
-        disk.starts_with("{\"format\":\"call-records\",\"version\":5}"),
+        disk.starts_with("{\"format\":\"call-records\",\"version\":7}"),
         "{disk}"
     );
     drop(planes);
@@ -1433,8 +1433,8 @@ async fn capture_scope_ended_during_deposit_preserves_the_observed_result_or_unk
 }
 
 #[tokio::test]
-async fn scope_ended_floor_is_lazy_and_settlement_survives_restart_retention_and_ack() {
-    use cerebellum_core::format_floor::{read_floors, FormatFloor};
+async fn scope_ended_settlement_survives_restart_retention_and_ack() {
+    use cerebellum_core::format_floor::FormatFloor;
     use journal::call_records::{
         withdraw_answer, CallRecords, FilesystemCallRecordStorage, Lookup,
     };
@@ -1452,13 +1452,6 @@ async fn scope_ended_floor_is_lazy_and_settlement_survives_restart_retention_and
     std::fs::create_dir_all(&scratch.0).unwrap();
     let path = scratch.0.join("calls.jsonl");
     let floor = scratch.0.join("floor.json");
-    std::fs::write(&path, b"{\"format\":\"call-records\",\"version\":5}\n").unwrap();
-    FormatFloor::at(&floor)
-        .raise(cerebellum_core::format_floor::DurableFormat::new(
-            "call-records",
-            5,
-        ))
-        .unwrap();
     let open = |now| {
         Arc::new(CallRecords::open(
             Box::new(
@@ -1478,23 +1471,16 @@ async fn scope_ended_floor_is_lazy_and_settlement_survives_restart_retention_and
         before,
         "startup and ordinary pull must not rewrite the file"
     );
-    assert_eq!(read_floors(&floor).unwrap().get("call-records"), Some(&5));
     let (planes, _consent) = scope_end_fixture_calls(false, Some(calls.clone())).await;
-    assert_eq!(
-        read_floors(&floor).unwrap().get("call-records"),
-        Some(&5),
-        "a consent hold still needs only reader 5"
-    );
     let (tx, mut rx) = mpsc::channel(16);
     handle_frame_for_test(scope_push("scope_ended"), &tx, &planes)
         .await
         .unwrap();
     confirm_scope_end(&planes);
     assert!(rx.try_recv().is_err());
-    assert_eq!(read_floors(&floor).unwrap().get("call-records"), Some(&6));
     assert!(std::fs::read_to_string(&path)
         .unwrap()
-        .starts_with("{\"format\":\"call-records\",\"version\":6}\n"));
+        .starts_with("{\"format\":\"call-records\",\"version\":7}\n"));
     let first = calls
         .late_results("reserved:basal", &request, wall_clock_ms())
         .unwrap();
@@ -1543,20 +1529,9 @@ async fn scope_ended_floor_is_lazy_and_settlement_survives_restart_retention_and
         json!({"answer":"refused","reason":"scope_ended"})
     );
 
-    // An unobserved deposit needs reader 6 even if no scope has ended.
+    // An unobserved deposit also keeps its outcome across restart.
     let unknown_path = scratch.0.join("unknown.jsonl");
     let unknown_floor = scratch.0.join("unknown-floor.json");
-    std::fs::write(
-        &unknown_path,
-        b"{\"format\":\"call-records\",\"version\":5}\n",
-    )
-    .unwrap();
-    FormatFloor::at(&unknown_floor)
-        .raise(cerebellum_core::format_floor::DurableFormat::new(
-            "call-records",
-            5,
-        ))
-        .unwrap();
     let unknown_open = || {
         CallRecords::open(
             Box::new(
@@ -1567,13 +1542,6 @@ async fn scope_ended_floor_is_lazy_and_settlement_survives_restart_retention_and
         )
     };
     let unknown_calls = unknown_open();
-    unknown_calls
-        .late_results("reserved:basal", &request, wall_clock_ms())
-        .unwrap();
-    assert_eq!(
-        read_floors(&unknown_floor).unwrap().get("call-records"),
-        Some(&5)
-    );
     let scope = journal::call_records::ScopeIdentity::from_stamp(&run_stamp());
     assert!(matches!(
         unknown_calls.begin_scoped(
@@ -1594,10 +1562,6 @@ async fn scope_ended_floor_is_lazy_and_settlement_survives_restart_retention_and
             wall_clock_ms(),
         )
         .unwrap();
-    assert_eq!(
-        read_floors(&unknown_floor).unwrap().get("call-records"),
-        Some(&5)
-    );
     assert!(unknown_calls.begin_capture_deposit("reserved:basal", "unknown-held"));
     unknown_calls
         .finish_handoff(
@@ -1607,13 +1571,9 @@ async fn scope_ended_floor_is_lazy_and_settlement_survives_restart_retention_and
             wall_clock_ms(),
         )
         .unwrap();
-    assert_eq!(
-        read_floors(&unknown_floor).unwrap().get("call-records"),
-        Some(&6)
-    );
     assert!(std::fs::read_to_string(&unknown_path)
         .unwrap()
-        .starts_with("{\"format\":\"call-records\",\"version\":6}\n"));
+        .starts_with("{\"format\":\"call-records\",\"version\":7}\n"));
     let unknown_entry = unknown_calls
         .late_results("reserved:basal", &request, wall_clock_ms())
         .unwrap();
@@ -1745,8 +1705,12 @@ struct CustodyGate {
     wake: std::sync::Condvar,
 }
 impl CustodyGate {
-    fn intercept(&self, version: u64) {
-        if version == 5 && self.block.swap(false, Ordering::SeqCst) {
+    fn intercept(&self, bytes: &[u8]) {
+        if bytes
+            .windows(b"\"handoff\":{\"".len())
+            .any(|part| part == b"\"handoff\":{\"")
+            && self.block.swap(false, Ordering::SeqCst)
+        {
             self.entered.notify_one();
             let mut released = self.released.lock().unwrap();
             while !*released {
@@ -1770,21 +1734,13 @@ impl journal::call_records::CallRecordStorage for GatedStorage {
     fn load(&self) -> Result<Option<Vec<u8>>, journal::call_records::CallRecordError> {
         self.inner.load()
     }
-    fn append(
-        &self,
-        bytes: &[u8],
-        version: u64,
-    ) -> Result<(), journal::call_records::CallRecordError> {
-        self.gate.intercept(version);
-        self.inner.append(bytes, version)
+    fn append(&self, bytes: &[u8]) -> Result<(), journal::call_records::CallRecordError> {
+        self.gate.intercept(bytes);
+        self.inner.append(bytes)
     }
-    fn replace(
-        &self,
-        bytes: &[u8],
-        version: u64,
-    ) -> Result<(), journal::call_records::CallRecordError> {
-        self.gate.intercept(version);
-        self.inner.replace(bytes, version)
+    fn replace(&self, bytes: &[u8]) -> Result<(), journal::call_records::CallRecordError> {
+        self.gate.intercept(bytes);
+        self.inner.replace(bytes)
     }
 }
 
@@ -1859,29 +1815,21 @@ impl journal::call_records::CallRecordStorage for FailingStorage {
     fn load(&self) -> Result<Option<Vec<u8>>, journal::call_records::CallRecordError> {
         self.inner.load()
     }
-    fn append(
-        &self,
-        bytes: &[u8],
-        version: u64,
-    ) -> Result<(), journal::call_records::CallRecordError> {
+    fn append(&self, bytes: &[u8]) -> Result<(), journal::call_records::CallRecordError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(journal::call_records::CallRecordError::WriteFailed(
                 "injected custody failure".into(),
             ));
         }
-        self.inner.append(bytes, version)
+        self.inner.append(bytes)
     }
-    fn replace(
-        &self,
-        bytes: &[u8],
-        version: u64,
-    ) -> Result<(), journal::call_records::CallRecordError> {
+    fn replace(&self, bytes: &[u8]) -> Result<(), journal::call_records::CallRecordError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(journal::call_records::CallRecordError::WriteFailed(
                 "injected custody failure".into(),
             ));
         }
-        self.inner.replace(bytes, version)
+        self.inner.replace(bytes)
     }
 }
 

@@ -539,19 +539,89 @@ fn every_small_authority_store_reports_decode_failure_and_valid_bytes_do_not() {
 }
 
 #[test]
-fn large_journals_are_full_only_and_use_the_same_finding() {
+fn the_launch_journal_is_checked_only_in_full_mode() {
     let fixture = Fixture::new();
-    for (code, relative) in [
-        ("launch_journal", "journal/browser-launch.json"),
-        ("call_records", "journal/call_records.jsonl"),
-    ] {
-        fixture.write(relative, b"not a journal\n");
-        fixture.absent(STORE_UNREADABLE, Mode::Quick);
-        let found = fixture.only(STORE_UNREADABLE, Mode::Full);
-        assert_eq!(evidence(&found, "store"), &EvidenceValue::Code(code.into()));
-        fixture.remove(relative);
-        fixture.absent(STORE_UNREADABLE, Mode::Full);
+    let relative = "journal/browser-launch.json";
+    fixture.write(relative, b"not a journal\n");
+    fixture.absent(STORE_UNREADABLE, Mode::Quick);
+    let found = fixture.only(STORE_UNREADABLE, Mode::Full);
+    assert_eq!(
+        evidence(&found, "store"),
+        &EvidenceValue::Code("launch_journal".into())
+    );
+    fixture.remove(relative);
+    fixture.absent(STORE_UNREADABLE, Mode::Full);
+}
+
+#[test]
+fn doctor_checks_local_calls_and_its_reset_advice_allows_keyed_calls_again() {
+    use crate::journal::call_records::{startup, Begin, CallRecords};
+
+    let fixture = Fixture::new();
+    let data_home = &fixture.doctor.data_home;
+    let open = CallRecords::open_prepared_in_test;
+    let expected = [
+        (
+            CALL_RECORDS_UNREADABLE,
+            "The list of recent actions can't be read, so Fonsos can't repeat a request safely.",
+        ),
+        (
+            CALL_RECORDS_MISSING,
+            "The list of recent actions is missing, so Fonsos can't repeat a request safely.",
+        ),
+    ];
+    for (id, summary) in expected {
+        assert!(startup::prepare(data_home).is_ok());
+        fixture.absent(CALL_RECORDS_UNREADABLE, Mode::Full);
+        fixture.absent(CALL_RECORDS_MISSING, Mode::Full);
+        if id == CALL_RECORDS_MISSING {
+            fixture.remove(CALL_RECORD_PATH);
+        } else {
+            fixture.write(CALL_RECORD_PATH, b"not a record\n");
+        }
+        fixture.absent(id, Mode::Quick);
+        let report = fixture.only(id, Mode::Full);
+        assert_eq!(report.summary(), format!("{summary} Delete the folder `calls` in the data folder of Browser and Computer Use, then restart it. Do this only if no Fonso is waiting for an order, an email or a form."));
+        assert_eq!(report.fix().class(), FixClass::None);
+        assert_eq!(
+            evidence(&report, "path"),
+            &EvidenceValue::Path {
+                category: PathCategory::Data,
+                path: fixture.path(CALL_RECORD_PATH).display().to_string(),
+            }
+        );
+        assert!(matches!(
+            open(startup::prepare(data_home), 0).begin("direct", "reset", "c", 0),
+            Begin::Unavailable(_)
+        ));
+
+        fs::remove_dir_all(fixture.path("calls")).unwrap();
+        assert!(matches!(
+            open(startup::prepare(data_home), 0).begin("direct", "reset", "c", 0),
+            Begin::Execute(_)
+        ));
     }
+
+    fixture.write(
+        CALL_RECORD_PATH,
+        b"{\"format\":\"call-records\",\"version\":8}\n",
+    );
+    let newer = fixture.only(FORMAT_NEWER, Mode::Full);
+    assert_eq!(
+        evidence(&newer, "format"),
+        &EvidenceValue::Code("call-records".into())
+    );
+    fixture.absent(CALL_RECORDS_UNREADABLE, Mode::Full);
+    fixture.write(
+        CALL_RECORD_PATH,
+        b"this program cannot read these records\n",
+    );
+    fixture.write(
+        "calls/format-floor.json",
+        br#"{"version":1,"floors":{"call-records":8}}"#,
+    );
+    fixture.only(FORMAT_NEWER, Mode::Full);
+    fixture.absent(CALL_RECORDS_UNREADABLE, Mode::Full);
 }
 
 #[test]

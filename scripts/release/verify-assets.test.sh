@@ -66,6 +66,12 @@ if same_computer != set(manifest["restore"]["entries"]) or not same_computer <= 
     sys.exit("The restore entries must be backed-up entries that say this_computer")
 if backed_up - same_computer != {"cerebellum/private-content-marks"}:
     sys.exit(f"These entries would come back on another computer: {sorted(backed_up - same_computer)}")
+recent_calls = [entry for entry in catalog["entries"] if entry["path"] == "calls"]
+if [(entry["entry_id"], entry["class"], entry["mechanism"]) for entry in recent_calls] != [
+    ("cerebellum/recent-calls", "device-local", "filetree"),
+] or "cerebellum/recent-calls" in manifest["restore"]["entries"]:
+    sys.exit("Recent calls must stay on the device and out of the restore inventory")
+print("ok: recent calls are device-local and not in restore.entries")
 PY
 
 refuses() {

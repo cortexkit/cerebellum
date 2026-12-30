@@ -19,6 +19,10 @@ const FORMAT_NEWER: &str = "format.newer_than_program";
 const GRANTS_PENDING: &str = "grants.change_unconfirmed";
 const PROFILE_UNIDENTIFIED: &str = "profile_folder.not_identified";
 const STORE_UNREADABLE: &str = "store.unreadable";
+const CALL_RECORDS_MISSING: &str = "call_records.missing";
+const CALL_RECORDS_UNREADABLE: &str = "call_records.unreadable";
+const CALL_RECORD_PATH: &str = "calls/call_records.jsonl";
+const RESET_CALL_RECORDS: &str = "Delete the folder `calls` in the data folder of Browser and Computer Use, then restart it. Do this only if no Fonso is waiting for an order, an email or a form.";
 const CALENDAR_HELPER_MISSING: &str = "readers.calendar_helper_missing";
 const MAIL_HELPER_MISSING: &str = "readers.mail_helper_missing";
 const PERMISSIONS_OPEN: &str = "data.permissions_open";
@@ -70,6 +74,18 @@ const WORDING: &[Wording] = &[
         cause: Code::DataUnreadable,
         summary: "A Browser and Computer Use permission or privacy file can't be read, so actions that depend on it are refused. Restore Browser and Computer Use from Backup & Restore in Alfonso Desktop.",
         step: None,
+    },
+    Wording {
+        id: CALL_RECORDS_MISSING,
+        cause: Code::DataUnreadable,
+        summary: "The list of recent actions is missing, so Fonsos can't repeat a request safely.",
+        step: Some(RESET_CALL_RECORDS),
+    },
+    Wording {
+        id: CALL_RECORDS_UNREADABLE,
+        cause: Code::DataUnreadable,
+        summary: "The list of recent actions can't be read, so Fonsos can't repeat a request safely.",
+        step: Some(RESET_CALL_RECORDS),
     },
     Wording {
         id: CALENDAR_HELPER_MISSING,
@@ -139,6 +155,7 @@ fn wording(id: &str) -> &'static Wording {
 fn diagnosed(id: &str, severity: Severity, evidence: Vec<Evidence>) -> Finding {
     let wording = wording(id);
     let finding_id = FindingId::new(id).expect("fixed doctor id");
+    let mut summary = std::borrow::Cow::Borrowed(wording.summary);
     let fix = match (wording.step, id) {
         (Some(step), PERMISSIONS_OPEN) => {
             Fix::safe(&finding_id, false, vec![step.to_owned()], 10_000)
@@ -149,16 +166,24 @@ fn diagnosed(id: &str, severity: Severity, evidence: Vec<Evidence>) -> Finding {
         (Some(step), MAIL_TEXT_LEFT) => {
             Fix::risky(&finding_id, false, vec![step.to_owned()], 10_000)
         }
+        (Some(step), CALL_RECORDS_MISSING | CALL_RECORDS_UNREADABLE) => {
+            // Only the person can tell whether a Fonso is waiting on an action.
+            // Doctor must not offer to delete these records itself.
+            summary = format!("{} {step}", wording.summary).into();
+            Ok(Fix::none(false))
+        }
         (None, _) => Ok(Fix::none(false)),
-        _ => unreachable!("only these two findings have a step"),
+        _ => unreachable!("unregistered doctor guidance"),
     }
     .expect("valid doctor plan");
-    finding(id, severity, wording.summary, wording.cause, evidence, fix)
+    finding(id, severity, &summary, wording.cause, evidence, fix)
 }
 
 pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> {
     let mut output = Vec::new();
-    output.extend(format_floor_finding(doctor));
+    let (newer, calls_floor_is_newer) = format_floor_finding(doctor);
+    let has_newer_floor = newer.is_some();
+    output.extend(newer);
     output.extend(interrupted_grant_finding(doctor));
 
     let mut unreadable = Vec::new();
@@ -214,24 +239,15 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     }
 
     if mode == Mode::Full {
-        for (code, relative, decode) in [
-            (
-                "launch_journal",
-                "journal/browser-launch.json",
-                journal_snapshot as fn(&Path, &[u8]) -> bool,
-            ),
-            (
-                "call_records",
-                "journal/call_records.jsonl",
-                call_record_snapshot,
-            ),
-        ] {
-            match read_module_file(doctor, Path::new(relative), FULL_JOURNAL_LIMIT) {
-                Ok(bytes) if decode(Path::new(relative), &bytes) => {}
-                Ok(_) => unreadable.push((code, relative)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => unreadable.push((code, relative)),
-            }
+        let relative = "journal/browser-launch.json";
+        let path = Path::new(relative);
+        match read_module_file(doctor, path, FULL_JOURNAL_LIMIT) {
+            Ok(bytes) if journal_snapshot(path, &bytes) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => unreadable.push(("launch_journal", relative)),
+        }
+        if !calls_floor_is_newer {
+            output.extend(call_record_finding(doctor, has_newer_floor));
         }
     }
     output.extend(store_finding(doctor, &unreadable));
@@ -281,7 +297,7 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     Ok(output)
 }
 
-fn format_floor_finding(doctor: &Doctor) -> Option<Finding> {
+fn format_floor_finding(doctor: &Doctor) -> (Option<Finding>, bool) {
     let supported: std::collections::BTreeMap<_, _> = crate::durable_formats::readable_formats()
         .into_iter()
         .map(|format| (format.name, format.version))
@@ -314,17 +330,22 @@ fn format_floor_finding(doctor: &Doctor) -> Option<Finding> {
             Err(_) => {}
         }
     }
-    let (format, found, path) = newer.first()?;
-    Some(diagnosed(
-        FORMAT_NEWER,
-        Severity::Error,
-        vec![
-            code("format", format),
-            version(found),
-            count(newer.len()),
-            data_path(path),
-        ],
-    ))
+    let calls_floor_is_newer = newer
+        .iter()
+        .any(|(_, _, path)| path.ends_with("calls/format-floor.json"));
+    let finding = newer.first().map(|(format, found, path)| {
+        diagnosed(
+            FORMAT_NEWER,
+            Severity::Error,
+            vec![
+                code("format", format),
+                version(found),
+                count(newer.len()),
+                data_path(path),
+            ],
+        )
+    });
+    (finding, calls_floor_is_newer)
 }
 
 fn interrupted_grant_finding(doctor: &Doctor) -> Option<Finding> {
@@ -406,8 +427,47 @@ fn journal_snapshot(path: &Path, bytes: &[u8]) -> bool {
     cerebellum_core::journal::FilesystemJournalStorage::decode_snapshot(path, bytes).is_ok()
 }
 
-fn call_record_snapshot(_path: &Path, bytes: &[u8]) -> bool {
-    crate::journal::call_records::validate_call_record_snapshot(bytes).is_ok()
+fn call_record_finding(doctor: &Doctor, has_newer_floor: bool) -> Option<Finding> {
+    use crate::journal::call_records::{
+        validate_call_record_snapshot, CallRecordError, CALL_RECORD_FORMAT,
+    };
+
+    let path = Path::new(CALL_RECORD_PATH);
+    let id = match read_module_file(doctor, path, FULL_JOURNAL_LIMIT) {
+        Ok(bytes) => match validate_call_record_snapshot(&bytes) {
+            Ok(()) => return None,
+            Err(CallRecordError::UnknownVersion(found)) if found > CALL_RECORD_FORMAT.version => {
+                return (!has_newer_floor).then(|| {
+                    diagnosed(
+                        FORMAT_NEWER,
+                        Severity::Error,
+                        vec![
+                            code("format", CALL_RECORD_FORMAT.name),
+                            version(&found),
+                            count(1),
+                            data_path(doctor.module_root().join(path)),
+                        ],
+                    )
+                });
+            }
+            Err(_) => CALL_RECORDS_UNREADABLE,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // The local floor is the evidence that this installation already
+            // has (or was creating) a local record. Doctor never reads the journal copy.
+            match read_module_file(doctor, Path::new("calls/format-floor.json"), FLOOR_LIMIT) {
+                Ok(_) => CALL_RECORDS_MISSING,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+                Err(_) => CALL_RECORDS_UNREADABLE,
+            }
+        }
+        Err(_) => CALL_RECORDS_UNREADABLE,
+    };
+    Some(diagnosed(
+        id,
+        Severity::Error,
+        vec![data_path(doctor.module_root().join(path))],
+    ))
 }
 
 fn code(name: &str, value: &str) -> Evidence {

@@ -52,6 +52,8 @@ pub const CAPTURE_LOGIN: &str = "browser.capture_login";
 pub const CLEAR_LAUNCH_RECOVERY: &str = "browser.clear_launch_recovery";
 /// Verify that the applied Automatic choice can find Chrome, without launching it.
 pub const DETECT_BROWSER: &str = "browser.detect";
+/// Report whether this computer is ready to restore without losing call records.
+pub const RESTORE_HERE: &str = "restore.here";
 /// Check standing per-agent permissions without asking or touching a target.
 pub const WOULD_ASK: &str = "grants.would_ask";
 /// Remove the calling agent's own standing browser access, all of it or one
@@ -62,7 +64,7 @@ pub const REVOKE_ACCESS: &str = "browser.revoke_access";
 /// only. Interim: to be replaced by a subscription to the harness module's
 /// turn-ended event, after which core's direct call goes away.
 pub const SESSION_TURN_ENDED: &str = "session.turn_ended";
-pub const OPERATIONS: [&str; 28] = [
+pub const OPERATIONS: [&str; 29] = [
     cortexkit_role_tool_display::DISPLAY_READ,
     crate::management_dispatch::ability_access::CHOICES,
     crate::management_dispatch::ability_access::GRANT,
@@ -81,6 +83,7 @@ pub const OPERATIONS: [&str; 28] = [
     CAPTURE_LOGIN,
     CLEAR_LAUNCH_RECOVERY,
     DETECT_BROWSER,
+    RESTORE_HERE,
     REVOKE_ACCESS,
     crate::permissions::LIST,
     crate::permissions::REVOKE,

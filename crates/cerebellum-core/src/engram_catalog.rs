@@ -274,6 +274,7 @@ mod tests {
             [
                 ("browser", Class::Excluded),
                 ("journal", Class::Portable),
+                ("calls", Class::DeviceLocal),
                 ("fleet-guard", Class::Excluded),
                 ("private-content", Class::Portable),
                 ("agent-data", Class::Portable),
@@ -285,13 +286,17 @@ mod tests {
         );
         // Every tree that keeps a format floor holds durable data the module
         // writes, so each must be declared.
-        for tree in crate::format_floor::FLOOR_TREES {
+        for &tree in crate::format_floor::FLOOR_TREES {
             assert!(
                 by_path.iter().any(|(path, _)| *path == tree),
                 "{tree} is written by the module but not declared"
             );
         }
-        let marks = &descriptor.entries[3];
+        let marks = descriptor
+            .entries
+            .iter()
+            .find(|entry| entry.path.as_deref() == Some("private-content"))
+            .unwrap();
         assert!(
             marks
                 .reason
