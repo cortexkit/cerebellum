@@ -322,6 +322,7 @@ fn a_desk_script_is_sent_unchanged_with_its_three_texts_beside_it() {
         DeskScript::CountActions,
         DeskScript::LoadActions,
         DeskScript::OwnActions,
+        DeskScript::CleanupStatus,
     ];
     for script in scripts {
         let input = DeskInput {

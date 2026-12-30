@@ -92,6 +92,14 @@ pub fn run() -> ExitCode {
         return refused;
     }
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [mode, pid] = &args[..] {
+        if mode == "verify-cleanup" {
+            if let Some(pid) = pid.to_str().and_then(|n| n.parse().ok()) {
+                return verify_cleanup(pid).unwrap_or(ExitCode::FAILURE);
+            }
+        }
+        return refused;
+    }
     let [arg] = &args[..] else {
         return refused;
     };
@@ -108,6 +116,57 @@ pub fn run() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) | Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// A delayed error can outlast cleanup. Read back the counts and the dialog
+/// setting independently, without a new prompt or any further export.
+fn verify_cleanup(pid: i32) -> Option<ExitCode> {
+    let scratch = fs::canonicalize(env::var_os("XDG_DATA_HOME")?).ok()?;
+    let output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(scratch.join("cleanup-status.txt"))
+        .ok()?;
+    open_events_for_attended_check();
+    send_without_question_for_attended_check(true);
+    let deadline = Instant::now() + READ_TIME;
+    let app = PhotoshopProcess::running(deadline).ok()?;
+    if pid != app.pid() || frontmost_process_id() == Some(pid) {
+        return None;
+    }
+    let permission = app.automation(deadline).ok()?;
+    use std::io::Write;
+    let mut output = output;
+    writeln!(output, "Automation: {permission:?}").ok()?;
+    if permission != AutomationState::Allowed {
+        return None;
+    }
+    let time = || RequestTime::until(Instant::now() + READ_TIME);
+    let behind = || frontmost_process_id().is_some_and(|front| front != pid);
+    let dialogs = app.dialogs(time(), behind).ok()?;
+    let open = app.document_numbers(time(), behind).ok()?.len();
+    writeln!(output, "Documents: {open}; dialogs: {dialogs:?}").ok()?;
+    if !behind() {
+        return None;
+    }
+    let answer = app
+        .run_desk_script(
+            DeskScript::CleanupStatus,
+            DeskInput {
+                folder: &scratch,
+                made: &[],
+                about: "",
+            },
+            READ_TIME,
+        )
+        .ok()?;
+    let [documents, sets, actions, own] = crate::actions::read_numbers(answer.text.as_deref()?)?;
+    writeln!(
+        output,
+        "Documents: {documents}; sets: {sets}; Actions: {actions}; test sets: {own}"
+    )
+    .ok()?;
+    Some(ExitCode::SUCCESS)
 }
 
 fn perform(step: Step, scratch: PathBuf, report: Report) -> io::Result<bool> {

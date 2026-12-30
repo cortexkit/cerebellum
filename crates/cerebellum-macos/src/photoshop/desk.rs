@@ -42,6 +42,7 @@ pub enum DeskScript {
     CountActions,
     LoadActions,
     OwnActions,
+    CleanupStatus,
 }
 
 /// One script file, or two, after the part that all of them share. Together they
@@ -69,6 +70,8 @@ impl DeskScript {
             Self::CountActions => script!("desk/actions.js", "desk/count-actions.js"),
             Self::LoadActions => script!("desk/actions.js", "desk/load-actions.js"),
             Self::OwnActions => script!("desk/actions.js", "desk/own-actions.js"),
+            // Deliberately omit the shared wrapper: it changes displayDialogs.
+            Self::CleanupStatus => include_str!("desk/cleanup-status.js"),
         }
     }
 }
