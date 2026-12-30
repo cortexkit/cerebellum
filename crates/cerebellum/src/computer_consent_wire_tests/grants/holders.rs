@@ -1,47 +1,31 @@
 //! Holder admission is exercised by the same management dispatch that native
 //! app actions use, with a code-signature fixture and an isolated grant store.
 
-use super::{app_planes, app_request, wire_reply};
-use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
+use super::{app_planes, app_request, wire_reply, worker::approve_timed_head_app};
+use crate::cingulate_client::double::ScriptedCingulate;
 use crate::test_support::HANG_GUARD;
 use crate::Planes;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::Duration;
 use subc_protocol::Principal;
-
-fn seed(planes: &Planes, holder: GrantHolder) -> String {
-    let store = planes.management.agent_grants();
-    let now = store.now_ms();
-    store
-        .seed_grant(
-            AgentGrant {
-                id: String::new(),
-                holder,
-                subject: GrantSubject::App("com.example.Editor".into()),
-                browser_target: None,
-                machine_uuid: store.machine_uuid().unwrap().into(),
-                granted_at_ms: now,
-                expires_at_ms: Some(now + 1_800_000),
-                card_ref: Some("card".into()),
-                max_level: 4,
-                hazards: vec![],
-                team_id: Some("TESTTEAM".into()),
-                designated_requirement: Some(
-                    "certificate leaf[subject.OU] = \"FIXTURE001\"".into(),
-                ),
-            },
-            now,
-        )
-        .unwrap()
-}
 
 async fn dispatch(
     planes: Planes,
     facts: crate::AcceptedBindFacts,
     choice: &str,
 ) -> (Value, Planes) {
+    let (reply, planes, _) = dispatch_with_script(planes, facts, choice).await;
+    (reply, planes)
+}
+
+async fn dispatch_with_script(
+    planes: Planes,
+    facts: crate::AcceptedBindFacts,
+    choice: &str,
+) -> (Value, Planes, Arc<ScriptedCingulate>) {
     planes.routes.insert(1, 1, facts);
-    let (planes, _) = super::worker::scripted(planes, choice);
+    let (planes, script) = super::worker::scripted(planes, choice);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     crate::handle_frame(app_request(1), &tx, &planes)
         .await
@@ -50,21 +34,21 @@ async fn dispatch(
         .await
         .unwrap()
         .unwrap();
-    (serde_json::from_slice(&frame.body).unwrap(), planes)
+    (serde_json::from_slice(&frame.body).unwrap(), planes, script)
 }
 
 #[tokio::test]
 async fn forged_project_root_and_unattested_heads_neither_match_nor_mint() {
     for missing in ["all", "agent", "session", "acts", "subagent"] {
         let planes = app_planes();
+        let row = approve_timed_head_app(&planes).await;
         let mut facts = planes.routes.get(1, 1).unwrap();
-        let agent = facts.identity.agent_project_id.clone();
-        seed(&planes, GrantHolder::Head { agent_id: agent });
         let before = planes
             .management
             .agent_grants()
             .live_rows(None, planes.management.agent_grants().now_ms())
             .unwrap();
+        assert_eq!(before, [row]);
         match missing {
             "all" => {
                 facts.scope = None;
@@ -381,14 +365,9 @@ async fn worker_describe_spends_only_the_calls_remaining_deadline() {
 async fn only_an_admitted_delegated_flow_uses_its_owner_row_without_cards() {
     for delegates in [true, false] {
         let planes = app_planes();
+        let row = approve_timed_head_app(&planes).await;
         let mut facts = planes.routes.get(1, 1).unwrap();
         let agent = facts.identity.agent_project_id.clone();
-        let id = seed(
-            &planes,
-            GrantHolder::Head {
-                agent_id: agent.clone(),
-            },
-        );
         let mut stamp = super::stamp(&agent);
         stamp.attributes.flow_id = Some("flow".into());
         stamp.attributes.delegates = delegates;
@@ -401,17 +380,16 @@ async fn only_an_admitted_delegated_flow_uses_its_owner_row_without_cards() {
             delegates
         );
         assert!(crate::permission_scope::minting_holder(&facts).is_none());
-        let service = planes.consent_test.as_ref().unwrap().clone();
-        let (reply, planes) = dispatch(planes, facts.clone(), "deny").await;
+        let (reply, planes, script) = dispatch_with_script(planes, facts.clone(), "deny").await;
         assert_eq!(reply["outcome"] == "granted", delegates, "{reply}");
-        assert!(service.calls().is_empty(), "a flow cannot raise a card");
+        assert!(script.calls().is_empty(), "a flow cannot raise a card");
         if delegates {
             let advisory = planes.management.would_ask(&crate::management::parse_would_ask(json!({
                 "agent_id":agent, "flow_id":"flow", "items":[{"tool":"computer_use","target":"com.example.Editor","level":4}]
             }).as_object().unwrap()).ok().unwrap());
             assert_eq!(advisory["items"][0]["verdict"], "yes");
             let store = planes.management.agent_grants();
-            store.revoke(&id, store.now_ms()).unwrap();
+            assert!(store.revoke(&row.id, store.now_ms()).unwrap());
             let (reply, _) = dispatch(planes, facts, "allow_30m").await;
             assert_ne!(reply["outcome"], "granted", "revoked owner grant: {reply}");
         }
