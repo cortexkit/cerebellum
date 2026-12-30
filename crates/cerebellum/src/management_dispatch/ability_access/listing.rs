@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 
+use cerebellum_ability::Token;
 use serde_json::{json, Value};
 
-use super::{covering, mark_withdrawal, state};
+use super::{covering, mark_withdrawal, state, MAX_GRANT_ITEMS};
 use crate::{
     ability_catalog::{
         lookup::{builtins, builtins_with_guides},
-        reconcile::Reconciler,
+        reconcile::{self, Reconciler},
     },
-    ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, StoreError},
+    ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Reach, StoreError},
     Planes,
 };
 
@@ -27,11 +28,106 @@ pub(crate) fn listed_abilities(
     agent: &str,
     view: ListView,
 ) -> Result<Vec<Value>, StoreError> {
-    let rows = store.rows_for_agent(agent)?;
+    list(store, planes, catalog, agent, view, false).map(|(abilities, _)| abilities)
+}
+
+pub(super) fn settings_reply(
+    store: &AbilityGrants,
+    planes: &Planes,
+    catalog: Option<&Reconciler>,
+    agent: &str,
+    local_desktop: bool,
+) -> Result<Value, StoreError> {
+    let (abilities, apple_mail_access) = list(
+        store,
+        planes,
+        catalog,
+        agent,
+        ListView::Settings,
+        local_desktop,
+    )?;
+    let mut result = json!({"abilities": abilities, "grant_items": {"max": MAX_GRANT_ITEMS}});
+    if let Some(access) = apple_mail_access {
+        result["apple_mail_access"] = json!(access.as_str());
+    }
+    Ok(json!({"result": result}))
+}
+
+fn list(
+    store: &AbilityGrants,
+    planes: &Planes,
+    catalog: Option<&Reconciler>,
+    agent: &str,
+    view: ListView,
+    summarize_mail: bool,
+) -> Result<(Vec<Value>, Option<AppleMailAccess>), StoreError> {
+    let builtins: Vec<_> = builtins(&planes.management.abilities.abilities)
+        .map(|package| {
+            let version = AbilityVersion::from_package(&package);
+            (package, version)
+        })
+        .collect();
+    let applied = catalog.map(Reconciler::applied_snapshot);
+    let checking_empty = summarize_mail && catalog.is_some_and(Reconciler::checking_empty);
+    let mail_access = |row: &GrantRow| {
+        if let Some((_, version)) = builtins.iter().find(|(_, v)| v.ability == row.ability) {
+            return AppleMailAccess::from_grant(allows_apple_mail(
+                row,
+                &version.reach,
+                version.acts,
+            ));
+        }
+        // A catalog entry can never serve a name reserved for a built-in,
+        // even on builds that don't offer that built-in.
+        if reconcile::builtin(&row.ability) {
+            return AppleMailAccess::None;
+        }
+        let Some((catalog, applied)) = catalog.zip(applied.as_deref()) else {
+            return AppleMailAccess::None;
+        };
+        let Some(installed) = applied.packages.get(&row.ability) else {
+            // A restore can bring back grants without bringing back the catalog.
+            // Until the first refresh, the saved reach can only signal uncertainty.
+            return if applied.never_refreshed() && allows_apple_mail(row, &row.reach, false) {
+                AppleMailAccess::Unknown
+            } else {
+                AppleMailAccess::None
+            };
+        };
+        if !installed.is_root()
+            || installed.revoked
+            || installed.unsupported.is_some()
+            || !catalog_covers(row, &installed.reach_digest, installed.acts)
+            || !allows_apple_mail(row, &row.reach, installed.acts)
+        {
+            return AppleMailAccess::None;
+        }
+        if checking_empty || catalog.unavailable(installed).is_some() {
+            AppleMailAccess::Unknown
+        } else {
+            AppleMailAccess::Granted
+        }
+    };
+    let relevant = |row: &GrantRow| mail_access(row) != AppleMailAccess::None;
+    let (rows, may_miss_row) = store.rows_for_agent_checking_identity(
+        agent,
+        summarize_mail.then_some(&relevant as &dyn Fn(&GrantRow) -> bool),
+    )?;
+    let apple_mail_access = summarize_mail.then(|| {
+        let initial = if may_miss_row {
+            AppleMailAccess::Unknown
+        } else {
+            AppleMailAccess::None
+        };
+        rows.iter()
+            .map(mail_access)
+            .chain([initial])
+            .max()
+            .unwrap_or(initial)
+    });
     let rows: BTreeMap<_, _> = rows.iter().map(|row| (row.ability.as_str(), row)).collect();
     let mut entries = BTreeMap::new();
-    for package in builtins(&planes.management.abilities.abilities) {
-        let version = AbilityVersion::from_package(&package);
+    for (package, version) in builtins {
         let row = covering(rows.get(version.ability.as_str()).copied(), &version);
         let manifest = package.manifest();
         let mut entry = entry(
@@ -56,15 +152,16 @@ pub(crate) fn listed_abilities(
         }
         entries.insert(version.ability, entry);
     }
-    if let Some(catalog) = catalog {
-        for (name, installed) in &catalog.applied_snapshot().packages {
+    if let Some((catalog, applied)) = catalog.zip(applied) {
+        for (name, installed) in &applied.packages {
             if !installed.is_root() {
                 continue;
             }
             // Catalog commits narrow or remove old rows before publishing the new reach.
-            let row = rows.get(name.as_str()).copied().filter(|row| {
-                row.reach_digest == installed.reach_digest && (row.acts_allowed || !installed.acts)
-            });
+            let row = rows
+                .get(name.as_str())
+                .copied()
+                .filter(|row| catalog_covers(row, &installed.reach_digest, installed.acts));
             let mut entry = entry(
                 view,
                 name,
@@ -84,7 +181,55 @@ pub(crate) fn listed_abilities(
             entries.entry(name.clone()).or_insert(entry);
         }
     }
-    Ok(entries.into_values().collect())
+    Ok((entries.into_values().collect(), apple_mail_access))
+}
+
+fn catalog_covers(row: &GrantRow, digest: &str, acts: bool) -> bool {
+    row.reach_digest == digest && (row.acts_allowed || !acts)
+}
+
+// Ordered so an applicable grant wins even when other rows are uncertain.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum AppleMailAccess {
+    None,
+    Unknown,
+    Granted,
+}
+
+impl AppleMailAccess {
+    fn from_grant(granted: bool) -> Self {
+        if granted {
+            Self::Granted
+        } else {
+            Self::None
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Unknown => "unknown",
+            Self::Granted => "granted",
+        }
+    }
+}
+
+fn allows_apple_mail(row: &GrantRow, current: &Reach, acts: bool) -> bool {
+    const APPLE_MAIL: &str = "com.apple.mail";
+    row.allowed_reach(current, acts).is_some_and(|allowed| {
+        allowed.store_ids(Token::Mail.as_str()).is_ok()
+            || allowed.mail_address().is_ok()
+            || allowed
+                .app_commands()
+                .is_ok_and(|commands| commands.iter().any(|command| command.app == APPLE_MAIL))
+            || allowed.apps().is_ok_and(|apps| {
+                apps.iter().any(|app| {
+                    app.macos
+                        .as_ref()
+                        .is_some_and(|mac| mac.bundle_id.eq_ignore_ascii_case(APPLE_MAIL))
+                })
+            })
+    })
 }
 
 /// Settings rows carry the namespace codemode names the ability by. A package
