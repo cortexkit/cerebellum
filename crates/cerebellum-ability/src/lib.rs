@@ -7,6 +7,7 @@ pub mod address;
 pub mod app_command;
 pub mod canonical;
 pub mod caps;
+pub mod changes;
 pub mod contacts;
 pub mod cursor;
 pub mod emlx;
@@ -26,6 +27,8 @@ pub mod order;
 pub mod package;
 pub mod page;
 pub mod permission_sentence;
+#[cfg(organizer_changes_reviewed)]
+pub mod pim_revision;
 pub mod recurrence;
 pub mod schema;
 pub mod scope;

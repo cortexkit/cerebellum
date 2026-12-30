@@ -150,6 +150,16 @@ const READERS_METADATA_QUERY: &str = r#"
         ])
         .output()
 "#;
+const READERS_FEATURES_QUERY: &str = r#"
+    Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args([
+            "tree", "--locked", "--no-dedupe", "--prefix", "none", "--format", "{p}|{f}",
+            "--target", DARWIN_TARGETS[0],
+        ])
+        .args(args)
+        .output()
+"#;
 const READERS_DEP_INFO_CHECK: &str = r#"
     Command::new(env!("CARGO"));
     command.current_dir(root).args([
@@ -765,6 +775,9 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         // not Cargo commands that could build or start a browser fixture.
         let reader_metadata = path == READERS_INVENTORY_TEST
             && token_positions(&tokens, READERS_METADATA_QUERY).eq([index]);
+        // It also asks Cargo for the features of each build, which runs nothing.
+        let reader_features = path == READERS_INVENTORY_TEST
+            && token_positions(&tokens, READERS_FEATURES_QUERY).eq([index]);
         // The macOS inventory type-checks the release packages to read rustc's
         // dependency files. That runs their build scripts, never a browser.
         let reader_dep_info = path == READERS_INVENTORY_TEST
@@ -780,6 +793,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && !macos_peer_fixture
             && !macos_barred_stand_in
             && !reader_metadata
+            && !reader_features
             && !reader_dep_info
         {
             found.push(format!(
@@ -969,6 +983,17 @@ fn readers_inventory_approval_is_tied_to_cargo_metadata() {
         1
     );
     let runs_code = READERS_METADATA_QUERY.replace("\"metadata\"", "\"run\"");
+    assert_eq!(violations(READERS_INVENTORY_TEST, &runs_code).len(), 1);
+}
+
+#[test]
+fn readers_features_approval_is_tied_to_cargo_tree() {
+    assert!(violations(READERS_INVENTORY_TEST, READERS_FEATURES_QUERY).is_empty());
+    assert_eq!(
+        violations("cerebellum/tests/other.rs", READERS_FEATURES_QUERY).len(),
+        1
+    );
+    let runs_code = READERS_FEATURES_QUERY.replace("\"tree\"", "\"run\"");
     assert_eq!(violations(READERS_INVENTORY_TEST, &runs_code).len(), 1);
 }
 

@@ -51,7 +51,10 @@ pub const FLOOR_TREES: &[&str] = &[
     "agent-data",
     "restore-latency",
     "calls",
+    ABILITY_CHANGES_TREE,
 ];
+
+pub const ABILITY_CHANGES_TREE: &str = "ability-changes";
 
 /// The floor file's own format. It is read by staging as well as by the
 /// module, so it is versioned and refused by name like every other record.

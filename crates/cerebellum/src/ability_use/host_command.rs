@@ -1,4 +1,5 @@
-//! Owns the guarded worker and activity log lifetime for a host application command.
+//! Owns the guarded worker and activity log lifetime for a host application
+//! command or an organizer change.
 
 use std::{future::Future, sync::Arc};
 
@@ -23,6 +24,8 @@ pub(crate) mod mail;
     all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
 ))]
 use crate::photoshop_export::command as photoshop;
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(super) mod bind;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
 // worker marks the dispatch witness that the keyed call record observes.
@@ -141,6 +144,13 @@ pub(crate) enum Outcome {
         outcome: Box<Outcome>,
         sender: String,
     },
+    #[cfg(any(test, organizer_changes_reviewed))]
+    ChangeDone(super::organizer::replies::Done),
+    /// The change may have been saved.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    ChangeUncertain(super::organizer::replies::Uncertain),
+    #[cfg(any(test, organizer_changes_reviewed))]
+    ChangeRefused(super::organizer::replies::Refusal),
     /// The call ended with `outcome`, and the text of its email may still be in
     /// Mail's list of signatures under the name `signature`. Without a name, it
     /// is the text of an earlier email.
@@ -155,7 +165,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    fn code(&self) -> &'static str {
+    pub(super) fn code(&self) -> &'static str {
         match self {
             Self::Created => "created",
             Self::Sent => "sent",
@@ -174,6 +184,12 @@ impl Outcome {
             Self::Copied { outcome, .. }
             | Self::TextMayRemain { outcome, .. }
             | Self::AfterRestart(outcome) => outcome.code(),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeDone(_) => "done",
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeUncertain(_) => "uncertain",
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeRefused(refusal) => refusal.code(),
         }
     }
 
@@ -210,6 +226,12 @@ impl Outcome {
                 mail::add_copy(&mut reply, code, &sender);
                 (reply, refused)
             }
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeDone(done) => (done.reply(), false),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeUncertain(uncertain) => (uncertain.reply(), false),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeRefused(refusal) => (refusal.reply(), true),
             #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::TextMayRemain { outcome, signature } => {
                 let (mut reply, refused) = outcome.body();
@@ -472,6 +494,38 @@ where
         call.gate.rule_save().disclose(body);
     }
     reply
+}
+
+/// A dispatched change can finish after the caller received its terminal reply.
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(super) async fn run_change_worker(
+    call: &Call<'_, '_>,
+    guard: &Arc<InvocationGuard>,
+    audit: &mut Audit,
+    activity: Arc<cerebellum_core::activity::CallLog>,
+    lost: impl FnOnce() -> Outcome,
+    work: impl Future<Output = Outcome> + Send + 'static,
+) -> Result<Value, Failure> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+        guard.end("internal_error");
+        refusal("internal_error")
+    })?;
+    let guard = Arc::clone(guard);
+    audit.worker_owns = true;
+    match runtime
+        .spawn(async move {
+            let outcome = work.await;
+            let code = outcome.code();
+            guard.end(code);
+            activity.finish(Code::new(code), &[]);
+            outcome.reply()
+        })
+        .await
+    {
+        Ok(reply) => reply,
+        Err(_) if call.gate.witness().committed() => lost().reply(),
+        Err(_) => Err(refusal("internal_error")),
+    }
 }
 
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {

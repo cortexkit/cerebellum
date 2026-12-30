@@ -13,6 +13,26 @@ use objc2_foundation::{
 
 use super::{wait_for_access_request, AccessCompletion, AccessRequestError};
 
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+mod details;
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+pub use details::{
+    AlertReading, CalendarDetails, EventDetails, EventOccurrence, ParticipantReading,
+    ReminderDetails, ReminderItem, StructuredLocationReading,
+};
+
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+mod changes;
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+pub use changes::{EventSpanWrite, EventWrite, ReminderWrite};
+
+#[cfg(all(
+    feature = "organizer-changes",
+    feature = "desk-probe",
+    organizer_changes_reviewed
+))]
+mod desk_places;
+
 /// A reference that the linker sees. Everything else here finds its classes by
 /// name at runtime, so a linker that drops unused libraries would drop these
 /// two frameworks, and then no class would be found.

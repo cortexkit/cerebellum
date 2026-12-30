@@ -52,8 +52,12 @@ pub mod apple_mail;
 pub mod file_acl;
 // How it asks again is compiled for unit tests on every host. They use a stand-in
 // for the kernel, because a real one can't be made to refuse at will.
+#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+mod own_process_group;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod worker_threads;
+#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+pub use own_process_group::start_own_process_group;
 // Pure Rust, so its tests run on every host.
 pub mod ax_budget;
 // The accessibility traversal is compiled for unit tests on every host, so its

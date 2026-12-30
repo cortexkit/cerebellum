@@ -36,6 +36,17 @@ impl SourceTimeZone {
             .map_err(|_| ValidationError::new("time_zone", "unknown IANA zone name"))
     }
 
+    /// The name in the time zone database, such as `Europe/Madrid`.
+    pub fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    /// Whether a clock change makes this wall-clock time happen twice.
+    pub fn happens_twice(&self, local: NaiveDateTime) -> bool {
+        let offsets = self.0.offset_from_local_datetime(&local);
+        offsets.earliest() != offsets.latest()
+    }
+
     /// Resolve a repeated time to its earlier instant and a removed time to
     /// the first instant after the gap, not the requested minutes after it.
     pub fn local_datetime_ms(&self, local: NaiveDateTime) -> Result<i64, ValidationError> {
@@ -44,12 +55,18 @@ impl SourceTimeZone {
 
     /// Recover the civil date in this time zone from an already-resolved Unix instant.
     pub fn date_at_ms(&self, ms: i64) -> Result<NaiveDate, ValidationError> {
+        self.local_datetime_at_ms(ms).map(|local| local.date())
+    }
+
+    /// Recover the wall-clock time in this time zone from a Unix instant. Two
+    /// instants share one wall-clock time when a clock change repeats an hour,
+    /// so [`Self::local_datetime_ms`] does not always return the same instant.
+    pub fn local_datetime_at_ms(&self, ms: i64) -> Result<NaiveDateTime, ValidationError> {
         DateTime::from_timestamp_millis(ms)
             .and_then(|instant| {
                 let utc = instant.naive_utc();
                 utc.checked_add_offset(self.0.offset_from_utc_datetime(&utc).fix())
             })
-            .map(|local| local.date())
             .ok_or_else(|| ValidationError::new("date", "unrepresentable local date"))
     }
 
@@ -184,6 +201,20 @@ mod tests {
             );
         }
         assert!(zone.date_at_ms(i64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_repeated_hour_has_one_wall_clock_time_for_two_instants() {
+        let zone = zone("America/New_York");
+        for instant in ["2025-11-02T05:30:00Z", "2025-11-02T06:30:00Z"] {
+            let instant = utc_ms(instant);
+            let wall = zone.local_datetime_at_ms(instant).unwrap();
+            assert_eq!(wall, local("2025-11-02T01:30:00"));
+            assert_eq!(
+                zone.local_datetime_ms(wall).unwrap(),
+                utc_ms("2025-11-02T05:30:00Z")
+            );
+        }
     }
 
     #[test]

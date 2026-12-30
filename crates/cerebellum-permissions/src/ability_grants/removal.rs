@@ -105,6 +105,36 @@ impl AbilityGrants {
         Ok((notice, drain, package))
     }
 
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    pub fn revoke_named_read_with_changes<D>(
+        &self,
+        (agent, ability): (&str, &str),
+        serving: Option<&Serving<'_>>,
+        offers: ReadOffers<'_>,
+        live: impl Fn() -> bool,
+        publish: impl FnMut(CommittedChange),
+        capture: impl FnOnce(bool) -> D,
+    ) -> Result<
+        (
+            Option<OwedNotice>,
+            D,
+            Option<ResolvedPackage>,
+            super::organizer::ChangeDrain,
+        ),
+        StoreError,
+    > {
+        let (revoked, changes) = self.revoke_with_changes(agent, ability, live, || {
+            self.revoke_named_read(agent, ability, serving, offers, publish, capture)
+        });
+        let (notice, drain, package) = revoked?;
+        Ok((
+            notice,
+            drain,
+            package,
+            super::organizer::ChangeDrain(changes),
+        ))
+    }
+
     /// Resolve a name for a call, choices, grant or get. Only the answer that
     /// the package is absent removes rows, and it removes those of every agent.
     ///

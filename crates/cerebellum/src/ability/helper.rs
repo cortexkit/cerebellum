@@ -27,6 +27,8 @@ use crate::{
     ability_source::{SourceLease, UnitKind, SOURCE_LIMIT},
 };
 
+#[cfg(any(test, organizer_changes_reviewed))]
+use crate::ability_helper::change_turn::ChangeTurns;
 #[cfg(any(target_os = "macos", test))]
 use crate::ability_helper::Launcher;
 #[cfg(target_os = "macos")]
@@ -45,18 +47,29 @@ use {
 pub(super) struct Helpers {
     pim: Arc<Manager>,
     fda: Arc<Manager>,
+    #[cfg(any(test, organizer_changes_reviewed))]
+    change_turns: Arc<ChangeTurns>,
 }
 
 impl Helpers {
     #[cfg(test)]
     pub(super) fn new(commit: String, launcher: Arc<dyn Launcher>) -> Self {
-        Self {
-            pim: Arc::new(Manager::new(
+        Self::with_managers(
+            Arc::new(Manager::new(
                 UnitKind::Pim,
                 commit.clone(),
                 launcher.clone(),
             )),
-            fda: Arc::new(Manager::new(UnitKind::Fda, commit, launcher)),
+            Arc::new(Manager::new(UnitKind::Fda, commit, launcher)),
+        )
+    }
+
+    /// As on a host that has been running long enough for its first change.
+    #[cfg(test)]
+    pub(super) fn past_startup(self) -> Self {
+        Self {
+            change_turns: Arc::new(ChangeTurns::past_startup(self.pim.clone())),
+            ..self
         }
     }
 
@@ -75,10 +88,22 @@ impl Helpers {
                 installed_directory(kind),
             ))
         };
+        Self::with_managers(manager(UnitKind::Pim), manager(UnitKind::Fda))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn with_managers(pim: Arc<Manager>, fda: Arc<Manager>) -> Self {
         Self {
-            pim: manager(UnitKind::Pim),
-            fda: manager(UnitKind::Fda),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            change_turns: Arc::new(ChangeTurns::new(pim.clone())),
+            pim,
+            fda,
         }
+    }
+
+    #[cfg(any(test, organizer_changes_reviewed))]
+    pub(super) fn change_turns(&self) -> &Arc<ChangeTurns> {
+        &self.change_turns
     }
 
     pub(super) fn for_unit(&self, kind: UnitKind) -> Arc<Manager> {

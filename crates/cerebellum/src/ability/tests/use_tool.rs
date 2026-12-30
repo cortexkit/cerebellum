@@ -20,6 +20,8 @@ mod automations_discovery;
 mod commands;
 mod mail_address;
 mod native;
+mod organizer_changes;
+mod organizer_resends;
 mod packaged;
 mod permission_ended;
 mod runner;
@@ -176,10 +178,10 @@ impl Fixture {
         let snapshot = self.store().snapshot(agent, &version.ability).unwrap();
         let row = GrantRow {
             agent_id: agent.into(),
-            ability: version.ability,
-            reach_digest: version.reach_digest,
+            ability: version.ability.clone(),
+            reach_digest: version.reach_digest.clone(),
             acts_allowed: version.acts,
-            reach: version.reach,
+            reach: version.reach.clone(),
             granted_at_ms: 1,
             machine_uuid: None,
             picks: Picks {
@@ -197,6 +199,23 @@ impl Fixture {
                 },
             },
         };
+        if self.store().supports_changes(&row.ability) {
+            let change = self
+                .store()
+                .capture_settings_change(&version, snapshot.row.as_ref(), Some(false), || true)
+                .unwrap_or_else(|_| panic!("the fixture can capture a reading-only save"));
+            let captured = self
+                .store()
+                .capture_settings_save([(row, snapshot.stamp, change.as_ref())])
+                .unwrap();
+            assert!(matches!(
+                self.store()
+                    .commit_settings_save(captured, || true, |_| true, None)
+                    .unwrap(),
+                Some(crate::ability_grants::settings_save::SettingsSave::Saved(_))
+            ));
+            return;
+        }
         self.store()
             .compare_and_write(row, snapshot.stamp)
             .unwrap()
@@ -574,6 +593,33 @@ async fn unknown_lists_installed_builtins_and_never_audits_untrusted_names() {
 }
 
 #[tokio::test]
+async fn organizer_changes_call_never_falls_through_to_the_reader() {
+    for platform in [Platform::MacOs, Platform::Linux] {
+        let fixture = Fixture::with_source(platform, FakeStore::default());
+        fixture.head();
+        let (_, reply) = fixture
+            .call(
+                CHANNEL,
+                "@cortexkit/ability-reminders",
+                "reminders.complete",
+                json!({"list": "list-id", "id": "reminder-id", "revision": "revision"}),
+                None,
+            )
+            .await;
+        if cfg!(organizer_changes_reviewed) && platform == Platform::MacOs {
+            assert_eq!(reply["outcome"], "call_key_required");
+        } else {
+            assert_eq!(reply["outcome"], "ability_unknown_action");
+            assert_eq!(
+                reply["detail"]["operations"],
+                json!(["lists.list", "reminders.list", "reminders.get"])
+            );
+        }
+        assert!(fixture.source.steps.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn input_failures_do_not_open_a_desk_session_or_read_a_source() {
     let fixture = Fixture::new(None);
     fixture.head();
@@ -841,7 +887,6 @@ async fn keyed_replay_cannot_cross_alfonso_scopes_or_a_revoke() {
     );
     assert_eq!(fixture.source.scopes.lock().unwrap().len(), 1);
 }
-#[cfg(any(mail_reviewed, all(unix, photoshop_export_reviewed)))]
 fn activity_endings(export: &str, actions: &[&str]) -> Vec<Value> {
     let mut effects = std::collections::BTreeMap::new();
     export

@@ -1,0 +1,295 @@
+[
+  {
+    "case": "unsupported",
+    "reply": {
+      "result": {
+        "abilities": [
+          {
+            "ability": "@cortexkit/ability-calendar",
+            "acts": false,
+            "durable": false,
+            "namespace": "calendar",
+            "operations": [
+              "calendars.list",
+              "events.list",
+              "events.get",
+              "events.create",
+              "events.edit",
+              "events.delete"
+            ],
+            "state": "none",
+            "title": "Calendar",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-contacts",
+            "acts": false,
+            "durable": false,
+            "namespace": "contacts",
+            "operations": [
+              "groups.list",
+              "contacts.list",
+              "contacts.get",
+              "contacts.create",
+              "contacts.edit",
+              "contacts.delete"
+            ],
+            "state": "none",
+            "title": "Contacts",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-reminders",
+            "acts": false,
+            "durable": false,
+            "namespace": "reminders",
+            "operations": [
+              "lists.list",
+              "reminders.list",
+              "reminders.get",
+              "reminders.complete",
+              "reminders.reopen",
+              "reminders.create",
+              "reminders.edit",
+              "reminders.delete"
+            ],
+            "state": "none",
+            "title": "Reminders",
+            "version": "1.0.0"
+          }
+        ],
+        "grant_items": {
+          "max": 16
+        }
+      }
+    },
+    "request": {
+      "method": "ability_access.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    }
+  },
+  {
+    "case": "supported without a grant",
+    "reply": {
+      "result": {
+        "abilities": [
+          {
+            "ability": "@cortexkit/ability-calendar",
+            "acts": false,
+            "changes": false,
+            "durable": false,
+            "namespace": "calendar",
+            "operations": [
+              "calendars.list",
+              "events.list",
+              "events.get",
+              "events.create",
+              "events.edit",
+              "events.delete"
+            ],
+            "state": "none",
+            "title": "Calendar",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-contacts",
+            "acts": false,
+            "changes": false,
+            "durable": false,
+            "namespace": "contacts",
+            "operations": [
+              "groups.list",
+              "contacts.list",
+              "contacts.get",
+              "contacts.create",
+              "contacts.edit",
+              "contacts.delete"
+            ],
+            "state": "none",
+            "title": "Contacts",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-reminders",
+            "acts": false,
+            "changes": false,
+            "durable": false,
+            "namespace": "reminders",
+            "operations": [
+              "lists.list",
+              "reminders.list",
+              "reminders.get",
+              "reminders.complete",
+              "reminders.reopen",
+              "reminders.create",
+              "reminders.edit",
+              "reminders.delete"
+            ],
+            "state": "none",
+            "title": "Reminders",
+            "version": "1.0.0"
+          }
+        ],
+        "grant_items": {
+          "max": 16
+        }
+      }
+    },
+    "request": {
+      "method": "ability_access.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    }
+  },
+  {
+    "case": "reading only",
+    "reply": {
+      "result": {
+        "abilities": [
+          {
+            "ability": "@cortexkit/ability-calendar",
+            "acts": false,
+            "changes": false,
+            "durable": true,
+            "namespace": "calendar",
+            "operations": [
+              "calendars.list",
+              "events.list",
+              "events.get",
+              "events.create",
+              "events.edit",
+              "events.delete"
+            ],
+            "state": "granted",
+            "title": "Calendar",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-contacts",
+            "acts": false,
+            "changes": false,
+            "durable": false,
+            "namespace": "contacts",
+            "operations": [
+              "groups.list",
+              "contacts.list",
+              "contacts.get",
+              "contacts.create",
+              "contacts.edit",
+              "contacts.delete"
+            ],
+            "state": "none",
+            "title": "Contacts",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-reminders",
+            "acts": false,
+            "changes": false,
+            "durable": false,
+            "namespace": "reminders",
+            "operations": [
+              "lists.list",
+              "reminders.list",
+              "reminders.get",
+              "reminders.complete",
+              "reminders.reopen",
+              "reminders.create",
+              "reminders.edit",
+              "reminders.delete"
+            ],
+            "state": "none",
+            "title": "Reminders",
+            "version": "1.0.0"
+          }
+        ],
+        "grant_items": {
+          "max": 16
+        }
+      }
+    },
+    "request": {
+      "method": "ability_access.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    }
+  },
+  {
+    "case": "changes on",
+    "reply": {
+      "result": {
+        "abilities": [
+          {
+            "ability": "@cortexkit/ability-calendar",
+            "acts": false,
+            "changes": true,
+            "durable": true,
+            "namespace": "calendar",
+            "operations": [
+              "calendars.list",
+              "events.list",
+              "events.get",
+              "events.create",
+              "events.edit",
+              "events.delete"
+            ],
+            "state": "granted",
+            "title": "Calendar",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-contacts",
+            "acts": false,
+            "changes": false,
+            "durable": false,
+            "namespace": "contacts",
+            "operations": [
+              "groups.list",
+              "contacts.list",
+              "contacts.get",
+              "contacts.create",
+              "contacts.edit",
+              "contacts.delete"
+            ],
+            "state": "none",
+            "title": "Contacts",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-reminders",
+            "acts": false,
+            "changes": false,
+            "durable": false,
+            "namespace": "reminders",
+            "operations": [
+              "lists.list",
+              "reminders.list",
+              "reminders.get",
+              "reminders.complete",
+              "reminders.reopen",
+              "reminders.create",
+              "reminders.edit",
+              "reminders.delete"
+            ],
+            "state": "none",
+            "title": "Reminders",
+            "version": "1.0.0"
+          }
+        ],
+        "grant_items": {
+          "max": 16
+        }
+      }
+    },
+    "request": {
+      "method": "ability_access.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    }
+  }
+]

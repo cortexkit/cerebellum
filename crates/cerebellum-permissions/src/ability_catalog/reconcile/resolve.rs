@@ -269,7 +269,12 @@ pub fn offered_builtins(
     offers
         .readers
         .iter()
-        .map(|&token| (builtin_manifest(token), builtin_guide(token)))
+        .map(move |&token| {
+            (
+                reader_manifest(offers.platform, token),
+                reader_guide(offers.platform, token),
+            )
+        })
         .chain(HOST_BUILTINS.iter().filter_map(move |builtin| {
             host_builtin_reviewed(builtin, offers.platform)
                 .then_some((builtin.manifest, builtin.guide))
@@ -280,4 +285,22 @@ pub fn offered_builtins(
                 guide,
             )
         })
+}
+
+pub fn reader_manifest(_platform: Platform, token: Token) -> &'static [u8] {
+    #[cfg(organizer_changes_reviewed)]
+    if _platform == Platform::MacOs {
+        return cerebellum_ability::package::builtin_organizer_changes_manifest(token)
+            .unwrap_or_else(|| builtin_manifest(token));
+    }
+    builtin_manifest(token)
+}
+
+pub fn reader_guide(_platform: Platform, token: Token) -> &'static str {
+    #[cfg(organizer_changes_reviewed)]
+    if _platform == Platform::MacOs {
+        return cerebellum_ability::package::builtin_organizer_changes_guide(token)
+            .unwrap_or_else(|| builtin_guide(token));
+    }
+    builtin_guide(token)
 }

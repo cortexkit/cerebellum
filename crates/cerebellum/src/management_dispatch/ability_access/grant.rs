@@ -1,3 +1,7 @@
+#[cfg(any(test, organizer_changes_reviewed))]
+mod organizer;
+mod withdrawal;
+
 use super::{
     chosen::{self, Chosen},
     desktop_operator, history, invalid, mail_address, resolve_named, why, GrantItem, GrantParams,
@@ -10,16 +14,21 @@ use crate::ability_catalog::{
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
     card_text,
-    turn_on::{map_picks, AbilityVersion},
-    AbilityGrants, GrantCommit, GrantRow, Picks, Snapshot, Stamp, StoreError,
+    turn_on::{map_picks, AbilityVersion, Settlement},
+    AbilityGrants, AccessState, CommittedChange, GrantCommit, GrantRow, Picks, Snapshot, Stamp,
+    StoreError,
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
+use crate::organizer_wording;
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 use cerebellum_ability::{package::Package, tokens::TOKENS};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_protocol::Frame;
 use tokio::sync::mpsc;
+
+#[cfg(any(test, organizer_changes_reviewed))]
+use crate::ability_grants::settings_save::{CaptureError, CapturedChange, SettingsSave, Settling};
 
 /// The longest summary `operator.confirm` accepts, in characters; the operator
 /// confirmation refuses a longer one as `summary_invalid`.
@@ -34,7 +43,8 @@ pub(super) struct Call<'a> {
     pub(super) pressed_at: u64,
 }
 
-/// A request that passed the checks made before the operator is asked.
+/// A request that passed the checks made before the operator is asked or, for a
+/// pure withdrawal, before the commit.
 struct Checked {
     title: String,
     version: AbilityVersion,
@@ -43,6 +53,25 @@ struct Checked {
     saved: Option<GrantRow>,
     /// The picked calendars, mailboxes and the like, for the confirmation.
     chosen: Vec<Chosen>,
+    changes: Option<bool>,
+    pure_withdrawal: bool,
+    #[cfg(any(test, organizer_changes_reviewed))]
+    organizer: Option<CapturedChange>,
+}
+
+impl Checked {
+    fn listed(&self) -> Named<'_> {
+        let mut named = Named::new(&self.title, &self.picks);
+        named.changes = self.changes;
+        #[cfg(any(test, organizer_changes_reviewed))]
+        {
+            named.withdraws_all_changes = self
+                .organizer
+                .as_ref()
+                .is_some_and(CapturedChange::withdraws_all_changes);
+        }
+        named
+    }
 }
 
 /// One `items` entry that passed its checks, held until the confirmation.
@@ -53,6 +82,52 @@ struct CheckedItem<'r> {
     requested: RequestedPicks<'r>,
     checked: Checked,
 }
+
+/// A request whose grant rows are saved.
+struct Saved {
+    /// The rows that were written.
+    rows: Vec<CommittedChange>,
+    /// For each requested ability, whether the Fonso can make changes now.
+    /// `None` for an ability without that choice.
+    changes: Vec<Option<bool>>,
+    /// What an organizer save still has to settle.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    settling: Option<Settling>,
+}
+
+impl Saved {
+    /// A save of these rows and nothing else.
+    fn plain(rows: Vec<CommittedChange>) -> Self {
+        Self {
+            changes: vec![None; rows.len()],
+            rows,
+            #[cfg(any(test, organizer_changes_reviewed))]
+            settling: None,
+        }
+    }
+
+    /// Wait until the save can be confirmed. Returns the reply if it can't be.
+    async fn unconfirmed(self) -> Option<Value> {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if let Some(settling) = self.settling {
+            return organizer::settle(settling).await;
+        }
+        None
+    }
+}
+
+/// Complete one saved ability's entry in the reply.
+fn granted(mut entry: Value, changes: Option<bool>) -> Value {
+    entry["state"] = json!(AccessState::Granted.as_str());
+    if let Some(changes) = changes {
+        entry["changes"] = json!(changes);
+    }
+    entry
+}
+
+/// `Err` holds the refusal of a request that saved nothing, or `None` if the
+/// request stopped; [`TerminalArbiter`] then sends the only reply.
+type SaveResult = Result<Result<Saved, Option<Value>>, StoreError>;
 
 impl CheckedItem<'_> {
     fn identity(&self) -> Option<&CatalogIdentity> {
@@ -82,6 +157,7 @@ impl Call<'_> {
     /// request stopped while the choices were read.
     async fn check(
         &self,
+        store: &AbilityGrants,
         package: &Package,
         saved: Option<GrantRow>,
         request: &GrantParams<'_>,
@@ -90,6 +166,28 @@ impl Call<'_> {
         if request.reach_digest != version.reach_digest {
             return Err(Some(why::changed()));
         }
+        if request.changes == Some(true) && !store.supports_changes(&version.ability) {
+            return Err(Some(invalid(&request.changes_path, "invalid_value")));
+        }
+        let changes = store
+            .confirmation_states_changes(&version.ability)
+            .then_some(request.changes == Some(true));
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let organizer = store
+            .capture_settings_change(&version, saved.as_ref(), request.changes, || self.live())
+            .map_err(|error| match error {
+                CaptureError::Stopped => None,
+                CaptureError::Unavailable => Some(super::refusal(StoreError::Poisoned.code())),
+                CaptureError::ChangesRequired => {
+                    Some(json!({"outcome": "ability_changes_required"}))
+                }
+                CaptureError::NewerWriter => Some(json!({"outcome": "changes_unavailable"})),
+            })?;
+        let allowed = super::covering(saved.as_ref(), &version)
+            .filter(|row| row.reach_digest == version.reach_digest);
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let allowed =
+            allowed.filter(|_| organizer.as_ref().is_none_or(CapturedChange::gives_nothing));
         let selections = match &request.picks {
             RequestedPicks::Options(selections) => selections,
             RequestedPicks::MailAddress(raw) => {
@@ -100,9 +198,35 @@ impl Call<'_> {
                     picks,
                     saved,
                     chosen: Vec::new(),
+                    changes,
+                    // This save can start a macOS permission request, even
+                    // when the chosen address hasn't changed.
+                    pure_withdrawal: false,
+                    #[cfg(any(test, organizer_changes_reviewed))]
+                    organizer,
                 });
             }
         };
+        if let Some(row) = allowed {
+            let platform = self.planes.management.abilities.abilities.platform;
+            match withdrawal::withdrawn_picks(row, platform, selections) {
+                Ok(Some(picks)) => {
+                    return Ok(Checked {
+                        title: title(package).into(),
+                        version,
+                        picks,
+                        saved,
+                        chosen: Vec::new(),
+                        changes,
+                        pure_withdrawal: true,
+                        #[cfg(any(test, organizer_changes_reviewed))]
+                        organizer,
+                    })
+                }
+                Ok(None) => {}
+                Err(error) => return Err(Some(invalid_picks(error))),
+            }
+        }
         let offer = match self.choices(&version, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => {
@@ -116,13 +240,20 @@ impl Call<'_> {
             Err(error) => return Err(why::unoffered(error)),
         };
         match map_picks(&offer, selections) {
-            Ok(picks) => Ok(Checked {
-                title: title(package).into(),
-                version,
-                picks,
-                saved,
-                chosen: chosen::of(&offer, selections),
-            }),
+            Ok(picks) => {
+                let pure_withdrawal = allowed.is_some_and(|row| picks.within(&row.picks));
+                Ok(Checked {
+                    title: title(package).into(),
+                    version,
+                    picks,
+                    saved,
+                    chosen: chosen::of(&offer, selections),
+                    changes,
+                    pure_withdrawal,
+                    #[cfg(any(test, organizer_changes_reviewed))]
+                    organizer,
+                })
+            }
             Err(error) => Err(Some(invalid(
                 "picks",
                 error.reason().expect("pick refusal"),
@@ -143,6 +274,14 @@ impl Call<'_> {
             Some(fleet) => fleet.name(subject.agent_id).await,
             None => None,
         };
+        if needs_complete_summary(titles) {
+            let fits = items_that_fit(titles, name.as_deref());
+            if fits < titles.len() && titles.len() > 1 {
+                let mut reply = invalid("/items", "invalid_value");
+                reply["detail"]["max"] = json!(fits);
+                return Err(Some(reply));
+            }
+        }
         let summary = match titles {
             [Named {
                 title,
@@ -151,12 +290,20 @@ impl Call<'_> {
             }] => {
                 mail_address::confirmation(title, name.as_deref(), address, CONFIRM_SUMMARY_LIMIT)
             }
-            _ => chosen::line(
-                |name| summary(titles, name),
-                name.as_deref(),
-                chosen,
-                CONFIRM_SUMMARY_LIMIT,
-            ),
+            _ => {
+                let warning = changes_warning(titles);
+                let limit = CONFIRM_SUMMARY_LIMIT.saturating_sub(warning.chars().count());
+                let picked = chosen::line(
+                    |name| {
+                        let line = summary(titles, name);
+                        line.strip_suffix(warning).unwrap_or(&line).to_owned()
+                    },
+                    name.as_deref(),
+                    chosen,
+                    limit,
+                );
+                picked + warning
+            }
         };
         match operator_confirmation::confirm(
             self.frame,
@@ -174,7 +321,7 @@ impl Call<'_> {
         }
     }
 
-    /// Recheck a confirmed request against the current package and choices,
+    /// Recheck a checked request against the current package and choices,
     /// without saving anything. `Err(None)` means the request stopped while
     /// the choices were read.
     async fn recheck(
@@ -185,6 +332,7 @@ impl Call<'_> {
             version,
             picks,
             saved,
+            pure_withdrawal,
             ..
         }: &Checked,
         requested: &RequestedPicks<'_>,
@@ -207,6 +355,10 @@ impl Call<'_> {
         };
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
             return changed();
+        }
+        if *pure_withdrawal {
+            let change = history::change(title, saved.as_ref(), &current, picks, None);
+            return Ok((current, change));
         }
         let RequestedPicks::Options(selections) = requested else {
             // Typed text doesn't come from a changing offer. Only the package
@@ -239,7 +391,7 @@ impl Call<'_> {
         }
     }
 
-    /// Journal what came of a confirmed request, then pass it on.
+    /// Journal what came of a request that reached its commit, then pass it on.
     async fn record_result(
         &self,
         subject: Subject<'_>,
@@ -263,7 +415,7 @@ impl Call<'_> {
 
     /// Whether the request may still save: its route is open and it has not
     /// been cancelled.
-    fn live(&self) -> bool {
+    pub(super) fn live(&self) -> bool {
         let route = &self.frame.header;
         self.planes.routes.get(route.channel, route.epoch).is_some() && !self.gate.gate.stopped()
     }
@@ -301,6 +453,39 @@ impl Call<'_> {
         let row = grant_row(agent_id, current, checked.picks.clone());
         let ability = row.ability.clone();
         let catalog = crate::ability_catalog::catalog(self.planes.catalog.as_deref(), &ability)?;
+        #[cfg(any(test, organizer_changes_reviewed))]
+        {
+            let captured =
+                store.capture_settings_save([(row.clone(), stamp, checked.organizer.as_ref())]);
+            if let Some(captured) = captured {
+                // These abilities are built in, so there is no installation
+                // to verify.
+                let save = store.commit_settings_save(captured, || self.live(), |_| true, None)?;
+                return match save {
+                    Some(SettingsSave::Saved(saved)) => {
+                        let saved = Saved::from(saved);
+                        history::report_save(
+                            self.planes,
+                            self.facts,
+                            agent_id,
+                            [(&*ability, history)],
+                            self.pressed_at,
+                        );
+                        for row in &saved.rows {
+                            self.planes.calls.events.ability_access_changed(row.clone());
+                        }
+                        let result = granted(json!({}), saved.changes.first().copied().flatten());
+                        Ok(saved
+                            .unconfirmed()
+                            .await
+                            .or_else(|| Some(json!({"result": result}))))
+                    }
+                    _ if !self.live() => Ok(None),
+                    Some(SettingsSave::Unconfirmed) => Ok(Some(organizer::unconfirmed_save())),
+                    None => Ok(Some(why::changed())),
+                };
+            }
+        }
         let _commit = catalog.map(Reconciler::serving).transpose()?;
         let mut refused = None;
         let committed = store.commit_settings_grant(row, stamp, || {
@@ -331,7 +516,7 @@ impl Call<'_> {
                 let state = change.state.as_str();
                 if let (Some(catalog), Some(identity)) = (catalog, identity) {
                     // The row is saved, so a failed marker write must not be reported as unsaved.
-                    let _ = catalog.granted(agent_id, identity);
+                    let _ = catalog.granted(&agent_id, identity);
                 }
                 self.planes.calls.events.ability_access_changed(change);
                 self.ask_for_mail(&checked.picks);
@@ -351,7 +536,7 @@ impl Call<'_> {
         request: GrantParams<'_>,
         identity: Option<&CatalogIdentity>,
     ) -> Result<Option<Value>, StoreError> {
-        let checked = match self.check(package, row, &request).await {
+        let checked = match self.check(store, package, row, &request).await {
             Ok(checked) => checked,
             Err(reply) => return Ok(reply),
         };
@@ -363,9 +548,13 @@ impl Call<'_> {
             agent_id,
             abilities: &[&ability],
         };
-        let named = Named::new(title(package), &checked.picks);
-        if let Err(reply) = self.confirm(subject, &[named], &checked.chosen).await {
-            return Ok(reply);
+        if !checked.pure_withdrawal {
+            if let Err(reply) = self
+                .confirm(subject, &[checked.listed()], &checked.chosen)
+                .await
+            {
+                return Ok(reply);
+            }
         }
         let result = self
             .commit(store, agent_id, stamp, identity, checked, &request.picks)
@@ -377,6 +566,8 @@ impl Call<'_> {
     /// before the operator is asked, and any refusal refuses the whole request
     /// naming that item's ability. The operator approves the listed abilities
     /// together, so [`Self::commit_items`] then saves all of them or none.
+    /// Nobody is asked when every item is a pure withdrawal. Otherwise the
+    /// confirmation names all items, pure withdrawals included.
     pub(super) async fn run_items(
         &self,
         store: &AbilityGrants,
@@ -391,7 +582,10 @@ impl Call<'_> {
                     Ok(found) => found,
                     Err(reply) => return Ok(Some(naming(reply, ability))),
                 };
-            let item = match self.check(resolved.package(), snapshot.row, &grant).await {
+            let item = match self
+                .check(store, resolved.package(), snapshot.row, &grant)
+                .await
+            {
                 Ok(item) => item,
                 Err(reply) => {
                     return Ok(reply.map(|reply| {
@@ -415,23 +609,22 @@ impl Call<'_> {
             });
         }
 
-        let titles: Vec<_> = checked
-            .iter()
-            .map(|item| Named::new(title(item.resolved.package()), &item.checked.picks))
-            .collect();
+        let listed: Vec<_> = checked.iter().map(|item| item.checked.listed()).collect();
         let abilities: Vec<_> = checked.iter().map(|item| item.ability).collect();
         let subject = Subject {
             agent_id,
             abilities: &abilities,
         };
-        if let Err(reply) = self.confirm(subject, &titles, &[]).await {
-            return Ok(reply);
+        if !checked.iter().all(|item| item.checked.pure_withdrawal) {
+            if let Err(reply) = self.confirm(subject, &listed, &[]).await {
+                return Ok(reply);
+            }
         }
         let result = self.commit_items(store, agent_id, checked).await;
         self.record_result(subject, result).await
     }
 
-    /// Recheck every confirmed item, then save all their rows in one write and
+    /// Recheck every checked item, then save all their rows in one write and
     /// publish the changes in request order. Any refused item refuses the whole
     /// request, naming every refused ability, with nothing saved. `Ok(None)`
     /// means the request stopped; [`TerminalArbiter`] sends the only reply.
@@ -465,7 +658,33 @@ impl Call<'_> {
         }
         #[cfg(test)]
         self.hold_before_commit().await;
+        let saved = match self.save_items(store, agent_id, &items, grants, refusals)? {
+            Ok(saved) => saved,
+            Err(reply) => return Ok(reply),
+        };
+        history::report_save(self.planes, self.facts, agent_id, history, self.pressed_at);
+        for item in &items {
+            self.ask_for_mail(&item.checked.picks);
+        }
+        let results: Vec<_> = items
+            .iter()
+            .zip(&saved.changes)
+            .map(|(item, changes)| granted(json!({"ability": item.ability}), *changes))
+            .collect();
+        let unconfirmed = saved.unconfirmed().await;
+        Ok(unconfirmed.or_else(|| Some(json!({"result": {"items": results}}))))
+    }
 
+    /// Save the rechecked rows unless an item was refused, and publish the
+    /// changes. All locks are released on return.
+    fn save_items(
+        &self,
+        store: &AbilityGrants,
+        agent_id: &str,
+        items: &[CheckedItem<'_>],
+        grants: Vec<(GrantRow, Stamp)>,
+        mut refusals: Vec<Option<Value>>,
+    ) -> SaveResult {
         let catalogs = items
             .iter()
             .map(|item| {
@@ -484,7 +703,7 @@ impl Call<'_> {
             }
         }
         let mut live = true;
-        let committed = store.commit_settings_grants(grants, |stale| {
+        let admit = |stale: &[bool]| {
             live = self.live();
             for (refused, stale) in refusals.iter_mut().zip(stale) {
                 if *stale {
@@ -492,27 +711,51 @@ impl Call<'_> {
                 }
             }
             live && refusals.iter().all(Option::is_none)
-        });
+        };
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let captured =
+            store.capture_settings_save(grants.iter().zip(items).map(|((row, stamp), item)| {
+                (row.clone(), *stamp, item.checked.organizer.as_ref())
+            }));
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let committed = if let Some(captured) = captured {
+            match store.commit_settings_save(captured, || self.live(), admit, _commit.as_ref()) {
+                Ok(Some(SettingsSave::Saved(saved))) => Ok(Some(Saved::from(saved))),
+                Ok(Some(SettingsSave::Unconfirmed)) => {
+                    return Ok(Err(Some(organizer::unconfirmed_save())))
+                }
+                Ok(None) if !self.live() => return Ok(Err(None)),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            }
+        } else {
+            store
+                .commit_settings_grants(grants, admit)
+                .map(|result| result.map(Saved::plain))
+        };
+        #[cfg(not(any(test, organizer_changes_reviewed)))]
+        let committed = store
+            .commit_settings_grants(grants, admit)
+            .map(|result| result.map(Saved::plain));
         if !live {
-            return Ok(None);
+            return Ok(Err(None));
         }
         let committed = match committed {
             Err(StoreError::AddressTaken { agent_id }) => {
-                return Ok(Some(mail_address::name_in_batch(mail_address::taken(
+                return Ok(Err(Some(mail_address::name_in_batch(mail_address::taken(
                     agent_id,
-                ))));
+                )))));
             }
             other => other?,
         };
-        let Some(changes) = committed else {
+        let Some(saved) = committed else {
             let refused = items
                 .iter()
                 .zip(refusals)
                 .filter_map(|(item, refused)| Some((item.ability, refused?)))
                 .collect();
-            return Ok(Some(refused_items(refused)));
+            return Ok(Err(Some(refused_items(refused))));
         };
-        history::report_save(self.planes, self.facts, agent_id, history, self.pressed_at);
         if let Some(reconciler) = reconciler {
             let identities: Vec<_> = items.iter().filter_map(CheckedItem::identity).collect();
             // The rows are already saved, and a marker has no effect while its
@@ -521,16 +764,14 @@ impl Call<'_> {
             let _ = reconciler.granted_all(agent_id, &identities);
         }
         // One queue entry, so a full queue can't announce only part of the save.
-        self.planes.calls.events.ability_access_batch(&changes);
-        for item in &items {
-            self.ask_for_mail(&item.checked.picks);
-        }
-        let results: Vec<_> = changes
-            .iter()
-            .map(|change| json!({"ability": change.ability, "state": change.state.as_str()}))
-            .collect();
-        Ok(Some(json!({"result": {"items": results}})))
+        self.planes.calls.events.ability_access_batch(&saved.rows);
+        Ok(Ok(saved))
     }
+}
+
+/// The refusal of picks that can't be used.
+fn invalid_picks(error: Settlement) -> Value {
+    invalid("picks", error.reason().expect("pick refusal"))
 }
 
 fn grant_row(agent_id: &str, version: AbilityVersion, picks: Picks) -> GrantRow {
@@ -577,8 +818,8 @@ fn naming(mut reply: Value, ability: &str) -> Value {
     reply
 }
 
-/// Refuse a whole confirmed request with the refusal of its first refused item,
-/// naming that item's ability. When several items were refused,
+/// Refuse a whole request at its commit with the refusal of its first refused
+/// item, naming that item's ability. When several items were refused,
 /// `detail.abilities` also lists all of their abilities in request order.
 fn refused_items(refused: Vec<(&str, Value)>) -> Value {
     let abilities: Vec<_> = refused.iter().map(|(ability, _)| *ability).collect();
@@ -601,6 +842,8 @@ struct Named<'a> {
     title: &'a str,
     all_chats: bool,
     address: Option<&'a str>,
+    changes: Option<bool>,
+    withdraws_all_changes: bool,
 }
 
 impl<'a> Named<'a> {
@@ -617,11 +860,27 @@ impl<'a> Named<'a> {
             title,
             all_chats,
             address: picks.mail_address.as_deref(),
+            changes: None,
+            withdraws_all_changes: false,
         }
     }
 }
 
 const ALL_CHATS_PICKED: &str = " (all chats)";
+
+fn needs_complete_summary(titles: &[Named<'_>]) -> bool {
+    titles
+        .iter()
+        .any(|item| item.changes == Some(true) || item.withdraws_all_changes)
+}
+
+fn items_that_fit(titles: &[Named<'_>], name: Option<&str>) -> usize {
+    (1..=titles.len())
+        .take_while(|&count| {
+            named_summary(&titles[..count], name).chars().count() <= CONFIRM_SUMMARY_LIMIT
+        })
+        .count()
+}
 
 /// The confirmation summary. It names every ability while the names fit: "Turn on
 /// Calendar, Contacts and Reminders for Lin". Otherwise it says how many there
@@ -631,7 +890,7 @@ const ALL_CHATS_PICKED: &str = " (all chats)";
 fn summary(titles: &[Named<'_>], name: Option<&str>) -> String {
     let fits = |summary: &String| summary.chars().count() <= CONFIRM_SUMMARY_LIMIT;
     let named = named_summary(titles, name);
-    if titles.len() < 2 || fits(&named) {
+    if titles.len() < 2 || fits(&named) || needs_complete_summary(titles) {
         return named;
     }
     let count = format!("{} abilities", titles.len());
@@ -654,21 +913,31 @@ fn named_summary(titles: &[Named<'_>], name: Option<&str>) -> String {
             ""
         }
     };
-    if let [named] = titles {
-        return card_text::summary(named.title, name) + note(named);
-    }
-    let titles: Vec<_> = titles
-        .iter()
-        .map(|named| match named.address {
-            Some(address) => mail_address::batch_title(named.title, address),
-            None => format!("{}{}", named.title, note(named)),
-        })
-        .collect();
-    let listed = match titles.as_slice() {
-        [] => String::new(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    let title = |item: &Named<'_>| match (item.address, item.changes) {
+        (Some(address), _) => mail_address::batch_title(item.title, address),
+        (_, Some(changes)) => organizer_wording::title_with_access(item.title, changes),
+        (_, None) => item.title.into(),
     };
-    card_text::summary(&listed, name)
+    let mut summary = if let [item] = titles {
+        card_text::summary(&title(item), name) + note(item)
+    } else {
+        let titles: Vec<_> = titles.iter().map(|item| title(item) + note(item)).collect();
+        let listed = match titles.as_slice() {
+            [] => String::new(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        card_text::summary(&listed, name)
+    };
+    summary.push_str(changes_warning(titles));
+    summary
+}
+
+fn changes_warning(titles: &[Named<'_>]) -> &'static str {
+    if titles.iter().any(|item| item.withdraws_all_changes) {
+        organizer_wording::ALL_CHANGES_OFF
+    } else {
+        ""
+    }
 }
 
 #[cfg(test)]
@@ -684,6 +953,8 @@ mod tests {
             .iter()
             .map(|title| Named {
                 title,
+                changes: None,
+                withdraws_all_changes: false,
                 all_chats: false,
                 address: None,
             })
@@ -692,16 +963,16 @@ mod tests {
 
     #[test]
     fn a_summary_says_when_every_chat_was_picked() {
+        let calendar = plain(&["Calendar"])[0];
         let messages = Named {
             title: "Messages",
             all_chats: true,
-            address: None,
+            ..calendar
         };
         assert_eq!(
             super::summary(&[messages], Some("Lin")),
             "Turn on Messages for Lin (all chats)"
         );
-        let calendar = plain(&["Calendar"])[0];
         assert_eq!(
             super::summary(&[calendar, messages, calendar], Some("Lin")),
             "Turn on Calendar, Messages (all chats) and Calendar for Lin"
@@ -747,5 +1018,49 @@ mod tests {
         // Nothing stands in for the name of a single ability.
         let one = summary(&["x".repeat(200).as_str()], None);
         assert!(one.chars().count() > CONFIRM_SUMMARY_LIMIT);
+    }
+
+    #[test]
+    fn a_summary_says_what_each_fonso_can_do_and_never_drops_the_notice() {
+        let item = |title, changes, withdraws_all_changes| Named {
+            all_chats: false,
+            title,
+            changes,
+            withdraws_all_changes,
+            address: None,
+        };
+        assert_eq!(
+            super::summary(
+                &[
+                    item("Calendar", Some(true), false),
+                    item("Notes", None, false),
+                    item("Reminders", Some(false), false),
+                ],
+                Some("Lin")
+            ),
+            "Turn on Calendar (read and change), Notes and Reminders (read only) for Lin"
+        );
+        let all = ["Calendar", "Contacts", "Reminders"].map(|title| item(title, Some(true), true));
+        let longest = super::summary(&all, None);
+        assert!(
+            longest.ends_with(organizer_wording::ALL_CHANGES_OFF),
+            "{longest}"
+        );
+        assert_eq!(items_that_fit(&all, None), 3);
+        // The notice counts from the first item that causes it.
+        let title = "y".repeat(CONFIRM_SUMMARY_LIMIT - "Turn on  for Lin".len());
+        let items = [
+            item(title.as_str(), None, false),
+            item("Calendar", Some(false), true),
+        ];
+        assert_eq!(items_that_fit(&items, Some("Lin")), 1);
+        let title = "y".repeat(
+            CONFIRM_SUMMARY_LIMIT
+                - "Turn on  and Calendar (read only) for Lin".len()
+                - organizer_wording::ALL_CHANGES_OFF.len(),
+        );
+        let items = [item(title.as_str(), None, false), items[1]];
+        assert_eq!(items_that_fit(&items, Some("Lin")), 2);
+        assert_eq!(items_that_fit(&items, Some("Lina")), 1);
     }
 }

@@ -72,6 +72,13 @@
       "reason": "Unsent history reports describe permissions removed on this computer and must not be sent from a different one after a restore.",
       "mechanism": "filetree",
       "path": "removal-reports"
+    },
+    {
+      "entry_id": "cerebellum/ability-changes",
+      "class": "device-local",
+      "reason": "Organizer change opt-ins and standing approvals belong to this computer and must not be restored on another computer.",
+      "mechanism": "filetree",
+      "path": "ability-changes"
     }
   ]
 }

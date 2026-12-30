@@ -21,6 +21,10 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
         {
             known.extend(agents);
         }
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if let Some(store) = &management.abilities.ability_grants {
+            known.extend(store.agents_with_changes());
+        }
         if let Ok(Some(catalog)) = crate::ability_catalog::installations(planes.catalog.as_deref())
         {
             known.extend(catalog.agents_with_markers().unwrap_or_default());
@@ -49,6 +53,11 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
 /// others from being cleared.
 pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) -> bool {
     let management = &planes.management;
+    // Drop standing approvals first; an interrupted deletion then leaves at
+    // most a read grant that the next start can still find and remove.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    let (changes, started_changes) =
+        block_in_place_if_supported(|| remove_changes(planes, agent, counts));
     let grants = management
         .agent_grants()
         .remove_agent(agent, counts)
@@ -83,7 +92,36 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
     };
     // Perhaps no later call removes the text of an earlier email.
     management.abilities.email_rules.leftovers.try_now();
-    grants && abilities && rules
+    let removed = grants && abilities && rules;
+    #[cfg(any(test, organizer_changes_reviewed))]
+    let removed = {
+        // Like an email: a change that the helper already has can't be stopped.
+        if let Some(started_changes) = started_changes {
+            let _ = started_changes.wait().await;
+        }
+        removed && changes
+    };
+    removed
+}
+
+/// The opt-ins to changes in Calendar, Contacts and Reminders with their
+/// standing approvals. Returns whether they are durably gone, and the changes
+/// that were already handed to the helper.
+#[cfg(any(test, organizer_changes_reviewed))]
+fn remove_changes(
+    planes: &Planes,
+    agent: &str,
+    counts: &mut Counts,
+) -> (bool, Option<crate::ability_grants::organizer::ChangeDrain>) {
+    let Some(store) = &planes.management.abilities.ability_grants else {
+        return (true, None);
+    };
+    let (removed, started) = store.delete_agent_changes(agent);
+    if let Some((opt_ins, rules)) = removed {
+        counts.add("change_opt_ins", opt_ins);
+        counts.add("change_approvals", rules);
+    }
+    (removed.is_some(), Some(started))
 }
 
 /// An email or draft that was already handed to Apple Mail can't be taken back.

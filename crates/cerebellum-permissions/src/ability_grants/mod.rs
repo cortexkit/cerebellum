@@ -6,10 +6,16 @@ mod catalog;
 mod coverage;
 mod deleted;
 pub mod invocation;
+#[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+pub mod organizer;
 mod publication;
 mod removal;
 mod row;
 mod scope_keys;
+#[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+pub mod settings_save;
+#[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+pub mod standing_rules;
 mod storage;
 pub mod turn_on;
 
@@ -46,6 +52,12 @@ use storage::Filesystem;
 use cerebellum_core::file_replace::ReplaceError;
 
 pub const STORE_FILE: &str = "ability-grants.json";
+
+pub const ABILITY_CHANGES_FORMAT: cerebellum_core::format_floor::DurableFormat =
+    cerebellum_core::format_floor::DurableFormat::new(
+        cerebellum_core::format_floor::ABILITY_CHANGES_TREE,
+        1,
+    );
 
 /// Validate a snapshot with the store's own strict decoder without opening it.
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
@@ -178,6 +190,10 @@ pub struct AbilityGrants {
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
     _production: Option<ProductionOwner<'static>>,
     catalog: OnceLock<Option<Weak<crate::ability_catalog::reconcile::Reconciler>>>,
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    organizer_changes: Option<std::sync::Arc<crate::ability_changes::store::Store>>,
+    #[cfg(any(test, permission_fixtures))]
+    pub(crate) settings_save_probe: settings_save::Probe,
 }
 
 static PRODUCTION_OPEN: AtomicBool = AtomicBool::new(false);
@@ -227,6 +243,10 @@ impl AbilityGrants {
             filings: Mutex::default(),
             _production: None,
             catalog: OnceLock::new(),
+            #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+            organizer_changes: None,
+            #[cfg(any(test, permission_fixtures))]
+            settings_save_probe: Default::default(),
         }
     }
 
@@ -240,7 +260,99 @@ impl AbilityGrants {
             filings: Mutex::default(),
             _production: Some(owner),
             catalog: OnceLock::new(),
+            #[cfg(organizer_changes_reviewed)]
+            organizer_changes: cerebellum_core::platform_dirs::data_home()
+                .map(|home| Arc::new(crate::ability_changes::store::Store::open(&home))),
+            #[cfg(all(not(organizer_changes_reviewed), any(test, permission_fixtures)))]
+            organizer_changes: None,
+            #[cfg(any(test, permission_fixtures))]
+            settings_save_probe: Default::default(),
         })
+    }
+
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    pub(crate) fn has_machine_identity(&self) -> bool {
+        self.machine_uuid.is_some()
+    }
+
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    pub(crate) fn with_organizer_changes(
+        mut self,
+        store: Option<std::sync::Arc<crate::ability_changes::store::Store>>,
+    ) -> Self {
+        self.organizer_changes = store;
+        self
+    }
+
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    fn organizer_ability(
+        &self,
+        name: &str,
+    ) -> Option<crate::ability_changes::image::StoredAbility> {
+        (self.has_machine_identity() && self.has_organizer())
+            .then(|| crate::ability_changes::image::StoredAbility::for_grant(name))
+            .flatten()
+    }
+
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    fn has_organizer(&self) -> bool {
+        // A production build with organizer changes must fail closed even if
+        // its change store is missing. Synthetic stores enable changes only
+        // when a fixture binds that store.
+        (cfg!(organizer_changes_reviewed) && self._production.is_some())
+            || self.organizer_changes.is_some()
+    }
+
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    fn reject_unguarded_organizer_write(&self, ability: &str) -> Result<(), StoreError> {
+        if self.organizer_ability(ability).is_some() {
+            return Err(Self::unguarded_organizer_write());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    fn unguarded_organizer_write() -> StoreError {
+        StoreError::Write(io::Error::other(
+            "organizer grant replacement requires a locked changes store",
+        ))
+    }
+
+    /// Whether this computer can change items of this ability. Always false in
+    /// a build that doesn't include the change operations.
+    pub fn supports_changes(&self, _ability: &str) -> bool {
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        return self.organizer_changes_supported(_ability);
+        #[cfg(not(any(test, permission_fixtures, organizer_changes_reviewed)))]
+        false
+    }
+
+    /// Whether a confirmation has to say if the Fonso can only read this
+    /// ability or can also make changes. That holds for Calendar, Contacts and
+    /// Reminders in every build that includes the change operations, also on a
+    /// computer that doesn't support changes.
+    pub fn confirmation_states_changes(&self, _ability: &str) -> bool {
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        return self.is_organizer(_ability);
+        #[cfg(not(any(test, permission_fixtures, organizer_changes_reviewed)))]
+        false
+    }
+
+    /// [`Self::rows_for_agent`], with whether changes are on for each row. A
+    /// stopped request may read the change store but not repair it.
+    pub fn rows_with_changes(
+        &self,
+        agent_id: &str,
+        _request_live: impl Fn() -> bool,
+    ) -> Result<Vec<(GrantRow, bool)>, StoreError> {
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        return self.rows_and_opt_ins(agent_id, _request_live);
+        #[cfg(not(any(test, permission_fixtures, organizer_changes_reviewed)))]
+        Ok(self
+            .rows_for_agent(agent_id)?
+            .into_iter()
+            .map(|row| (row, false))
+            .collect())
     }
 
     /// Open against an explicit data home. The store does not touch the file
@@ -258,6 +370,10 @@ impl AbilityGrants {
             filings: Mutex::default(),
             _production: None,
             catalog: OnceLock::new(),
+            #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+            organizer_changes: None,
+            #[cfg(any(test, permission_fixtures))]
+            settings_save_probe: Default::default(),
         }
     }
 
@@ -466,6 +582,8 @@ impl AbilityGrants {
         row: GrantRow,
         expected: Stamp,
     ) -> Result<Option<CommittedChange>, StoreError> {
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        self.reject_unguarded_organizer_write(&row.ability)?;
         let mut state = self.lock()?;
         self.compare_and_write_locked(&mut state, row, expected)
     }
@@ -478,6 +596,8 @@ impl AbilityGrants {
         expected: Stamp,
         live: impl FnOnce() -> bool,
     ) -> Result<GrantCommit, StoreError> {
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        self.reject_unguarded_organizer_write(&row.ability)?;
         let mut state = self.lock()?;
         self.commit_settings_grant_locked(&mut state, row, expected, live)
     }
@@ -509,6 +629,10 @@ impl AbilityGrants {
         grants: Vec<(GrantRow, Stamp)>,
         admit: impl FnOnce(&[bool]) -> bool,
     ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        for (row, _) in &grants {
+            self.reject_unguarded_organizer_write(&row.ability)?;
+        }
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
         let stale: Vec<_> = grants

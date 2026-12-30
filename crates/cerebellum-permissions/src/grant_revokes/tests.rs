@@ -206,6 +206,7 @@ impl Fixture {
 
     fn stores(&self) -> Stores<'_> {
         Stores {
+            abilities: None,
             agents: &self.agents,
             mail: &self.mail,
             computers: &self.computers,

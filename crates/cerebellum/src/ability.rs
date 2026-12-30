@@ -59,6 +59,14 @@ pub(crate) fn app_command_reviewed_with(
     command_owner(command).is_some_and(|builtin| reviewed_with(bound_keys, builtin, platform))
 }
 
+/// Whether this build may change items in Calendar, Reminders and Contacts on
+/// `platform`. The build script sets the flag only when the build names a
+/// completed security review for the readers and another for the changes.
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) const fn organizer_changes_reviewed(platform: Platform) -> bool {
+    cfg!(organizer_changes_reviewed) && matches!(platform, Platform::MacOs)
+}
+
 fn command_owner(command: AppCommand) -> Option<&'static HostBuiltin> {
     let owner = match command {
         AppCommand::MailCreateDraft | AppCommand::MailSend => MAIL_DRAFTS,
@@ -347,6 +355,15 @@ impl AbilityPlane {
 
     pub(crate) const fn offered(&self) -> &'static [Token] {
         self.offered
+    }
+
+    /// The one turn that organizer changes on this computer share. Absent on
+    /// a platform without helpers.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    pub(crate) fn change_turns(
+        &self,
+    ) -> Option<&Arc<crate::ability_helper::change_turn::ChangeTurns>> {
+        self.helpers.as_ref().map(helper::Helpers::change_turns)
     }
 
     fn os_unsupported(&self, token: Token) -> bool {

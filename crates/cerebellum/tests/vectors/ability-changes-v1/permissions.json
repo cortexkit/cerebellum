@@ -1,0 +1,117 @@
+[
+  {
+    "case": "a standing rule",
+    "reply": {
+      "grants": [
+        {
+          "agent_id": "settings-agent",
+          "granted_at_ms": 10,
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "change-rule-0000000000000000000000000000000000000000000000000000000000000001",
+          "module": "cerebellum",
+          "scope": "ability_change",
+          "scope_label": "The calendar “A calendar” (An account)",
+          "subject_label": "Edit events"
+        }
+      ]
+    },
+    "request": {
+      "method": "permissions.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    }
+  },
+  {
+    "case": "a rule is removed",
+    "reply": {
+      "outcome": "revoked"
+    },
+    "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "change-rule-0000000000000000000000000000000000000000000000000000000000000001"
+      }
+    }
+  },
+  {
+    "case": "the same removal again",
+    "reply": {
+      "outcome": "not_found"
+    },
+    "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "change-rule-0000000000000000000000000000000000000000000000000000000000000001"
+      }
+    }
+  },
+  {
+    "case": "the rules can't be read",
+    "reply": {
+      "grants": [],
+      "incomplete": true
+    },
+    "request": {
+      "method": "permissions.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    }
+  },
+  {
+    "case": "a removal turns all changes off",
+    "reply": {
+      "message": "The saved approvals couldn't be read, so no Fonso on this computer can change Calendar, Contacts or Reminders now. You can turn it on again for each.",
+      "outcome": "revoked"
+    },
+    "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "change-rule-0000000000000000000000000000000000000000000000000000000000000001"
+      }
+    }
+  },
+  {
+    "case": "a removal while a change it covers is running",
+    "reply": {
+      "message": "The permission is updated, but one change already handed over to Calendar, Contacts or Reminders may still be saved.",
+      "outcome": "save_unconfirmed"
+    },
+    "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "change-rule-0000000000000000000000000000000000000000000000000000000000000001"
+      }
+    }
+  },
+  {
+    "case": "the list until that change ends",
+    "reply": {
+      "grants": [
+        {
+          "agent_id": "settings-agent",
+          "granted_at_ms": 10,
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "change-rule-0000000000000000000000000000000000000000000000000000000000000001",
+          "module": "cerebellum",
+          "scope": "ability_change",
+          "scope_label": "The calendar “A calendar” (An account)",
+          "subject_label": "Edit events"
+        }
+      ]
+    },
+    "request": {
+      "method": "permissions.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    }
+  }
+]

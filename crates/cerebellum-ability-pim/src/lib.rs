@@ -18,13 +18,30 @@ use cerebellum_ability::{
 };
 use cerebellum_macos::{
     ability_store::{
-        event_date_bounds, AccessCompletion, CalendarReading, ContactReading, ContactsStore,
-        ContainerReading, DueDateComponents, EventReading, EventStore, GroupReading,
-        LabeledValue as LabeledReading, ReminderReading,
+        event_date_bounds, AccessCompletion, CalendarReading, ContactReading, ContainerReading,
+        DueDateComponents, EventReading, GroupReading, LabeledValue as LabeledReading,
+        ReminderReading,
     },
     system_time_zone_name,
 };
 use serde_json::Value;
+
+use framework::{ContactsStore, EventStore};
+
+#[cfg(all(
+    organizer_changes_reviewed,
+    any(feature = "desk-probe", feature = "test-support")
+))]
+mod desk;
+mod framework;
+#[cfg(organizer_changes_reviewed)]
+mod inspect;
+#[cfg(organizer_changes_reviewed)]
+pub use inspect::readback;
+#[cfg(organizer_changes_reviewed)]
+mod revisions;
+#[cfg(feature = "test-support")]
+pub mod synthetic;
 
 type Result<T> = std::result::Result<T, ErrorCode>;
 const FAILED: ErrorCode = ErrorCode::AbilitySourceFailed;
@@ -37,7 +54,16 @@ struct Framework {
 }
 
 pub fn open_store() -> impl Store {
-    PimStore(Framework::default())
+    let store = PimStore(Framework::default());
+    // Tests of the shipped helper use this function too. A test that wants the
+    // confined store asks for it with `World::open_desk_store`.
+    #[cfg(all(
+        organizer_changes_reviewed,
+        feature = "desk-probe",
+        not(feature = "test-support")
+    ))]
+    let store = desk::Confined::new(store);
+    store
 }
 
 trait PimFramework: 'static {
@@ -45,6 +71,22 @@ trait PimFramework: 'static {
     fn contacts_store(&mut self) -> &impl ContactSource;
     fn authorization_status(&self, token: Token) -> Option<isize>;
     fn request_access(&mut self, token: Token) -> Result<AccessCompletion>;
+
+    #[cfg(organizer_changes_reviewed)]
+    fn inspect(
+        &self,
+        change: &cerebellum_ability::changes::Change,
+        scope: &BoundScope,
+    ) -> inspect::InspectResult<cerebellum_ability::helper_server::pim_changes::Inspection>;
+
+    #[cfg(organizer_changes_reviewed)]
+    fn apply(
+        &self,
+        change: &cerebellum_ability::changes::Change,
+        scope: &BoundScope,
+        args: &cerebellum_ability::helper_server::pim_changes::ApplyArgs,
+        deadline: Instant,
+    ) -> cerebellum_ability::helper_server::pim_changes::ApplyReply;
 }
 
 impl Framework {
@@ -64,6 +106,26 @@ impl PimFramework for Framework {
 
     fn contacts_store(&mut self) -> &impl ContactSource {
         self.open_contacts()
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn inspect(
+        &self,
+        change: &cerebellum_ability::changes::Change,
+        scope: &BoundScope,
+    ) -> inspect::InspectResult<cerebellum_ability::helper_server::pim_changes::Inspection> {
+        inspect::open_and_inspect(change, scope)
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn apply(
+        &self,
+        change: &cerebellum_ability::changes::Change,
+        scope: &BoundScope,
+        args: &cerebellum_ability::helper_server::pim_changes::ApplyArgs,
+        deadline: Instant,
+    ) -> cerebellum_ability::helper_server::pim_changes::ApplyReply {
+        inspect::apply::open_and_apply(change, scope, args, deadline)
     }
 
     fn authorization_status(&self, token: Token) -> Option<isize> {
@@ -99,6 +161,27 @@ fn permission(framework: &impl PimFramework, token: Token) -> PermissionStatus {
 }
 
 impl<F: PimFramework> Store for PimStore<F> {
+    #[cfg(organizer_changes_reviewed)]
+    const SUPPORTS_CHANGES: bool = true;
+
+    #[cfg(organizer_changes_reviewed)]
+    fn inspect(
+        &mut self,
+        request: cerebellum_ability::helper_server::pim_changes::PimChangeRequest,
+        _: Instant,
+    ) -> cerebellum_ability::helper_server::pim_changes::InspectReply {
+        inspect::request(&self.0, request)
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn apply(
+        &mut self,
+        request: cerebellum_ability::helper_server::pim_changes::PimChangeRequest,
+        deadline: Instant,
+    ) -> cerebellum_ability::helper_server::pim_changes::ApplyReply {
+        inspect::apply::request(&self.0, request, deadline)
+    }
+
     fn status(&mut self, tokens: &[Token], _: Instant) -> Result<Vec<TokenStatus>> {
         Ok(tokens
             .iter()
@@ -188,6 +271,16 @@ impl<F: PimFramework> Store for PimStore<F> {
                 }
                 let (min, max) = event_date_bounds();
                 let bounds = (unix_ms(min).ok_or(FAILED)?, unix_ms(max).ok_or(FAILED)?);
+                #[cfg(organizer_changes_reviewed)]
+                {
+                    revisions::event_reply(op, &args, &scope, zone, bounds, |from, to| {
+                        calendars
+                            .iter()
+                            .flat_map(move |(_, c)| c.occurrences_for_revision(from, to))
+                            .collect()
+                    })
+                }
+                #[cfg(not(organizer_changes_reviewed))]
                 event_call(op, &args, &scope, zone, bounds, |from, to| {
                     calendars
                         .iter()
@@ -195,13 +288,10 @@ impl<F: PimFramework> Store for PimStore<F> {
                 })
             }
             Token::Reminders => {
+                let store = self.0.event_store();
                 let lists = bound_calendars(
                     &scope,
-                    self.0
-                        .event_store()
-                        .reminder_lists()
-                        .into_iter()
-                        .map(|c| (c.reading(), c)),
+                    store.reminder_lists().into_iter().map(|c| (c.reading(), c)),
                 )?;
                 let zone = system_zone()?;
                 if op == "lists.list" {
@@ -211,6 +301,13 @@ impl<F: PimFramework> Store for PimStore<F> {
                 for (_, list) in lists {
                     readings.extend(list.reminders().map_err(|_| FAILED)?.ok_or(FAILED)?);
                 }
+                #[cfg(organizer_changes_reviewed)]
+                {
+                    revisions::reminder_reply(op, &args, &scope, zone, readings, |id| {
+                        store.reminder_details(id)
+                    })
+                }
+                #[cfg(not(organizer_changes_reviewed))]
                 reminder_call(op, &args, &scope, zone, readings)
             }
             Token::Contacts => contact_call(self.0.contacts_store(), op, &args, &scope),
@@ -257,6 +354,14 @@ trait ContactSource {
         container: &ContactContainer,
         only: Option<&str>,
     ) -> Result<Vec<ContactReading>>;
+    #[cfg(organizer_changes_reviewed)]
+    fn member_ids(
+        &self,
+        place: cerebellum_macos::ability_store::MembershipPlace<'_>,
+    ) -> Result<Vec<String>>;
+    #[cfg(organizer_changes_reviewed)]
+    fn details(&self, ids: &[&str])
+        -> Result<Vec<cerebellum_macos::ability_store::ContactDetails>>;
 }
 
 impl ContactSource for ContactsStore {
@@ -284,6 +389,22 @@ impl ContactSource for ContactsStore {
             }
         }
         .map_err(|_| FAILED)
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn member_ids(
+        &self,
+        place: cerebellum_macos::ability_store::MembershipPlace<'_>,
+    ) -> Result<Vec<String>> {
+        self.member_ids(place).map_err(|_| FAILED)
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn details(
+        &self,
+        ids: &[&str],
+    ) -> Result<Vec<cerebellum_macos::ability_store::ContactDetails>> {
+        self.contact_details(ids).map_err(|_| FAILED)
     }
 }
 
@@ -356,6 +477,8 @@ fn contact_call(
     let mut available: BTreeMap<_, _> = contact_containers(source)?
         .map(|container| (container.id(), container))
         .collect();
+    #[cfg(organizer_changes_reviewed)]
+    let place_ids = available.keys().cloned().collect::<Vec<_>>();
     let bound = scope
         .ids()
         .iter()
@@ -396,11 +519,15 @@ fn contact_call(
         }
     }
 
-    if let Some(id) = only_id {
-        get_item(scope, contacts.remove(id).map(Item::Contact))
-    } else {
-        item_page(op, args, scope, contacts.into_values().map(Item::Contact))
+    let items = contacts.into_values().map(Item::Contact).collect();
+    #[cfg(organizer_changes_reviewed)]
+    {
+        revisions::reply(op, args, scope, items, |page| {
+            revisions::contact_revisions(source, &place_ids, scope, page)
+        })
     }
+    #[cfg(not(organizer_changes_reviewed))]
+    item_reply(op, args, scope, items)
 }
 
 fn calendar_choice(calendar: CalendarReading) -> ScopeChoice {
@@ -468,6 +595,21 @@ fn item_page(
     serde_json::to_value(page).map_err(|_| FAILED)
 }
 
+#[cfg(any(test, not(organizer_changes_reviewed)))]
+fn item_reply(
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    items: Vec<Item>,
+) -> Result<Value> {
+    if args.as_json()["id"].is_string() {
+        get_item(scope, items.into_iter().next())
+    } else {
+        item_page(op, args, scope, items)
+    }
+}
+
+#[cfg(any(test, not(organizer_changes_reviewed)))]
 fn get_item(scope: &BoundScope, item: Option<Item>) -> Result<Value> {
     let item = scoped_get(scope, item.map(TaggedItem::from_item))
         .map_err(|_| FAILED)?
@@ -535,21 +677,28 @@ fn project_event(
         ..Event::default()
     };
     if event.all_day {
-        item.start_date = Some(zone.date_at_ms(start_ms).map_err(|_| FAILED)?.to_string());
-        // EventKit's end can be inside the last day or exactly at the following
-        // midnight. Convert the last occupied instant, then advance a civil day.
-        let last_ms = end_ms.saturating_sub(1).max(start_ms);
-        let end = zone
-            .date_at_ms(last_ms)
-            .map_err(|_| FAILED)?
-            .succ_opt()
-            .ok_or(FAILED)?;
+        let (start, end) = event_dates(zone, start_ms, end_ms)?;
+        item.start_date = Some(start.to_string());
         item.end_date = Some(end.to_string());
     }
     zone.normalize_event(&mut item).map_err(|_| FAILED)?;
     Ok(Item::Event(item))
 }
 
+fn event_dates(zone: SourceTimeZone, start_ms: i64, end_ms: i64) -> Result<(NaiveDate, NaiveDate)> {
+    let start = zone.date_at_ms(start_ms).map_err(|_| FAILED)?;
+    // EventKit's end can be inside the last day or exactly at the following
+    // midnight. Convert the last occupied instant, then advance a civil day.
+    let last_ms = end_ms.saturating_sub(1).max(start_ms);
+    let end = zone
+        .date_at_ms(last_ms)
+        .map_err(|_| FAILED)?
+        .succ_opt()
+        .ok_or(FAILED)?;
+    Ok((start, end))
+}
+
+#[cfg(any(test, not(organizer_changes_reviewed)))]
 fn event_call<I: Iterator<Item = EventReading>>(
     op: &str,
     args: &ValidatedArgs,
@@ -558,6 +707,22 @@ fn event_call<I: Iterator<Item = EventReading>>(
     bounds: (i64, i64),
     query: impl FnOnce(i64, i64) -> I,
 ) -> Result<Value> {
+    let (items, omitted) = event_items(op, args, scope, zone, bounds, query)?;
+    let mut reply = item_reply(op, args, scope, items)?;
+    if omitted != 0 {
+        reply["omitted"] = serde_json::json!(omitted);
+    }
+    Ok(reply)
+}
+
+fn event_items<I: Iterator<Item = EventReading>>(
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    zone: SourceTimeZone,
+    bounds: (i64, i64),
+    query: impl FnOnce(i64, i64) -> I,
+) -> Result<(Vec<Item>, usize)> {
     if op == "events.get" {
         let id = args.as_json()["id"].as_str().ok_or(FAILED)?;
         let (series, original) = parse_occurrence_id(id).map_err(|_| NOT_FOUND)?;
@@ -578,10 +743,10 @@ fn event_call<I: Iterator<Item = EventReading>>(
                 .take()
                 .filter(|id| scope.contains(id))
             {
-                return get_item(
-                    scope,
-                    Some(project_event(event, zone, calendar, id.to_owned())?),
-                );
+                return Ok((
+                    vec![project_event(event, zone, calendar, id.to_owned())?],
+                    0,
+                ));
             }
         }
         return Err(NOT_FOUND);
@@ -607,14 +772,10 @@ fn event_call<I: Iterator<Item = EventReading>>(
             items.push(project_event(event, zone, calendar, id)?);
         }
     }
-    let mut page = item_page(op, args, scope, items)?;
-    if omitted != 0 {
-        page["omitted"] = serde_json::json!(omitted);
-    }
-    Ok(page)
+    Ok((items, omitted))
 }
 
-fn reminder_due(due: DueDateComponents) -> Result<ReminderDue> {
+fn reminder_due(due: &DueDateComponents) -> Result<ReminderDue> {
     fn number(component: Option<isize>) -> Result<u32> {
         component.unwrap_or(0).try_into().map_err(|_| FAILED)
     }
@@ -634,9 +795,9 @@ fn reminder_due(due: DueDateComponents) -> Result<ReminderDue> {
             number(due.nanosecond)?,
         )
         .ok_or(FAILED)?;
-    match due.time_zone {
+    match &due.time_zone {
         Some(name) => {
-            let explicit = SourceTimeZone::from_iana_name(Some(&name)).map_err(|_| FAILED)?;
+            let explicit = SourceTimeZone::from_iana_name(Some(name)).map_err(|_| FAILED)?;
             Ok(ReminderDue::InstantMs(
                 explicit.local_datetime_ms(local).map_err(|_| FAILED)?,
             ))
@@ -646,7 +807,7 @@ fn reminder_due(due: DueDateComponents) -> Result<ReminderDue> {
 }
 
 fn project_reminder(reading: ReminderReading, zone: SourceTimeZone, list: String) -> Result<Item> {
-    let due = reading.due.map(reminder_due).transpose()?;
+    let due = reading.due.as_ref().map(reminder_due).transpose()?;
     Ok(Item::Reminder(Reminder {
         id: reading.identifier,
         list,
@@ -659,6 +820,7 @@ fn project_reminder(reading: ReminderReading, zone: SourceTimeZone, list: String
     }))
 }
 
+#[cfg(any(test, not(organizer_changes_reviewed)))]
 fn reminder_call(
     op: &str,
     args: &ValidatedArgs,
@@ -666,6 +828,20 @@ fn reminder_call(
     zone: SourceTimeZone,
     readings: impl IntoIterator<Item = ReminderReading>,
 ) -> Result<Value> {
+    item_reply(
+        op,
+        args,
+        scope,
+        reminder_items(args, scope, zone, readings)?,
+    )
+}
+
+fn reminder_items(
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    zone: SourceTimeZone,
+    readings: impl IntoIterator<Item = ReminderReading>,
+) -> Result<Vec<Item>> {
     let requested = args.as_json().get("id").and_then(Value::as_str);
     let mut items = Vec::new();
     for mut reading in readings {
@@ -678,7 +854,7 @@ fn reminder_call(
         };
         if let Some(id) = requested {
             if reading.identifier == id {
-                return get_item(scope, Some(project_reminder(reading, zone, list)?));
+                return Ok(vec![project_reminder(reading, zone, list)?]);
             }
         } else if args.include_completed() || !reading.completed {
             items.push(project_reminder(reading, zone, list)?);
@@ -687,7 +863,7 @@ fn reminder_call(
     if requested.is_some() {
         Err(NOT_FOUND)
     } else {
-        item_page(op, args, scope, items)
+        Ok(items)
     }
 }
 
@@ -812,6 +988,22 @@ mod contacts_setup_tests {
             self.converted.fetch_add(records.len(), Ordering::Relaxed);
             Ok(records)
         }
+
+        #[cfg(organizer_changes_reviewed)]
+        fn member_ids(
+            &self,
+            _: cerebellum_macos::ability_store::MembershipPlace<'_>,
+        ) -> Result<Vec<String>> {
+            Err(FAILED)
+        }
+
+        #[cfg(organizer_changes_reviewed)]
+        fn details(
+            &self,
+            _: &[&str],
+        ) -> Result<Vec<cerebellum_macos::ability_store::ContactDetails>> {
+            Err(FAILED)
+        }
     }
 
     struct FixtureFramework {
@@ -844,6 +1036,27 @@ mod contacts_setup_tests {
     }
 
     impl PimFramework for FixtureFramework {
+        #[cfg(organizer_changes_reviewed)]
+        fn inspect(
+            &self,
+            _: &cerebellum_ability::changes::Change,
+            _: &BoundScope,
+        ) -> super::inspect::InspectResult<cerebellum_ability::helper_server::pim_changes::Inspection>
+        {
+            panic!("the reader fixture does not inspect organizer changes")
+        }
+
+        #[cfg(organizer_changes_reviewed)]
+        fn apply(
+            &self,
+            _: &cerebellum_ability::changes::Change,
+            _: &BoundScope,
+            _: &cerebellum_ability::helper_server::pim_changes::ApplyArgs,
+            _: Instant,
+        ) -> cerebellum_ability::helper_server::pim_changes::ApplyReply {
+            panic!("the reader fixture does not apply organizer changes")
+        }
+
         fn event_store(&mut self) -> &EventStore {
             panic!("synthetic tests must not open EventKit")
         }
@@ -907,7 +1120,10 @@ mod contacts_setup_tests {
     }
 
     fn send(client: &mut UnixStream, request: Request) {
-        let body = serde_json::to_vec(&request).unwrap();
+        send_body(client, serde_json::to_vec(&request).unwrap());
+    }
+
+    fn send_body(client: &mut UnixStream, body: Vec<u8>) {
         client
             .write_all(&(body.len() as u32).to_be_bytes())
             .unwrap();
@@ -920,6 +1136,68 @@ mod contacts_setup_tests {
         let mut body = vec![0; u32::from_be_bytes(length) as usize];
         client.read_exact(&mut body).unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    fn change_frame(method: &str) -> Vec<u8> {
+        let input = json!({"list":"picked", "id":"task", "revision":"seen"});
+        let mut frame = json!({
+            "method": method, "token": Token::Reminders, "op": "reminders.delete",
+            "args": input, "scope": {"list":["picked"]}
+        });
+        if method == "apply" {
+            frame["args"] = json!({
+                "input": input, "expected": {"kind":"deleted"},
+                "approved": {
+                    "store": {"readable":[]},
+                    "place": {"name":"List", "account":"", "name_unique":"yes"},
+                    "subject": {"kind":"create", "destination":"reminders"}
+                }
+            });
+        }
+        serde_json::to_vec(&frame).unwrap()
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    #[test]
+    fn changes_need_a_granted_permission_and_never_prompt_for_it() {
+        for method in ["inspect", "apply"] {
+            for status in [0, 2, 4] {
+                let framework = FixtureFramework::new(status);
+                let trace = framework.contacts.trace.clone();
+                let (mut client, server) = serve(framework);
+                send_body(&mut client, change_frame(method));
+                assert_eq!(
+                    read_reply(&mut client),
+                    json!({"type":"result", "value":{
+                        "status":"refused", "code":"helper_unavailable"
+                    }})
+                );
+                drop(client);
+                server.join().unwrap();
+                assert_eq!(
+                    *trace.lock().unwrap(),
+                    [ReadOp::Authorization(Token::Reminders)]
+                );
+            }
+        }
+    }
+
+    #[cfg(not(organizer_changes_reviewed))]
+    #[test]
+    fn a_helper_built_without_the_key_ends_the_session_on_a_change_as_on_any_unknown_request() {
+        for body in [
+            change_frame("inspect"),
+            change_frame("apply"),
+            br#"{"method":"invented"}"#.to_vec(),
+        ] {
+            let framework = FixtureFramework::new(3);
+            let trace = framework.contacts.trace.clone();
+            let (mut client, server) = serve(framework);
+            send_body(&mut client, body);
+            assert_eq!(client.read(&mut [0]).unwrap(), 0);
+            server.join().unwrap();
+            assert!(trace.lock().unwrap().is_empty());
+        }
     }
 
     #[test]

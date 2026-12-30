@@ -181,6 +181,7 @@ mod module_runtime;
 pub mod network;
 mod open_app_history;
 mod open_work;
+mod organizer_wording;
 pub mod outlook_guard;
 #[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
 #[cfg_attr(test, allow(dead_code, reason = "no test watches the real Mac"))]

@@ -1,7 +1,11 @@
 //! The outer ability tool owns admission, grant lookup, and the reply.
 
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(super) mod change_replay;
 pub(crate) mod host_command;
 mod mail_address;
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) mod organizer;
 pub(crate) mod release;
 #[cfg(test)]
 mod tests;
@@ -60,14 +64,14 @@ pub(crate) type SendStored<'a> = dyn Fn(
 pub(crate) struct Services<'a> {
     pub(crate) lookup: LookupServices<'a>,
     pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) agent_data: &'a crate::agent_data::Participant,
     pub(crate) calls: &'a Arc<crate::journal::call_records::CallRecords>,
     pub(crate) cancellations: &'a crate::request_cancellations::RequestCancellations,
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
     pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
     pub(crate) mail_address: &'a Option<Arc<crate::mail_address::MailWorker>>,
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
     pub(crate) permission_setup: &'a Arc<crate::permission_setup::Signals>,
     pub(crate) routes: &'a Arc<crate::RouteBindings>,
@@ -118,6 +122,21 @@ pub struct KeptGrant {
     /// What the call had done, so that a refusal in place of its reply can say
     /// so. Set once the call finished.
     progress: Progress,
+    /// The opt-in generation, for a change to Calendar, Reminders or Contacts.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    change: Option<u64>,
+}
+
+/// What a resend of a finished ability call is answered with.
+#[cfg(any(test, organizer_changes_reviewed))]
+#[derive(Debug, PartialEq)]
+pub(super) enum Replay {
+    /// The kept reply.
+    Kept,
+    /// As if the reply of this finished change were no longer kept.
+    NotRetained,
+    /// As if no reply was recorded for this change, which may have been made.
+    OutcomeUnknown,
 }
 
 #[cfg(test)]
@@ -127,6 +146,7 @@ impl KeptGrant {
         Self {
             ability: ability.into(),
             stamp,
+            change: None,
             command: false,
             progress: Progress {
                 host_calls: 1,
@@ -141,6 +161,8 @@ impl KeptGrant {
         Self {
             ability: ability.to_owned(),
             stamp,
+            #[cfg(any(test, organizer_changes_reviewed))]
+            change: None,
             command: false,
             progress: Progress::default(),
         }
@@ -294,7 +316,8 @@ pub(super) async fn handle<'a, 'services>(
     // What a built-in ability read must not leave after its permission ended.
     // Check before the audit row is written too, so the row names the refusal.
     // An installed ability made the same check when its program finished, and
-    // every reply is checked once more as it is sent.
+    // every reply is checked once more as it is sent. The reply of a command or
+    // a change says what was done, so it must arrive even then.
     let read = matches!(&result, Ok(reply)
         if audit.grant.as_ref().is_none_or(|kept| !kept.command)
             && reply["ability"].as_str().is_some_and(reconcile::builtin));
@@ -334,7 +357,7 @@ pub(super) async fn handle<'a, 'services>(
     }
     #[cfg(test)]
     let _ = AROUND_AUDIT_ROW.try_with(|at| at(true));
-    let suppress = if audit.command.is_some() {
+    let suppress = if audit.host_work() {
         call.gate.has_chosen()
     } else {
         call.gate.stopped()
@@ -375,7 +398,7 @@ pub(super) async fn handle<'a, 'services>(
             progress: audit.progress,
             ..grant
         });
-    let key = if audit.command.is_some() {
+    let key = if audit.host_work() {
         call.ingress.key.map(str::to_owned)
     } else {
         crate::call_context::current_call_key()
@@ -562,6 +585,11 @@ impl Call<'_, '_> {
         let selected = resolved.selected();
         audit.package = package.manifest()["name"].as_str().map(str::to_owned);
         let manifest = package.manifest();
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if organizer::serves(self.planes, package, request.action) {
+            let done = Box::pin(organizer::invoke(self, package, request.action, audit));
+            return Ok(name_reply(done.await?, package, request.action));
+        }
         let operation = operations(package)
             .iter()
             .find(|op| op["name"] == request.action)
@@ -643,6 +671,8 @@ impl Call<'_, '_> {
             ability: version.ability.clone(),
             stamp,
             command: replies || command.is_some_and(|command| !command.command().only_reads()),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            change: None,
             progress: Progress::default(),
         });
         let guard = InvocationGuard::bind(
@@ -661,18 +691,36 @@ impl Call<'_, '_> {
                 audit.setup_feature = Some(call.setup_feature());
             }
         }
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let reads = organizer::reads::Reads::begin(store, &self.gate, &row);
         let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await?;
         if audit.command.is_none() {
             values::check_output(package, action, &result, self.deadline)?;
+            #[cfg(any(test, organizer_changes_reviewed))]
+            if let Some(reads) = reads {
+                reads.record_reply(&result);
+            }
             return Ok(
                 json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
             );
         }
-        let mut reply = result;
-        reply["ability"] = json!(version.ability);
-        reply["version"] = manifest["version"].clone();
-        reply["action"] = json!(action);
-        Ok(reply)
+        Ok(name_reply(result, package, action))
+    }
+
+    /// Mark the call as work the host does itself. Such work records the moment
+    /// just before it changes anything, so without that record the call is
+    /// known to have changed nothing. Returns the request's original bytes,
+    /// which still show a repeated member that parsing would hide.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    fn begin_host_work(&self) -> Result<&[u8], Failure> {
+        self.gate.note_host_command();
+        if let Some(point) = self.ingress.commit_point {
+            point.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.ingress
+            .original
+            .filter(|_| self.arbitrated)
+            .ok_or_else(|| refusal("internal_error"))
     }
 
     /// Replace a finished read with a refusal if the grant it ran under ended
@@ -912,6 +960,15 @@ fn desk_failure(ending: Ending) -> Failure {
     }
 }
 
+/// Add what was called to the result of work the host did itself.
+fn name_reply(mut reply: Value, package: &Package, action: &str) -> Value {
+    let manifest = package.manifest();
+    reply["ability"] = manifest["name"].clone();
+    reply["version"] = manifest["version"].clone();
+    reply["action"] = json!(action);
+    reply
+}
+
 fn operations(package: &Package) -> &[Value] {
     package.manifest()["operations"]
         .as_array()
@@ -933,6 +990,8 @@ struct Audit {
     operation: Option<String>,
     /// The command to another app that this call is, by its name.
     command: Option<&'static str>,
+    #[cfg(any(test, organizer_changes_reviewed))]
+    change: bool,
     worker_owns: bool,
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.
@@ -941,6 +1000,14 @@ struct Audit {
 }
 
 impl Audit {
+    fn host_work(&self) -> bool {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if self.change {
+            return true;
+        }
+        self.command.is_some()
+    }
+
     fn label(&self) -> &str {
         self.operation
             .as_deref()

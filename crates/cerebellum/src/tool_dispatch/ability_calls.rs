@@ -21,14 +21,14 @@ impl Planes {
         Services {
             lookup: self.ability_lookup(),
             activity: &self.activity,
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
             agent_data: &self.agent_data,
             calls: &self.calls,
             cancellations: &self.cancellations,
             consent: &self.consent,
             consent_drain: &self.consent_drain,
             mail_address: &self.mail_address,
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
             agent_grants: self.management.agent_grants(),
             permission_setup: &self.permission_setup,
             routes: &self.routes,
@@ -38,7 +38,10 @@ impl Planes {
             }),
             list_unknown: Box::new(move |store, catalog, agent| {
                 use crate::management_dispatch::ability_access::{listed_abilities, ListView};
-                listed_abilities(store, self, catalog, agent, ListView::Unknown)
+                listed_abilities(store, self, catalog, agent, ListView::Unknown, || {
+                    crate::TerminalArbiter::current()
+                        .is_none_or(|terminal| !terminal.gate.stopped())
+                })
             }),
             send_stored: Box::new(move |reply| Box::pin(reply.send(writer, self))),
             #[cfg(ability_package_host_reviewed)]

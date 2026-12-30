@@ -346,6 +346,7 @@ dependencies = [
  "base64 0.22.1",
  "cerebellum-ability",
  "cerebellum-ability-host",
+ "cerebellum-ability-pim",
  "cerebellum-bridge-protocol",
  "cerebellum-computer",
  "cerebellum-core",

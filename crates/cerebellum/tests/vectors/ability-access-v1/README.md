@@ -20,6 +20,17 @@ wire. `SHA256SUMS` hashes the complete files, including their final newline.
 | `revoke` | `revoke` returns `none`. |
 | `guides` | `guides` returns one row per ability turned on for the agent, sorted by ability name. A built-in row carries `guide: {text}`; an installed row carries `guide: {path, sha256}`, naming the guide file in its catalog archive. |
 
+A grant that gives nothing asks for no confirmation, for every ability. That is
+one for which the saved grant covers the current version with the same
+`reach_digest` and already allows every pick, and which doesn't turn on changes
+(see `../ability-changes-v1/`). A batch asks for none only if every item is such
+a grant. A saved "All chats" allows every address, but no address allows "All
+chats". Such a grant doesn't read the personal stores, so a calendar that is
+gone can't block it. The one exception is going from "All chats" to addresses:
+only the current list says which addresses the option IDs name. If Messages
+can't be read then, the grant is refused with `ability_store_unavailable`;
+`revoke` still works.
+
 Each `list` row also carries `operations`, the exact `action` strings
 `ability_use` takes, and `namespace`, the short name codemode calls the
 ability by (`tools.<namespace>.<operation>`, with each `.` in the action
@@ -134,7 +145,8 @@ on one card are separate choices. Saved Contacts card ids (`p:`) must be picked
 again; a card never decides which chats are readable. The section is
 `searchable` and its `empty` text is "No chats yet.". `management/messages/`
 records a `choices` reply with 300 synthetic addresses, a grant of
-"All chats" (`grant.all`), a grant of three addresses (`grant.people`), the
+"All chats" (`grant.all`), a grant of three addresses that replaces it without
+a confirmation (`grant.people`), the
 `exclusive_conflict` refusal of "All chats" picked with an address, and an
 old-reader control: `choices.old-reader` is the same reply without
 `default`, `exclusive`, `searchable`, `empty` and `detail`, and

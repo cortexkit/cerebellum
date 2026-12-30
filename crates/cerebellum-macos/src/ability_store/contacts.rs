@@ -1,4 +1,8 @@
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+use std::cell::RefCell;
 use std::ptr::NonNull;
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+use std::rc::Rc;
 use std::sync::mpsc;
 
 use block2::RcBlock;
@@ -13,6 +17,25 @@ use objc2_contacts::{
 use objc2_foundation::{NSArray, NSPredicate, NSString};
 
 use super::{wait_for_access_request, AccessCompletion, AccessRequestError, FrameworkError};
+
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+mod details;
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+pub use details::{
+    ContactDetails, ContactItem, ContactNameDetails, MembershipPlace, PostalAddressReading,
+};
+
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+mod changes;
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+pub use changes::{ContactGroup, ContactWrite};
+
+#[cfg(all(
+    feature = "organizer-changes",
+    feature = "desk-probe",
+    organizer_changes_reviewed
+))]
+mod desk_places;
 
 pub struct ContactsStore(Retained<CNContactStore>);
 
@@ -158,6 +181,36 @@ impl ContactsStore {
             }
         })
     }
+
+    #[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+    fn fetch_contacts<T: 'static>(
+        &self,
+        request: &CNContactFetchRequest,
+        read: impl Fn(&CNContact) -> T + 'static,
+    ) -> Result<Vec<T>, Option<FrameworkError>> {
+        // Contacts calls the block only on this thread, before it returns.
+        let readings = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&readings);
+        let block = RcBlock::new(move |contact: NonNull<CNContact>, _: NonNull<Bool>| {
+            // SAFETY: Contacts supplies a live contact for this call.
+            let reading = read(unsafe { contact.as_ref() });
+            sink.borrow_mut().push(reading);
+        });
+        let mut error = None;
+        // SAFETY: the request contains a Contacts predicate and keys; the
+        // block and error out-parameter are live for the synchronous call.
+        if unsafe {
+            self.0.enumerateContactsWithFetchRequest_error_usingBlock(
+                request,
+                Some(&mut error),
+                &block,
+            )
+        } {
+            Ok(readings.take())
+        } else {
+            Err(error.as_deref().map(FrameworkError::read))
+        }
+    }
 }
 
 enum ContactSource<'a> {
@@ -165,11 +218,10 @@ enum ContactSource<'a> {
     Container(&'a str),
 }
 
-fn contact_request(source: ContactSource<'_>) -> Retained<CNContactFetchRequest> {
-    // SAFETY: the framework constants are NSString key descriptors, and each
-    // source makes a Contacts predicate over a live NSString identifier.
+fn reading_keys() -> [&'static NSString; 6] {
+    // SAFETY: Contacts defines and owns these static key descriptors.
     unsafe {
-        let keys = [
+        [
             CNContactIdentifierKey,
             CNContactGivenNameKey,
             CNContactFamilyNameKey,
@@ -177,24 +229,49 @@ fn contact_request(source: ContactSource<'_>) -> Retained<CNContactFetchRequest>
             CNContactEmailAddressesKey,
             CNContactPhoneNumbersKey,
         ]
-        .map(ProtocolObject::<dyn CNKeyDescriptor>::from_ref);
+    }
+}
+
+fn individual_request(
+    keys: &[&NSString],
+    predicate: &NSPredicate,
+) -> Retained<CNContactFetchRequest> {
+    let keys: Vec<_> = keys
+        .iter()
+        .copied()
+        .map(ProtocolObject::<dyn CNKeyDescriptor>::from_ref)
+        .collect();
+    // SAFETY: callers supply valid Contacts keys and a valid Contacts predicate.
+    unsafe {
         let request = CNContactFetchRequest::initWithKeysToFetch(
             CNContactFetchRequest::alloc(),
             &NSArray::from_slice(&keys),
         );
-        let predicate = match source {
-            ContactSource::Group(id) => {
-                CNContact::predicateForContactsInGroupWithIdentifier(&NSString::from_str(id))
-            }
-            ContactSource::Container(id) => {
-                CNContact::predicateForContactsInContainerWithIdentifier(&NSString::from_str(id))
-            }
-        };
         // A unified record can contain values from other containers. Ask for
         // the individual record under the group or container predicate.
         request.setUnifyResults(false);
-        request.setPredicate(Some(&predicate));
+        request.setPredicate(Some(predicate));
         request
+    }
+}
+
+fn contact_request(source: ContactSource<'_>) -> Retained<CNContactFetchRequest> {
+    individual_request(&reading_keys(), &source.predicate())
+}
+
+impl ContactSource<'_> {
+    fn predicate(self) -> Retained<NSPredicate> {
+        // SAFETY: the public Contacts predicates take a live string identifier.
+        unsafe {
+            match self {
+                Self::Group(id) => {
+                    CNContact::predicateForContactsInGroupWithIdentifier(&NSString::from_str(id))
+                }
+                Self::Container(id) => CNContact::predicateForContactsInContainerWithIdentifier(
+                    &NSString::from_str(id),
+                ),
+            }
+        }
     }
 }
 
