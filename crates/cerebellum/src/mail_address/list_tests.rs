@@ -220,15 +220,21 @@ async fn mail_of_the_largest_size_shortens_replies_but_loses_none() {
         name: Some(long("n")),
         address: long("a"),
     };
+    // Each question copies the whole inbox. Texts as long as the sender's in all
+    // of these lists would come to a gigabyte, too much for a small computer.
+    let listed = Address {
+        name: Some("n".repeat(2_000)),
+        address: "a".repeat(2_000),
+    };
     let mut messages = inbox_of([ADDRESS; 50]);
     for message in &mut messages {
         let mail = &mut message.full.details;
         mail.mail.key.message_id = Some("m".repeat(600));
         mail.from = Some(entry.clone());
         // The reply cuts the list in front of the chosen address.
-        let chosen = std::mem::replace(&mut mail.mail.to, vec![entry.clone(); 256]);
+        let chosen = std::mem::replace(&mut mail.mail.to, vec![listed.clone(); 256]);
         mail.mail.to.extend(chosen);
-        mail.mail.cc = vec![entry.clone(); 257];
+        mail.mail.cc = vec![listed.clone(); 257];
         mail.subject = Some(long("\n"));
     }
     let mut inbox = Inbox::new(messages, 100, 1_000);
