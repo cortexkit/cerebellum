@@ -275,7 +275,7 @@ impl AbilityGrants {
         self.machine_uuid.is_some()
     }
 
-    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    #[cfg(any(test, permission_fixtures))]
     pub(crate) fn with_organizer_changes(
         mut self,
         store: Option<std::sync::Arc<crate::ability_changes::store::Store>>,

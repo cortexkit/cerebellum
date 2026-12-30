@@ -370,6 +370,7 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
     /// Hand the change over. This is the last step under the store locks: end
     /// the commit passed to `ChangeSession::apply` with it and await nothing
     /// afterwards.
+    #[cfg(any(test, permission_fixtures))]
     pub(crate) fn hand_over(
         &self,
         attempt: Attempt,

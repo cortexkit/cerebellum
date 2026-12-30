@@ -267,7 +267,8 @@ mod host {
         }
 
         /// The refusals that are about the document in front inside Photoshop.
-        const FRONT: [(&str, fn(&Fixture)); 6] = [
+        type Arrange = fn(&Fixture);
+        const FRONT: [(&str, Arrange); 6] = [
             ("photoshop_in_use", |f| {
                 f.another_in_front();
                 f.app().in_front.store(true, Ordering::SeqCst);
