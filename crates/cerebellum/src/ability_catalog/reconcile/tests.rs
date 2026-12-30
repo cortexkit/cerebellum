@@ -452,11 +452,55 @@ pub(crate) fn mark_withdrawn(install: &Reconciler, agent: &str) {
     install.records.write_withdrawn(&markers).unwrap();
 }
 
-/// Whether an update of the installed abilities is being committed.
-pub(crate) fn set_committing(install: &Reconciler, committing: bool) {
+/// Simulate a busy catalog until the caller drops the guard. Exclude new
+/// updates and never take ownership of an unfinished background commit.
+pub(crate) fn hold_commit(install: &Reconciler) -> Option<impl Drop + '_> {
+    struct Busy<'a> {
+        install: &'a Reconciler,
+        _exclusive: tokio::sync::MutexGuard<'a, State>,
+    }
+
+    impl Drop for Busy<'_> {
+        fn drop(&mut self) {
+            self.install.committing.store(false, Release);
+        }
+    }
+
+    let exclusive = install.reconcile_lock.try_lock().ok()?;
     install
         .committing
-        .store(committing, std::sync::atomic::Ordering::Release);
+        .compare_exchange(false, true, Release, Relaxed)
+        .ok()?;
+    Some(Busy {
+        install,
+        _exclusive: exclusive,
+    })
+}
+
+#[tokio::test]
+async fn a_simulated_commit_cannot_end_an_existing_commit() {
+    let home = Home::new();
+    let install = home.load();
+    install.check_serving().unwrap();
+    let held = hold_commit(&install).unwrap();
+    assert!(install.reconcile_lock.try_lock().is_err());
+    assert!(hold_commit(&install).is_none());
+    assert!(matches!(
+        install.check_serving(),
+        Err(StoreError::CatalogCommitting)
+    ));
+    drop(held);
+    install.check_serving().unwrap();
+
+    // A detached commit still owns the flag even after the caller times out
+    // and lets go of the reconciliation lock.
+    install.committing.store(true, Release);
+    assert!(install.reconcile_lock.try_lock().is_ok());
+    assert!(hold_commit(&install).is_none());
+    assert!(matches!(
+        install.check_serving(),
+        Err(StoreError::CatalogCommitting)
+    ));
 }
 
 /// Fail every later change to the withdrawn markers.

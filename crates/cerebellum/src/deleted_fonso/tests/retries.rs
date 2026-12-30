@@ -12,7 +12,7 @@ use tokio::{
 use super::*;
 use crate::{
     ability_catalog::{
-        reconcile::{tests::set_committing, Reconciler},
+        reconcile::{tests::hold_commit, Reconciler},
         service_fixture::Home as Abilities,
     },
     ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard},
@@ -47,7 +47,7 @@ async fn permission_that_an_update_kept_is_removed_later_without_a_change() {
     let (planes, install) = start_with_abilities(&home, &abilities);
     let entorhinal = Entorhinal::with_gone(false);
     let (_changed, changes) = watch::channel(());
-    set_committing(&install, true);
+    let busy = hold_commit(&install).unwrap();
     let start = Instant::now();
     while_running(&planes, &entorhinal, changes, async {
         sleep(Duration::from_secs(30)).await;
@@ -58,7 +58,7 @@ async fn permission_that_an_update_kept_is_removed_later_without_a_change() {
         // Neither does the end of the permission itself.
         let store = planes.management.abilities.ability_grants.as_ref().unwrap();
         assert_eq!(store.snapshot(GONE, ABILITY).unwrap().row, None);
-        set_committing(&install, false);
+        drop(busy);
 
         sleep(Duration::from_secs(60)).await;
         assert_eq!(home.files_naming(GONE), Vec::<String>::new());
@@ -86,7 +86,7 @@ async fn running_ability_call_ends_at_once_although_an_update_keeps_the_permissi
     };
     let call = InvocationGuard::bind(store, &row, saved.stamp, version, None, None).unwrap();
     let (_changed, changes) = watch::channel(());
-    set_committing(&install, true);
+    let _busy = hold_commit(&install).unwrap();
     while_running(&planes, &Entorhinal::with_gone(false), changes, async {
         let refusal = tokio::time::timeout(Duration::from_secs(30), call.wait_for_refusal()).await;
         assert_eq!(refusal.unwrap(), GuardRefusal::GrantChanged);
@@ -102,7 +102,7 @@ async fn attempts_come_after_1_5_30_and_then_every_60_minutes() {
     let (planes, install) = start_with_abilities(&home, &abilities);
     let entorhinal = Entorhinal::with_gone(false);
     let (changed, changes) = watch::channel(());
-    set_committing(&install, true);
+    let busy = hold_commit(&install).unwrap();
     let start = Instant::now();
     while_running(&planes, &entorhinal, changes, async {
         sleep(3 * HOUR).await;
@@ -114,12 +114,12 @@ async fn attempts_come_after_1_5_30_and_then_every_60_minutes() {
         assert_eq!(seen(), minutes);
 
         // The next one leaves nothing, and the waits start over.
-        set_committing(&install, false);
+        drop(busy);
         sleep(9 * HOUR).await;
         minutes.push(216);
         assert_eq!(seen(), minutes);
         assert_eq!(home.files_naming(GONE), Vec::<String>::new());
-        set_committing(&install, true);
+        let _busy = hold_commit(&install).unwrap();
         planes
             .deleted_fonsos
             .state()
