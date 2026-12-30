@@ -10,17 +10,21 @@
 use std::ffi::{c_int, c_void};
 use std::time::{Duration, Instant};
 
-use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFArray, CFAttributedString, CFBoolean, CFDictionary, CFNumber, CFRange, CFRetained, CFString,
+    CFType,
+};
 
 use crate::ax_state::{
-    copy_attribute_prefix, elements_of, is_ax_element, owned, process_exists, AxRetainedElement,
+    attribute_value_count, copy_attribute_prefix, elements_of, is_ax_element, owned,
+    process_exists, AxRetainedElement,
 };
 
 type CfTypeRef = *const c_void;
 
 const AX_ERROR_SUCCESS: i32 = 0;
 const AX_ERROR_INVALID_ELEMENT: i32 = -25_202;
-const AX_ERROR_CANNOT_COMPLETE: i32 = -25_204;
+pub(crate) const AX_ERROR_CANNOT_COMPLETE: i32 = -25_204;
 const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25_205;
 const AX_ERROR_ACTION_UNSUPPORTED: i32 = -25_206;
 const AX_ERROR_NOT_IMPLEMENTED: i32 = -25_208;
@@ -151,6 +155,140 @@ pub(crate) fn copy(
     } else {
         Err(code)
     }
+}
+
+pub(crate) fn element_identifier(
+    element: &AxRetainedElement,
+) -> Result<Option<String>, AxElementActionError> {
+    element_string(element, "AXIdentifier")
+}
+
+pub(crate) fn element_string(
+    element: &AxRetainedElement,
+    attribute: &'static str,
+) -> Result<Option<String>, AxElementActionError> {
+    require_trust()?;
+    bound_messages(element.as_ptr());
+    string(element.as_ptr(), attribute).map_err(classify)
+}
+
+pub(crate) fn element_attribute(
+    element: &AxRetainedElement,
+    attribute: &'static str,
+) -> Result<Option<CFRetained<CFType>>, AxElementActionError> {
+    require_trust()?;
+    bound_messages(element.as_ptr());
+    match copy(element.as_ptr(), attribute) {
+        Err(AX_ERROR_NO_VALUE | AX_ERROR_ATTRIBUTE_UNSUPPORTED) => Ok(None),
+        result => result.map_err(classify),
+    }
+}
+
+pub(crate) fn element_list(
+    element: &AxRetainedElement,
+    attribute: &'static str,
+    limit: usize,
+) -> Result<Vec<AxRetainedElement>, AxElementActionError> {
+    require_trust()?;
+    bound_messages(element.as_ptr());
+    let name = CFString::from_static_str(attribute);
+    // Asking an empty list for its elements is an error (-25201), so count first.
+    let values = attribute_value_count(element, &name).and_then(|count| match count {
+        0 => Ok(None),
+        _ => copy_attribute_prefix(element, &name, limit),
+    });
+    match values {
+        Ok(values) => Ok(elements_of(values, limit)),
+        Err(AX_ERROR_NO_VALUE | AX_ERROR_ATTRIBUTE_UNSUPPORTED) => Ok(Vec::new()),
+        Err(code) => Err(classify(code)),
+    }
+}
+
+pub(crate) fn attr_element(value: CFRetained<CFType>) -> Option<AxRetainedElement> {
+    is_ax_element(&value).then_some(AxRetainedElement(value))
+}
+
+pub(crate) fn attr_pairs(value: &CFDictionary) -> Vec<(String, CFRetained<CFType>)> {
+    // SAFETY: AX supplies an immutable, retained dictionary of CFType values.
+    // Each key is checked before it is read as a string.
+    let pairs = unsafe { value.cast_unchecked::<CFType, CFType>() }.to_vecs();
+    pairs
+        .0
+        .into_iter()
+        .zip(pairs.1)
+        .filter_map(|(key, value)| Some((key.downcast_ref::<CFString>()?.to_string(), value)))
+        .collect()
+}
+
+pub(crate) fn attribute_description(value: &CFType) -> Option<String> {
+    objc2_core_foundation::CFCopyDescription(Some(value)).map(|s| s.to_string())
+}
+
+pub(crate) struct AxAttributedRun {
+    pub range: (usize, usize),
+    pub attrs: Vec<(String, CFRetained<CFType>)>,
+}
+
+pub(crate) fn attributed_text_in_range(
+    element: &AxRetainedElement,
+    range: (usize, usize),
+) -> Result<(String, Vec<AxAttributedRun>), AxElementActionError> {
+    let parameter = text_range_value(range)?;
+    let answer = parameterized(element, "AXAttributedStringForRange", &parameter)?;
+    let text = answer
+        .and_then(|value| value.downcast::<CFAttributedString>().ok())
+        .ok_or(AxElementActionError::Unsupported)?;
+    let mut at = 0;
+    let mut runs = Vec::new();
+    while at < text.length() {
+        let mut effective = CFRange {
+            location: 0,
+            length: 0,
+        };
+        // SAFETY: at is in bounds; effective is writable CFRange storage.
+        let attrs = unsafe { text.attributes(at, &mut effective) };
+        let end = effective
+            .location
+            .checked_add(effective.length)
+            .filter(|end| effective.location <= at && *end > at && *end <= text.length())
+            .ok_or(AxElementActionError::Unsupported)?;
+        runs.push(AxAttributedRun {
+            range: (range.0 + at as usize, (end - at) as usize),
+            attrs: attrs.as_deref().map(attr_pairs).unwrap_or_default(),
+        });
+        at = end;
+    }
+    let plain = text
+        .string()
+        .ok_or(AxElementActionError::Unsupported)?
+        .to_string();
+    Ok((plain, runs))
+}
+
+fn parameterized(
+    element: &AxRetainedElement,
+    name: &'static str,
+    parameter: &CFType,
+) -> Result<Option<CFRetained<CFType>>, AxElementActionError> {
+    require_trust()?;
+    let pointer = element.as_ptr();
+    bound_messages(pointer);
+    let name = CFString::from_static_str(name);
+    let mut answer = std::ptr::null();
+    // SAFETY: pointer, name and parameter are retained for the call.
+    let code = unsafe {
+        AXUIElementCopyParameterizedAttributeValue(
+            pointer,
+            CFRetained::as_ptr(&name).as_ptr().cast(),
+            std::ptr::from_ref(parameter).cast(),
+            &mut answer,
+        )
+    };
+    if code != AX_ERROR_SUCCESS {
+        return Err(classify(code));
+    }
+    // SAFETY: a successful Copy returns an owned reference, or null.
+    Ok(unsafe { owned(answer) })
 }
 
 /// Read position and size once without preparing the app or changing a shared
@@ -452,7 +590,7 @@ fn prepare_element(element: CfTypeRef) {
     }
 }
 
-fn application(pid: u32) -> Result<AxRetainedElement, AxElementActionError> {
+pub(crate) fn application(pid: u32) -> Result<AxRetainedElement, AxElementActionError> {
     let Ok(raw_pid) = c_int::try_from(pid) else {
         return Err(AxElementActionError::ElementGone);
     };

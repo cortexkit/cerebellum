@@ -88,7 +88,6 @@ extern "C" {
         dispose_inputs: u8,
         out: *mut RawDesc,
     ) -> i16;
-    #[cfg(feature = "desk-probe")]
     fn CreateCompDescriptor(
         operator: Code,
         left: *mut RawDesc,
@@ -103,7 +102,6 @@ extern "C" {
         dispose_inputs: u8,
         out: *mut RawDesc,
     ) -> i16;
-    #[cfg(any(test, feature = "desk-probe"))]
     fn AEPutDesc(list: *mut RawDesc, index: c_long, value: *const RawDesc) -> i16;
     #[cfg(feature = "desk-probe")]
     fn AESizeOfFlattenedDesc(desc: *const RawDesc) -> c_long;
@@ -307,7 +305,6 @@ impl Desc {
     }
 
     /// The test `left operator right` that selects elements by a property.
-    #[cfg(feature = "desk-probe")]
     pub(crate) fn comparison(operator: Code, mut left: Self, mut right: Self) -> Result<Self, i32> {
         // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
         Self::output(|out| unsafe {
@@ -315,7 +312,6 @@ impl Desc {
         })
     }
 
-    #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) fn list(values: &[Self]) -> Result<Self, i32> {
         // SAFETY: no shared list data is supplied (null pointer, zero length),
         // and out points to an initialized empty descriptor.

@@ -717,7 +717,10 @@ fn set_timeout_until(element: &AxRetainedElement, deadline: Instant) -> bool {
     true
 }
 
-fn attribute_value_count(element: &AxRetainedElement, name: &CFString) -> Result<usize, i32> {
+pub(crate) fn attribute_value_count(
+    element: &AxRetainedElement,
+    name: &CFString,
+) -> Result<usize, i32> {
     let mut count = 0isize;
     // SAFETY: both references are retained and `count` is writable CFIndex storage.
     let code = unsafe {
