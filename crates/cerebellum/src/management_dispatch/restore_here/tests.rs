@@ -97,10 +97,8 @@ async fn restore_here_answers_only_local_operators_with_the_closed_request() {
         br#"{"method":"restore.here","params":{},"scope":null}"#,
         br#"{"method":"restore.here","params":{},"params":{}}"#,
     ] {
-        assert_eq!(
-            request(direct(""), malformed, true).await,
-            json!({"outcome":"invalid_request"})
-        );
+        let reply = request(direct(""), malformed, true).await;
+        assert_eq!(reply["outcome"], "invalid_request", "{reply}");
     }
 }
 

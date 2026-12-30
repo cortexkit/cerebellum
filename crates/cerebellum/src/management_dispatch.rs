@@ -274,9 +274,6 @@ pub(super) async fn handle_management_request_observed(
             .await;
     };
     let method = object.get("method").and_then(Value::as_str);
-    if method == Some(management::RESTORE_HERE) {
-        return Box::pin(restore_here::serve(&frame, writer, facts, &planes.calls)).await;
-    }
     if method == Some(image_handles::RESOLVE) && !private_content::is_broca(&facts.principal) {
         return deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
     }
@@ -316,6 +313,9 @@ pub(super) async fn handle_management_request_observed(
         .await;
     }
 
+    if method == Some(management::RESTORE_HERE) {
+        return Box::pin(restore_here::serve(&frame, writer, facts, &planes.calls)).await;
+    }
     let Some(method) = method else {
         return send_invalid_request_response(
             writer,
