@@ -117,6 +117,16 @@ impl SharedRow {
 }
 
 impl AgentGrants {
+    /// Recovery was announced but could not yet be saved. Stop current uses
+    /// without losing the rows needed for display and revocation.
+    pub(crate) fn pause_shared_rows(&self) {
+        let mut rows = self.shared_rows();
+        for row in &mut rows {
+            row.paused = true;
+        }
+        self.publish_shared(Some(rows), &[]);
+    }
+
     /// Every row of a signed record whose Fonso still exists, also a paused one.
     pub(crate) fn shared_rows(&self) -> Vec<SharedRow> {
         let mut rows = self.state.lock().shared().to_vec();

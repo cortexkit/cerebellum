@@ -408,11 +408,12 @@ impl Websites {
                 severity,
                 hazards: disclosed_hazards.clone(),
             };
-            if authorized_origins
+            let wait = authorized_origins
                 .iter()
-                .any(|origin| store.covered_while_draining(holder, &demand(origin)))
-            {
-                store.revoke_drain.wait().await;
+                .map(|origin| store.browser_wait(holder, &demand(origin), |_| true))
+                .max();
+            if let Some(wait) = wait {
+                store.wait_for_browser_permissions(wait).await;
             }
             authorized_origins.retain(|origin| {
                 // The last refusal can have been about the address of the site. A

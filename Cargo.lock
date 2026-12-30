@@ -928,9 +928,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fleet-guard"
-version = "0.3.9"
+version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65ea140ce0a722f402a9c89b779a41c5740011075658b344a24c8109e3bcec76"
+checksum = "41610d6ad6e83bbdf0d5e8be141cd42e9aa31e289d42fb4e5190992f7d4215c0"
 dependencies = [
  "base64 0.22.1",
  "cingulate-grant",

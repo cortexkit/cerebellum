@@ -2550,8 +2550,9 @@ async fn serve_browser_with_consent_inner(
             ),
         )
     };
+    use crate::grant_revokes::BrowserWait;
     let (reply, gated) = crate::grant_revokes::BROWSER_GRANT_GATED
-        .scope(std::cell::Cell::new(false), async {
+        .scope(std::cell::Cell::new(BrowserWait::Ready), async {
             let reply = attempt().await;
             (
                 reply,
@@ -2560,15 +2561,15 @@ async fn serve_browser_with_consent_inner(
         })
         .await;
     let mut reply = reply?;
-    if gated
+    if gated != BrowserWait::Ready
         && reply.pointer("/detail/grant_request").is_some()
         && browser_held::can_resume(arguments)
         && capability.name() != "browser.click_point"
         && !browser_held::resuming()
     {
-        let drain = &planes.management.agent_grants().revoke_drain;
-        drain.wait().await;
-        if drain.ready() {
+        let grants = planes.management.agent_grants();
+        grants.wait_for_browser_permissions(gated).await;
+        if grants.revoke_drain.ready() {
             reply = attempt().await?;
         }
     }

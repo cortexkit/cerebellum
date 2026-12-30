@@ -41,14 +41,22 @@ const BUS_DEADLINE: Duration = Duration::from_secs(5);
 const STARTUP_READ_WINDOW: Duration = Duration::from_millis(250);
 const HEALTH_WAIT: Duration = Duration::from_secs(60);
 
+/// A reason to repeat the authorization check, never authority to act.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BrowserWait {
+    Ready,
+    Removals,
+    SharedRow,
+}
+
 tokio::task_local! {
     /// The answer just received by an in-call consent handler. It was saved while
     /// the queue was read. If the queue is unread again since, that call may still
     /// proceed under its answer, but a later call cannot reuse the saved row.
     pub(crate) static IN_CALL_ANSWER: String;
     /// Set around the first browser dispatch. It must release its exclusive
-    /// access to the browser session before waiting for a revoke drain.
-    pub(crate) static BROWSER_GRANT_GATED: std::cell::Cell<bool>;
+    /// access to the browser session before waiting for either startup check.
+    pub(crate) static BROWSER_GRANT_GATED: std::cell::Cell<BrowserWait>;
 }
 
 /// A consent-card answer that grants a permission waits until the removal queue is empty
