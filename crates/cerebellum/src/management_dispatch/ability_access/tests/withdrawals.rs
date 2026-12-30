@@ -132,7 +132,7 @@ async fn messages_narrow_from_every_chat_to_addresses_without_asking_and_never_b
     assert_eq!(reads(&f), before);
     assert_eq!(places(&f, MESSAGES, Token::Messages), [BEA]);
 
-    let summary = "Turn on Messages for this Fonso";
+    let summary = "Turn on Messages for this Fonso: “h:+15550110000” and “h:bea@example.com”";
     assert_eq!(confirmed(&f, &two, summary, || ()).await, granted());
     let summary = "Turn on Messages for this Fonso (all chats)";
     assert_eq!(confirmed(&f, &every, summary, || ()).await, granted());
@@ -214,7 +214,7 @@ async fn dropping_a_calendar_on_a_computer_without_changes_asks_nobody() {
     assert_eq!(reads(&f), before);
 
     // A swap gives a new calendar, though there are no more than before.
-    let summary = "Turn on Calendar for this Fonso";
+    let summary = "Turn on Calendar for this Fonso: “Work · 1”";
     let swapped = single(calendar(&["live"]));
     assert_eq!(confirmed(&f, &swapped, summary, || ()).await, granted());
 

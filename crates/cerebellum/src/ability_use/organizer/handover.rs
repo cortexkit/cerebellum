@@ -16,6 +16,8 @@ use super::{
     approval::{refusal_of_stop, Finalized},
     *,
 };
+#[cfg(test)]
+use crate::ability_helper::change_turn::ApplyOutcome;
 use crate::{
     ability_grants::organizer::{ChangeHandoff, HandoffError},
     ability_helper::change_turn::{ApplyFrame, ChangeSession, NotSent},
@@ -45,6 +47,28 @@ pub(super) async fn finish(admitted: Admitted) -> Outcome {
 }
 
 impl Finalized {
+    #[cfg(test)]
+    pub(crate) async fn apply_for_test(self, run: impl FnOnce() -> ApplyOutcome) -> Outcome {
+        use crate::ability_grants::organizer::HandoffEnd;
+
+        let mut begun = None;
+        let handoff = match self.admission.commit(self.by_rule, &mut begun).await {
+            Ok(handoff) => handoff,
+            Err(refusal) => return self.completion.refused(refusal),
+        };
+        let applied = run();
+        handoff.ended(match applied {
+            ApplyOutcome::Done { .. } => HandoffEnd::Done,
+            ApplyOutcome::Refused(_) => HandoffEnd::Refused,
+            ApplyOutcome::Uncertain => HandoffEnd::Uncertain,
+        });
+        let outcome = self.completion.applied(applied);
+        if let Some(begun) = begun {
+            begun.end(Code::new(outcome.code()));
+        }
+        outcome
+    }
+
     async fn send(self, session: ChangeSession) -> Outcome {
         let Self {
             admission,

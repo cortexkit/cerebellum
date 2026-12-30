@@ -193,7 +193,7 @@ async fn serve_until_closed(channel: &mut DuplexStream, fake: &Fake) -> io::Resu
             channel.read_u8().await?;
             std::future::pending::<()>().await;
         }
-        let request: Value = read_frame(channel, REQUEST_MAX).await?;
+        let request: Value = read_frame(channel, super::super::REQUEST_MAX).await?;
         fake.frames.lock().unwrap().push(request.clone());
         let reply = match request["method"].as_str().unwrap() {
             "status" => Reply::Status {
@@ -737,7 +737,7 @@ fn a_reply_must_match_the_change_and_a_frame_its_method_and_size() {
     let PimChangeRequest::Apply { args, .. } = &mut request else {
         unreachable!()
     };
-    args.approved.place.name = Text::new(Some(&"x".repeat(REQUEST_MAX)));
+    args.approved.place.name = Text::new(Some(&"x".repeat(CHANGE_REQUEST_MAX)));
     let oversized = ApplyFrame::new(&request).err();
     assert_eq!(oversized, Some(FrameError::TooLarge));
 }

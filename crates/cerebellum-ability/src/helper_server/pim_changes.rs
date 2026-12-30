@@ -21,6 +21,10 @@ use crate::{
 pub use expected::{expected_result, matching_values, move_due_alert};
 pub use values::*;
 
+/// Maximum encoded size of an Inspect or Apply request. A change must fit in
+/// full. Read requests can be larger to hold their escaped scope IDs.
+pub const CHANGE_REQUEST_MAX: usize = 256 * 1024;
+
 /// Apply the same restrictions to projected postal parts as to a replacement
 /// supplied by the caller, including length, labels and allowed line endings.
 #[cfg(any(organizer_changes_reviewed, test))]
@@ -50,7 +54,7 @@ impl PimChangeRequest {
     /// Check duplicates before the JSON input becomes a map, and re-run the
     /// change decoder rather than deserializing a validated `Change` directly.
     pub fn from_frame(frame: &[u8]) -> Result<Self, ChangeRefusal> {
-        if frame.len() > super::REQUEST_MAX {
+        if frame.len() > CHANGE_REQUEST_MAX {
             return Err(ChangeRefusal::InvalidRequest);
         }
         let value =

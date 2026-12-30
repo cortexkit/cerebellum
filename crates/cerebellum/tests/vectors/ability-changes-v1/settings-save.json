@@ -1,7 +1,7 @@
 [
   {
     "case": "only turns changes on",
-    "confirmation": "Turn on Calendar (read and change) for this Fonso",
+    "confirmation": "Turn on Calendar (read and change) for this Fonso: “Work · 1”",
     "reply": {
       "result": {
         "changes": true,
@@ -115,7 +115,7 @@
   },
   {
     "case": "the access is saved but changes stay off",
-    "confirmation": "Turn on Calendar (read and change) for this Fonso",
+    "confirmation": "Turn on Calendar (read and change) for this Fonso: “Work · 1”",
     "reply": {
       "result": {
         "changes": false,

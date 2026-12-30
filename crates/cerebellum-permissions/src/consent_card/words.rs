@@ -1216,6 +1216,9 @@ phrases! {
     OpenedAfterSignIn = "opened_after_sign_in", LABEL,
         "In front of the page that is opened as the person once they have signed in, to see whether the login works.":
         "Opened after sign-in",
+    OrganizerTurnOnReadOnly = "organizer_turn_on_read_only", SENTENCE,
+        "On the permission card that turns on a personal store which also has change operations.":
+        "This gives the Fonso read access only. Making changes is a separate setting.",
     OriginalEmail = "original_email", LABEL,
         "In front of what happens to the email that is answered.":
         mail::REPLY_ORIGINAL,
@@ -1225,9 +1228,6 @@ phrases! {
     OtherProgramsCanChangeIt = "other_programs_can_change_it", SENTENCE,
         "Windows only: below an answer that counts until the app closes, as the reason why it can't count for longer.":
         "Other programs can change this app's files.",
-    OrganizerTurnOnReadOnly = "organizer_turn_on_read_only", SENTENCE,
-        "On the permission card that turns on a personal store which also has change operations.":
-        "This gives the Fonso read access only. Making changes is a separate setting.",
     PermissionCatchingUp = "permission_catching_up", SENTENCE,
         "On the Permissions page, below a shared permission that is on hold while this computer checks for changes.":
         "This permission is on hold while this computer checks for changes.",

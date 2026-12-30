@@ -160,9 +160,8 @@ fn every_reply_matches_the_schema_that_the_manifests_declare() {
         replies.extend(REFUSALS.map(|code| Refusal::new(code).reply()));
         for mut reply in replies {
             assert_eq!(schema.validate(&reply, None), Ok(()), "{reply}");
-            // The audit row couldn't be written.
             reply["recorded"] = json!(false);
-            assert_eq!(schema.validate(&reply, None), Ok(()), "{reply}");
+            assert!(schema.validate(&reply, None).is_err(), "{reply}");
         }
     }
 }

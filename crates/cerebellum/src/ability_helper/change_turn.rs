@@ -15,7 +15,9 @@ use std::{future::Future, io, pin::pin, sync::Arc, time::Duration};
 
 use cerebellum_ability::{
     changes::Operation,
-    helper_server::pim_changes::{ApplyReply, ChangeRefusal, InspectReply, PimChangeRequest},
+    helper_server::pim_changes::{
+        ApplyReply, ChangeRefusal, InspectReply, PimChangeRequest, CHANGE_REQUEST_MAX,
+    },
     ids::validate_id,
 };
 use tokio::{
@@ -26,7 +28,7 @@ use tokio::{
 
 use super::{
     read_frame, receive, stop_process, terminate, until, Channel, ExchangeGuard, Failure, Manager,
-    Process, Reply, Session, REPLY_MAX, REQUEST_MAX, STOP_POLL,
+    Process, Reply, Session, REPLY_MAX, STOP_POLL,
 };
 use crate::{
     ability::call::AbilityCall,
@@ -175,7 +177,7 @@ fn encode(request: &PimChangeRequest) -> Result<Vec<u8>, FrameError> {
     let mut frame = vec![0; 4];
     serde_json::to_writer(&mut frame, request).map_err(|_| FrameError::Invalid)?;
     let length = frame.len() - 4;
-    if length > REQUEST_MAX {
+    if length > CHANGE_REQUEST_MAX {
         return Err(FrameError::TooLarge);
     }
     frame[..4].copy_from_slice(&(length as u32).to_be_bytes());

@@ -17,8 +17,11 @@ use cerebellum_ability::changes::{
     Ability, Operation,
 };
 
-pub(super) const CALENDAR_ON: &str = "Turn on Calendar (read and change) for this Fonso";
-pub(super) const CALENDAR_OFF: &str = "Turn on Calendar (read only) for this Fonso";
+pub(super) const CALENDAR_ON: &str =
+    "Turn on Calendar (read and change) for this Fonso: “Work · 1”";
+pub(super) const CALENDAR_OFF: &str = "Turn on Calendar (read only) for this Fonso: “Work · 1”";
+const CALENDAR_OTHER_ON: &str = "Turn on Calendar (read and change) for this Fonso: “Work · 2”";
+const CALENDAR_OTHER_OFF: &str = "Turn on Calendar (read only) for this Fonso: “Work · 2”";
 const BOTH_ON: &str =
     "Turn on Calendar (read and change) and Reminders (read and change) for this Fonso";
 const NOTICE: &str = crate::organizer_wording::ALL_CHANGES_OFF;
@@ -205,7 +208,7 @@ async fn nothing_is_written_when_nothing_changes_or_nothing_has_to_be_removed() 
     let r = rig(&[(CALENDAR, &["live"], false)]);
     let reading = single(item(CALENDAR, &["other"], None));
     assert_eq!(
-        confirmed(&r, &reading, CALENDAR_OFF, || ()).await,
+        confirmed(&r, &reading, CALENDAR_OTHER_OFF, || ()).await,
         saved(false)
     );
     assert_eq!((r.changes.write_count(), r.store().save_count()), (0, 1));
@@ -433,7 +436,7 @@ async fn a_change_already_handed_over_only_makes_the_reply_unconfirmed() {
             let handoff = r.hand_over(CALENDAR);
             let save = async {
                 if on {
-                    confirmed(&r, params, CALENDAR_ON, || ()).await
+                    confirmed(&r, params, CALENDAR_OTHER_ON, || ()).await
                 } else {
                     unasked(&r, params).await
                 }

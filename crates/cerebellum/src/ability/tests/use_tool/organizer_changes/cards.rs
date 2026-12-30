@@ -98,13 +98,17 @@ async fn finish(admitted: Admitted, last: Arc<Final>, helper: Arc<Helper>) -> Ou
     assert!(fresh == *finalized.inspection);
     assert!(matches!(finalized.expected, ExpectedResult::Present { .. }));
     assert!(!finalized.admission.terminal.witness().committed());
-    last.by_rule.lock().unwrap().push(finalized.by_rule);
-    last.applies.fetch_add(1, Ordering::SeqCst);
-    if let Some(run) = last.during_apply.lock().unwrap().take() {
-        run();
-    }
-    let outcome = last.outcome.lock().unwrap().clone();
-    finalized.completion.applied(outcome)
+    let by_rule = finalized.by_rule;
+    finalized
+        .apply_for_test(|| {
+            last.by_rule.lock().unwrap().push(by_rule);
+            last.applies.fetch_add(1, Ordering::SeqCst);
+            if let Some(run) = last.during_apply.lock().unwrap().take() {
+                run();
+            }
+            last.outcome.lock().unwrap().clone()
+        })
+        .await
 }
 
 /// The Mac of [`super::rig`] with an Approvals service that shows complete

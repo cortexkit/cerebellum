@@ -54,19 +54,18 @@ pub(crate) fn output(operation: Operation) -> Value {
         done["revision"] = revision();
         done_required.push("revision");
     }
-    // `recorded` is false when the audit row couldn't be written.
     let (message, flag) = (json!({"type": "string"}), json!({"type": "boolean"}));
     json!({"anyOf": [
         object(json!({
-            "result": object(done, &done_required), "message": message, "recorded": flag
+            "result": object(done, &done_required), "message": message
         }), &["result"]),
         object(json!({
             "result": object(json!({"status": literal("uncertain")}), &["status"]),
-            "effect_status": literal("effect_indeterminate"), "message": message, "recorded": flag
+            "effect_status": literal("effect_indeterminate"), "message": message
         }), &["result", "effect_status"]),
         object(json!({
             "outcome": {"type": "string", "enum": REFUSALS},
-            "message": message, "retryable": flag, "recorded": flag
+            "message": message, "retryable": flag
         }), &["outcome"])
     ]})
 }

@@ -13,13 +13,15 @@ use super::mail_vectors::check_sums;
 const RECORD: &str = "CEREBELLUM_ORGANIZER_RECORDING_OUTPUT";
 const SET: &str = "ability-changes-v1";
 
-/// Record the samples or compare them with the recorded ones. Only a macOS build
-/// with both review keys of the README lists the change operations, so only that
-/// build records, and only it compares `operations`.
+/// Record the samples or compare them with the recorded ones. Operation lists
+/// can only be recorded and compared on macOS with
+/// `CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION` and
+/// `CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION` enabled: only that
+/// build lists the change operations.
 pub(crate) fn check(name: &str, mut samples: Value) {
     let json = |value: &Value| serde_json::to_string_pretty(value).unwrap() + "\n";
     if let Some(output) = std::env::var_os(RECORD) {
-        if !cfg!(organizer_changes_reviewed) {
+        if !cfg!(organizer_changes_reviewed) && lists_operations(&samples) {
             panic!("this build doesn't list the change operations, so it can't record");
         }
         fs::write(PathBuf::from(output).join(name), json(&samples)).unwrap();
@@ -39,6 +41,17 @@ pub(crate) fn check(name: &str, mut samples: Value) {
         }
     }
     assert_eq!(json(&samples), json(&expected), "{name}");
+}
+
+fn lists_operations(sample: &Value) -> bool {
+    match sample {
+        Value::Array(values) => values.iter().any(lists_operations),
+        Value::Object(members) => {
+            members.get("operations").is_some_and(Value::is_array)
+                || members.values().any(lists_operations)
+        }
+        _ => false,
+    }
 }
 
 #[test]

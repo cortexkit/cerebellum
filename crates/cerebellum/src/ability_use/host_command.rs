@@ -1,4 +1,5 @@
-//! Owns the guarded worker and activity log lifetime for a host application command. or organizer change.
+//! Owns the guarded worker and activity log lifetime for a host application
+//! command or an organizer change.
 
 use std::{future::Future, sync::Arc};
 

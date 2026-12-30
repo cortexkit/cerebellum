@@ -727,7 +727,7 @@ async fn a_change_that_was_handed_over_is_answered_after_its_access_is_withdrawn
     }
 }
 
-/// The worker of a create fails before and after its commit was recorded.
+/// The worker of a create fails before and after marking its commit witness.
 #[tokio::test]
 async fn a_create_whose_worker_fails_is_uncertain_only_after_its_commit() {
     for committed in [false, true] {
@@ -749,7 +749,7 @@ async fn a_create_whose_worker_fails_is_uncertain_only_after_its_commit() {
         }
         assert_eq!(reply["result"], json!({"status": "uncertain"}), "{reply}");
         assert_eq!(reply["effect_status"], "effect_indeterminate");
-        assert_eq!(reply["recorded"], false);
+        assert!(reply.get("recorded").is_none());
         let message = reply["message"].as_str().unwrap();
         assert!(message.contains("Look for it in the list"), "{reply}");
     }

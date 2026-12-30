@@ -178,10 +178,10 @@ impl Fixture {
         let snapshot = self.store().snapshot(agent, &version.ability).unwrap();
         let row = GrantRow {
             agent_id: agent.into(),
-            ability: version.ability,
-            reach_digest: version.reach_digest,
+            ability: version.ability.clone(),
+            reach_digest: version.reach_digest.clone(),
             acts_allowed: version.acts,
-            reach: version.reach,
+            reach: version.reach.clone(),
             granted_at_ms: 1,
             machine_uuid: None,
             picks: Picks {
@@ -199,6 +199,23 @@ impl Fixture {
                 },
             },
         };
+        if self.store().supports_changes(&row.ability) {
+            let change = self
+                .store()
+                .capture_settings_change(&version, snapshot.row.as_ref(), Some(false), || true)
+                .unwrap_or_else(|_| panic!("the fixture can capture a reading-only save"));
+            let captured = self
+                .store()
+                .capture_settings_save([(row, snapshot.stamp, change.as_ref())])
+                .unwrap();
+            assert!(matches!(
+                self.store()
+                    .commit_settings_save(captured, || true, |_| true, None)
+                    .unwrap(),
+                Some(crate::ability_grants::settings_save::SettingsSave::Saved(_))
+            ));
+            return;
+        }
         self.store()
             .compare_and_write(row, snapshot.stamp)
             .unwrap()

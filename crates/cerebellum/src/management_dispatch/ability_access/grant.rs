@@ -192,7 +192,6 @@ impl Call<'_> {
             RequestedPicks::Options(selections) => selections,
             RequestedPicks::MailAddress(raw) => {
                 let picks = mail_address::picks(*raw).map_err(Some)?;
-                let pure_withdrawal = allowed.is_some_and(|row| picks.within(&row.picks));
                 return Ok(Checked {
                     title: title(package).into(),
                     version,
@@ -200,7 +199,9 @@ impl Call<'_> {
                     saved,
                     chosen: Vec::new(),
                     changes,
-                    pure_withdrawal,
+                    // This save can start a macOS permission request, even
+                    // when the chosen address hasn't changed.
+                    pure_withdrawal: false,
                     #[cfg(any(test, organizer_changes_reviewed))]
                     organizer,
                 });
@@ -289,12 +290,20 @@ impl Call<'_> {
             }] => {
                 mail_address::confirmation(title, name.as_deref(), address, CONFIRM_SUMMARY_LIMIT)
             }
-            _ => chosen::line(
-                |name| summary(titles, name),
-                name.as_deref(),
-                chosen,
-                CONFIRM_SUMMARY_LIMIT,
-            ),
+            _ => {
+                let warning = changes_warning(titles);
+                let limit = CONFIRM_SUMMARY_LIMIT.saturating_sub(warning.chars().count());
+                let picked = chosen::line(
+                    |name| {
+                        let line = summary(titles, name);
+                        line.strip_suffix(warning).unwrap_or(&line).to_owned()
+                    },
+                    name.as_deref(),
+                    chosen,
+                    limit,
+                );
+                picked + warning
+            }
         };
         match operator_confirmation::confirm(
             self.frame,
@@ -919,10 +928,16 @@ fn named_summary(titles: &[Named<'_>], name: Option<&str>) -> String {
         };
         card_text::summary(&listed, name)
     };
-    if titles.iter().any(|item| item.withdraws_all_changes) {
-        summary.push_str(organizer_wording::ALL_CHANGES_OFF);
-    }
+    summary.push_str(changes_warning(titles));
     summary
+}
+
+fn changes_warning(titles: &[Named<'_>]) -> &'static str {
+    if titles.iter().any(|item| item.withdraws_all_changes) {
+        organizer_wording::ALL_CHANGES_OFF
+    } else {
+        ""
+    }
 }
 
 #[cfg(test)]

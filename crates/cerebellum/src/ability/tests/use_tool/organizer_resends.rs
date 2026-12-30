@@ -251,8 +251,12 @@ async fn a_reply_is_withheld_once_its_opt_in_or_grant_no_longer_holds() {
     let row = rig.grant();
     rig.store().revoke(AGENT, CALENDAR).unwrap().unwrap();
     rig.assert_withheld().await;
-    let stamp = rig.store().snapshot(AGENT, CALENDAR).unwrap().stamp;
-    let saved = rig.store().compare_and_write(row.clone(), stamp).unwrap();
+    // A build with only the readers can write the same read row without
+    // touching the separate change store. It cannot restore the stamp that
+    // the earlier call lost when its read permission was removed.
+    let readers = AbilityGrants::at_data_home(&rig.home, Some("test-computer".into()));
+    let stamp = readers.snapshot(AGENT, CALENDAR).unwrap().stamp;
+    let saved = readers.compare_and_write(row.clone(), stamp).unwrap();
     assert!(saved.is_some());
     assert_eq!(rig.grant(), row);
     rig.generation();

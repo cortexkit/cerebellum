@@ -357,7 +357,11 @@ async fn changes_must_be_a_boolean_and_supported() {
     let (writer, mut outgoing) = mpsc::channel(8);
     let reading = single(item(REMINDERS, &["live"], Some(false)));
     start(&f, &writer, 7, &reading).await;
-    let check = confirmation(&mut outgoing, "Turn on Reminders for this Fonso").await;
+    let check = confirmation(
+        &mut outgoing,
+        "Turn on Reminders for this Fonso: “Work · 1”",
+    )
+    .await;
     allow(&f, check);
     assert_eq!(
         reply(&mut outgoing, 7).await,
@@ -384,7 +388,7 @@ async fn a_client_that_does_not_know_changes_cannot_save_over_them() {
 
     // With changes off, the same request asks for reading only.
     let r = rig(&[(CALENDAR, &["live"], false)]);
-    let summary = "Turn on Calendar (read only) for this Fonso";
+    let summary = "Turn on Calendar (read only) for this Fonso: “Work · 2”";
     let reply = confirmed(&r, &single(old), summary, || ()).await;
     assert_eq!(reply, saved(false));
     let (state, items) = r.reached().pop().unwrap();
@@ -460,11 +464,11 @@ async fn any_difference_after_the_confirmation_refuses_the_whole_save() {
             let (params, summary) = match (in_batch, changes) {
                 (false, None) => (
                     single(calendar),
-                    "Turn on Calendar (read only) for this Fonso",
+                    "Turn on Calendar (read only) for this Fonso: “Work · 1”",
                 ),
                 (false, _) => (
                     single(calendar),
-                    "Turn on Calendar (read and change) for this Fonso",
+                    "Turn on Calendar (read and change) for this Fonso: “Work · 1”",
                 ),
                 (true, None) => (
                     batch(&[reminders, calendar]),
@@ -689,16 +693,19 @@ async fn every_save_that_is_not_only_withdrawals_still_asks() {
     }
 
     // These saves would withdraw the changes of every Fonso.
-    for (params, titles) in [
-        (single(calendar_off.clone()), "Calendar (read only)"),
+    for (params, summary) in [
+        (
+            single(calendar_off.clone()),
+            "Turn on Calendar (read only) for this Fonso: “Work · 1”",
+        ),
         (
             batch(&[calendar_off, reminders_off]),
-            "Calendar (read only) and Reminders (read only)",
+            "Turn on Calendar (read only) and Reminders (read only) for this Fonso",
         ),
     ] {
         let r = both_on();
         fs::write(r.changes_file(), b"unreadable").unwrap();
-        let summary = format!("Turn on {titles} for this Fonso{NOTICE}");
+        let summary = format!("{summary}{NOTICE}");
         let reply = confirmed(&r, &params, &summary, || ()).await;
         assert!(reply["result"].is_object(), "{reply}");
     }
@@ -847,7 +854,7 @@ async fn an_unreadable_store_is_announced_and_its_text_is_never_cut() {
     fs::write(r.changes_file(), b"unreadable").unwrap();
     // The opt-in can't be read, so changes are off and a missing member is fine.
     let calendar = item(CALENDAR, &["live"], None);
-    let summary = format!("Turn on Calendar (read only) for this Fonso{NOTICE}");
+    let summary = format!("Turn on Calendar (read only) for this Fonso: “Work · 1”{NOTICE}");
     let single_save = single(calendar.clone());
     assert_eq!(
         confirmed(&r, &single_save, &summary, || ()).await,

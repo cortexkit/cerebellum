@@ -289,13 +289,18 @@ impl AbilityGrants {
         &self,
         name: &str,
     ) -> Option<crate::ability_changes::image::StoredAbility> {
-        // Synthetic stores exercise the keyed path by attaching an isolated
-        // change store, even on a platform without a native organizer reader.
-        (self.has_machine_identity()
-            && (cfg!(all(organizer_changes_reviewed, not(test)))
-                || self.organizer_changes.is_some()))
-        .then(|| crate::ability_changes::image::StoredAbility::for_grant(name))
-        .flatten()
+        (self.has_machine_identity() && self.has_organizer())
+            .then(|| crate::ability_changes::image::StoredAbility::for_grant(name))
+            .flatten()
+    }
+
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    fn has_organizer(&self) -> bool {
+        // A production build with organizer changes must fail closed even if
+        // its change store is missing. Synthetic stores enable changes only
+        // when a fixture binds that store.
+        (cfg!(organizer_changes_reviewed) && self._production.is_some())
+            || self.organizer_changes.is_some()
     }
 
     #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]

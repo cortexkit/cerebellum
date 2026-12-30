@@ -394,8 +394,7 @@ impl AbilityGrants {
     }
 
     pub(super) fn is_organizer(&self, ability: &str) -> bool {
-        (cfg!(all(organizer_changes_reviewed, not(test))) || self.organizer_changes.is_some())
-            && StoredAbility::for_grant(ability).is_some()
+        self.has_organizer() && StoredAbility::for_grant(ability).is_some()
     }
 
     /// The state of the change store and the live opt-in of this saved row.
