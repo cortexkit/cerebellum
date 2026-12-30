@@ -571,13 +571,13 @@ mod call_record_deadline_tests {
         fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
             self.memory.load()
         }
-        fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+        fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
             self.before_write();
-            self.memory.append(bytes, version)
+            self.memory.append(bytes)
         }
-        fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+        fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
             self.before_write();
-            self.memory.replace(bytes, version)
+            self.memory.replace(bytes)
         }
     }
 
@@ -656,11 +656,11 @@ mod call_record_deadline_tests {
                 Ok(None)
             }
 
-            fn append(&self, _: &[u8], _: u64) -> Result<(), CallRecordError> {
+            fn append(&self, _: &[u8]) -> Result<(), CallRecordError> {
                 panic!("a call must not append without a durable header")
             }
 
-            fn replace(&self, _: &[u8], _: u64) -> Result<(), CallRecordError> {
+            fn replace(&self, _: &[u8]) -> Result<(), CallRecordError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Err(CallRecordError::WriteFailed("test disk is full".into()))
             }

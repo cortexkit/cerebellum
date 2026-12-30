@@ -127,7 +127,8 @@ print(json.dumps({
     # What `ck restore` puts back into this module's data folder. Permissions,
     # audit records and move records belong to the computer that they were made
     # on. Which chats read private content holds on every computer. Only these
-    # entries are exchanged, so the browser's own profile here stays.
+    # entries are exchanged, so the browser's own profile and the record of
+    # calls that ran here stay on this computer.
     "restore": {
         "how": "copy",
         "replaces": "entries",

@@ -2533,8 +2533,7 @@ async fn capture_late_entries_cover_all_endings_ack_and_custodian_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn capture_v4_floor_is_lazy_and_present_remains_v3() {
-    use cerebellum_core::format_floor::{read_floors, DurableFormat, FormatFloor};
+async fn capture_and_present_keep_distinct_handoff_rows() {
     use journal::call_records::{Begin, CallRecords, FilesystemCallRecordStorage, ScopeIdentity};
     let fixture = login_capture::test_support::fixture();
     fixture.launcher.script.lock().unwrap().logs_in = false;
@@ -2543,23 +2542,14 @@ async fn capture_v4_floor_is_lazy_and_present_remains_v3() {
         .raises("el_cap_floor")
         .answered_in_call("el_cap_floor", "allow");
     let path = cingulate.dir().join("call_records.jsonl");
-    let floor_path = cingulate.dir().join("format-floor.json");
     let mut planes = cingulate.planes(&fixture);
     planes.calls = Arc::new(CallRecords::open(
-        Box::new(
-            FilesystemCallRecordStorage::new(path.clone())
-                .with_format_floor(FormatFloor::at(&floor_path)),
-        ),
+        Box::new(FilesystemCallRecordStorage::new(path.clone())),
         wall_clock_ms(),
     ));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "{\"format\":\"call-records\",\"version\":2}\n"
-    );
-    assert_eq!(
-        read_floors(&floor_path).unwrap().get("call-records"),
-        Some(&2),
-        "starting the build must remain compatible with a v2 reader"
+        "{\"format\":\"call-records\",\"version\":7}\n"
     );
     let facts = planes.routes.get(4, 1).unwrap();
     let principal = journal::call_records::principal_label(facts.principal.as_ref());
@@ -2572,10 +2562,6 @@ async fn capture_v4_floor_is_lazy_and_present_remains_v3() {
         ),
         Begin::Execute(_)
     ));
-    assert_eq!(
-        read_floors(&floor_path).unwrap().get("call-records"),
-        Some(&2)
-    );
     planes
         .calls
         .hold_handoff(
@@ -2588,14 +2574,7 @@ async fn capture_v4_floor_is_lazy_and_present_remains_v3() {
         )
         .unwrap();
     let present_only = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(
-        present_only.lines().next(),
-        Some("{\"format\":\"call-records\",\"version\":3}")
-    );
-    assert_eq!(
-        read_floors(&floor_path).unwrap().get("call-records"),
-        Some(&3)
-    );
+    assert!(present_only.contains("\"handoff\":{"));
     assert!(!present_only.contains("\"capture\""));
     let (tx, mut rx) = mpsc::channel(8);
     assert_eq!(
@@ -2603,24 +2582,7 @@ async fn capture_v4_floor_is_lazy_and_present_remains_v3() {
         "capture_pending"
     );
     let captured = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(
-        captured.lines().next(),
-        Some("{\"format\":\"call-records\",\"version\":4}")
-    );
     assert!(captured.contains("\"capture\":true"));
-    assert_eq!(
-        read_floors(&floor_path).unwrap().get("call-records"),
-        Some(&4)
-    );
-    let header: Value = serde_json::from_str(captured.lines().next().unwrap()).unwrap();
-    assert!(
-        DurableFormat::new("call-records", 3)
-            .refuse_newer(header["version"].as_u64().unwrap())
-            .is_err(),
-        "a v3 reader must refuse before decoding capture state"
-    );
-    assert!(crate::durable_formats::readable_formats()
-        .contains(&journal::call_records::CALL_RECORD_FORMAT));
     interrupt_capture(&planes, 347).await;
 }
 
@@ -2645,7 +2607,7 @@ async fn capture_restart_settles_interrupted_and_preserves_retention_and_format(
     // Opening the store initializes only the ordinary header, no call rows.
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "{\"format\":\"call-records\",\"version\":2}\n"
+        "{\"format\":\"call-records\",\"version\":7}\n"
     );
     let (tx, mut rx) = mpsc::channel(8);
     assert_eq!(
@@ -2656,7 +2618,7 @@ async fn capture_restart_settles_interrupted_and_preserves_retention_and_format(
     assert!(
         persisted
             .lines()
-            .any(|line| serde_json::from_str::<Value>(line).unwrap()["version"] == 4),
+            .any(|line| serde_json::from_str::<Value>(line).unwrap()["version"] == 7),
         "{persisted}"
     );
     assert!(!login_capture::test_support::contains_bytes(

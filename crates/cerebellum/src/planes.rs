@@ -533,6 +533,17 @@ impl Planes {
         signed_in: Option<Arc<browser_signed_in::SignedInDomains>>,
         browser: PlaneInputs,
     ) -> Self {
+        Self::with_browser_state_and_calls(health, journal, standing, signed_in, browser, None)
+    }
+
+    pub(crate) fn with_browser_state_and_calls(
+        health: Arc<HealthState>,
+        journal: JournalPersistence,
+        standing: Option<Arc<browser_standing_grants::StandingBrowserGrants>>,
+        signed_in: Option<Arc<browser_signed_in::SignedInDomains>>,
+        browser: PlaneInputs,
+        calls: Option<journal::call_records::CallRecords>,
+    ) -> Self {
         // Built before the launch service, which publishes what its startup
         // recovery kept into this plane's registry.
         // Both modes use the unified grant path. Isolation changes storage,
@@ -656,12 +667,12 @@ impl Planes {
                     .with_activity(activity.clone()),
             )
         };
-        let calls = Arc::new(match journal {
+        let calls = Arc::new(calls.unwrap_or_else(|| match journal {
             JournalPersistence::Durable => {
-                journal::call_records::CallRecords::open_durable(wall_clock_ms())
+                journal::call_records::CallRecords::without_startup_location()
             }
             JournalPersistence::Isolated => journal::call_records::CallRecords::in_memory(),
-        });
+        }));
         let routes = Arc::new(RouteBindings {
             display: Arc::new(tool_display::Records::with_events(Arc::clone(
                 &calls.events,

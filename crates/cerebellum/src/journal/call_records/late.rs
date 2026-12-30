@@ -189,17 +189,6 @@ impl HeldHandoff {
         })
     }
 
-    pub(super) fn requires_reader_6(&self) -> bool {
-        self.scope_ended()
-            || matches!(
-                self.phase,
-                Phase::Result {
-                    outcome: LateOutcome::Handoff(HandoffEnding::Unknown),
-                    ..
-                }
-            )
-    }
-
     pub(super) fn scope_ended(&self) -> bool {
         matches!(
             self.phase,
@@ -1195,14 +1184,14 @@ mod tests {
             fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
                 self.memory.load()
             }
-            fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+            fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
                 if self.refuse.load(Relaxed) {
                     return Err(CallRecordError::WriteFailed("fixture".into()));
                 }
-                self.memory.append(bytes, version)
+                self.memory.append(bytes)
             }
-            fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
-                self.memory.replace(bytes, version)
+            fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
+                self.memory.replace(bytes)
             }
         }
 

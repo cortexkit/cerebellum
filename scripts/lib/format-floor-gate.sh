@@ -6,8 +6,8 @@
 # such a record -- after a rollback, in production, with a browser profile
 # locked until someone deletes the lock by hand. So each writer raises a floor
 # before it first writes a format, in the floor file of the data tree it
-# writes into (`journal/format-floor.json`, `browser/format-floor.json` under
-# the module's data directory), and this gate compares those floors with what
+# writes into (including `calls/format-floor.json`, outside the backup), and
+# this gate compares those floors with what
 # the build being staged can read, before the build is handed over.
 #
 # Usage:

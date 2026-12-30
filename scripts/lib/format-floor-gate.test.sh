@@ -37,15 +37,17 @@ check_floor() {
 # Set older_format to make the report look like one from a build that reads
 # only version 1 of that format.
 older_format=""
+older_version=1
 as_older_build() {
   python3 -c '
 import json, sys
 report = json.load(sys.stdin)
 if sys.argv[1]:
-    assert report["supported"][sys.argv[1]] > 1
-    report["supported"][sys.argv[1]] = 1
+    ceiling = int(sys.argv[2])
+    assert report["supported"][sys.argv[1]] > ceiling
+    report["supported"][sys.argv[1]] = ceiling
 json.dump(report, sys.stdout)
-' "$older_format"
+' "$older_format" "$older_version"
 }
 
 # expect <case> <exit status> <data home> [text the output must contain]
@@ -141,6 +143,20 @@ expect "the refusal names the floor file it came from" 1 "$home" \
 new_data_home
 floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{first: supported[first] + 1}'
 expect "a journal floor one version above the build refuses" 1 "$home" "  $first: on disk at version"
+
+for tree in calls journal; do
+  new_data_home
+  path="$home/cortexkit/cerebellum/$tree/format-floor.json"
+  mkdir -p "$(dirname "$path")"
+  floor "$path" '{"call-records": 7}'
+  expect "the current reader accepts call-records 7 from $tree" 0 "$home"
+  older_format=call-records
+  older_version=6
+  expect "call-records reader 6 refuses reader floor 7 in $tree" 1 "$home" \
+    "call-records: on disk at version 7, this build reads up to 6  ($path)"
+  older_format=""
+  older_version=1
+done
 
 new_data_home
 floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"ability-grants": 1}'

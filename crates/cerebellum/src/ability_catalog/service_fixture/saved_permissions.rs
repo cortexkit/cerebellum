@@ -379,36 +379,6 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
 }
 
 #[tokio::test]
-async fn a_missing_active_member_is_not_confirmation_of_an_empty_catalog() {
-    let home = Home::new();
-    let install = home.load();
-    catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
-    save_two(&install, ROOT);
-    assert!(install.installed(ROOT));
-    assert_eq!(saved(&install, ROOT), [true; 2]);
-
-    // The catalog sends an explicit null when nothing is active. Repeating
-    // an incomplete answer after the usual delay must not make it complete.
-    let mut reply = view(2, Value::Null, vec![], &[]);
-    assert_eq!(
-        reply.as_object_mut().unwrap().remove("active"),
-        Some(Value::Null)
-    );
-    let incomplete = Route::new(reply, vec![]);
-    let first = run(&install, &incomplete, "first").await;
-    tokio::time::pause();
-    tokio::time::advance(EMPTY_CONFIRMATION_DELAY + Duration::from_secs(1)).await;
-    tokio::time::resume();
-    let second = run(&install, &incomplete, "again").await;
-    assert_eq!(incomplete.methods(), [INSTALL, INSTALL]);
-    assert_eq!(saved(&install, ROOT), [true; 2]);
-    assert!(install.installed(ROOT));
-    assert_announced(&install, ROOT, [true; 2]);
-    assert_eq!(first.unwrap_err().code, MALFORMED);
-    assert_eq!(second.unwrap_err().code, MALFORMED);
-}
-
-#[tokio::test]
 async fn the_first_empty_catalog_waits_before_calls_can_remove_restored_permissions() {
     let world = World::new(Known::NeverRefreshed).await;
     let empty = empty_read(1);

@@ -123,7 +123,7 @@ When a Fonso reaches a sign-in page in its own browser, it can hand the window t
 
 To save a sign-in in the Credential Vault, a Fonso can ask you to sign in once in a new, empty browser window. Your own browser isn't touched. After you sign in, the session is checked against a page of that site, the temporary window and its folder are deleted, and only then is the signed-in session saved in the vault. Fonsos later use it without seeing it.
 
-A Fonso can also fill a sign-in form in its own browser from a login you saved in the vault. It names the saved login and the fields; it never sees the password, and the vault asks for your approval. The Fonso's browser doesn't offer to save passwords, so that no login gets into it past the vault. If you allow the login for signing in, you aren't asked again about the sign-in button: the Fonso can press the button of the form it just filled once, and so can a worker of the Fonso if your approval covers it. Closing a cookie notice or opening the sign-in box makes no difference. It asks as usual if it typed or clicked anything else in that form, if the page changed the form in the meantime, if the form goes to another site or has more than one button that sends it, or if you have just answered **Don't allow** for that site.
+A Fonso can also fill a sign-in form in its own browser from a login you saved in the vault. It names the saved login and the fields; it never sees the password, and the vault asks for your approval. The Fonso's browser doesn't save passwords, so that no login gets into it past the vault. If you allow the login for signing in, you aren't asked again about the sign-in button: the Fonso can press the button of the form it just filled once, and so can a worker of the Fonso if your approval covers it. Closing a cookie notice or opening the sign-in box makes no difference. It asks as usual if it typed or clicked anything else in that form, if the page changed the form in the meantime, if the form goes to another site or has more than one button that sends it, or if you have just answered **Don't allow** for that site.
 
 ### Let a Fonso read your calendar, reminders, contacts, messages or mail
 
@@ -233,6 +233,8 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 CortexKit backs up the record of browser starts, your approvals and which ones were revoked, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start.
 
 CortexKit leaves out the entire Fonso browser folder, including the profile index and the list of sites your Fonsos have signed in to. It also leaves out the log of actions, installed abilities, the rows waiting to be shown and how long apps took to return to the front. On a Mac, the backup omits the record of which new permissions prompted Browser and Computer Use to request a restart.
+
+The record of recent actions stays on this computer and isn't part of CortexKit backups, so bringing back a backup can't make an action run twice.
 
 CortexKit also leaves out the `fleet-guard` folder. On macOS, Time Machine leaves it out too. After a restore, shared permissions pause and your Fonsos ask again until Connected Devices reports which permissions you revoked. Copying the data folder or moving to a new computer also pauses shared permissions.
 

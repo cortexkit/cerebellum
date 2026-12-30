@@ -3,7 +3,10 @@
 //! A password that `fill_login` types, or that a person types while signing in,
 //! would otherwise end up in the profile: Chrome asks "Save password?" and shows
 //! the password on a click. Once saved, Chrome fills it in later without the
-//! person's approval.
+//! person's approval, also with both settings off (measured with Chrome 158). So
+//! logins that an earlier version let Chrome save are removed as well.
+
+use std::path::Path;
 
 use serde_json::{Map, Value};
 
@@ -58,6 +61,23 @@ pub(crate) fn merge_settings(
         .map_err(|_| UnreadablePreferences)
 }
 
+/// Remove the logins that Chrome has saved in the profile folder `directory`.
+/// Chrome has two stores, each with files of its own beside it, and starts with
+/// an empty one if there is none.
+pub(crate) fn remove_saved_logins(directory: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("Login Data")
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) use on_disk::turn_off;
 
@@ -69,7 +89,10 @@ mod on_disk {
 
     use cerebellum_core::private_fs;
 
-    use super::{merge_settings, DEFAULT_PROFILE, PREFERENCES, PREFERENCES_LIMIT, SET_ASIDE};
+    use super::{
+        merge_settings, remove_saved_logins, DEFAULT_PROFILE, PREFERENCES, PREFERENCES_LIMIT,
+        SET_ASIDE,
+    };
 
     /// Turn password saving off in the profile at `profile`. Chrome reads these
     /// settings at its start and writes them on its own while it runs, so call
@@ -84,6 +107,7 @@ mod on_disk {
             }
             Err(error) => return Err(error),
         }
+        remove_saved_logins(&directory)?;
         let path = directory.join(PREFERENCES);
         let existing = read(&path)?;
         let merged = match merge_settings(existing.as_deref()) {
@@ -192,6 +216,30 @@ mod tests {
         let written = fs::metadata(&path).unwrap().modified().unwrap();
         turn_off(profile.path()).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
+    }
+
+    #[test]
+    fn saved_logins_are_removed_and_sign_ins_stay() {
+        let profile = ScratchDir::new("password-saving");
+        let directory = profile.path().join(DEFAULT_PROFILE);
+        fs::create_dir(&directory).unwrap();
+        for name in [
+            "Login Data",
+            "Login Data-journal",
+            "Login Data For Account",
+            "Login Data For Account-journal",
+            "Cookies",
+            "Web Data",
+        ] {
+            fs::write(directory.join(name), "x").unwrap();
+        }
+        turn_off(profile.path()).unwrap();
+        let mut left: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Cookies", PREFERENCES, "Web Data"]);
     }
 
     #[test]

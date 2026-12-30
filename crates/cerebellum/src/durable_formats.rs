@@ -45,7 +45,6 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::browser_launch::LAUNCH_RECOVERY_CLEAR_FORMAT,
         crate::legacy_activity_files::BROWSER_ENTRY_READ_FORMAT,
         crate::legacy_activity_files::COMPUTER_ENTRY_READ_FORMAT,
-        crate::journal::call_records::CALL_RECORD_FORMAT,
         crate::cingulate_client::desk::CINGULATE_RAISED_FORMAT,
         #[cfg(windows)]
         WINDOWS_REBIND_PENDING_FORMAT,
@@ -63,6 +62,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::private_content::PRIVATE_CONTENT_FORMAT,
         crate::agent_data::CHECKPOINT_READ_FORMAT,
         cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT,
+        // Under `calls/`, outside the backup.
+        crate::journal::call_records::CALL_RECORD_FORMAT,
         // In a folder of its own. It raises no floor: an older build can do without it.
         crate::permission_setup::RESTART_FORMAT,
     ]
@@ -76,7 +77,8 @@ pub fn floor_paths() -> Option<BTreeMap<&'static str, PathBuf>> {
     let data_home = cerebellum_core::platform_dirs::data_home()?;
     Some(
         FLOOR_TREES
-            .into_iter()
+            .iter()
+            .copied()
             .map(|tree| (tree, floor_path(&data_home, tree)))
             .collect(),
     )

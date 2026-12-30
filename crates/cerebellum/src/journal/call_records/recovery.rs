@@ -1,7 +1,6 @@
 use super::*;
 
 const RETRY_DELAY: Duration = Duration::from_secs(3);
-type Loaded = (u64, Vec<CallRecord>);
 
 /// A write may have reached disk even when the caller never installed its row.
 #[derive(Debug)]
@@ -31,22 +30,18 @@ impl Recovery {
 
 pub(super) fn read_complete(
     storage: &dyn CallRecordStorage,
-) -> Result<Option<Loaded>, CallRecordError> {
+) -> Result<Option<Vec<CallRecord>>, CallRecordError> {
     let Some(bytes) = storage.load()? else {
         return Ok(None);
     };
     // Validate before truncating so a malformed complete row or an unsupported
     // version is left alone. A partial row can end in the middle of a character.
-    let end = bytes
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .map_or(0, |i| i + 1);
-    let complete = &bytes[..end];
-    let parsed = parse_versioned(complete)?;
-    if end < bytes.len() {
-        storage.truncate_tail(complete, parsed.0)?;
+    let complete = complete_prefix(&bytes);
+    let parsed = parse_active(complete)?;
+    if complete.len() < bytes.len() {
+        storage.truncate_tail(complete)?;
     }
-    Ok((end != 0).then_some(parsed))
+    Ok(Some(parsed))
 }
 
 impl Entry {
@@ -122,12 +117,9 @@ impl CallRecords {
                 false,
             )
         };
-        let (version, rows) = read_complete(self.storage.as_ref())
+        let rows = read_complete(self.storage.as_ref())
             .map_err(|error| (error, true))?
             .ok_or_else(conflict)?;
-        if version < inner.file_version {
-            return Err(conflict());
-        }
         if let Some(UncertainRow {
             record,
             before,
@@ -157,16 +149,13 @@ impl CallRecords {
                     if late::reconcile_record(&mut record, now_ms) {
                         let ending = interrupted.get_or_insert(record);
                         let bytes = line(ending).map_err(|error| (error, false))?;
-                        self.storage
-                            .append(&bytes, version)
-                            .map_err(|error| (error, true))?;
+                        self.storage.append(&bytes).map_err(|error| (error, true))?;
                         record = ending.clone();
                     }
                     self.install_recovered_row(inner, key, record);
                 }
             }
         }
-        inner.file_version = version;
         Ok(())
     }
 
