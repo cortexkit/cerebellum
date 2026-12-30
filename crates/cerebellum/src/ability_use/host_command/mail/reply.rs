@@ -393,6 +393,7 @@ async fn while_permitted<T>(
         reason = guard.wait_for_refusal() => Err(Refusal::new(match reason {
             GuardRefusal::Deadline => "expired",
             GuardRefusal::Ended(code) if code == "cancelled" => code,
+            GuardRefusal::MailLimited | GuardRefusal::MailLimitUnknown { .. } => reason.code(),
             _ => "withdrawn",
         })),
         answer = question => answer.map_err(Refusal::from),

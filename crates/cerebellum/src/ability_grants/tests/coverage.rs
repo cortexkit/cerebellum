@@ -17,6 +17,7 @@ fn installed_reach() -> Reach {
 
 fn grant(home: &DataHome) -> GrantRow {
     let store = home.store(Some(MACHINE));
+    store.enable_unrestricted_mail_fixture(AGENT);
     let mut granted = row();
     granted.reach = installed_reach();
     granted.picks.sites = vec!["https://example.com".into()];

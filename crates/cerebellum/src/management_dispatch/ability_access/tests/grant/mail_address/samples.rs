@@ -60,6 +60,8 @@ fn save(f: &Fixture, agent: &str, address: &str) {
 #[tokio::test]
 async fn settings_and_automations_match_the_recorded_samples() {
     let Some(mut f) = fixture() else { return };
+    f.store().enable_unrestricted_mail_fixture(MIRA);
+    f.store().enable_unrestricted_mail_fixture(LIN);
     f.planes
         .management
         .abilities

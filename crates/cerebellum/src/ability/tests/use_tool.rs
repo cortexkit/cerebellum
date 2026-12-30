@@ -171,6 +171,9 @@ impl Fixture {
     }
 
     fn seed_picks(&self, agent: &str, token: Token, ids: &[&str]) {
+        if token == Token::Mail {
+            self.store().enable_unrestricted_mail_fixture(agent);
+        }
         let version =
             AbilityVersion::from_package(&parse_builtin(builtin_manifest(token)).unwrap());
         let snapshot = self.store().snapshot(agent, &version.ability).unwrap();

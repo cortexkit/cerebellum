@@ -794,6 +794,7 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
             let f = rig_for(&fake, false);
             let other = "another-fonso";
             if after_issue {
+                f.store().enable_unrestricted_mail_fixture(other);
                 let mut row = f.store().snapshot(AGENT, MAIL_DRAFTS).unwrap().row.unwrap();
                 row.agent_id = other.into();
                 let stamp = f.store().snapshot(other, MAIL_DRAFTS).unwrap().stamp;

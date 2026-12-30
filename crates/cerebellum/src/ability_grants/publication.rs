@@ -12,13 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 use std::{
     sync::TryLockError,
     time::{Duration, Instant},
 };
 
-use super::{storage::Filesystem, turn_on, Pair, Rows, Stamp, StoreError};
+use super::{mail_limit, storage::Filesystem, turn_on, Pair, Rows, Stamp, StoreError};
 use crate::{ability_catalog::lookup::Absent, private_content::ReplaceError};
 
 pub(super) struct ProcessState {
@@ -40,6 +39,7 @@ pub(super) struct ProcessState {
     pub(super) unconfirmed_revokes: BTreeMap<Pair, u64>,
     pub(super) offers: turn_on::Offers,
     pub(super) invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
+    pub(super) mail: mail_limit::Limits,
 }
 
 impl ProcessState {
@@ -54,6 +54,7 @@ impl ProcessState {
             unconfirmed_revokes: BTreeMap::new(),
             offers: turn_on::Offers::default(),
             invocations: BTreeMap::new(),
+            mail: mail_limit::Limits::default(),
         }
     }
 
@@ -193,10 +194,15 @@ impl GrantCell {
         })
     }
 
+    /// Try without waiting, so a caller can give back its reply queue slot if
+    /// another operation holds the store.
+    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, ProcessState>> {
+        self.process.try_lock().ok()
+    }
+
     /// The state as soon as no one holds it, or `None` if that takes longer than
     /// `wait` or a holder panicked. It blocks the thread, so don't call it on a
     /// thread of the async runtime.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(super) fn lock_within(&self, wait: Duration) -> Option<MutexGuard<'_, ProcessState>> {
         const BETWEEN_TRIES: Duration = Duration::from_millis(5);
         let started = Instant::now();

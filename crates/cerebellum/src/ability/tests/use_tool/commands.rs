@@ -19,6 +19,7 @@ const ALT: &str = r#"{"to":["other@example.com"],"subject":"Other","body":"Other
 
 fn rig() -> Fixture {
     let f = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    f.store().enable_unrestricted_mail_fixture(AGENT);
     f.head();
     f
 }

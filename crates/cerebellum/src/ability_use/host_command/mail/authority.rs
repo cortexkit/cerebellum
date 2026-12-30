@@ -235,7 +235,9 @@ impl IssueCommit {
 /// A store that can't be read says nothing about what the person decided.
 fn grant_refusal(why: GuardRefusal) -> Refusal {
     Refusal::new(match why {
-        GuardRefusal::StoreUnavailable => why.code(),
+        GuardRefusal::StoreUnavailable
+        | GuardRefusal::MailLimited
+        | GuardRefusal::MailLimitUnknown { .. } => why.code(),
         _ => "withdrawn",
     })
 }

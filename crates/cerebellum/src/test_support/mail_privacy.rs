@@ -63,6 +63,7 @@ impl Fixture {
         let management = Arc::get_mut(&mut planes.management).unwrap();
         management.abilities.abilities = AbilityPlane::for_mail_privacy_test();
         let grants = Arc::new(AbilityGrants::in_memory());
+        grants.enable_unrestricted_mail_fixture(AGENT);
         seed(&grants);
         management.abilities.ability_grants = Some(grants);
         management

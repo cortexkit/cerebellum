@@ -53,6 +53,7 @@ fn required() -> Value {
 }
 
 fn save_address(store: &AbilityGrants, address: &str) {
+    store.enable_unrestricted_mail_fixture(AGENT);
     let builtin = HOST_BUILTINS
         .iter()
         .find(|builtin| builtin.name == MAIL_ADDRESS)

@@ -1,5 +1,405 @@
 //! Local evidence for enforcing the registry's Apple Mail limits.
 
+mod delivery;
+mod drain;
 mod limits_file;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) use limits_file::FORMAT;
+
+use std::{collections::BTreeMap, future::Future, num::NonZeroU64, pin::Pin, sync::Arc};
+
+use cerebellum_ability::tokens::Token;
+use tokio::{sync::Notify, time::Instant};
+
+use super::{AbilityGrants, GuardRefusal, Reach, StoreError};
+use delivery::DeliveryDecision;
+pub(crate) use delivery::SafeReply;
+pub(crate) use drain::Flight;
+use drain::{CommandReservation, Drain};
+
+const APPLE_MAIL: &str = "com.apple.mail";
+
+pub(super) fn broad(reach: &Reach) -> bool {
+    reach.mail_address
+        || reach
+            .stores
+            .iter()
+            .any(|store| store == Token::Mail.as_str())
+        || reach
+            .app_commands
+            .iter()
+            .any(|command| command.app == APPLE_MAIL)
+        || reach.apps.iter().any(|app| {
+            app.macos
+                .as_ref()
+                .is_some_and(|mac| mac.bundle_id.eq_ignore_ascii_case(APPLE_MAIL))
+        })
+}
+
+/// A fresh answer belongs to one owner and to the observations of one call.
+/// Only this module can turn checked observations into a permit.
+#[derive(Clone)]
+pub(crate) struct Permit {
+    owner: String,
+    residence_revision: u64,
+    restriction_revision: u64,
+    retirement: u64,
+    decision_generation: u64,
+    generation: Arc<Drain>,
+}
+
+pub(crate) struct AdmittedCall {
+    permit: Permit,
+    _in_flight: Flight,
+    decision: DeliveryDecision,
+}
+
+impl AdmittedCall {
+    pub(super) fn permit(&self) -> &Permit {
+        &self.permit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_for_test(&self) -> usize {
+        self.permit.generation.in_flight_for_test()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the reply handoff will keep the chosen safe reply"
+    )]
+    pub(crate) fn latch_reply(&self, reply: SafeReply) -> SafeReply {
+        self.decision.choose(reply)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the replay handoff will read the safe reply without the store"
+    )]
+    pub(crate) fn safe_reply(&self) -> Option<SafeReply> {
+        self.decision.safe()
+    }
+}
+
+type FreshAnswer<'a> = Pin<Box<dyn Future<Output = Result<Permit, GuardRefusal>> + Send + 'a>>;
+
+/// The reader supplies the answer; callers never use a kept permit as a fresh one.
+pub(super) trait FreshAnswers: Send + Sync {
+    fn answer<'a>(
+        &'a self,
+        store: &'a AbilityGrants,
+        owner: &'a str,
+        cutoff: Instant,
+    ) -> FreshAnswer<'a>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Applied {
+    revision: NonZeroU64,
+    restricted: bool,
+}
+
+#[derive(Default)]
+struct Owner {
+    applied: Option<Applied>,
+    highest: u64,
+    residence_revision: u64,
+    retirement: u64,
+    decision_generation: u64,
+    generation: Arc<Drain>,
+    earlier: Vec<Arc<Drain>>,
+    signals: Vec<std::sync::Weak<Notify>>,
+    #[cfg(any(test, feature = "test-support"))]
+    fixture: bool,
+}
+
+impl Owner {
+    fn limited(&self) -> bool {
+        self.applied.is_some_and(|decision| decision.restricted)
+    }
+
+    fn retire(&mut self) {
+        self.retirement = self
+            .retirement
+            .checked_add(1)
+            .expect("Mail retirement mark exhausted");
+        self.signals.retain(|signal| {
+            signal.upgrade().is_some_and(|signal| {
+                signal.notify_waiters();
+                true
+            })
+        });
+    }
+
+    fn apply(&mut self, decision: Applied) {
+        if self.applied == Some(decision) {
+            return;
+        }
+        self.earlier.push(std::mem::take(&mut self.generation));
+        self.earlier.retain(|drain| !drain.clear());
+        self.decision_generation = self
+            .decision_generation
+            .checked_add(1)
+            .expect("Mail decision generation exhausted");
+        self.applied = Some(decision);
+    }
+}
+
+/// Access to this state requires the grant store's process lock. Dropping an
+/// operation's hold does not: it can finish even during a grant-file write.
+#[derive(Default)]
+pub(super) struct Limits {
+    owners: BTreeMap<String, Owner>,
+    records: RecordOpen,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum RecordOpen {
+    #[default]
+    Pending,
+    Open,
+    Failed,
+}
+
+impl Limits {
+    pub(super) fn refusal(&self, owner: &str) -> GuardRefusal {
+        if self.owners.get(owner).is_some_and(Owner::limited) {
+            GuardRefusal::MailLimited
+        } else {
+            GuardRefusal::MailLimitUnknown { retryable: true }
+        }
+    }
+
+    /// Common final Mail check. No file or registry access belongs here.
+    pub(super) fn check(&self, owner: &str, permit: &Permit) -> Result<(), GuardRefusal> {
+        if permit.owner == owner
+            && self.owners.get(owner).is_some_and(|state| {
+                !state.limited()
+                    && permit.retirement == state.retirement
+                    && permit.residence_revision == state.residence_revision
+                    && permit.restriction_revision == state.highest
+                    && permit.restriction_revision
+                        == state.applied.map_or(0, |row| row.revision.get())
+                    && permit.decision_generation == state.decision_generation
+                    && Arc::ptr_eq(&permit.generation, &state.generation)
+            })
+        {
+            Ok(())
+        } else {
+            Err(self.refusal(owner))
+        }
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        permit: Permit,
+        signal: &Arc<Notify>,
+    ) -> Result<AdmittedCall, GuardRefusal> {
+        self.check(&permit.owner, &permit)?;
+        let state = self
+            .owners
+            .get_mut(&permit.owner)
+            .expect("checked Mail owner");
+        state.signals.retain(|signal| signal.strong_count() != 0);
+        state.signals.push(Arc::downgrade(signal));
+        Ok(AdmittedCall {
+            _in_flight: state.generation.hold(),
+            permit,
+            decision: DeliveryDecision::default(),
+        })
+    }
+
+    pub(super) fn hold(&self, owner: &str, permit: &Permit) -> Result<Flight, GuardRefusal> {
+        self.check(owner, permit)?;
+        Ok(permit.generation.hold())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the command callback will hold the reservation through settlement"
+    )]
+    fn reserve_command(
+        &self,
+        owner: &str,
+        permit: &Permit,
+    ) -> Result<CommandReservation, GuardRefusal> {
+        self.hold(owner, permit).map(CommandReservation::new)
+    }
+
+    /// An observed Mail limit can end work even if its revision is too old to
+    /// replace the applied decision.
+    #[allow(
+        dead_code,
+        reason = "the Mail reader and disk owner will report usable true rows"
+    )]
+    fn observe_limit(&mut self, owner: &str, revision: NonZeroU64) {
+        let state = self.owners.entry(owner.into()).or_default();
+        state.retire();
+        state.highest = state.highest.max(revision.get());
+        if state
+            .applied
+            .is_none_or(|applied| revision >= applied.revision)
+        {
+            state.apply(Applied {
+                revision,
+                restricted: true,
+            });
+        }
+    }
+
+    fn records_opened(&mut self, opened: bool) {
+        if self.records == RecordOpen::Pending {
+            self.records = if opened {
+                RecordOpen::Open
+            } else {
+                RecordOpen::Failed
+            };
+        }
+    }
+
+    /// Check only whether local work has finished. Confirmation also needs a
+    /// durable row, agreeing current registry answers and an authenticated
+    /// connection to the registry.
+    #[allow(
+        dead_code,
+        reason = "the Mail reader will require this before confirming a row"
+    )]
+    fn drained(&self, owner: &str, decision: Applied) -> bool {
+        self.records == RecordOpen::Open
+            && self.owners.get(owner).is_some_and(|state| {
+                state.applied == Some(decision)
+                    && state.highest == decision.revision.get()
+                    && state.earlier.iter().all(|drain| drain.clear())
+                    && (!decision.restricted || state.generation.clear())
+            })
+    }
+}
+
+impl AbilityGrants {
+    /// Ask for one matching live answer, started by this request. A cached
+    /// permissive verdict is not a substitute for a fresh answer.
+    #[allow(
+        dead_code,
+        reason = "admission, issue and delivery will request fresh answers"
+    )]
+    pub(crate) async fn fresh_mail_answer(
+        &self,
+        owner: &str,
+        cutoff: Instant,
+    ) -> Result<Permit, GuardRefusal> {
+        if let Some(reader) = self.mail_answers.get().filter(|_| Instant::now() < cutoff) {
+            let answer = tokio::time::timeout_at(cutoff, reader.answer(self, owner, cutoff)).await;
+            if let Some(answer) = answer.ok().filter(|_| Instant::now() < cutoff) {
+                return answer;
+            }
+        }
+        Err(self.grants.try_lock().map_or(
+            GuardRefusal::MailLimitUnknown { retryable: true },
+            |state| state.mail.refusal(owner),
+        ))
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the Mail reader and disk owner will report usable true rows"
+    )]
+    pub(crate) fn observe_mail_limit(
+        &self,
+        owner: &str,
+        revision: NonZeroU64,
+    ) -> Result<(), StoreError> {
+        self.lock()?.mail.observe_limit(owner, revision);
+        Ok(())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the CallRecords startup path will report one sticky open result"
+    )]
+    pub(crate) fn mail_call_records_opened(&self, opened: bool) -> Result<(), StoreError> {
+        self.lock()?.mail.records_opened(opened);
+        Ok(())
+    }
+
+    /// A Mail reply with a queue place must use the recorded call and a fresh
+    /// answer. `Ok(None)` means no lock was available; return the queue place.
+    #[allow(
+        dead_code,
+        reason = "the stored reply handoff will use this at the connection queue"
+    )]
+    pub(crate) fn try_mail_release<T, R>(
+        &self,
+        call: &AdmittedCall,
+        fresh: &Permit,
+        full: T,
+        enqueue: impl FnOnce(Result<T, &SafeReply>) -> R,
+    ) -> Result<Option<R>, GuardRefusal> {
+        let Some(state) = self.grants.try_lock() else {
+            return Ok(None);
+        };
+        let owner = &call.permit.owner;
+        if state.ended(owner) {
+            return Err(GuardRefusal::GrantChanged);
+        }
+        state.mail.check(owner, &call.permit)?;
+        state.mail.check(owner, fresh)?;
+        Ok(Some(call.decision.enqueue(full, enqueue)))
+    }
+
+    /// One synthetic owner in an isolated test store. It uses the same fresh
+    /// answer interface as the reader, without requiring a machine identity.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code, reason = "only synthetic Mail fixtures enable this source")]
+    pub(crate) fn enable_unrestricted_mail_fixture(&self, owner: &str) {
+        let mut state = self.lock().unwrap();
+        state.mail.owners.entry(owner.into()).or_default().fixture = true;
+        self.mail_answers.get_or_init(|| Box::new(FixtureAnswers));
+    }
+}
+
+impl Limits {
+    /// Legacy synchronous entry points cannot ask the registry. Only a named
+    /// fixture can supply an answer there; production stays closed.
+    pub(super) fn entry_permit(&self, owner: &str) -> Result<Permit, GuardRefusal> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(state) = self.owners.get(owner).filter(|state| state.fixture) {
+            let permit = Permit {
+                owner: owner.to_owned(),
+                residence_revision: state.residence_revision,
+                restriction_revision: 0,
+                retirement: state.retirement,
+                decision_generation: state.decision_generation,
+                generation: Arc::clone(&state.generation),
+            };
+            self.check(owner, &permit)?;
+            return Ok(permit);
+        }
+        Err(self.refusal(owner))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct FixtureAnswers;
+
+#[cfg(any(test, feature = "test-support"))]
+impl FreshAnswers for FixtureAnswers {
+    fn answer<'a>(
+        &'a self,
+        store: &'a AbilityGrants,
+        owner: &'a str,
+        cutoff: Instant,
+    ) -> FreshAnswer<'a> {
+        Box::pin(async move {
+            let Some(state) = store.grants.try_lock() else {
+                return Err(GuardRefusal::MailLimitUnknown { retryable: true });
+            };
+            if Instant::now() >= cutoff || state.ended(owner) {
+                return Err(state.mail.refusal(owner));
+            }
+            state.mail.entry_permit(owner)
+        })
+    }
+}
