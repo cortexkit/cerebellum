@@ -75,6 +75,8 @@
 pub(crate) mod approvals;
 pub(crate) mod budgets;
 pub(crate) mod carrier;
+#[cfg(test)]
+pub(crate) mod display_samples;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 mod email_card;
 mod health;

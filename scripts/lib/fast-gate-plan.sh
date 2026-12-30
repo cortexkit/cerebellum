@@ -370,6 +370,7 @@ permission_source_origins = {
     "email_rules.rs": ("permissions.rs",),
     "email_rules/mail_threads.rs": ("mail_threads.rs",),
     "fleet_permissions/budgets.rs": ("budgets.rs",),
+    "fleet_permissions/display_samples.rs": ("permissions/tests/samples.rs",),
     "fleet_permissions/route.rs": ("fleet_permissions/operations.rs",),
     "fleet_permissions/tests/choice.rs": ("fleet_permissions/tests/cards.rs", "fleet_permissions/tests/cards/stand_in.rs"),
     "restored/mail_tests.rs": ("fleet_permissions/tests/mail.rs", "fleet_permissions/tests.rs"),

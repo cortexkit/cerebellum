@@ -1,28 +1,20 @@
 use std::{fs, path::Path};
 
 use cerebellum_ability::label::UNNAMED_APP;
-use cingulate_grant::{
-    resource_label, DenyComputers, DenyInput, DenyRowInput, DenySubject, Resource, ResourceKind,
-    SubjectKind,
-};
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::agent_grants::shared_rows::{self, SharedTerms};
-use crate::authorization::{
-    HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE,
-};
+use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
+use crate::fleet_permissions::display_samples;
 
 use crate::email_rules::{Account, ComputerId, Effect, Method, Rule};
 
 const AGENT: &str = "agent-alf";
 const COMPUTER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SITE: &str = "github.com";
 const APP: &str = "com.apple.TextEdit";
 const FROM: &str = "me@example.com";
 const TO: &str = "anna@example.com";
-const DOMAIN: &str = "example.com";
 const AT: u64 = 1_000_000;
 const LATER: u64 = AT + 30 * 60 * 1000;
 
@@ -137,40 +129,12 @@ fn browser_rows() -> Vec<Value> {
     .collect()
 }
 
-fn record_of(number: u64, row_key: String) -> RecordOf {
-    RecordOf {
-        grant_id: format!("{number:032x}"),
-        record_digest: format!("{number:064x}"),
-        row_key,
-        computers: vec![COMPUTER.into(), OTHER.into()],
-    }
-}
-
 fn shared_sites() -> Vec<Value> {
-    fn shared_site(number: u64, paused: bool) -> SharedRow {
-        let record = record_of(
-            number,
-            format!("agent:{AGENT}|ability:browser|website:domain:{SITE}"),
-        );
-        SharedRow::new(
-            MACHINE,
-            SharedTerms {
-                index: 0,
-                agent_id: AGENT.into(),
-                subject: GrantSubject::Domain(SITE.into()),
-                severity: Severity::new(COMPOSE, false, false),
-                hazards: &[],
-                granted_at_ms: AT,
-            },
-            record,
-            paused,
-        )
-        .unwrap()
-    }
+    let [live, paused, waiting] = display_samples::sites();
     vec![
-        describe_shared(&shared_site(1, false)),
-        describe_shared(&shared_site(2, true)),
-        describe_waiting(&shared_site(3, false)),
+        describe_shared(&live),
+        describe_shared(&paused),
+        describe_waiting(&waiting),
     ]
 }
 
@@ -205,61 +169,20 @@ fn local_mail() -> Vec<Value> {
 }
 
 fn shared_mail() -> Vec<Value> {
-    let exact = format!("exact:{TO}");
-    let domain = format!("domain:{DOMAIN}");
-    let keys = [exact.as_str(), domain.as_str(), "anyone"];
-    let allows = keys.into_iter().zip([
-        RecipientScope::Exact { value: TO.into() },
-        RecipientScope::Domain {
-            value: DOMAIN.into(),
-        },
-        RecipientScope::Anyone {},
-    ]);
-    let mut rows: Vec<_> = (10..)
-        .zip(allows)
-        .map(|(number, (key, recipients))| {
-            let record = record_of(
-                number,
-                format!("agent:{AGENT}|connection:apple-mail:{FROM}|email:{key}"),
-            );
-            let allow = SharedAllow {
-                id: shared_rows::row_id(&record.grant_id, 0),
-                agent_id: AGENT.into(),
-                sender: FROM.into(),
-                recipients,
-                granted_at_ms: AT,
-                record,
-                paused: number == 12,
-            };
-            let mut result = describe_shared_allow(&allow);
-            note_paused(&mut result, allow.paused);
-            result
+    let (allows, denies) = display_samples::mail();
+    allows
+        .iter()
+        .map(|allow| {
+            let mut row = describe_shared_allow(allow);
+            note_paused(&mut row, allow.paused);
+            row
         })
-        .collect();
-    for (number, key) in (20..).zip(keys.map(Some).into_iter().chain([None])) {
-        let input = DenyInput {
-            deny_id: format!("{number:032x}"),
-            issuer: "cerebellum".into(),
-            computers: DenyComputers::Fleet,
-            rows: vec![DenyRowInput {
-                holder: DenyHolder::Agent {
-                    agent_id: AGENT.into(),
-                },
-                subject: DenySubject {
-                    kind: SubjectKind::Ability,
-                    id: shared::ABILITY.into(),
-                },
-                resource: key.map(|key| Resource {
-                    kind: ResourceKind::Email,
-                    key: key.into(),
-                    label: resource_label(ResourceKind::Email, key).unwrap(),
-                }),
-                actions: None,
-            }],
-        };
-        rows.push(describe_shared_deny(&SharedDeny::for_test(input, AT)).unwrap());
-    }
-    rows
+        .chain(
+            denies
+                .iter()
+                .map(|deny| describe_shared_deny(deny).unwrap()),
+        )
+        .collect()
 }
 
 #[test]
