@@ -169,6 +169,7 @@ pub struct AbilityGrants {
     machine_uuid: Option<String>,
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
     mail_answers: OnceLock<Box<dyn mail_limit::FreshAnswers>>,
+    mail_disk: Option<mail_limit::Disk>,
 }
 
 impl AbilityGrants {
@@ -195,18 +196,17 @@ impl AbilityGrants {
             machine_uuid: None,
             filings: Mutex::default(),
             mail_answers: OnceLock::new(),
+            mail_disk: None,
         }
     }
 
     pub fn production() -> Result<Self, StoreError> {
-        let path = cerebellum_core::journal::journal_data_path(STORE_FILE)
-            .map_err(|_| StoreError::DataHomeUnavailable)?;
-        Ok(Self {
-            grants: GrantCell::new(Filesystem::new(path)),
-            machine_uuid: crate::computer_grants::this_machine_uuid(),
-            filings: Mutex::default(),
-            mail_answers: OnceLock::new(),
-        })
+        let data_home =
+            cerebellum_core::platform_dirs::data_home().ok_or(StoreError::DataHomeUnavailable)?;
+        Ok(Self::at_data_home(
+            &data_home,
+            crate::computer_grants::this_machine_uuid(),
+        ))
     }
 
     /// Open against an explicit data home. The store does not touch the file
@@ -222,6 +222,7 @@ impl AbilityGrants {
             machine_uuid,
             filings: Mutex::default(),
             mail_answers: OnceLock::new(),
+            mail_disk: Some(mail_limit::Disk::new(data_home)),
         }
     }
 

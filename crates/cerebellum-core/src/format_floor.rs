@@ -425,13 +425,46 @@ fn read_regular(file: &mut fs::File) -> io::Result<Vec<u8>> {
 /// means the floor is absent. Newer or damaged evidence is not absence.
 pub fn read_mail_restriction_floor(data_home: &Path) -> Result<Option<u64>, FloorError> {
     let path = floor_path(data_home, MAIL_RESTRICTIONS_TREE);
-    let recorded = read_floors(&path)?
+    read_floor_bytes(&path)?.map_or(Ok(None), |bytes| {
+        decode_mail_restriction_floor(&path, &bytes)
+    })
+}
+
+/// Interpret a Mail floor from the supplied bytes, without opening any path.
+pub fn decode_mail_restriction_floor(path: &Path, bytes: &[u8]) -> Result<Option<u64>, FloorError> {
+    let version = decode_floors(path, bytes)?
         .get(MAIL_RESTRICTION_FORMAT.name)
         .copied();
-    if let Some(recorded) = recorded {
-        refuse_newer(&path, MAIL_RESTRICTION_FORMAT, recorded)?;
+    if let Some(version) = version {
+        refuse_newer(path, MAIL_RESTRICTION_FORMAT, version)?;
     }
-    Ok(recorded)
+    Ok(version)
+}
+
+/// Prepare the bytes for raising an uncached Mail floor. A sufficient floor
+/// keeps its exact bytes so an unchanged retry need not replace it on Unix.
+pub fn mail_restriction_floor_bytes(
+    path: &Path,
+    existing: Option<&[u8]>,
+) -> Result<Vec<u8>, FloorError> {
+    let mut floors =
+        existing.map_or_else(|| Ok(BTreeMap::new()), |bytes| decode_floors(path, bytes))?;
+    if let Some(version) = floors.get(MAIL_RESTRICTION_FORMAT.name) {
+        refuse_newer(path, MAIL_RESTRICTION_FORMAT, *version)?;
+        return Ok(existing.expect("an existing floor entry").to_vec());
+    }
+    floors.insert(
+        MAIL_RESTRICTION_FORMAT.name.to_string(),
+        MAIL_RESTRICTION_FORMAT.version,
+    );
+    serde_json::to_vec_pretty(&FloorDocument {
+        version: FORMAT_FLOOR_FORMAT.version,
+        floors,
+    })
+    .map_err(|error| FloorError::Corrupt {
+        path: path.to_path_buf(),
+        detail: error.to_string(),
+    })
 }
 
 fn refuse_newer(path: &Path, format: DurableFormat, version: u64) -> Result<(), FloorError> {

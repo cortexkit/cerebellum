@@ -79,7 +79,7 @@ fn g1_classifies_reach_not_title_or_picks() {
     assert!(broad(&AbilityVersion::from_package(&address).reach));
 }
 
-fn row(owner: &str, mail: bool) -> (GrantRow, AbilityVersion) {
+pub(super) fn row(owner: &str, mail: bool) -> (GrantRow, AbilityVersion) {
     let address = if owner == A {
         "a@example.invalid"
     } else {

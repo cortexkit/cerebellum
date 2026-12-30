@@ -1,8 +1,11 @@
 //! Encoding and reading applied decisions. The checksum detects damage; it
 //! never makes a stored false authoritative.
 
-use std::{io, num::NonZeroU64, path::Path};
+#[cfg(test)]
+use std::path::Path;
+use std::{io, num::NonZeroU64};
 
+#[cfg(test)]
 use cerebellum_core::format_floor::{
     module_directory, read_mail_restrictions_file, MAIL_RESTRICTIONS_TREE,
 };
@@ -14,16 +17,8 @@ pub(crate) use cerebellum_core::format_floor::MAIL_RESTRICTION_FORMAT as FORMAT;
 #[cfg(test)]
 mod tests;
 
-#[allow(
-    dead_code,
-    reason = "the Mail limits disk owner consumes this file in the next slice"
-)]
-const FILE: &str = "limits.json";
+pub(super) const FILE: &str = "limits.json";
 
-#[allow(
-    dead_code,
-    reason = "the Mail limits disk owner consumes these rows in the next slice"
-)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Decision {
@@ -33,10 +28,6 @@ pub(super) struct Decision {
     pub(super) restricted: bool,
 }
 
-#[allow(
-    dead_code,
-    reason = "the Mail limits disk owner uses this reader in the next slice"
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum FileState {
     Absent,
@@ -93,10 +84,6 @@ fn checksum(decisions: &[Decision]) -> String {
     format!("{:x}", Sha256::digest(canonical))
 }
 
-#[allow(
-    dead_code,
-    reason = "the Mail limits disk owner uses this writer in the next slice"
-)]
 pub(super) fn encode(decisions: Vec<Decision>) -> io::Result<Vec<u8>> {
     if !ordered(&decisions) {
         return Err(io::Error::new(
@@ -111,11 +98,7 @@ pub(super) fn encode(decisions: Vec<Decision>) -> io::Result<Vec<u8>> {
     })?)
 }
 
-#[allow(
-    dead_code,
-    reason = "the Mail limits disk owner uses this decoder in the next slice"
-)]
-fn decode(bytes: &[u8]) -> FileState {
+pub(super) fn decode(bytes: &[u8]) -> FileState {
     if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
         || cerebellum_ability::app_command::raw::unique_all_levels(bytes).is_err()
     {
@@ -162,10 +145,7 @@ fn decode(bytes: &[u8]) -> FileState {
     FileState::Valid(document.decisions)
 }
 
-#[allow(
-    dead_code,
-    reason = "the Mail limits disk owner uses this reader in the next slice"
-)]
+#[cfg(test)]
 pub(super) fn read(data_home: &Path) -> FileState {
     let path = module_directory(data_home)
         .join(MAIL_RESTRICTIONS_TREE)

@@ -1,12 +1,15 @@
 //! Local evidence for enforcing the registry's Apple Mail limits.
 
 mod delivery;
+pub(crate) mod disk;
+mod disk_files;
 mod drain;
 mod limits_file;
 
 #[cfg(test)]
 mod tests;
 
+pub(in crate::ability_grants) use disk::Disk;
 pub(crate) use limits_file::FORMAT;
 
 use std::{collections::BTreeMap, future::Future, num::NonZeroU64, pin::Pin, sync::Arc};
@@ -49,6 +52,7 @@ pub(crate) struct Permit {
     retirement: u64,
     decision_generation: u64,
     generation: Arc<Drain>,
+    disk: Option<disk::Proof>,
 }
 
 pub(crate) struct AdmittedCall {
@@ -96,7 +100,7 @@ pub(super) trait FreshAnswers: Send + Sync {
     ) -> FreshAnswer<'a>;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Applied {
     revision: NonZeroU64,
     restricted: bool,
@@ -111,6 +115,7 @@ struct Owner {
     decision_generation: u64,
     generation: Arc<Drain>,
     earlier: Vec<Arc<Drain>>,
+    staged: Option<NonZeroU64>,
     signals: Vec<std::sync::Weak<Notify>>,
     #[cfg(any(test, feature = "test-support"))]
     fixture: bool,
@@ -126,6 +131,10 @@ impl Owner {
             .retirement
             .checked_add(1)
             .expect("Mail retirement mark exhausted");
+        self.signal();
+    }
+
+    fn signal(&mut self) {
         self.signals.retain(|signal| {
             signal.upgrade().is_some_and(|signal| {
                 signal.notify_waiters();
@@ -145,6 +154,7 @@ impl Owner {
             .checked_add(1)
             .expect("Mail decision generation exhausted");
         self.applied = Some(decision);
+        self.staged = None;
     }
 }
 
@@ -154,6 +164,8 @@ impl Owner {
 pub(super) struct Limits {
     owners: BTreeMap<String, Owner>,
     records: RecordOpen,
+    disk: disk::View,
+    observations: u64,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -169,15 +181,35 @@ impl Limits {
         if self.owners.get(owner).is_some_and(Owner::limited) {
             GuardRefusal::MailLimited
         } else {
-            GuardRefusal::MailLimitUnknown { retryable: true }
+            GuardRefusal::MailLimitUnknown {
+                retryable: self.disk.fault().is_none(),
+            }
         }
     }
 
     /// Common final Mail check. No file or registry access belongs here.
     pub(super) fn check(&self, owner: &str, permit: &Permit) -> Result<(), GuardRefusal> {
+        self.check_observation(owner, permit)?;
+        if self.disk.proof(owner) == permit.disk && (permit.disk.is_some() || self.fixture(owner)) {
+            Ok(())
+        } else {
+            Err(self.refusal(owner))
+        }
+    }
+
+    fn fixture(&self, _owner: &str) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.owners.get(_owner).is_some_and(|owner| owner.fixture) {
+            return self.disk.unchecked();
+        }
+        false
+    }
+
+    fn check_observation(&self, owner: &str, permit: &Permit) -> Result<(), GuardRefusal> {
         if permit.owner == owner
             && self.owners.get(owner).is_some_and(|state| {
                 !state.limited()
+                    && state.staged.is_none()
                     && permit.retirement == state.retirement
                     && permit.residence_revision == state.residence_revision
                     && permit.restriction_revision == state.highest
@@ -231,10 +263,6 @@ impl Limits {
 
     /// An observed Mail limit can end work even if its revision is too old to
     /// replace the applied decision.
-    #[allow(
-        dead_code,
-        reason = "the Mail reader and disk owner will report usable true rows"
-    )]
     fn observe_limit(&mut self, owner: &str, revision: NonZeroU64) {
         let state = self.owners.entry(owner.into()).or_default();
         state.retire();
@@ -243,6 +271,7 @@ impl Limits {
             .applied
             .is_none_or(|applied| revision >= applied.revision)
         {
+            state.staged = None;
             state.apply(Applied {
                 revision,
                 restricted: true,
@@ -344,7 +373,7 @@ impl AbilityGrants {
         if state.ended(owner) {
             return Err(GuardRefusal::GrantChanged);
         }
-        state.mail.check(owner, &call.permit)?;
+        state.mail.check_observation(owner, &call.permit)?;
         state.mail.check(owner, fresh)?;
         Ok(Some(call.decision.enqueue(full, enqueue)))
     }
@@ -373,6 +402,7 @@ impl Limits {
                 retirement: state.retirement,
                 decision_generation: state.decision_generation,
                 generation: Arc::clone(&state.generation),
+                disk: self.disk.proof(owner),
             };
             self.check(owner, &permit)?;
             return Ok(permit);

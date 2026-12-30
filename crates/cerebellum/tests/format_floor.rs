@@ -148,6 +148,31 @@ mod mail_restrictions {
             Some(floor_path(&linked_home, MAIL_RESTRICTIONS_TREE).as_path())
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn d6_a_linked_mail_tree_does_not_govern_its_target_store() {
+        use std::os::unix::fs::symlink;
+
+        let home = Scratch::new("linked-mail-tree");
+        let outside = Scratch::new("outside-mail-tree");
+        let floor = floor_path(home.path(), MAIL_RESTRICTIONS_TREE);
+        let tree = floor.parent().unwrap();
+        fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        let store = outside
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("other-store.json");
+        fs::write(&store, b"synthetic store").unwrap();
+        symlink(store.parent().unwrap(), tree).unwrap();
+        let governing = FormatFloor::governing_under(&store, Some(home.path()));
+        assert_eq!(governing.path(), None);
+        governing.raise(GRANT_STORE_FORMAT).unwrap();
+        assert!(!outside.floor().exists());
+        assert_eq!(fs::read(store).unwrap(), b"synthetic store");
+        assert!(confirm_mail_restriction_floor(home.path()).is_err());
+    }
 }
 
 // ---- computer grant store ----
