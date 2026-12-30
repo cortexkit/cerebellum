@@ -143,20 +143,20 @@ async fn o2_o3_shared_marker_renews_a_read_without_restarting_it() {
         assert!(!task.is_finished());
         assert_eq!(call.source.questions(), [Question::State]);
         drop(held.release);
-        // The connection's outgoing queue cannot yet release a registry-issued
-        // admission. The read has resumed, but its data must not leave.
-        assert_eq!(
-            tokio::time::timeout(HANG_GUARD, task)
-                .await
-                .unwrap()
-                .unwrap(),
-            expected(UNKNOWN)
-        );
+        let reply = tokio::time::timeout(HANG_GUARD, task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
         assert_eq!(
             call.source.questions(),
             [Question::State, Question::Page, Question::Details]
         );
-        assert_eq!(peer.count(ACCESS), 2);
+        assert_eq!(
+            peer.count(ACCESS),
+            3,
+            "admission, renewal and release each read authority"
+        );
     }
 }
 
@@ -211,15 +211,17 @@ async fn o3_a_position_refresh_without_a_marker_keeps_existing_work_live() {
     assert_eq!(peer.count(RESTRICTIONS), 2);
     assert_eq!(peer.count(ACCESS), 3);
     drop(held.release);
-    assert_eq!(
-        tokio::time::timeout(HANG_GUARD, task)
-            .await
-            .unwrap()
-            .unwrap(),
-        expected(UNKNOWN)
-    );
+    let reply = tokio::time::timeout(HANG_GUARD, task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.get("result").is_some(), "{reply}");
     assert!(call.source.questions().contains(&Question::Details));
-    assert_eq!(peer.count(ACCESS), 3);
+    assert_eq!(
+        peer.count(ACCESS),
+        4,
+        "release uses a live answer even without a new marker"
+    );
 }
 
 #[tokio::test]
@@ -308,13 +310,17 @@ async fn o9_permission_wait_ends_without_another_source_question() {
 }
 
 #[tokio::test]
-async fn u1_mail_address_new_does_not_send_a_count_through_its_unwired_queue() {
+async fn u1_mail_address_new_sends_a_count_only_with_current_authority() {
     let peer = Peer::default();
     peer.inventory(inventory(1, &[]));
     peer.access(OWNER, access(1, 0, false, "here", 0));
     let rig = rig_with_saved_address(peer.clone(), true, Some(ID));
     let call = IncomingMail::new(rig.store.clone());
-    assert_eq!(call.notice().await, expected(UNKNOWN));
+    let reply = call.notice().await;
+    assert_eq!(reply["count"], 0);
+    assert!(reply["cursor"]
+        .as_str()
+        .is_some_and(|cursor| !cursor.is_empty()));
     assert_eq!(call.source.questions(), [Question::State, Question::Page]);
     peer.inventory(inventory(2, &[(OWNER, 1, true)]));
     peer.access(OWNER, access(2, 1, true, "here", 0));

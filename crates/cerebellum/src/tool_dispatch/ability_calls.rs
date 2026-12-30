@@ -2,6 +2,7 @@
 
 use crate::ability_use::{self, release, Ingress, KeptGrant, LookupServices, Services};
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes, Value};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 impl Planes {
@@ -89,5 +90,138 @@ pub(crate) async fn send_replay(
         kept,
         key,
     )
+    .await
+}
+
+pub(super) async fn send_mail_replay(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    replay: crate::journal::call_records::MailReplay,
+    key: String,
+) -> Result<(), ModuleError> {
+    use crate::{
+        ability_grants::GuardRefusal,
+        journal::call_records::{principal_label, MailPayload},
+    };
+    use release::mail;
+
+    let address = (ver, channel, epoch, corr);
+    let key = (principal_label(facts.principal.as_ref()), key);
+    let Some(store) = planes.management.abilities.ability_grants.as_ref() else {
+        let safe = replay
+            .policy
+            .safe(GuardRefusal::MailLimitUnknown { retryable: false });
+        return crate::send_tool_response(writer, ver, channel, epoch, corr, safe.body().clone())
+            .await;
+    };
+    let deadline = crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok();
+    let cutoff = mail::cutoff(replay.found_at, deadline, replay.policy.is_command());
+    let (frame, flight) = match store.hold_mail_replay(&replay.mail, cutoff).await {
+        Err(reason) => {
+            let safe = replay.mail.choose_reply(replay.policy.safe(reason));
+            (
+                crate::tool_response_frame(ver, channel, epoch, corr, safe.body().clone())?,
+                None,
+            )
+        }
+        Ok(flight) => {
+            let calls = Arc::clone(&planes.calls);
+            let recorded = replay.mail.clone();
+            let lookup = key.clone();
+            let fetch = tokio::task::spawn_blocking(move || {
+                (
+                    calls.mail_payload(&lookup, &recorded, flight.as_ref()),
+                    flight,
+                )
+            });
+            match tokio::time::timeout_at(cutoff, fetch).await {
+                Ok(Ok((MailPayload::Full(reply), flight))) => {
+                    let frame = if let Some(body) = reply.result() {
+                        let mut result = body.get("structuredContent").cloned().unwrap_or(body);
+                        crate::permission_cards::finalize_fenced_reply(
+                            &mut result,
+                            planes.management.agent_grants(),
+                            crate::permission_cards::GrantReply::OtherConsent,
+                        );
+                        crate::tool_response_frame(ver, channel, epoch, corr, result)?
+                    } else {
+                        reply.readdressed(ver, channel, epoch, corr)
+                    };
+                    (frame, flight)
+                }
+                Ok(Ok((MailPayload::Safe(safe), _))) => (
+                    crate::tool_response_frame(ver, channel, epoch, corr, safe.body().clone())?,
+                    None,
+                ),
+                Ok(Ok((MailPayload::Missing, _))) => {
+                    return super::send_not_retained(writer, address, replay.outcome.as_deref())
+                        .await;
+                }
+                _ => {
+                    let safe = replay
+                        .mail
+                        .choose_reply(replay.policy.safe(store.mail_refusal(replay.mail.owner())));
+                    (
+                        crate::tool_response_frame(ver, channel, epoch, corr, safe.body().clone())?,
+                        None,
+                    )
+                }
+            }
+        }
+    };
+    let grant = replay
+        .kept
+        .as_ref()
+        .filter(|_| !replay.policy.is_command())
+        .map(|kept| {
+            let (ability, stamp) = kept.release_stamp();
+            (ability.to_owned(), stamp)
+        });
+    let grant_precheck = if flight.is_some()
+        && frame.header.ty == subc_protocol::FrameType::Response
+        && !replay.policy.is_command()
+    {
+        if let Some(kept) = replay.kept {
+            let owner = replay.mail.owner().to_owned();
+            let planes = planes.clone();
+            let check = tokio::time::timeout_at(cutoff, async move {
+                kept.reconcile_for_replay(planes.ability_lookup()).await;
+                tokio::task::spawn_blocking(move || {
+                    kept.still_covers(planes.ability_lookup(), &owner)
+                })
+                .await
+            })
+            .await;
+            match check {
+                Ok(Ok(Ok(true))) => None,
+                Ok(Ok(Ok(false))) => Some(GuardRefusal::GrantChanged),
+                Ok(_) => Some(GuardRefusal::StoreUnavailable),
+                Err(_) => Some(store.mail_refusal(replay.mail.owner())),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    crate::egress::StoredReply {
+        frame,
+        check: crate::egress::Disclosure::Mail(Box::new(mail::Delivery {
+            store: Arc::clone(store),
+            call: replay.mail,
+            policy: replay.policy,
+            cutoff,
+            grant,
+            grant_precheck,
+            record: Some((Arc::clone(&planes.calls), key)),
+            activity: None,
+            admission: None,
+            replay: flight,
+            content_v1: mail::content_v1(),
+        })),
+    }
+    .send(writer, planes)
     .await
 }

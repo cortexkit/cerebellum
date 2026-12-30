@@ -24,6 +24,8 @@ use super::*;
 #[cfg(mail_address_reviewed)]
 mod admission;
 mod confirmations;
+#[cfg(mail_address_reviewed)]
+mod release;
 
 const ID: &str = "01010101010101010101010101010101";
 const A: &str = "agent_0123456789abcdef";

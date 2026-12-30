@@ -905,7 +905,8 @@ async fn real_terminal_before_or_after_mark_does_not_replace_the_workers_end_and
         if after_mark {
             assert_eq!(terminal["outcome"], "dispatch_outcome_unknown");
             assert_eq!(terminal["effect_status"], "effect_indeterminate");
-            assert_eq!(terminal["remedy"], "read the state before retrying");
+            assert_eq!(terminal["result"], json!({"status": "uncertain"}));
+            assert!(terminal.get("remedy").is_none());
             assert_eq!(snapshot(&f, "send-key").state, CallState::Unknown);
         } else {
             assert_eq!(terminal["outcome"], "cancelled");

@@ -55,6 +55,8 @@ impl Entry {
             replay_tool: None,
             ability_grant: None,
             mail_admission: None,
+            mail_reply_policy: None,
+            mail_unheld_success: false,
             success_unheld: false,
             ability_withheld: false,
             browser_resume: None,

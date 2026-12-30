@@ -26,7 +26,7 @@ use crate::mail_restrictions::wire::{Inventory, Residence};
 pub(crate) use admission::hold_cutoff;
 pub(super) use admission::{left, ReadProof};
 use delivery::DeliveryDecision;
-pub(crate) use delivery::SafeReply;
+pub(crate) use delivery::{ReleaseStep, ReplayHold, SafeReply};
 pub(crate) use drain::Flight;
 use drain::{CommandReservation, Drain};
 
@@ -101,20 +101,14 @@ impl AdmittedCall {
         self.permit().generation.in_flight_for_test()
     }
 
-    #[allow(
-        dead_code,
-        reason = "the reply handoff will keep the chosen safe reply"
-    )]
+    #[cfg(test)]
     pub(crate) fn latch_reply(&self, reply: SafeReply) -> SafeReply {
-        self.recorded.0.decision.choose(reply)
+        self.recorded.choose_reply(reply)
     }
 
-    #[allow(
-        dead_code,
-        reason = "the replay handoff will read the safe reply without the store"
-    )]
+    #[cfg(test)]
     pub(crate) fn safe_reply(&self) -> Option<SafeReply> {
-        self.recorded.0.decision.safe()
+        self.recorded.safe_reply()
     }
 }
 
@@ -437,34 +431,6 @@ impl AbilityGrants {
     pub(crate) fn mail_call_records_opened(&self, opened: bool) -> Result<(), StoreError> {
         self.lock()?.mail.records_opened(opened);
         Ok(())
-    }
-
-    /// A Mail reply with a queue place must use the recorded call and a fresh
-    /// answer. `Ok(None)` means no lock was available; return the queue place.
-    #[allow(
-        dead_code,
-        reason = "the stored reply handoff will use this at the connection queue"
-    )]
-    pub(crate) fn try_mail_release<T, R>(
-        &self,
-        call: &AdmittedCall,
-        fresh: &Permit,
-        full: T,
-        enqueue: impl FnOnce(Result<T, &SafeReply>) -> R,
-    ) -> Result<Option<R>, GuardRefusal> {
-        let Some(state) = self.grants.try_lock() else {
-            return Ok(None);
-        };
-        let owner = &call.permit().owner;
-        if state.ended(owner) {
-            return Err(GuardRefusal::GrantChanged);
-        }
-        state.mail.check_observation(owner, call.permit())?;
-        let watch = state.mail.watch.as_ref().map(|watch| watch.borrow());
-        state
-            .mail
-            .check_at(owner, fresh, watch.as_deref().copied())?;
-        Ok(Some(call.recorded.0.decision.enqueue(full, enqueue)))
     }
 
     /// One synthetic owner in an isolated test store. It uses the same fresh

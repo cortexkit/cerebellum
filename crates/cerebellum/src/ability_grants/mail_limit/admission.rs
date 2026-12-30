@@ -197,10 +197,6 @@ fn fixture_may_use_unwired_mail_paths(permit: &Permit) -> bool {
 }
 
 impl RecordedMail {
-    #[allow(
-        dead_code,
-        reason = "the stored reply handoff will take the recorded call"
-    )]
     pub(crate) fn same_call(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

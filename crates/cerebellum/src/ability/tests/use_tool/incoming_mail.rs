@@ -4,6 +4,8 @@ use crate::mail_address::{
     MailWorker, State,
 };
 
+mod release;
+
 /// A real incoming ability call and a synthetic local Mail source. The caller
 /// supplies the store so the registry, not the unrestricted fixture, can own
 /// Mail authority in these tests.
@@ -64,6 +66,19 @@ impl IncomingMail {
 
     pub(crate) async fn notice(&self) -> Value {
         mail_address::incoming_notice(&self.fixture).await
+    }
+
+    pub(crate) async fn keyed_notice(&self, key: &str, deadline: tokio::time::Instant) -> Value {
+        mail_address::incoming_notice_with_key(&self.fixture, key, deadline).await
+    }
+
+    pub(crate) fn pause_release_after_answer(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<crate::ability_grants::mail_limit::RecordedMail>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        release::pause_after_answer(self)
     }
 
     #[cfg(all(feature = "test-support", app_commands_reviewed))]
